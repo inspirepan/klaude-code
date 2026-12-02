@@ -13,22 +13,25 @@ from klaude_code.protocol import llm_param, message
 
 @pytest.mark.parametrize("vertex", [False, True])
 @pytest.mark.parametrize(
-    ("thinking", "level"),
+    ("model_id", "thinking", "level"),
     [
-        (None, "MEDIUM"),
-        (llm_param.Thinking(reasoning_effort="low"), "LOW"),
-        (llm_param.Thinking(reasoning_effort="medium"), "MEDIUM"),
-        (llm_param.Thinking(reasoning_effort="high"), "HIGH"),
-        (llm_param.Thinking(reasoning_effort="minimal", budget_tokens=1024), "LOW"),
-        (llm_param.Thinking(reasoning_effort="none", budget_tokens=0), "LOW"),
-        (llm_param.Thinking(type="disabled"), "LOW"),
-        (llm_param.Thinking(budget_tokens=1024), "MEDIUM"),
-        (llm_param.Thinking(reasoning_effort="xhigh"), "HIGH"),
-        (llm_param.Thinking(reasoning_effort="max"), "HIGH"),
+        ("gemini-4-argon", None, "MEDIUM"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="low"), "LOW"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="medium"), "MEDIUM"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="high"), "HIGH"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="minimal", budget_tokens=1024), "LOW"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="none", budget_tokens=0), "LOW"),
+        ("gemini-4-argon", llm_param.Thinking(type="disabled"), "LOW"),
+        ("gemini-4-argon", llm_param.Thinking(budget_tokens=1024), "MEDIUM"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="xhigh"), "HIGH"),
+        ("gemini-4-argon", llm_param.Thinking(reasoning_effort="max"), "HIGH"),
+        ("gemini-4-carbon", llm_param.Thinking(reasoning_effort="xhigh"), "HIGH"),
+        ("gemini-4-neon", llm_param.Thinking(reasoning_effort="xhigh"), "XHIGH"),
+        ("gemini-4-hydrogen", llm_param.Thinking(reasoning_effort="xhigh"), "XHIGH"),
     ],
 )
-def test_argon_google_wire_payload(
-    monkeypatch: pytest.MonkeyPatch, vertex: bool, thinking: llm_param.Thinking | None, level: str
+def test_gemini4_google_wire_payload(
+    monkeypatch: pytest.MonkeyPatch, vertex: bool, model_id: str, thinking: llm_param.Thinking | None, level: str
 ) -> None:
     requests: list[httpx.Request] = []
 
@@ -50,7 +53,7 @@ def test_argon_google_wire_payload(
             )
             config = llm_param.LLMConfigParameter(
                 protocol=llm_param.LLMClientProtocol.GOOGLE_VERTEX if vertex else llm_param.LLMClientProtocol.GOOGLE,
-                model_id="gemini-4-argon",
+                model_id=model_id,
                 api_key=None if vertex else "test-key",
                 google_application_credentials="fake.json" if vertex else None,
                 google_cloud_project="test-project" if vertex else None,
@@ -74,7 +77,8 @@ def test_argon_google_wire_payload(
     asyncio.run(run())
     assert len(requests) == 1
     request = requests[0]
-    assert "gemini-4-argon:streamGenerateContent" in str(request.url)
+    assert request.url.path.startswith("/v1beta1/" if vertex else "/v1beta/")
+    assert request.url.path.endswith(f"{model_id}:streamGenerateContent")
     body = json.loads(request.content)
     assert body["generationConfig"] == {
         "maxOutputTokens": 65536,
@@ -113,3 +117,24 @@ def test_argon_openrouter_payload(thinking: llm_param.Thinking | None, effort: s
     assert extra_body["reasoning"] == {"effort": effort}
     assert not {"temperature", "top_p", "top_k"}.intersection(payload)
     assert not {"temperature", "top_p", "top_k"}.intersection(extra_body)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "effort"),
+    [
+        ("gemini-4-argon", "high"),
+        ("gemini-4-carbon", "high"),
+        ("gemini-4-neon", "xhigh"),
+        ("gemini-4-hydrogen", "xhigh"),
+    ],
+)
+def test_gemini4_openrouter_xhigh_respects_model_capability(model_id: str, effort: str) -> None:
+    payload, extra_body, _ = build_payload(
+        llm_param.LLMCallParameter(
+            model_id=f"google/{model_id}",
+            input=[message.UserMessage(parts=[message.TextPart(text="hi")])],
+            thinking=llm_param.Thinking(reasoning_effort="xhigh"),
+        )
+    )
+    assert payload["model"] == f"google/{model_id}"
+    assert extra_body["reasoning"] == {"effort": effort}

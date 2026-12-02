@@ -19,7 +19,12 @@ from klaude_code.llm.openrouter.reasoning import ReasoningStreamHandler
 from klaude_code.llm.registry import register
 from klaude_code.llm.usage import MetadataTracker, error_llm_stream
 from klaude_code.protocol import llm_param
-from klaude_code.protocol.model_id import is_gemini4_model, model_supports_temperature, supports_adaptive_thinking
+from klaude_code.protocol.model_id import (
+    is_gemini4_model,
+    model_supports_temperature,
+    supports_adaptive_thinking,
+    supports_gemini_xhigh,
+)
 
 _OPENROUTER_USER_AGENT = "klaude-code/2"
 
@@ -47,7 +52,9 @@ def build_payload(
         effort = (param.thinking.reasoning_effort if param.thinking else None) or "medium"
         if param.thinking and param.thinking.type == "disabled":
             effort = "low"
-        effort = {"minimal": "low", "none": "low", "xhigh": "high", "max": "high"}.get(effort, effort)
+        effort = {"minimal": "low", "none": "low", "max": "high"}.get(effort, effort)
+        if effort == "xhigh" and not supports_gemini_xhigh(param.model_id):
+            effort = "high"
         extra_body["reasoning"] = {"effort": effort}
     elif param.thinking:
         if param.thinking.type == "adaptive":

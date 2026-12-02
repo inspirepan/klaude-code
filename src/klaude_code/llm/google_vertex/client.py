@@ -24,7 +24,7 @@ class GoogleVertexClient(GoogleClient):
                 scopes=[_GOOGLE_CLOUD_PLATFORM_SCOPE],
             )
 
-        http_options = build_google_http_options(config.base_url)
+        http_options = build_google_http_options(config.base_url, api_version="v1beta1")
 
         self.client = Client(
             vertexai=True,

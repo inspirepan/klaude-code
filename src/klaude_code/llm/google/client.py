@@ -43,7 +43,7 @@ from klaude_code.llm.stream_parts import (
 from klaude_code.llm.usage import MetadataTracker, error_llm_stream
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
-from klaude_code.protocol.model_id import is_gemini4_model, supports_google_thinking
+from klaude_code.protocol.model_id import is_gemini4_model, supports_gemini_xhigh, supports_google_thinking
 from klaude_code.protocol.models import StopReason, Usage
 from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 
@@ -55,7 +55,7 @@ GOOGLE_THOUGHT_SIGNATURE_FORMAT = "google"
 _GOOGLE_USER_AGENT = "klaude-code/2"
 
 
-def build_google_http_options(base_url: str | None) -> HttpOptions:
+def build_google_http_options(base_url: str | None, *, api_version: str) -> HttpOptions:
     # Passing a custom async client also pins genai to its httpx backend (it
     # would otherwise prefer aiohttp when that package is installed).
     kwargs: dict[str, Any] = {
@@ -66,8 +66,7 @@ def build_google_http_options(base_url: str | None) -> HttpOptions:
     if base_url:
         # If base_url already contains version path, don't append api_version.
         kwargs["base_url"] = str(base_url)
-        kwargs["api_version"] = ""
-    return HttpOptions(**kwargs)
+    return HttpOptions(api_version="" if base_url else api_version, **kwargs)
 
 
 def support_thinking(model_id: str | None) -> bool:
@@ -111,7 +110,11 @@ def _build_config(param: llm_param.LLMCallParameter) -> GenerateContentConfig:
             if param.thinking and param.thinking.type == "disabled":
                 effort = "low"
             effort = {"minimal": "low", "none": "low", "max": "high"}.get(effort, effort)
-            thinking_config.thinking_level = convert_gemini_thinking_level(effort)
+            thinking_config.thinking_level = (
+                ThinkingLevel.XHIGH
+                if effort == "xhigh" and supports_gemini_xhigh(param.model_id)
+                else convert_gemini_thinking_level(effort)
+            )
         elif param.thinking:
             if param.thinking.budget_tokens:
                 thinking_config.thinking_budget = param.thinking.budget_tokens
@@ -473,7 +476,7 @@ class GoogleLLMStream(LLMStreamABC):
 class GoogleClient(LLMClientABC):
     def __init__(self, config: llm_param.LLMConfigParameter):
         super().__init__(config)
-        http_options = build_google_http_options(config.base_url)
+        http_options = build_google_http_options(config.base_url, api_version="v1beta")
 
         self.client = Client(
             api_key=config.api_key,

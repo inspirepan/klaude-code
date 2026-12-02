@@ -98,23 +98,18 @@ provider_list:
 
   - &fable
     model_name: fable
-    model_id: claude-fable-5-1
+    model_id: claude-fable-5-2
     max_tokens: 128000
     context_limit: 1000000
     effort: high
     thinking:
       type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
+    cost: { input: 8, output: 40, cache_read: 0.2, cache_write: 10 }
 
   - &fable_xhigh
+    <<: *fable
     model_name: fable:xhigh
-    model_id: claude-fable-5-1
-    max_tokens: 128000
-    context_limit: 1000000
     effort: xhigh
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
 
   - &sonnet
     model_name: sonnet
@@ -124,7 +119,7 @@ provider_list:
     effort: medium
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - &sonnet_low
     model_name: sonnet:low
@@ -134,7 +129,7 @@ provider_list:
     effort: low
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - &opus
     model_name: opus
@@ -187,23 +182,11 @@ provider_list:
   aws_region: ${AWS_BEDROCK_REGION|AWS_REGION}
   model_list:
 
-  - model_name: fable
-    model_id: global.anthropic.claude-fable-5-1
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
+  - <<: *fable
+    model_id: global.anthropic.claude-fable-5-2
 
-  - model_name: fable:xhigh
-    model_id: global.anthropic.claude-fable-5-1
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: xhigh
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
+  - <<: *fable_xhigh
+    model_id: global.anthropic.claude-fable-5-2
 
   - model_name: sonnet
     model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
@@ -212,7 +195,7 @@ provider_list:
     effort: medium
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - model_name: sonnet:low
     model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
@@ -221,7 +204,7 @@ provider_list:
     effort: low
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - model_name: opus
     model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
@@ -386,7 +369,7 @@ provider_list:
     thinking:
       reasoning_effort: low
       reasoning_summary: concise
-    cost: { input: 0.1, output: 0.6, cache_read: 0.01, cache_write: 0.125 }
+    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
   - &gpt6luna_max
     model_name: gpt-6-luna:max
@@ -397,7 +380,7 @@ provider_list:
     thinking:
       reasoning_effort: max
       reasoning_summary: concise
-    cost: { input: 0.1, output: 0.6, cache_read: 0.01, cache_write: 0.125 }
+    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
   - &gpt55_xhigh
     model_name: gpt-5.5:xhigh
@@ -434,8 +417,6 @@ provider_list:
   api_key: ${GEMINI_API_KEY}
   model_list:
 
-  # Argon introductory USD / million tokens through 2026-11-30;
-  # from 2026-12-01: input $4, output $20, cache read $0.20.
   - &gemini4_argon
     model_name: gemini-4-argon
     model_alias: [ argon ]
@@ -444,27 +425,107 @@ provider_list:
     max_tokens: 65536
     thinking:
       reasoning_effort: medium
-    cost: { input: 2, output: 10, cache_read: 0.1 }
+    cost: { input: 4, output: 20, cache_read: 0.2 }
 
   - &gemini4_argon_low
+    <<: *gemini4_argon
     model_name: gemini-4-argon:low
     model_alias: [ argon:low ]
-    model_id: gemini-4-argon
-    context_limit: 1048576
-    max_tokens: 65536
     thinking:
       reasoning_effort: low
-    cost: { input: 2, output: 10, cache_read: 0.1 }
 
   - &gemini4_argon_high
+    <<: *gemini4_argon
     model_name: gemini-4-argon:high
     model_alias: [ argon:high ]
-    model_id: gemini-4-argon
+    thinking:
+      reasoning_effort: high
+
+  - &gemini4_carbon
+    model_name: gemini-4-carbon
+    model_alias: [ carbon ]
+    model_id: gemini-4-carbon
     context_limit: 1048576
     max_tokens: 65536
     thinking:
+      reasoning_effort: medium
+    cost: { input: 4, output: 20, cache_read: 0.2 }
+
+  - &gemini4_carbon_low
+    <<: *gemini4_carbon
+    model_name: gemini-4-carbon:low
+    model_alias: [ carbon:low ]
+    thinking:
+      reasoning_effort: low
+
+  - &gemini4_carbon_high
+    <<: *gemini4_carbon
+    model_name: gemini-4-carbon:high
+    model_alias: [ carbon:high ]
+    thinking:
       reasoning_effort: high
-    cost: { input: 2, output: 10, cache_read: 0.1 }
+
+  - &gemini4_neon
+    model_name: gemini-4-neon
+    model_alias: [ neon ]
+    model_id: gemini-4-neon
+    context_limit: 1048576
+    max_tokens: 65536
+    thinking:
+      reasoning_effort: medium
+    cost: { input: 3, output: 15, cache_read: 0.15 }
+
+  - &gemini4_neon_low
+    <<: *gemini4_neon
+    model_name: gemini-4-neon:low
+    model_alias: [ neon:low ]
+    thinking:
+      reasoning_effort: low
+
+  - &gemini4_neon_high
+    <<: *gemini4_neon
+    model_name: gemini-4-neon:high
+    model_alias: [ neon:high ]
+    thinking:
+      reasoning_effort: high
+
+  - &gemini4_neon_xhigh
+    <<: *gemini4_neon
+    model_name: gemini-4-neon:xhigh
+    model_alias: [ neon:xhigh ]
+    thinking:
+      reasoning_effort: xhigh
+
+  - &gemini4_hydrogen
+    model_name: gemini-4-hydrogen
+    model_alias: [ hydrogen ]
+    model_id: gemini-4-hydrogen
+    context_limit: 1048576
+    max_tokens: 65536
+    thinking:
+      reasoning_effort: medium
+    cost: { input: 1.5, output: 7.5, cache_read: 0.075 }
+
+  - &gemini4_hydrogen_low
+    <<: *gemini4_hydrogen
+    model_name: gemini-4-hydrogen:low
+    model_alias: [ hydrogen:low ]
+    thinking:
+      reasoning_effort: low
+
+  - &gemini4_hydrogen_high
+    <<: *gemini4_hydrogen
+    model_name: gemini-4-hydrogen:high
+    model_alias: [ hydrogen:high ]
+    thinking:
+      reasoning_effort: high
+
+  - &gemini4_hydrogen_xhigh
+    <<: *gemini4_hydrogen
+    model_name: gemini-4-hydrogen:xhigh
+    model_alias: [ hydrogen:xhigh ]
+    thinking:
+      reasoning_effort: xhigh
 
   - model_name: gemini-pro
     model_id: gemini-3.1-pro-preview
@@ -508,6 +569,17 @@ provider_list:
   - *gemini4_argon
   - *gemini4_argon_low
   - *gemini4_argon_high
+  - *gemini4_carbon
+  - *gemini4_carbon_low
+  - *gemini4_carbon_high
+  - *gemini4_neon
+  - *gemini4_neon_low
+  - *gemini4_neon_high
+  - *gemini4_neon_xhigh
+  - *gemini4_hydrogen
+  - *gemini4_hydrogen_low
+  - *gemini4_hydrogen_high
+  - *gemini4_hydrogen_xhigh
 
   - model_name: gemini-pro
     model_id: gemini-3.1-pro-preview
@@ -579,47 +651,30 @@ provider_list:
   base_url: https://api.moonshot.cn/anthropic
   model_list:
 
-  - model_name: kimi
-    model_alias: [ k3, kimi-k3 ]
-    model_id: kimi-k3
+  - &kimi_k31_pro_cn
+    model_name: kimi
+    model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
+    model_id: kimi-k3.1-pro
     max_tokens: 131072
     context_limit: 1048576
     effort: max
-    cost: { input: 20, output: 100, cache_read: 2, currency: CNY }
+    cost: { input: 13, output: 68, cache_read: 1.3, cache_write: 13, currency: CNY }
 
-  - model_name: kimi:low
-    model_alias: [ k3:low, kimi-k3:low ]
-    model_id: kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
+  - <<: *kimi_k31_pro_cn
+    model_name: kimi:low
+    model_alias: [ k3.1-pro:low, kimi-k3.1-pro:low ]
     effort: low
-    cost: { input: 20, output: 100, cache_read: 2, currency: CNY }
 
-  - model_name: kimi:high
-    model_alias: [ k3:high, kimi-k3:high ]
-    model_id: kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
+  - <<: *kimi_k31_pro_cn
+    model_name: kimi:high
+    model_alias: [ k3.1-pro:high, kimi-k3.1-pro:high ]
     effort: high
-    cost: { input: 20, output: 100, cache_read: 2, currency: CNY }
 
-  - model_name: kimi:code
-    model_alias: [ k2.7-code, kimi-k2.7-code ]
-    model_id: kimi-k2.7-code
-    context_limit: 262144
-    thinking:
-      type: enabled
-      budget_tokens: 8192
-    cost: { input: 6.5, output: 27, cache_read: 1.3, currency: CNY }
-
-  - model_name: kimi:fast
-    model_alias: [ k2.7-code-highspeed, kimi-k2.7-code-highspeed ]
-    model_id: kimi-k2.7-code-highspeed
-    context_limit: 262144
-    thinking:
-      type: enabled
-      budget_tokens: 8192
-    cost: { input: 13, output: 54, cache_read: 2.6, currency: CNY }
+  - <<: *kimi_k31_pro_cn
+    model_name: kimi:fast
+    model_alias: [ k3.1-pro-highspeed, kimi-k3.1-pro-highspeed ]
+    model_id: kimi-k3.1-pro-highspeed
+    cost: { input: 26, output: 136, cache_read: 1.3, cache_write: 26, currency: CNY }
 
 # ######################################## moonshot-ai ########################################
 - provider_name: moonshot-ai
@@ -628,50 +683,35 @@ provider_list:
   base_url: https://api.moonshot.ai/v1
   model_list:
 
-  - model_name: kimi
-    model_alias: [ k3, kimi-k3 ]
-    model_id: kimi-k3
+  - &kimi_k31_pro
+    model_name: kimi
+    model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
+    model_id: kimi-k3.1-pro
     max_tokens: 131072
     context_limit: 1048576
     thinking:
       reasoning_effort: max
-    cost: { input: 3, output: 15, cache_read: 0.3 }
+    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2 }
 
-  - model_name: kimi:low
-    model_alias: [ k3:low, kimi-k3:low ]
-    model_id: kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
+  - &kimi_k31_pro_low
+    <<: *kimi_k31_pro
+    model_name: kimi:low
+    model_alias: [ k3.1-pro:low, kimi-k3.1-pro:low ]
     thinking:
       reasoning_effort: low
-    cost: { input: 3, output: 15, cache_read: 0.3 }
 
-  - model_name: kimi:high
-    model_alias: [ k3:high, kimi-k3:high ]
-    model_id: kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
+  - &kimi_k31_pro_high
+    <<: *kimi_k31_pro
+    model_name: kimi:high
+    model_alias: [ k3.1-pro:high, kimi-k3.1-pro:high ]
     thinking:
       reasoning_effort: high
-    cost: { input: 3, output: 15, cache_read: 0.3 }
 
-  - model_name: kimi:code
-    model_alias: [ k2.7-code, kimi-k2.7-code ]
-    model_id: kimi-k2.7-code
-    context_limit: 262144
-    thinking:
-      type: enabled
-      budget_tokens: 8192
-    cost: { input: 0.95, output: 4, cache_read: 0.19 }
-
-  - model_name: kimi:fast
-    model_alias: [ k2.7-code-highspeed, kimi-k2.7-code-highspeed ]
-    model_id: kimi-k2.7-code-highspeed
-    context_limit: 262144
-    thinking:
-      type: enabled
-      budget_tokens: 8192
-    cost: { input: 1.9, output: 8, cache_read: 0.38 }
+  - <<: *kimi_k31_pro
+    model_name: kimi:fast
+    model_alias: [ k3.1-pro-highspeed, kimi-k3.1-pro-highspeed ]
+    model_id: kimi-k3.1-pro-highspeed
+    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 4 }
 
 # ######################################## minimax ########################################
 - provider_name: minimax
@@ -680,13 +720,14 @@ provider_list:
   base_url: https://api.minimax.io/anthropic
   model_list:
 
-  - model_name: minimax
-    model_alias: [ m3, minimax-m3 ]
-    model_id: MiniMax-M3
+  - &minimax_m31_flash
+    model_name: minimax
+    model_alias: [ m3.1-flash, minimax-m3.1-flash ]
+    model_id: MiniMax-M3.1-Flash
     context_limit: 1000000
     thinking:
       type: adaptive
-    cost: { input: 0.6, output: 2.4, cache_read: 0.12 }
+    cost: { input: 0.15, output: 0.6, cache_read: 0.015 }
 
 # ######################################## opencode-go ########################################
 # Subscription quota is metered in USD at the published Go token rates.
@@ -757,19 +798,12 @@ provider_list:
   base_url: https://api.x.ai/v1
   model_list:
 
-  - model_name: grok-build
-    model_alias: [ grok-build-0.1 ]
-    model_id: grok-build-0.1
-    max_tokens: 128000
+  - model_name: grok-4.7
+    model_alias: [ grok-build, grok-4.7-latest ]
+    model_id: grok-4.7
     context_limit: 256000
-    cost: { input: 1, output: 2, cache_read: 0.2 }
-
-  - model_name: grok-4.6
-    model_id: grok-4.6
-    max_tokens: 128000
-    context_limit: 500000
     thinking:
-      reasoning_effort: high
+      reasoning_effort: medium
     cost: { input: 2, output: 6, cache_read: 0.5 }
 
 # ######################################## openrouter ########################################
@@ -848,7 +882,7 @@ provider_list:
     thinking:
       reasoning_effort: low
       reasoning_summary: concise
-    cost: { input: 0.1, output: 0.6, cache_read: 0.01, cache_write: 0.125 }
+    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
   - model_name: gpt-6-luna:max
     model_id: openai/gpt-6-luna
@@ -858,25 +892,13 @@ provider_list:
     thinking:
       reasoning_effort: max
       reasoning_summary: concise
-    cost: { input: 0.1, output: 0.6, cache_read: 0.01, cache_write: 0.125 }
+    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
-  - model_name: fable
-    model_id: anthropic/claude-fable-5.1
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
+  - <<: *fable
+    model_id: anthropic/claude-fable-5.2
 
-  - model_name: fable:xhigh
-    model_id: anthropic/claude-fable-5.1
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: xhigh
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
+  - <<: *fable_xhigh
+    model_id: anthropic/claude-fable-5.2
 
   - model_name: haiku
     model_alias: [ claude-haiku-5-5 ]
@@ -890,25 +912,25 @@ provider_list:
 
   - model_name: sonnet
     model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
-    model_id: anthropic/claude-sonnet-5-5
+    model_id: anthropic/claude-sonnet-5.5
     context_limit: 1000000
     effort: medium
     provider_routing:
       sort: throughput
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - model_name: sonnet:low
     model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
-    model_id: anthropic/claude-sonnet-5-5
+    model_id: anthropic/claude-sonnet-5.5
     context_limit: 1000000
     effort: low
     provider_routing:
       sort: throughput
     thinking:
       type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - model_name: opus
     model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
@@ -930,34 +952,47 @@ provider_list:
       type: adaptive
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
-  # Same Argon introductory pricing as Google; expires 2026-11-30.
-  # From 2026-12-01: input $4, output $20, cache read $0.20.
-  - model_name: gemini-4-argon
-    model_alias: [ argon ]
+  - <<: *gemini4_argon
     model_id: google/gemini-4-argon
-    context_limit: 1048576
-    max_tokens: 65536
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 2, output: 10, cache_read: 0.1 }
 
-  - model_name: gemini-4-argon:low
-    model_alias: [ argon:low ]
+  - <<: *gemini4_argon_low
     model_id: google/gemini-4-argon
-    context_limit: 1048576
-    max_tokens: 65536
-    thinking:
-      reasoning_effort: low
-    cost: { input: 2, output: 10, cache_read: 0.1 }
 
-  - model_name: gemini-4-argon:high
-    model_alias: [ argon:high ]
+  - <<: *gemini4_argon_high
     model_id: google/gemini-4-argon
-    context_limit: 1048576
-    max_tokens: 65536
-    thinking:
-      reasoning_effort: high
-    cost: { input: 2, output: 10, cache_read: 0.1 }
+
+  - <<: *gemini4_carbon
+    model_id: google/gemini-4-carbon
+
+  - <<: *gemini4_carbon_low
+    model_id: google/gemini-4-carbon
+
+  - <<: *gemini4_carbon_high
+    model_id: google/gemini-4-carbon
+
+  - <<: *gemini4_neon
+    model_id: google/gemini-4-neon
+
+  - <<: *gemini4_neon_low
+    model_id: google/gemini-4-neon
+
+  - <<: *gemini4_neon_high
+    model_id: google/gemini-4-neon
+
+  - <<: *gemini4_neon_xhigh
+    model_id: google/gemini-4-neon
+
+  - <<: *gemini4_hydrogen
+    model_id: google/gemini-4-hydrogen
+
+  - <<: *gemini4_hydrogen_low
+    model_id: google/gemini-4-hydrogen
+
+  - <<: *gemini4_hydrogen_high
+    model_id: google/gemini-4-hydrogen
+
+  - <<: *gemini4_hydrogen_xhigh
+    model_id: google/gemini-4-hydrogen
 
   - model_name: gemini-pro
     model_id: google/gemini-3.1-pro-preview
@@ -988,58 +1023,37 @@ provider_list:
       reasoning_effort: minimal
     cost: { input: 0.3, output: 2.5, cache_read: 0.03 }
 
-  - model_name: kimi
-    model_alias: [ k3, kimi-k3 ]
-    model_id: moonshotai/kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
-    provider_routing:
+  - <<: *kimi_k31_pro
+    model_id: moonshotai/kimi-k3.1-pro
+    provider_routing: &kimi_openrouter_routing
       only:
       - moonshotai
-    thinking:
-      reasoning_effort: max
-    cost: { input: 3, output: 15, cache_read: 0.3 }
+    cost: &kimi_openrouter_cost { input: 2, output: 10, cache_read: 0.2 }
 
-  - model_name: kimi:low
-    model_alias: [ k3:low, kimi-k3:low ]
-    model_id: moonshotai/kimi-k3
+  - <<: *kimi_k31_pro_low
+    model_id: moonshotai/kimi-k3.1-pro
+    provider_routing: *kimi_openrouter_routing
+    cost: *kimi_openrouter_cost
+
+  - <<: *kimi_k31_pro_high
+    model_id: moonshotai/kimi-k3.1-pro
+    provider_routing: *kimi_openrouter_routing
+    cost: *kimi_openrouter_cost
+
+  - <<: *minimax_m31_flash
+    model_id: minimax/minimax-m3.1-flash
     max_tokens: 131072
     context_limit: 1048576
-    provider_routing:
-      only:
-      - moonshotai
-    thinking:
-      reasoning_effort: low
-    cost: { input: 3, output: 15, cache_read: 0.3 }
-
-  - model_name: kimi:high
-    model_alias: [ k3:high, kimi-k3:high ]
-    model_id: moonshotai/kimi-k3
-    max_tokens: 131072
-    context_limit: 1048576
-    provider_routing:
-      only:
-      - moonshotai
-    thinking:
-      reasoning_effort: high
-    cost: { input: 3, output: 15, cache_read: 0.3 }
-
-  - model_name: minimax
-    model_alias: [ m3, minimax-m3 ]
-    model_id: minimax/minimax-m3
-    context_limit: 1000000
-    thinking:
-      type: adaptive
-    cost: { input: 0.6, output: 2.4, cache_read: 0.12 }
 
   - model_name: glm
-    model_alias: [ glm-5.3 ]
-    model_id: z-ai/glm-5.3
-    context_limit: 1000000
-    supports_vision: false
+    model_alias: [ glm-5.4 ]
+    model_id: z-ai/glm-5.4
+    max_tokens: 131072
+    context_limit: 1048576
+    thinking:
+      reasoning_effort: max
     provider_routing:
       only:
-      - fireworks
       - z-ai
     cost: { input: 1.4, output: 4.4, cache_read: 0.26 }
 

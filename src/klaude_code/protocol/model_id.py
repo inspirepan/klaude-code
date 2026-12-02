@@ -90,8 +90,7 @@ def supports_adaptive_thinking(model_name: str | None) -> bool:
 def model_supports_temperature(model_name: str | None) -> bool:
     """Check if the model accepts sampling temperature.
 
-    Haiku 5.x, Sonnet 5.x and Opus 4.7+ reject non-default temperature / top_p / top_k, so
-    the caller must omit the parameter instead of sending a value.
+    Haiku 5.x, Sonnet 5.x, Fable 5.x and Opus 4.7+ reject non-default sampling parameters.
     Gemini 4 ignores sampling parameters, so omit them as well.
     """
     return not (
@@ -100,6 +99,7 @@ def model_supports_temperature(model_name: str | None) -> bool:
         or is_opus_5_model(model_name)
         or is_sonnet_5_model(model_name)
         or is_haiku_5_model(model_name)
+        or is_fable_5_model(model_name)
         or is_gemini4_model(model_name)
     )
 
@@ -257,6 +257,13 @@ def supports_google_thinking(model_name: str | None) -> bool:
 def is_gemini4_model(model_name: str | None) -> bool:
     """Check if the model is any Gemini 4 variant."""
     return model_name is not None and "gemini-4" in model_name.lower()
+
+
+def supports_gemini_xhigh(model_name: str | None) -> bool:
+    if model_name is None:
+        return False
+    model_id = model_name.lower().rsplit("/", 1)[-1].split(":", 1)[0]
+    return model_id in {"gemini-4-neon", "gemini-4-hydrogen"}
 
 
 def is_gemini3_plus_model(model_name: str | None) -> bool:

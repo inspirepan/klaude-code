@@ -5,7 +5,6 @@ import threading
 from typing import override
 
 from openai import AsyncOpenAI
-from openai.types.responses.response_create_params import ResponseCreateParamsBase
 
 from klaude_code.auth.xai.exceptions import XaiNotLoggedInError
 from klaude_code.auth.xai.oauth import XaiOAuth
@@ -18,7 +17,6 @@ from klaude_code.protocol import llm_param
 
 XAI_BASE_URL = "https://api.x.ai/v1"
 XAI_USER_AGENT = "klaude-code/2"
-GROK_BUILD_MODEL_ID = "grok-build-0.1"
 
 
 @register(llm_param.LLMClientProtocol.XAI_OAUTH)
@@ -57,14 +55,6 @@ class XaiOAuthClient(ResponsesClient):
             if state.is_expired():
                 self._oauth.refresh()
                 self.client = self._create_client(self._config)
-
-    def _build_payload(self, param: llm_param.LLMCallParameter) -> ResponseCreateParamsBase:
-        payload = super()._build_payload(param)
-        if param.model_id == GROK_BUILD_MODEL_ID:
-            # Grok Build reasons by default but rejects explicit reasoning controls.
-            payload.pop("reasoning", None)
-            payload.pop("include", None)
-        return payload
 
     @classmethod
     @override

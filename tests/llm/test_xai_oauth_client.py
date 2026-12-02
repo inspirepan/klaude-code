@@ -22,7 +22,7 @@ def _config(base_url: str | None = None) -> llm_param.LLMConfigParameter:
         provider_name="xai",
         protocol=llm_param.LLMClientProtocol.XAI_OAUTH,
         base_url=base_url,
-        model_id="grok-build-0.1",
+        model_id="grok-4.7",
     )
 
 
@@ -51,20 +51,12 @@ def test_xai_client_rejects_custom_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
         xai_client.XaiOAuthClient(_config("https://example.com/v1"))
 
 
-@pytest.mark.parametrize(
-    ("model_id", "expects_reasoning"),
-    [("grok-build-0.1", False), ("grok-4.5", True)],
-)
-def test_xai_payload_omits_reasoning_controls_only_for_grok_build(
-    model_id: str,
-    expects_reasoning: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_xai_payload_sends_reasoning_for_grok_47(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(xai_client, "XaiTokenManager", _TokenManager)
     monkeypatch.setattr(xai_client, "AsyncOpenAI", lambda **_kwargs: object())
     client = xai_client.XaiOAuthClient(_config())
     param = llm_param.LLMCallParameter(
-        model_id=model_id,
+        model_id="grok-4.7",
         input=[message.UserMessage(parts=[message.TextPart(text="hi")])],
         thinking=llm_param.Thinking(reasoning_effort="high"),
         max_tokens=1024,
@@ -72,5 +64,6 @@ def test_xai_payload_omits_reasoning_controls_only_for_grok_build(
 
     payload = client._build_payload(param)
 
-    assert ("reasoning" in payload) is expects_reasoning
-    assert ("include" in payload) is expects_reasoning
+    assert payload["model"] == "grok-4.7"
+    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["include"] == ["reasoning.encrypted_content"]

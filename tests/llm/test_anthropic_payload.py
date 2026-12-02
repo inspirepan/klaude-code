@@ -144,7 +144,7 @@ def test_build_payload_skips_context_management_without_thinking() -> None:
 
 @pytest.mark.parametrize(
     "model_id",
-    ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-5"],
+    ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"],
 )
 def test_build_payload_omits_temperature_for_models_that_reject_sampling(model_id: str) -> None:
     param = llm_param.LLMCallParameter(

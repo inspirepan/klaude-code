@@ -19,8 +19,10 @@ def test_supports_vision_defaults_to_true() -> None:
     assert model.supports_vision is True
 
 
-def test_builtin_marks_glm_as_non_vision() -> None:
-    assert _find_model("openrouter", "glm").supports_vision is False
+def test_builtin_glm_54_accepts_images() -> None:
+    model = _find_model("openrouter", "glm")
+    assert model.model_id == "z-ai/glm-5.4"
+    assert model.supports_vision is True
 
 
 def test_builtin_deepseek_variants_accept_images() -> None:
