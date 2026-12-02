@@ -200,7 +200,11 @@ def test_headless_process_waits_for_native_agent_report_and_rejects_second_execu
         body: dict[str, Any] = {"output": ""}
         for _ in range(200):
             status, body = request("GET", f"/api/headless/sessions/{session_id}/output")
-            if status == 200 and body["output"] == "parent finished":
+            if (
+                status == 200
+                and body["output"] == "parent finished"
+                and body["status"]["execution"] == "waiting_agents"
+            ):
                 break
             time.sleep(0.02)
         assert body["output"] == "parent finished" and process.is_alive()
