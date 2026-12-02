@@ -10,7 +10,7 @@ Path: `~/.klaude/klaude-config.yaml` (open with `klaude config`). An example is 
 ## Example
 
 ```yaml
-main_model: [sonnet, gpt-6.1-sol] # selectors are tried in order
+main_model: [sonnet, gpt-6.2-sol] # selectors are tried in order
 fast_model: haiku
 compact_model: gemini-flash
 sub_agent_models:
@@ -78,7 +78,7 @@ provider_list:
 | Unqualified | `sonnet` | Tries matching available providers in `provider_list` order |
 | Provider-qualified | `sonnet@anthropic` | Selects a specific provider |
 | Variant | `opus:max` | Selects a configured model variant |
-| Preference list | `[sonnet, gpt-6.1-sol]` | Tries each selector and its matching providers in order |
+| Preference list | `[sonnet, gpt-6.2-sol]` | Tries each selector and its matching providers in order |
 
 Use `klaude models` for configured available models and role bindings, or `klaude models --all` to include disabled models and unavailable providers. `klaude models --json --all` provides machine-readable output. These inspect local configuration; availability is not a live API check.
 

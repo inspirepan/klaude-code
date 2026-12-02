@@ -35,7 +35,7 @@ The model settings accept a selector or an ordered list of selectors:
 ```yaml
 main_model:
   - sonnet
-  - gpt-6.1-sol
+  - gpt-6.2-sol
 
 fast_model: haiku
 compact_model: gemini-flash

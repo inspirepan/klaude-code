@@ -259,22 +259,23 @@ provider_list:
   api_key: ${OPENAI_API_KEY}
   model_list:
 
-  - &gpt6astra
-    model_name: gpt-6-astra
+  # Use short-context pricing and compact before 272K input tokens.
+  - &gpt62astra
+    model_name: gpt-6.2-astra
     model_alias: [ gpt-6, astra ]
-    model_id: gpt-6-astra
+    model_id: gpt-6.2-astra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
-    cost: { input: 10, output: 50, cache_read: 1, cache_write: 12.5 }
+    cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
 
-  - &gpt6astra_fast
-    model_name: gpt-6-astra:fast
+  - &gpt62astra_fast
+    model_name: gpt-6.2-astra:fast
     model_alias: [ gpt-6:fast, astra:fast ]
-    model_id: gpt-6-astra
+    model_id: gpt-6.2-astra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -282,19 +283,19 @@ provider_list:
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
-    cost: { input: 20, output: 100, cache_read: 2, cache_write: 25 }
+    cost: { input: 16, output: 80, cache_read: 0.8, cache_write: 20 }
 
-  - &gpt6astra_max
-    model_name: gpt-6-astra:max
+  - &gpt62astra_max
+    model_name: gpt-6.2-astra:max
     model_alias: [ gpt-6:max, astra:max ]
-    model_id: gpt-6-astra
+    model_id: gpt-6.2-astra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
     thinking:
       reasoning_effort: max
       reasoning_summary: concise
-    cost: { input: 10, output: 50, cache_read: 1, cache_write: 12.5 }
+    cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
 
   - &gpt55
     model_name: gpt-5.5
@@ -307,9 +308,9 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 5, output: 30, cache_read: 0.5 }
 
-  - &gpt61sol
-    model_name: gpt-6.1-sol
-    model_id: gpt-6.1-sol
+  - &gpt62sol
+    model_name: gpt-6.2-sol
+    model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -318,9 +319,9 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - &gpt61sol_fast
-    model_name: gpt-6.1-sol:fast
-    model_id: gpt-6.1-sol
+  - &gpt62sol_fast
+    model_name: gpt-6.2-sol:fast
+    model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -330,9 +331,9 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
-  - &gpt61sol_max
-    model_name: gpt-6.1-sol:max
-    model_id: gpt-6.1-sol
+  - &gpt62sol_max
+    model_name: gpt-6.2-sol:max
+    model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -341,9 +342,9 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - &gpt61sol_pro_max
-    model_name: gpt-6.1-sol:pro:max
-    model_id: gpt-6.1-sol
+  - &gpt62sol_pro_max
+    model_name: gpt-6.2-sol:pro:max
+    model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -418,9 +419,11 @@ provider_list:
   azure_api_version: v1
   model_list:
 
-  - *gpt61sol
-  - *gpt61sol_max
-  - *gpt61sol_pro_max
+  - *gpt62astra
+  - *gpt62astra_max
+  - *gpt62sol
+  - *gpt62sol_max
+  - *gpt62sol_pro_max
   - *gpt61terra
   - *gpt6luna
   - *gpt6luna_max
@@ -736,13 +739,13 @@ provider_list:
   protocol: chatgpt_oauth
   model_list:
 
-  - *gpt6astra
-  - *gpt6astra_fast
-  - *gpt6astra_max
-  - *gpt61sol
-  - *gpt61sol_fast
-  - *gpt61sol_max
-  - *gpt61sol_pro_max
+  - *gpt62astra
+  - *gpt62astra_fast
+  - *gpt62astra_max
+  - *gpt62sol
+  - *gpt62sol_fast
+  - *gpt62sol_max
+  - *gpt62sol_pro_max
   - *gpt61terra
   - *gpt61terra_fast
   - *gpt6luna
@@ -775,8 +778,30 @@ provider_list:
   api_key: ${OPENROUTER_API_KEY}
   model_list:
 
-  - model_name: gpt-6.1-sol
-    model_id: openai/gpt-6.1-sol
+  - model_name: gpt-6.2-astra
+    model_alias: [ gpt-6, astra ]
+    model_id: openai/gpt-6.2-astra
+    max_tokens: 128000
+    context_limit: 400000
+    verbosity: low
+    thinking:
+      reasoning_effort: medium
+      reasoning_summary: concise
+    cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
+
+  - model_name: gpt-6.2-astra:max
+    model_alias: [ gpt-6:max, astra:max ]
+    model_id: openai/gpt-6.2-astra
+    max_tokens: 128000
+    context_limit: 400000
+    verbosity: low
+    thinking:
+      reasoning_effort: max
+      reasoning_summary: concise
+    cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
+
+  - model_name: gpt-6.2-sol
+    model_id: openai/gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -785,8 +810,8 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - model_name: gpt-6.1-sol:max
-    model_id: openai/gpt-6.1-sol
+  - model_name: gpt-6.2-sol:max
+    model_id: openai/gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -795,14 +820,13 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - model_name: gpt-6.1-sol:pro:max
-    model_id: openai/gpt-6.1-sol
+  - model_name: gpt-6.2-sol:pro:max
+    model_id: openai/gpt-6.2-sol-pro
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
     thinking:
       reasoning_effort: max
-      reasoning_mode: pro
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
@@ -1065,10 +1089,10 @@ sub_agent_models:
   - gemini-flash:low
   - haiku
   code-reviewer:
-  - gpt-6.1-sol:max
+  - gpt-6.2-sol:max
   - opus
   code-maintenance-reviewer:
-  - gpt-6.1-sol:max
+  - gpt-6.2-sol:max
   - opus
 
 fast_model:

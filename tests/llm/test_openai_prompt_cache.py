@@ -13,6 +13,12 @@ def test_prompt_cache_payload_uses_ttl_for_gpt6() -> None:
         assert build_prompt_cache_payload(model_id, None) == {"prompt_cache_options": {"ttl": "30m"}}
 
 
+def test_responses_payload_uses_ttl_for_gpt62() -> None:
+    for model_id in ("gpt-6.2-astra", "gpt-6.2-sol"):
+        param = llm_param.LLMCallParameter(input=[], model_id=model_id)
+        assert build_responses_payload(param)["prompt_cache_options"] == {"ttl": "30m"}
+
+
 def test_prompt_cache_payload_uses_retention_for_older_gpt() -> None:
     assert build_prompt_cache_payload("gpt-5.5", None) == {"prompt_cache_retention": "24h"}
 
