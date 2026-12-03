@@ -15,8 +15,11 @@ from typing import Any
 import pytest
 
 import klaude_code.tool.shell.task_manager as shell_task_manager_module
+from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.protocol import tools
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
 from klaude_code.tool.core.context import TodoContext, ToolContext
+from klaude_code.tool.core.runner import ToolCallRequest, run_tool
 from klaude_code.tool.shell.bash_tool import BashTool
 from klaude_code.tool.shell.manage_shell_tool import ManageShellTool
 from klaude_code.tool.shell.task_manager import ShellTaskManager
@@ -70,6 +73,81 @@ def test_handoff_keeps_pid_and_executes_once(tmp_path: Path, isolated_home: Path
             assert (tmp_path / "calls").read_text() == "once\n"
         finally:
             await manager.aclose()
+
+    asyncio.run(run())
+
+
+def test_background_bash_receipt_includes_log_and_bounded_tail(tmp_path: Path) -> None:
+    async def run() -> None:
+        manager: ShellTaskManager
+
+        async def wait_for_output(_: str, tasks: list[ShellTaskSnapshot]) -> None:
+            if not tasks or tasks[0].status != "running":
+                return
+            await manager.wait_task("test", tasks[0].task_id, wait_ms=3000)
+
+        manager = ShellTaskManager(on_update=wait_for_output)
+        command = (
+            "echo INITIAL-LINE; for ((i=0; i<800; i++)); do echo long-output-line; done; "
+            "echo FINAL-LINE; : " + "x" * 512
+        )
+        try:
+            result = await BashTool.call_with_args(
+                BashTool.BashArguments(command=command, run_in_background=True),
+                _context(tmp_path, manager),
+            )
+            (task,) = await manager.list_tasks("test")
+            assert result.status == "success"
+            receipt, summary, log, hint, *preview = result.output_text.splitlines()
+            assert task.task_id in receipt and task.status in receipt
+            assert summary.startswith("Command: echo INITIAL-LINE") and len(summary) <= 129
+            assert log == f"Log: {task.output_path}"
+            assert tools.MANAGE_SHELL in hint
+            assert preview[0] == "Output tail:" and preview[-1] == "FINAL-LINE"
+            assert len(preview) <= 7 and len("\n".join(preview)) < 540
+            assert Path(task.output_path).read_text().startswith("INITIAL-LINE\n")
+        finally:
+            await manager.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["unmanaged", "hard-link", "copy"])
+def test_long_foreground_bash_output_survives_log_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    if mode == "copy":
+
+        def unsupported(*args: object) -> None:
+            raise OSError("Hard links unsupported")
+
+        monkeypatch.setattr(os, "link", unsupported)
+
+    async def run() -> None:
+        manager = ShellTaskManager(max_completed_per_session=1) if mode != "unmanaged" else None
+        session_dir = ProjectPaths(project_key_from_path(tmp_path)).session_dir("test")
+        call = ToolCallRequest(
+            None,
+            "bash-long",
+            tools.BASH,
+            json.dumps({"command": "printf '%45000s' x"}),
+        )
+        try:
+            result = await run_tool(call, {tools.BASH: BashTool}, _context(tmp_path, manager))
+            assert result.status == "success"
+            assert len(result.output_text) < 25_000
+            (log_path,) = (session_dir / "tool_outputs").glob("*.log")
+            if manager is not None:
+                (shell_log,) = (session_dir / "shell_tasks").glob("*.log")
+                assert log_path.samefile(shell_log) is (mode == "hard-link")
+                next_task = await _start(manager, tmp_path, "echo rotate")
+                await manager.wait_task("test", next_task.task_id, wait_ms=3000)
+                assert not shell_log.exists()
+            assert log_path.read_text() == " " * 44_999 + "x"
+            assert f"Full output saved to: {log_path} </system-reminder>" in result.output_text
+        finally:
+            if manager is not None:
+                await manager.aclose()
 
     asyncio.run(run())
 

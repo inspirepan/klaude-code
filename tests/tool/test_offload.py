@@ -2,12 +2,22 @@
 """Tests for tool output offload module."""
 
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from klaude_code.agent.context_hygiene import (
+    ContextHygieneState,
+    apply_context_hygiene,
+    prune_old_offloaded_tool_results,
+)
+from klaude_code.const import ProjectPaths, project_key_from_path
 from klaude_code.protocol import message, tools
+from klaude_code.session import Session
+from klaude_code.tool.core.context import TodoContext, ToolContext
 from klaude_code.tool.core.offload import (
     HeadTailOffloadStrategy,
     OffloadPolicy,
@@ -179,6 +189,81 @@ class TestOffloadResult:
         assert result.offloaded_path == "/tmp/file.txt"
         assert result.original_length == 1000
         assert result.truncated_chars == 500
+
+
+def _session_context(work_dir: Path) -> ToolContext:
+    return ToolContext(
+        session_id="session",
+        work_dir=work_dir,
+        file_tracker={},
+        todo_context=TodoContext(lambda: [], lambda _: None),
+    )
+
+
+def test_session_offload_persists_unique_full_outputs_and_accepts_pruning(tmp_path: Path, isolated_home: Path) -> None:
+    context = _session_context(tmp_path)
+    strategy = HeadTailOffloadStrategy(offload_dir=str(tmp_path / "fallback"))
+    call = message.ToolCallPart(call_id="long-output", tool_name=tools.BASH, arguments_json="{}")
+    output = "head" + "x" * 45_000 + "tail"
+    first = strategy.process(output, call, context=context)
+    second = strategy.process(output, call, context=context)
+
+    assert first.offloaded_path and second.offloaded_path
+    session_dir = ProjectPaths(project_key_from_path(tmp_path)).session_dir(context.session_id)
+    assert session_dir.is_relative_to(isolated_home)
+    assert Path(first.offloaded_path).parent == Path(second.offloaded_path).parent == session_dir / "tool_outputs"
+    assert first.offloaded_path != second.offloaded_path
+    assert Path(first.offloaded_path).read_text() == Path(second.offloaded_path).read_text() == output
+    assert not (tmp_path / "fallback").exists()
+
+    session = Session(work_dir=tmp_path, id=context.session_id)
+    for index, text in enumerate([first.output, "recent", "latest"]):
+        batch_call = call.model_copy(update={"call_id": str(index)})
+        session.conversation_history.extend(
+            [
+                message.AssistantMessage(parts=[batch_call]),
+                message.ToolResultMessage(
+                    call_id=batch_call.call_id, tool_name=tools.BASH, status="success", output_text=text
+                ),
+            ]
+        )
+    state = ContextHygieneState()
+    assert prune_old_offloaded_tool_results(session, state=state) > 16_000
+    projected = apply_context_hygiene(session, state=state)
+    assert [item.output_text for item in projected if isinstance(item, message.ToolResultMessage)] == [
+        f"[Full tool output saved to: {first.offloaded_path}]",
+        "recent",
+        "latest",
+    ]
+
+
+@pytest.mark.parametrize("session_id", ["session", ""])
+@pytest.mark.parametrize("fallback_fails", [False, True])
+def test_offload_falls_back_when_session_is_missing_or_unwritable(
+    tmp_path: Path, session_id: str, fallback_fails: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = replace(_session_context(tmp_path), session_id=session_id)
+    fallback = tmp_path / "fallback"
+    write_text = Path.write_text
+
+    def write(path: Path, data: str, **kwargs: str) -> int:
+        if path.parent.name == "tool_outputs" or fallback_fails:
+            raise PermissionError(path)
+        return write_text(path, data, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+    strategy = HeadTailOffloadStrategy(max_length=100, head_chars=20, tail_chars=20, offload_dir=str(fallback))
+    output = "HEAD" + "x" * 200 + "TAIL"
+    result = strategy.process(output, context=context)
+
+    assert result.was_truncated and "HEAD" in result.output and "TAIL" in result.output
+    if fallback_fails:
+        assert result.offloaded_path is None
+        assert "Full output saved to:" not in result.output
+    else:
+        assert result.offloaded_path
+        assert Path(result.offloaded_path).parent == fallback
+        assert Path(result.offloaded_path).read_text() == output
 
 
 # ============================================================================

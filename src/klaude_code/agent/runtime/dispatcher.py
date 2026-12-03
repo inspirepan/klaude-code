@@ -80,6 +80,9 @@ class OperationDispatcher:
             pin_owner=lambda owner, task_id, active: ports.ensure_session_actor(owner).set_lifecycle_pin(
                 task_id, active
             ),
+            hold_child_admission=lambda session_id, operation_id: ports.ensure_session_actor(
+                session_id
+            ).reserve_root_admission(operation_id),
         )
 
         resolved_profile_provider = model_profile_provider or DefaultModelProfileProvider()
@@ -400,6 +403,7 @@ class OperationDispatcher:
         # A stop must never target a later explicit resume of the same session.
         actor = self._ports.get_session_actor(ref.session_id)
         if actor is None:
+            await self.task_manager.stop_shell_tasks(ref.session_id, operation_id=ref.operation_id)
             return
         agent = actor.get_agent()
         if agent is None or agent.session.parent_session_id != ref.owner_session_id:
@@ -409,19 +413,22 @@ class OperationDispatcher:
         while True:
             root = actor.snapshot().active_root_task
             if root is not None:
-                if root.operation_id != ref.operation_id:
+                if root.operation_id == ref.operation_id:
+                    with actor.block_task_admission():
+                        await self.handle_interrupt(
+                            op.InterruptOperation(
+                                session_id=ref.session_id,
+                                expected_operation_id=ref.operation_id,
+                            )
+                        )
+                        await self.task_manager.stop_shell_tasks(ref.session_id, operation_id=ref.operation_id)
                     return
-                await self.handle_interrupt(
-                    op.InterruptOperation(
-                        session_id=ref.session_id,
-                        expected_operation_id=ref.operation_id,
-                    )
-                )
-                return
+                break
             # The collector remains authoritative about operation completion.
             if self._ports.get_session_actor_for_operation(ref.operation_id) is None:
-                return
+                break
             await asyncio.sleep(0.001)
+        await self.task_manager.stop_shell_tasks(ref.session_id, operation_id=ref.operation_id)
 
     async def handle_stop_sub_agents(self, operation: op.StopSubAgentsOperation) -> None:
         actor = self._ports.get_session_actor(operation.session_id)

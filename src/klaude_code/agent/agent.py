@@ -8,11 +8,10 @@ from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.agent.user_input import freeze_user_input_for_history
-from klaude_code.const import TOOL_OUTPUT_MAX_LENGTH
 from klaude_code.llm import LLMClientABC
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events, message, user_interaction
-from klaude_code.protocol.background_task import TaskRequest, format_task_response
+from klaude_code.protocol.background_task import format_task_response
 from klaude_code.protocol.message import QueuedUserInput, UserInputPayload
 from klaude_code.protocol.models import TaskMetadata
 from klaude_code.protocol.peer import validate_external_message_id
@@ -20,10 +19,6 @@ from klaude_code.session import Session
 from klaude_code.tool import build_todo_context, get_registry
 from klaude_code.tool.core.context import PeerControlPort, RunSubtask
 from klaude_code.tool.shell.task_manager import ShellTaskManager
-
-# Bytes of a finished task's report injected inline; the text wrapper stays under
-# TOOL_OUTPUT_MAX_LENGTH, and longer reports continue through ManageTasks output.
-TASK_REPORT_INLINE_BYTES = 24 * 1024
 
 
 class Agent:
@@ -255,41 +250,48 @@ class Agent:
         if retries:
             self.session.append_history(retries, deduplicate_user_inputs=True)
         await manager.settle_agent_results(self.session)
-        receipts = {
-            item.task_delivery_id
-            for item in self.session.conversation_history
-            if isinstance(item, message.ToolResultMessage) and item.task_delivery_id is not None
-        }
+        receipts: set[str] = set()
+        read_ranges: dict[str, list[tuple[int, int]]] = {}
+        for item in self.session.conversation_history:
+            if isinstance(item, message.ToolResultMessage):
+                if item.task_delivery_id is not None:
+                    receipts.add(item.task_delivery_id)
+                if item.task_result_page is not None:
+                    page = item.task_result_page
+                    read_ranges.setdefault(page.delivery_id, []).append((page.start, page.end))
         existing = {
             item.id: item for item in self.session.conversation_history if isinstance(item, message.UserMessage)
         }
-        if receipts:
+        if receipts or read_ranges:
             await asyncio.shield(self.session.wait_for_flush())
             for receipt in receipts:
                 await manager.acknowledge(self.session.id, receipt)
+            for receipt, ranges in read_ranges.items():
+                if receipt not in receipts and await manager.acknowledge(
+                    self.session.id, receipt, result_read=False, read_ranges=ranges
+                ):
+                    receipts.add(receipt)
         for task in pending:
             previous = existing.get(task.delivery_id)
             if previous is not None and previous.source != "task_completion" and task.delivery_id not in receipts:
                 raise ValueError(f"Task delivery ID {task.delivery_id!r} already belongs to a different source")
-            if task.delivery_id in receipts or previous is not None:
-                await asyncio.shield(self.session.wait_for_flush())
-                await manager.acknowledge(self.session.id, task.delivery_id)
+            if task.delivery_id in receipts:
                 continue
-            response = await manager.manage(
-                self.session.id,
-                self.session.work_dir,
-                TaskRequest(
-                    action="output",
-                    task_id=task.ref.task_id,
-                    limit=TASK_REPORT_INLINE_BYTES,
-                ),
-            )
+            if previous is not None:
+                await asyncio.shield(self.session.wait_for_flush())
+                await manager.acknowledge(
+                    self.session.id,
+                    task.delivery_id,
+                    notification_delivered=True,
+                    result_read=previous.task_response is not None
+                    and previous.task_response.delivery_id == task.delivery_id,
+                )
+                continue
+            response = await manager.completion_receipt(self.session.id, self.session.work_dir, task.ref.task_id)
             if response.delivery_id is None and not response.truncated:
                 # Not a readable final result (still running, or output gone).
                 continue
-            text = format_task_response(response, completion_report=True)
-            if len(text) > TOOL_OUTPUT_MAX_LENGTH:
-                continue
+            text = format_task_response(response, completion_report=True, compact=True)
             item = message.UserMessage(
                 id=task.delivery_id,
                 source="task_completion",
@@ -298,7 +300,12 @@ class Agent:
             )
             self.session.append_history([item], deduplicate_user_inputs=True)
             await asyncio.shield(self.session.wait_for_flush())
-            await manager.acknowledge(self.session.id, task.delivery_id)
+            await manager.acknowledge(
+                self.session.id,
+                task.delivery_id,
+                notification_delivered=True,
+                result_read=response.delivery_id is not None,
+            )
             yield events.UserMessageEvent(
                 session_id=self.session.id, content=text, source="task_completion", task_response=response
             )

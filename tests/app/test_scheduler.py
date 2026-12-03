@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,6 +21,7 @@ from klaude_code.app.session_index import SessionSummary
 from klaude_code.app.session_index import SessionTargetError as HTTPException
 from klaude_code.app.session_index import resolve_session_target as _resolve_target
 from klaude_code.protocol import events, message, op
+from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference
 from klaude_code.protocol.message import QueuedUserInput, UserInputPayload
 from klaude_code.session.session import Session
 from klaude_code.session.store_registry import get_store_for_path
@@ -27,6 +29,87 @@ from klaude_code.session.store_registry import get_store_for_path
 
 def _empty_task_manager() -> SimpleNamespace:
     return SimpleNamespace(session_tasks_snapshot=lambda _owner: [], has_restored_results=lambda _owner: False)
+
+
+@pytest.mark.parametrize("mode", ["coalesce", "user-preempts", "busy-peer-retry"])
+def test_idle_background_completion_wake(tmp_path: Path, mode: str) -> None:
+    async def test() -> None:
+        session = Session.create(work_dir=tmp_path)
+        pending: list[BackgroundTaskSnapshot] = []
+        submitted: list[op.Operation] = []
+        admitted_results: list[str] = []
+        started = asyncio.Event()
+        agent = SimpleNamespace(session=session, peek_next_steering=lambda: None, signal_task_result=lambda: None)
+        actor = SimpleNamespace(get_agent=lambda: agent, snapshot=lambda: SimpleNamespace(is_idle=True))
+
+        async def submit(operation: op.Operation) -> str:
+            submitted.append(operation)
+            admitted_results.extend(task.ref.task_id for task in pending)
+            started.set()
+            return operation.id
+
+        facade = SimpleNamespace(
+            session_registry=SimpleNamespace(get_session_actor=lambda _: actor),
+            task_manager=SimpleNamespace(
+                pending_results=AsyncMock(side_effect=lambda *_: list(pending)),
+                session_tasks_snapshot=lambda _: pending,
+                has_restored_results=lambda _: False,
+            ),
+            emit_event=AsyncMock(),
+            submit=submit,
+        )
+        scheduler = HeadlessRuntime(cast(Any, facade), task_result_coalesce_seconds=0.03)
+
+        def complete(task_id: str) -> None:
+            pending.append(
+                BackgroundTaskSnapshot(
+                    ref=TaskReference(kind="agent", owner_session_id=session.id, task_id=task_id, run_id=task_id),
+                    status="completed",
+                    started_at=0,
+                    delivery_id=f"task-result:{task_id}",
+                )
+            )
+            scheduler._on_background_tasks_updated(
+                events.BackgroundTasksUpdatedEvent(session_id=session.id, tasks=pending)
+            )
+
+        try:
+            if mode == "busy-peer-retry":
+                lock = scheduler._scheduling_locks.setdefault(session.id, asyncio.Lock())
+                async with lock:
+                    complete("first")
+                    # Let the deadline fire and the wake either wait for the lock or finish.
+                    timer = scheduler._task_result_timers[session.id]
+                    timer.cancel()
+                    scheduler._task_result_deadline(session.id)
+                    await asyncio.sleep(0)
+                    assert submitted == []
+                await asyncio.wait_for(started.wait(), 1)
+                assert isinstance(submitted[0], op.ContinueAgentOperation)
+                assert admitted_results == ["first"]
+                return
+            complete("first")
+            timer = scheduler._task_result_timers[session.id]
+            await asyncio.sleep(0)
+            complete("second")
+            assert scheduler._task_result_timers[session.id] is timer
+            assert scheduler.has_scheduled_work() and submitted == []
+            if mode == "user-preempts":
+                assert (
+                    await scheduler.send(
+                        session_id=session.id, prompt=UserInputPayload(text="user input"), work_dir=tmp_path
+                    )
+                    == "started"
+                )
+                assert timer.cancelled() and isinstance(submitted[0], op.RunAgentOperation)
+            else:
+                await asyncio.wait_for(started.wait(), 1)
+                assert isinstance(submitted[0], op.ContinueAgentOperation)
+            assert len(submitted) == 1 and admitted_results == ["first", "second"]
+        finally:
+            await scheduler.aclose()
+
+    asyncio.run(test())
 
 
 def _summary(session_id: str, *, name: str | None = None, archived: bool = False) -> SessionSummary:

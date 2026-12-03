@@ -25,6 +25,7 @@ _ACTIVE = {"running", "stopping"}
 class _Task:
     snapshot: ShellTaskSnapshot
     directory: Path
+    operation_id: str | None = None
     process: asyncio.subprocess.Process | None = None
     monitor: asyncio.Task[None] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -186,6 +187,7 @@ class ShellTaskManager:
         env: dict[str, str],
         background: bool = False,
         on_success: Callable[[], None] | None = None,
+        operation_id: str | None = None,
     ) -> ShellTaskSnapshot:
         async with self._start_lock:
             if self._closed:
@@ -209,7 +211,7 @@ class ShellTaskManager:
                 started_at=time.time(),
                 output_path=str(directory / f"{task_id}.log"),
             )
-            task = _Task(snapshot, directory, on_success=on_success)
+            task = _Task(snapshot, directory, operation_id=operation_id, on_success=on_success)
             for suffix in ("log", "stdout", "stderr"):
                 (directory / f"{task_id}.{suffix}").touch()
             spawn = asyncio.create_task(
@@ -530,12 +532,14 @@ class ShellTaskManager:
         await task.done.wait()
         return self._snapshot(task)
 
-    async def stop_session(self, session_id: str) -> None:
+    async def stop_session(self, session_id: str, *, operation_id: str | None = None) -> None:
         await asyncio.gather(
             *(
                 self.stop_task(session_id, t.snapshot.task_id)
                 for t in list(self._tasks.values())
-                if t.snapshot.session_id == session_id and not t.done.is_set()
+                if t.snapshot.session_id == session_id
+                and (operation_id is None or t.operation_id == operation_id)
+                and not t.done.is_set()
             )
         )
 

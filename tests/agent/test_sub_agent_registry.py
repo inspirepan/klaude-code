@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ from klaude_code.control.event_bus import EventBus, EventSubscription
 from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.protocol import events, llm_param, message, op, tools, user_interaction
-from klaude_code.protocol.background_task import TaskRequest
+from klaude_code.protocol.background_task import TaskRequest, format_task_response
 from klaude_code.protocol.models import SessionIdUIExtra, SubAgentState, TaskMetadataItem, Usage
 from klaude_code.protocol.sub_agent import SubAgentResult, is_sub_agent_tool
 from klaude_code.session.session import Session
@@ -35,6 +37,7 @@ from klaude_code.tool.agent_tool import AgentTool
 from klaude_code.tool.core.abc import ToolConcurrencyPolicy, ToolMetadata
 from klaude_code.tool.core.context import TodoContext, ToolContext
 from klaude_code.tool.core.runner import ToolCallRequest, ToolExecutionResult, ToolExecutor
+from klaude_code.tool.manage_tasks_tool import ManageTasksTool
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.machine import DisplayStateMachine
 from klaude_code.tui.renderer import TUICommandRenderer
@@ -307,6 +310,263 @@ async def _run_background_sub_agent(
     )
 
 
+@pytest.mark.parametrize(
+    "mode", ["clean", "dirty", "ignored", "commit", "stopped", "non-git", "failed-hook", "teardown"]
+)
+def test_isolated_sub_agent_uses_and_finalizes_detached_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    def git(directory: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(directory), "-c", "user.name=Klaude", "-c", "user.email=test@example.com", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    root = tmp_path / "repo"
+    work_dir = root / "nested"
+    work_dir.mkdir(parents=True)
+    base = ""
+    if mode != "non-git":
+        git(root, "init", "--quiet")
+        (work_dir / "tracked.txt").write_text("tracked at HEAD")
+        (root / ".gitignore").write_text("build/\n")
+        git(root, "add", ".")
+        base = git(root, "commit-tree", git(root, "write-tree"), "-m", "base")
+        git(root, "update-ref", "HEAD", base)
+        (work_dir / "tracked.txt").write_text("uncommitted parent edit")
+        if mode == "failed-hook":
+            hooks = tmp_path / "hooks"
+            hooks.mkdir()
+            hook = hooks / "post-checkout"
+            hook.write_text("#!/bin/sh\nexit 1\n")
+            hook.chmod(0o755)
+            git(root, "config", "core.hooksPath", str(hooks))
+
+    async def test() -> None:
+        replies: list[list[message.LLMStreamItem]] = []
+        if mode in {"dirty", "ignored", "commit", "stopped", "teardown"}:
+            command = (
+                "mkdir build && printf child > build/child.txt" if mode == "ignored" else "printf child > child.txt"
+            )
+            if mode == "commit":
+                command += (
+                    " && git add child.txt && new=$(git -c user.name=Klaude -c user.email=test@example.com"
+                    ' commit-tree "$(git write-tree)" -p HEAD -m child) && git update-ref HEAD "$new"'
+                )
+            replies.append(
+                [
+                    message.AssistantMessage(
+                        parts=[
+                            message.ToolCallPart(
+                                call_id="child-edit",
+                                tool_name=tools.BASH,
+                                arguments_json=json.dumps({"command": command}),
+                            )
+                        ],
+                        stop_reason="tool_use",
+                    )
+                ]
+            )
+        replies.append([message.AssistantMessage(parts=[message.TextPart(text="done")], stop_reason="stop")])
+        if mode == "teardown":
+            replies.append([message.AssistantMessage(parts=[message.TextPart(text="resumed")], stop_reason="stop")])
+        child_waiting = asyncio.Event()
+
+        class ChildClient(_ScriptedClient):
+            async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
+                if mode == "stopped" and self.call_count == 1:
+                    return _BlockingFakeStream("child", "done", child_waiting, asyncio.Event())
+                return await super().call(param)
+
+        client = ChildClient("main-model", replies)
+        config = Config(main_model="main-model", provider_list=[])
+        _, facade, launcher = _make_facade_launcher(monkeypatch, template_client=client, config=config)
+        session = Session(work_dir=work_dir)
+        parent = Agent(
+            session,
+            AgentProfile(llm_client=client, system_prompt=None, tools=[], attachments=[]),
+            task_manager=facade.task_manager,
+        )
+        state = SubAgentState(
+            sub_agent_type="general-purpose",
+            sub_agent_desc="worktree test",
+            sub_agent_prompt="do the task",
+            isolation="worktree",
+        )
+        cleaning, release_cleanup = asyncio.Event(), asyncio.Event()
+        if mode == "teardown":
+            stop_shell = facade.task_manager.stop_shell_tasks
+
+            async def hold_cleanup(*args: Any, **kwargs: Any) -> None:
+                cleaning.set()
+                await release_cleanup.wait()
+                await stop_shell(*args, **kwargs)
+
+            monkeypatch.setattr(facade.task_manager, "stop_shell_tasks", hold_cleanup)
+        try:
+            if mode == "non-git":
+                with pytest.raises(ValueError, match="requires a Git repository"):
+                    await launcher.start_sub_agent(parent, state)
+                assert client.call_count == 0
+                return
+            if mode == "failed-hook":
+                with pytest.raises(ValueError, match="git worktree failed"):
+                    await launcher.start_sub_agent(parent, state)
+                assert client.call_count == 0
+                assert git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
+                assert not list((Path.home() / ".klaude" / "worktrees" / session.id).iterdir())
+                return
+            task = await launcher.start_sub_agent(parent, state)
+            if mode == "teardown":
+                await asyncio.wait_for(cleaning.wait(), 3)
+                assert task.ref.session_id is not None
+                resume = op.RunAgentOperation(
+                    session_id=task.ref.session_id, input=message.UserInputPayload(text="resume during cleanup")
+                )
+                await facade.submit(resume)
+                assert await asyncio.wait_for(facade.wait_for(resume.id), 3) == "rejected"
+                release_cleanup.set()
+            if mode == "stopped":
+                await asyncio.wait_for(child_waiting.wait(), 3)
+                await asyncio.wait_for(facade.task_manager.stop_task(session.id, task.ref.task_id), 3)
+            receipt = await facade.task_manager.manage(
+                session.id, work_dir, TaskRequest(action="wait", task_id=task.ref.task_id)
+            )
+            snapshot = receipt.tasks[0]
+            assert snapshot.status == ("stopped" if mode == "stopped" else "completed")
+            assert snapshot.result is not None
+            spawn = next(item for item in session.conversation_history if isinstance(item, message.SpawnSubAgentEntry))
+            assert spawn.work_dir is not None
+            child_dir = Path(spawn.work_dir)
+            child_root = child_dir.parent
+            assert child_dir.name == "nested" and not child_root.is_relative_to(root)
+            assert not (work_dir / "child.txt").exists()
+            assert (work_dir / "tracked.txt").read_text() == "uncommitted parent edit"
+            if mode == "clean":
+                assert snapshot.result.worktree is None and not child_root.exists()
+                assert str(child_root) not in git(root, "worktree", "list", "--porcelain")
+            else:
+                metadata = snapshot.result.worktree
+                assert metadata is not None and metadata.cleanup_error is None
+                assert metadata.worktree_path == str(child_root) and metadata.base_commit == base
+                assert "detached" in git(root, "worktree", "list", "--porcelain")
+                artifact = "build/child.txt" if mode == "ignored" else "child.txt"
+                assert (child_dir / artifact).read_text() == "child"
+                assert (child_dir / "tracked.txt").read_text() == "tracked at HEAD"
+                if mode in {"dirty", "stopped", "teardown"}:
+                    assert metadata.git_status == "?? nested/child.txt"
+                    assert git(child_root, "rev-parse", "HEAD") == base
+                elif mode == "ignored":
+                    assert metadata.git_status == "!! nested/build/"
+                    assert git(child_root, "rev-parse", "HEAD") == base
+                else:
+                    assert metadata.git_status == ""
+                    assert git(child_root, "rev-parse", "HEAD^") == base
+                automatic = [
+                    item async for item in parent.inject_pending_inputs() if isinstance(item, events.UserMessageEvent)
+                ]
+                assert len(automatic) == (0 if mode == "stopped" else 1)
+                for text in (format_task_response(receipt), *(event.content for event in automatic)):
+                    assert f"worktree_path: {child_root}" in text and f"base_commit: {base}" in text
+                    assert "git_status:" in text
+            if mode == "teardown":
+                assert task.ref.session_id is not None
+                resume = op.RunAgentOperation(
+                    session_id=task.ref.session_id, input=message.UserInputPayload(text="resume after cleanup")
+                )
+                await facade.submit(resume)
+                assert await asyncio.wait_for(facade.wait_for(resume.id), 3) == "completed"
+                actor = facade.session_registry.get_session_actor(task.ref.session_id)
+                child = actor.get_agent() if actor is not None else None
+                assert child is not None and any(
+                    isinstance(item, message.AssistantMessage) and message.join_text_parts(item.parts) == "resumed"
+                    for item in child.session.conversation_history
+                )
+        finally:
+            release_cleanup.set()
+            await facade.stop()
+
+    asyncio.run(test())
+
+
+def test_stop_child_bash_after_root_exits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test() -> None:
+        client = _ScriptedClient(
+            "main-model",
+            [
+                [
+                    message.AssistantMessage(
+                        parts=[
+                            message.ToolCallPart(
+                                call_id="background-bash",
+                                tool_name=tools.BASH,
+                                arguments_json=json.dumps({"command": "sleep 60", "run_in_background": True}),
+                            )
+                        ],
+                        stop_reason="tool_use",
+                    )
+                ],
+                [message.AssistantMessage(parts=[message.TextPart(text="done")], stop_reason="stop")],
+            ],
+        )
+        _, facade, launcher = _make_facade_launcher(
+            monkeypatch, template_client=client, config=Config(main_model="main-model", provider_list=[])
+        )
+        session = Session(work_dir=tmp_path)
+        parent = Agent(session, AgentProfile(llm_client=client, system_prompt=None, tools=[], attachments=[]))
+        flushing, release_flush = asyncio.Event(), asyncio.Event()
+        wait_for_flush = Session.wait_for_flush
+
+        async def hold_child_flush(child: Session) -> None:
+            current = asyncio.current_task()
+            if (
+                child.parent_session_id == session.id
+                and current is not None
+                and current.get_name().startswith("agent-collector:")
+            ):
+                flushing.set()
+                await release_flush.wait()
+            await wait_for_flush(child)
+
+        monkeypatch.setattr(Session, "wait_for_flush", hold_child_flush)
+        stop: asyncio.Task[None] | None = None
+        try:
+            task = await launcher.start_sub_agent(
+                parent,
+                SubAgentState(sub_agent_type="general-purpose", sub_agent_desc="Bash", sub_agent_prompt="start Bash"),
+            )
+            await asyncio.wait_for(flushing.wait(), 3)
+            assert task.ref.session_id is not None
+            actor = facade.session_registry.get_session_actor(task.ref.session_id)
+            assert actor is not None and actor.snapshot().active_root_task is None
+            shell = facade.task_manager.shell
+            assert shell is not None
+            (owned,) = await shell.list_tasks(task.ref.session_id)
+            assert owned.status == "running"
+            unrelated = await shell.start(
+                session_id=task.ref.session_id,
+                work_dir=tmp_path,
+                command="sleep 60",
+                description="unrelated Bash",
+                timeout_ms=None,
+                env=os.environ.copy(),
+                background=True,
+                operation_id="later-operation",
+            )
+            stop = asyncio.create_task(facade.task_manager.stop_task(session.id, task.ref.task_id))
+            assert (await shell.wait_task(task.ref.session_id, owned.task_id, wait_ms=1500)).status == "stopped"
+            assert (await shell.wait_task(task.ref.session_id, unrelated.task_id, wait_ms=0)).status == "running"
+        finally:
+            release_flush.set()
+            if stop is not None:
+                await stop
+            await facade.stop()
+
+    asyncio.run(test())
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_collector_pins_owner_across_close_reconfigure_and_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
@@ -520,8 +780,9 @@ def test_session_switch_keeps_manage_tasks_available(
     asyncio.run(test())
 
 
+@pytest.mark.parametrize("single", [False, True], ids=["all-children", "one-task"])
 def test_default_async_parent_interrupt_and_stop_owned_children(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, single: bool
 ) -> None:
     async def test() -> None:
         parent_waiting, parent_release = asyncio.Event(), asyncio.Event()
@@ -666,7 +927,8 @@ def test_default_async_parent_interrupt_and_stop_owned_children(
             assert len(waits) == 1 and "interrupted-wait; still-running" in waits[0].output_text
             assert all(task.status == "running" for task in await facade.task_manager.list_tasks(session.id, tmp_path))
             child_id = tasks[0].ref.session_id
-            assert child_id is not None
+            child_operation_id = tasks[0].ref.operation_id
+            assert child_id is not None and child_operation_id is not None
             interaction = asyncio.create_task(
                 facade._operation_dispatcher.request_user_interaction(
                     PendingUserInteractionRequest(
@@ -717,7 +979,36 @@ def test_default_async_parent_interrupt_and_stop_owned_children(
                 env={},
                 background=True,
             )
+            child_shell = await facade.shell_task_manager.start(
+                session_id=child_id,
+                work_dir=tmp_path,
+                command="exec sleep 30",
+                description="child shell",
+                timeout_ms=None,
+                env={},
+                background=True,
+                operation_id=child_operation_id,
+            )
+            assert child_shell.pid is not None
+            os.kill(child_shell.pid, 0)
+            if single:
+                context = ToolContext(
+                    file_tracker={},
+                    todo_context=TodoContext(get_todos=lambda: [], set_todos=lambda _todos: None),
+                    session_id=session.id,
+                    work_dir=tmp_path,
+                    task_control=facade.task_manager,
+                )
+                request = TaskRequest(action="stop", task_id=tasks[0].ref.task_id)
+                result = await asyncio.wait_for(ManageTasksTool.call(request.model_dump_json(), context), 3)
+                assert result.status == "success" and "Status: stopped" in result.output_text
+                other_task = await facade.task_manager.manage(
+                    session.id, tmp_path, TaskRequest(action="output", task_id=tasks[1].ref.task_id, view="status")
+                )
+                assert other_task.tasks[0].status == "running"
             await asyncio.wait_for(facade.submit_and_wait(op.StopSubAgentsOperation(session_id=session.id)), 3)
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_shell.pid, 0)
             snapshots = await facade.task_manager.list_tasks(session.id, tmp_path)
             assert all(task.status == "stopped" for task in snapshots if task.ref.kind == "agent")
             assert next(task for task in snapshots if task.ref.task_id == shell.task_id).status == "running"
@@ -728,12 +1019,29 @@ def test_default_async_parent_interrupt_and_stop_owned_children(
                 facade.session_registry.get_session_actor(task.ref.session_id or "") is not None for task in tasks
             )
             # A subsequent explicit run is independent of the stopped run generation.
-            child_release.set()
-            child_id = tasks[0].ref.session_id
-            assert child_id is not None
-            await facade.submit_and_wait(
-                op.RunAgentOperation(session_id=child_id, input=message.UserInputPayload(text="resume explicitly"))
+            next_run = op.RunAgentOperation(
+                session_id=child_id, input=message.UserInputPayload(text="resume explicitly")
             )
+            await facade.submit(next_run)
+            async with asyncio.timeout(3):
+                while child_actor.snapshot().active_root_task is None:
+                    await asyncio.sleep(0)
+            later_shell = await facade.shell_task_manager.start(
+                session_id=child_id,
+                work_dir=tmp_path,
+                command="exec sleep 30",
+                description="later shell",
+                timeout_ms=None,
+                env={},
+                background=True,
+            )
+            await facade._operation_dispatcher._stop_child_run(tasks[0].ref)
+            assert later_shell.pid is not None
+            os.kill(later_shell.pid, 0)
+            active = child_actor.snapshot().active_root_task
+            assert active is not None and active.operation_id == next_run.id
+            child_release.set()
+            await asyncio.wait_for(facade.wait_for(next_run.id), 3)
             assert (await facade.task_manager.list_tasks(session.id, tmp_path))[0].status == "stopped"
             assert await facade.task_manager.pending_results(session.id, tmp_path) == []
         finally:
@@ -1187,7 +1495,7 @@ def test_sub_agent_tool_cancellation_propagates_cancelled_error() -> None:
         # Wait until the fake sub-agent tool call has started so we know the
         # executor is blocked inside run_tools on the sub-agent task.
         await asyncio.wait_for(started_event.wait(), timeout=1.0)
-        assert executor._concurrent_tasks  # pyright: ignore[reportPrivateUsage]
+        assert not task.done()
 
         # Cancelling the outer task should propagate asyncio.CancelledError all
         # the way out instead of being swallowed inside ToolExecutor.

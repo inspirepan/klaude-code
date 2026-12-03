@@ -21,7 +21,8 @@ class ManageTasksTool(ToolABC):
             type="function",
             description=(
                 "List, read, wait for, or stop this session's owned background Agent and Bash tasks. "
-                "Running Agent snapshots include current activity and the most recent tool result. "
+                "Filter list with status and limit. Use output with view=status for a single task's status "
+                "without reading its result. Running Agent snapshots include current activity. "
                 "Use wait when a required result has not arrived, not list polling. "
                 "Use an automatically delivered complete report directly; no output call is needed. "
                 "Prefer wait_ms=60000 (60 seconds) "
@@ -45,9 +46,12 @@ class ManageTasksTool(ToolABC):
             )
             return message.ToolResultMessage(
                 status="success",
-                output_text=format_task_response(response),
+                output_text=format_task_response(
+                    response, compact=request.view == "status" and request.action != "list"
+                ),
                 ui_extra=ControlUIExtra(data=response.model_dump(mode="json")),
                 task_delivery_id=response.delivery_id,
+                task_result_page=response.result_page,
             )
         except (ValueError, OSError) as exc:
             return message.ToolResultMessage(status="error", output_text=f"ManageTasks error: {exc}")

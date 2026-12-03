@@ -59,10 +59,16 @@ class SubAgentLauncher:
     async def start_sub_agent(
         self, parent_agent: Agent, state: SubAgentState, *, record_session_id: Callable[[str], None] | None = None
     ) -> BackgroundTaskSnapshot:
-        async def collect(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        if state.isolation == "worktree" and (state.fork_context or state.work_dir is not None):
+            raise ValueError('isolation="worktree" requires independent context and no workdir override.')
+
+        async def collect(
+            task_id: str, started: Callable[[str, str], Awaitable[None]], work_dir: Path
+        ) -> SubAgentResult:
+            child_state = state.model_copy(update={"work_dir": str(work_dir)}) if state.isolation else state
             return await self._collect_sub_agent(
                 parent_agent,
-                state,
+                child_state,
                 record_session_id=record_session_id,
                 on_started=started,
                 on_event=lambda event: self._task_manager.record_agent_event(task_id, event),
@@ -73,6 +79,7 @@ class SubAgentLauncher:
             parent_agent.session.work_dir,
             state.sub_agent_desc,
             collect,
+            isolation=state.isolation,
             agent_type=state.sub_agent_type,
             parent_tool_batch_id=state.parent_tool_batch_id,
             parent_tool_batch_index=state.parent_tool_batch_index,
@@ -92,6 +99,8 @@ class SubAgentLauncher:
         parent_session = parent_agent.session
         child_session = self._prepare_child_session(parent_session, state)
         child_file_change_baseline = child_session.file_change_summary.model_copy(deep=True)
+        self._append_fork_context_reminder(child_session, parent_session, state)
+        await self._handler.init_sub_agent_session(child_session)
 
         # Record the sub-agent session ID in the parent session's history so that
         # history replay can discover and inline the sub-agent's events even before
@@ -113,10 +122,6 @@ class SubAgentLauncher:
         )
         if record_session_id is not None:
             record_session_id(child_session.id)
-
-        self._append_fork_context_reminder(child_session, parent_session, state)
-
-        await self._handler.init_sub_agent_session(child_session)
 
         log_debug(
             f"Running sub-agent {state.sub_agent_type} in session {child_session.id}",

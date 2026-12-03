@@ -12,6 +12,7 @@ from klaude_code.agent.suspend import SuspendDetector, suspend_notice
 from klaude_code.const import (
     RETRY_PRESERVE_PARTIAL_MESSAGE,
 )
+from klaude_code.control.event_bus import current_operation_id
 from klaude_code.prompts.messages import build_stream_error_continuation_prompt
 from klaude_code.protocol.models import SubAgentState
 from klaude_code.tool import ToolABC
@@ -578,12 +579,14 @@ class StepExecutor:
             task_control=session_ctx.task_control,
             peer_control=session_ctx.peer_control,
             pending_input_activity=session_ctx.pending_input_activity,
+            operation_id=current_operation_id(),
         )
 
         executor = ToolExecutor(
             context=tool_context,
             registry=ctx.tool_registry,
             append_history=session_ctx.append_history,
+            repeat_state=session_ctx.read_repeat_state,
         )
         self._tool_executor = executor
         try:

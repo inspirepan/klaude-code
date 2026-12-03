@@ -58,6 +58,7 @@ from klaude_code.protocol.models import (
 from klaude_code.session.session import Session
 from klaude_code.tool import FileTracker, TodoContext, ToolABC, get_registry
 from klaude_code.tool.core.context import PeerControlPort, RunSubtask, TaskControlPort
+from klaude_code.tool.core.runner import ReadRepeatState
 from klaude_code.tool.shell.task_manager import ShellTaskManager
 
 _MAX_LENGTH_CONTINUATIONS = 2
@@ -247,6 +248,7 @@ class SessionContext:
     task_control: TaskControlPort | None = None
     peer_control: PeerControlPort | None = None
     pending_input_activity: asyncio.Event | None = None
+    read_repeat_state: ReadRepeatState = field(default_factory=ReadRepeatState)
 
 
 @dataclass

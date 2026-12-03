@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 from collections.abc import Sequence
@@ -35,7 +36,9 @@ from klaude_code.tool.core.runner import (
     ToolExecutorEvent,
     run_tool,
 )
+from klaude_code.tool.file.read_tool import ReadTool
 from klaude_code.tool.shell.bash_tool import BashTool
+from tests.agent.agent_harness import create_harness
 
 
 def _tool_context() -> ToolContext:
@@ -626,85 +629,248 @@ class TestToolExecutor:
         assert events == []
 
 
-class TestToolExecutorPartition:
-    """Test ToolExecutor._partition_tool_calls static method."""
+def test_mixed_tool_batch_preserves_emission_order() -> None:
+    async def run() -> None:
+        timeline: list[str] = []
+        history: list[message.HistoryEvent] = []
+        trailing_finished = asyncio.Event()
 
-    def test_partition_sequential_tools_only(self):
-        """Test partitioning with only sequential tools."""
-        tool_calls = [
-            ToolCallRequest(response_id=None, call_id="1", tool_name="Read", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="2", tool_name="Bash", arguments_json="{}"),
-        ]
+        class AgentTool(MockConcurrentTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                name = json.loads(arguments)["name"]
+                timeline.append(f"start {name}")
+                if name == "agent-b":
+                    await trailing_finished.wait()
+                timeline.append(f"finish {name}")
+                if name == "agent-c":
+                    trailing_finished.set()
+                return message.ToolResultMessage(status="success", output_text=name)
+
+        class ShellTool(MockSuccessTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                timeline.append("start bash")
+                await asyncio.sleep(0)
+                timeline.append("finish bash")
+                return message.ToolResultMessage(status="success", output_text="bash")
+
         executor = ToolExecutor(
             context=_tool_context(),
-            registry={"Read": MockSuccessTool, "Bash": MockSuccessTool},
-            append_history=lambda items: None,  # type: ignore[arg-type]
+            registry={tools.AGENT: AgentTool, tools.BASH: ShellTool},
+            append_history=history.extend,
         )
-        sequential, concurrent = executor._partition_tool_calls(tool_calls)
-
-        assert len(sequential) == 2
-        assert len(concurrent) == 0
-
-    def test_partition_concurrent_tools_only(self):
-        """Test partitioning with only concurrent tools."""
-        tool_calls = [
-            ToolCallRequest(response_id=None, call_id="1", tool_name="Agent", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="2", tool_name="Finder", arguments_json="{}"),
+        names = ["agent-a", "bash", "agent-b", "agent-c"]
+        calls = [
+            ToolCallRequest(None, name, tools.BASH if name == "bash" else tools.AGENT, json.dumps({"name": name}))
+            for name in names
         ]
+        async with asyncio.timeout(3):
+            observed = [event async for event in executor.run_tools(calls)]
+
+        assert timeline[:4] == ["start agent-a", "finish agent-a", "start bash", "finish bash"]
+        assert timeline[4:] == ["start agent-b", "start agent-c", "finish agent-c", "finish agent-b"]
+        assert [event.tool_call.call_id for event in observed if isinstance(event, ToolExecutionCallStarted)] == names
+        results = [event for event in observed if isinstance(event, ToolExecutionResult)]
+        assert [event.tool_result.output_text for event in results] == names
+        assert [event.is_last_in_step for event in results] == [False, False, False, True]
+        assert history == [event.tool_result for event in results]
+
+    arun(run())
+
+
+def test_interrupted_parallel_batch_keeps_completed_results_in_emission_order() -> None:
+    async def run() -> None:
+        history: list[message.HistoryEvent] = []
+        slow_cancelled = asyncio.Event()
+
+        class SlowAgent(MockConcurrentTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    slow_cancelled.set()
+                raise AssertionError("unreachable")
+
+        class UnstartedBash(MockSuccessTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                pytest.fail("interrupted serial group started")
+
+        fast_tool = tools.WEB_FETCH
         executor = ToolExecutor(
             context=_tool_context(),
-            registry={"Agent": MockConcurrentTool, "Finder": MockConcurrentTool},
-            append_history=lambda items: None,  # type: ignore[arg-type]
+            registry={tools.AGENT: SlowAgent, fast_tool: MockConcurrentTool, tools.BASH: UnstartedBash},
+            append_history=history.extend,
         )
-        sequential, concurrent = executor._partition_tool_calls(tool_calls)
+        calls = [ToolCallRequest(None, name, name, "{}") for name in [tools.AGENT, fast_tool, tools.BASH]]
 
-        assert len(sequential) == 0
-        assert len(concurrent) == 2
+        async def consume() -> list[ToolExecutorEvent]:
+            return [event async for event in executor.run_tools(calls)]
 
-    def test_partition_mixed_tools(self):
-        """Test partitioning with mixed tool types."""
-        tool_calls = [
-            ToolCallRequest(response_id=None, call_id="1", tool_name="Read", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="2", tool_name="Agent", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="3", tool_name="Bash", arguments_json="{}"),
-        ]
-        executor = ToolExecutor(
-            context=_tool_context(),
-            registry={"Read": MockSuccessTool, "Bash": MockSuccessTool, "Agent": MockConcurrentTool},
-            append_history=lambda items: None,  # type: ignore[arg-type]
-        )
-        sequential, concurrent = executor._partition_tool_calls(tool_calls)
+        consumer = asyncio.create_task(consume())
+        try:
+            async with asyncio.timeout(3):
+                while fast_tool not in executor._completed_calls:
+                    await asyncio.sleep(0)
+                interrupted = list(executor.on_interrupt())
+                await slow_cancelled.wait()
+            results = [event.tool_result for event in interrupted if isinstance(event, ToolExecutionResult)]
+            assert [result.call_id for result in results] == [tools.AGENT, fast_tool, tools.BASH]
+            assert [result.status for result in results] == ["aborted", "success", "aborted"]
+            assert history == results
+        finally:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
 
-        assert len(sequential) == 2
-        assert len(concurrent) == 1
-        assert sequential[0].tool_name == "Read"
-        assert sequential[1].tool_name == "Bash"
-        assert concurrent[0].tool_name == "Agent"
+    arun(run())
 
-    def test_partition_web_tools_as_concurrent(self):
-        """Test that web tools are partitioned as concurrent."""
-        tool_calls = [
-            ToolCallRequest(response_id=None, call_id="1", tool_name="Read", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="2", tool_name="WebSearch", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="3", tool_name="WebFetch", arguments_json="{}"),
-            ToolCallRequest(response_id=None, call_id="4", tool_name="Agent", arguments_json="{}"),
-        ]
+
+@pytest.mark.parametrize("read_name", [tools.READ, tools.LOOK_AT])
+@pytest.mark.parametrize("intervening_tool", [None, tools.EDIT, tools.BASH, tools.MANAGE_TASKS])
+def test_read_repeat_blocks_only_until_other_tool_runs(read_name: str, intervening_tool: str | None) -> None:
+    async def run() -> None:
+        ran: list[str] = []
+
+        class ReadTool(MockConcurrentTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                ran.append(arguments)
+                return message.ToolResultMessage(status="success", output_text="same contents")
+
+        history: list[message.HistoryEvent] = []
         executor = ToolExecutor(
             context=_tool_context(),
             registry={
-                "Read": MockSuccessTool,
-                "WebSearch": MockConcurrentTool,
-                "WebFetch": MockConcurrentTool,
-                "Agent": MockConcurrentTool,
+                read_name: ReadTool,
+                tools.EDIT: MockSuccessTool,
+                tools.BASH: MockSuccessTool,
+                tools.MANAGE_TASKS: MockSuccessTool,
             },
-            append_history=lambda items: None,  # type: ignore[arg-type]
+            append_history=history.extend,
         )
-        sequential, concurrent = executor._partition_tool_calls(tool_calls)
+        first = '{"file_path":"a","limit":2}'
+        second = '{ "limit": 2, "file_path": "a" }'
+        calls = [ToolCallRequest(None, str(i), read_name, args) for i, args in enumerate([first, second])]
+        if intervening_tool is not None:
+            calls.extend(ToolCallRequest(None, f"other-{i}", intervening_tool, "{}") for i in range(3))
+        calls.append(ToolCallRequest(None, "third", read_name, first))
+        results = [
+            event.tool_result async for event in executor.run_tools(calls) if isinstance(event, ToolExecutionResult)
+        ]
+        if intervening_tool is None:
+            assert [result.status for result in results] == ["success", "success", "error"]
+            assert "already in context" in results[-1].output_text
+            assert "change" in results[-1].output_text
+            assert ran == [first, second]
+        else:
+            assert [result.status for result in results] == ["success"] * 6
+            assert ran == [first, second, first]
+        assert history == results
 
-        assert len(sequential) == 1
-        assert len(concurrent) == 3
-        assert sequential[0].tool_name == "Read"
-        assert {c.tool_name for c in concurrent} == {"WebSearch", "WebFetch", "Agent"}
+    arun(run())
+
+
+@pytest.mark.parametrize("change_status", [False, True])
+def test_new_read_result_restarts_count_before_offloading(change_status: bool) -> None:
+    async def run() -> None:
+        large = "x" * 50_000
+        responses = iter(
+            [
+                message.ToolResultMessage(status="success", output_text=large),
+                message.ToolResultMessage(
+                    status="error" if change_status else "success",
+                    output_text=large if change_status else large + "changed",
+                ),
+                message.ToolResultMessage(
+                    status="error" if change_status else "success",
+                    output_text=large if change_status else large + "changed",
+                ),
+            ]
+        )
+
+        class LookAtTool(MockConcurrentTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                return next(responses)
+
+        executor = ToolExecutor(
+            context=_tool_context(),
+            registry={tools.LOOK_AT: LookAtTool},
+            append_history=lambda _: None,
+        )
+        calls = [ToolCallRequest(None, str(i), tools.LOOK_AT, "{}") for i in range(4)]
+        results = [
+            event.tool_result async for event in executor.run_tools(calls) if isinstance(event, ToolExecutionResult)
+        ]
+        assert "Full output saved to:" in results[2].output_text
+        assert results[3].status == "error"
+        assert "already in context" in results[3].output_text
+
+    arun(run())
+
+
+@pytest.mark.parametrize("read_name", [tools.READ, tools.LOOK_AT])
+def test_read_repeat_resets_when_file_changes_externally(tmp_path: Path, read_name: str) -> None:
+    async def run() -> None:
+        path = tmp_path / "target"
+        path.write_text("original")
+        arguments = json.dumps({"file_path": str(path)})
+
+        class ReadFile(MockConcurrentTool):
+            @classmethod
+            async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+                try:
+                    return message.ToolResultMessage(status="success", output_text=path.read_text())
+                except FileNotFoundError:
+                    return message.ToolResultMessage(status="error", output_text="missing")
+
+        executor = ToolExecutor(context=_tool_context(), registry={read_name: ReadFile}, append_history=lambda _: None)
+
+        async def read(call_id: str) -> str:
+            (result,) = [
+                event.tool_result
+                async for event in executor.run_tools([ToolCallRequest(None, call_id, read_name, arguments)])
+                if isinstance(event, ToolExecutionResult)
+            ]
+            return result.output_text
+
+        assert await read("first") == await read("second") == "original"
+        assert "already in context" in await read("blocked")
+        path.write_text("changed externally")
+        assert await read("changed") == await read("again") == "changed externally"
+        path.unlink()
+        assert await read("missing-first") == await read("missing-again") == "missing"
+        path.write_text("reappeared")
+        assert await read("reappeared") == "reappeared"
+
+    arun(run())
+
+
+def test_read_repeat_is_detected_across_model_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        target = tmp_path / "target.txt"
+        target.write_text("first line\nsecond line\nthird line\n")
+        arguments = json.dumps({"file_path": str(target), "limit": 2})
+        harness = await create_harness(work_dir=tmp_path, tools={tools.READ: ReadTool}, monkeypatch=monkeypatch)
+        for i in range(3):
+            harness.fake_llm.enqueue(
+                message.AssistantMessage(
+                    parts=[message.ToolCallPart(call_id=f"read-{i}", tool_name=tools.READ, arguments_json=arguments)],
+                    stop_reason="tool_use",
+                )
+            )
+        harness.fake_llm.enqueue(message.AssistantMessage(parts=[message.TextPart(text="done")], stop_reason="stop"))
+
+        await harness.run_task()
+        results = [item for item in harness.get_history_messages() if isinstance(item, message.ToolResultMessage)]
+        assert [item.call_id for item in results] == ["read-0", "read-1", "read-2"]
+        assert [item.status for item in results] == ["success", "success", "error"]
+        assert results[0].output_text == results[1].output_text
+        assert "offset" in results[-1].output_text
+
+    arun(run())
 
 
 class TestToolExecutorEvents:

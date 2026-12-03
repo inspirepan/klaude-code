@@ -209,6 +209,7 @@ class HeadlessRuntime:
         *,
         max_running: int = 8,
         index: SessionIndex | None = None,
+        task_result_coalesce_seconds: float = 0.5,
     ) -> None:
         self._runtime = runtime
         self._index = index
@@ -235,6 +236,8 @@ class HeadlessRuntime:
         # Task deliveries already announced to their owner / already given a wake turn.
         self._signalled_deliveries: set[str] = set()
         self._woken_deliveries: set[str] = set()
+        self._task_result_coalesce_seconds = task_result_coalesce_seconds
+        self._task_result_timers: dict[str, asyncio.TimerHandle] = {}
         # Owners the user interrupted: reports wait for the user's next message.
         # Unlike the drain latches, history restoration does not lift this.
         self._wake_paused: set[str] = set()
@@ -393,7 +396,7 @@ class HeadlessRuntime:
             and not task.output_unavailable
             and (
                 task.status in ACTIVE_TASK_STATUSES
-                or (not task.delivered and task.delivery_id not in self._woken_deliveries)
+                or (task.awaiting_delivery and task.delivery_id not in self._woken_deliveries)
             )
             for task in tasks
         )
@@ -481,6 +484,9 @@ class HeadlessRuntime:
 
     async def aclose(self) -> None:
         self._closing = True
+        for timer in self._task_result_timers.values():
+            timer.cancel()
+        self._task_result_timers.clear()
         tasks = list(self._watch_tasks)
         if self._consumer_task is not None:
             tasks.append(self._consumer_task)
@@ -525,6 +531,20 @@ class HeadlessRuntime:
             await self._persist_failed(event.session_id, failed=True)
         if isinstance(event, events.TaskStartEvent):
             self._turn_starting.pop(event.session_id, None)
+            self._cancel_task_result_timer(event.session_id)
+        if isinstance(event, events.InterruptEvent) or (
+            isinstance(event, events.OperationAcceptedEvent)
+            and event.operation_type
+            in {
+                op.OperationType.RUN_AGENT.value,
+                op.OperationType.STEER_AGENT.value,
+                op.OperationType.QUEUE_FOLLOW_UP.value,
+                op.OperationType.INTERRUPT.value,
+                op.OperationType.STOP_SUB_AGENTS.value,
+                op.OperationType.STOP_ALL_TASKS.value,
+            }
+        ):
+            self._cancel_task_result_timer(event.session_id)
         if (
             isinstance(event, events.OperationRejectedEvent)
             or (isinstance(event, events.OperationFinishedEvent) and event.status in ("rejected", "failed"))
@@ -558,6 +578,8 @@ class HeadlessRuntime:
         # raced the turn end) has no TaskFinish coming; drain now.
         if isinstance(event, events.SteeringQueueUpdatedEvent | events.FollowUpQueueChangedEvent) and event.texts:
             self._schedule_steering_drain(event.session_id)
+            if self._cancel_task_result_timer(event.session_id):
+                self._schedule_task_result_wake(event.session_id)
         # Background operations (away summary, compaction, ...) hold
         # the actor busy without any TaskFinish. A drain that gave up
         # waiting on them must be re-armed when they complete, or a
@@ -600,7 +622,7 @@ class HeadlessRuntime:
             if task.ref.owner_session_id == owner
             and task.ref.kind == "agent"
             and task.status not in ACTIVE_TASK_STATUSES
-            and not task.delivered
+            and task.awaiting_delivery
             and not task.expected_stop
             and not task.output_unavailable
             and task.delivery_id not in self._signalled_deliveries
@@ -612,9 +634,28 @@ class HeadlessRuntime:
         agent = actor.get_agent() if actor is not None else None
         if agent is not None:
             agent.signal_task_result()
-        self._schedule_task_result_wake(owner)
+            if actor is not None and actor.snapshot().is_idle:
+                self._schedule_task_result_wake(owner, coalesce=True)
 
-    def _schedule_task_result_wake(self, session_id: str) -> None:
+    def _cancel_task_result_timer(self, session_id: str) -> bool:
+        timer = self._task_result_timers.pop(session_id, None)
+        if timer is None:
+            return False
+        timer.cancel()
+        return True
+
+    def _task_result_deadline(self, session_id: str) -> None:
+        self._task_result_timers.pop(session_id, None)
+        self._schedule_task_result_wake(session_id)
+
+    def _schedule_task_result_wake(self, session_id: str, *, coalesce: bool = False) -> None:
+        if self._closing or session_id in self._task_result_timers:
+            return
+        if coalesce and self._task_result_coalesce_seconds > 0:
+            self._task_result_timers[session_id] = asyncio.get_running_loop().call_later(
+                self._task_result_coalesce_seconds, self._task_result_deadline, session_id, context=detached_context()
+            )
+            return
         task = asyncio.create_task(self._wake_for_task_results_logged(session_id), context=detached_context())
         self._watch_tasks.add(task)
         task.add_done_callback(self._watch_tasks.discard)
@@ -636,14 +677,18 @@ class HeadlessRuntime:
         then wait for the user's next message.
         """
         lock = self._drain_locks.setdefault(session_id, asyncio.Lock())
-        async with lock:
+        scheduling = self._scheduling_locks.setdefault(session_id, asyncio.Lock())
+        async with lock, scheduling:
             actor = self._runtime.session_registry.get_session_actor(session_id)
             agent = actor.get_agent() if actor is not None else None
             if actor is None or agent is None or not actor.snapshot().is_idle:
                 # A running turn picks the reports up at its next boundary.
                 return
+            pending = await self._runtime.task_manager.pending_results(session_id, agent.session.work_dir)
             if (
-                self.continuation(session_id).blocked_by
+                not actor.snapshot().is_idle
+                or self.continuation(session_id).blocked_by
+                or session_id in self._task_result_timers
                 # A turn that is starting, launching, or queued for a slot delivers the reports itself.
                 or self.turn_start_pending(session_id)
                 or session_id in self._queued_by_id
@@ -653,8 +698,6 @@ class HeadlessRuntime:
                 or bool(agent.session.follow_up_queue)
             ):
                 return
-            manager = self._runtime.task_manager
-            pending = await manager.pending_results(session_id, agent.session.work_dir)
             # Child agents wake their owner; a finished shell waits for the next turn as before.
             unwoken = [
                 task.delivery_id
@@ -691,6 +734,7 @@ class HeadlessRuntime:
         re-arm the drain, and scheduling one here could race the submit for
         the idle slot.
         """
+        self._cancel_task_result_timer(session_id)
         self._stopped_sessions.discard(session_id)
         self._wake_paused.discard(session_id)
         self._resumed_result_owners.add(session_id)
@@ -905,7 +949,12 @@ class HeadlessRuntime:
         return self.turn_start_pending(session_id) or self.continuation(session_id).automatic
 
     def has_scheduled_work(self) -> bool:
-        return bool(self._running or self._queue or any(not task.done() for task in self._watch_tasks))
+        return bool(
+            self._running
+            or self._queue
+            or self._task_result_timers
+            or any(not task.done() for task in self._watch_tasks)
+        )
 
     def queued_session_ids(self) -> list[str]:
         return [entry.session_id for entry in self._queue]
@@ -942,6 +991,7 @@ class HeadlessRuntime:
         work_dir: Path,
     ) -> str:
         """Persist and schedule an idle turn, or append behind existing steering messages."""
+        self._cancel_task_result_timer(session_id)
         lock = self._scheduling_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             handoff = self._launch_handoffs.get(session_id)
@@ -1028,6 +1078,7 @@ class HeadlessRuntime:
             from_parent = (
                 peer.sender_session_id is not None and peer.sender_session_id == agent.session.parent_session_id
             )
+            flush_results = self._cancel_task_result_timer(peer.recipient)
             agent.steer(
                 UserInputPayload(
                     text=peer.input_text(from_parent=from_parent), source="peer_message", peer_message=peer
@@ -1036,6 +1087,8 @@ class HeadlessRuntime:
             recent[key] = [*entries, (now, peer.body)]
             await asyncio.shield(agent.session.wait_for_flush())
             self._schedule_steering_drain(peer.recipient)
+            if flush_results:
+                self._schedule_task_result_wake(peer.recipient)
             return PeerReceipt(message_id=peer.id, target=peer.recipient)
 
     async def _send_locked(
@@ -1133,6 +1186,7 @@ class HeadlessRuntime:
 
     async def prepare_interrupt(self, session_id: str, work_dir: Path) -> bool:
         """Cancel pending work and prevent a running launch from pumping it again."""
+        self._cancel_task_result_timer(session_id)
         lock = self._scheduling_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             self._stopped_sessions.add(session_id)

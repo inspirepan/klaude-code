@@ -120,6 +120,7 @@ class SessionActor:
         self._run_generation = 0
         self._work_generation = 0
         self._task_admission_blocks = 0
+        self._reserved_root: str | None = None
         self._queued_run_generations: dict[str, int] = {}
         self._queued_work_generations: dict[str, int] = {}
         self._cancelled_run_ids: set[str] = set()
@@ -143,8 +144,24 @@ class SessionActor:
             self._queued_run_generations.setdefault(operation.id, self._run_generation)
         if _starts_session_work(operation):
             self._queued_work_generations.setdefault(operation.id, self._work_generation)
-            if self._task_admission_blocks:
+            if self._task_admission_blocks or self._root_admission_reserved(operation):
                 self._cancelled_run_ids.add(operation.id)
+
+    @contextlib.contextmanager
+    def reserve_root_admission(self, operation_id: str) -> Iterator[None]:
+        """Keep the child actor and its root slot reserved through collection."""
+        self._reserved_root = operation_id
+        self.set_lifecycle_pin(operation_id, True)
+        self._mark_active()
+        try:
+            yield
+        finally:
+            self._reserved_root = None
+            self.set_lifecycle_pin(operation_id, False)
+            self._refresh_idle_since()
+
+    def _root_admission_reserved(self, operation: op.Operation) -> bool:
+        return self._reserved_root not in (None, operation.id) and _is_root_operation(operation)
 
     def cancel_queued_runs(self) -> None:
         """Invalidate queued runs, including an operation prefetched by the worker."""
@@ -405,6 +422,7 @@ class SessionActor:
     def is_idle(self) -> bool:
         return (
             self._state.active_root_task is None
+            and self._reserved_root is None
             and not self._state.child_task_ids
             and not self._state.pending_requests
             and not self._state.task_handles
@@ -453,6 +471,7 @@ class SessionActor:
                     or work_generation != self._work_generation
                     or cancelled
                     or (self._task_admission_blocks and _starts_session_work(item))
+                    or self._root_admission_reserved(item)
                 ):
                     await self._reject_operation(item, None)
                     continue

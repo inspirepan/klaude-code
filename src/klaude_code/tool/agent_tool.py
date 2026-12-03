@@ -157,6 +157,11 @@ def _agent_schema() -> llm_param.ToolSchema:
                         "must exist. Not supported for fork-context agent types."
                     ),
                 },
+                "isolation": {
+                    "type": ["string", "null"],
+                    "enum": ["worktree", None],
+                    "description": "Use a detached Git worktree. Requires independent context and no workdir override.",
+                },
             },
             "required": ["description", "prompt"],
             "additionalProperties": False,
@@ -214,6 +219,19 @@ class AgentTool(ToolABC):
         model = model_raw.strip() if isinstance(model_raw, str) else None
 
         workdir_raw = typed_args.get("workdir")
+        isolation = typed_args.get("isolation")
+        if isolation is not None and isolation != "worktree":
+            return message.ToolResultMessage(status="error", output_text='isolation must be "worktree" or null.')
+        if isolation == "worktree":
+            if profile.fork_context:
+                return message.ToolResultMessage(
+                    status="error",
+                    output_text='isolation="worktree" requires an independent-context Agent type.',
+                )
+            if workdir_raw is not None:
+                return message.ToolResultMessage(
+                    status="error", output_text='Omit workdir when using isolation="worktree".'
+                )
         work_dir: str | None = None
         if isinstance(workdir_raw, str) and workdir_raw.strip():
             # Fork-context children inherit the parent's prompt prefix for cache reuse;
@@ -244,6 +262,7 @@ class AgentTool(ToolABC):
                     sub_agent_prompt=sub_agent_prompt,
                     model=model or None,
                     work_dir=work_dir,
+                    isolation=isolation,
                     fork_context=profile.fork_context,
                     parent_tool_batch_id=context.tool_batch_id,
                     parent_tool_batch_index=context.tool_batch_index,

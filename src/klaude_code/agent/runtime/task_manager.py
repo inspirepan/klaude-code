@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import subprocess
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 from klaude_code.agent.runtime.agent_activity import update_agent_activity
@@ -16,6 +21,8 @@ from klaude_code.protocol import events
 from klaude_code.protocol.background_task import (
     ACTIVE_TASK_STATUSES,
     TASK_DELIVERY_ID_PREFIX,
+    TASK_DIAGNOSTIC_MAX_CHARS,
+    TASK_RECEIPT_INLINE_CHARS,
     TASK_RESULT_SUMMARY_MAX_CHARS,
     AgentActivity,
     BackgroundTaskResult,
@@ -23,6 +30,9 @@ from klaude_code.protocol.background_task import (
     TaskReference,
     TaskRequest,
     TaskResponse,
+    TaskResultPage,
+    TaskStatus,
+    WorktreeResult,
 )
 from klaude_code.protocol.models import TaskMetadataItem, merge_file_changes
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
@@ -30,6 +40,80 @@ from klaude_code.protocol.sub_agent import SubAgentResult
 from klaude_code.session.session import Session
 from klaude_code.tool.core.disk import write_snapshot
 from klaude_code.tool.shell.task_manager import ShellTaskManager
+
+_WORKTREE_STATUS_MAX_CHARS = 600
+
+
+def _git(work_dir: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(work_dir), *args], capture_output=True, text=True, errors="replace", check=True
+        )
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"git {args[0]} failed: {exc.stderr.strip()[:TASK_DIAGNOSTIC_MAX_CHARS]}") from exc
+    return result.stdout.rstrip("\n")
+
+
+@dataclass(frozen=True)
+class _AgentWorktree:
+    root: Path
+    path: Path
+    work_dir: Path
+    base: str
+
+    @classmethod
+    def create(cls, work_dir: Path, owner: str, task_id: str) -> _AgentWorktree:
+        try:
+            root = Path(_git(work_dir, "rev-parse", "--show-toplevel")).resolve()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'isolation="worktree" requires a Git repository in the current workdir: {exc}') from exc
+        relative_dir = work_dir.resolve().relative_to(root)
+        try:
+            base = _git(root, "rev-parse", "--verify", "HEAD")
+        except ValueError as exc:
+            raise ValueError('isolation="worktree" requires an existing Git commit at HEAD.') from exc
+        storage = (Path.home() / ".klaude" / "worktrees").resolve()
+        if storage.is_relative_to(root):
+            storage = (Path(tempfile.gettempdir()) / "klaude-worktrees").resolve()
+        path = (storage / owner / task_id).resolve()
+        if path.is_relative_to(root):
+            raise ValueError("Could not find a worktree path outside the Git repository.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _git(root, "worktree", "add", "--detach", str(path), base)
+        except (OSError, ValueError) as exc:
+            try:
+                entries = _git(root, "worktree", "list", "--porcelain", "-z").split("\0")
+                if f"worktree {path}" in entries:
+                    _git(root, "worktree", "remove", "--force", str(path))
+                elif path.exists():
+                    path.rmdir()
+            except (OSError, ValueError) as cleanup_error:
+                raise ValueError(
+                    f"Failed checkout may remain at {path}: {cleanup_error}. Original error: {exc}"
+                ) from exc
+            raise
+        return cls(root=root, path=path, work_dir=path / relative_dir, base=base)
+
+    def finish(self) -> WorktreeResult | None:
+        status: str | None = None
+        try:
+            status = _git(self.path, "status", "--porcelain", "--untracked-files=all", "--ignored=matching")
+            if not status and _git(self.path, "rev-parse", "HEAD") == self.base:
+                _git(self.root, "worktree", "remove", "--force", str(self.path))
+                return None
+            if len(status) > _WORKTREE_STATUS_MAX_CHARS:
+                status = "\n".join(sorted(status.splitlines(), key=lambda line: not line.startswith("!! ")))
+        except (OSError, ValueError) as exc:
+            return self.report(status, cleanup_error=str(exc))
+        return self.report(status)
+
+    def report(self, status: str | None = None, *, cleanup_error: str | None = None) -> WorktreeResult:
+        if status is not None and len(status) > _WORKTREE_STATUS_MAX_CHARS:
+            status = status[: _WORKTREE_STATUS_MAX_CHARS - 1] + "…"
+        return WorktreeResult(
+            worktree_path=str(self.path), base_commit=self.base, git_status=status, cleanup_error=cleanup_error
+        )
 
 
 class TaskManager:
@@ -47,7 +131,7 @@ class TaskManager:
                     and task.ref.task_id == path.stem
                     and UUID(task.ref.task_id).hex == task.ref.task_id
                     and task.ref.kind == "agent"
-                    and not task.delivered
+                    and task.awaiting_delivery
                     and not task.expected_stop
                     and not task.output_unavailable
                 ):
@@ -63,11 +147,13 @@ class TaskManager:
         emit: Callable[[events.Event], Awaitable[None]],
         *,
         pin_owner: Callable[[str, str, bool], None] | None = None,
+        hold_child_admission: Callable[[str, str], AbstractContextManager[None]] | None = None,
     ) -> None:
         self.shell = shell
         self._stop_agent = stop_agent
         self._emit = emit
         self._pin_owner = pin_owner
+        self._hold_child_admission = hold_child_admission
         self._records: dict[str, BackgroundTaskSnapshot] = {}
         self._directories: dict[str, Path] = {}
         self._collectors: dict[str, asyncio.Task[None]] = {}
@@ -138,7 +224,7 @@ class TaskManager:
                 self._persisted[task.ref.task_id] = task.model_dump_json()
                 if (
                     task.ref.kind == "agent"
-                    and not task.delivered
+                    and task.awaiting_delivery
                     and not task.expected_stop
                     and not task.output_unavailable
                 ):
@@ -178,8 +264,9 @@ class TaskManager:
         owner: str,
         work_dir: Path,
         description: str,
-        run: Callable[[str, Callable[[str, str], Awaitable[None]]], Awaitable[SubAgentResult]],
+        run: Callable[[str, Callable[[str, str], Awaitable[None]], Path], Awaitable[SubAgentResult]],
         *,
+        isolation: Literal["worktree"] | None = None,
         agent_type: str | None = None,
         parent_tool_batch_id: str | None = None,
         parent_tool_batch_index: int | None = None,
@@ -208,52 +295,77 @@ class TaskManager:
         self._launches[task_id] = task
         self._registered[task_id] = asyncio.Event()
 
-        async def started(session_id: str, operation_id: str) -> None:
-            task.ref.session_id = session_id
-            task.ref.operation_id = operation_id
-            task.status = "stopping" if task.expected_stop else "running"
-            await self._persist(task)
-            if not ready.done():
-                ready.set_result(None)
-
         async def collect() -> None:
+            admission = contextlib.ExitStack()
+
+            async def started(session_id: str, operation_id: str) -> None:
+                if self._hold_child_admission is not None:
+                    admission.enter_context(self._hold_child_admission(session_id, operation_id))
+                task.ref.session_id = session_id
+                task.ref.operation_id = operation_id
+                task.status = "stopping" if task.expected_stop else "running"
+                await self._persist(task)
+                if not ready.done():
+                    ready.set_result(None)
+
             launch_error: Exception | None = None
+            worktree: _AgentWorktree | None = None
+            outcome: BackgroundTaskResult | None = None
+            status: TaskStatus = "lost"
             try:
                 try:
                     await self._register(task, work_dir)
                 finally:
                     self._registered[task_id].set()
-                result = await run(task_id, started)
-                task.result = BackgroundTaskResult(
+                child_work_dir = work_dir
+                if isolation == "worktree":
+                    worktree = await asyncio.to_thread(_AgentWorktree.create, work_dir, owner, task_id)
+                    child_work_dir = worktree.work_dir
+                    if not child_work_dir.is_dir():
+                        raise ValueError("Current workdir does not exist at Git HEAD. Launch from a tracked directory.")
+                    if not child_work_dir.resolve().is_relative_to(worktree.path):
+                        raise ValueError("Current workdir points outside the detached Git worktree.")
+                result = await run(task_id, started, child_work_dir)
+                outcome = BackgroundTaskResult(
                     text=result.task_result,
                     error=result.error,
                     metadata=result.task_metadata,
                     file_changes=result.file_changes,
                 )
                 if result.status == "lost":
-                    task.status = "lost"
+                    status = "lost"
                 elif not result.error:
-                    task.status = "completed"
+                    status = "completed"
                 elif task.expected_stop or result.status == "stopped":
-                    task.status = "stopped"
+                    status = "stopped"
                     task.expected_stop = True
                 else:
-                    task.status = "failed"
-                if task.status == "completed":
-                    task.expected_stop = False
+                    status = "failed"
             except asyncio.CancelledError:
-                task.result = BackgroundTaskResult(
+                outcome = BackgroundTaskResult(
                     text="Agent collector interrupted; execution cannot be confirmed.", error=True
                 )
-                task.status = "lost"
                 if not ready.done():
                     ready.cancel()
                 raise
             except Exception as exc:
-                task.result = BackgroundTaskResult(text=f"Agent launch/run failed: {exc}", error=True)
-                task.status = "stopped" if task.expected_stop else "failed"
+                outcome = BackgroundTaskResult(text=f"Agent launch/run failed: {exc}", error=True)
+                status = "stopped" if task.expected_stop else "failed"
                 launch_error = exc
             finally:
+                with admission:
+                    if worktree is not None and outcome is not None:
+                        try:
+                            # A detached Bash process must finish before checking its checkout.
+                            if task.ref.session_id is not None and task.ref.operation_id is not None:
+                                await self.stop_shell_tasks(task.ref.session_id, operation_id=task.ref.operation_id)
+                            outcome.worktree = await asyncio.to_thread(worktree.finish)
+                        except Exception as exc:
+                            outcome.worktree = worktree.report(cleanup_error=str(exc)[:TASK_DIAGNOSTIC_MAX_CHARS])
+                task.result = outcome
+                task.status = status
+                if status == "completed":
+                    task.expected_stop = False
                 task.ended_at = time.time()
                 activity = self._activity.get(task_id)
                 if activity is not None:
@@ -308,6 +420,7 @@ class TaskManager:
 
     def _snapshot(self, task: BackgroundTaskSnapshot) -> BackgroundTaskSnapshot:
         snapshot = task.model_copy(deep=True)
+        snapshot.result_read_ranges = []
         if task.ref.task_id in self._activity:
             snapshot.activity = self._activity[task.ref.task_id].model_copy(deep=True)
         # Text is paginated by output/wait, not duplicated in every list/event.
@@ -356,6 +469,10 @@ class TaskManager:
     ) -> TaskResponse:
         tasks = await self.list_tasks(session_id, work_dir)
         if request.action == "list":
+            if request.status is not None:
+                tasks = [task for task in tasks if task.status == request.status]
+            if "limit" in request.model_fields_set:
+                tasks = tasks[: request.limit]
             return TaskResponse(tasks=tasks)
         if request.task_id is None:
             raise ValueError("task_id is required except for list")
@@ -392,7 +509,7 @@ class TaskManager:
         response = TaskResponse(
             tasks=[self._snapshot(task)], interrupted_wait=interrupted, output_unavailable=task.output_unavailable
         )
-        if request.action in {"output", "wait"}:
+        if request.action in {"output", "wait"} and request.view == "result":
             output_available = True
             if task.output_unavailable:
                 response.output = "Output expired or unavailable."
@@ -426,6 +543,13 @@ class TaskManager:
                     end += 1
                 response.output = data[request.offset : end].decode("utf-8", errors="replace")
                 response.next_offset, response.truncated = end, end < len(data)
+                if (
+                    task.status not in ACTIVE_TASK_STATUSES
+                    and not task.result_read
+                    and request.offset < end
+                    and (request.offset > 0 or response.truncated)
+                ):
+                    response.result_page = TaskResultPage(delivery_id=task.delivery_id, start=request.offset, end=end)
             if (
                 task.status not in ACTIVE_TASK_STATUSES
                 and request.offset == 0
@@ -433,6 +557,21 @@ class TaskManager:
                 and output_available
             ):
                 response.delivery_id = task.delivery_id
+        return response
+
+    async def completion_receipt(self, owner: str, work_dir: Path, task_id: str) -> TaskResponse:
+        response = await self.manage(
+            owner,
+            work_dir,
+            TaskRequest(action="output", task_id=task_id, limit=4 * TASK_RECEIPT_INLINE_CHARS),
+        )
+        if response.truncated or len(response.output) > TASK_RECEIPT_INLINE_CHARS:
+            response.summary = response.output[:TASK_DIAGNOSTIC_MAX_CHARS].strip()
+            response.output = ""
+            response.next_offset = 0
+            response.truncated = True
+            response.delivery_id = None
+            response.result_page = None
         return response
 
     async def stop_task(self, owner: str, task_id: str) -> None:
@@ -485,20 +624,23 @@ class TaskManager:
             task
             for task in await self.list_tasks(owner, work_dir)
             if task.status not in ACTIVE_TASK_STATUSES
-            and not task.delivered
+            and task.awaiting_delivery
             and not task.expected_stop
             and not task.output_unavailable
         ]
 
     async def stop_all_tasks(self, owner: str, work_dir: Path) -> None:
-        actions = [self.stop_sub_agents(owner, work_dir)]
-        if self.shell is not None:
-            actions.append(self.shell.stop_session(owner))
-        results = await asyncio.gather(*actions, return_exceptions=True)
+        results = await asyncio.gather(
+            self.stop_sub_agents(owner, work_dir), self.stop_shell_tasks(owner), return_exceptions=True
+        )
         await self.list_tasks(owner, work_dir)
         failures = [result for result in results if isinstance(result, Exception)]
         if failures:
             raise RuntimeError("Stopping owned tasks failed: " + "; ".join(str(exc) for exc in failures))
+
+    async def stop_shell_tasks(self, owner: str, *, operation_id: str | None = None) -> None:
+        if self.shell is not None:
+            await self.shell.stop_session(owner, operation_id=operation_id)
 
     async def settle_agent_results(self, session: Session) -> None:
         """Apply durable per-run accounting once, independently of any parent turn."""
@@ -529,15 +671,41 @@ class TaskManager:
             (session.id, item.background_task_id) for item in batch if item.background_task_id is not None
         )
 
-    async def acknowledge(self, owner: str, delivery_id: str) -> None:
+    async def acknowledge(
+        self,
+        owner: str,
+        delivery_id: str,
+        *,
+        notification_delivered: bool = False,
+        result_read: bool = True,
+        read_ranges: list[tuple[int, int]] | None = None,
+    ) -> bool:
         for task in list(self._records.values()):
             if (
                 task.ref.owner_session_id == owner
                 and task.delivery_id == delivery_id
                 and task.status not in ACTIVE_TASK_STATUSES
             ):
-                task.delivered = True
+                task.notification_delivered |= notification_delivered
+                task.result_read |= result_read
+                if read_ranges and not task.result_read and task.result is not None:
+                    total = len(task.result.text.encode("utf-8"))
+                    merged: list[tuple[int, int]] = []
+                    for start, end in sorted([*task.result_read_ranges, *read_ranges]):
+                        if not 0 <= start < end <= total:
+                            continue
+                        if merged and start <= merged[-1][1]:
+                            previous_start, previous_end = merged[-1]
+                            merged[-1] = (previous_start, max(previous_end, end))
+                        else:
+                            merged.append((start, end))
+                    task.result_read = bool(merged and merged[0] == (0, total))
+                    task.result_read_ranges = merged
+                if task.result_read:
+                    task.result_read_ranges.clear()
                 await self._persist(task)
+                return task.result_read
+        return False
 
     def active_owner_ids(self) -> set[str]:
         return {task.ref.owner_session_id for task in self._launches.values()} | {
@@ -556,7 +724,7 @@ class TaskManager:
         return any(
             task_id in self._restored_results
             and task.ref.owner_session_id == owner
-            and not task.delivered
+            and task.awaiting_delivery
             and not task.expected_stop
             and not task.output_unavailable
             for task_id, task in self._records.items()

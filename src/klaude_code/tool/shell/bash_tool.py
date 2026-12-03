@@ -14,10 +14,15 @@ from klaude_code.protocol.models import BashUIExtra
 from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.ansi import strip_ansi
 from klaude_code.tool.core.context import ToolContext
+from klaude_code.tool.core.offload import ToolResultWithOutputPath, preserve_bash_output
 from klaude_code.tool.core.registry import register
 from klaude_code.tool.shell.command_safety import is_safe_command
 from klaude_code.tool.shell.file_tracking import ShellFileTracker
 from klaude_code.tool.shell.task_manager import ShellTaskManager
+
+_BACKGROUND_COMMAND_CHARS = 120
+_BACKGROUND_PREVIEW_BYTES = 512
+_BACKGROUND_PREVIEW_LINES = 6
 
 
 def _build_interrupted_output(command: str, elapsed_seconds: float, stdout: str, stderr: str) -> str:
@@ -147,13 +152,28 @@ class BashTool(ToolABC):
             assert task_id is not None
             detached = True
             snapshot = await manager.background_task(context.session_id, task_id)
-            page = await manager.read_output(context.session_id, task_id)
-            return message.ToolResultMessage(
-                status="success",
-                output_text=f"Shell task {task_id} is {snapshot.status} in background.\nUse ManageShell with this task_id for output, wait, or stop.\nOutput offset: {page.next_offset}\n{page.output}".rstrip(
-                    "\n"
-                ),
-            )
+            command = " ".join(args.command.split())
+            if len(command) > _BACKGROUND_COMMAND_CHARS:
+                command = command[: _BACKGROUND_COMMAND_CHARS - 1] + "…"
+            parts = [
+                f"Shell task {task_id} is {snapshot.status} in background.",
+                f"Command: {command}",
+                f"Log: {snapshot.output_path}",
+                f"Use {tools.MANAGE_SHELL} with this task_id for output, wait, or stop.",
+            ]
+            with contextlib.suppress(OSError, ValueError):
+                size = Path(snapshot.output_path).stat().st_size
+                if size:
+                    page = await manager.read_output(
+                        context.session_id,
+                        task_id,
+                        offset=max(0, size - _BACKGROUND_PREVIEW_BYTES),
+                        limit=_BACKGROUND_PREVIEW_BYTES,
+                    )
+                    preview = "\n".join(page.output.splitlines()[-_BACKGROUND_PREVIEW_LINES:]).rstrip()
+                    if preview:
+                        parts.append(f"Output tail:\n{preview}")
+            return message.ToolResultMessage(status="success", output_text="\n".join(parts))
 
         try:
             tracker = ShellFileTracker(context.file_tracker, context.work_dir)
@@ -165,6 +185,7 @@ class BashTool(ToolABC):
                 timeout_ms=args.timeout_ms,
                 env=env,
                 background=False,
+                operation_id=context.operation_id,
                 on_success=lambda: tracker.update_from_command(args.command),
             )
             task_id = snapshot.task_id
@@ -190,13 +211,23 @@ class BashTool(ToolABC):
             for chunk in collect(final=True):
                 if context.emit_tool_output_delta is not None:
                     await context.emit_tool_output_delta(chunk)
+            output_path = Path(snapshot.output_path) if context.shell_task_manager is not None else None
             if snapshot.status in {"timed_out", "stopped"} or snapshot.reason is not None:
                 parts = [snapshot.reason or snapshot.status]
                 if stdout:
                     parts.append(f"[stdout before timeout]\n{stdout.rstrip(chr(10))}")
                 if stderr:
                     parts.append(f"[stderr before timeout]\n{stderr.rstrip(chr(10))}")
-                return message.ToolResultMessage(status="error", output_text="\n".join(parts))
+                output = "\n".join(parts)
+                return ToolResultWithOutputPath(
+                    status="error",
+                    output_text=output,
+                    output_path=(
+                        preserve_bash_output(output, context, output_path)
+                        if snapshot.status in {"timed_out", "stopped"}
+                        else None
+                    ),
+                )
             rc = snapshot.exit_code if snapshot.exit_code is not None else 1
             if rc == 0:
                 output = stdout + (("\n" if stdout else "") + f"[stderr]\n{stderr}" if stderr.strip() else "")
@@ -208,8 +239,12 @@ class BashTool(ToolABC):
                     output += f"[stderr]\n{stderr}"
                 if context.emit_tool_output_delta is not None:
                     await context.emit_tool_output_delta(f"\nCommand exited with code {rc}\n")
-            return message.ToolResultMessage(
-                status="success", output_text=output.rstrip("\n"), ui_extra=BashUIExtra(exit_code=rc)
+            output = output.rstrip("\n")
+            return ToolResultWithOutputPath(
+                status="success",
+                output_text=output,
+                ui_extra=BashUIExtra(exit_code=rc),
+                output_path=preserve_bash_output(output, context, output_path),
             )
         except asyncio.CancelledError:
             if task_id is None or detached:

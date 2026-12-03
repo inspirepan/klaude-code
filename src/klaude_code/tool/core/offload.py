@@ -30,12 +30,16 @@ Implementation Notes
 
 from __future__ import annotations
 
+import os
 import secrets
+import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+from pydantic import Field
 
 from klaude_code.const import (
     TOOL_OUTPUT_DISPLAY_HEAD,
@@ -45,8 +49,13 @@ from klaude_code.const import (
     TOOL_OUTPUT_MAX_LENGTH,
     TOOL_OUTPUT_MAX_LINES,
     TOOL_OUTPUT_TRUNCATION_DIR,
+    ProjectPaths,
+    project_key_from_path,
 )
-from klaude_code.protocol import tools
+from klaude_code.protocol import message, tools
+
+if TYPE_CHECKING:
+    from klaude_code.tool.core.context import ToolContext
 
 
 class ToolCallLike(Protocol):
@@ -79,6 +88,12 @@ class OffloadResult:
     truncated_chars: int = 0
 
 
+class ToolResultWithOutputPath(message.ToolResultMessage):
+    """A tool result whose full output is already stored by the tool."""
+
+    output_path: Path | None = Field(default=None, exclude=True)
+
+
 # =============================================================================
 # Strategy Interface
 # =============================================================================
@@ -88,7 +103,14 @@ class OffloadStrategy(ABC):
     """Base class for tool-specific offload strategies."""
 
     @abstractmethod
-    def process(self, output: str, tool_call: ToolCallLike | None = None) -> OffloadResult:
+    def process(
+        self,
+        output: str,
+        tool_call: ToolCallLike | None = None,
+        *,
+        context: ToolContext | None = None,
+        existing_output_path: Path | None = None,
+    ) -> OffloadResult:
         """Process tool output: truncate and optionally offload."""
         ...
 
@@ -107,7 +129,14 @@ class ReadToolStrategy(OffloadStrategy):
     This strategy is a pass-through since Read tool handles its own truncation.
     """
 
-    def process(self, output: str, tool_call: ToolCallLike | None = None) -> OffloadResult:
+    def process(
+        self,
+        output: str,
+        tool_call: ToolCallLike | None = None,
+        *,
+        context: ToolContext | None = None,
+        existing_output_path: Path | None = None,
+    ) -> OffloadResult:
         return OffloadResult(output=output, was_truncated=False, original_length=len(output))
 
 
@@ -138,18 +167,23 @@ class HeadTailOffloadStrategy(OffloadStrategy):
         self.offload_dir = Path(offload_dir or TOOL_OUTPUT_TRUNCATION_DIR)
         self._policy = policy
 
-    def _save_to_file(self, output: str, tool_call: ToolCallLike | None) -> str | None:
+    def _save_to_file(self, output: str, tool_call: ToolCallLike | None, context: ToolContext | None) -> str | None:
         """Save full output to file. Returns path or None on failure."""
-        try:
-            self.offload_dir.mkdir(parents=True, exist_ok=True)
-            tool_name = (tool_call.tool_name if tool_call else "unknown").replace("/", "_").lower()
-            random_hex = secrets.token_hex(8)
-            filename = f"klaude-{tool_name}-{random_hex}.log"
-            file_path = self.offload_dir / filename
-            file_path.write_text(output, encoding="utf-8")
-            return str(file_path)
-        except OSError:
-            return None
+        directories = [self.offload_dir]
+        directory = _session_output_dir(context) if context is not None else None
+        if directory is not None:
+            directories.insert(0, directory)
+        tool_name = (tool_call.tool_name if tool_call else "unknown").replace("/", "_").lower()
+        filename = f"klaude-{tool_name}-{secrets.token_hex(8)}.log"
+        for directory in directories:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                file_path = directory / filename
+                file_path.write_text(output, encoding="utf-8")
+                return str(file_path)
+            except (OSError, ValueError):
+                continue
+        return None
 
     def _should_offload(self, needs_truncation: bool) -> bool:
         """Determine if content should be offloaded based on policy."""
@@ -204,7 +238,14 @@ class HeadTailOffloadStrategy(OffloadStrategy):
         truncated_output = f"{header}{head}\n\n<...{hidden_chars} chars omitted...>\n\n{tail}"
         return truncated_output, hidden_chars
 
-    def process(self, output: str, tool_call: ToolCallLike | None = None) -> OffloadResult:
+    def process(
+        self,
+        output: str,
+        tool_call: ToolCallLike | None = None,
+        *,
+        context: ToolContext | None = None,
+        existing_output_path: Path | None = None,
+    ) -> OffloadResult:
         original_length = len(output)
         lines = output.splitlines()
         total_lines = len(lines)
@@ -225,7 +266,14 @@ class HeadTailOffloadStrategy(OffloadStrategy):
         # Truncation needed - offload if policy allows
         offloaded_path = None
         if self._should_offload(needs_truncation):
-            offloaded_path = self._save_to_file(output, tool_call)
+            if existing_output_path is not None:
+                try:
+                    if existing_output_path.is_file():
+                        offloaded_path = str(existing_output_path)
+                except OSError:
+                    pass
+            if offloaded_path is None:
+                offloaded_path = self._save_to_file(output, tool_call, context)
 
         # Prefer char-based truncation if char limit exceeded (stricter limit)
         if needs_char_truncation:
@@ -253,6 +301,38 @@ _STRATEGY_REGISTRY: dict[str, OffloadStrategy] = {
 _DEFAULT_STRATEGY = HeadTailOffloadStrategy()
 
 
+def _session_output_dir(context: ToolContext) -> Path | None:
+    session_id = context.session_id
+    if session_id and Path(session_id).name == session_id and session_id not in {".", ".."}:
+        try:
+            paths = ProjectPaths(project_key_from_path(context.work_dir))
+            return paths.session_dir(session_id) / "tool_outputs"
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
+
+
+def preserve_bash_output(output: str, context: ToolContext, log_path: Path | None) -> Path | None:
+    """Preserve a foreground log before releasing it to shell retention."""
+    if log_path is None or (
+        len(output) <= _DEFAULT_STRATEGY.max_length and len(output.splitlines()) <= _DEFAULT_STRATEGY.max_lines
+    ):
+        return None
+    directory = _session_output_dir(context)
+    if directory is None:
+        return None
+    path = directory / f"klaude-bash-{log_path.name}"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(log_path, path)
+        except OSError:
+            shutil.copyfile(log_path, path)
+    except (OSError, ValueError):
+        return None
+    return path
+
+
 def get_strategy(tool_name: str | None) -> OffloadStrategy:
     """Get the appropriate strategy for a tool."""
     if tool_name and tool_name in _STRATEGY_REGISTRY:
@@ -265,7 +345,13 @@ def get_strategy(tool_name: str | None) -> OffloadStrategy:
 # =============================================================================
 
 
-def offload_tool_output(output: str, tool_call: ToolCallLike | None = None) -> OffloadResult:
+def offload_tool_output(
+    output: str,
+    tool_call: ToolCallLike | None = None,
+    *,
+    context: ToolContext | None = None,
+    existing_output_path: Path | None = None,
+) -> OffloadResult:
     """Process tool output with appropriate offload/truncation strategy.
 
     This is the main entry point. It selects the right strategy based on
@@ -273,4 +359,4 @@ def offload_tool_output(output: str, tool_call: ToolCallLike | None = None) -> O
     """
     tool_name = tool_call.tool_name if tool_call else None
     strategy = get_strategy(tool_name)
-    return strategy.process(output, tool_call)
+    return strategy.process(output, tool_call, context=context, existing_output_path=existing_output_path)

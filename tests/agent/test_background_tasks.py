@@ -112,7 +112,7 @@ def test_agent_activity_snapshot_tracks_parallel_tools_without_affecting_wait_or
         manager = TaskManager(None, _no_stop, _emit)
         release = asyncio.Event()
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             await release.wait()
             return SubAgentResult(task_result='{"actual_user_data": true}', session_id="child")
@@ -239,7 +239,9 @@ def test_injected_task_report_cannot_authorize_attachments(
                 task_id = task.task_id
             else:
 
-                async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+                async def run(
+                    task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path
+                ) -> SubAgentResult:
                     await started("child", "operation")
                     return SubAgentResult(task_result=report, session_id="child")
 
@@ -317,7 +319,7 @@ def test_task_delivery_receipt_requires_owned_id_and_completion_source(
         manager = TaskManager(None, _no_stop, _emit)
         session = Session(work_dir=tmp_path)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result="actual result", session_id="child")
 
@@ -370,7 +372,7 @@ def test_async_wait_steering_timeout_cancel_and_owner_scope(tmp_path: Path) -> N
 
         manager = TaskManager(None, stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             await release.wait()
             return SubAgentResult(task_result="report", session_id="child", error=bool(stopped))
@@ -447,7 +449,7 @@ def test_stop_waits_for_accepted_launch_registration(
 
         monkeypatch.setattr(manager, "_register", register_task)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             owner = manager._records[task_id].ref.owner_session_id
             await started(f"child-{owner}", task_id)
             await releases[owner].wait()
@@ -493,7 +495,7 @@ def test_terminal_results_restore_receipts_and_partial_output(tmp_path: Path) ->
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "run")
             return SubAgentResult(task_result="result text", session_id="child")
 
@@ -527,7 +529,7 @@ def test_recovery_marks_original_agent_run_lost_without_reexecution(tmp_path: Pa
         release = asyncio.Event()
         runs = 0
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             nonlocal runs
             runs += 1
             await started("child", "old-operation")
@@ -551,7 +553,7 @@ def test_recovery_loads_legacy_snapshot_without_launch_batch(tmp_path: Path) -> 
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result="done", session_id="child")
 
@@ -623,7 +625,7 @@ def test_delivery_flush_failure_retries_same_id_without_loss_or_duplicate(
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "run")
             return SubAgentResult(task_result="report", session_id="child")
 
@@ -705,7 +707,7 @@ def test_launch_cancellation_keeps_collector_and_launch_failure_is_durable(tmp_p
         manager = TaskManager(None, _no_stop, _emit)
         launch, release = asyncio.Event(), asyncio.Event()
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await launch.wait()
             await started("child", "operation")
             await release.wait()
@@ -723,7 +725,9 @@ def test_launch_cancellation_keeps_collector_and_launch_failure_is_durable(tmp_p
         response = await manager.manage("owner", tmp_path, TaskRequest(action="wait", task_id=task.ref.task_id))
         assert response.output == "late report" and response.tasks[0].status == "completed"
 
-        async def failed(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def failed(
+            task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path
+        ) -> SubAgentResult:
             raise ValueError("spawn failed")
 
         with pytest.raises(ValueError, match="spawn failed"):
@@ -747,7 +751,7 @@ def test_completed_operation_wins_stop_race_while_accounting_finishes(tmp_path: 
         manager = TaskManager(None, _no_stop, _emit)
         settling, release = asyncio.Event(), asyncio.Event()
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result="complete", session_id="child")
 
@@ -835,7 +839,7 @@ def test_accounting_partial_failure_is_retryable_and_restart_safe(
         await session.wait_for_flush()
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", task_id)
             return SubAgentResult(
                 task_result="report",
@@ -904,7 +908,7 @@ def test_acknowledge_allows_new_tasks_during_persist(tmp_path: Path, monkeypatch
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result="report", session_id="child")
 
@@ -953,7 +957,7 @@ def test_task_snapshot_writes_are_nonblocking_serial_and_cancel_safe(
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result="report", session_id="child")
 
@@ -1000,38 +1004,122 @@ def test_task_snapshot_writes_are_nonblocking_serial_and_cancel_safe(
     asyncio.run(test())
 
 
-def test_report_longer_than_one_page_is_delivered_with_where_it_continues(tmp_path: Path) -> None:
-    """An undelivered report kept its owner awaiting forever, and the wake turn
-    for it sent a request ending on the model's own message (rejected by Gemini)."""
+@pytest.mark.parametrize("size", [1500, 1501, 5000])
+def test_completion_receipt_inlines_only_a_small_full_result(tmp_path: Path, size: int) -> None:
     from tests.agent.test_sub_agent_registry import _RecordingClient
 
-    # CJK text is three bytes a character, so a modest report outgrows a page.
-    report = "结论：" + "长报告内容" * 3000
+    report = "结" * (size - 1) + "尾"
 
     async def test() -> None:
         manager = TaskManager(None, _no_stop, _emit)
         session = Session(work_dir=tmp_path)
 
-        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]]) -> SubAgentResult:
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
             await started("child", "operation")
             return SubAgentResult(task_result=report, session_id="child")
 
-        task = await manager.start_agent(session.id, tmp_path, "long report", run)
-        await manager.manage(session.id, tmp_path, TaskRequest(action="wait", task_id=task.ref.task_id))
+        task = await manager.start_agent(session.id, tmp_path, "report", run)
+        await manager.manage(session.id, tmp_path, TaskRequest(action="wait", task_id=task.ref.task_id, view="status"))
+        context = ToolContext(
+            file_tracker={},
+            todo_context=TodoContext(get_todos=lambda: [], set_todos=lambda _todos: None),
+            session_id=session.id,
+            work_dir=tmp_path,
+            task_control=manager,
+        )
+        status = await ManageTasksTool.call(
+            TaskRequest(action="output", task_id=task.ref.task_id, view="status").model_dump_json(), context
+        )
+        assert status.status == "success" and status.task_delivery_id is None
+        assert "Status: completed" in status.output_text and "Output:" not in status.output_text
+        record = (await manager.list_tasks(session.id, tmp_path))[0]
+        assert not record.notification_delivered and not record.result_read
+
         agent = Agent(
             session,
             AgentProfile(llm_client=_RecordingClient("model", "done"), tools=[], attachments=[], system_prompt=None),
             task_manager=manager,
         )
-        injected = [
+        receipts = [
             event
             async for event in agent.inject_pending_inputs()
             if isinstance(event, events.UserMessageEvent) and event.source == "task_completion"
         ]
-        assert len(injected) == 1
-        assert "Report continues:" in injected[0].content
-        assert f"ManageTasks output task_id={task.ref.task_id} offset=" in injected[0].content
-        assert await manager.pending_results(session.id, tmp_path) == []
+        assert len(receipts) == 1
+        receipt = receipts[0]
+        assert f"Task: {task.ref.task_id} (agent)" in receipt.content
+        assert "Status: completed" in receipt.content
+        assert receipt.task_response is not None
+        inline = size <= 1500
+        if inline:
+            assert receipt.task_response.output == report
+            assert report in receipt.content and "Complete report received." in receipt.content
+        else:
+            assert receipt.task_response.output == "" and receipt.task_response.next_offset == 0
+            assert "结" * 300 in receipt.content and "结" * 301 not in receipt.content
+            assert f'ManageTasks action="output" task_id="{task.ref.task_id}" view="result"' in receipt.content
+            assert len(receipt.content) < 600
+
+        restored = TaskManager(None, _no_stop, _emit)
+        record = (await restored.list_tasks(session.id, tmp_path))[0]
+        assert record.notification_delivered and record.result_read is inline
+        assert await restored.pending_results(session.id, tmp_path) == []
+
+        result = await ManageTasksTool.call(
+            TaskRequest(action="output", task_id=task.ref.task_id, view="result").model_dump_json(), context
+        )
+        assert result.task_delivery_id == task.delivery_id and report in result.output_text
+        session.append_history([result])
+        assert [event async for event in agent.inject_pending_inputs()] == []
+        assert (await manager.list_tasks(session.id, tmp_path))[0].result_read
+        await manager.aclose()
+
+    asyncio.run(test())
+
+
+def test_paged_agent_report_is_read_only_after_gaps_are_filled(tmp_path: Path) -> None:
+    from tests.agent.test_sub_agent_registry import _RecordingClient
+
+    report = "甲乙丙丁戊"
+
+    async def test() -> None:
+        manager = TaskManager(None, _no_stop, _emit)
+        session = Session(work_dir=tmp_path)
+
+        async def run(task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path) -> SubAgentResult:
+            await started("child", "operation")
+            return SubAgentResult(task_result=report, session_id="child")
+
+        task_id = (await manager.start_agent(session.id, tmp_path, "report", run)).ref.task_id
+        await manager.manage(session.id, tmp_path, TaskRequest(action="wait", task_id=task_id, view="status"))
+        context = ToolContext(
+            file_tracker={},
+            todo_context=TodoContext(get_todos=lambda: [], set_todos=lambda _todos: None),
+            session_id=session.id,
+            work_dir=tmp_path,
+            task_control=manager,
+        )
+        agent = Agent(
+            session,
+            AgentProfile(llm_client=_RecordingClient("model", "done"), tools=[], attachments=[], system_prompt=None),
+            task_manager=manager,
+        )
+
+        async def read(offset: int, limit: int, expected: str) -> None:
+            request = TaskRequest(action="output", task_id=task_id, offset=offset, limit=limit)
+            page = await ManageTasksTool.call(request.model_dump_json(), context)
+            assert expected in page.output_text
+            session.append_history([page])
+            async for _ in agent.inject_pending_inputs():
+                pass
+
+        # Make the automatic delivery compact so only explicit reads count toward coverage.
+        await manager.acknowledge(session.id, f"task-result:{task_id}", notification_delivered=True, result_read=False)
+        await read(0, 4, "甲乙")
+        await read(12, 4, "戊")
+        assert not (await manager.list_tasks(session.id, tmp_path))[0].result_read
+        await read(6, 4, "丙丁")
+        assert (await manager.list_tasks(session.id, tmp_path))[0].result_read
         await manager.aclose()
 
     asyncio.run(test())

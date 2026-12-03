@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from klaude_code.protocol.background_task import TaskResponse
+from klaude_code.protocol.background_task import TaskResponse, TaskResultPage
 from klaude_code.protocol.models import (
     AssistantPhase,
     DeveloperUIExtra,
@@ -472,6 +472,7 @@ class AssistantMessage(MessageBase):
 
 class ToolResultMessage(MessageBase):
     task_delivery_id: str | None = None
+    task_result_page: TaskResultPage | None = None
     role: Literal["tool"] = "tool"
     call_id: str = ""
     tool_name: str = ""

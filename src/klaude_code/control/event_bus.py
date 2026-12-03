@@ -17,6 +17,10 @@ _CURRENT_CAUSATION_ID: ContextVar[str | None] = ContextVar("klaude_event_causati
 type EnvelopePublishHook = Callable[[events.EventEnvelope], Awaitable[None]]
 
 
+def current_operation_id() -> str | None:
+    return _CURRENT_OPERATION_ID.get()
+
+
 @contextlib.contextmanager
 def event_publish_context(
     *,
