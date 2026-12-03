@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from klaude_code.config import load_config
 from klaude_code.protocol import llm_param, message, tools
@@ -219,8 +219,14 @@ class AgentTool(ToolABC):
         model = model_raw.strip() if isinstance(model_raw, str) else None
 
         workdir_raw = typed_args.get("workdir")
-        isolation = typed_args.get("isolation")
-        if isolation is not None and isolation != "worktree":
+        has_workdir = workdir_raw is not None and (not isinstance(workdir_raw, str) or bool(workdir_raw.strip()))
+        isolation_raw = typed_args.get("isolation")
+        isolation: Literal["worktree"] | None
+        if isolation_raw is None or (isinstance(isolation_raw, str) and not isolation_raw.strip()):
+            isolation = None
+        elif isolation_raw == "worktree":
+            isolation = "worktree"
+        else:
             return message.ToolResultMessage(status="error", output_text='isolation must be "worktree" or null.')
         if isolation == "worktree":
             if profile.fork_context:
@@ -228,7 +234,7 @@ class AgentTool(ToolABC):
                     status="error",
                     output_text='isolation="worktree" requires an independent-context Agent type.',
                 )
-            if workdir_raw is not None:
+            if has_workdir:
                 return message.ToolResultMessage(
                     status="error", output_text='Omit workdir when using isolation="worktree".'
                 )

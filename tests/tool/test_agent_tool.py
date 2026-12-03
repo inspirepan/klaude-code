@@ -15,6 +15,9 @@ from klaude_code.tool.core.context import TodoContext, ToolContext
     ("options", "error"),
     [
         ({"isolation": "worktree"}, None),
+        ({"isolation": "worktree", "workdir": ""}, None),
+        ({"isolation": "worktree", "workdir": "   "}, None),
+        ({"isolation": "", "workdir": ""}, None),
         ({"isolation": "worktree", "workdir": "."}, "Omit workdir"),
         ({"isolation": "worktree", "type": "general-purpose-fork-context"}, "independent-context"),
         ({"isolation": "unknown"}, 'isolation must be "worktree" or null'),
@@ -38,7 +41,8 @@ def test_worktree_isolation_tool_argument(tmp_path: Path, options: dict[str, str
         call = runner.await_args
         assert call is not None
         state = call.args[0]
-        assert isinstance(state, SubAgentState) and state.isolation == "worktree" and state.work_dir is None
+        expected_isolation = "worktree" if options.get("isolation") == "worktree" else None
+        assert isinstance(state, SubAgentState) and state.isolation == expected_isolation and state.work_dir is None
     else:
         assert result.status == "error" and error in result.output_text
         runner.assert_not_awaited()
