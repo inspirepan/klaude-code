@@ -7,7 +7,13 @@ from typing import Any
 import pytest
 
 from klaude_code.agent import context_usage as context_usage_module
-from klaude_code.agent.context_usage import analyze_context_usage
+from klaude_code.agent.compaction import should_compact_threshold
+from klaude_code.agent.context_usage import (
+    analyze_context_usage,
+    clamp_output_max_tokens,
+    estimate_llm_input_tokens,
+    estimate_request_input_tokens,
+)
 from klaude_code.agent.token_estimate import estimate_text_tokens
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import (
@@ -409,3 +415,55 @@ def test_tool_details_are_itemized_per_tool() -> None:
     assert sum(by_name.values()) == tools_total
     # Largest first, so the expensive definitions are what you see.
     assert [entry.name for entry in section.entries] == ["Big", "Small"]
+
+
+def test_preflight_counts_prompt_tools_and_pending_attachments_after_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = Session(
+        work_dir=Path("."),
+        conversation_history=[
+            message.AssistantMessage(
+                parts=message.text_parts_from_str("old response"),
+                usage=Usage(context_size=100_000, model_name="old-model"),
+            ),
+            message.UserMessage(parts=message.text_parts_from_str("continue")),
+            message.CompactionEntry(summary="prior checkpoint", first_kept_index=1),
+        ],
+    )
+    pending = message.DeveloperMessage(
+        parts=message.text_parts_from_str("pending instructions " * 200),
+        ui_extra=DeveloperUIExtra(items=[MemoryLoadedUIItem(files=[MemoryFileLoaded(path="AGENTS.md")])]),
+    )
+
+    async def _pending_memory(_session: Session) -> message.DeveloperMessage:
+        return pending
+
+    monkeypatch.setattr(context_usage_module, "memory_attachment", _pending_memory)
+    system = "new model prompt " * 300
+    tools = [_tool("Read", "Read a local file " * 100)]
+    estimated = asyncio.run(estimate_request_input_tokens(session=session, system_prompt=system, tools=tools))
+    expected = estimate_llm_input_tokens([*session.get_llm_history(), pending], system_prompt=system, tools=tools)
+    assert estimated == expected
+    assert 1_500 < estimated < 5_000
+    config = _llm_config(context_limit=2_500, max_tokens=500)
+    assert should_compact_threshold(session=session, config=None, llm_config=config, estimated_input_tokens=estimated)
+
+
+@pytest.mark.parametrize(
+    ("limit", "input_tokens", "expected_max", "should_compact"),
+    [
+        (None, 50_000, 2_048, False),
+        (0, 50_000, 2_048, False),
+        (8_000, 4_000, 2_048, False),
+        (8_000, 6_976, 1_024, False),
+        (8_000, 7_000, 1_000, True),
+        (8_000, 9_000, 0, True),
+    ],
+)
+def test_preflight_clamps_output_to_remaining_context(
+    limit: int | None, input_tokens: int, expected_max: int, should_compact: bool
+) -> None:
+    budget = clamp_output_max_tokens(2_048, input_tokens, limit, 1_024)
+    assert budget.max_tokens == expected_max
+    assert budget.should_compact is should_compact

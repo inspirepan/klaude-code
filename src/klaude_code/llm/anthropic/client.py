@@ -9,6 +9,7 @@ import httpx2
 from anthropic import APIError
 from anthropic.types.beta import (
     BetaMessageDeltaUsage,
+    BetaRawMessageStreamEvent,
     BetaTextBlockParam,
     BetaThinkingConfigAdaptiveParam,
     BetaThinkingConfigEnabledParam,
@@ -51,6 +52,7 @@ from klaude_code.llm.model_workarounds import (
     insert_empty_thinking_before_first_tool_call,
     needs_deepseek_empty_thinking_fallback,
 )
+from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.registry import register
 from klaude_code.llm.stop_reason import map_stop_reason
 from klaude_code.llm.stream_parts import (
@@ -59,7 +61,7 @@ from klaude_code.llm.stream_parts import (
     build_partial_message,
     build_partial_parts,
 )
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.prompts.messages import CLAUDE_CODE_IDENTITY
 from klaude_code.protocol import llm_param, message
@@ -352,101 +354,122 @@ async def parse_anthropic_stream(
     The state parameter allows external access to accumulated content
     for cancellation scenarios.
     """
-    async for event in await stream:
-        log_debug(
-            f"[{event.type}]",
-            lambda event=event: event.model_dump_json(exclude_none=True),
-            debug_type=DebugType.LLM_STREAM,
-        )
-        if getattr(event, "type", None) not in _HANDLED_STREAM_EVENT_TYPES:
-            continue
-        match event:
-            case BetaRawMessageStartEvent() as event if getattr(event, "message", None) is not None:
-                start_message = event.message
-                state.response_id = start_message.id
-                start_usage = getattr(start_message, "usage", None)
-                if start_usage is not None:
-                    state.cached_token = start_usage.cache_read_input_tokens or 0
-                    state.update_cache_write_usage(start_usage)
-                    state.input_token = start_usage.input_tokens or 0
-            case BetaRawContentBlockDeltaEvent() as event:
-                match event.delta:
-                    case BetaThinkingDelta() as delta:
-                        if delta.thinking:
-                            metadata_tracker.record_token()
-                            state.append_thinking_text(delta.thinking)
-                            yield message.ThinkingTextDelta(
-                                content=delta.thinking,
-                                response_id=state.response_id,
-                            )
-                    case BetaSignatureDelta() as delta:
-                        state.set_pending_signature(delta.signature)
-                    case BetaTextDelta() as delta:
-                        if delta.text:
+    progress = StreamProgress[BetaRawMessageStreamEvent]()
+    terminal_received = False
+    async with progress.events(await stream) as stream_events:
+        async for event in stream_events:
+            log_debug(
+                f"[{event.type}]",
+                lambda event=event: event.model_dump_json(exclude_none=True),
+                debug_type=DebugType.LLM_STREAM,
+            )
+            if event.type == "message_stop":
+                terminal_received = True
+                break
+            if getattr(event, "type", None) not in _HANDLED_STREAM_EVENT_TYPES:
+                continue
+            match event:
+                case BetaRawMessageStartEvent() as event if getattr(event, "message", None) is not None:
+                    start_message = event.message
+                    state.response_id = start_message.id
+                    start_usage = getattr(start_message, "usage", None)
+                    if start_usage is not None:
+                        state.cached_token = start_usage.cache_read_input_tokens or 0
+                        state.update_cache_write_usage(start_usage)
+                        state.input_token = start_usage.input_tokens or 0
+                case BetaRawContentBlockDeltaEvent() as event:
+                    match event.delta:
+                        case BetaThinkingDelta() as delta:
+                            if delta.thinking:
+                                progress.mark()
+                                metadata_tracker.record_token()
+                                state.append_thinking_text(delta.thinking)
+                                yield message.ThinkingTextDelta(
+                                    content=delta.thinking,
+                                    response_id=state.response_id,
+                                )
+                        case BetaSignatureDelta() as delta:
+                            if delta.signature:
+                                progress.mark()
+                                state.set_pending_signature(delta.signature)
+                        case BetaTextDelta() as delta:
+                            if delta.text:
+                                progress.mark()
+                                metadata_tracker.record_token()
+                                state.flush_pending_signature()
+                                state.append_text(delta.text)
+                                yield message.AssistantTextDelta(
+                                    content=delta.text,
+                                    response_id=state.response_id,
+                                )
+                        case BetaInputJSONDelta() as delta:
+                            if state.current_tool_inputs is not None and delta.partial_json:
+                                progress.mark()
+                                metadata_tracker.record_token()
+                                state.current_tool_inputs.append(delta.partial_json)
+                        case _:
+                            pass
+                case BetaRawContentBlockStartEvent() as event:
+                    match event.content_block:
+                        case BetaThinkingBlock():
+                            state.start_thinking_block()
+                        case BetaToolUseBlock() as block:
+                            progress.mark()
                             metadata_tracker.record_token()
                             state.flush_pending_signature()
-                            state.append_text(delta.text)
-                            yield message.AssistantTextDelta(
-                                content=delta.text,
+                            yield message.ToolCallStartDelta(
                                 response_id=state.response_id,
+                                call_id=block.id,
+                                name=block.name,
                             )
-                    case BetaInputJSONDelta() as delta:
-                        if state.current_tool_inputs is not None and delta.partial_json:
-                            metadata_tracker.record_token()
-                            state.current_tool_inputs.append(delta.partial_json)
-                    case _:
-                        pass
-            case BetaRawContentBlockStartEvent() as event:
-                match event.content_block:
-                    case BetaThinkingBlock():
-                        state.start_thinking_block()
-                    case BetaToolUseBlock() as block:
+                            state.current_tool_name = block.name
+                            state.current_tool_call_id = block.id
+                            state.current_tool_inputs = []
+                        case _:
+                            pass
+                case BetaRawContentBlockStopEvent():
+                    state.flush_pending_signature()
+                    if state.current_tool_name and state.current_tool_call_id:
                         metadata_tracker.record_token()
-                        state.flush_pending_signature()
-                        yield message.ToolCallStartDelta(
-                            response_id=state.response_id,
-                            call_id=block.id,
-                            name=block.name,
+                        state.flush_tool_call()
+                case BetaRawMessageDeltaEvent() as event:
+                    # Some proxies (e.g. Bedrock-backed) send zero usage in message_start
+                    # and only populate real token counts in message_delta. Override
+                    # state values when delta carries non-None fields.
+                    delta_input = getattr(event.usage, "input_tokens", None)
+                    if delta_input:
+                        state.input_token = delta_input
+                    delta_cached = getattr(event.usage, "cache_read_input_tokens", None)
+                    if delta_cached:
+                        state.cached_token = delta_cached
+                    state.update_cache_write_usage(event.usage)
+                    total_input = state.input_token + state.cached_token + state.cache_write_token
+                    metadata_tracker.set_usage(
+                        Usage(
+                            input_tokens=total_input,
+                            output_tokens=event.usage.output_tokens,
+                            cached_tokens=state.cached_token,
+                            cache_write_tokens=state.cache_write_token,
+                            cache_write_1h_tokens=min(state.cache_write_1h_token, state.cache_write_token),
+                            context_size=total_input + event.usage.output_tokens,
+                            context_limit=param.context_limit,
+                            max_tokens=param.max_tokens,
                         )
-                        state.current_tool_name = block.name
-                        state.current_tool_call_id = block.id
-                        state.current_tool_inputs = []
-                    case _:
-                        pass
-            case BetaRawContentBlockStopEvent():
-                state.flush_pending_signature()
-                if state.current_tool_name and state.current_tool_call_id:
-                    metadata_tracker.record_token()
-                    state.flush_tool_call()
-            case BetaRawMessageDeltaEvent() as event:
-                # Some proxies (e.g. Bedrock-backed) send zero usage in message_start
-                # and only populate real token counts in message_delta. Override
-                # state values when delta carries non-None fields.
-                delta_input = getattr(event.usage, "input_tokens", None)
-                if delta_input:
-                    state.input_token = delta_input
-                delta_cached = getattr(event.usage, "cache_read_input_tokens", None)
-                if delta_cached:
-                    state.cached_token = delta_cached
-                state.update_cache_write_usage(event.usage)
-                total_input = state.input_token + state.cached_token + state.cache_write_token
-                metadata_tracker.set_usage(
-                    Usage(
-                        input_tokens=total_input,
-                        output_tokens=event.usage.output_tokens,
-                        cached_tokens=state.cached_token,
-                        cache_write_tokens=state.cache_write_token,
-                        cache_write_1h_tokens=min(state.cache_write_1h_token, state.cache_write_token),
-                        context_size=total_input + event.usage.output_tokens,
-                        context_limit=param.context_limit,
-                        max_tokens=param.max_tokens,
                     )
-                )
-                raw_stop_reason = event.delta.stop_reason
-                if isinstance(raw_stop_reason, str):
-                    state.stop_reason = _map_anthropic_stop_reason(raw_stop_reason)
-            case _:
-                pass
+                    raw_stop_reason = event.delta.stop_reason
+                    if isinstance(raw_stop_reason, str):
+                        state.stop_reason = _map_anthropic_stop_reason(raw_stop_reason)
+                case _:
+                    pass
+
+    if not terminal_received:
+        yield message.StreamErrorItem(
+            error="Anthropic stream ended before message_stop",
+            error_kind="premature_eof",
+            retryable=True,
+            had_reasoning=any(isinstance(part, message.ThinkingTextPart) for part in state.assistant_parts),
+        )
+        return
 
     parts = state.flush_all()
     if needs_deepseek_empty_thinking_fallback(parts, param=param, stop_reason=state.stop_reason):
@@ -494,8 +517,8 @@ class AnthropicLLMStream(LLMStreamABC):
                 if isinstance(item, message.AssistantMessage):
                     self._completed = True
                 yield item
-        except (anthropic.AnthropicError, httpx2.HTTPError) as e:
-            yield message.StreamErrorItem(error=f"{e.__class__.__name__} {e!s}")
+        except (anthropic.AnthropicError, httpx2.HTTPError, OSError) as e:
+            yield provider_exception_item(e, self._state.assistant_parts)
             self._metadata_tracker.set_model_name(str(self._param.model_id))
             self._metadata_tracker.set_response_id(self._state.response_id)
             metadata = self._metadata_tracker.finalize()
@@ -529,6 +552,7 @@ class AnthropicClient(LLMClientABC):
                 base_url=config.base_url,
                 default_headers={"User-Agent": _ANTHROPIC_USER_AGENT},
                 timeout=create_httpx2_http_timeout(),
+                max_retries=0,
                 http_client=create_httpx2_async_http_client(),
             )
         finally:
@@ -556,7 +580,10 @@ class AnthropicClient(LLMClientABC):
                 allow_thinking_display_updates=supports_thinking_display_updates(self.get_llm_config().base_url),
             )
         except AnthropicRequestTooLargeError as e:
-            return error_llm_stream(metadata_tracker, error=str(e))
+            return provider_error_stream(
+                metadata_tracker,
+                message.StreamErrorItem(error=str(e), error_kind="invalid_request", retryable=False),
+            )
 
         log_debug(
             lambda: debug_json(payload),
@@ -576,5 +603,4 @@ class AnthropicClient(LLMClientABC):
             llm_stream.request_image_hashes = request_image_hashes(payload["messages"])
             return llm_stream
         except (APIError, httpx2.HTTPError) as e:
-            error_message = f"{e.__class__.__name__} {e!s}"
-            return error_llm_stream(metadata_tracker, error=error_message)
+            return provider_error_stream(metadata_tracker, provider_exception_item(e))

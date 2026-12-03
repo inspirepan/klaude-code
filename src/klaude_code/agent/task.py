@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.attachments.collection import AttachmentUserInputs, collect_attachments
@@ -13,11 +15,18 @@ from klaude_code.agent.attachments.state import reset_attachment_loaded_flags
 from klaude_code.agent.cache_break_detection import CacheBreakReport, CacheTracker
 from klaude_code.agent.compaction import (
     CompactionReason,
+    fixed_thinking_budget,
     is_context_overflow,
     run_compaction,
     should_compact_threshold,
 )
 from klaude_code.agent.connectivity import is_connectivity_error
+from klaude_code.agent.context_hygiene import (
+    ContextHygieneState,
+    apply_context_hygiene,
+    prune_old_offloaded_tool_results,
+)
+from klaude_code.agent.context_usage import clamp_output_max_tokens, estimate_llm_input_tokens
 from klaude_code.agent.handoff import HandoffManager, run_handoff
 from klaude_code.agent.llm_request import LLMRequestLog, append_request_records
 from klaude_code.agent.model_fallback import (
@@ -27,6 +36,7 @@ from klaude_code.agent.model_fallback import (
 )
 from klaude_code.agent.step import StepError, StepExecutionContext, StepExecutor
 from klaude_code.const import (
+    DEFAULT_MAX_TOKENS,
     INITIAL_RETRY_DELAY_S,
     MAX_EMPTY_RESPONSE_RETRIES,
     MAX_FAILED_STEP_RETRIES,
@@ -49,6 +59,14 @@ from klaude_code.session.session import Session
 from klaude_code.tool import FileTracker, TodoContext, ToolABC, get_registry
 from klaude_code.tool.core.context import PeerControlPort, RunSubtask, TaskControlPort
 from klaude_code.tool.shell.task_manager import ShellTaskManager
+
+_MAX_LENGTH_CONTINUATIONS = 2
+_MIN_OUTPUT_TOKENS = 1_024
+_LENGTH_CONTINUATION_PROMPT = (
+    "The previous response reached its output token limit. Continue from where it stopped "
+    "without repeating the answer. Re-emit any tool calls that were truncated, with complete arguments."
+)
+_PARTIAL_OUTPUT_NOTICE = "Partial completion: the response reached the output token limit after two continuations."
 
 type RequestUserInteraction = Callable[
     [
@@ -245,6 +263,7 @@ class TaskExecutionContext:
     apply_llm_client_change: Callable[[LLMClientABC], AgentProfile] | None = None
     inject_pending_inputs: Callable[[], AsyncGenerator[events.Event]] | None = None
     inject_follow_up: Callable[[], AsyncGenerator[events.Event]] | None = None
+    hygiene_state: ContextHygieneState = field(default_factory=ContextHygieneState)
 
 
 def _build_task_file_change_summary(
@@ -275,6 +294,14 @@ class _CompactionRunResult:
     profile: AgentProfile | None = None
 
 
+@dataclass(frozen=True)
+class _StepPreflight:
+    history: list[message.HistoryEvent]
+    max_tokens: int | None
+    should_compact: bool
+    output_error: str | None
+
+
 class TaskExecutor:
     """Executes a complete task (multiple steps until no more tool calls).
 
@@ -299,6 +326,45 @@ class TaskExecutor:
     def include_attachment_inputs(self, items: Sequence[message.UserMessage]) -> None:
         self._admitted_attachment_inputs.extend(items)
 
+    def _preflight_step(self, profile: AgentProfile, cache: CacheTracker) -> _StepPreflight:
+        ctx = self._context
+        state = ctx.hygiene_state
+        previous_watermark = state.folded_up_to_index
+        history = apply_context_hygiene(ctx.session, state=state)
+        if state.folded_up_to_index != previous_watermark:
+            cache.notify_compaction()
+
+        config = profile.llm_client.get_llm_config()
+        input_tokens = estimate_llm_input_tokens(
+            history, system_prompt=profile.system_prompt, tools=profile.tools, supports_vision=config.supports_vision
+        )
+        requested = config.max_tokens if config.max_tokens is not None else DEFAULT_MAX_TOKENS
+        minimum_valid_output = fixed_thinking_budget(config) + 1
+        budget = clamp_output_max_tokens(
+            requested,
+            input_tokens,
+            config.context_limit,
+            min_output_floor=max(minimum_valid_output, min(requested, _MIN_OUTPUT_TOKENS)),
+        )
+        max_tokens = budget.max_tokens if budget.max_tokens < requested else None
+        threshold = ctx.sub_agent_state is None and should_compact_threshold(
+            session=ctx.session,
+            config=None,
+            llm_config=config,
+            estimated_input_tokens=input_tokens,
+        )
+        output_error = None
+        if requested < minimum_valid_output:
+            output_error = "The model's max_tokens must exceed its fixed thinking budget."
+        elif budget.max_tokens < minimum_valid_output:
+            output_error = "The context window has no room for the model's minimum output."
+        return _StepPreflight(
+            history=history,
+            max_tokens=max_tokens,
+            should_compact=requested >= minimum_valid_output and (threshold or budget.should_compact),
+            output_error=output_error,
+        )
+
     async def _collect_and_append_attachments(self) -> list[events.DeveloperMessageEvent]:
         ctx = self._context
         new_inputs = [
@@ -320,7 +386,6 @@ class TaskExecutor:
             ctx.profile.attachments,
             user_inputs=AttachmentUserInputs(messages=user_messages, refresh=self._refresh_attachment_inputs),
         )
-        self._refresh_attachment_inputs = False
         manager = ctx.session_ctx.shell_task_manager
         if manager is not None:
             tasks = await manager.list_tasks(ctx.session.id, work_dir=ctx.session.work_dir)
@@ -333,6 +398,18 @@ class TaskExecutor:
                         parts=[message.TextPart(text=f"Active background shell tasks in this session:\n{summary}")]
                     )
                 )
+        if self._refresh_attachment_inputs:
+            # Refresh tracker state without repeating attachments that survived compaction.
+            retained = [item for item in ctx.session.get_llm_history() if isinstance(item, message.DeveloperMessage)]
+            attachment_results = [
+                item
+                for item in attachment_results
+                if not any(
+                    item.parts == existing.parts and item.attachment_position == existing.attachment_position
+                    for existing in retained
+                )
+            ]
+        self._refresh_attachment_inputs = False
         events_to_emit: list[events.DeveloperMessageEvent] = []
         for item in attachment_results:
             events_to_emit.append(events.DeveloperMessageEvent(session_id=ctx.session_ctx.session_id, item=item))
@@ -512,6 +589,7 @@ class TaskExecutor:
                     llm_config=compact_client.get_llm_config(),
                     main_profile=profile,
                     request_log=request_log,
+                    hygiene_state=ctx.hygiene_state,
                 )
                 entry = compaction.to_entry(
                     first_kept_line=ctx.session.line_index_of(compaction.first_kept_index),
@@ -687,50 +765,20 @@ class TaskExecutor:
 
         skip_threshold_compaction = False
         empty_response_retries = 0
+        length_segments: list[str] = []
+        length_continuations = 0
+        length_budget_exhausted = False
 
         while True:
-            # Threshold-based compaction before starting a new step.
-            # This matters for multi-step tool loops where no new user input occurs.
-            if (
-                ctx.sub_agent_state is None
-                and not skip_threshold_compaction
-                and should_compact_threshold(
-                    session=ctx.session,
-                    config=None,
-                    llm_config=profile.llm_client.get_llm_config(),
-                )
-            ):
-                log_debug("[Compact] start", debug_type=DebugType.RESPONSE)
-                yield events.CompactionStartEvent(
-                    session_id=session_ctx.session_id,
-                    reason=CompactionReason.THRESHOLD.value,
-                )
-                threshold_result = _CompactionRunResult()
-                async for event in self._run_compaction_with_fallback(
-                    reason=CompactionReason.THRESHOLD,
-                    profile=profile,
-                    metadata_accumulator=metadata_accumulator,
-                    will_retry=False,
-                    result=threshold_result,
-                ):
-                    yield event
-                assert threshold_result.profile is not None
-                profile = threshold_result.profile
-                # For threshold compaction, failure should not take down the task.
-                if not threshold_result.succeeded and not threshold_result.nothing_to_compact:
-                    skip_threshold_compaction = True
-                    yield events.ErrorEvent(
-                        error_message=f"Compaction failed, continuing without compaction: {threshold_result.error}",
-                        can_retry=True,
-                        session_id=session_ctx.session_id,
-                    )
-
             step: StepExecutor | None = None
             step_succeeded = False
             last_error_message: str | None = None
             failed_attempts = 0
             unreachable_since: float | None = None
             unreachable_attempts = 0
+            effort_override: Literal["high", "medium"] | None = None
+            effort_downgrades = 0
+            attempted_compaction = False
 
             while failed_attempts <= MAX_FAILED_STEP_RETRIES:
                 # Includes the first request and requests after compaction/backoff.
@@ -741,6 +789,44 @@ class TaskExecutor:
                 # have their references loaded before this request.
                 for event in await self._collect_and_append_attachments():
                     yield event
+                preflight = self._preflight_step(profile, metadata_accumulator.cache)
+                if preflight.should_compact:
+                    if prune_old_offloaded_tool_results(ctx.session, state=ctx.hygiene_state) > 0:
+                        metadata_accumulator.cache.notify_compaction()
+                        preflight = self._preflight_step(profile, metadata_accumulator.cache)
+                    if preflight.should_compact and not attempted_compaction and not skip_threshold_compaction:
+                        attempted_compaction = True
+                        yield events.CompactionStartEvent(
+                            session_id=session_ctx.session_id,
+                            reason=CompactionReason.THRESHOLD.value,
+                        )
+                        threshold_result = _CompactionRunResult()
+                        async for event in self._run_compaction_with_fallback(
+                            reason=CompactionReason.THRESHOLD,
+                            profile=profile,
+                            metadata_accumulator=metadata_accumulator,
+                            will_retry=False,
+                            result=threshold_result,
+                        ):
+                            yield event
+                        assert threshold_result.profile is not None
+                        profile = threshold_result.profile
+                        if not threshold_result.succeeded and not threshold_result.nothing_to_compact:
+                            skip_threshold_compaction = True
+                            yield events.ErrorEvent(
+                                error_message=f"Compaction failed, continuing without compaction: {threshold_result.error}",
+                                can_retry=True,
+                                session_id=session_ctx.session_id,
+                            )
+                        continue
+                if preflight.output_error is not None:
+                    error_message = preflight.output_error
+                    yield events.ErrorEvent(
+                        error_message=error_message, can_retry=False, session_id=session_ctx.session_id
+                    )
+                    if ctx.sub_agent_state is not None:
+                        raise RuntimeError(error_message)
+                    return
                 step_context = StepExecutionContext(
                     session_ctx=session_ctx,
                     llm_client=profile.llm_client,
@@ -751,10 +837,15 @@ class TaskExecutor:
                     handoff_manager=self._handoff_manager,
                     prev_step_input_tokens=metadata_accumulator.prev_step_input_tokens,
                     cache_tracker=metadata_accumulator.cache,
+                    reasoning_effort_override=effort_override,
+                    request_history=preflight.history,
+                    max_tokens=preflight.max_tokens,
                 )
 
                 step = StepExecutor(step_context)
                 self._current_step = step
+                current_effort = effort_override or profile.llm_client.get_llm_config().effective_effort
+                lower_effort = _lower_reasoning_effort(current_effort) if effort_downgrades < 2 else None
 
                 try:
                     async for e in step.run():
@@ -808,18 +899,26 @@ class TaskExecutor:
                             case _:
                                 yield e
 
+                    if lower_effort is not None and step.reached_output_limit and step.reasoning_only:
+                        effort_override = lower_effort
+                        effort_downgrades += 1
+                        yield _retry_notice(
+                            f"Reasoning reached the output token limit, retrying with {lower_effort} effort",
+                            None,
+                            session_ctx.session_id,
+                        )
+                        continue
                     step_succeeded = True
                     break
                 except StepError as e:
                     last_error_message = str(e)
+                    stream_error = e.stream_error
                     # A step that streamed part of an answer before dropping
                     # appended that partial text to history for continuation, so
                     # retrying it again is not free: those attempts stay on the
                     # bounded budget even when the drop looks like a transport
                     # failure.
-                    endpoint_unreachable = (
-                        is_connectivity_error(last_error_message) and not step.preserved_partial_output
-                    )
+                    endpoint_unreachable = is_connectivity_error(stream_error) and not step.preserved_partial_output
                     if not endpoint_unreachable:
                         # Any answer from the endpoint, even an error one, ends
                         # the unreachable stretch.
@@ -851,6 +950,7 @@ class TaskExecutor:
                             if ctx.sub_agent_state is not None:
                                 raise RuntimeError(error_message) from overflow_result.error
                             return
+                        attempted_compaction = True
                         failed_attempts += 1
                         continue
 
@@ -859,12 +959,18 @@ class TaskExecutor:
                         profile, fallback_event = fallback_result
                         metadata_accumulator.cache.notify_compaction()
                         failed_attempts = 0
+                        effort_override = None
+                        attempted_compaction = False
                         yield fallback_event
                         continue
                     if is_fallbackable_llm_error(last_error_message):
                         break
 
-                    if "invalid assistant message: content or tool_calls must be set" in last_error_message.lower():
+                    if (
+                        stream_error.retryable is False
+                        or stream_error.error_kind in {"invalid_request", "auth"}
+                        or "invalid assistant message: content or tool_calls must be set" in last_error_message.lower()
+                    ):
                         # Replaying the same invalid history cannot recover this request.
                         yield events.ErrorEvent(
                             error_message=last_error_message,
@@ -872,6 +978,16 @@ class TaskExecutor:
                             session_id=session_ctx.session_id,
                         )
                         return
+
+                    if lower_effort is not None and stream_error.error_kind == "timeout" and step.reasoning_only:
+                        effort_override = lower_effort
+                        effort_downgrades += 1
+                        yield _retry_notice(
+                            f"Reasoning stream timed out, retrying with {lower_effort} effort",
+                            last_error_message,
+                            session_ctx.session_id,
+                        )
+                        continue
 
                     if endpoint_unreachable:
                         # The endpoint was never reached, so this failure says
@@ -899,6 +1015,10 @@ class TaskExecutor:
                     if failed_attempts < MAX_FAILED_STEP_RETRIES:
                         retry_number = failed_attempts + 1
                         delay = _retry_delay_seconds(retry_number)
+                        if stream_error.retry_after_s is not None and (
+                            stream_error.error_kind == "rate_limit" or stream_error.status_code == 503
+                        ):
+                            delay = max(delay, min(stream_error.retry_after_s, message.MAX_RETRY_AFTER_S))
                         yield _retry_notice(
                             f"Retrying {retry_number}/{MAX_FAILED_STEP_RETRIES} in {delay:.1f}s",
                             last_error_message,
@@ -926,6 +1046,17 @@ class TaskExecutor:
                 yield events.ErrorEvent(error_message=final_error, can_retry=False, session_id=session_ctx.session_id)
                 return
 
+            reached_output_limit = step is not None and step.reached_output_limit
+            if reached_output_limit and step is not None:
+                length_segments.append(step.task_result)
+                if length_continuations >= _MAX_LENGTH_CONTINUATIONS:
+                    length_budget_exhausted = True
+                    break
+                length_continuations += 1
+                session_ctx.append_history(
+                    [message.UserMessage(parts=message.text_parts_from_str(_LENGTH_CONTINUATION_PROMPT))]
+                )
+
             # A completed stream/tool batch is the safe insertion boundary.
             injected_input = False
             if ctx.inject_pending_inputs is not None:
@@ -933,6 +1064,10 @@ class TaskExecutor:
                     if isinstance(event, events.UserMessageEvent):
                         injected_input = True
                     yield event
+
+            if reached_output_limit:
+                empty_response_retries = 0
+                continue
 
             if self._handoff_manager is not None:
                 pending_handoff = self._handoff_manager.fetch_pending()
@@ -1001,7 +1136,7 @@ class TaskExecutor:
         task_duration_s = time.perf_counter() - self._started_at
         accumulated = metadata_accumulator.finalize(task_duration_s)
 
-        is_partial_metadata = step is not None and not step.continue_agent
+        is_partial_metadata = length_budget_exhausted or (step is not None and not step.continue_agent)
         accumulated.is_partial = is_partial_metadata
         yield events.TaskMetadataEvent(
             metadata=accumulated, session_id=session_ctx.session_id, is_partial=is_partial_metadata
@@ -1012,8 +1147,13 @@ class TaskExecutor:
             yield events.TaskFileChangeSummaryEvent(summary=file_change_summary, session_id=session_ctx.session_id)
             session_ctx.append_history([file_change_summary])
 
-        # Get task result from the final step.
-        task_result = step.task_result if step is not None else ""
+        if length_budget_exhausted:
+            yield events.ErrorEvent(
+                error_message=_PARTIAL_OUTPUT_NOTICE, can_retry=False, session_id=session_ctx.session_id
+            )
+            return
+
+        task_result = "".join(length_segments) + (step.task_result if step is not None else "")
 
         yield events.TaskFinishEvent(
             session_id=session_ctx.session_id,
@@ -1026,11 +1166,19 @@ def _build_tool_registry(tool_schemas: list[llm_param.ToolSchema]) -> dict[str, 
     return {name: tool_class for name, tool_class in get_registry().items() if name in available_tool_names}
 
 
+def _lower_reasoning_effort(effort: str | None) -> Literal["high", "medium"] | None:
+    if effort in {"ultra", "max", "xhigh"}:
+        return "high"
+    if effort == "high":
+        return "medium"
+    return None
+
+
 def _retry_delay_seconds(attempt: int) -> float:
     """Compute exponential backoff delay for the given attempt count."""
     capped_attempt = max(1, attempt)
     delay = INITIAL_RETRY_DELAY_S * (2 ** (capped_attempt - 1))
-    return min(delay, MAX_RETRY_DELAY_S)
+    return min(delay, MAX_RETRY_DELAY_S) * random.uniform(0.9, 1.0)
 
 
 def _retry_notice(headline: str, error_message: str | None, session_id: str) -> events.ErrorEvent:

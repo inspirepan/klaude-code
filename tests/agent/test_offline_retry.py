@@ -21,7 +21,7 @@ from klaude_code.agent.connectivity import is_connectivity_error
 from klaude_code.agent.step import StepError
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.const import MAX_FAILED_STEP_RETRIES, OFFLINE_RETRY_WINDOW_S
-from klaude_code.protocol import events, message
+from klaude_code.protocol import events, llm_param, message
 from klaude_code.session.session import Session
 from klaude_code.session.store_registry import close_default_store
 from klaude_code.tool.core.context import build_todo_context
@@ -66,7 +66,7 @@ class _FakeClock:
 
 
 def _build_executor(session: Session) -> TaskExecutor:
-    llm_config = SimpleNamespace(model_id="test-model", effective_effort=None)
+    llm_config = llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.OPENAI, model_id="test-model")
     llm_client = SimpleNamespace(model_name="test-model", get_llm_config=lambda: llm_config)
     session_ctx = SessionContext(
         session_id=session.id,

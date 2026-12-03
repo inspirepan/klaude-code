@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.agent.side_question import SideQuestionError, SideQuestionResult
 from klaude_code.protocol import events, message, op
@@ -23,7 +24,7 @@ def _handler(emit: Any) -> AgentOperationHandler:
 
 
 def _fake_agent(session: Session) -> Any:
-    return type("FakeAgent", (), {"session": session, "profile": object()})()
+    return type("FakeAgent", (), {"session": session, "profile": object(), "hygiene_state": ContextHygieneState()})()
 
 
 async def _drain(handler: AgentOperationHandler) -> None:

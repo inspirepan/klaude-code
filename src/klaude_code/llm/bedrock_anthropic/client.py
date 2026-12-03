@@ -446,11 +446,8 @@ async def parse_bedrock_stream(
     if request_id:
         state.response_id = request_id
 
-    stream: Any = response.get("stream")
-    if stream is None:
-        raise BedrockStreamError("Bedrock ConverseStream returned no stream")
-
-    iterator = iter(stream)
+    iterator = iter(response.get("stream") or ())
+    terminal_received = False
     while True:
         done, event = await asyncio.to_thread(_next_stream_event, iterator)
         if done:
@@ -517,6 +514,7 @@ async def parse_bedrock_stream(
             continue
 
         if "messageStop" in event:
+            terminal_received = True
             stop_reason = cast(str | None, event["messageStop"].get("stopReason"))
             state.stop_reason = _map_bedrock_stop_reason(stop_reason)
             continue
@@ -542,7 +540,14 @@ async def parse_bedrock_stream(
 
         raise BedrockStreamError(_format_bedrock_stream_error(event))
 
-    parts = state.flush_all()
+    if not terminal_received:
+        state.stop_reason = "error"
+        yield message.StreamErrorItem(
+            error="Bedrock Converse stream ended before messageStop",
+            error_kind="premature_eof",
+            retryable=True,
+        )
+    parts = state.flush_all() if terminal_received else state.get_partial_parts()
     if parts:
         metadata_tracker.record_token()
     metadata_tracker.set_model_name(str(param.model_id))

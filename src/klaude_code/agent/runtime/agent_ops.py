@@ -891,6 +891,7 @@ class AgentOperationHandler:
             result = await run_prompt_suggestion(
                 session=session,
                 main_profile=agent.profile,
+                hygiene_state=agent.hygiene_state,
             )
         except asyncio.CancelledError:
             log_debug(
@@ -1277,7 +1278,11 @@ class AgentOperationHandler:
         request_log = LLMRequestLog()
         try:
             result = await run_side_question(
-                session=session, main_profile=agent.profile, question=question, request_log=request_log
+                session=session,
+                main_profile=agent.profile,
+                question=question,
+                request_log=request_log,
+                hygiene_state=agent.hygiene_state,
             )
         except asyncio.CancelledError:
             # The session was cleared or the runtime is shutting down; whatever
@@ -1763,16 +1768,20 @@ class AgentOperationHandler:
                     task_id=task.ref.task_id,
                 )
 
+            partial = False
             async for event in agent.run_task(user_input, run_subtask=_runner):
                 if isinstance(event, events.ErrorEvent) and not event.can_retry:
                     agent.session.runtime.error = SessionError(message=event.error_message)
                     agent.session.finish_turn("failed")
-                elif isinstance(event, events.TaskMetadataEvent) and event.is_partial:
-                    agent.session.finish_turn("interrupted", reason="input_cancelled")
+                elif isinstance(event, events.TaskMetadataEvent):
+                    partial = event.is_partial
                 elif isinstance(event, events.TaskFinishEvent):
-                    agent.session.finish_turn(
-                        "interrupted" if events.is_cancelled_task_result(event.task_result) else "succeeded"
-                    )
+                    if partial:
+                        agent.session.finish_turn("interrupted", reason="input_cancelled")
+                    else:
+                        agent.session.finish_turn(
+                            "interrupted" if events.is_cancelled_task_result(event.task_result) else "succeeded"
+                        )
                 await self._emit_event(event)
                 if isinstance(event, events.TaskStartEvent):
                     actor = self._get_session_actor(session_id)
@@ -1783,7 +1792,8 @@ class AgentOperationHandler:
 
             # Task completed normally — predict the user's next prompt in the
             # background. Cancelled implicitly when the next user turn starts.
-            self._schedule_prompt_suggestion(agent)
+            if agent.session.runtime.error is None:
+                self._schedule_prompt_suggestion(agent)
 
         except asyncio.CancelledError:
             agent.session.finish_turn("interrupted", reason="user_interrupt")
@@ -1864,6 +1874,7 @@ class AgentOperationHandler:
                         cancel=cancel_event,
                         main_profile=agent.profile,
                         request_log=request_log,
+                        hygiene_state=agent.hygiene_state,
                     )
                     break
                 except asyncio.CancelledError:

@@ -12,9 +12,11 @@ how reasoning is represented (``reasoning_details`` vs ``reasoning_content``).
 
 from __future__ import annotations
 
+import asyncio
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -25,6 +27,7 @@ import pydantic
 from openai import AsyncStream
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 
+from klaude_code.const import LLM_HTTP_TIMEOUT_READ
 from klaude_code.llm.client import LLMStreamABC
 from klaude_code.llm.stream_parts import (
     append_text_part,
@@ -32,10 +35,81 @@ from klaude_code.llm.stream_parts import (
     build_partial_message,
     build_partial_parts,
 )
-from klaude_code.llm.usage import MetadataTracker, convert_usage
+from klaude_code.llm.usage import ErrorLLMStream, MetadataTracker, convert_usage
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import StopReason
+
+
+class StreamProgress[T]:
+    """Bound the time between meaningful provider events."""
+
+    def __init__(self, read_timeout: float | None = None) -> None:
+        self._read_timeout = LLM_HTTP_TIMEOUT_READ if read_timeout is None else read_timeout
+        self._deadline = 0.0
+
+    def mark(self) -> None:
+        self._deadline = asyncio.get_running_loop().time() + self._read_timeout
+
+    @asynccontextmanager
+    async def events(self, stream: AsyncIterable[T]) -> AsyncIterator[AsyncIterator[T]]:
+        iterator = aiter(stream)
+        self.mark()
+        try:
+            yield self._read(iterator)
+        finally:
+            close = getattr(stream, "close", None) or getattr(iterator, "aclose", None)
+            if close is not None:
+                await close()
+
+    async def _read(self, iterator: AsyncIterator[T]) -> AsyncIterator[T]:
+        while True:
+            try:
+                if asyncio.get_running_loop().time() >= self._deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(self._deadline):
+                    event = await anext(iterator)
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise TimeoutError(f"No stream progress for {self._read_timeout:g}s") from exc
+            yield event
+
+
+def provider_exception_item(exc: Exception, parts: list[message.Part] | None = None) -> message.StreamErrorItem:
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None) or getattr(exc, "code", None)
+    body = getattr(exc, "body", None)
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str) and isinstance(body, dict):
+        nested = body.get("error")
+        details = nested if isinstance(nested, dict) else body
+        code = details.get("code") or details.get("type")
+    headers = getattr(response, "headers", None)
+    error = message.StreamErrorItem.from_provider_error(
+        f"{type(exc).__name__} {exc!s}",
+        status_code=status if isinstance(status, int) else None,
+        code=code if isinstance(code, str) else None,
+        retry_after=headers.get("retry-after") if headers is not None else None,
+        had_reasoning=any(
+            isinstance(part, message.ThinkingSignaturePart)
+            or (isinstance(part, message.ThinkingTextPart) and bool(part.text))
+            for part in parts or ()
+        ),
+    )
+    if error.error_kind is None:
+        classes = {cls.__name__ for cls in type(exc).__mro__}
+        if classes & {"TimeoutError", "TimeoutException", "APITimeoutError"}:
+            error.error_kind, error.retryable = "timeout", True
+        elif classes & {"ConnectionError", "TransportError", "APIConnectionError", "gaierror"}:
+            error.error_kind, error.retryable = "connection", True
+    return error
+
+
+def provider_error_stream(metadata_tracker: MetadataTracker, error: message.StreamErrorItem) -> ErrorLLMStream:
+    return ErrorLLMStream(
+        [error, message.AssistantMessage(parts=[], usage=metadata_tracker.finalize(), stop_reason="error")]
+    )
 
 
 def normalize_tool_name(name: str) -> str:
@@ -315,6 +389,7 @@ async def parse_chat_completions_stream(
     reasoning_handler: ReasoningHandlerABC,
     on_event: Callable[[object], None] | None = None,
     provider_prefix: str = "",
+    read_timeout: float | None = None,
 ) -> AsyncGenerator[message.LLMStreamItem]:
     """Parse OpenAI Chat Completions stream into stream items.
 
@@ -323,98 +398,119 @@ async def parse_chat_completions_stream(
     for cancellation scenarios.
     """
 
+    progress = StreamProgress[ChatCompletionChunk](read_timeout)
+    terminal_received = False
     try:
-        async for event in stream:
-            if on_event is not None:
-                on_event(event)
+        async with progress.events(stream) as stream_events:
+            async for event in stream_events:
+                if on_event is not None:
+                    on_event(event)
 
-            event_id = getattr(event, "id", None)
-            if not state.response_id and event_id:
-                state.set_response_id(str(event_id))
-                reasoning_handler.set_response_id(str(event_id))
+                event_id = getattr(event, "id", None)
+                if not state.response_id and event_id:
+                    state.set_response_id(str(event_id))
+                    reasoning_handler.set_response_id(str(event_id))
 
-            if (event_usage := getattr(event, "usage", None)) is not None:
-                metadata_tracker.set_usage(convert_usage(event_usage, param.context_limit, param.max_tokens))
-            if event_model := getattr(event, "model", None):
-                metadata_tracker.set_model_name(str(event_model))
-            if provider := getattr(event, "provider", None):
-                metadata_tracker.set_provider(f"{provider_prefix}{provider}")
+                if (event_usage := getattr(event, "usage", None)) is not None:
+                    metadata_tracker.set_usage(convert_usage(event_usage, param.context_limit, param.max_tokens))
+                if event_model := getattr(event, "model", None):
+                    metadata_tracker.set_model_name(str(event_model))
+                if provider := getattr(event, "provider", None):
+                    metadata_tracker.set_provider(f"{provider_prefix}{provider}")
 
-            choices = cast(Any, getattr(event, "choices", None))
-            if not choices:
-                continue
+                choices = cast(Any, getattr(event, "choices", None))
+                if not choices:
+                    continue
 
-            # Support Moonshot Kimi K2's usage field in choice
-            choice0 = choices[0]
-            if choice_usage := getattr(choice0, "usage", None):
-                try:
-                    usage = openai.types.CompletionUsage.model_validate(choice_usage)
-                    metadata_tracker.set_usage(convert_usage(usage, param.context_limit, param.max_tokens))
-                except pydantic.ValidationError:
-                    pass
+                # Support Moonshot Kimi K2's usage field in choice
+                choice0 = choices[0]
+                if choice_usage := getattr(choice0, "usage", None):
+                    try:
+                        usage = openai.types.CompletionUsage.model_validate(choice_usage)
+                        metadata_tracker.set_usage(convert_usage(usage, param.context_limit, param.max_tokens))
+                    except pydantic.ValidationError:
+                        pass
 
-            delta = cast(Any, getattr(choice0, "delta", None))
-            if delta is None:
-                continue
+                finish_reason = getattr(choice0, "finish_reason", None)
+                if isinstance(finish_reason, str) and finish_reason.strip():
+                    terminal_received = True
+                    state.stop_reason = _map_finish_reason(finish_reason)
+                    progress.mark()
 
-            finish_reason = getattr(choice0, "finish_reason", None)
-            if isinstance(finish_reason, str):
-                state.stop_reason = _map_finish_reason(finish_reason)
+                delta = cast(Any, getattr(choice0, "delta", None))
+                if delta is None:
+                    continue
 
-            # Reasoning
-            reasoning_result = reasoning_handler.on_delta(delta)
-            if reasoning_result.handled:
-                for output in reasoning_result.outputs:
-                    if isinstance(output, str):
-                        if not output:
-                            continue
-                        metadata_tracker.record_token()
-                        state.append_thinking_text(
-                            output,
-                            reasoning_field=reasoning_result.reasoning_field,
-                            reasoning_format=reasoning_result.reasoning_format,
-                            reasoning_id=reasoning_result.reasoning_id,
-                        )
-                        yield message.ThinkingTextDelta(content=output, response_id=state.response_id)
-                    else:
-                        state.assistant_parts.append(output)
+                # Reasoning
+                reasoning_result = reasoning_handler.on_delta(delta)
+                if reasoning_result.handled:
+                    for output in reasoning_result.outputs:
+                        if isinstance(output, str):
+                            if not output:
+                                continue
+                            progress.mark()
+                            metadata_tracker.record_token()
+                            state.append_thinking_text(
+                                output,
+                                reasoning_field=reasoning_result.reasoning_field,
+                                reasoning_format=reasoning_result.reasoning_format,
+                                reasoning_id=reasoning_result.reasoning_id,
+                            )
+                            yield message.ThinkingTextDelta(content=output, response_id=state.response_id)
+                        else:
+                            progress.mark()
+                            state.assistant_parts.append(output)
 
-            content_str = str(content) if (content := getattr(delta, "content", None)) is not None else ""
+                content_str = str(content) if (content := getattr(delta, "content", None)) is not None else ""
 
-            if content_str and (
-                (state.assistant_parts and isinstance(state.assistant_parts[-1], message.TextPart))
-                or content_str.strip()
-            ):
-                metadata_tracker.record_token()
-                state.append_text(content_str)
-                yield message.AssistantTextDelta(
-                    content=content_str,
-                    response_id=state.response_id,
-                )
-
-            # Tool
-            if (tool_calls := getattr(delta, "tool_calls", None)) and len(tool_calls) > 0:
-                metadata_tracker.record_token()
-                for tc in tool_calls:
-                    tc_index = getattr(tc, "index", None)
-                    if not isinstance(tc_index, int):
-                        continue
-                    fn = getattr(tc, "function", None)
-                    fn_name = getattr(fn, "name", None) if fn is not None else None
-                    fn_args = getattr(fn, "arguments", None) if fn is not None else None
-                    tc_id = getattr(tc, "id", None)
-
-                    state.upsert_tool_call(
-                        tc_index=tc_index,
-                        call_id=str(tc_id) if isinstance(tc_id, str) else None,
-                        name=str(fn_name) if isinstance(fn_name, str) else None,
-                        arguments=str(fn_args) if isinstance(fn_args, str) else None,
+                if content_str and (
+                    (state.assistant_parts and isinstance(state.assistant_parts[-1], message.TextPart))
+                    or content_str.strip()
+                ):
+                    metadata_tracker.record_token()
+                    progress.mark()
+                    state.append_text(content_str)
+                    yield message.AssistantTextDelta(
+                        content=content_str,
+                        response_id=state.response_id,
                     )
-                    if tool_start := state.take_tool_call_start(tc_index):
-                        yield tool_start
-    except (openai.OpenAIError, httpx.HTTPError) as e:
-        yield message.StreamErrorItem(error=f"{e.__class__.__name__} {e!s}")
-        state.stop_reason = "error"
+
+                # Tool
+                if (tool_calls := getattr(delta, "tool_calls", None)) and len(tool_calls) > 0:
+                    metadata_tracker.record_token()
+                    for tc in tool_calls:
+                        tc_index = getattr(tc, "index", None)
+                        if not isinstance(tc_index, int):
+                            continue
+                        fn = getattr(tc, "function", None)
+                        fn_name = getattr(fn, "name", None) if fn is not None else None
+                        fn_args = getattr(fn, "arguments", None) if fn is not None else None
+                        tc_id = getattr(tc, "id", None)
+
+                        if not any((tc_id, fn_name, fn_args)):
+                            continue
+                        progress.mark()
+                        state.upsert_tool_call(
+                            tc_index=tc_index,
+                            call_id=str(tc_id) if isinstance(tc_id, str) else None,
+                            name=str(fn_name) if isinstance(fn_name, str) else None,
+                            arguments=str(fn_args) if isinstance(fn_args, str) else None,
+                        )
+                        if tool_start := state.take_tool_call_start(tc_index):
+                            yield tool_start
+    except (openai.OpenAIError, httpx.HTTPError, OSError) as e:
+        if not terminal_received:
+            yield provider_exception_item(e, state.assistant_parts)
+            state.stop_reason = "error"
+
+    if not terminal_received and state.stop_reason != "error":
+        yield message.StreamErrorItem(
+            error="Chat Completions stream ended before finish_reason",
+            error_kind="premature_eof",
+            retryable=True,
+            had_reasoning=any(isinstance(part, message.ThinkingTextPart) for part in state.assistant_parts),
+        )
+        return
 
     # On error, use partial parts (excluding incomplete tool calls) for potential prefill on retry
     parts = state.get_partial_parts() if state.stop_reason == "error" else list(state.assistant_parts)
@@ -442,6 +538,7 @@ class OpenAILLMStream(LLMStreamABC):
         reasoning_handler: ReasoningHandlerABC,
         on_event: Callable[[object], None] | None = None,
         provider_prefix: str = "",
+        read_timeout: float | None = None,
     ) -> None:
         self._stream = stream
         self._param = param
@@ -449,6 +546,7 @@ class OpenAILLMStream(LLMStreamABC):
         self._reasoning_handler = reasoning_handler
         self._on_event = on_event
         self._provider_prefix = provider_prefix
+        self._read_timeout = read_timeout
         self._state = StreamStateManager(
             param_model=str(param.model_id),
         )
@@ -466,6 +564,7 @@ class OpenAILLMStream(LLMStreamABC):
             reasoning_handler=self._reasoning_handler,
             on_event=self._on_event,
             provider_prefix=self._provider_prefix,
+            read_timeout=self._read_timeout,
         ):
             if isinstance(item, message.AssistantMessage):
                 self._completed = True

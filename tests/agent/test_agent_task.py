@@ -3,11 +3,23 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from pathlib import Path
-from typing import Any, ClassVar
+from types import SimpleNamespace
+from typing import Any, ClassVar, cast
 
 import pytest
+from anthropic.types.beta import (
+    BetaRawContentBlockDeltaEvent,
+    BetaRawContentBlockStartEvent,
+    BetaRawContentBlockStopEvent,
+    BetaRawMessageDeltaEvent,
+    BetaRawMessageStopEvent,
+    BetaRawMessageStreamEvent,
+)
+from openai import AsyncStream
+from openai.types import responses
+from openai.types.chat import ChatCompletionChunk
 
 import klaude_code.agent.runtime.llm as runtime_llm
 import klaude_code.agent.task as task_module
@@ -19,8 +31,12 @@ from klaude_code.agent.compaction import CompactionResult
 from klaude_code.agent.runtime.llm import FallbackLLMClient
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.config.config import Config, ModelConfigCandidate
+from klaude_code.llm.anthropic.client import AnthropicLLMStream
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
+from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.openai_compatible.client import build_payload
+from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, OpenAILLMStream
+from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker, error_stream_items
 from klaude_code.protocol import events, llm_param, message
 from klaude_code.protocol.models import AtFileOpsUIItem, ExternalFileChangesUIItem, TaskMetadataItem, Usage
@@ -649,8 +665,9 @@ def test_steering_is_checked_before_first_compacted_and_retried_requests(
         monkeypatch.setattr(task_module, "_retry_delay_seconds", lambda _: 0)
         if boundary in ("overflow", "retry"):
             harness.fake_llm.enqueue(
-                message.StreamErrorItem(
-                    error="maximum context length exceeded" if boundary == "overflow" else "temporary failure"
+                message.StreamErrorItem.from_provider_error(
+                    "maximum context length exceeded" if boundary == "overflow" else "temporary failure",
+                    status_code=400 if boundary == "overflow" else 503,
                 )
             )
         elif boundary == "complete":
@@ -813,6 +830,302 @@ class MockEchoTool(ToolABC):
             status="success",
             output_text=f"echo: {args['text']}",
         )
+
+
+async def _provider_frames[T](frames: list[T]) -> AsyncGenerator[T]:
+    for frame in frames:
+        yield frame
+
+
+def _provider_tool_stream(provider: str, param: llm_param.LLMCallParameter, *, terminated: bool) -> LLMStreamABC:
+    arguments = '{"text":"confirmed"}'
+    metadata = MetadataTracker()
+    if provider == "responses":
+        response_frames: list[responses.ResponseStreamEvent] = [
+            responses.ResponseOutputItemDoneEvent(
+                type="response.output_item.done",
+                sequence_number=1,
+                output_index=0,
+                item=responses.ResponseFunctionToolCall(
+                    type="function_call", call_id="call_echo", name="echo", arguments=arguments
+                ),
+            )
+        ]
+        if terminated:
+            response_frames.append(
+                responses.ResponseCompletedEvent(
+                    type="response.completed",
+                    sequence_number=2,
+                    response=responses.Response.model_construct(id="resp_echo", status="completed", output=[]),
+                )
+            )
+        return ResponsesLLMStream(_provider_frames(response_frames), param=param, metadata_tracker=metadata)
+
+    if provider == "anthropic":
+        anthropic_frames: list[BetaRawMessageStreamEvent] = [
+            BetaRawContentBlockStartEvent.model_validate(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "call_echo", "name": "echo", "input": {}},
+                }
+            ),
+            BetaRawContentBlockDeltaEvent.model_validate(
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": arguments},
+                }
+            ),
+            BetaRawContentBlockStopEvent(type="content_block_stop", index=0),
+            BetaRawMessageDeltaEvent.model_validate(
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}}
+            ),
+        ]
+        if terminated:
+            anthropic_frames.append(BetaRawMessageStopEvent(type="message_stop"))
+
+        async def open_stream() -> AsyncGenerator[object]:
+            return _provider_frames(anthropic_frames)
+
+        return AnthropicLLMStream(open_stream(), param=param, metadata_tracker=metadata)
+
+    chat_frames = [
+        ChatCompletionChunk.model_validate(
+            {
+                "id": "chat_echo",
+                "created": 0,
+                "model": "fake-model",
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_echo", "function": {"name": "echo", "arguments": arguments}}
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+    ]
+    if terminated:
+        chat_frames.append(
+            ChatCompletionChunk.model_validate(
+                {
+                    "id": "chat_echo",
+                    "created": 0,
+                    "model": "fake-model",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                }
+            )
+        )
+    return OpenAILLMStream(
+        cast(AsyncStream[ChatCompletionChunk], cast(object, _provider_frames(chat_frames))),
+        param=param,
+        metadata_tracker=metadata,
+        reasoning_handler=DefaultReasoningHandler(param_model="fake-model", response_id=None),
+    )
+
+
+@pytest.mark.parametrize("provider", ["responses", "anthropic", "chat_completions"])
+@pytest.mark.parametrize("terminated", [False, True])
+def test_provider_terminal_event_gates_tool_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, terminated: bool
+) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch, tools={"echo": MockEchoTool})
+        monkeypatch.setattr(MockEchoTool, "calls", [])
+        monkeypatch.setattr(task_module, "MAX_FAILED_STEP_RETRIES", 0)
+        requests = 0
+
+        async def request(param: llm_param.LLMCallParameter) -> LLMStreamABC:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return _provider_tool_stream(provider, param, terminated=terminated)
+            return ScriptedLLMStream([_text_assistant_message("done")])
+
+        monkeypatch.setattr(harness.fake_llm, "call", request)
+        collected = await harness.run_task()
+        history = harness.get_history_messages()
+        errors = [item for item in history if isinstance(item, message.StreamErrorItem)]
+        if terminated:
+            assert MockEchoTool.calls == ["confirmed"]
+            assert not errors
+            assert any(isinstance(event, events.TaskFinishEvent) for event in collected)
+        else:
+            assert not MockEchoTool.calls
+            assert [(item.error_kind, item.retryable) for item in errors] == [("premature_eof", True)]
+            assert not any(isinstance(item, message.AssistantMessage | message.ToolResultMessage) for item in history)
+            assert not any(isinstance(event, events.ToolCallEvent) for event in collected)
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 422])
+def test_permanent_provider_errors_fail_on_first_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch)
+        cause = f"Provider rejected the request ({status_code})"
+        harness.fake_llm.enqueue(message.StreamErrorItem.from_provider_error(cause, status_code=status_code))
+        harness.fake_llm.enqueue(_text_assistant_message("unused"))
+        collected = await harness.run_task()
+        assert harness.fake_llm.pending_count == 1
+        assert [
+            (event.error_message, event.can_retry) for event in collected if isinstance(event, events.ErrorEvent)
+        ] == [(cause, False)]
+
+    arun(_test())
+
+
+@pytest.mark.parametrize(("status_code", "retry_after_s", "expected_delay"), [(429, 12, 12), (503, 120, 60)])
+def test_provider_backoff_honors_bounded_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int, retry_after_s: float, expected_delay: float
+) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch)
+        delays: list[float] = []
+
+        async def sleep(delay: float) -> None:
+            delays.append(delay)
+
+        monkeypatch.setattr(task_module, "asyncio", SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError))
+        harness.fake_llm.enqueue(
+            message.StreamErrorItem(
+                error="provider busy",
+                error_kind="rate_limit" if status_code == 429 else "server",
+                status_code=status_code,
+                retry_after_s=retry_after_s,
+                retryable=True,
+            )
+        )
+        harness.fake_llm.enqueue(_text_assistant_message("recovered"))
+        collected = await harness.run_task()
+        assert delays == [expected_delay]
+        assert [event.task_result for event in collected if isinstance(event, events.TaskFinishEvent)] == ["recovered"]
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("failure", ["timeout", "length"])
+def test_reasoning_only_failure_reduces_effort_for_one_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch)
+        config = harness.fake_llm.get_llm_config()
+        config.thinking = llm_param.Thinking(reasoning_effort="xhigh", reasoning_summary="detailed")
+        monkeypatch.setattr(task_module, "_retry_delay_seconds", lambda _: 0.0)
+        failed_attempts = 3 if failure == "timeout" else 2
+        efforts: list[str | None] = []
+        attempt = 0
+
+        def request(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
+            nonlocal attempt
+            attempt += 1
+            param = apply_config_defaults(param, config)
+            assert param.thinking is not None
+            assert param.thinking.reasoning_summary == "detailed"
+            efforts.append(param.thinking.reasoning_effort)
+            if attempt > failed_attempts:
+                return [_text_assistant_message("done")]
+            thinking = message.ThinkingTextDelta(content="still thinking", response_id=f"r{attempt}")
+            if failure == "timeout":
+                return [
+                    thinking,
+                    message.StreamErrorItem(
+                        error="APITimeoutError request timed out",
+                        error_kind="timeout",
+                        had_reasoning=True,
+                        retryable=True,
+                    ),
+                ]
+            return [
+                thinking,
+                message.AssistantMessage(parts=[message.ThinkingTextPart(text=thinking.content)], stop_reason="length"),
+            ]
+
+        for _ in range(failed_attempts + 2):
+            harness.fake_llm.enqueue_factory(request)
+        first_turn = await harness.run_task()
+        second_turn = await harness.run_task("next turn")
+        expected = (
+            ["xhigh", "high", "medium", "medium", "xhigh"]
+            if failure == "timeout"
+            else ["xhigh", "high", "medium", "xhigh"]
+        )
+        assert efforts == expected
+        assert harness.session.model_effort == "xhigh"
+        assert config.thinking.reasoning_effort == "xhigh"
+        assert harness.get_user_texts() == ["hello", "next turn"]
+        assert harness.get_assistant_texts() == ["done", "done"]
+        assert not any(
+            "Endpoint unreachable" in event.error_message
+            for event in first_turn
+            if isinstance(event, events.ErrorEvent)
+        )
+        assert [event.task_result for event in second_turn if isinstance(event, events.TaskFinishEvent)] == ["done"]
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_output_limit_rejects_every_tool_call_and_bounds_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovered: bool
+) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch, tools={"echo": MockEchoTool})
+        monkeypatch.setattr(MockEchoTool, "calls", [])
+        first = _tool_call_assistant_message(
+            [("echo", "complete", '{"text":"available"}'), ("echo", "cut", '{"text":')],
+            text="first ",
+        ).model_copy(update={"stop_reason": "length"})
+        harness.fake_llm.enqueue(first)
+
+        def next_request(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
+            results = [item for item in param.input if isinstance(item, message.ToolResultMessage)]
+            assert [(result.call_id, result.status) for result in results] == [("complete", "error"), ("cut", "error")]
+            assert all(
+                "output token limit" in result.output_text and "Re-emit" in result.output_text for result in results
+            )
+            assistant = next(item for item in param.input if isinstance(item, message.AssistantMessage))
+            assert [
+                json.loads(part.arguments_json) for part in assistant.parts if isinstance(part, message.ToolCallPart)
+            ] == [{"text": "available"}, {}]
+            assert isinstance(param.input[-1], message.UserMessage)
+            assert "Continue from where it stopped" in message.join_text_parts(param.input[-1].parts)
+            return [_text_assistant_message("second", stop_reason="stop" if recovered else "length")]
+
+        harness.fake_llm.enqueue_factory(next_request)
+        if not recovered:
+            harness.fake_llm.enqueue(_text_assistant_message(" third", stop_reason="length"))
+        collected = await harness.run_task()
+        assert not MockEchoTool.calls
+        assert harness.get_assistant_texts() == (["first ", "second"] if recovered else ["first ", "second", " third"])
+        assert len(harness.get_user_texts()) == (2 if recovered else 3)
+        assert not any(isinstance(event, events.ToolCallEvent) for event in collected)
+        assert [event.status for event in collected if isinstance(event, events.ToolResultEvent)] == ["error", "error"]
+        metadata = [event for event in collected if isinstance(event, events.TaskMetadataEvent)]
+        assert len(metadata) == 1 and metadata[0].is_partial is not recovered
+        finishes = [event.task_result for event in collected if isinstance(event, events.TaskFinishEvent)]
+        if recovered:
+            assert finishes == ["first second"]
+        else:
+            assert finishes == []
+            assert any(
+                isinstance(event, events.ErrorEvent)
+                and not event.can_retry
+                and "Partial completion" in event.error_message
+                for event in collected
+            )
+            assert isinstance(collected[-1], events.ErrorEvent)
+
+    arun(_test())
 
 
 class MockUpperTool(ToolABC):
@@ -1220,13 +1533,21 @@ def test_stream_error_retry_includes_previous_tool_step_history(
     arun(_test())
 
 
-def test_fallback_model_rebuilds_profile_and_replays_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("error_text", "status_code"),
+    [
+        ("RateLimitError insufficient_quota: credits exhausted", 429),
+        ("PermissionDeniedError: does not have access to model", 403),
+    ],
+)
+def test_fallback_model_rebuilds_profile_and_replays_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_text: str, status_code: int
+) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
     async def _test() -> None:
-        def _never_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-            del session, config, llm_config
+        def _never_compact(**_: Any) -> bool:
             return False
 
         monkeypatch.setattr(task_module, "should_compact_threshold", _never_compact)
@@ -1243,12 +1564,7 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(tmp_path: Path, mon
         )
         first_client = ConfiguredScriptedClient(
             first_config,
-            [
-                error_stream_items(
-                    MetadataTracker(llm_param.Cost()),
-                    error="RateLimitError insufficient_quota: credits exhausted",
-                )
-            ],
+            [[message.StreamErrorItem.from_provider_error(error_text, status_code=status_code)]],
         )
         second_client = ConfiguredScriptedClient(
             second_config,
@@ -1346,8 +1662,7 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
-    def _always_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-        del session, config, llm_config
+    def _always_compact(**_: Any) -> bool:
         return True
 
     monkeypatch.setattr(task_module, "should_compact_threshold", _always_compact)
@@ -1457,8 +1772,7 @@ def test_fork_compaction_falls_back_inherited_main_model(tmp_path: Path, monkeyp
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
-    def _always_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-        del session, config, llm_config
+    def _always_compact(**_: Any) -> bool:
         return True
 
     monkeypatch.setattr(task_module, "should_compact_threshold", _always_compact)
@@ -1579,8 +1893,7 @@ def test_fork_compaction_uses_explicit_compact_client_for_fallback(
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
-    def _always_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-        del session, config, llm_config
+    def _always_compact(**_: Any) -> bool:
         return True
 
     monkeypatch.setattr(task_module, "should_compact_threshold", _always_compact)

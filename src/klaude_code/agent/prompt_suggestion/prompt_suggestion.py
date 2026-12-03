@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.cache_safe import CacheSafeParams, build_cache_safe_messages
+from klaude_code.agent.compaction import fixed_thinking_budget
+from klaude_code.agent.context_hygiene import ContextHygieneState, project_context_history
 from klaude_code.log import DebugType, log_debug
 from klaude_code.prompts.prompt_suggestion import PROMPT_SUGGESTION_PROMPT
 from klaude_code.protocol import llm_param, message
@@ -87,21 +89,25 @@ async def run_prompt_suggestion(
     session: Session,
     main_profile: AgentProfile,
     cancel: asyncio.Event | None = None,
+    hygiene_state: ContextHygieneState | None = None,
 ) -> PromptSuggestionResult | None:
     """Ask the main LLM to predict the user's next prompt.
 
     Returns a result object after a successful model call, or ``None`` when the
     call/stream failed before a usable response was produced.
 
-    The wire prefix equals ``session.get_llm_history()`` (parent's most recent
-    request), and the appended UserMessage is the suggestion instruction.
+    The wire prefix uses the parent's current context projection, followed by
+    a UserMessage with the suggestion instruction.
     tools/system/thinking come from ``main_profile`` — must not be changed
     here or cache will miss.
     """
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
 
-    prefix = session.get_llm_history()
+    if fixed_thinking_budget(main_profile.llm_client.get_llm_config()) >= _MAX_SUGGESTION_TOKENS:
+        return None
+
+    prefix = project_context_history(session.get_llm_history(), state=hygiene_state)
     extra: list[message.HistoryEvent] = [message.UserMessage(parts=[message.TextPart(text=PROMPT_SUGGESTION_PROMPT)])]
     cache_safe = CacheSafeParams(
         profile=main_profile,

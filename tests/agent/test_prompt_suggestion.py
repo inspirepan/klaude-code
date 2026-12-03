@@ -1,18 +1,21 @@
+import asyncio
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.prompt_suggestion.prompt_suggestion import (
     _MAX_PARENT_UNCACHED_TOKENS,  # pyright: ignore[reportPrivateUsage]
     _filter_reason,  # pyright: ignore[reportPrivateUsage]
     _finalize_result,  # pyright: ignore[reportPrivateUsage]
     _normalize,  # pyright: ignore[reportPrivateUsage]
+    run_prompt_suggestion,
     should_suggest,
 )
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
-from klaude_code.protocol import message
+from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import Usage
 from klaude_code.protocol.models.common import StopReason
 from klaude_code.session.session import Session
@@ -188,3 +191,18 @@ class TestFinalizeResult(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_prompt_suggestion_skips_invalid_fixed_thinking_budget(tmp_path: Path) -> None:
+    from tests.agent.agent_harness import FakeLLMClient
+
+    client = FakeLLMClient()
+    config = client.get_llm_config()
+    config.protocol = llm_param.LLMClientProtocol.ANTHROPIC
+    config.max_tokens = 8_192
+    config.thinking = llm_param.Thinking(type="enabled", budget_tokens=4_096)
+    client.enqueue(message.AssistantMessage(parts=message.text_parts_from_str("try the changes"), stop_reason="stop"))
+    profile = AgentProfile(llm_client=client, system_prompt="", tools=[], attachments=[])
+    result = asyncio.run(run_prompt_suggestion(session=Session(work_dir=tmp_path), main_profile=profile))
+    assert result is None
+    assert client.pending_count == 1

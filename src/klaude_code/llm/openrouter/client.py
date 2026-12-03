@@ -7,6 +7,7 @@ from openai.types.chat.completion_create_params import CompletionCreateParamsStr
 
 from klaude_code.const import (
     ANTHROPIC_BETA_INTERLEAVED_THINKING,
+    GEMINI4_HTTP_READ_TIMEOUT_S,
     OPENROUTER_BASE_URL,
 )
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
@@ -130,6 +131,7 @@ class OpenRouterClient(LLMClientABC):
             base_url=OPENROUTER_BASE_URL,
             default_headers={"User-Agent": _OPENROUTER_USER_AGENT},
             timeout=create_http_timeout(),
+            max_retries=0,
             http_client=create_async_http_client(),
         )
         self.client: openai.AsyncOpenAI = client
@@ -162,6 +164,6 @@ class OpenRouterClient(LLMClientABC):
             extra_headers=extra_headers,
             metadata_tracker=metadata_tracker,
             reasoning_handler=ReasoningStreamHandler(param_model=str(param.model_id), response_id=None),
-            timeout=1200.0 if is_gemini4_model(param.model_id) else create_http_timeout(),
+            timeout=GEMINI4_HTTP_READ_TIMEOUT_S if is_gemini4_model(param.model_id) else create_http_timeout(),
             provider_prefix="openrouter/",
         )

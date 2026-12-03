@@ -97,7 +97,7 @@ class _ScriptedClient(LLMClientABC):
 def _answer(text: str, usage: Usage | None = None) -> list[message.LLMStreamItem]:
     return [
         message.AssistantTextDelta(content=text),
-        message.AssistantMessage(parts=message.text_parts_from_str(text), usage=usage),
+        message.AssistantMessage(parts=message.text_parts_from_str(text), usage=usage, stop_reason="stop"),
     ]
 
 

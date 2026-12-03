@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from google.genai.types import GenerateContentResponse
 
 from klaude_code.const import LLM_HTTP_TIMEOUT_TOTAL
 from klaude_code.llm.google.client import GoogleClient, GoogleStreamStateManager, _build_config, parse_google_stream
@@ -128,6 +129,46 @@ def test_parse_google_stream_ignores_unknown_finish_reason_warning() -> None:
         items = asyncio.run(_collect_items())
 
     assert not [w for w in caught if "not a valid FinishReason" in str(w.message)]
-    assert len(items) == 1
-    assert isinstance(items[0], message.AssistantMessage)
-    assert items[0].stop_reason == "error"
+    error, final = items
+    assert isinstance(error, message.StreamErrorItem)
+    assert "MALFORMED_RESPONSE" in error.error and error.retryable is False
+    assert isinstance(final, message.AssistantMessage)
+    assert final.stop_reason == "error"
+
+
+def test_google_uses_the_gemini_4_read_timeout_for_stream_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    deadlines: list[float] = []
+    original_timeout_at = asyncio.timeout_at
+
+    def record_deadline(deadline: float | None) -> asyncio.Timeout:
+        assert deadline is not None
+        deadlines.append(deadline - asyncio.get_running_loop().time())
+        return original_timeout_at(deadline)
+
+    async def frames():
+        yield GenerateContentResponse.model_validate({"candidates": [{"finish_reason": "STOP"}]})
+
+    async def generate_content_stream(**kwargs: Any):
+        assert kwargs["config"].http_options.timeout == 1_200_000
+        return frames()
+
+    monkeypatch.setattr(
+        "klaude_code.llm.google.client.Client",
+        lambda **_: SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=generate_content_stream)),
+        ),
+    )
+    monkeypatch.setattr(asyncio, "timeout_at", record_deadline)
+
+    async def run() -> None:
+        client = GoogleClient(
+            llm_param.LLMConfigParameter(
+                protocol=llm_param.LLMClientProtocol.GOOGLE,
+                model_id="gemini-4-neon",
+            )
+        )
+        stream = await client.call(llm_param.LLMCallParameter(input=[]))
+        assert [item.stop_reason async for item in stream if isinstance(item, message.AssistantMessage)] == ["stop"]
+
+    asyncio.run(run())
+    assert deadlines and all(1_199 < deadline <= 1_200 for deadline in deadlines)

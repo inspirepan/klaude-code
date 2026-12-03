@@ -11,7 +11,7 @@ import pytest
 import klaude_code.agent.task as task_module
 from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
-from klaude_code.protocol import events, message
+from klaude_code.protocol import events, llm_param, message
 from klaude_code.session.session import Session
 from klaude_code.session.store_registry import close_default_store
 from klaude_code.tool.core.context import build_todo_context
@@ -28,7 +28,7 @@ def _isolate_home(isolated_home: Path) -> Path:  # pyright: ignore[reportUnusedF
 
 
 def _build_profile(*, tool_names: list[str] | None = None) -> AgentProfile:
-    llm_config = SimpleNamespace(model_id="test-model", effective_effort=None)
+    llm_config = llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.OPENAI, model_id="test-model")
     llm_client = SimpleNamespace(model_name="test-model", get_llm_config=lambda: llm_config)
     return AgentProfile(
         llm_client=cast(Any, llm_client),
@@ -46,14 +46,14 @@ def _build_executor(
     *,
     profile_tool_names: list[str] | None = None,
 ) -> tuple[TaskExecutor, Any]:
-    def _never_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-        del session, config, llm_config
+    def _never_compact(**_: Any) -> bool:
         return False
 
     monkeypatch.setattr(task_module, "should_compact_threshold", _never_compact)
 
     class StubStepExecutor:
         created_count = 0
+        reached_output_limit = False
 
         def __init__(self, _: Any) -> None:
             index = type(self).created_count

@@ -408,6 +408,8 @@ def test_estimate_tokens_image_part_adds_fixed_cost() -> None:
         ("400 status code (no body)", True),
         ("429 (no body)", True),
         ("context length exceeded", True),
+        ("context_length_exceeded", True),
+        ("413 Request Entity Too Large", True),
         ("input is too long", True),
         ("maximum context length is 8192 tokens", True),
         ("rate limit reached", False),

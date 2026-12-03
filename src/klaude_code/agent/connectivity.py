@@ -6,6 +6,8 @@ failures are kept out of the bounded step-retry budget, unlike API-level errors
 (5xx, 429, quota) which prove the endpoint answered.
 """
 
+from klaude_code.protocol.message import StreamErrorItem
+
 # Provider adapters build stream errors as f"{exception_class_name} {exception}"
 # (see llm/*/client.py), so class names are matched alongside message text.
 _CONNECTIVITY_MARKERS = (
@@ -39,9 +41,19 @@ _CONNECTIVITY_MARKERS = (
 )
 
 
-def is_connectivity_error(error_message: str | None) -> bool:
+def is_connectivity_error(error: StreamErrorItem | str | None) -> bool:
     """Return True when the failure means the endpoint could not be reached."""
 
+    if isinstance(error, StreamErrorItem):
+        if error.had_reasoning or error.status_code is not None or error.retryable is False:
+            return False
+        if error.error_kind == "connection":
+            return True
+        if error.error_kind not in {None, "timeout"}:
+            return False
+        error_message = error.error
+    else:
+        error_message = error
     if not error_message:
         return False
     text = error_message.casefold()

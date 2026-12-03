@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from klaude_code.agent.connectivity import is_connectivity_error
 from klaude_code.agent.handoff import HandoffManager
@@ -39,7 +40,11 @@ from klaude_code.tool.core.runner import (
 class StepError(Exception):
     """Raised when a step fails and should be retried."""
 
-    pass
+    def __init__(self, error: message.StreamErrorItem | str) -> None:
+        self.stream_error = (
+            error if isinstance(error, message.StreamErrorItem) else message.StreamErrorItem(error=error)
+        )
+        super().__init__(self.stream_error.error)
 
 
 # The only history types that go on the wire. Everything else in the active
@@ -68,6 +73,9 @@ class StepExecutionContext:
     handoff_manager: HandoffManager | None = None
     prev_step_input_tokens: int = 0
     cache_tracker: CacheTracker | None = None
+    reasoning_effort_override: Literal["high", "medium"] | None = None
+    request_history: list[message.HistoryEvent] | None = None
+    max_tokens: int | None = None
 
 
 @dataclass
@@ -89,7 +97,7 @@ def _explain_suspend(
     bare httpx/SDK transport error. The raw error stays in the text so the
     retry policy still classifies it as a connectivity failure.
     """
-    if not detector.suspended() or not is_connectivity_error(stream_error.error):
+    if not detector.suspended() or not is_connectivity_error(stream_error):
         return stream_error
     notice = suspend_notice(detector.suspended_seconds(), partial_output=partial_output)
     return stream_error.model_copy(update={"error": f"{notice} {stream_error.error}"})
@@ -173,6 +181,7 @@ class StepExecutor:
         self._llm_stream: LLMStreamABC | None = None
         self._accumulated_assistant_text: list[str] = []
         self._visible_output_started = False
+        self._received_reasoning = False
         self._preserved_partial_output = False
 
     @property
@@ -210,6 +219,18 @@ class StepExecutor:
         if self._step_result is None:
             return True
         return self._step_result.continue_agent
+
+    @property
+    def reached_output_limit(self) -> bool:
+        return bool(
+            self._step_result
+            and self._step_result.assistant_message
+            and self._step_result.assistant_message.stop_reason == "length"
+        )
+
+    @property
+    def reasoning_only(self) -> bool:
+        return self._received_reasoning and not self._visible_output_started
 
     def on_interrupt(self) -> list[events.Event]:
         """Handle an interrupt by persisting partial output and finalizing running tools.
@@ -255,7 +276,8 @@ class StepExecutor:
             # Save stream error and partial output for retry continuation.
             session_ctx.append_history([self._step_result.stream_error])
             if RETRY_PRESERVE_PARTIAL_MESSAGE:
-                partial_text = "".join(self._accumulated_assistant_text).strip()
+                partial_message = self._step_result.assistant_message
+                partial_text = self._partial_text(partial_message)
                 if partial_text:
                     continuation_prompt = build_stream_error_continuation_prompt(partial_text)
                     session_ctx.append_history(
@@ -263,13 +285,16 @@ class StepExecutor:
                     )
                     self._preserved_partial_output = True
             yield events.StepEndEvent(session_id=session_ctx.session_id)
-            raise StepError(self._step_result.stream_error.error)
+            raise StepError(self._step_result.stream_error)
 
-        self._append_success_history(self._step_result)
-
-        if self._step_result.tool_calls:
-            async for ui_event in self._run_tool_executor(self._step_result.tool_calls):
+        if self.reached_output_limit:
+            for ui_event in self._record_truncated_output(self._step_result):
                 yield ui_event
+        else:
+            self._append_success_history(self._step_result)
+            if self._step_result.tool_calls:
+                async for ui_event in self._run_tool_executor(self._step_result.tool_calls):
+                    yield ui_event
 
         yield events.StepEndEvent(session_id=session_ctx.session_id)
 
@@ -282,6 +307,7 @@ class StepExecutor:
         thinking_started_at: float | None = None
         thinking_duration_s = 0.0
         assistant_text_active = False
+        response_id: str | None = None
 
         def _finish_thinking_segment() -> float | None:
             nonlocal thinking_started_at, thinking_duration_s
@@ -300,16 +326,20 @@ class StepExecutor:
                     part.duration_s = thinking_duration_s
                     return
 
-        messages = [
-            item for item in session_ctx.get_conversation_history() if isinstance(item, LLM_INPUT_MESSAGE_TYPES)
-        ]
+        history = ctx.request_history if ctx.request_history is not None else session_ctx.get_conversation_history()
+        messages = [item for item in history if isinstance(item, LLM_INPUT_MESSAGE_TYPES)]
         call_param = llm_param.LLMCallParameter(
             input=messages,
             system=ctx.system_prompt,
             tools=ctx.tools,
+            max_tokens=ctx.max_tokens,
             session_id=session_ctx.session_id,
             prompt_cache_key=session_ctx.prompt_cache_key,
         )
+        if ctx.reasoning_effort_override is not None:
+            thinking = ctx.llm_client.get_llm_config().thinking or llm_param.Thinking()
+            call_param.thinking = thinking.model_copy(update={"reasoning_effort": ctx.reasoning_effort_override})
+            call_param.effort = ctx.reasoning_effort_override
 
         if ctx.cache_tracker is not None:
             ctx.cache_tracker.record_pre_call_state(ctx.system_prompt, ctx.tools, ctx.llm_client.model_name, messages)
@@ -331,6 +361,8 @@ class StepExecutor:
                 )
                 match delta:
                     case message.ThinkingTextDelta() as delta:
+                        self._received_reasoning |= bool(delta.content.strip())
+                        response_id = delta.response_id
                         if not thinking_active:
                             thinking_active = True
                             thinking_started_at = time.monotonic()
@@ -344,6 +376,7 @@ class StepExecutor:
                             session_id=session_ctx.session_id,
                         )
                     case message.AssistantTextDelta() as delta:
+                        response_id = delta.response_id
                         if delta.content:
                             self._accumulated_assistant_text.append(delta.content)
                             self._visible_output_started = True
@@ -366,6 +399,11 @@ class StepExecutor:
                             session_id=session_ctx.session_id,
                         )
                     case message.AssistantMessage() as msg:
+                        self._received_reasoning |= bool(msg.usage and msg.usage.reasoning_tokens) or any(
+                            (isinstance(part, message.ThinkingTextPart) and bool(part.text))
+                            or isinstance(part, message.ThinkingSignaturePart)
+                            for part in msg.parts
+                        )
                         if any(
                             (isinstance(part, message.TextPart) and bool(part.text))
                             or isinstance(part, message.ToolCallPart)
@@ -398,7 +436,7 @@ class StepExecutor:
                                         arguments_json=part.arguments_json,
                                     )
                                 )
-                        if msg.stop_reason != "aborted":
+                        if msg.stop_reason not in {"aborted", "error"}:
                             thinking_text = "".join(
                                 part.text for part in msg.parts if isinstance(part, message.ThinkingTextPart)
                             )
@@ -430,7 +468,22 @@ class StepExecutor:
                             )
                     case message.StreamErrorItem() as msg:
                         log_debug(msg.error, debug_type=DebugType.LLM_STREAM)
+                        self._received_reasoning |= msg.had_reasoning
+                        if self._received_reasoning and not msg.had_reasoning:
+                            msg = msg.model_copy(update={"had_reasoning": True})
                         step_result.stream_error = msg
+                        if thinking_active:
+                            thinking_active = False
+                            yield events.ThinkingEndEvent(
+                                response_id=response_id,
+                                session_id=session_ctx.session_id,
+                                duration_s=_finish_thinking_segment(),
+                            )
+                        if assistant_text_active:
+                            assistant_text_active = False
+                            yield events.AssistantTextEndEvent(
+                                response_id=response_id, session_id=session_ctx.session_id, stop_reason="error"
+                            )
                     case message.ToolCallStartDelta() as msg:
                         self._visible_output_started = True
                         if thinking_active:
@@ -462,6 +515,50 @@ class StepExecutor:
         session_ctx = self._context.session_ctx
         if step_result.assistant_message:
             session_ctx.append_history([step_result.assistant_message])
+
+    def _record_truncated_output(self, step_result: StepResult) -> list[events.Event]:
+        assistant_message = step_result.assistant_message
+        assert assistant_message is not None
+        session_ctx = self._context.session_ctx
+        if self.reasoning_only or not assistant_message.parts:
+            return []
+
+        parts: list[message.Part] = []
+        for part in assistant_message.parts:
+            if isinstance(part, message.ToolCallPart):
+                if not part.call_id:
+                    continue
+                try:
+                    valid_arguments = isinstance(json.loads(part.arguments_json), dict)
+                except json.JSONDecodeError:
+                    valid_arguments = False
+                if not valid_arguments:
+                    part = part.model_copy(update={"arguments_json": "{}"})
+            parts.append(part)
+        if not parts:
+            return []
+        assistant_message = assistant_message.model_copy(update={"parts": parts})
+        calls = {call.call_id: call for call in step_result.tool_calls if call.call_id}
+        results = [
+            message.ToolResultMessage(
+                response_id=call.response_id,
+                call_id=call.call_id,
+                tool_name=call.tool_name,
+                status="error",
+                output_text="The output token limit truncated this tool call. Re-emit the complete tool call.",
+            )
+            for call in calls.values()
+        ]
+        session_ctx.append_history([assistant_message, *results])
+        ui_events: list[events.Event] = []
+        for index, (call, result) in enumerate(zip(calls.values(), results, strict=True), start=1):
+            ui_events.extend(
+                build_events_from_tool_executor_event(
+                    session_ctx.session_id,
+                    ToolExecutionResult(tool_call=call, tool_result=result, is_last_in_step=index == len(results)),
+                )
+            )
+        return ui_events
 
     async def _run_tool_executor(self, tool_calls: list[ToolCallRequest]) -> AsyncGenerator[events.Event]:
         """Run tools for the step and translate executor events to UI events."""
@@ -502,19 +599,22 @@ class StepExecutor:
         finally:
             self._tool_executor = None
 
-    def _persist_partial_message_on_interrupt(self) -> None:
-        """Persist interrupted assistant output from accumulated text.
+    def _partial_text(self, partial_message: message.AssistantMessage | None) -> str:
+        if partial_message is not None:
+            text = message.join_text_parts(partial_message.parts).strip()
+            if text:
+                return text
+        return "".join(self._accumulated_assistant_text).strip()
 
-        Uses text accumulated from AssistantTextDelta events, which excludes
-        thinking content.
-        """
+    def _persist_partial_message_on_interrupt(self) -> None:
+        """Persist visible interrupted output without reasoning or tool calls."""
         llm_stream = self._llm_stream
         if llm_stream is None:
             return
-        partial_text = "".join(self._accumulated_assistant_text).strip()
+        partial_message = llm_stream.get_partial_message()
+        partial_text = self._partial_text(partial_message)
         if not partial_text:
             return
-        partial_message = llm_stream.get_partial_message()
         if partial_message is None:
             partial_message = message.AssistantMessage(parts=[], stop_reason="aborted")
         partial_message = partial_message.model_copy(

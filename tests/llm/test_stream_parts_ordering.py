@@ -57,6 +57,7 @@ def test_openai_compatible_parts_preserve_text_reasoning_text_order() -> None:
         ),
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="R"))]),
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="B"))]),
+        SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")]),
     ]
 
     reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
@@ -94,6 +95,7 @@ def test_openai_compatible_tool_call_accumulates_args_in_place() -> None:
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=[tc0_args_1]))]),
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=[tc0_args_2]))]),
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="B"))]),
+        SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")]),
     ]
 
     reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)

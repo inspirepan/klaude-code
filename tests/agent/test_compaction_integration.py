@@ -8,6 +8,8 @@ import pytest
 import klaude_code.agent.compaction.compaction as compaction_module
 from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.compaction import CompactionReason, run_compaction
+from klaude_code.agent.context_usage import estimate_llm_input_tokens
+from klaude_code.agent.llm_request import LLMRequestLog
 from klaude_code.llm import LLMClientABC
 from klaude_code.llm.client import LLMStreamABC
 from klaude_code.prompts.compaction import (
@@ -29,8 +31,10 @@ def _isolate_home(isolated_home: Path) -> Path:  # pyright: ignore[reportUnusedF
 
 
 class _StaticTextStream(LLMStreamABC):
-    def __init__(self, text: str) -> None:
-        self._message = message.AssistantMessage(parts=[message.TextPart(text=text)], response_id=None)
+    def __init__(self, text: str, *, stop_reason: message.StopReason = "stop") -> None:
+        self._message = message.AssistantMessage(
+            parts=[message.TextPart(text=text)], response_id=None, stop_reason=stop_reason
+        )
 
     def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
         return self._iterate()
@@ -253,12 +257,12 @@ def test_compaction_end_to_end_summary_and_llm_history(tmp_path: Path, monkeypat
         # Verify we actually exercised the split-task path (2 summarizer calls).
         assert len(llm_client.calls) == 2
 
-        # The history-summary call should include truncated tool output in its <conversation>.
+        # The history-summary call preserves the file reference within its limited window.
         prompts = [
             "\n".join(message.join_text_parts(m.parts) for m in call.input if isinstance(m, message.UserMessage))
             for call in llm_client.calls
         ]
-        assert any("[Tool result]:" in p and "...(truncated)" in p for p in prompts)
+        assert any("[read docs/a.md output omitted]" in p and "old user:" in p for p in prompts)
 
         # With no previous compaction, we should not label the base prompt as <previous-summary>.
         assert all("<previous-summary>" not in p for p in prompts)
@@ -317,22 +321,283 @@ def test_fork_compaction_removes_own_summary_instructions_from_constraints(tmp_p
     arun(_test())
 
 
-def test_call_summarizer_fails_fast_on_stream_error() -> None:
+def test_compaction_fails_fast_on_stream_error(tmp_path: Path) -> None:
     llm_config = llm_param.LLMConfigParameter(
         protocol=llm_param.LLMClientProtocol.OPENAI,
         model_id="dummy",
     )
     client = _FlakySummarizerClient(llm_config, failures_before_success=1)
+    session = Session(work_dir=tmp_path, conversation_history=[_text_user("test"), _text_assistant("x" * 40_000)])
 
     async def _test() -> None:
         with pytest.raises(RuntimeError, match="transient network"):
-            await compaction_module._call_summarizer(  # pyright: ignore[reportPrivateUsage]
-                input=[message.UserMessage(parts=[message.TextPart(text="test")])],
+            await run_compaction(
+                session=session,
+                reason=CompactionReason.MANUAL,
+                focus=None,
                 llm_client=client,
-                max_tokens=256,
-                cancel=None,
-                session_id="test-session",
+                llm_config=llm_config,
             )
 
     arun(_test())
     assert client.calls == 1
+
+
+def test_standalone_fits_actual_window_and_keeps_operator_context(tmp_path: Path) -> None:
+    legacy_image = "data:image/png;base64," + "Q" * 50_000
+    history: list[message.HistoryEvent] = [
+        _text_user("dropped before the checkpoint"),
+        message.UserMessage(
+            parts=[
+                message.TextPart(text="Use the operator's exact naming convention."),
+                message.ImageURLPart(url=legacy_image),
+                message.ImageFilePart(file_path="/workspace/screens/reference.png"),
+            ]
+        ),
+        message.CompactionEntry(summary="Prior checkpoint: retain the project goals.", first_kept_index=1),
+    ]
+    for index in range(12):
+        history.extend(
+            [
+                message.AssistantMessage(
+                    parts=[
+                        message.ToolCallPart(
+                            call_id=f"c-{index}",
+                            tool_name="Write",
+                            arguments_json='{"file_path":"src/active.py","content":"' + "g" * 3000 + '"}',
+                        )
+                    ]
+                ),
+                message.ToolResultMessage(
+                    call_id=f"c-{index}",
+                    tool_name="Write",
+                    status="success",
+                    output_text="庞大输出" * 2000,
+                ),
+            ]
+        )
+    history.extend([_text_user("new task"), _text_assistant("tail" * 10_000)])
+    session = Session(work_dir=tmp_path, conversation_history=history)
+    actual_config = llm_param.LLMConfigParameter(
+        protocol=llm_param.LLMClientProtocol.OPENAI,
+        model_id="small-summarizer",
+        context_limit=6_000,
+        max_tokens=2_048,
+        effort="high",
+        thinking=llm_param.Thinking(reasoning_effort="max"),
+    )
+    client = _CapturingSummarizerClient(actual_config)
+    main_config = actual_config.model_copy(update={"context_limit": 200_000, "max_tokens": 32_000})
+
+    arun(
+        run_compaction(
+            session=session,
+            reason=CompactionReason.MANUAL,
+            focus="Keep exact filenames",
+            llm_client=client,
+            llm_config=main_config,
+        )
+    )
+
+    prompts = []
+    for call in client.calls:
+        assert call.max_tokens == 2_048
+        assert call.effort == "low"
+        assert call.thinking is not None and call.thinking.reasoning_effort == "low"
+        estimated = estimate_llm_input_tokens(call.input, system_prompt=call.system, tools=[])
+        assert estimated + call.max_tokens <= 5_700
+        prompts.extend(message.join_text_parts(item.parts) for item in call.input)
+    full_prompt = "\n".join(prompts)
+    assert "dropped before the checkpoint" not in full_prompt
+    assert "Prior checkpoint: retain the project goals." in full_prompt
+    assert "Use the operator's exact naming convention." in full_prompt
+    assert "/workspace/screens/reference.png" in full_prompt
+    assert "[image omitted]" in full_prompt
+    assert "data:image/" not in full_prompt and "Q" * 100 not in full_prompt
+    assert "[Write src/active.py output omitted]" in full_prompt
+    assert actual_config.effort == "high"
+    assert actual_config.thinking is not None and actual_config.thinking.reasoning_effort == "max"
+
+
+@pytest.mark.parametrize("fork_failure", ["length", "overflow"])
+def test_invalid_fork_summary_falls_back_to_standalone_and_links_its_request(tmp_path: Path, fork_failure: str) -> None:
+    class FallbackClient(_CapturingSummarizerClient):
+        async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
+            if param.prompt_cache_key:
+                self.calls.append(param)
+                if fork_failure == "length":
+                    return _StaticTextStream("TRUNCATED", stop_reason="length")
+                return _ErrorStream("invalid_request_error: context_length_exceeded")
+            return await super().call(param)
+
+    config = llm_param.LLMConfigParameter(
+        protocol=llm_param.LLMClientProtocol.OPENAI,
+        model_id="test-model",
+        context_limit=16_000,
+        max_tokens=2_048,
+        thinking=llm_param.Thinking(reasoning_effort="xhigh"),
+    )
+    client = FallbackClient(config)
+    session = Session(
+        work_dir=tmp_path,
+        prompt_cache_key="parent-cache",
+        conversation_history=[_text_user("old task"), _text_assistant("old work"), _text_user("new task " * 2000)],
+    )
+    profile = AgentProfile(llm_client=client, system_prompt="parent system", tools=[], attachments=[])
+    log = LLMRequestLog()
+    with log.record(kind="compaction", label="summary", client=client):
+        pass
+
+    result = arun(
+        run_compaction(
+            session=session,
+            reason=CompactionReason.MANUAL,
+            focus=None,
+            llm_client=client,
+            llm_config=config,
+            main_profile=profile,
+            request_log=log,
+        )
+    )
+
+    assert [entry.label for entry in log.ordered_entries] == ["summary", "fork", "summary"]
+    assert log.entries[1].status == "error"
+    assert log.entries[2].status == "completed"
+    assert result.request_id == log.entries[2].request_id
+    assert result.fork_event is not None and result.fork_event.fallback_used
+    assert "TRUNCATED" not in result.summary
+    assert "HISTORY_SUMMARY" in result.summary
+    assert [call.max_tokens for call in client.calls] == [2_048, 2_048]
+    assert client.calls[0].thinking is None  # Client defaults preserve the cache-sharing config.
+    assert client.calls[1].thinking is not None and client.calls[1].thinking.reasoning_effort == "low"
+
+
+def test_compaction_waits_for_sibling_summary_to_settle_on_truncation(tmp_path: Path) -> None:
+    async def _test() -> None:
+        started = asyncio.Event()
+        settled = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class BlockedStream(LLMStreamABC):
+            async def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
+                try:
+                    started.set()
+                    await blocked.wait()
+                    yield message.AssistantTextDelta(content="unexpected output")
+                finally:
+                    await asyncio.sleep(0)
+                    settled.set()
+
+            def get_partial_message(self) -> None:
+                return None
+
+        class ParallelClient(_CapturingSummarizerClient):
+            async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
+                self.calls.append(param)
+                if TASK_PREFIX_SUMMARIZATION_PROMPT in message.join_text_parts(param.input[0].parts):
+                    return BlockedStream()
+                await started.wait()
+                return _StaticTextStream("partial summary", stop_reason="length")
+
+        client = ParallelClient(
+            llm_param.LLMConfigParameter(
+                protocol=llm_param.LLMClientProtocol.OPENAI, model_id="test-model", context_limit=6_000
+            )
+        )
+        session = Session(
+            work_dir=tmp_path,
+            conversation_history=[
+                _text_user("old task"),
+                _text_assistant("old work"),
+                _text_user("in-progress task"),
+                _text_assistant("retained tail " * 1000),
+            ],
+        )
+        log = LLMRequestLog()
+        with pytest.raises(RuntimeError, match="reached its output token limit"):
+            async with asyncio.timeout(2):
+                await run_compaction(
+                    session=session,
+                    reason=CompactionReason.MANUAL,
+                    focus=None,
+                    llm_client=client,
+                    llm_config=client.get_llm_config(),
+                    request_log=log,
+                )
+
+        assert settled.is_set()
+        assert [(entry.label, entry.status) for entry in log.ordered_entries] == [
+            ("summary", "error"),
+            ("task_prefix", "interrupted"),
+        ]
+
+    arun(_test())
+
+
+def test_repeated_compaction_uses_checkpoint_even_when_cut_precedes_its_entry(tmp_path: Path) -> None:
+    session = Session(
+        work_dir=tmp_path,
+        prompt_cache_key="parent",
+        conversation_history=[
+            _text_user("discarded operator instruction"),
+            _text_user("kept operator instruction"),
+            _text_assistant("still recent " * 1000),
+            message.CompactionEntry(summary="previous checkpoint", first_kept_index=1),
+        ],
+    )
+    config = llm_param.LLMConfigParameter(
+        protocol=llm_param.LLMClientProtocol.OPENAI, model_id="test-model", context_limit=6_000
+    )
+    client = _CapturingSummarizerClient(config)
+    profile = AgentProfile(llm_client=client, system_prompt="parent system", tools=[], attachments=[])
+
+    result = arun(
+        run_compaction(
+            session=session,
+            reason=CompactionReason.MANUAL,
+            focus=None,
+            llm_client=client,
+            llm_config=config,
+            main_profile=profile,
+        )
+    )
+
+    assert client.calls and all(call.prompt_cache_key is None for call in client.calls)
+    summary_prompts = "\n".join(message.join_text_parts(item.parts) for call in client.calls for item in call.input)
+    assert "discarded operator instruction" not in summary_prompts
+    assert "kept operator instruction" in summary_prompts
+    assert "previous checkpoint" in result.summary
+
+
+@pytest.mark.parametrize("stop_reason", ["aborted", "error"])
+def test_compaction_rejects_unsuccessful_terminal_summary(tmp_path: Path, stop_reason: message.StopReason) -> None:
+    from tests.agent.agent_harness import FakeLLMClient
+
+    client = FakeLLMClient()
+    client.enqueue(
+        message.AssistantMessage(parts=message.text_parts_from_str("partial summary"), stop_reason=stop_reason)
+    )
+    log = LLMRequestLog()
+    with pytest.raises(RuntimeError, match=stop_reason):
+        arun(
+            compaction_module._request_summary(
+                llm_param.LLMCallParameter(input=[_text_user("summarize")]), client, None, log, label="summary"
+            )
+        )
+    assert [entry.status for entry in log.entries] == ["error"]
+
+
+def test_compaction_retries_transient_error_before_output() -> None:
+    from tests.agent.agent_harness import FakeLLMClient
+
+    client = FakeLLMClient()
+    client.enqueue(message.StreamErrorItem.from_provider_error("unavailable", status_code=503))
+    client.enqueue(message.AssistantMessage(parts=message.text_parts_from_str("complete summary"), stop_reason="stop"))
+    log = LLMRequestLog()
+    result, _ = arun(
+        compaction_module._request_summary(
+            llm_param.LLMCallParameter(input=[_text_user("summarize")]), client, None, log, label="summary"
+        )
+    )
+    assert result == "complete summary"
+    assert [entry.status for entry in log.entries] == ["error", "completed"]

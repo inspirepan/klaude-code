@@ -7,10 +7,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from openai.types import responses
 
 from klaude_code.agent.step import StepError, StepExecutionContext, StepExecutor
 from klaude_code.agent.task import SessionContext
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
+from klaude_code.llm.openai_responses.client import ResponsesLLMStream
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import llm_param, message
 from klaude_code.tool.core.runner import ToolCallRequest, ToolExecutionResult
 
@@ -34,6 +37,9 @@ class ErrorWithPartialTextStream(LLMStreamABC):
 
 
 class InterruptWithPartialTextStream(LLMStreamABC):
+    def __init__(self, part: message.Part | None = None) -> None:
+        self.part = part if part is not None else message.TextPart(text="partial answer")
+
     def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
         return self._iterate()
 
@@ -43,7 +49,7 @@ class InterruptWithPartialTextStream(LLMStreamABC):
 
     def get_partial_message(self) -> message.AssistantMessage | None:
         return message.AssistantMessage(
-            parts=[message.TextPart(text="partial answer")],
+            parts=[self.part],
             response_id="r1",
             stop_reason="aborted",
         )
@@ -156,15 +162,13 @@ def test_interrupt_persists_aborted_assistant_without_continuation_prompt() -> N
 
 def test_interrupt_with_only_thinking_does_not_persist_continuation_prompt() -> None:
     """When only thinking content was produced, no continuation prompt should be generated."""
-    stream = InterruptWithPartialTextStream()
+    stream = InterruptWithPartialTextStream(message.ThinkingTextPart(text="thinking"))
     executor, history = _build_step_executor(stream)
     executor._llm_stream = stream  # pyright: ignore[reportPrivateUsage]
-    # No assistant text accumulated - only thinking was produced
 
     _ = executor.on_interrupt()
 
-    retry_user_messages = [item for item in history if isinstance(item, message.UserMessage)]
-    assert len(retry_user_messages) == 0
+    assert not history
     assert executor.should_show_interrupt_notice is False
 
 
@@ -213,3 +217,50 @@ def test_interrupt_during_tool_execution_does_not_persist_continuation_prompt() 
     assert isinstance(history[1], message.ToolResultMessage)
     assert len(history) == 2
     assert not any(isinstance(item, message.UserMessage) for item in history)
+
+
+@pytest.mark.parametrize("same_item", [False, True])
+def test_responses_eof_continuation_preserves_done_only_text(same_item: bool) -> None:
+    async def frames() -> AsyncGenerator[responses.ResponseStreamEvent]:
+        yield responses.ResponseTextDeltaEvent(
+            content_index=0,
+            delta="streamed text",
+            item_id="first",
+            logprobs=[],
+            output_index=0,
+            sequence_number=0,
+            type="response.output_text.delta",
+        )
+        content: list[responses.ResponseOutputText | responses.ResponseOutputRefusal] = [
+            responses.ResponseOutputText(annotations=[], text=" done-only text", type="output_text")
+        ]
+        if same_item:
+            content.insert(0, responses.ResponseOutputText(annotations=[], text="streamed text", type="output_text"))
+        yield responses.ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            output_index=0 if same_item else 1,
+            sequence_number=1,
+            item=responses.ResponseOutputMessage(
+                id="first" if same_item else "second",
+                role="assistant",
+                status="completed",
+                type="message",
+                content=content,
+            ),
+        )
+
+    stream = ResponsesLLMStream(
+        frames(),
+        param=llm_param.LLMCallParameter(input=[]),
+        metadata_tracker=MetadataTracker(),
+    )
+    executor, history = _build_step_executor(stream, protocol=llm_param.LLMClientProtocol.RESPONSES)
+
+    async def run() -> None:
+        with pytest.raises(StepError, match=r"ended before response\.completed"):
+            async for _ in executor.run():
+                pass
+
+    asyncio.run(run())
+    continuation = next(item for item in history if isinstance(item, message.UserMessage))
+    assert "streamed text done-only text" in message.join_text_parts(continuation.parts)

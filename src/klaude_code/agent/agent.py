@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 
 from klaude_code.agent.agent_profile import AgentProfile, ModelProfileProvider
+from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.agent.user_input import freeze_user_input_for_history
@@ -50,6 +51,7 @@ class Agent:
     ):
         self.session: Session = session
         self.profile: AgentProfile = profile
+        self.hygiene_state = ContextHygieneState()
         self.compact_llm_client: LLMClientABC | None = compact_llm_client
         self._current_task: TaskExecutor | None = None
         self._steering_queue: list[QueuedUserInput] = list(session.steering_queue)
@@ -386,6 +388,7 @@ class Agent:
             profile=self.profile,
             tool_registry=tool_registry,
             sub_agent_state=self.session.sub_agent_state,
+            hygiene_state=self.hygiene_state,
             compact_llm_client=self.compact_llm_client,
             apply_llm_client_change=self._apply_llm_client_change,
             inject_pending_inputs=self.inject_pending_inputs,

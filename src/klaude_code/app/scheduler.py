@@ -134,9 +134,6 @@ class SessionActivityTracker:
             return
         if isinstance(event, events.TaskFinishEvent):
             entry = self._entry(session_id)
-            # The turn ran to completion, so it did not fail — whatever a
-            # recoverable mid-turn error left behind is stale now.
-            entry.failed = False
             entry.current_tool_call = None
             entry.finished_at = time.time()
             return
@@ -533,7 +530,11 @@ class HeadlessRuntime:
             or (isinstance(event, events.OperationFinishedEvent) and event.status in ("rejected", "failed"))
         ) and self._turn_starting.get(event.session_id) == event.operation_id:
             self._turn_starting.pop(event.session_id, None)
-        if isinstance(event, events.TaskFinishEvent) and not self.tracker.is_interrupted(event.session_id):
+        if (
+            isinstance(event, events.TaskFinishEvent)
+            and not self.tracker.is_interrupted(event.session_id)
+            and not self.tracker.is_failed(event.session_id)
+        ):
             self._schedule_steering_drain(event.session_id)
             # A report that landed after the turn's last boundary still needs a turn.
             if not events.is_cancelled_task_result(event.task_result):
@@ -834,17 +835,6 @@ class HeadlessRuntime:
             return False
         if not self._admit_peer_turn(agent):
             return False
-        if self._should_compact_before_run(agent):
-            compact = op.CompactSessionOperation(session_id=session_id, reason="threshold", will_retry=False)
-            await self._runtime.submit(compact)
-            await self._runtime.wait_for(compact.id)
-            actor = self._runtime.session_registry.get_session_actor(session_id)
-            agent = actor.get_agent() if actor is not None else None
-            if agent is None or self.tracker.is_interrupted(session_id):
-                return False
-            queued = _next_queued_input(agent)
-            if queued is None:
-                return False
         await self._start_turn(session_id, queued.input, turn_id=queued.id, queued_input=True)
         if agent.session.runtime.completed_input_id != queued.id:
             completed = Session.load_meta(session_id, work_dir=agent.session.work_dir).runtime.completed_input_id
@@ -893,19 +883,6 @@ class HeadlessRuntime:
         agent.session.runtime.peer_turns = turns + 1
         agent.session.persist_runtime()
         return True
-
-    @staticmethod
-    def _should_compact_before_run(agent: Any) -> bool:
-        from klaude_code.agent.compaction import should_compact_threshold
-
-        try:
-            return should_compact_threshold(
-                session=agent.session,
-                config=None,
-                llm_config=agent.profile.llm_client.get_llm_config(),
-            )
-        except Exception:
-            return False
 
     def mark_turn_starting(self, session_id: str, operation_id: str) -> None:
         """Note that a user turn was submitted but its task is not active yet."""

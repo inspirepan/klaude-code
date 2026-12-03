@@ -2,12 +2,13 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from klaude_code.auth.base import BaseAuthState
 from klaude_code.llm.chatgpt import client as chatgpt_client
 from klaude_code.llm.xai_oauth import client as xai_client
-from klaude_code.protocol import llm_param
+from klaude_code.protocol import llm_param, message
 
 
 @pytest.mark.parametrize("provider", ["chatgpt", "xai"])
@@ -82,3 +83,52 @@ def test_oauth_refresh_keeps_event_loop_responsive(provider: str, monkeypatch: p
         assert requested_tokens == ["refreshed", "refreshed"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_chatgpt_oauth_keeps_structured_request_errors(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    state = BaseAuthState(access_token="valid", refresh_token="test", expires_at=4102444800)
+    monkeypatch.setattr(
+        chatgpt_client,
+        "ChatGPTTokenManager",
+        lambda: SimpleNamespace(
+            is_logged_in=lambda: True,
+            get_state=lambda: state,
+        ),
+    )
+    code = "subscription_sharing_usage_limit_exceeded" if status == 429 else "server_error"
+
+    async def run() -> message.StreamErrorItem:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    status,
+                    headers={"Retry-After": "2"},
+                    json={
+                        "error": {
+                            "message": "test failure",
+                            "code": code,
+                        }
+                    },
+                )
+            )
+        ) as http_client:
+            monkeypatch.setattr(chatgpt_client, "create_async_http_client", lambda: http_client)
+            client = chatgpt_client.ChatGPTClient(
+                llm_param.LLMConfigParameter(
+                    protocol=llm_param.LLMClientProtocol.CHATGPT_OAUTH,
+                    model_id="gpt-5.4",
+                )
+            )
+            stream = await client.call(llm_param.LLMCallParameter(input=[]))
+            return next(item for item in [item async for item in stream] if isinstance(item, message.StreamErrorItem))
+
+    error = asyncio.run(run())
+    assert (error.status_code, error.error_kind, error.retryable, error.retry_after_s) == (
+        status,
+        "rate_limit" if status == 429 else "server",
+        True,
+        2,
+    )
+    if status == 429:
+        assert "ChatGPT plan usage limit reached" in error.error

@@ -174,3 +174,29 @@ def test_side_question_raises_when_the_model_answers_with_a_tool_call_only(tmp_p
 
     with pytest.raises(SideQuestionError, match="no answer text"):
         asyncio.run(run_side_question(session=session, main_profile=_profile(client), question="why?"))
+
+
+@pytest.mark.parametrize("first_items", [[], [message.ThinkingTextDelta(content="thinking")]])
+def test_side_question_retries_only_before_output(tmp_path: Path, first_items: list[message.LLMStreamItem]) -> None:
+    from klaude_code.agent.llm_request import LLMRequestLog
+    from tests.agent.agent_harness import FakeLLMClient
+
+    client = FakeLLMClient()
+    client.enqueue(*first_items, message.StreamErrorItem.from_provider_error("unavailable", status_code=503))
+    client.enqueue(message.AssistantMessage(parts=message.text_parts_from_str("complete answer"), stop_reason="stop"))
+    log = LLMRequestLog()
+    request = run_side_question(
+        session=_session(tmp_path),
+        main_profile=AgentProfile(llm_client=client, system_prompt="", tools=[], attachments=[]),
+        question="what happened?",
+        request_log=log,
+    )
+    if first_items:
+        with pytest.raises(SideQuestionError, match="unavailable"):
+            asyncio.run(request)
+        assert client.pending_count == 1
+    else:
+        result = asyncio.run(request)
+        assert result.answer == "complete answer"
+        assert [entry.status for entry in log.entries] == ["error", "completed"]
+        assert result.request_id == log.entries[-1].request_id

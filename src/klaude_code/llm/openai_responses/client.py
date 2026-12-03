@@ -13,6 +13,7 @@ from klaude_code.const import CHATGPT_USAGE_LIMIT_CODES, CHATGPT_USAGE_SETTINGS_
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC, session_headers
 from klaude_code.llm.http import create_async_http_client, create_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
+from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.openai_responses.input import convert_history_to_input, convert_tool_schema
 from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
 from klaude_code.llm.registry import register
@@ -22,7 +23,7 @@ from klaude_code.llm.stream_parts import (
     build_partial_message,
     build_partial_parts,
 )
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import AssistantPhase, StopReason, Usage
@@ -236,146 +237,194 @@ async def parse_responses_stream(
         state.stop_reason = map_stop_reason(response.status, error_reason)
         return error_reason
 
+    completed_tool_ids: set[str] = set()
+
+    def append_tool_call(item: responses.ResponseFunctionToolCall) -> None:
+        if item.call_id in completed_tool_ids:
+            return
+        completed_tool_ids.add(item.call_id)
+        state.append_tool_call(
+            call_id=item.call_id,
+            item_id=item.id,
+            name=item.name,
+            arguments_json=item.arguments.strip(),
+        )
+
+    progress = StreamProgress[responses.ResponseStreamEvent]()
+    seen_text_blocks: set[tuple[int, int]] = set()
+
+    def record_output_text(item: responses.ResponseOutputMessage, output_index: int) -> str:
+        state.set_assistant_phase(item.phase)
+        missing_text: list[str] = []
+        for content_index, part in enumerate(item.content):
+            key = (output_index, content_index)
+            if key not in seen_text_blocks and isinstance(part, responses.ResponseOutputText) and part.text:
+                missing_text.append(part.text)
+                seen_text_blocks.add(key)
+        text = "\n".join(missing_text)
+        if text:
+            progress.mark()
+            metadata_tracker.record_token()
+            state.append_text(text)
+        return text
+
+    pending_tool_calls: dict[str, responses.ResponseFunctionToolCall] = {}
+    terminal_received = False
     try:
-        async for event in stream:
-            log_debug(
-                f"[{event.type}]",
-                event.model_dump_json(exclude_none=True),
-                debug_type=DebugType.LLM_STREAM,
-            )
-            match event:
-                case responses.ResponseCreatedEvent() as event:
-                    state.response_id = event.response.id
-                case responses.ResponseErrorEvent() as event:
-                    nested_raw = getattr(event, "error", None)
-                    nested: dict[str, object] | None = (
-                        cast(dict[str, object], nested_raw) if isinstance(nested_raw, dict) else None
-                    )
-                    nested_message = nested.get("message") if nested else None
-                    nested_code = nested.get("code") if nested else None
-                    if not isinstance(nested_message, str):
-                        nested_message = None
-                    if not isinstance(nested_code, str):
-                        nested_code = None
-                    error_message = event.message or nested_message or "LLM response failed"
-                    code = event.code or nested_code
-                    if code:
-                        error_message = f"{error_message} ({code})"
-                        if code in CHATGPT_USAGE_LIMIT_CODES:
-                            error_message = (
-                                f"{error_message}\nChatGPT plan usage limit reached."
-                                f" Manage usage at {CHATGPT_USAGE_SETTINGS_URL}"
-                            )
-                    yield message.StreamErrorItem(error=error_message)
-                    state.stop_reason = "error"
-                case responses.ResponseReasoningSummaryPartAddedEvent():
-                    # New reasoning summary part started, ensure it becomes a new ThinkingTextPart
-                    needs_separator = state.start_new_thinking_part()
-                    if needs_separator:
-                        # Add blank lines between summary parts for visual separation
-                        yield message.ThinkingTextDelta(content="  \n  \n", response_id=state.response_id)
-                case responses.ResponseReasoningSummaryTextDeltaEvent() as event:
-                    if event.delta:
-                        metadata_tracker.record_token()
-                        state.append_thinking_text(event.delta)
-                        yield message.ThinkingTextDelta(content=event.delta, response_id=state.response_id)
-                case responses.ResponseReasoningSummaryTextDoneEvent() as event:
-                    # Fallback: if no delta was received but done has full text, use it
-                    if event.text:
-                        # Check if we already have content for this summary by seeing if last part matches
-                        last_part = state.assistant_parts[-1] if state.assistant_parts else None
-                        if not isinstance(last_part, message.ThinkingTextPart) or not last_part.text:
-                            state.append_thinking_text(event.text)
-                case responses.ResponseTextDeltaEvent() as event:
-                    if event.delta:
-                        metadata_tracker.record_token()
-                        state.append_text(event.delta)
-                        yield message.AssistantTextDelta(content=event.delta, response_id=state.response_id)
-                case responses.ResponseOutputItemAddedEvent() as event:
-                    if isinstance(event.item, responses.ResponseOutputMessage):
-                        state.set_assistant_phase(event.item.phase)
-                    if isinstance(event.item, responses.ResponseFunctionToolCall):
-                        metadata_tracker.record_token()
-                        yield message.ToolCallStartDelta(
-                            response_id=state.response_id,
-                            call_id=event.item.call_id,
-                            name=event.item.name,
+        async with progress.events(stream) as stream_events:
+            async for event in stream_events:
+                log_debug(
+                    f"[{event.type}]",
+                    event.model_dump_json(exclude_none=True),
+                    debug_type=DebugType.LLM_STREAM,
+                )
+                match event:
+                    case responses.ResponseCreatedEvent() as event:
+                        state.response_id = event.response.id
+                    case responses.ResponseErrorEvent() as event:
+                        nested_raw = getattr(event, "error", None)
+                        nested: dict[str, object] | None = (
+                            cast(dict[str, object], nested_raw) if isinstance(nested_raw, dict) else None
                         )
-                case responses.ResponseOutputItemDoneEvent() as event:
-                    match event.item:
-                        case responses.ResponseReasoningItem() as item:
-                            if item.encrypted_content:
-                                state.append_thinking_signature(item.encrypted_content)
-                        case responses.ResponseOutputMessage() as item:
-                            state.set_assistant_phase(item.phase)
-                            # Fallback: if no text delta was received, extract from final message
-                            has_text = any(isinstance(p, message.TextPart) for p in state.assistant_parts)
-                            if not has_text:
-                                text_content = "\n".join(
-                                    part.text for part in item.content if isinstance(part, responses.ResponseOutputText)
+                        nested_message = nested.get("message") if nested else None
+                        nested_code = nested.get("code") if nested else None
+                        if not isinstance(nested_message, str):
+                            nested_message = None
+                        if not isinstance(nested_code, str):
+                            nested_code = None
+                        error_message = event.message or nested_message or "LLM response failed"
+                        code = event.code or nested_code
+                        if code:
+                            error_message = f"{error_message} ({code})"
+                            if code in CHATGPT_USAGE_LIMIT_CODES:
+                                error_message = (
+                                    f"{error_message}\nChatGPT plan usage limit reached."
+                                    f" Manage usage at {CHATGPT_USAGE_SETTINGS_URL}"
                                 )
-                                if text_content:
-                                    state.append_text(text_content)
-                        case responses.ResponseFunctionToolCall() as item:
+                        status = getattr(event, "status", None)
+                        yield message.StreamErrorItem.from_provider_error(
+                            error_message, status_code=status if isinstance(status, int) else None, code=code
+                        )
+                        state.stop_reason = "error"
+                        break
+                    case responses.ResponseReasoningSummaryPartAddedEvent():
+                        # New reasoning summary part started, ensure it becomes a new ThinkingTextPart
+                        needs_separator = state.start_new_thinking_part()
+                        if needs_separator:
+                            # Add blank lines between summary parts for visual separation
+                            yield message.ThinkingTextDelta(content="  \n  \n", response_id=state.response_id)
+                    case (
+                        responses.ResponseReasoningSummaryTextDeltaEvent() | responses.ResponseReasoningTextDeltaEvent()
+                    ):
+                        if event.delta:
+                            progress.mark()
                             metadata_tracker.record_token()
-                            state.append_tool_call(
-                                call_id=item.call_id,
-                                item_id=item.id,
-                                name=item.name,
-                                arguments_json=item.arguments.strip(),
+                            state.append_thinking_text(event.delta)
+                            yield message.ThinkingTextDelta(content=event.delta, response_id=state.response_id)
+                    case responses.ResponseReasoningSummaryTextDoneEvent() as event:
+                        # Fallback: if no delta was received but done has full text, use it
+                        if event.text:
+                            # Check if we already have content for this summary by seeing if last part matches
+                            last_part = state.assistant_parts[-1] if state.assistant_parts else None
+                            if not isinstance(last_part, message.ThinkingTextPart) or not last_part.text:
+                                progress.mark()
+                                state.append_thinking_text(event.text)
+                    case responses.ResponseTextDeltaEvent() as event:
+                        if event.delta:
+                            seen_text_blocks.add(
+                                (getattr(event, "output_index", 0), getattr(event, "content_index", 0))
                             )
-                        case _:
-                            pass
-                case responses.ResponseCompletedEvent() as event:
-                    for output_item in event.response.output:
-                        if isinstance(output_item, responses.ResponseOutputMessage):
-                            state.set_assistant_phase(output_item.phase)
-                            has_text = any(isinstance(p, message.TextPart) for p in state.assistant_parts)
-                            if not has_text:
-                                text_content = "\n".join(
-                                    part.text
-                                    for part in output_item.content
-                                    if isinstance(part, responses.ResponseOutputText)
+                            progress.mark()
+                            metadata_tracker.record_token()
+                            state.append_text(event.delta)
+                            yield message.AssistantTextDelta(content=event.delta, response_id=state.response_id)
+                    case responses.ResponseOutputItemAddedEvent() as event:
+                        if isinstance(event.item, responses.ResponseOutputMessage):
+                            state.set_assistant_phase(event.item.phase)
+                        if isinstance(event.item, responses.ResponseFunctionToolCall):
+                            pending_tool_calls[event.item.call_id] = event.item
+                            progress.mark()
+                            metadata_tracker.record_token()
+                            yield message.ToolCallStartDelta(
+                                response_id=state.response_id,
+                                call_id=event.item.call_id,
+                                name=event.item.name,
+                            )
+                    case responses.ResponseFunctionCallArgumentsDeltaEvent() as event if event.delta:
+                        progress.mark()
+                    case responses.ResponseOutputItemDoneEvent() as event:
+                        match event.item:
+                            case responses.ResponseReasoningItem() as item:
+                                if item.encrypted_content:
+                                    progress.mark()
+                                    state.append_thinking_signature(item.encrypted_content)
+                            case responses.ResponseOutputMessage() as item:
+                                if text := record_output_text(item, event.output_index):
+                                    yield message.AssistantTextDelta(content=text, response_id=state.response_id)
+                            case responses.ResponseFunctionToolCall() as item:
+                                pending_tool_calls.pop(item.call_id, None)
+                                progress.mark()
+                                metadata_tracker.record_token()
+                                append_tool_call(item)
+                            case _:
+                                pass
+                    case responses.ResponseCompletedEvent() | responses.ResponseIncompleteEvent():
+                        terminal_received = True
+                        state.response_id = state.response_id or event.response.id
+                        error_reason = record_response_done(event.response)
+                        for index, output_item in enumerate(event.response.output):
+                            if isinstance(output_item, responses.ResponseOutputMessage):
+                                if text := record_output_text(output_item, index):
+                                    yield message.AssistantTextDelta(content=text, response_id=state.response_id)
+                            elif isinstance(output_item, responses.ResponseFunctionToolCall):
+                                if state.stop_reason == "stop":
+                                    append_tool_call(output_item)
+                                elif state.stop_reason == "length":
+                                    pending_tool_calls[output_item.call_id] = output_item
+
+                        if state.stop_reason == "length":
+                            for item in pending_tool_calls.values():
+                                append_tool_call(item)
+                        elif event.response.status != "completed" and state.stop_reason != "aborted":
+                            error_message = f"LLM response finished with status '{event.response.status}'"
+                            if error_reason:
+                                error_message = f"{error_message}: {error_reason}"
+                            yield message.StreamErrorItem(error=error_message)
+                            state.stop_reason = "error"
+                        break
+                    case responses.ResponseFailedEvent() as event:
+                        record_response_done(event.response)
+                        error = event.response.error
+                        error_message = error.message if error else "LLM response failed"
+                        if error and error.code:
+                            error_message = f"{error_message} ({error.code})"
+                            if error.code in CHATGPT_USAGE_LIMIT_CODES:
+                                error_message = (
+                                    f"{error_message}\nChatGPT plan usage limit reached."
+                                    f" Manage usage at {CHATGPT_USAGE_SETTINGS_URL}"
                                 )
-                                if text_content:
-                                    state.append_text(text_content)
-                    error_reason = record_response_done(event.response)
-                    if event.response.status != "completed":
-                        error_message = f"LLM response finished with status '{event.response.status}'"
-                        if error_reason:
-                            error_message = f"{error_message}: {error_reason}"
+                        yield message.StreamErrorItem.from_provider_error(
+                            error_message, code=error.code if error else None
+                        )
+                        state.stop_reason = "error"
+                        break
+                    case _:
                         log_debug(
-                            "[LLM status warning]",
-                            error_message,
+                            "[Unhandled stream event]",
+                            str(event),
                             debug_type=DebugType.LLM_STREAM,
                         )
-                        yield message.StreamErrorItem(error=error_message)
-                case responses.ResponseFailedEvent() as event:
-                    record_response_done(event.response)
-                    error = event.response.error
-                    error_message = error.message if error else "LLM response failed"
-                    if error and error.code:
-                        error_message = f"{error_message} ({error.code})"
-                        if error.code in CHATGPT_USAGE_LIMIT_CODES:
-                            error_message = (
-                                f"{error_message}\nChatGPT plan usage limit reached."
-                                f" Manage usage at {CHATGPT_USAGE_SETTINGS_URL}"
-                            )
-                    yield message.StreamErrorItem(error=error_message)
-                case responses.ResponseIncompleteEvent() as event:
-                    error_reason = record_response_done(event.response)
-                    error_message = "LLM response incomplete"
-                    if error_reason:
-                        error_message = f"{error_message}: {error_reason}"
-                    yield message.StreamErrorItem(error=error_message)
-                case _:
-                    log_debug(
-                        "[Unhandled stream event]",
-                        str(event),
-                        debug_type=DebugType.LLM_STREAM,
-                    )
     except (openai.OpenAIError, httpx.HTTPError, OSError, json.JSONDecodeError, ImportError) as e:
-        yield message.StreamErrorItem(error=f"{e.__class__.__name__} {e!s}")
+        yield provider_exception_item(e, state.assistant_parts)
+        state.stop_reason = "error"
+
+    if not terminal_received and state.stop_reason != "error":
+        yield message.StreamErrorItem(
+            error="Responses stream ended before response.completed or response.incomplete",
+            error_kind="premature_eof",
+            retryable=True,
+            had_reasoning=any(isinstance(part, message.ThinkingTextPart) for part in state.assistant_parts),
+        )
         state.stop_reason = "error"
 
     metadata_tracker.set_response_id(state.response_id)
@@ -444,6 +493,7 @@ class ResponsesClient(LLMClientABC):
                 azure_endpoint=str(config.base_url),
                 api_version=config.azure_api_version,
                 default_headers={"User-Agent": _OPENAI_USER_AGENT},
+                max_retries=0,
                 timeout=create_http_timeout(),
                 http_client=create_async_http_client(),
             )
@@ -451,6 +501,7 @@ class ResponsesClient(LLMClientABC):
             api_key=config.api_key,
             base_url=config.base_url,
             default_headers={"User-Agent": _OPENAI_USER_AGENT},
+            max_retries=0,
             timeout=create_http_timeout(),
             http_client=create_async_http_client(),
         )
@@ -484,7 +535,6 @@ class ResponsesClient(LLMClientABC):
                 extra_headers=extra_headers,
             )
         except (openai.OpenAIError, httpx.HTTPError) as e:
-            error_message = f"{e.__class__.__name__} {e!s}"
-            return error_llm_stream(metadata_tracker, error=error_message)
+            return provider_error_stream(metadata_tracker, provider_exception_item(e))
 
         return ResponsesLLMStream(stream, param=param, metadata_tracker=metadata_tracker)

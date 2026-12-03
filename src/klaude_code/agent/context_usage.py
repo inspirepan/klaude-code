@@ -14,13 +14,16 @@ them on their own would double-count them against "messages".
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from klaude_code.agent.attachments.memory import memory_attachment
 from klaude_code.agent.attachments.skills import available_skills_attachment
 from klaude_code.agent.compaction import autocompact_reserve_tokens
+from klaude_code.agent.context_hygiene import project_context_history
 from klaude_code.agent.token_estimate import IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
 from klaude_code.const import DEFAULT_MAX_TOKENS
+from klaude_code.llm.input_common import strip_images_for_text_only_model
 from klaude_code.log import log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import (
@@ -45,6 +48,28 @@ _CATEGORY_LABELS: dict[ContextCategoryKey, str] = {
     "autocompact_reserve": "Autocompact reserve",
     "free": "Free space",
 }
+
+
+@dataclass(frozen=True)
+class OutputTokenBudget:
+    max_tokens: int
+    should_compact: bool
+
+
+def clamp_output_max_tokens(
+    requested_max_tokens: int,
+    estimated_input_tokens: int,
+    context_limit: int | None,
+    min_output_floor: int,
+) -> OutputTokenBudget:
+    """Reserve output within a known window; zero headroom cannot be sent to a provider."""
+    if context_limit is None or context_limit <= 0:
+        return OutputTokenBudget(max_tokens=requested_max_tokens, should_compact=False)
+    headroom = max(0, context_limit - estimated_input_tokens)
+    return OutputTokenBudget(
+        max_tokens=min(requested_max_tokens, headroom),
+        should_compact=headroom < min_output_floor,
+    )
 
 
 @dataclass
@@ -76,6 +101,41 @@ def _estimate_tool_tokens(tool: llm_param.ToolSchema) -> int:
     """A tool costs its name, description, and the serialized JSON schema of its parameters."""
     schema_json = json.dumps(tool.parameters, separators=(",", ":"), ensure_ascii=False)
     return estimate_text_tokens(tool.name) + estimate_text_tokens(tool.description) + estimate_text_tokens(schema_json)
+
+
+def estimate_llm_input_tokens(
+    history: Sequence[message.HistoryEvent],
+    *,
+    system_prompt: str | None,
+    tools: Sequence[llm_param.ToolSchema],
+    supports_vision: bool = True,
+) -> int:
+    """Measure the request after applying model capabilities."""
+    messages = [item for item in history if isinstance(item, message.Message)]
+    if not supports_vision:
+        messages = strip_images_for_text_only_model(messages)
+    return (
+        estimate_text_tokens(system_prompt or "")
+        + sum(_estimate_tool_tokens(tool) for tool in tools)
+        + sum(_estimate_message_tokens(item) for item in messages)
+    )
+
+
+async def estimate_request_input_tokens(
+    *,
+    session: Session,
+    system_prompt: str | None,
+    tools: Sequence[llm_param.ToolSchema],
+    history: Sequence[message.HistoryEvent] | None = None,
+    preview_pending_attachments: bool = True,
+) -> int:
+    """Estimate the next request without carrying forward stale provider usage."""
+    if history is None:
+        history = project_context_history(session.get_llm_history())
+    total = estimate_llm_input_tokens(history, system_prompt=system_prompt, tools=tools)
+    if preview_pending_attachments:
+        total += sum(bucket.tokens for bucket in (await _preview_pending_attachments(session)).values())
+    return total
 
 
 def _classify_developer_message(msg: message.DeveloperMessage) -> ContextCategoryKey:
@@ -237,7 +297,7 @@ def _preview_sandbox(session: Session) -> Session:
     return Session(
         work_dir=session.work_dir,
         conversation_history=list(session.conversation_history),
-        file_tracker=dict(session.file_tracker),
+        file_tracker={path: status.model_copy(deep=True) for path, status in session.file_tracker.items()},
     )
 
 

@@ -4,9 +4,11 @@ History is persisted as HistoryEvent (messages + error/task metadata).
 Streaming-only items are emitted at runtime but never persisted.
 """
 
+import math
 import time
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
@@ -56,9 +58,67 @@ class ThinkingTextDelta(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
 
 
+MAX_RETRY_AFTER_S = 60.0
+
+
 class StreamErrorItem(BaseModel):
     error: str
+    error_kind: str | None = None
+    status_code: int | None = None
+    retry_after_s: float | None = None
+    retryable: bool | None = None
+    had_reasoning: bool = False
     created_at: datetime = Field(default_factory=datetime.now)
+
+    @classmethod
+    def from_provider_error(
+        cls,
+        error: str,
+        *,
+        status_code: int | None = None,
+        code: str | None = None,
+        retry_after: str | None = None,
+        had_reasoning: bool = False,
+    ) -> "StreamErrorItem":
+        match status_code, code.casefold() if code else None:
+            case (401 | 403, _) | (_, "authentication_error" | "permission_denied"):
+                kind, retryable = "auth", False
+            case (400 | 422, _) | (_, "invalid_request_error" | "invalid_request" | "previous_response_not_found"):
+                kind, retryable = "invalid_request", False
+            case (429, _) | (_, "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted"):
+                kind, retryable = "rate_limit", True
+            case (408, _) | (_, "timeout" | "request_timeout"):
+                kind, retryable = "timeout", True
+            case (status, _) if status is not None and 500 <= status < 600:
+                kind, retryable = "server", True
+            case _, "server_error" | "api_error" | "overloaded_error":
+                kind, retryable = "server", True
+            case _:
+                kind, retryable = None, None
+        return cls(
+            error=error,
+            error_kind=kind,
+            status_code=status_code,
+            retry_after_s=_parse_retry_after(retry_after),
+            retryable=retryable,
+            had_reasoning=had_reasoning,
+        )
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
+            seconds = max(0.0, (date - datetime.now(UTC)).total_seconds())
+        except (ValueError, OverflowError):
+            return None
+    return min(seconds, MAX_RETRY_AFTER_S) if math.isfinite(seconds) and seconds >= 0 else None
 
 
 class InterruptEntry(BaseModel):

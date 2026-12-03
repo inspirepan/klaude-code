@@ -15,8 +15,12 @@ from klaude_code.agent.cache_safe import (
     build_fork_cache_event,
     is_cache_sharable,
 )
-from klaude_code.agent.llm_request import LLMRequestLog
+from klaude_code.agent.compaction.overflow import is_context_overflow
+from klaude_code.agent.context_hygiene import ContextHygieneState, is_dead_length_turn, project_context_history
+from klaude_code.agent.llm_request import LLMRequestLog, request_auxiliary_text
+from klaude_code.agent.token_estimate import MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
 from klaude_code.const import (
+    DEFAULT_ANTHROPIC_THINKING_BUDGET_TOKENS,
     DEFAULT_MAX_TOKENS,
 )
 from klaude_code.llm import LLMClientABC
@@ -38,6 +42,9 @@ from klaude_code.session.session import Session
 _MAX_TOOL_OUTPUT_CHARS = 4000
 _MAX_TOOL_CALL_CHARS = 2000
 _DEFAULT_IMAGE_TOKENS = 1200
+_DEFAULT_SUMMARIZER_CONTEXT_LIMIT = 32_768
+_HIGH_REASONING_EFFORTS = {"high", "xhigh", "max"}
+_IMAGE_DATA_URL_RE = re.compile(r"data:image/[^\s,\"'<>]*;base64,[a-z0-9+/=_%-]*", re.IGNORECASE)
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 _CONSTRAINTS_SECTION_RE = re.compile(r"(?ms)^(## Constraints & Preferences\s*\n)(.*?)(?=^## |\Z)")
 _SUMMARY_INSTRUCTION_LEAK_MARKERS = (
@@ -60,6 +67,10 @@ class CompactionReason(str, Enum):
     THRESHOLD = "threshold"
     OVERFLOW = "overflow"
     MANUAL = "manual"
+
+
+class _TruncatedSummaryError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -158,20 +169,26 @@ def should_compact_threshold(
     session: Session,
     config: CompactionConfig | None,
     llm_config: llm_param.LLMConfigParameter,
+    estimated_input_tokens: int | None = None,
 ) -> bool:
     compaction_config = config or _resolve_compaction_config(llm_config)
-    context_limit = llm_config.context_limit or _get_last_context_limit(session)
+    context_limit = llm_config.context_limit
+    if estimated_input_tokens is None:
+        context_limit = context_limit or _get_last_context_limit(session)
     if context_limit is None:
         return False
 
     max_tokens = llm_config.max_tokens
-    if max_tokens is None:
+    if max_tokens is None and estimated_input_tokens is None:
         max_tokens = _get_last_max_tokens(session)
     if max_tokens is None:
         max_tokens = DEFAULT_MAX_TOKENS
     effective_context_limit = context_limit - max_tokens
     if effective_context_limit <= 0:
         return False
+
+    if estimated_input_tokens is not None:
+        return estimated_input_tokens >= effective_context_limit - compaction_config.reserve_tokens
 
     tokens_before = get_last_context_tokens(session)
     if tokens_before is None:
@@ -244,6 +261,7 @@ async def run_compaction(
     cancel: asyncio.Event | None = None,
     main_profile: AgentProfile | None = None,
     request_log: LLMRequestLog | None = None,
+    hygiene_state: ContextHygieneState | None = None,
 ) -> CompactionResult:
     """Summarize the head of the session into a CompactionEntry.
 
@@ -254,12 +272,13 @@ async def run_compaction(
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
     log = request_log if request_log is not None else LLMRequestLog()
+    first_request_index = len(log.entries)
 
     compaction_config = _resolve_compaction_config(llm_config, reason=reason)
     history = session.conversation_history
     if not history:
         raise ValueError("No conversation history to compact")
-    _, last_compaction = _find_last_compaction(history)
+    last_compaction_index, last_compaction = _find_last_compaction(history)
     base_start_index = last_compaction.first_kept_index if last_compaction else 0
 
     cut_index = _find_cut_index(history, base_start_index, compaction_config.keep_recent_tokens)
@@ -277,26 +296,43 @@ async def run_compaction(
     if tokens_before is None:
         tokens_before = estimate_history_tokens(history)
 
-    use_fork = main_profile is not None and is_cache_sharable(main_profile, llm_client)
+    actual_model = llm_client.get_llm_config()
+    max_summary_tokens = _compaction_max_tokens(compaction_config.max_summary_tokens, actual_model)
+    can_use_fork = (
+        main_profile is not None
+        and last_compaction_index < cut_index
+        and is_cache_sharable(main_profile, llm_client)
+        and fixed_thinking_budget(actual_model) < max_summary_tokens
+    )
 
-    if use_fork:
+    fork_summary: str | None = None
+    fork_usage = None
+    if can_use_fork:
         assert main_profile is not None
-        summary, fork_usage = await _build_summary_fork(
-            session=session,
-            cut_index=cut_index,
-            llm_client=llm_client,
-            main_profile=main_profile,
-            focus=focus,
-            has_previous_summary=previous_summary is not None,
-            max_summary_tokens=compaction_config.max_summary_tokens,
-            cancel=cancel,
-            request_log=log,
-        )
+        try:
+            fork_summary, fork_usage = await _build_summary_fork(
+                session=session,
+                cut_index=cut_index,
+                llm_client=llm_client,
+                main_profile=main_profile,
+                focus=focus,
+                has_previous_summary=previous_summary is not None,
+                max_summary_tokens=max_summary_tokens,
+                cancel=cancel,
+                request_log=log,
+                hygiene_state=hygiene_state,
+            )
+        except Exception as exc:
+            if not isinstance(exc, _TruncatedSummaryError) and not is_context_overflow(str(exc)):
+                raise
+
+    if fork_summary is not None:
         # Fork path doesn't split tasks: the LLM sees the real messages up to
         # cut_index, and ``messages_to_summarize`` is still needed by
         # ``collect_file_operations`` below.
         messages_to_summarize = collect_messages(history, base_start_index, cut_index)
         task_prefix_messages: list[message.Message] = []
+        summary = fork_summary
     else:
         split_task = _is_split_task(history, base_start_index, cut_index)
         task_start_index = _find_task_start_index(history, base_start_index, cut_index) if split_task else -1
@@ -320,12 +356,11 @@ async def run_compaction(
             previous_summary=previous_summary,
             focus=focus,
             llm_client=llm_client,
-            config=compaction_config,
+            max_tokens=max_summary_tokens,
             cancel=cancel,
             session_id=session.id,
             request_log=log,
         )
-        fork_usage = None
 
     summary = sanitize_summary_instruction_leaks(summary)
 
@@ -344,12 +379,17 @@ async def run_compaction(
         session_id=session.id,
         fork_label="compact",
         usage=fork_usage,
-        fallback_used=not use_fork,
+        fallback_used=fork_summary is None,
     )
 
     # The fork path makes one call; the fallback path may make two (history
     # summary plus task prefix). The entry links to the primary one.
-    primary = log.find("fork") or log.find("summary") or log.find("task_prefix")
+    if fork_summary is not None:
+        primary = log.find("fork", since=first_request_index, status="completed")
+    else:
+        primary = log.find("summary", since=first_request_index, status="completed") or log.find(
+            "task_prefix", since=first_request_index, status="completed"
+        )
     return CompactionResult(
         summary=summary,
         first_kept_index=cut_index,
@@ -373,6 +413,7 @@ async def _build_summary_fork(
     max_summary_tokens: int,
     cancel: asyncio.Event | None,
     request_log: LLMRequestLog | None = None,
+    hygiene_state: ContextHygieneState | None = None,
 ) -> tuple[str, Usage | None]:
     """Build a summary by asking the main LLM to stop and summarize in-line.
 
@@ -384,7 +425,7 @@ async def _build_summary_fork(
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
 
-    prefix_messages = session.get_llm_history(until_index=cut_index)
+    prefix_messages = project_context_history(session.get_llm_history(until_index=cut_index), state=hygiene_state)
     base_prompt = COMPACT_FORK_UPDATE_PROMPT if has_previous_summary else COMPACT_FORK_PROMPT
     prompt_text = base_prompt
     if focus:
@@ -409,29 +450,7 @@ async def _build_summary_fork(
     call_param.tools = main_profile.tools  # Must match parent; tools=[] would break cache.
     call_param.max_tokens = max_summary_tokens
 
-    log = request_log if request_log is not None else LLMRequestLog()
-    accumulated: list[str] = []
-    final_message: message.AssistantMessage | None = None
-    with log.record(kind="compaction", label="fork", client=llm_client) as record:
-        record.start(call_param)
-        stream = await llm_client.call(call_param)
-        async for item in stream:
-            record.observe(item)
-            if isinstance(item, message.AssistantTextDelta):
-                accumulated.append(item.content)
-            elif isinstance(item, message.StreamErrorItem):
-                raise RuntimeError(item.error)
-            elif isinstance(item, message.AssistantMessage):
-                final_message = item
-
-        if cancel is not None and cancel.is_set():
-            raise asyncio.CancelledError
-
-        text = message.join_text_parts(final_message.parts) if final_message else "".join(accumulated)
-        if not text.strip():
-            raise ValueError("Summarizer returned empty output")
-    usage = final_message.usage if final_message else None
-    return text.strip(), usage
+    return await _request_summary(call_param, llm_client, cancel, request_log, label="fork")
 
 
 def collect_kept_items_brief(history: list[message.HistoryEvent], cut_index: int) -> list[message.KeptItemBrief]:
@@ -782,7 +801,7 @@ async def _build_summary(
     previous_summary: str | None,
     focus: str | None,
     llm_client: LLMClientABC,
-    config: CompactionConfig,
+    max_tokens: int,
     cancel: asyncio.Event | None,
     session_id: str,
     request_log: LLMRequestLog | None = None,
@@ -791,30 +810,30 @@ async def _build_summary(
         raise asyncio.CancelledError
 
     if task_prefix_messages:
-        history_task = (
+        history_work = (
             _generate_summary(
-                messages_to_summarize,
-                llm_client,
-                config,
-                focus,
-                previous_summary,
-                cancel,
-                session_id,
-                request_log,
+                messages_to_summarize, llm_client, max_tokens, focus, previous_summary, cancel, session_id, request_log
             )
             if messages_to_summarize
             else asyncio.sleep(0, result=previous_summary or "")
         )
-        prefix_task = _generate_task_prefix_summary(
-            task_prefix_messages, llm_client, config, cancel, session_id, request_log
+        prefix_work = _generate_task_prefix_summary(
+            task_prefix_messages, llm_client, max_tokens, cancel, session_id, request_log
         )
-        history_summary, task_prefix_summary = await asyncio.gather(history_task, prefix_task)
+        workers = [asyncio.create_task(history_work), asyncio.create_task(prefix_work)]
+        try:
+            history_summary, task_prefix_summary = await asyncio.gather(*workers)
+        finally:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
         return f"{COMPACTION_SUMMARY_PREFIX}\n\n<summary>{history_summary}\n\n---\n\n**Task Context (current task):**\n\n{task_prefix_summary}\n\n</summary>"
 
     return await _generate_summary(
         messages_to_summarize,
         llm_client,
-        config,
+        max_tokens,
         focus,
         previous_summary,
         cancel,
@@ -826,35 +845,23 @@ async def _build_summary(
 async def _generate_summary(
     messages_to_summarize: list[message.Message],
     llm_client: LLMClientABC,
-    config: CompactionConfig,
+    max_tokens: int,
     focus: str | None,
     previous_summary: str | None,
     cancel: asyncio.Event | None,
     session_id: str,
     request_log: LLMRequestLog | None = None,
 ) -> str:
-    serialized = serialize_conversation(messages_to_summarize)
-    parts: list[message.Part] = [
-        message.TextPart(text=f"<conversation>\n{serialized}\n</conversation>"),
-    ]
-    if previous_summary:
-        parts.append(
-            message.TextPart(text=f"\n\n<previous-summary>\n{previous_summary}\n</previous-summary>"),
-        )
-        base_prompt = UPDATE_SUMMARIZATION_PROMPT
-    else:
-        base_prompt = SUMMARIZATION_PROMPT
-    parts.append(
-        message.TextPart(text=f"\n\n<instructions>\n{base_prompt}\n</instructions>"),
-    )
+    base_prompt = UPDATE_SUMMARIZATION_PROMPT if previous_summary else SUMMARIZATION_PROMPT
+    instructions = f"<instructions>\n{base_prompt}\n</instructions>"
     if focus:
-        parts.append(
-            message.TextPart(text=f"\n\nAdditional focus: {focus}"),
-        )
+        instructions += f"\n\nAdditional focus: {focus}"
     return await _call_summarizer(
-        input=[message.UserMessage(parts=parts)],
+        messages=messages_to_summarize,
+        instructions=instructions,
+        previous_summary=previous_summary,
         llm_client=llm_client,
-        max_tokens=config.max_summary_tokens,
+        max_tokens=max_tokens,
         cancel=cancel,
         session_id=session_id,
         request_log=request_log,
@@ -865,23 +872,17 @@ async def _generate_summary(
 async def _generate_task_prefix_summary(
     messages: list[message.Message],
     llm_client: LLMClientABC,
-    config: CompactionConfig,
+    max_tokens: int,
     cancel: asyncio.Event | None,
     session_id: str,
     request_log: LLMRequestLog | None = None,
 ) -> str:
-    serialized = serialize_conversation(messages)
     return await _call_summarizer(
-        input=[
-            message.UserMessage(
-                parts=[
-                    message.TextPart(text=f"<conversation>\n{serialized}\n</conversation>\n\n"),
-                    message.TextPart(text=TASK_PREFIX_SUMMARIZATION_PROMPT),
-                ]
-            )
-        ],
+        messages=messages,
+        instructions=TASK_PREFIX_SUMMARIZATION_PROMPT,
+        previous_summary=None,
         llm_client=llm_client,
-        max_tokens=config.max_summary_tokens,
+        max_tokens=max_tokens,
         cancel=cancel,
         session_id=session_id,
         request_log=request_log,
@@ -891,112 +892,270 @@ async def _generate_task_prefix_summary(
 
 async def _call_summarizer(
     *,
-    input: list[message.Message],
+    messages: list[message.Message],
+    instructions: str,
+    previous_summary: str | None,
     llm_client: LLMClientABC,
     max_tokens: int,
     cancel: asyncio.Event | None,
     session_id: str,
     request_log: LLMRequestLog | None = None,
-    label: str | None = None,
+    label: str,
 ) -> str:
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
-    return await _call_summarizer_once(
-        input=input,
-        llm_client=llm_client,
-        max_tokens=max_tokens,
-        cancel=cancel,
-        session_id=session_id,
-        request_log=request_log,
-        label=label,
-    )
-
-
-async def _call_summarizer_once(
-    *,
-    input: list[message.Message],
-    llm_client: LLMClientABC,
-    max_tokens: int,
-    cancel: asyncio.Event | None,
-    session_id: str,
-    request_log: LLMRequestLog | None = None,
-    label: str | None = None,
-) -> str:
-    if cancel is not None and cancel.is_set():
-        raise asyncio.CancelledError
-
+    actual_model = llm_client.get_llm_config()
+    prompt = _fit_summary_prompt(messages, instructions, previous_summary, actual_model.context_limit, max_tokens)
     call_param = llm_param.LLMCallParameter(
-        input=input,
+        input=[message.UserMessage(parts=message.text_parts_from_str(prompt))],
         system=SUMMARIZATION_SYSTEM_PROMPT,
         session_id=session_id,
+        max_tokens=max_tokens,
+        effort="low" if actual_model.effort in _HIGH_REASONING_EFFORTS else actual_model.effort,
+        thinking=_standalone_thinking(actual_model, max_tokens),
     )
-    call_param.max_tokens = max_tokens
-    call_param.tools = None
+    text, _ = await _request_summary(call_param, llm_client, cancel, request_log, label=label)
+    return text
 
-    log = request_log if request_log is not None else LLMRequestLog()
-    accumulated: list[str] = []
-    final_text: str | None = None
-    with log.record(kind="compaction", label=label, client=llm_client) as record:
-        record.start(call_param)
-        stream = await llm_client.call(call_param)
-        async for item in stream:
-            record.observe(item)
-            if isinstance(item, message.AssistantTextDelta):
-                accumulated.append(item.content)
-            elif isinstance(item, message.StreamErrorItem):
-                raise RuntimeError(item.error)
-            elif isinstance(item, message.AssistantMessage):
-                final_text = message.join_text_parts(item.parts)
 
-        if cancel is not None and cancel.is_set():
-            raise asyncio.CancelledError
+def _compaction_max_tokens(target: int, model: llm_param.LLMConfigParameter) -> int:
+    max_tokens = min(target, model.max_tokens or target)
+    if model.context_limit:
+        max_tokens = min(max_tokens, max(1, model.context_limit // 2))
+    return max_tokens
 
-        text = final_text if final_text is not None else "".join(accumulated)
-        if not text.strip():
+
+def fixed_thinking_budget(model: llm_param.LLMConfigParameter) -> int:
+    """Return the fixed budget counted against max_tokens by Anthropic providers."""
+    if (
+        model.thinking
+        and model.thinking.type == "enabled"
+        and model.protocol
+        in {
+            llm_param.LLMClientProtocol.ANTHROPIC,
+            llm_param.LLMClientProtocol.BEDROCK,
+        }
+    ):
+        return model.thinking.budget_tokens or DEFAULT_ANTHROPIC_THINKING_BUDGET_TOKENS
+    return 0
+
+
+def _standalone_thinking(model: llm_param.LLMConfigParameter, max_tokens: int) -> llm_param.Thinking | None:
+    thinking = model.thinking
+    if thinking is None:
+        return None
+    if thinking.reasoning_effort in _HIGH_REASONING_EFFORTS:
+        thinking = thinking.model_copy(update={"reasoning_effort": "low"})
+    if fixed_thinking_budget(model) >= max_tokens:
+        if max_tokens // 2 < 1024:
+            return thinking.model_copy(update={"type": "disabled", "budget_tokens": None})
+        return thinking.model_copy(update={"budget_tokens": max_tokens // 2})
+    return thinking
+
+
+async def _request_summary(
+    call_param: llm_param.LLMCallParameter,
+    llm_client: LLMClientABC,
+    cancel: asyncio.Event | None,
+    request_log: LLMRequestLog | None,
+    *,
+    label: str,
+) -> tuple[str, Usage | None]:
+    def validate(final_message: message.AssistantMessage | None, text: str) -> None:
+        stop_reason = final_message.stop_reason if final_message is not None else None
+        if stop_reason == "length":
+            raise _TruncatedSummaryError("Summarizer reached its output token limit")
+        if stop_reason != "stop":
+            raise RuntimeError(f"Summarizer did not finish successfully (stop reason: {stop_reason})")
+        if not text:
             raise ValueError("Summarizer returned empty output")
-    return text.strip()
+
+    output = await request_auxiliary_text(
+        call_param,
+        llm_client,
+        request_log if request_log is not None else LLMRequestLog(),
+        kind="compaction",
+        label=label,
+        validate=validate,
+        cancel=cancel,
+    )
+    return output.text, output.usage
+
+
+@dataclass
+class _TranscriptBlock:
+    text: str
+    priority: int
+    compact_text: str | None = None
+    recent: bool = False
+
+    @property
+    def tokens(self) -> int:
+        return estimate_text_tokens(self.text) + 2 if self.text else 0
+
+
+def _tool_reference(call: message.ToolCallPart) -> str:
+    try:
+        args = json.loads(call.arguments_json)
+    except ValueError:
+        return call.tool_name
+    if isinstance(args, dict):
+        for key in ("file_path", "path", "work_dir", "url"):
+            ref = args.get(key)
+            if isinstance(ref, str) and ref:
+                return f"{call.tool_name} {_truncate_text(_omit_image_data(ref), 240)}"
+    return call.tool_name
+
+
+def _fit_summary_prompt(
+    messages: list[message.Message],
+    instructions: str,
+    previous_summary: str | None,
+    context_limit: int | None,
+    max_tokens: int,
+) -> str:
+    limit = context_limit or _DEFAULT_SUMMARIZER_CONTEXT_LIMIT
+    safety_margin = min(2048, max(128, limit // 20))
+    instructions = _omit_image_data(instructions)
+    fixed_prompt = f"<conversation>\n\n</conversation>\n\n{instructions}"
+    budget = (
+        limit
+        - max_tokens
+        - safety_margin
+        - estimate_text_tokens(SUMMARIZATION_SYSTEM_PROMPT)
+        - estimate_text_tokens(fixed_prompt)
+        - 2 * MESSAGE_OVERHEAD_TOKENS
+    )
+    if budget < 0:
+        raise ValueError("Compaction model context window cannot fit the summary instructions")
+
+    blocks: list[_TranscriptBlock] = []
+    calls: dict[str, message.ToolCallPart] = {}
+    last_user = max(
+        (i for i, msg in enumerate(messages) if isinstance(msg, message.UserMessage) and msg.source in {None, "user"}),
+        default=-1,
+    )
+    for index, msg in enumerate(messages):
+        if is_dead_length_turn(msg):
+            continue
+        recent = index >= len(messages) - 8
+        priority = 2 if recent else 1
+        compact_text: str | None = None
+        if isinstance(msg, message.UserMessage) and msg.source in {None, "user"}:
+            priority = 5 if index == last_user else 3
+        elif isinstance(msg, message.AssistantMessage):
+            tool_calls = [part for part in msg.parts if isinstance(part, message.ToolCallPart)]
+            calls.update((call.call_id, call) for call in tool_calls)
+            compact_text = _serialize_message(msg, compact=True)
+            if recent and any(_tool_reference(call) != call.tool_name for call in tool_calls):
+                priority = 3
+        elif isinstance(msg, message.ToolResultMessage):
+            call = calls.get(msg.call_id)
+            ref = _tool_reference(call) if call is not None else msg.tool_name or "Tool result"
+            compact_text = f"[{ref} output omitted]"
+            priority = 1
+        text = _serialize_message(msg, include_image_refs=True)
+        if text:
+            blocks.append(_TranscriptBlock(text, priority, compact_text, recent))
+
+    checkpoint = _TranscriptBlock(_omit_image_data(previous_summary or ""), priority=4)
+    if checkpoint.text:
+        budget -= estimate_text_tokens("<previous-summary>\n\n</previous-summary>\n\n")
+    _fit_transcript_blocks([*blocks, checkpoint], max(0, budget))
+    transcript = "\n\n".join(block.text for block in blocks if block.text)
+    prompt = f"<conversation>\n{transcript}\n</conversation>\n\n"
+    if checkpoint.text:
+        prompt += f"<previous-summary>\n{checkpoint.text}\n</previous-summary>\n\n"
+    return prompt + instructions
+
+
+def _fit_transcript_blocks(blocks: list[_TranscriptBlock], budget: int) -> None:
+    remaining = budget - sum(block.tokens for block in blocks)
+    # Shrink tool chatter, with the recent batches last, before dropping whole items.
+    for block in sorted(blocks, key=lambda block: block.recent):
+        if remaining >= 0:
+            return
+        if block.compact_text is None:
+            continue
+        tokens = block.tokens
+        reduced = estimate_text_tokens(block.compact_text) + 2 if block.compact_text else 0
+        if reduced < tokens:
+            remaining += tokens - reduced
+            block.text = block.compact_text
+
+    for block in sorted(blocks, key=lambda block: block.priority):
+        if remaining >= 0:
+            return
+        tokens = block.tokens
+        block.text = _trim_summary_text(block.text, tokens + remaining - 2)
+        remaining += tokens - block.tokens
+
+
+def _trim_summary_text(text: str, budget: int) -> str:
+    marker = "\n[... omitted ...]\n"
+    if budget <= estimate_text_tokens(marker):
+        return ""
+    # Keep both ends of the final partially retained item.
+    left, right = 0, len(text) - 1
+    retained = ""
+    while left <= right:
+        size = (left + right) // 2
+        head = size // 2
+        tail = size - head
+        candidate = text[:head] + marker + text[len(text) - tail :]
+        if estimate_text_tokens(candidate) <= budget:
+            retained = candidate
+            left = size + 1
+        else:
+            right = size - 1
+    return retained
 
 
 def serialize_conversation(messages: list[message.Message]) -> str:
-    parts: list[str] = []
-    for msg in messages:
-        if isinstance(msg, message.UserMessage):
-            text = _strip_system_reminders(_join_text_parts(msg.parts))
-            if not text:
-                text = _render_images(msg.parts)
-            if text:
-                parts.append(f"[User]: {text}")
-        elif isinstance(msg, message.AssistantMessage):
-            text_parts: list[str] = []
-            thinking_parts: list[str] = []
-            tool_calls: list[str] = []
-            for part in msg.parts:
-                if isinstance(part, message.TextPart):
-                    text_parts.append(part.text)
-                elif isinstance(part, message.ThinkingTextPart):
-                    thinking_parts.append(part.text)
-                elif isinstance(part, message.ToolCallPart):
-                    args = _truncate_text(part.arguments_json, _MAX_TOOL_CALL_CHARS)
+    return "\n\n".join(text for msg in messages if (text := _serialize_message(msg)))
+
+
+def _serialize_message(msg: message.Message, *, compact: bool = False, include_image_refs: bool = False) -> str:
+    if isinstance(msg, message.UserMessage):
+        text = _strip_system_reminders(_join_text_parts(msg.parts))
+        images = _render_images(msg.parts) if not text or include_image_refs else ""
+        text = "\n".join(part for part in (text, images) if part)
+        return f"[User]: {text}" if text else ""
+    if isinstance(msg, message.AssistantMessage):
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[str] = []
+        for part in msg.parts:
+            if isinstance(part, message.TextPart):
+                text_parts.append(_omit_image_data(part.text))
+            elif isinstance(part, message.ThinkingTextPart) and not compact:
+                thinking_parts.append(_omit_image_data(part.text))
+            elif isinstance(part, message.ToolCallPart):
+                if compact:
+                    tool_calls.append(f"[{_tool_reference(part)} input omitted]")
+                else:
+                    args = _truncate_text(_omit_image_data(part.arguments_json), _MAX_TOOL_CALL_CHARS)
                     tool_calls.append(f"{part.tool_name}({args})")
-            if thinking_parts:
-                parts.append("[Assistant thinking]: " + "\n".join(thinking_parts))
-            if text_parts:
-                parts.append("[Assistant]: " + "\n".join(text_parts))
-            if tool_calls:
-                parts.append("[Assistant tool calls]: " + "; ".join(tool_calls))
-        elif isinstance(msg, message.ToolResultMessage):
-            content = _truncate_text(msg.output_text, _MAX_TOOL_OUTPUT_CHARS)
-            if content:
-                parts.append(f"[Tool result]: {content}")
-        elif isinstance(msg, message.DeveloperMessage):
-            text = _strip_system_reminders(_join_text_parts(msg.parts))
-            if text:
-                parts.append(f"[Developer]: {text}")
-        else:  # SystemMessage
-            text = _join_text_parts(msg.parts)
-            if text:
-                parts.append(f"[System]: {text}")
-    return "\n\n".join(parts)
+        blocks: list[str] = []
+        if thinking_parts:
+            blocks.append("[Assistant thinking]: " + "\n".join(thinking_parts))
+        if text_parts:
+            blocks.append("[Assistant]: " + "\n".join(text_parts))
+        if tool_calls:
+            blocks.append("[Assistant tool calls]: " + "; ".join(tool_calls))
+        return "\n\n".join(blocks)
+    if isinstance(msg, message.ToolResultMessage):
+        content = _truncate_text(_omit_image_data(msg.output_text), _MAX_TOOL_OUTPUT_CHARS)
+        return f"[Tool result]: {content}" if content else ""
+    if isinstance(msg, message.DeveloperMessage):
+        text = _strip_system_reminders(_join_text_parts(msg.parts))
+        return f"[Developer]: {text}" if text else ""
+    text = _join_text_parts(msg.parts)
+    return f"[System]: {text}" if text else ""
+
+
+def _omit_image_data(text: str) -> str:
+    return _IMAGE_DATA_URL_RE.sub("[image omitted]", text)
 
 
 def _strip_system_reminders(text: str) -> str:
@@ -1005,14 +1164,14 @@ def _strip_system_reminders(text: str) -> str:
 
 
 def _join_text_parts(parts: Sequence[message.Part]) -> str:
-    return "".join(part.text for part in parts if isinstance(part, message.TextPart))
+    return _omit_image_data(message.join_text_parts(parts))
 
 
 def _render_images(parts: Sequence[message.Part]) -> str:
     images: list[str] = []
     for part in parts:
         if isinstance(part, message.ImageURLPart):
-            images.append(part.url)
+            images.append("[image omitted]" if part.url.lower().startswith("data:") else part.url)
         elif isinstance(part, message.ImageFilePart):
             images.append(part.file_path)
     if not images:

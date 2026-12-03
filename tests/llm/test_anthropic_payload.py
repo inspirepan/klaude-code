@@ -8,6 +8,7 @@ from anthropic.types.beta.beta_raw_content_block_start_event import BetaRawConte
 from anthropic.types.beta.beta_raw_content_block_stop_event import BetaRawContentBlockStopEvent
 from anthropic.types.beta.beta_raw_message_delta_event import BetaRawMessageDeltaEvent
 from anthropic.types.beta.beta_raw_message_start_event import BetaRawMessageStartEvent
+from anthropic.types.beta.beta_raw_message_stop_event import BetaRawMessageStopEvent
 from PIL import Image
 
 from klaude_code.const import (
@@ -263,6 +264,7 @@ class _FakeAnthropicStream:
     async def _iterate(self):
         for event in self._events:
             yield event
+        yield BetaRawMessageStopEvent(type="message_stop")
 
 
 def test_build_payload_omits_interleaved_beta_for_adaptive_sonnet_46() -> None:

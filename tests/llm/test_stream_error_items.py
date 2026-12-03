@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any, cast
 
+import anthropic
 import httpx
 import httpx2
 import pytest
+from google.genai.errors import APIError as GoogleAPIError
 from openai._models import construct_type_unchecked
 from openai.types import responses
 
 from klaude_code.llm.anthropic.client import AnthropicLLMStream
 from klaude_code.llm.bedrock_anthropic import client as bedrock_client_module
 from klaude_code.llm.bedrock_anthropic.client import BedrockLLMStream
+from klaude_code.llm.google.client import GoogleLLMStream, GoogleStreamStateManager
+from klaude_code.llm.openai_compatible import stream as compatible_stream
 from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, OpenAILLMStream
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker
@@ -154,6 +159,39 @@ def test_anthropic_stream_error_while_awaiting_stream_is_captured() -> None:
     assert "RemoteProtocolError" in error_items[0].error
 
 
+def test_anthropic_stream_classifies_rate_limit() -> None:
+    upstream = anthropic.RateLimitError(
+        "rate limited",
+        response=httpx2.Response(
+            429, headers={"Retry-After": "3"}, request=httpx2.Request("POST", "https://test.invalid")
+        ),
+        body={"type": "rate_limit_error"},
+    )
+    stream = AnthropicLLMStream(
+        _AwaitableOf(_RemoteProtocolErrorAsyncIterator(lambda: upstream)),
+        param=_basic_call_param(model_id="claude-sonnet"),
+        metadata_tracker=MetadataTracker(),
+    )
+    error = next(item for item in _collect_stream(stream) if isinstance(item, message.StreamErrorItem))
+    assert (error.status_code, error.error_kind, error.retryable, error.retry_after_s) == (429, "rate_limit", True, 3)
+
+
+def test_google_stream_classifies_service_unavailable() -> None:
+    upstream = GoogleAPIError(
+        503,
+        {"error": {"message": "try later"}},
+        response=httpx.Response(503, headers={"Retry-After": "10"}),
+    )
+    stream = GoogleLLMStream(
+        cast(Any, _RemoteProtocolErrorAsyncIterator(lambda: upstream)),
+        param=_basic_call_param(model_id="gemini-2.5-pro"),
+        metadata_tracker=MetadataTracker(),
+        state=GoogleStreamStateManager("gemini-2.5-pro"),
+    )
+    error = next(item for item in _collect_stream(stream) if isinstance(item, message.StreamErrorItem))
+    assert (error.status_code, error.error_kind, error.retryable, error.retry_after_s) == (503, "server", True, 10)
+
+
 def test_openai_compatible_stream_remote_protocol_error_becomes_stream_error_item() -> None:
     param = _basic_call_param(model_id="gpt-4.1-mini")
     reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
@@ -168,6 +206,43 @@ def test_openai_compatible_stream_remote_protocol_error_becomes_stream_error_ite
     items = _collect_stream(stream)
     assert any(isinstance(item, message.StreamErrorItem) for item in items)
     assert any(isinstance(item, message.AssistantMessage) for item in items)
+
+
+def test_reasoning_then_keepalives_hits_idle_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(compatible_stream, "LLM_HTTP_TIMEOUT_READ", 0.05)
+    param = _basic_call_param(model_id="gpt-5")
+    pings = 0
+    closed = False
+
+    async def frames() -> AsyncGenerator[object]:
+        nonlocal pings, closed
+        try:
+            yield SimpleNamespace(
+                id="r1", choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="Thinking."))]
+            )
+            while True:
+                await asyncio.sleep(0.001)
+                pings += 1
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=""))])
+        finally:
+            closed = True
+
+    async def collect() -> list[message.LLMStreamItem]:
+        stream = OpenAILLMStream(
+            cast(Any, frames()),
+            param=param,
+            metadata_tracker=MetadataTracker(),
+            reasoning_handler=DefaultReasoningHandler(param_model=str(param.model_id), response_id=None),
+        )
+        async with asyncio.timeout(1):
+            return [item async for item in stream]
+
+    items = asyncio.run(collect())
+    assert pings > 1
+    assert closed
+    assert [item.content for item in items if isinstance(item, message.ThinkingTextDelta)] == ["Thinking."]
+    errors = [item for item in items if isinstance(item, message.StreamErrorItem)]
+    assert [(item.error_kind, item.had_reasoning, item.retryable) for item in errors] == [("timeout", True, True)]
 
 
 def test_responses_stream_remote_protocol_error_becomes_stream_error_item() -> None:

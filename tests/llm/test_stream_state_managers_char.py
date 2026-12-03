@@ -22,6 +22,8 @@ from anthropic.types.beta.beta_raw_content_block_start_event import BetaRawConte
 from anthropic.types.beta.beta_raw_content_block_stop_event import BetaRawContentBlockStopEvent
 from anthropic.types.beta.beta_raw_message_delta_event import BetaRawMessageDeltaEvent
 from anthropic.types.beta.beta_raw_message_start_event import BetaRawMessageStartEvent
+from anthropic.types.beta.beta_raw_message_stop_event import BetaRawMessageStopEvent
+from google.genai.types import FunctionCall, GenerateContentResponse, PartialArg
 from openai import AsyncStream
 from openai._models import construct_type_unchecked
 from openai.types import responses
@@ -102,6 +104,7 @@ class _FakeAnthropicStream:
     async def _iterate(self):
         for event in self._events:
             yield event
+        yield BetaRawMessageStopEvent(type="message_stop")
 
 
 def _anthropic_events() -> list[object]:
@@ -634,6 +637,60 @@ def _google_chunk(
     return chunk
 
 
+def test_google_merges_anonymous_function_argument_chunks() -> None:
+    param = _param(model_id="gemini-2.5-pro")
+    chunks = [
+        _google_chunk(
+            parts=[
+                _google_part(
+                    function_call=FunctionCall(
+                        name="echo",
+                        partial_args=[PartialArg(json_path="$.text", string_value="hel", will_continue=True)],
+                        will_continue=True,
+                    ),
+                    thought_signature=b"sig",
+                )
+            ]
+        ),
+        _google_chunk(
+            parts=[
+                _google_part(
+                    function_call=FunctionCall(
+                        partial_args=[
+                            PartialArg(json_path="$.text", string_value="lo", will_continue=False),
+                            PartialArg(json_path="$.repeat", number_value=2),
+                        ],
+                        will_continue=False,
+                    )
+                )
+            ]
+        ),
+        _google_chunk(
+            parts=[_google_part(function_call=FunctionCall(name="echo", args={"text": "next"}))],
+            finish_reason_name="STOP",
+        ),
+    ]
+    items = _collect(
+        parse_google_stream(
+            cast(Any, _ListAsyncIterator(chunks)),
+            param,
+            MetadataTracker(),
+            GoogleStreamStateManager("gemini-2.5-pro"),
+        )
+    )
+    final = _final(items)
+    calls = [part for part in final.parts if isinstance(part, message.ToolCallPart)]
+    starts = [item for item in items if isinstance(item, message.ToolCallStartDelta)]
+    assert [(call.tool_name, call.arguments_json) for call in calls] == [
+        ("echo", '{"repeat":2.0,"text":"hello"}'),
+        ("echo", '{"text":"next"}'),
+    ]
+    assert [item.call_id for item in starts] == [call.call_id for call in calls]
+    assert len({call.call_id for call in calls}) == 2
+    assert isinstance(final.parts[1], message.ThinkingSignaturePart)
+    assert final.parts[1].signature == "c2ln"
+
+
 def test_google_stream_state_manager_full_sequence() -> None:
     param = _param(model_id="gemini-2.5-pro", context_limit=1000000, max_tokens=8192)
     state = GoogleStreamStateManager(param_model="gemini-2.5-pro")
@@ -926,6 +983,53 @@ def test_responses_stream_state_manager_full_sequence() -> None:
     assert final.usage.context_size == 60
 
 
+def test_responses_length_preserves_partial_text_and_pending_tool_ids() -> None:
+    param = _param(model_id="gpt-5.4")
+    frames = [
+        _responses_event(
+            {
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 1,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_partial",
+                    "call_id": "call_partial",
+                    "name": "echo",
+                    "arguments": "",
+                },
+            }
+        ),
+        _responses_event(
+            {
+                "type": "response.incomplete",
+                "sequence_number": 2,
+                "response": {
+                    "id": "resp_partial",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_partial",
+                            "role": "assistant",
+                            "status": "incomplete",
+                            "content": [{"type": "output_text", "text": "Usable prefix", "annotations": []}],
+                        }
+                    ],
+                },
+            }
+        ),
+    ]
+    stream = ResponsesLLMStream(cast(Any, _ListAsyncIterator(frames)), param=param, metadata_tracker=MetadataTracker())
+    items = _collect(cast(AsyncIterator[message.LLMStreamItem], stream))
+    assert not any(isinstance(item, message.StreamErrorItem) for item in items)
+    final = _final(items)
+    assert final.stop_reason == "length"
+    assert message.join_text_parts(final.parts) == "Usable prefix"
+    assert [part.call_id for part in final.parts if isinstance(part, message.ToolCallPart)] == ["call_partial"]
+
+
 @pytest.mark.parametrize(
     ("status", "reason", "expected"),
     [
@@ -934,11 +1038,11 @@ def test_responses_stream_state_manager_full_sequence() -> None:
         ("incomplete", "max_output_tokens", "length"),
         ("incomplete", "content_filter", "error"),
         ("incomplete", "cancelled", "aborted"),
-        ("in_progress", None, None),
+        ("in_progress", None, "error"),
     ],
 )
 def test_responses_map_stop_reason_via_stream(status: str, reason: str | None, expected: str | None) -> None:
-    """Characterize the nested map_stop_reason closure by driving a completed event."""
+    """Report stop reasons from terminal Responses events."""
     param = _param(model_id="gpt-5.4")
     response: dict[str, Any] = {
         "id": "resp_1",
@@ -951,7 +1055,10 @@ def test_responses_map_stop_reason_via_stream(status: str, reason: str | None, e
     events = [
         _responses_event(
             {
-                "type": "response.completed",
+                "type": {
+                    "failed": "response.failed",
+                    "incomplete": "response.incomplete",
+                }.get(status, "response.completed"),
                 "sequence_number": 0,
                 "response": response,
             }
@@ -965,3 +1072,142 @@ def test_responses_map_stop_reason_via_stream(status: str, reason: str | None, e
     items = _collect(cast(AsyncIterator[message.LLMStreamItem], stream))
     final = _final(items)
     assert final.stop_reason == expected
+
+
+@pytest.mark.parametrize("finish_reason", [None, "FINISH_REASON_UNSPECIFIED", "STOP"])
+def test_google_does_not_finalize_unfinished_function_calls(finish_reason: str | None) -> None:
+    call = FunctionCall(name="echo", args={"text": "hello"})
+    if finish_reason == "STOP":
+        call = FunctionCall(
+            name="echo", partial_args=[PartialArg(json_path="$.text", string_value="hel")], will_continue=True
+        )
+    frames = [_google_chunk(parts=[_google_part(function_call=call)], finish_reason_name=finish_reason)]
+    items = _collect(
+        parse_google_stream(
+            cast(Any, _ListAsyncIterator(frames)), _param(), MetadataTracker(), GoogleStreamStateManager("gemini")
+        )
+    )
+    errors = [item for item in items if isinstance(item, message.StreamErrorItem)]
+    assert [(error.error_kind, error.retryable) for error in errors] == [("premature_eof", True)]
+    assert not any(
+        isinstance(part, message.ToolCallPart)
+        for item in items
+        if isinstance(item, message.AssistantMessage)
+        for part in item.parts
+    )
+
+
+def test_google_prompt_block_reports_non_retryable_error() -> None:
+    feedback = GenerateContentResponse.model_validate({"prompt_feedback": {"block_reason": "SAFETY"}})
+    items = _collect(
+        parse_google_stream(
+            cast(Any, _ListAsyncIterator([feedback])), _param(), MetadataTracker(), GoogleStreamStateManager("gemini")
+        )
+    )
+    error = next(item for item in items if isinstance(item, message.StreamErrorItem))
+    assert "SAFETY" in error.error
+    assert error.retryable is False
+
+
+@pytest.mark.parametrize("missing_stream", [False, True])
+def test_bedrock_does_not_finalize_tool_call_without_message_stop(missing_stream: bool) -> None:
+    frames = [
+        {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "call_1", "name": "echo"}}}},
+        {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}},
+        {"contentBlockStop": {}},
+    ]
+    items = _collect(
+        parse_bedrock_stream(
+            {} if missing_stream else {"stream": frames},
+            _param(),
+            MetadataTracker(),
+            AnthropicStreamStateManager("claude-sonnet-4"),
+        )
+    )
+    errors = [item for item in items if isinstance(item, message.StreamErrorItem)]
+    assert [(error.error_kind, error.retryable) for error in errors] == [("premature_eof", True)]
+    assert not any(
+        isinstance(part, message.ToolCallPart)
+        for item in items
+        if isinstance(item, message.AssistantMessage)
+        for part in item.parts
+    )
+
+
+def test_google_keeps_anonymous_calls_separate_without_continuation() -> None:
+    frames = [
+        _google_chunk(
+            parts=[
+                _google_part(
+                    function_call=FunctionCall(
+                        name="echo", partial_args=[PartialArg(json_path="$.text", string_value=value)]
+                    )
+                )
+            ]
+        )
+        for value in ("first", "second")
+    ]
+    frames.append(_google_chunk(finish_reason_name="STOP"))
+    items = _collect(
+        parse_google_stream(
+            cast(Any, _ListAsyncIterator(frames)), _param(), MetadataTracker(), GoogleStreamStateManager("gemini")
+        )
+    )
+    calls = [part for part in _final(items).parts if isinstance(part, message.ToolCallPart)]
+    assert [part.arguments_json for part in calls] == ['{"text":"first"}', '{"text":"second"}']
+    assert len({part.call_id for part in calls}) == 2
+
+
+def test_google_merges_partial_arguments_with_the_same_explicit_id() -> None:
+    frames = [
+        _google_chunk(
+            parts=[
+                _google_part(
+                    function_call=FunctionCall(
+                        id="one",
+                        name="echo",
+                        partial_args=[PartialArg(json_path=f"$.{key}", string_value=value)],
+                    )
+                )
+            ]
+        )
+        for key, value in (("left", "a"), ("right", "b"))
+    ]
+    frames.append(_google_chunk(finish_reason_name="STOP"))
+    items = _collect(
+        parse_google_stream(
+            cast(Any, _ListAsyncIterator(frames)), _param(), MetadataTracker(), GoogleStreamStateManager("gemini")
+        )
+    )
+    calls = [part for part in _final(items).parts if isinstance(part, message.ToolCallPart)]
+    assert [(call.call_id, call.arguments_json) for call in calls] == [("one", '{"left":"a","right":"b"}')]
+
+
+def test_responses_merges_completed_gateway_tool_calls_by_call_id() -> None:
+    def tool(call_id: str) -> dict[str, object]:
+        return {
+            "type": "function_call",
+            "id": f"item_{call_id}",
+            "call_id": call_id,
+            "name": "echo",
+            "arguments": '{"text":"hello"}',
+            "status": "completed",
+        }
+
+    frames = [
+        _responses_event({"type": "response.output_item.done", "item": tool("streamed")}),
+        _responses_event(
+            {
+                "type": "response.completed",
+                "response": {"id": "response", "status": "completed", "output": [tool("streamed"), tool("final_only")]},
+            }
+        ),
+    ]
+    stream = ResponsesLLMStream(
+        cast(Any, _ListAsyncIterator(frames)), param=_param(), metadata_tracker=MetadataTracker()
+    )
+    final = _final(_collect(cast(AsyncIterator[message.LLMStreamItem], stream)))
+    assert [part.call_id for part in final.parts if isinstance(part, message.ToolCallPart)] == [
+        "streamed",
+        "final_only",
+    ]

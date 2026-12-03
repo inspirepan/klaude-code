@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from klaude_code.agent.connectivity import is_connectivity_error
 from klaude_code.llm.client import LLMClientABC
+from klaude_code.llm.openai_compatible.stream import provider_exception_item
 from klaude_code.protocol import llm_param, message
 from klaude_code.session.session import Session
 
@@ -153,9 +156,19 @@ class LLMRequestLog:
         ordered = self.ordered_entries
         return ordered[0].request_id if ordered else None
 
-    def find(self, label: str) -> message.LLMRequestEntry | None:
-        """The first entry with this sub-call label, in call order."""
-        return next((entry for entry in self.ordered_entries if entry.label == label), None)
+    def find(
+        self, label: str, *, since: int = 0, status: message.LLMRequestStatus | None = None
+    ) -> message.LLMRequestEntry | None:
+        """Find the first request matching the label and optional status after a checkpoint."""
+        return min(
+            (
+                entry
+                for entry in self.entries[since:]
+                if entry.label == label and (status is None or entry.status == status)
+            ),
+            key=lambda entry: entry.started_at,
+            default=None,
+        )
 
     @contextmanager
     def record(
@@ -181,6 +194,69 @@ class LLMRequestLog:
             self.entries.append(record.freeze())
 
 
+@dataclass(frozen=True)
+class AuxiliaryText:
+    text: str
+    usage: message.Usage | None
+
+
+async def request_auxiliary_text(
+    param: llm_param.LLMCallParameter,
+    client: LLMClientABC,
+    log: LLMRequestLog,
+    *,
+    kind: message.LLMRequestKind,
+    label: str,
+    validate: Callable[[message.AssistantMessage | None, str], None],
+    cancel: asyncio.Event | None = None,
+) -> AuxiliaryText:
+    """Collect an auxiliary answer, retrying a transient failure once before output."""
+    retry = True
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
+        error: message.StreamErrorItem | None = None
+        accumulated: list[str] = []
+        final_message: message.AssistantMessage | None = None
+        received_output = False
+        with log.record(kind=kind, label=label, client=client) as record:
+            record.start(param)
+            try:
+                stream = await client.call(param)
+                async with aclosing(stream.__aiter__()) as items:
+                    async for item in items:
+                        if isinstance(item, message.StreamErrorItem):
+                            error = item
+                            break
+                        record.observe(item)
+                        match item:
+                            case message.AssistantTextDelta() if item.content:
+                                accumulated.append(item.content)
+                                received_output = True
+                            case message.ThinkingTextDelta() if item.content:
+                                received_output = True
+                            case message.ToolCallStartDelta():
+                                received_output = True
+                            case message.AssistantMessage():
+                                final_message = item
+                                received_output |= bool(item.parts)
+            except Exception as exc:
+                error = error or provider_exception_item(exc)
+
+            if cancel is not None and cancel.is_set():
+                raise asyncio.CancelledError
+            if error is None:
+                text = (message.join_text_parts(final_message.parts) if final_message else "".join(accumulated)).strip()
+                validate(final_message, text)
+                return AuxiliaryText(text=text, usage=final_message.usage if final_message else None)
+            record.observe(error)
+            transient = error.retryable is True or is_connectivity_error(error)
+            if not retry or received_output or error.had_reasoning or not transient:
+                raise RuntimeError(error.error)
+        retry = False
+        await asyncio.sleep(min(1.0, error.retry_after_s or 0.25))
+
+
 def append_request_records(session: Session, log: LLMRequestLog) -> None:
     """Persist the records of an operation that produced no entry of its own.
 
@@ -192,4 +268,10 @@ def append_request_records(session: Session, log: LLMRequestLog) -> None:
         session.append_history(list(entries))
 
 
-__all__ = ["LLMRequestLog", "LLMRequestRecord", "append_request_records", "safe_call_options"]
+__all__ = [
+    "LLMRequestLog",
+    "LLMRequestRecord",
+    "append_request_records",
+    "request_auxiliary_text",
+    "safe_call_options",
+]

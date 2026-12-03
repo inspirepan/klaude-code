@@ -163,8 +163,7 @@ async def create_harness(
 ) -> Harness:
     """Create a test harness with all dependencies wired up."""
 
-    def _never_compact(*, session: Session, config: Any, llm_config: Any) -> bool:
-        del session, config, llm_config
+    def _never_compact(**_: Any) -> bool:
         return False
 
     monkeypatch.setattr(task_module, "should_compact_threshold", _never_compact)

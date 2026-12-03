@@ -595,7 +595,6 @@ def test_cancelled_steering_stays_queued_until_turn_confirmation(
             ),
         )
         runtime = HeadlessRuntime(runtime_facade)
-        monkeypatch.setattr(runtime, "_should_compact_before_run", lambda _agent: False)
         task = asyncio.create_task(runtime._run_one_steering(agent))  # pyright: ignore[reportPrivateUsage]
         await asyncio.sleep(0)
         task.cancel()
@@ -1197,9 +1196,7 @@ def test_recoverable_error_does_not_latch_the_queue() -> None:
     assert not tracker.is_failed("s1")
 
 
-def test_task_finish_clears_a_stale_failed_flag() -> None:
-    """Defense in depth: TaskFinishEvent is only reached when the task loop
-    completed, so any failed flag left over from mid-turn is stale."""
+def test_task_finish_cannot_clear_a_fatal_error() -> None:
     from klaude_code.protocol import events
 
     tracker = SessionActivityTracker()
@@ -1208,6 +1205,9 @@ def test_task_finish_clears_a_stale_failed_flag() -> None:
     assert tracker.is_failed("s1")
 
     tracker.consume(events.TaskFinishEvent(session_id="s1", task_result=""))
+    assert tracker.is_failed("s1")
+
+    tracker.consume(events.TaskStartEvent(session_id="s1"))
     assert not tracker.is_failed("s1")
 
 
@@ -1221,3 +1221,47 @@ def test_fatal_error_without_task_finish_still_latches() -> None:
     tracker.consume(events.ErrorEvent(session_id="s1", error_message="fatal", can_retry=False))
 
     assert tracker.is_failed("s1")
+
+
+def test_length_exhaustion_persists_the_live_failed_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from klaude_code.agent.agent import Agent
+    from klaude_code.agent.agent_profile import AgentProfile
+    from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
+    from tests.agent.agent_harness import FakeLLMClient
+
+    async def run() -> None:
+        session = Session.create(work_dir=tmp_path)
+        session.begin_turn("output-limited-turn")
+        client = FakeLLMClient()
+        for segment in ("first", "second", "third"):
+            client.enqueue(message.AssistantMessage(parts=message.text_parts_from_str(segment), stop_reason="length"))
+        agent = Agent(session, AgentProfile(llm_client=client, system_prompt="", tools=[], attachments=[]))
+        tracker = SessionActivityTracker()
+        emitted: list[events.Event] = []
+
+        async def emit(event: events.Event) -> None:
+            tracker.consume(event)
+            emitted.append(event)
+
+        handler = object.__new__(AgentOperationHandler)
+        monkeypatch.setattr(handler, "_emit_event", emit, raising=False)
+        monkeypatch.setattr(handler, "_get_session_actor", lambda _: None, raising=False)
+        monkeypatch.setattr(handler, "_remove_task", lambda **_: None, raising=False)
+        monkeypatch.setattr(handler, "_schedule_prompt_suggestion", lambda _: None)
+        monkeypatch.setattr(handler, "_should_refresh_session_title_during_task", lambda _: True)
+        await handler._run_agent_task(agent, UserInputPayload(text="hello"), "task", session.id)
+        await session.wait_for_flush()
+
+        assert tracker.is_failed(session.id)
+        assert not any(isinstance(event, events.TaskFinishEvent) for event in emitted)
+        loaded = Session.load(session.id, tmp_path)
+        persisted = loaded.runtime
+        assert persisted.last_turn is not None and persisted.last_turn.result == "failed"
+        assert persisted.error is not None and "Partial completion" in persisted.error.message
+        assert [
+            message.join_text_parts(item.parts)
+            for item in loaded.conversation_history
+            if isinstance(item, message.AssistantMessage)
+        ] == ["first", "second", "third"]
+
+    asyncio.run(run())

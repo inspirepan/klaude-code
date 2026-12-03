@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 from google.genai import Client
-from google.genai.errors import APIError, ClientError, ServerError
+from google.genai.errors import APIError
 from google.genai.types import (
     ContentListUnion,
     FunctionCallingConfig,
@@ -26,12 +26,13 @@ from google.genai.types import (
     ToolConfig,
 )
 
-from klaude_code.const import LLM_HTTP_TIMEOUT_TOTAL
+from klaude_code.const import GEMINI4_HTTP_READ_TIMEOUT_S, LLM_HTTP_TIMEOUT_TOTAL
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.google.input import convert_history_to_contents, convert_tool_schema
 from klaude_code.llm.http import create_async_http_client
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.json_stable import dumps_canonical_json
+from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.registry import register
 from klaude_code.llm.stop_reason import map_stop_reason
 from klaude_code.llm.stream_parts import (
@@ -40,7 +41,7 @@ from klaude_code.llm.stream_parts import (
     build_partial_message,
     build_partial_parts,
 )
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.model_id import is_gemini4_model, supports_gemini_xhigh, supports_google_thinking
@@ -124,7 +125,9 @@ def _build_config(param: llm_param.LLMCallParameter) -> GenerateContentConfig:
     return GenerateContentConfig(
         system_instruction=strip_system_prompt_boundary(param.system),
         temperature=None if is_gemini4_model(param.model_id) else param.temperature,
-        http_options=HttpOptions(timeout=1_200_000) if is_gemini4_model(param.model_id) else None,
+        http_options=HttpOptions(timeout=int(GEMINI4_HTTP_READ_TIMEOUT_S * 1000))
+        if is_gemini4_model(param.model_id)
+        else None,
         max_output_tokens=param.max_tokens,
         tools=cast(Any, tool_list) if tool_list else None,
         tool_config=tool_config,
@@ -173,9 +176,7 @@ def _partial_arg_value(partial: PartialArg) -> str | float | bool | None:
     return None
 
 
-def _merge_partial_args(dst: dict[str, Any], partial_args: list[PartialArg] | None) -> None:
-    if not partial_args:
-        return
+def _merge_partial_args(dst: dict[str, Any], partial_args: list[PartialArg], continuing_paths: set[str]) -> None:
     for partial in partial_args:
         json_path = partial.json_path
         if not json_path or not json_path.startswith("$."):
@@ -183,7 +184,15 @@ def _merge_partial_args(dst: dict[str, Any], partial_args: list[PartialArg] | No
         key = json_path[2:]
         if not key or any(ch in key for ch in "[]"):
             continue
-        dst[key] = _partial_arg_value(partial)
+        value = _partial_arg_value(partial)
+        prefix = dst.get(key)
+        if key in continuing_paths and isinstance(value, str) and isinstance(prefix, str):
+            value = prefix + value
+        dst[key] = value
+        if partial.will_continue:
+            continuing_paths.add(key)
+        else:
+            continuing_paths.discard(key)
 
 
 def _encode_thought_signature(sig: bytes | str | None) -> str | None:
@@ -297,127 +306,163 @@ async def parse_google_stream(
     param: llm_param.LLMCallParameter,
     metadata_tracker: MetadataTracker,
     state: GoogleStreamStateManager,
+    *,
+    read_timeout: float | None = None,
 ) -> AsyncGenerator[message.LLMStreamItem]:
     # Track tool calls where args arrive as partial updates.
     partial_args_by_call: dict[str, dict[str, Any]] = {}
     started_tool_calls: dict[str, tuple[str, bytes | None]] = {}  # call_id -> (name, thought_signature)
-    started_tool_items: set[str] = set()
+    continuing_paths_by_call: dict[str, set[str]] = {}
     completed_tool_items: set[str] = set()
+    continuing_calls: set[str] = set()
+    anonymous_call_id: str | None = None
+
+    def complete_call(call_id: str) -> None:
+        name, signature = started_tool_calls[call_id]
+        args = partial_args_by_call.get(call_id, {})
+        state.append_tool_call(call_id, name, dumps_canonical_json(args))
+        encoded_signature = _encode_thought_signature(signature)
+        if encoded_signature:
+            state.append_thinking_signature(encoded_signature)
+        completed_tool_items.add(call_id)
 
     last_usage_metadata: GenerateContentResponseUsageMetadata | None = None
     metadata_tracker.set_model_name(str(param.model_id))
 
-    async for chunk in _iter_google_stream_chunks(stream):
-        log_debug(lambda chunk=chunk: debug_json(chunk.model_dump(exclude_none=True)), debug_type=DebugType.LLM_STREAM)
+    progress = StreamProgress[GenerateContentResponse](read_timeout)
+    async with progress.events(stream) as stream_events:
+        async for chunk in _iter_google_stream_chunks(stream_events):
+            log_debug(
+                lambda chunk=chunk: debug_json(chunk.model_dump(exclude_none=True)), debug_type=DebugType.LLM_STREAM
+            )
 
-        if state.response_id is None:
-            state.response_id = chunk.response_id or uuid4().hex
+            if state.response_id is None:
+                state.response_id = chunk.response_id or uuid4().hex
 
-        if chunk.model_version:
-            metadata_tracker.set_model_name(chunk.model_version)
+            if chunk.model_version:
+                metadata_tracker.set_model_name(chunk.model_version)
 
-        if chunk.usage_metadata is not None:
-            last_usage_metadata = chunk.usage_metadata
+            if chunk.usage_metadata is not None:
+                last_usage_metadata = chunk.usage_metadata
 
-        candidates = chunk.candidates or []
-        candidate0 = candidates[0] if candidates else None
-        finish_reason = candidate0.finish_reason if candidate0 else None
-        if finish_reason is not None:
-            state.stop_reason = _map_finish_reason(finish_reason.name)
-        content = candidate0.content if candidate0 else None
-        content_parts = content.parts if content else None
-        if not content_parts:
-            continue
+            feedback = getattr(chunk, "prompt_feedback", None)
+            if feedback and feedback.block_reason and feedback.block_reason != "BLOCKED_REASON_UNSPECIFIED":
+                state.stop_reason = "error"
+                yield message.StreamErrorItem(
+                    error=f"Gemini blocked the prompt: {feedback.block_reason}", retryable=False
+                )
+                break
 
-        for part in content_parts:
-            # Handle text parts (both thought and regular text)
-            if part.text is not None:
-                text = part.text
-                if not text:
-                    continue
-                metadata_tracker.record_token()
-
-                if part.thought is True:
-                    # Thinking text - append and merge with previous ThinkingTextPart
-                    state.append_thinking_text(text)
-                    # Add ThinkingSignaturePart after thinking text if present
-                    if part.thought_signature:
-                        encoded_sig = _encode_thought_signature(part.thought_signature)
-                        if encoded_sig:
-                            state.append_thinking_signature(encoded_sig)
-                    yield message.ThinkingTextDelta(content=text, response_id=state.response_id)
-                else:
-                    # Regular text - append and merge with previous TextPart
-                    state.append_text(text)
-                    # Regular text parts can also have thought_signature
-                    if part.thought_signature:
-                        encoded_sig = _encode_thought_signature(part.thought_signature)
-                        if encoded_sig:
-                            state.append_thinking_signature(encoded_sig)
-                    yield message.AssistantTextDelta(content=text, response_id=state.response_id)
-
-            # Handle function calls
-            function_call = part.function_call
-            if function_call is None:
+            candidates = chunk.candidates or []
+            candidate0 = candidates[0] if candidates else None
+            finish_reason = candidate0.finish_reason if candidate0 else None
+            if finish_reason is not None:
+                reason = getattr(finish_reason, "name", str(finish_reason))
+                state.stop_reason = _map_finish_reason(reason) or state.stop_reason
+                if state.stop_reason == "error":
+                    yield message.StreamErrorItem(error=f"Gemini stopped the response: {reason}", retryable=False)
+                    break
+            content = candidate0.content if candidate0 else None
+            content_parts = content.parts if content else None
+            if not content_parts:
                 continue
 
-            metadata_tracker.record_token()
-            call_id = function_call.id or uuid4().hex
-            name = function_call.name or ""
+            for part in content_parts:
+                # Handle text parts (both thought and regular text)
+                if part.text is not None:
+                    text = part.text
+                    if not text:
+                        continue
+                    progress.mark()
+                    metadata_tracker.record_token()
 
-            # Capture thought_signature from the part (required for tools in thinking models)
-            thought_signature = part.thought_signature
+                    if part.thought is True:
+                        # Thinking text - append and merge with previous ThinkingTextPart
+                        state.append_thinking_text(text)
+                        # Add ThinkingSignaturePart after thinking text if present
+                        if part.thought_signature:
+                            encoded_sig = _encode_thought_signature(part.thought_signature)
+                            if encoded_sig:
+                                state.append_thinking_signature(encoded_sig)
+                        yield message.ThinkingTextDelta(content=text, response_id=state.response_id)
+                    else:
+                        # Regular text - append and merge with previous TextPart
+                        state.append_text(text)
+                        # Regular text parts can also have thought_signature
+                        if part.thought_signature:
+                            encoded_sig = _encode_thought_signature(part.thought_signature)
+                            if encoded_sig:
+                                state.append_thinking_signature(encoded_sig)
+                        yield message.AssistantTextDelta(content=text, response_id=state.response_id)
 
-            # Store name and thought_signature for later use (partial args / flush)
-            if call_id not in started_tool_calls or (thought_signature and started_tool_calls[call_id][1] is None):
+                # Handle function calls
+                function_call = part.function_call
+                if function_call is None:
+                    continue
+
+                progress.mark()
+                metadata_tracker.record_token()
+                if anonymous_call_id and function_call.name:
+                    pending_name = started_tool_calls[anonymous_call_id][0]
+                    if pending_name and pending_name != function_call.name:
+                        anonymous_call_id = None
+                call_id = function_call.id or anonymous_call_id or uuid4().hex
+                if call_id in completed_tool_items:
+                    continue
+                partial_args = function_call.partial_args
+                will_continue = function_call.will_continue
+                anonymous_call_id = call_id if not function_call.id and will_continue is True else None
+
+                started = call_id in started_tool_calls
+                old_name, old_signature = started_tool_calls.get(call_id, ("", None))
+                name = function_call.name or old_name
+                thought_signature = part.thought_signature or old_signature
                 started_tool_calls[call_id] = (name, thought_signature)
 
-            if call_id not in started_tool_items:
-                started_tool_items.add(call_id)
-                yield message.ToolCallStartDelta(response_id=state.response_id, call_id=call_id, name=name)
+                if not started:
+                    yield message.ToolCallStartDelta(response_id=state.response_id, call_id=call_id, name=name)
 
-            args_obj = function_call.args
-            if args_obj is not None:
-                # Add ToolCallPart, then ThinkingSignaturePart after it
-                state.append_tool_call(call_id, name, dumps_canonical_json(args_obj))
-                encoded_sig = _encode_thought_signature(thought_signature)
-                if encoded_sig:
-                    state.append_thinking_signature(encoded_sig)
-                completed_tool_items.add(call_id)
-                continue
+                if function_call.args is not None:
+                    partial_args_by_call[call_id] = dict(function_call.args)
+                    continuing_paths_by_call.pop(call_id, None)
+                if partial_args is not None:
+                    acc = partial_args_by_call.setdefault(call_id, {})
+                    continuing_paths = continuing_paths_by_call.setdefault(call_id, set())
+                    _merge_partial_args(acc, partial_args, continuing_paths)
 
-            partial_args = function_call.partial_args
-            if partial_args is not None:
-                acc = partial_args_by_call.setdefault(call_id, {})
-                _merge_partial_args(acc, partial_args)
+                if will_continue is True or continuing_paths_by_call.get(call_id):
+                    continuing_calls.add(call_id)
+                    continue
+                continuing_calls.discard(call_id)
+                if not function_call.id or function_call.args is not None or will_continue is False:
+                    complete_call(call_id)
 
-            will_continue = function_call.will_continue
-            if will_continue is False and call_id in partial_args_by_call and call_id not in completed_tool_items:
-                # Add ToolCallPart, then ThinkingSignaturePart after it
-                state.append_tool_call(call_id, name, dumps_canonical_json(partial_args_by_call[call_id]))
-                stored_sig = started_tool_calls.get(call_id, (name, None))[1]
-                encoded_stored_sig = _encode_thought_signature(stored_sig)
-                if encoded_stored_sig:
-                    state.append_thinking_signature(encoded_stored_sig)
-                completed_tool_items.add(call_id)
-
-    # Flush any pending tool calls that never produced args.
-    for call_id, (name, stored_sig) in started_tool_calls.items():
-        if call_id in completed_tool_items:
-            continue
-        args = partial_args_by_call.get(call_id, {})
-        state.append_tool_call(call_id, name, dumps_canonical_json(args))
-        encoded_stored_sig = _encode_thought_signature(stored_sig)
-        if encoded_stored_sig:
-            state.append_thinking_signature(encoded_stored_sig)
+    unfinished_calls = bool(continuing_calls)
+    if state.stop_reason is None or (state.stop_reason in {"stop", "tool_use"} and unfinished_calls):
+        state.stop_reason = "error"
+        yield message.StreamErrorItem(
+            error="Gemini stream ended before completing the response and its tool calls",
+            error_kind="premature_eof",
+            retryable=True,
+        )
+    elif state.stop_reason not in {"error", "aborted"} and not unfinished_calls:
+        # An explicit ID can identify a series of argument updates until the terminal frame.
+        for call_id in started_tool_calls:
+            if call_id not in completed_tool_items:
+                complete_call(call_id)
 
     usage = _usage_from_metadata(last_usage_metadata, context_limit=param.context_limit, max_tokens=param.max_tokens)
     if usage is not None:
         metadata_tracker.set_usage(usage)
     metadata_tracker.set_response_id(state.response_id)
     metadata = metadata_tracker.finalize()
+    parts = (
+        state.get_partial_parts()
+        if state.stop_reason in {"error", "aborted"} or unfinished_calls
+        else state.assistant_parts
+    )
     yield message.AssistantMessage(
-        parts=state.assistant_parts,
+        parts=parts,
         response_id=state.response_id,
         usage=metadata,
         stop_reason=state.stop_reason,
@@ -434,11 +479,13 @@ class GoogleLLMStream(LLMStreamABC):
         param: llm_param.LLMCallParameter,
         metadata_tracker: MetadataTracker,
         state: GoogleStreamStateManager,
+        read_timeout: float | None = None,
     ) -> None:
         self._stream = stream
         self._param = param
         self._metadata_tracker = metadata_tracker
         self._state = state
+        self._read_timeout = read_timeout
         self._completed = False
 
     def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
@@ -451,12 +498,13 @@ class GoogleLLMStream(LLMStreamABC):
                 param=self._param,
                 metadata_tracker=self._metadata_tracker,
                 state=self._state,
+                read_timeout=self._read_timeout,
             ):
                 if isinstance(item, message.AssistantMessage):
                     self._completed = True
                 yield item
-        except (APIError, ClientError, ServerError, httpx.HTTPError) as e:
-            yield message.StreamErrorItem(error=f"{e.__class__.__name__} {e!s}")
+        except (APIError, httpx.HTTPError, OSError) as e:
+            yield provider_exception_item(e, self._state.assistant_parts)
             # Use accumulated parts for potential prefill on retry
             self._metadata_tracker.set_response_id(self._state.response_id)
             yield message.AssistantMessage(
@@ -519,16 +567,15 @@ class GoogleClient(LLMClientABC):
                 contents=cast(ContentListUnion, contents),
                 config=config,
             )
-        except (APIError, ClientError, ServerError, httpx.HTTPError) as e:
-            return error_llm_stream(
-                metadata_tracker,
-                error=f"{e.__class__.__name__} {e!s}",
-            )
+        except (APIError, httpx.HTTPError, OSError) as e:
+            return provider_error_stream(metadata_tracker, provider_exception_item(e))
 
         state = GoogleStreamStateManager(param_model=str(param.model_id))
+        timeout_ms = config.http_options.timeout if config.http_options else None
         return GoogleLLMStream(
             stream,
             param=param,
             metadata_tracker=metadata_tracker,
             state=state,
+            read_timeout=timeout_ms / 1000 if timeout_ms is not None else LLM_HTTP_TIMEOUT_TOTAL,
         )
