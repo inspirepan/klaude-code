@@ -44,7 +44,11 @@ def calculate_cost(usage: Usage, cost_config: llm_param.Cost | None, *, at: date
     usage.cache_read_cost = (usage.cached_tokens / 1_000_000) * (cost_config.cache_read or cost_config.input)
 
     # Cache write cost
-    usage.cache_write_cost = (usage.cache_write_tokens / 1_000_000) * (cost_config.cache_write or cost_config.input)
+    one_hour_tokens = max(0, min(usage.cache_write_1h_tokens, usage.cache_write_tokens))
+    five_minute_tokens = usage.cache_write_tokens - one_hour_tokens
+    one_hour_price = cost_config.cache_write_1h if cost_config.cache_write_1h is not None else 2 * cost_config.input
+    five_minute_price = cost_config.cache_write or cost_config.input
+    usage.cache_write_cost = (five_minute_tokens * five_minute_price + one_hour_tokens * one_hour_price) / 1_000_000
 
 
 class MetadataTracker:

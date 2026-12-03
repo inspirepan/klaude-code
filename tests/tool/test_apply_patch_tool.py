@@ -4,8 +4,11 @@ import os
 import sys
 import tempfile
 import unittest
+from codecs import BOM_UTF8
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from klaude_code.protocol.models import DiffUIExtra
 
@@ -317,5 +320,115 @@ class TestApplyPatchTool(BaseTempDirTest):
         self.assertFalse(Path("rename-me.txt").exists())
 
 
+@pytest.mark.parametrize("bom,newline", [(BOM_UTF8, b"\r\n"), (BOM_UTF8, b"\n"), (b"", b"\r\n")])
+def test_apply_patch_preserves_source_bom_and_line_endings(tmp_path: Path, bom: bytes, newline: bytes) -> None:
+    target = tmp_path / "source.txt"
+    target.write_bytes(bom + newline.join([b"first", b"second", b"third"]))
+    session = Session(work_dir=tmp_path)
+    context = ToolContext(
+        file_tracker=session.file_tracker,
+        todo_context=build_todo_context(session),
+        session_id=session.id,
+        work_dir=tmp_path,
+    )
+    patch = "\n".join(
+        [
+            "*** Begin Patch",
+            "*** Update File: source.txt",
+            "*** Move to: target.txt",
+            "-first",
+            "+FIRST",
+            " second",
+            "*** End Patch",
+        ]
+    )
+
+    result = arun(ApplyPatchTool.call(json.dumps({"patch": patch}), context))
+
+    assert result.status == "success"
+    assert not target.exists()
+    assert (tmp_path / "target.txt").read_bytes() == bom + newline.join([b"FIRST", b"second", b"third"])
+
+
+def test_apply_patch_counts_only_persisted_changes_on_write_failure(tmp_path: Path) -> None:
+    (tmp_path / "blocked").mkdir()
+    session = Session(work_dir=tmp_path)
+    context = ToolContext(
+        file_tracker=session.file_tracker,
+        todo_context=build_todo_context(session),
+        session_id=session.id,
+        work_dir=tmp_path,
+        file_change_summary=session.file_change_summary,
+    )
+    patch = "\n".join(
+        ["*** Begin Patch", "*** Add File: first.txt", "+saved", "*** Add File: blocked", "+failed", "*** End Patch"]
+    )
+
+    result = arun(ApplyPatchTool.call(json.dumps({"patch": patch}), context))
+
+    assert result.status == "error"
+    assert "Applied changes:\n- first.txt" in (result.output_text or "")
+    assert "Failed changes:\n- blocked:" in (result.output_text or "")
+    assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "saved"
+    assert (tmp_path / "blocked").is_dir()
+    summary = session.file_change_summary
+    assert summary.created_files == [str(tmp_path / "first.txt")]
+    assert summary.diff_lines_added == 1
+    assert isinstance(result.ui_extra, DiffUIExtra)
+    assert [file.file_path for file in result.ui_extra.files] == ["first.txt"]
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_apply_patch_reports_written_move_target_when_source_removal_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_exists: bool
+) -> None:
+    source = tmp_path / "source.txt"
+    target = tmp_path / "target.txt"
+    source.write_text("source\n", encoding="utf-8")
+    if target_exists:
+        target.write_text("overwritten\n", encoding="utf-8")
+    session = Session(work_dir=tmp_path)
+    context = ToolContext(
+        file_tracker=session.file_tracker,
+        todo_context=build_todo_context(session),
+        session_id=session.id,
+        work_dir=tmp_path,
+        file_change_summary=session.file_change_summary,
+    )
+
+    def deny_remove(path: str) -> None:
+        assert path == str(source)
+        raise PermissionError("source is protected")
+
+    monkeypatch.setattr("klaude_code.tool.file.apply_patch_tool.os.remove", deny_remove)
+    patch = "\n".join(
+        [
+            "*** Begin Patch",
+            "*** Update File: source.txt",
+            "*** Move to: target.txt",
+            "-source",
+            "+updated",
+            "*** End Patch",
+        ]
+    )
+
+    result = arun(ApplyPatchTool.call(json.dumps({"patch": patch}), context))
+
+    assert result.status == "error"
+    assert "Applied changes:\n- target.txt" in result.output_text
+    assert "Failed changes:\n- source.txt: source is protected" in result.output_text
+    assert source.read_text(encoding="utf-8") == "source\n"
+    assert target.read_text(encoding="utf-8") == "updated\n"
+    summary = session.file_change_summary
+    assert summary.edited_files == ([str(target)] if target_exists else [])
+    assert summary.created_files == ([] if target_exists else [str(target)])
+    assert summary.deleted_files == []
+    assert summary.file_diffs[str(target)].model_dump() == {"added": 1, "removed": int(target_exists)}
+    assert isinstance(result.ui_extra, DiffUIExtra)
+    assert [file.file_path for file in result.ui_extra.files] == ["target.txt"]
+    assert "+updated" in result.ui_extra.raw_unified_diff
+    assert ("-overwritten" in result.ui_extra.raw_unified_diff) is target_exists

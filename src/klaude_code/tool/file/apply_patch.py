@@ -486,7 +486,7 @@ def _apply_commit_to_contents(commit: Commit, files: dict[str, str]) -> None:
     apply_commit(commit, write_fn, remove_fn)
 
 
-def _flatten_commits(path: str, commits: list[Commit]) -> FileChange:
+def flatten_commits(path: str, commits: list[Commit]) -> FileChange:
     if not commits:
         raise DiffError(f"Missing commit for path: {path}")
 
@@ -556,7 +556,7 @@ def build_patch_result(text: str, open_fn: Callable[[str], str]) -> PatchResult:
         for commit in group_commits:
             apply_commit(commit, write_workspace, remove_workspace)
         result.successes.append(
-            PatchSuccess(path=group.path, change=_flatten_commits(group.path, group_commits), commits=group_commits)
+            PatchSuccess(path=group.path, change=flatten_commits(group.path, group_commits), commits=group_commits)
         )
 
     return result

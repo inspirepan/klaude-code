@@ -92,7 +92,7 @@ def test_read_plain_text_records_sha256_in_tracker(tmp_path: Path, isolated_home
 
 def test_read_per_line_char_truncation(tmp_path: Path, isolated_home: Path) -> None:
     del isolated_home
-    _, context = _make_context(tmp_path)
+    session, context = _make_context(tmp_path)
     file_path = str((tmp_path / "longline.txt").resolve())
     # READ_CHAR_LIMIT_PER_LINE is 2000; 2100 chars -> 100 truncated.
     Path(file_path).write_text("x" * 2100 + "\n", encoding="utf-8")
@@ -102,11 +102,13 @@ def test_read_per_line_char_truncation(tmp_path: Path, isolated_home: Path) -> N
     assert res.status == "success"
     assert "1→" in (res.output_text or "")
     assert "more 100 characters in this line are truncated" in (res.output_text or "")
+    assert session.file_tracker[file_path].read_complete is False
+    assert arun(ReadTool.call(json.dumps({"file_path": file_path}), context)).output_text == res.output_text
 
 
 def test_read_line_cap_truncation(tmp_path: Path, isolated_home: Path) -> None:
     del isolated_home
-    _, context = _make_context(tmp_path)
+    session, context = _make_context(tmp_path)
     file_path = str((tmp_path / "many.txt").resolve())
     # 5000 short lines: the 2000-line cap (READ_GLOBAL_LINE_CAP) is hit before the
     # 50000-char total cap, so the line-limit truncation message is emitted.
@@ -121,11 +123,14 @@ def test_read_line_cap_truncation(tmp_path: Path, isolated_home: Path) -> None:
     assert "3000 more lines truncated due to 2000 line limit" in out
     assert "file has 5000 lines total" in out
     assert "use offset/limit to read other parts" in out
+    assert "next_offset=2001" in out
+    assert session.file_tracker[file_path].read_complete is False
+    assert arun(ReadTool.call(json.dumps({"file_path": file_path}), context)).output_text == out
 
 
 def test_read_total_char_limit_truncation(tmp_path: Path, isolated_home: Path) -> None:
     del isolated_home
-    _, context = _make_context(tmp_path)
+    session, context = _make_context(tmp_path)
     file_path = str((tmp_path / "big.txt").resolve())
     # Long lines (40 chars each) so the 50000-char total cap is reached before the
     # 2000-line cap.
@@ -140,21 +145,27 @@ def test_read_total_char_limit_truncation(tmp_path: Path, isolated_home: Path) -
     assert "more lines truncated due to 50000 char limit" in out
     assert "file has 4000 lines total" in out
     assert "use offset/limit to read other parts" in out
+    assert "next_offset=1220" in out
+    assert session.file_tracker[file_path].read_complete is False
+    follow_up = arun(ReadTool.call(json.dumps({"file_path": file_path, "offset": 1220, "limit": 1}), context))
+    assert (follow_up.output_text or "").startswith("  1220→")
+    assert "next_offset=1221" in (follow_up.output_text or "")
 
 
 def test_read_offset_emits_preview_ui_extra(tmp_path: Path, isolated_home: Path) -> None:
     del isolated_home
     _, context = _make_context(tmp_path)
     file_path = str((tmp_path / "offset.txt").resolve())
-    with open(file_path, "w", encoding="utf-8") as f:
-        for i in range(1, 21):
-            f.write(f"row{i}\n")
+    content = "\n".join(f"row{i}" for i in range(1, 21))
+    Path(file_path).write_text(content, encoding="utf-8")
 
     res = arun(ReadTool.call(json.dumps({"file_path": file_path, "offset": 5, "limit": 10}), context))
 
     assert res.status == "success"
     # First selected line is line 5.
     assert "     5→row5" in (res.output_text or "")
+    assert "file has 20 lines total, next_offset=15" in (res.output_text or "")
+    assert context.file_tracker[file_path].content_sha256 == hashlib.sha256(content.encode()).hexdigest()
     # Reading from the middle produces a compact preview (READ_PARTIAL_PREVIEW_MAX_LINES = 3).
     assert isinstance(res.ui_extra, ReadPreviewUIExtra)
     assert len(res.ui_extra.lines) == 3

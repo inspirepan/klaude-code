@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from codecs import BOM_UTF8, BOM_UTF16_LE
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 
 def is_directory(path: str) -> bool:
@@ -22,29 +25,65 @@ def detect_encoding(path: str) -> str:
     """Detect file encoding by checking for UTF-16LE BOM."""
     try:
         with open(path, "rb") as f:
-            bom = f.read(2)
-            if len(bom) >= 2 and bom[0] == 0xFF and bom[1] == 0xFE:
+            if f.read(2) == BOM_UTF16_LE:
                 return "utf-16-le"
     except OSError:
         pass
     return "utf-8"
 
 
+def open_text(path: str) -> TextIO:
+    """Open a file with the decoding and newline rules used for content hashes."""
+    return open(path, encoding=detect_encoding(path), errors="replace")
+
+
 def read_text(path: str) -> str:
-    """Read text from file with automatic encoding detection."""
-    encoding = detect_encoding(path)
-    with open(path, encoding=encoding, errors="replace") as f:
-        content = f.read()
-    # Normalize CRLF to LF
-    return content.replace("\r\n", "\n")
+    """Read text from a file with automatic encoding detection."""
+    with open_text(path) as f:
+        return f.read()
 
 
-def read_text_with_encoding(path: str) -> tuple[str, str]:
-    """Read text from file, returning (content, encoding)."""
-    encoding = detect_encoding(path)
-    with open(path, encoding=encoding, errors="replace") as f:
-        content = f.read()
-    return content.replace("\r\n", "\n"), encoding
+@dataclass(frozen=True)
+class TextFileFormat:
+    encoding: str = "utf-8"
+    newline: str = "\n"
+    bom: bytes = b""
+
+    def hash_content(self, content: str) -> str:
+        # Read hashes normalized text with the decoded BOM, when present.
+        return hash_text_sha256(f"\ufeff{content}" if self.bom else content)
+
+    def write(self, path: str, content: str) -> None:
+        target = Path(path)
+        data = self.bom + content.replace("\n", self.newline).encode(self.encoding)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+@dataclass(frozen=True)
+class EditableTextFile:
+    content: str
+    format: TextFileFormat
+
+
+def normalize_newlines(content: str) -> str:
+    return content.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_editable_text(path: str, *, errors: str = "replace") -> EditableTextFile:
+    """Read editable text while retaining its encoding, BOM and newline style."""
+    data = Path(path).read_bytes()
+    encoding = "utf-8"
+    bom = b""
+    if data.startswith(BOM_UTF16_LE):
+        bom = BOM_UTF16_LE
+        encoding = "utf-16-le"
+    elif data.startswith(BOM_UTF8):
+        bom = BOM_UTF8
+    content = data[len(bom) :].decode(encoding, errors=errors)
+    crlf = content.count("\r\n")
+    newline = "\r\n" if crlf > content.count("\n") - crlf else "\n"
+    return EditableTextFile(normalize_newlines(content), TextFileFormat(encoding, newline, bom))
 
 
 def write_text(path: str, content: str, encoding: str = "utf-8") -> None:

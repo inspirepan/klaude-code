@@ -8,7 +8,6 @@ cohesive and isolated from the tool's dispatch/validation code.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 from collections.abc import Callable
@@ -73,7 +72,9 @@ async def read_image(
             output_text=f"<tool_use_error>Failed to read image file: {exc}</tool_use_error>",
         )
 
-    _track_file_access(context.file_tracker, file_path, content_sha256=hashlib.sha256(image_bytes).hexdigest())
+    _track_file_access(
+        context.file_tracker, file_path, content_sha256=hashlib.sha256(image_bytes).hexdigest(), read_complete=True
+    )
     size_kb = size_bytes / 1024.0 if size_bytes else 0.0
     output_text = f"[image] {Path(file_path).name} ({size_kb:.1f}KB)"
     return message.ToolResultMessage(
@@ -194,17 +195,21 @@ def _render_segment(
     """Render selected lines plus any truncation footer into the output text."""
     lines_out: list[str] = [_format_numbered_line(no, content) for no, content in read_result.selected_lines]
 
-    # Show truncation info with reason
+    next_offset = read_result.next_offset
     if read_result.remaining_due_to_char_limit > 0:
         lines_out.append(
             f"… ({read_result.remaining_due_to_char_limit} more lines truncated due to {max_chars} char limit, "
-            f"file has {read_result.total_lines} lines total, use offset/limit to read other parts)"
+            f"file has {read_result.total_lines} lines total, use offset/limit to read other parts, "
+            f"next_offset={next_offset})"
         )
     elif read_result.remaining_selected_beyond_cap > 0:
         lines_out.append(
             f"… ({read_result.remaining_selected_beyond_cap} more lines truncated due to {line_cap} line limit, "
-            f"file has {read_result.total_lines} lines total, use offset/limit to read other parts)"
+            f"file has {read_result.total_lines} lines total, use offset/limit to read other parts, "
+            f"next_offset={next_offset})"
         )
+    elif next_offset is not None:
+        lines_out.append(f"… (file has {read_result.total_lines} lines total, next_offset={next_offset})")
 
     return "\n".join(lines_out)
 
@@ -231,7 +236,6 @@ async def read_text_file(
     char_per_line: int | None,
     line_cap: int | None,
     max_chars: int | None,
-    read_text_full: Callable[[str], str],
     missing_file_error: Callable[[str], str],
 ) -> message.ToolResultMessage:
     """Read a text file segment, render it and track access.
@@ -263,28 +267,18 @@ async def read_text_file(
             output_text="<tool_use_error>Illegal operation on a directory: read</tool_use_error>",
         )
 
-    is_full_read = offset == 1 and limit is None
-    if offset > max(read_result.total_lines, 0):
-        warn = f"<system-reminder>Warning: the file exists but is shorter than the provided offset ({offset}). The file has {read_result.total_lines} lines.</system-reminder>"
-        _track_file_access(
-            context.file_tracker, file_path, content_sha256=read_result.content_sha256, read_complete=is_full_read
-        )
-        return message.ToolResultMessage(status="success", output_text=warn)
-
-    read_result_str = _render_segment(read_result, line_cap=line_cap, max_chars=max_chars)
-
-    # Cache raw content for external-change diff (only complete, non-truncated reads)
-    cached_content = None
-    if is_full_read and read_result.remaining_due_to_char_limit == 0 and read_result.remaining_selected_beyond_cap == 0:
-        with contextlib.suppress(OSError):
-            cached_content = read_text_full(file_path)
     _track_file_access(
         context.file_tracker,
         file_path,
         content_sha256=read_result.content_sha256,
-        cached_content=cached_content,
-        read_complete=is_full_read,
+        cached_content=read_result.cached_content,
+        read_complete=read_result.read_complete,
+        stat=read_result.stat,
     )
+    if offset > read_result.total_lines:
+        warn = f"<system-reminder>Warning: the file exists but is shorter than the provided offset ({offset}). The file has {read_result.total_lines} lines.</system-reminder>"
+        return message.ToolResultMessage(status="success", output_text=warn)
 
+    read_result_str = _render_segment(read_result, line_cap=line_cap, max_chars=max_chars)
     ui_extra = _build_preview(read_result, offset)
     return message.ToolResultMessage(status="success", output_text=read_result_str, ui_extra=ui_extra)

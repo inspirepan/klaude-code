@@ -750,11 +750,9 @@ class TaskExecutor:
                     sub_agent_state=ctx.sub_agent_state,
                     handoff_manager=self._handoff_manager,
                     prev_step_input_tokens=metadata_accumulator.prev_step_input_tokens,
+                    cache_tracker=metadata_accumulator.cache,
                 )
 
-                metadata_accumulator.cache.record_pre_call_state(
-                    profile.system_prompt, profile.tools, profile.llm_client.model_name
-                )
                 step = StepExecutor(step_context)
                 self._current_step = step
 

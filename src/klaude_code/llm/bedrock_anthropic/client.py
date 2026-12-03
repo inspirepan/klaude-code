@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextvars
+import hashlib
 import json
 from collections.abc import AsyncGenerator
 from importlib.util import find_spec
@@ -39,7 +40,12 @@ from klaude_code.const import (
     LLM_HTTP_TIMEOUT_READ,
 )
 from klaude_code.llm.anthropic.client import AnthropicLLMStream, AnthropicStreamStateManager, build_payload
-from klaude_code.llm.anthropic.input import convert_history_to_input, convert_system_to_input
+from klaude_code.llm.anthropic.input import (
+    AnthropicRequestTooLargeError,
+    convert_history_to_input,
+    convert_system_to_input,
+    request_image_hashes,
+)
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.http import (
     create_httpx2_async_http_client,
@@ -279,6 +285,20 @@ def _convert_messages(param: llm_param.LLMCallParameter) -> list[dict[str, Any]]
         result.append({"role": msg["role"], "content": content})
 
     return result
+
+
+def _converse_request_image_hashes(messages: list[dict[str, Any]]) -> tuple[str, ...]:
+    hashes: list[str] = []
+    for msg in messages:
+        for block in msg["content"]:
+            contents = block["toolResult"]["content"] if "toolResult" in block else [block]
+            for part in contents:
+                if "image" in part:
+                    image = part["image"]
+                    digest = hashlib.sha256(image["format"].encode())
+                    digest.update(image["source"]["bytes"])
+                    hashes.append(digest.hexdigest())
+    return tuple(hashes)
 
 
 def _convert_system(param: llm_param.LLMCallParameter) -> list[dict[str, Any]]:
@@ -669,10 +689,12 @@ class BedrockClient(LLMClientABC):
         param = apply_config_defaults(param, self.get_llm_config())
         metadata_tracker = MetadataTracker(cost_config=self.get_llm_config().cost)
 
-        if not BEDROCK_USE_CONVERSE_STREAM:
-            return await self._call_messages(param, metadata_tracker)
-
-        request = await asyncio.to_thread(build_bedrock_request, param, region=self.get_llm_config().aws_region)
+        try:
+            if not BEDROCK_USE_CONVERSE_STREAM:
+                return await self._call_messages(param, metadata_tracker)
+            request = await asyncio.to_thread(build_bedrock_request, param, region=self.get_llm_config().aws_region)
+        except AnthropicRequestTooLargeError as e:
+            return error_llm_stream(metadata_tracker, error=str(e))
 
         log_debug(
             lambda: json.dumps(request, ensure_ascii=False, default=str),
@@ -682,7 +704,9 @@ class BedrockClient(LLMClientABC):
         _SESSION_ID_CTX.set(param.session_id)
         try:
             response = cast(dict[str, Any], await asyncio.to_thread(self.client.converse_stream, **request))
-            return BedrockLLMStream(response, param=param, metadata_tracker=metadata_tracker)
+            llm_stream = BedrockLLMStream(response, param=param, metadata_tracker=metadata_tracker)
+            llm_stream.request_image_hashes = _converse_request_image_hashes(request["messages"])
+            return llm_stream
         except (
             BedrockRequestError,
             _BotocoreBotoCoreErrorType,
@@ -716,7 +740,9 @@ class BedrockClient(LLMClientABC):
                 **payload,
                 extra_headers=extra_headers,
             )
-            return AnthropicLLMStream(stream, param=param, metadata_tracker=metadata_tracker)
+            llm_stream = AnthropicLLMStream(stream, param=param, metadata_tracker=metadata_tracker)
+            llm_stream.request_image_hashes = request_image_hashes(payload["messages"])
+            return llm_stream
         except (anthropic.APIError, httpx2.HTTPError) as e:
             error_message = f"{e.__class__.__name__} {e!s}"
             return error_llm_stream(metadata_tracker, error=error_message)

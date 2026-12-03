@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 from klaude_code.protocol.models import FileStatus
 from klaude_code.session import Session
 from klaude_code.tool import build_todo_context
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.file._utils import hash_text_sha256
+from klaude_code.tool.file._read_core import hash_file_content_sha256 as compute_file_content_sha256
 
 
 def build_attachment_tool_context(session: Session) -> ToolContext:
@@ -19,39 +18,33 @@ def build_attachment_tool_context(session: Session) -> ToolContext:
     )
 
 
-def compute_file_content_sha256(path: str) -> str | None:
-    """Compute SHA-256 for file content using the same decoding behavior as ReadTool."""
-
+def check_tracked_file_content(path: str, status: FileStatus) -> bool | None:
+    """Check for changes and refresh metadata when the content is unchanged."""
     try:
-        suffix = Path(path).suffix.lower()
-        if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-            with open(path, "rb") as f:
-                return hashlib.sha256(f.read()).hexdigest()
-
-        hasher = hashlib.sha256()
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                hasher.update(line.encode("utf-8"))
-        return hasher.hexdigest()
-    except (FileNotFoundError, IsADirectoryError, OSError, PermissionError, UnicodeDecodeError):
+        stat = Path(path).stat()
+    except OSError:
         return None
+    if status.matches_stat(stat):
+        return True
+
+    if status.content_sha256 is None:
+        unchanged = status.mtime_ns is None and status.mtime == stat.st_mtime
+    else:
+        current_sha256 = compute_file_content_sha256(path)
+        if current_sha256 is None:
+            return None
+        unchanged = current_sha256 == status.content_sha256
+    if unchanged:
+        if status.mtime_ns is None:
+            # Old tracker entries may have marked a truncated Read complete.
+            status.invalidate_read_complete()
+        status.record_stat(stat)
+    return unchanged
 
 
 def is_tracked_file_unchanged(session: Session, path: str) -> bool:
     status = session.file_tracker.get(path)
-    if status is None or status.content_sha256 is None:
-        return False
-
-    try:
-        current_mtime = Path(path).stat().st_mtime
-    except (OSError, FileNotFoundError):
-        return False
-
-    if current_mtime == status.mtime:
-        return True
-
-    current_sha256 = compute_file_content_sha256(path)
-    return current_sha256 is not None and current_sha256 == status.content_sha256
+    return status is not None and status.content_sha256 is not None and check_tracked_file_content(path, status) is True
 
 
 def mark_directory_accessed(session: Session, path: str) -> None:
@@ -73,15 +66,18 @@ def mark_directory_accessed(session: Session, path: str) -> None:
 
 
 def reset_attachment_loaded_flags(file_tracker: dict[str, FileStatus]) -> None:
-    """Remove attachment-only entries so transient reminders can re-inject after compaction."""
+    """Invalidate context visibility while retaining file fingerprints for Edit."""
 
-    transient_paths = [
-        path
-        for path, status in file_tracker.items()
-        if status.is_memory or status.is_skill_listing or status.skill_attachment_source == "dynamic"
-    ]
-    for path in transient_paths:
-        del file_tracker[path]
+    for path, status in list(file_tracker.items()):
+        status.invalidate_read_complete()
+        dynamic_skill = status.skill_attachment_source == "dynamic"
+        if status.is_skill_listing or ((status.is_memory or dynamic_skill) and status.content_sha256 is None):
+            del file_tracker[path]
+            continue
+        status.is_memory = False
+        if dynamic_skill:
+            status.is_skill = False
+            status.skill_attachment_source = None
 
 
 def is_memory_loaded(session: Session, path: str) -> bool:
@@ -101,7 +97,7 @@ def is_memory_loaded(session: Session, path: str) -> bool:
             continue
         if status.is_memory:
             return True
-        if is_tracked_file_unchanged(session, checked_path):
+        if status.read_complete and status.mtime_ns is not None and is_tracked_file_unchanged(session, checked_path):
             return True
 
     loaded_hashes = {status.content_sha256 for status in session.file_tracker.values() if status.is_memory}
@@ -118,15 +114,10 @@ def mark_memory_loaded(session: Session, path: str, *, content_loaded: bool = Tr
     """Mark a memory path as handled; budget-skipped content must not deduplicate other paths."""
 
     try:
-        mtime = Path(path).stat().st_mtime
-    except (OSError, FileNotFoundError):
-        mtime = 0.0
-    try:
-        content_sha256 = (
-            hash_text_sha256(Path(path).read_text(encoding="utf-8", errors="replace")) if content_loaded else None
-        )
-    except (OSError, FileNotFoundError, PermissionError, UnicodeDecodeError):
-        content_sha256 = None
+        stat = Path(path).stat()
+    except OSError:
+        stat = None
+    content_sha256 = compute_file_content_sha256(path) if content_loaded and stat is not None else None
 
     paths_to_mark = [path]
     try:
@@ -139,12 +130,21 @@ def mark_memory_loaded(session: Session, path: str, *, content_loaded: bool = Tr
     for marked_path in paths_to_mark:
         existing = session.file_tracker.get(marked_path)
         session.file_tracker[marked_path] = FileStatus(
-            mtime=mtime,
+            mtime=stat.st_mtime if stat is not None else 0.0,
+            mtime_ns=stat.st_mtime_ns if stat is not None else None,
+            ctime_ns=stat.st_ctime_ns if stat is not None else None,
+            size=stat.st_size if stat is not None else None,
             content_sha256=content_sha256,
             is_memory=True,
             is_skill=existing.is_skill if existing else False,
             is_skill_listing=existing.is_skill_listing if existing else False,
             skill_attachment_source=existing.skill_attachment_source if existing else None,
             is_directory=existing.is_directory if existing else False,
-            read_complete=existing.read_complete if existing else False,
+            read_complete=(
+                existing is not None
+                and existing.read_complete
+                and existing.mtime_ns is not None
+                and content_sha256 is not None
+                and existing.content_sha256 == content_sha256
+            ),
         )

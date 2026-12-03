@@ -3,15 +3,61 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from codecs import BOM_UTF16_LE
 from pathlib import Path
 
+import pytest
+
 from klaude_code.agent.attachments import files as files_attachment
+from klaude_code.agent.attachments import state as attachment_state
 from klaude_code.agent.attachments.state import build_attachment_tool_context
 from klaude_code.const import ATTACHMENT_DIFF_MAX_LINES, ATTACHMENT_DIFF_SOURCE_MAX_BYTES
 from klaude_code.protocol import message
 from klaude_code.protocol.models import FileStatus
 from klaude_code.session.session import Session
 from klaude_code.tool.file.read_tool import ReadTool
+
+
+@pytest.mark.parametrize("initial", [BOM_UTF16_LE + "old text\r\n".encode("utf-16-le"), b"old text \xff\r\n"])
+def test_external_change_rehashes_only_when_metadata_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: bytes
+) -> None:
+    target = tmp_path / "tracked.txt"
+    target.write_bytes(initial)
+    session = Session(work_dir=tmp_path)
+    args = ReadTool.ReadArguments(file_path=str(target))
+    result = asyncio.run(ReadTool.call_with_args(args, build_attachment_tool_context(session)))
+    assert result.status == "success"
+
+    original_hash = attachment_state.compute_file_content_sha256
+    accesses: list[str] = []
+
+    def count_hashes(file_path: str) -> str | None:
+        accesses.append(file_path)
+        return original_hash(file_path)
+
+    monkeypatch.setattr(attachment_state, "compute_file_content_sha256", count_hashes)
+    assert asyncio.run(files_attachment.file_changed_externally_attachment(session)) is None
+    assert accesses == []
+
+    touched = target.stat().st_mtime_ns + 2_000_000_000
+    os.utime(target, ns=(touched, touched))
+    assert asyncio.run(files_attachment.file_changed_externally_attachment(session)) is None
+    assert asyncio.run(files_attachment.file_changed_externally_attachment(session)) is None
+    assert accesses == [str(target)]
+
+    addition = "new line\r\n"
+    encoding = "utf-16-le" if initial.startswith(BOM_UTF16_LE) else "utf-8"
+    target.write_bytes(initial + addition.encode(encoding))
+    os.utime(target, ns=(touched, touched))
+    changed = asyncio.run(files_attachment.file_changed_externally_attachment(session))
+    assert changed is not None
+    assert "new line" in message.join_text_parts(changed.parts)
+    assert asyncio.run(files_attachment.file_changed_externally_attachment(session)) is None
+    assert accesses == [str(target), str(target)]
+    explicit_read = asyncio.run(ReadTool.call_with_args(args, build_attachment_tool_context(session)))
+    assert "2→new line" in (explicit_read.output_text or "")
 
 
 def test_compute_diff_snippet_truncates_long_diff_with_read_hint(tmp_path: Path) -> None:
@@ -130,5 +176,66 @@ def test_file_changed_externally_attachment_caps_reminder_size(tmp_path: Path, i
         assert read_result.status == "success"
         assert "File unchanged since last read" not in read_result.output_text
         assert "new-0000" in read_result.output_text
+
+    asyncio.run(_test())
+
+
+def test_external_change_diffs_short_lines_beside_a_truncated_line(tmp_path: Path) -> None:
+    async def _test() -> None:
+        target = tmp_path / "tracked.txt"
+        long_line = "x" * ATTACHMENT_DIFF_SOURCE_MAX_BYTES
+        target.write_text(f"{long_line}\nold short line\n", encoding="utf-8")
+        session = Session(work_dir=tmp_path)
+        args = ReadTool.ReadArguments(file_path=str(target))
+        context = build_attachment_tool_context(session)
+        for _ in range(2):
+            result = await ReadTool.call_with_args(args, context)
+            assert "2→old short line" in result.output_text
+        assert not session.file_tracker[str(target)].read_complete
+
+        target.write_text(f"{long_line}\nnew short line\n", encoding="utf-8")
+        reminder = await files_attachment.file_changed_externally_attachment(session)
+
+        assert reminder is not None
+        text = message.join_text_parts(reminder.parts)
+        assert "-\told short line" in text
+        assert "+\tnew short line" in text
+        assert len(text) < 5000
+        result = await ReadTool.call_with_args(args, context)
+        assert "2→new short line" in result.output_text
+
+    asyncio.run(_test())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_external_change_detects_same_size_rewrite_with_original_mtime(tmp_path: Path, legacy: bool) -> None:
+    async def _test() -> None:
+        target = tmp_path / "tracked.txt"
+        target.write_text("before\n", encoding="utf-8")
+        session = Session(work_dir=tmp_path)
+        args = ReadTool.ReadArguments(file_path=str(target))
+        context = build_attachment_tool_context(session)
+        assert (await ReadTool.call_with_args(args, context)).status == "success"
+        original = target.stat()
+        if legacy:
+            tracked = session.file_tracker[str(target)]
+            session.file_tracker[str(target)] = FileStatus(
+                mtime=tracked.mtime,
+                mtime_ns=tracked.mtime_ns,
+                size=tracked.size,
+                content_sha256=tracked.content_sha256,
+                cached_content=tracked.cached_content,
+                read_complete=True,
+            )
+
+        target.write_text("edited\n", encoding="utf-8")
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        rewritten = target.stat()
+        assert (rewritten.st_mtime_ns, rewritten.st_size) == (original.st_mtime_ns, original.st_size)
+
+        reminder = await files_attachment.file_changed_externally_attachment(session)
+        assert reminder is not None
+        assert "+\tedited" in message.join_text_parts(reminder.parts)
+        assert await files_attachment.file_changed_externally_attachment(session) is None
 
     asyncio.run(_test())

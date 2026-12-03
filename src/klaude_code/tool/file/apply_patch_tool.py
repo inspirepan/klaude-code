@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import os
+from functools import partial
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -12,7 +13,6 @@ from klaude_code.protocol.models import (
     DiffFileDiff,
     DiffUIExtra,
     FileChangeSummary,
-    FileStatus,
     ToolResultUIExtra,
     ToolStatus,
 )
@@ -20,7 +20,8 @@ from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.context import FileTracker, ToolContext
 from klaude_code.tool.core.registry import register
 from klaude_code.tool.file import apply_patch as apply_patch_module
-from klaude_code.tool.file._utils import hash_text_sha256
+from klaude_code.tool.file._read_core import _track_file_access
+from klaude_code.tool.file._utils import TextFileFormat, normalize_newlines, read_editable_text
 from klaude_code.tool.file.diff_builder import build_structured_file_diff, build_unified_diff_text
 from klaude_code.workspace import WorkspaceEscapeError, resolve_workspace_path
 
@@ -64,6 +65,8 @@ class ApplyPatchHandler:
             except WorkspaceEscapeError as error:
                 raise ap.DiffError(str(error)) from None
 
+        formats: dict[str, TextFileFormat] = {}
+
         def open_fn(path: str) -> str:
             resolved = resolve_path(path)
             if not os.path.exists(resolved):
@@ -71,60 +74,21 @@ class ApplyPatchHandler:
             if os.path.isdir(resolved):
                 raise ap.DiffError(f"Cannot apply patch to directory: {path}")
             try:
-                with open(resolved, encoding="utf-8") as handle:
-                    return handle.read()
-            except OSError as error:
+                original = read_editable_text(resolved, errors="strict")
+            except (OSError, UnicodeError) as error:
                 raise ap.DiffError(f"Failed to read {path}: {error}") from error
+            formats[resolved] = original.format
+            return original.content
 
-        patch_result = ap.build_patch_result(patch_text, open_fn)
-        commits = list(ap.iter_commits(patch_result))
-        landed_changes = list(ap.iter_successful_changes(patch_result))
-        output_text = ap.format_patch_result(patch_result)
-        if not commits:
-            raise ap.DiffError(output_text)
-
-        diff_ui = ApplyPatchHandler._changes_to_structured_diff(landed_changes)
-
-        if file_change_summary is not None:
-            for change_path, change in landed_changes:
-                resolved = resolve_path(change_path)
-                if change.type == apply_patch_module.ActionType.ADD:
-                    file_change_summary.record_created(resolved)
-                elif change.type == apply_patch_module.ActionType.DELETE:
-                    file_change_summary.record_deleted(resolved)
-                elif change.type == apply_patch_module.ActionType.UPDATE:
-                    tracked_path = change.move_path if change.move_path else change_path
-                    resolved = resolve_path(tracked_path)
-                    file_change_summary.record_edited(resolved)
-                file_diff = build_structured_file_diff(
-                    change.old_content or "", change.new_content or "", file_path=change_path
-                )
-                file_change_summary.add_diff(added=file_diff.stats_add, removed=file_diff.stats_remove, path=resolved)
-
-        def write_fn(path: str, content: str) -> None:
+        def write_file(path: str, content: str, file_format: TextFileFormat) -> None:
             resolved = resolve_path(path)
             if os.path.isdir(resolved):
                 raise ap.DiffError(f"Cannot overwrite directory: {path}")
-            parent = os.path.dirname(resolved)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(resolved, "w", encoding="utf-8") as handle:
-                handle.write(content)
-
-            with contextlib.suppress(Exception):  # pragma: no cover - file tracker best-effort
-                existing = file_tracker.get(resolved)
-                is_mem = existing.is_memory if existing else False
-                is_skill = existing.is_skill if existing else False
-                is_dir = existing.is_directory if existing else False
-                file_tracker[resolved] = FileStatus(
-                    mtime=Path(resolved).stat().st_mtime,
-                    content_sha256=hash_text_sha256(content),
-                    cached_content=content,
-                    is_memory=is_mem,
-                    is_skill=is_skill,
-                    skill_attachment_source=None,
-                    is_directory=is_dir,
-                )
+            file_format.write(resolved, content)
+            formats[resolved] = file_format
+            _track_file_access(
+                file_tracker, resolved, content_sha256=file_format.hash_content(content), cached_content=content
+            )
 
         def remove_fn(path: str) -> None:
             resolved = resolve_path(path)
@@ -133,14 +97,77 @@ class ApplyPatchHandler:
             if os.path.isdir(resolved):
                 raise ap.DiffError(f"Cannot delete directory: {path}")
             os.remove(resolved)
+            formats.pop(resolved, None)
 
             with contextlib.suppress(Exception):  # pragma: no cover - file tracker best-effort
                 file_tracker.pop(resolved, None)
 
-        for commit in commits:
-            ap.apply_commit(commit, write_fn, remove_fn)
+        move_write: apply_patch_module.PatchSuccess | None = None
 
-        return "success", output_text, diff_ui if diff_ui.files else None
+        def write_move_target(path: str, content: str, file_format: TextFileFormat) -> None:
+            nonlocal move_write
+            target = Path(resolve_path(path))
+            exists = target.is_file()
+            old_content = None
+            if exists:
+                with contextlib.suppress(OSError):
+                    old_content = read_editable_text(str(target)).content
+            write_file(path, content, file_format)
+            move_write = ap.PatchSuccess(
+                path=path,
+                change=ap.FileChange(
+                    type=ap.ActionType.UPDATE if exists else ap.ActionType.ADD,
+                    old_content=old_content,
+                    new_content=content,
+                ),
+            )
+
+        patch_result = ap.build_patch_result(normalize_newlines(patch_text), open_fn)
+        persisted = ap.PatchResult(failures=patch_result.failures)
+        status: ToolStatus = "success"
+        for success in patch_result.successes:
+            applied: list[apply_patch_module.Commit] = []
+            try:
+                source = resolve_path(success.path)
+                file_format = formats.get(source, TextFileFormat())
+                for commit in success.commits:
+                    writer = write_move_target if commit.changes[success.path].move_path else write_file
+                    ap.apply_commit(commit, partial(writer, file_format=file_format), remove_fn)
+                    applied.append(commit)
+                    move_write = None
+            except (ap.DiffError, OSError, UnicodeError) as error:
+                persisted.failures.append(ap.PatchFailure(path=success.path, error=str(error)))
+                status = "error"
+            if applied:
+                persisted.successes.append(
+                    ap.PatchSuccess(path=success.path, change=ap.flatten_commits(success.path, applied))
+                )
+            if move_write is not None:
+                persisted.successes.append(move_write)
+            if status == "error":
+                break
+
+        landed_changes = list(ap.iter_successful_changes(persisted))
+        output_text = ap.format_patch_result(persisted)
+        if not landed_changes:
+            raise ap.DiffError(output_text)
+
+        if file_change_summary is not None:
+            for change_path, change in landed_changes:
+                resolved = resolve_path(change.move_path or change_path)
+                if change.type == ap.ActionType.ADD:
+                    file_change_summary.record_created(resolved)
+                elif change.type == ap.ActionType.DELETE:
+                    file_change_summary.record_deleted(resolved)
+                elif change.type == ap.ActionType.UPDATE:
+                    file_change_summary.record_edited(resolved)
+                file_diff = build_structured_file_diff(
+                    change.old_content or "", change.new_content or "", file_path=change_path
+                )
+                file_change_summary.add_diff(added=file_diff.stats_add, removed=file_diff.stats_remove, path=resolved)
+
+        diff_ui = ApplyPatchHandler._changes_to_structured_diff(landed_changes)
+        return status, output_text, diff_ui if diff_ui.files else None
 
     @staticmethod
     def _changes_to_structured_diff(

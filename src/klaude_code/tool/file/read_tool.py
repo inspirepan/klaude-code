@@ -19,7 +19,7 @@ from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.registry import register
 from klaude_code.tool.file import read_handlers
 from klaude_code.tool.file._read_core import _is_supported_image_file
-from klaude_code.tool.file._utils import file_exists, is_blocked_device_path, is_directory, read_text
+from klaude_code.tool.file._utils import file_exists, is_blocked_device_path, is_directory
 from klaude_code.workspace import resolve_workspace_path
 
 
@@ -207,23 +207,11 @@ class ReadTool(ToolABC):
         if suffix == ".ipynb":
             return await read_handlers.read_notebook(file_path, context, max_chars)
 
-        is_image_file = _is_supported_image_file(file_path)
-        # Check for binary files (skip for images which are handled separately)
-        if not is_image_file and _is_binary_file(file_path):
-            return message.ToolResultMessage(
-                status="error",
-                output_text=(
-                    "<tool_use_error>This appears to be a binary file and cannot be read as text. "
-                    "Use appropriate tools or libraries to handle binary files.</tool_use_error>"
-                ),
-            )
-
-        try:
-            size_bytes = Path(file_path).stat().st_size
-        except OSError:
-            size_bytes = 0
-
-        if is_image_file:
+        if _is_supported_image_file(file_path):
+            try:
+                size_bytes = Path(file_path).stat().st_size
+            except OSError:
+                size_bytes = 0
             return await read_handlers.read_image(file_path, size_bytes, context)
 
         # --- Read dedup: avoid resending unchanged content ---
@@ -242,11 +230,19 @@ class ReadTool(ToolABC):
             and limit is None
         ):
             try:
-                current_mtime = Path(file_path).stat().st_mtime
-                if current_mtime == existing_status.mtime:
+                if existing_status.matches_stat(Path(file_path).stat()):
                     return message.ToolResultMessage(status="success", output_text=FILE_UNCHANGED_STUB)
             except OSError:
                 pass
+
+        if _is_binary_file(file_path):
+            return message.ToolResultMessage(
+                status="error",
+                output_text=(
+                    "<tool_use_error>This appears to be a binary file and cannot be read as text. "
+                    "Use appropriate tools or libraries to handle binary files.</tool_use_error>"
+                ),
+            )
 
         return await read_handlers.read_text_file(
             file_path,
@@ -256,6 +252,5 @@ class ReadTool(ToolABC):
             char_per_line=char_per_line,
             line_cap=line_cap,
             max_chars=max_chars,
-            read_text_full=read_text,
             missing_file_error=_missing_file_error,
         )

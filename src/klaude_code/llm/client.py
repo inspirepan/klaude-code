@@ -22,6 +22,8 @@ class LLMStreamABC(ABC):
     message state for cancellation scenarios.
     """
 
+    request_image_hashes: tuple[str, ...] | None = None
+
     @abstractmethod
     def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
         """Iterate over stream items."""

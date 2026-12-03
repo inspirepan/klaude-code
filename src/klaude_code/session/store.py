@@ -14,6 +14,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from klaude_code.const import ProjectPaths
+from klaude_code.log import log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import (
     FileChangeSummary,
@@ -69,6 +70,14 @@ def count_file_lines(path: Path) -> int:
     return total if last == b"\n" else total + 1
 
 
+def _decode_history_line(line: bytes, events_path: Path, line_index: int) -> message.HistoryEvent | None:
+    try:
+        return decode_jsonl_line(line.decode("utf-8"))
+    except UnicodeDecodeError:
+        log_debug(f"Invalid UTF-8 in {events_path} at line {line_index + 1}")
+        return None
+
+
 def _write_json_dict_atomic(path: Path, data: dict[str, Any], suffix: str) -> None:
     # Use a per-write temp name to avoid concurrent replace races.
     tmp_path = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.{suffix}.tmp")
@@ -84,6 +93,23 @@ class UserInputFlushResult(BaseModel):
     line_count: int
     user_lines: dict[str, int]
     background_task_lines: dict[str, int]
+
+
+def _complete_flush(
+    future: asyncio.Future[UserInputFlushResult | None], outcome: UserInputFlushResult | Exception | None
+) -> None:
+    def complete() -> None:
+        if future.done():
+            return
+        if isinstance(outcome, Exception):
+            future.set_exception(outcome)
+        else:
+            future.set_result(outcome)
+
+    loop = future.get_loop()
+    # A late write may finish after its loop has closed.
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(complete)
 
 
 @dataclass
@@ -149,8 +175,7 @@ class JsonlSessionWriter:
                 try:
                     await asyncio.to_thread(self._write_batch_sync, msg)
                 except Exception as exc:
-                    if not msg.done.done():
-                        msg.done.set_exception(exc)
+                    _complete_flush(msg.done, exc)
             finally:
                 self._queue.task_done()
 
@@ -181,15 +206,13 @@ class JsonlSessionWriter:
             if batch.deduplicate_user_inputs or batch.deduplicate_background_tasks:
                 # Retry only missing IDs on the serialized writer.
                 f.seek(0)
-                line_index = 0
-                while line := f.readline():
-                    item = decode_jsonl_line(line.decode("utf-8"))
+                for line_index, line in enumerate(f):
+                    item = _decode_history_line(line, events_path, line_index)
                     if isinstance(item, message.UserMessage) and item.id is not None:
                         user_lines[item.id] = line_index
                         user_sources[item.id] = item.source
                     elif isinstance(item, TaskMetadataItem) and item.background_task_id is not None:
                         background_task_lines[item.background_task_id] = line_index
-                    line_index += 1
         if batch.deduplicate_user_inputs:
             for item in items:
                 if (
@@ -246,8 +269,7 @@ class JsonlSessionWriter:
 
             _write_json_dict_atomic(meta_path, meta, "w")
 
-        if not batch.done.done():
-            batch.done.set_result(result)
+        _complete_flush(batch.done, result)
 
     def _line_count_before_append(self, session_id: str, events_path: Path) -> int:
         try:
@@ -376,7 +398,7 @@ class JsonlSessionStore:
     def load_history_lines(self, session_id: str) -> list[tuple[int, message.HistoryEvent | None]]:
         """Return every physical jsonl line with its zero-based line index.
 
-        Undecodable lines (bad JSON, unknown ``type``) yield ``None`` but keep
+        Undecodable lines (bad UTF-8, bad JSON, unknown ``type``) yield ``None`` but keep
         their index, so line coordinates stay stable — the ledger and
         ``Session._history_lines`` both count file lines, not decoded items.
         Shares the decode cache with ``load_history``.
@@ -496,9 +518,9 @@ class JsonlSessionStore:
 
     def _decode_history_lines(self, events_path: Path) -> Iterable[tuple[int, message.HistoryEvent | None]]:
         try:
-            with events_path.open("r", encoding="utf-8") as f:
+            with events_path.open("rb") as f:
                 for line_index, line in enumerate(f):
-                    yield line_index, decode_jsonl_line(line)
+                    yield line_index, _decode_history_line(line, events_path, line_index)
         except OSError:
             return
 

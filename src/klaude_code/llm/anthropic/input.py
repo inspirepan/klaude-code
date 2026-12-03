@@ -4,7 +4,9 @@
 # pyright: reportAttributeAccessIssue=false
 # pyright: reportUnknownVariableType=false
 
+import hashlib
 import json
+from collections.abc import Iterable, Iterator
 from typing import Literal, cast
 
 from anthropic.types.beta.beta_base64_image_source_param import BetaBase64ImageSourceParam
@@ -13,12 +15,15 @@ from anthropic.types.beta.beta_content_block_param import BetaContentBlockParam
 from anthropic.types.beta.beta_image_block_param import BetaImageBlockParam
 from anthropic.types.beta.beta_message_param import BetaMessageParam
 from anthropic.types.beta.beta_text_block_param import BetaTextBlockParam
+from anthropic.types.beta.beta_thinking_block_param import BetaThinkingBlockParam
 from anthropic.types.beta.beta_tool_param import BetaToolParam
 from anthropic.types.beta.beta_tool_result_block_param import BetaToolResultBlockParam
 from anthropic.types.beta.beta_tool_use_block_param import BetaToolUseBlockParam
 from anthropic.types.beta.beta_url_image_source_param import BetaURLImageSourceParam
 
 from klaude_code.llm.image import (
+    ANTHROPIC_MANY_IMAGE_DIMENSION,
+    ANTHROPIC_MANY_IMAGE_THRESHOLD,
     MAX_IMAGE_DIMENSION,
     parse_data_url,
 )
@@ -31,8 +36,10 @@ from klaude_code.llm.input_common import (
     image_part_to_request_url,
     merge_attachment_text,
     missing_image_placeholder,
+    request_json_size_bytes,
     split_thinking_parts,
 )
+from klaude_code.llm.json_stable import canonicalize_json
 from klaude_code.prompts.messages import EMPTY_TOOL_OUTPUT_MESSAGE
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.model_id import (
@@ -40,9 +47,12 @@ from klaude_code.protocol.model_id import (
     model_supports_eager_input_streaming,
     model_supports_unsigned_thinking,
 )
-from klaude_code.protocol.system_prompt import SYSTEM_PROMPT_DYNAMIC_BOUNDARY, split_system_prompt_for_cache
+from klaude_code.protocol.system_prompt import split_system_prompt_for_cache
 
 AllowedMediaType = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+type _RequestBlock = (
+    BetaTextBlockParam | BetaImageBlockParam | BetaToolResultBlockParam | BetaToolUseBlockParam | BetaThinkingBlockParam
+)
 _INLINE_IMAGE_MEDIA_TYPES: tuple[AllowedMediaType, ...] = (
     "image/png",
     "image/jpeg",
@@ -50,8 +60,13 @@ _INLINE_IMAGE_MEDIA_TYPES: tuple[AllowedMediaType, ...] = (
     "image/webp",
 )
 
-_MANY_IMAGE_DIMENSION = 2000
-_MANY_IMAGE_THRESHOLD = 2
+_MAX_REQUEST_IMAGES = 100
+_REQUEST_BYTE_LIMIT = 20_000_000
+_REQUEST_TRIM_TARGET_BYTES = 15 * 1024 * 1024
+
+
+class AnthropicRequestTooLargeError(ValueError):
+    """The request still exceeds the byte limit after removing inline images."""
 
 
 def _image_part_to_block(image: ImagePart, *, max_dimension: int) -> BetaImageBlockParam | None:
@@ -250,17 +265,91 @@ def _assistant_message_to_message(msg: message.AssistantMessage, model_name: str
     return {"role": "assistant", "content": content}
 
 
-def _add_cache_control(messages: list[BetaMessageParam], *, ttl: Literal["5m", "1h"] = "5m") -> None:
-    if len(messages) > 0:
-        last_message = messages[-1]
-        content_list = list(last_message.get("content", []))
-        if content_list:
-            last_content_part = content_list[-1]
-            if last_content_part.get("type", "") in ["text", "tool_result", "tool_use"]:
-                cache_control: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
-                if ttl == "1h":
-                    cache_control["ttl"] = "1h"
-                last_content_part["cache_control"] = cache_control
+def ephemeral_cache_control(ttl: Literal["5m", "1h"]) -> BetaCacheControlEphemeralParam:
+    return {"type": "ephemeral", "ttl": "1h"} if ttl == "1h" else {"type": "ephemeral"}
+
+
+def _add_cache_control(messages: list[BetaMessageParam], *, ttl: Literal["5m", "1h"]) -> None:
+    # Identity and system blocks use the same TTL and occupy at most three slots.
+    for msg in reversed(messages):
+        for block in reversed(cast(list[_RequestBlock], msg["content"])):
+            if block["type"] == "text" and not block["text"].strip():
+                continue
+            if (
+                block["type"] == "text"
+                or block["type"] == "image"
+                or block["type"] == "tool_result"
+                or block["type"] == "tool_use"
+            ):
+                block["cache_control"] = ephemeral_cache_control(ttl)
+                return
+
+
+def _image_blocks(
+    messages: Iterable[BetaMessageParam],
+) -> Iterator[tuple[list[_RequestBlock], int, BetaImageBlockParam]]:
+    for msg in messages:
+        contents = cast(list[_RequestBlock], msg["content"])
+        for index, block in enumerate(contents):
+            if block["type"] == "image":
+                yield contents, index, block
+            elif block["type"] == "tool_result":
+                nested = cast(list[_RequestBlock], block["content"])
+                for nested_index, child in enumerate(nested):
+                    if child["type"] == "image":
+                        yield nested, nested_index, child
+
+
+def _image_omission(image: BetaImageBlockParam, reason: str) -> BetaTextBlockParam:
+    placeholder: BetaTextBlockParam = {"type": "text", "text": f"[image omitted from request: {reason}]"}
+    if "cache_control" in image:
+        placeholder["cache_control"] = image["cache_control"]
+    return placeholder
+
+
+def request_image_hashes(messages: Iterable[BetaMessageParam]) -> tuple[str, ...]:
+    hashes: list[str] = []
+    for _, _, image in _image_blocks(messages):
+        source = cast(BetaBase64ImageSourceParam | BetaURLImageSourceParam, image["source"])
+        if source["type"] == "base64":
+            digest = hashlib.sha256(source["media_type"].encode())
+            digest.update(cast(str, source["data"]).encode())
+        else:
+            digest = hashlib.sha256(source["url"].encode())
+        hashes.append(digest.hexdigest())
+    return tuple(hashes)
+
+
+def enforce_request_byte_limit(
+    body: dict[str, object],
+    messages: list[BetaMessageParam],
+    *,
+    single_image_dimensions: bool = False,
+) -> bool:
+    """Trim inline images and report whether the request left the many-image range."""
+    size = request_json_size_bytes(body)
+    if size <= _REQUEST_BYTE_LIMIT and not single_image_dimensions:
+        return False
+
+    images = list(_image_blocks(messages))
+    remaining = len(images)
+    image_target = ANTHROPIC_MANY_IMAGE_THRESHOLD if single_image_dimensions else _MAX_REQUEST_IMAGES
+    for contents, index, image in images:
+        if size <= _REQUEST_TRIM_TARGET_BYTES and remaining <= image_target:
+            break
+        if image["source"]["type"] != "base64":
+            continue
+        placeholder = _image_omission(image, "request size limit")
+        size -= request_json_size_bytes(image) - request_json_size_bytes(placeholder)
+        contents[index] = placeholder
+        remaining -= 1
+
+    if size > _REQUEST_BYTE_LIMIT:
+        raise AnthropicRequestTooLargeError(
+            f"Anthropic request is {size:,} UTF-8 JSON bytes after removing inline images "
+            f"(limit {_REQUEST_BYTE_LIMIT:,} bytes). Shorten the input or compact the conversation and try again."
+        )
+    return remaining <= ANTHROPIC_MANY_IMAGE_THRESHOLD < len(images)
 
 
 def convert_history_to_input(
@@ -268,12 +357,22 @@ def convert_history_to_input(
     model_name: str | None,
     *,
     cache_ttl: Literal["5m", "1h"] = "5m",
+    inline_payload_budget_bytes: int | None = None,
+    single_image_dimensions: bool = False,
 ) -> list[BetaMessageParam]:
     """Convert a list of messages to beta message params."""
     attached = attach_developer_messages(history)
-    image_count = count_images(attached)
-    max_dim = _MANY_IMAGE_DIMENSION if image_count >= _MANY_IMAGE_THRESHOLD else MAX_IMAGE_DIMENSION
-    attached = apply_inline_image_budget(attached, max_dimension=max_dim)
+    max_dim = MAX_IMAGE_DIMENSION
+    if not single_image_dimensions and count_images(attached) > ANTHROPIC_MANY_IMAGE_THRESHOLD:
+        max_dim = ANTHROPIC_MANY_IMAGE_DIMENSION
+    prepared = apply_inline_image_budget(
+        attached, max_dimension=max_dim, inline_payload_budget_bytes=inline_payload_budget_bytes
+    )
+    if max_dim != MAX_IMAGE_DIMENSION and count_images(prepared) <= ANTHROPIC_MANY_IMAGE_THRESHOLD:
+        max_dim = MAX_IMAGE_DIMENSION
+        prepared = apply_inline_image_budget(
+            attached, max_dimension=max_dim, inline_payload_budget_bytes=inline_payload_budget_bytes
+        )
 
     messages: list[BetaMessageParam] = []
     pending_tool_blocks: list[BetaToolResultBlockParam] = []
@@ -284,7 +383,7 @@ def convert_history_to_input(
             messages.append(_tool_blocks_to_message(pending_tool_blocks))
             pending_tool_blocks = []
 
-    for msg, attachment in attached:
+    for msg, attachment in prepared:
         match msg:
             case message.ToolResultMessage():
                 pending_tool_blocks.append(_tool_message_to_block(msg, attachment, max_dimension=max_dim))
@@ -301,6 +400,9 @@ def convert_history_to_input(
 
     flush_tool_blocks()
     _add_cache_control(messages, ttl=cache_ttl)
+    images = list(_image_blocks(messages))
+    for contents, index, image in images[: max(0, len(images) - _MAX_REQUEST_IMAGES)]:
+        contents[index] = _image_omission(image, "image count limit")
     return messages
 
 
@@ -310,42 +412,21 @@ def convert_system_to_input(
     *,
     cache_ttl: Literal["5m", "1h"] = "5m",
 ) -> list[BetaTextBlockParam]:
-    blocks: list[BetaTextBlockParam] = []
-    has_explicit_cache_block = False
-
-    def _cache_control() -> BetaCacheControlEphemeralParam:
-        control: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
-        if cache_ttl == "1h":
-            control["ttl"] = "1h"
-        return control
-
-    def append_block(text: str, *, cache_control: bool) -> None:
-        nonlocal has_explicit_cache_block
-        block: BetaTextBlockParam = {"type": "text", "text": text}
-        if cache_control:
-            block["cache_control"] = _cache_control()
-            has_explicit_cache_block = True
-        blocks.append(block)
-
-    static_system, dynamic_system = split_system_prompt_for_cache(system)
-    has_boundary = bool(system and SYSTEM_PROMPT_DYNAMIC_BOUNDARY in system)
-    if static_system:
-        append_block(static_system, cache_control=True)
-    if dynamic_system:
-        append_block(dynamic_system, cache_control=True)
-    elif system and not has_boundary:
-        append_block(system, cache_control=True)
+    blocks: list[BetaTextBlockParam] = [
+        {"type": "text", "text": text, "cache_control": ephemeral_cache_control(cache_ttl)}
+        for text in split_system_prompt_for_cache(system)
+        if text and text.strip()
+    ]
+    has_explicit_cache_block = bool(blocks)
 
     if system_messages:
         for msg in system_messages:
             system_text = "\n".join(part.text for part in msg.parts)
-            if system_text:
-                append_block(system_text, cache_control=False)
+            if system_text.strip():
+                blocks.append({"type": "text", "text": system_text})
 
-    if not blocks:
-        return []
-    if not has_explicit_cache_block:
-        blocks[-1]["cache_control"] = _cache_control()
+    if blocks and not has_explicit_cache_block:
+        blocks[-1]["cache_control"] = ephemeral_cache_control(cache_ttl)
     return blocks
 
 
@@ -360,7 +441,7 @@ def convert_tool_schema(
         cast(
             BetaToolParam,
             {
-                "input_schema": tool.parameters,
+                "input_schema": canonicalize_json(tool.parameters),
                 "name": tool.name,
                 "description": tool.description,
                 **({"eager_input_streaming": True} if enable_eager_input_streaming else {}),

@@ -2,20 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextvars import Context, ContextVar, copy_context
-from dataclasses import dataclass
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events
-
-
-class _DisconnectSentinel:
-    pass
-
-
-_DISCONNECT_SENTINEL = _DisconnectSentinel()
 
 _CURRENT_OPERATION_ID: ContextVar[str | None] = ContextVar("klaude_event_operation_id", default=None)
 _CURRENT_TASK_ID: ContextVar[str | None] = ContextVar("klaude_event_task_id", default=None)
@@ -80,11 +73,20 @@ def detached_context() -> Context:
     return context
 
 
-@dataclass(frozen=True)
-class _Subscriber:
-    subscriber_id: str
-    session_id: str | None
-    queue: asyncio.Queue[events.EventEnvelope | _DisconnectSentinel]
+class _SubscriptionIterator[T]:
+    def __init__(self, subscription: EventSubscription, items: AsyncGenerator[T]) -> None:
+        self._subscription = subscription
+        self._items = items
+
+    def __aiter__(self) -> _SubscriptionIterator[T]:
+        return self
+
+    async def __anext__(self) -> T:
+        return await anext(self._items)
+
+    async def aclose(self) -> None:
+        await self._items.aclose()
+        await self._subscription.close()
 
 
 class EventSubscription:
@@ -93,31 +95,42 @@ class EventSubscription:
         *,
         bus: EnvelopeBus,
         subscriber_id: str,
-        queue: asyncio.Queue[events.EventEnvelope | _DisconnectSentinel],
+        session_id: str | None,
+        queue: asyncio.Queue[events.EventEnvelope],
     ) -> None:
         self._bus = bus
         self._subscriber_id = subscriber_id
+        self._session_id = session_id
         self._queue = queue
 
-    def __aiter__(self) -> AsyncIterator[events.EventEnvelope]:
-        return self._iter_envelopes()
+    def __aiter__(self) -> _SubscriptionIterator[events.EventEnvelope]:
+        return _SubscriptionIterator(self, self._iter_envelopes())
 
-    async def _iter_envelopes(self) -> AsyncIterator[events.EventEnvelope]:
+    async def _iter_envelopes(self) -> AsyncGenerator[events.EventEnvelope]:
         try:
             while True:
-                item = await self._queue.get()
                 try:
-                    if isinstance(item, _DisconnectSentinel):
-                        return
+                    item = await self._queue.get()
+                except asyncio.QueueShutDown:
+                    return
+                try:
                     yield item
                 finally:
                     self._queue.task_done()
         finally:
-            await self._bus.detach(self._subscriber_id)
+            await self.close()
 
-    async def iter_events(self) -> AsyncIterator[events.Event]:
-        async for envelope in self:
-            yield envelope.event
+    def iter_events(self) -> _SubscriptionIterator[events.Event]:
+        return _SubscriptionIterator(self, self._iter_events())
+
+    async def _iter_events(self) -> AsyncGenerator[events.Event]:
+        async with contextlib.aclosing(self._iter_envelopes()) as envelopes:
+            async for envelope in envelopes:
+                yield envelope.event
+
+    async def close(self) -> None:
+        await self._bus.detach(self._subscriber_id)
+        self._queue.shutdown(immediate=True)
 
     async def wait_for_drain(self) -> None:
         await self._queue.join()
@@ -126,7 +139,8 @@ class EventSubscription:
 class EnvelopeBus:
     def __init__(self, *, subscriber_queue_maxsize: int = 1024) -> None:
         self._subscriber_queue_maxsize = subscriber_queue_maxsize
-        self._subscribers: dict[str, _Subscriber] = {}
+        self._subscribers: dict[str, EventSubscription] = {}
+        self._overflowed_subscribers: WeakValueDictionary[str, EventSubscription] = WeakValueDictionary()
 
     async def publish_envelope(self, envelope: events.EventEnvelope) -> None:
         log_debug(
@@ -136,12 +150,12 @@ class EnvelopeBus:
 
         overflowed_ids: list[str] = []
         for subscriber_id, subscriber in list(self._subscribers.items()):
-            if subscriber.session_id is not None and subscriber.session_id != envelope.session_id:
+            if subscriber._session_id is not None and subscriber._session_id != envelope.session_id:
                 continue
-            if subscriber.queue.qsize() >= self._subscriber_queue_maxsize:
+            if subscriber._queue.qsize() >= self._subscriber_queue_maxsize:
                 overflowed_ids.append(subscriber_id)
             else:
-                subscriber.queue.put_nowait(envelope)
+                subscriber._queue.put_nowait(envelope)
 
         if overflowed_ids:
             log_debug(
@@ -149,44 +163,35 @@ class EnvelopeBus:
                 debug_type=DebugType.EVENT_BUS,
             )
         for subscriber_id in overflowed_ids:
-            self._disconnect_subscriber(subscriber_id, notify=True)
+            # Let the consumer finish processing already-queued events.
+            subscriber = self._subscribers.pop(subscriber_id)
+            self._overflowed_subscribers[subscriber_id] = subscriber
+            subscriber._queue.shutdown()
 
     def subscribe(self, session_id: str | None) -> EventSubscription:
         subscriber_id = uuid4().hex
-        # Reserve one extra slot so _disconnect_subscriber can always enqueue the
-        # sentinel without draining already-queued events.
-        queue: asyncio.Queue[events.EventEnvelope | _DisconnectSentinel] = asyncio.Queue(
-            maxsize=self._subscriber_queue_maxsize + 1
-        )
-        self._subscribers[subscriber_id] = _Subscriber(
+        queue: asyncio.Queue[events.EventEnvelope] = asyncio.Queue(maxsize=self._subscriber_queue_maxsize)
+        subscription = EventSubscription(
+            bus=self,
             subscriber_id=subscriber_id,
             session_id=session_id,
             queue=queue,
         )
+        self._subscribers[subscriber_id] = subscription
         log_debug(
             f"[{session_id or '*'}] subscribe sid={subscriber_id[:8]}",
             debug_type=DebugType.EVENT_BUS,
         )
-        return EventSubscription(bus=self, subscriber_id=subscriber_id, queue=queue)
+        return subscription
 
     async def unsubscribe(self, subscriber_id: str) -> None:
-        self._disconnect_subscriber(subscriber_id, notify=True)
+        subscriber = self._subscribers.get(subscriber_id) or self._overflowed_subscribers.get(subscriber_id)
+        if subscriber is not None:
+            await subscriber.close()
 
     async def detach(self, subscriber_id: str) -> None:
-        self._disconnect_subscriber(subscriber_id, notify=False)
-
-    def _disconnect_subscriber(self, subscriber_id: str, *, notify: bool) -> None:
-        subscriber = self._subscribers.pop(subscriber_id, None)
-        if subscriber is None:
-            return
-
-        if not notify:
-            return
-
-        # Don't drain the queue: let the consumer process already-queued events
-        # (e.g. task.finish) before seeing the sentinel.  The queue was created
-        # with one extra slot reserved for this put.
-        subscriber.queue.put_nowait(_DISCONNECT_SENTINEL)
+        self._subscribers.pop(subscriber_id, None)
+        self._overflowed_subscribers.pop(subscriber_id, None)
 
 
 class EventBus:

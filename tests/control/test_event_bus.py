@@ -5,6 +5,8 @@ import contextlib
 from collections.abc import Coroutine
 from typing import Any, TypeVar
 
+import pytest
+
 from klaude_code.control.event_bus import EventBus, EventSubscription, event_publish_context
 from klaude_code.protocol import events
 
@@ -28,7 +30,7 @@ def test_event_bus_disconnects_slow_subscriber_on_overflow() -> None:
         await bus.publish(_event("s1", "second"))
 
         # After overflow, already-queued events are preserved and delivered
-        # before the disconnect sentinel.  "first" was queued successfully;
+        # before the iterator ends. "first" was queued successfully;
         # "second" triggered the overflow and was dropped.
         collected: list[events.Event] = []
         async for evt in subscription.iter_events():
@@ -110,6 +112,46 @@ def test_event_bus_bridge_wait_for_drain() -> None:
     arun(_test())
 
 
+@pytest.mark.parametrize("as_events", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_event_bus_drains_unread_events_on_iterator_close(as_events: bool, overflow: bool) -> None:
+    async def _test() -> None:
+        bus = EventBus(subscriber_queue_maxsize=2)
+        subscription = bus.subscribe("s1")
+        first = _event("s1", "first")
+        await bus.publish(first)
+        await bus.publish(_event("s1", "second"))
+        if overflow:
+            await bus.publish(_event("s1", "overflow"))
+
+        iterator = subscription.iter_events() if as_events else subscription.__aiter__()
+        item = await anext(iterator)
+        assert (item.event if isinstance(item, events.EventEnvelope) else item) == first
+        await iterator.aclose()
+        await bus.publish(_event("s1", "after close"))
+
+        await asyncio.wait_for(subscription.wait_for_drain(), timeout=0.25)
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_event_bus_unsubscribe_drains_queue_without_consumer(overflow: bool) -> None:
+    async def _test() -> None:
+        bus = EventBus(subscriber_queue_maxsize=1)
+        subscription = bus.subscribe("s1")
+        await bus.publish(_event("s1", "unread"))
+        if overflow:
+            await bus.publish(_event("s1", "overflow"))
+
+        await bus.unsubscribe(subscription._subscriber_id)
+
+        await asyncio.wait_for(subscription.wait_for_drain(), timeout=0.25)
+        assert await anext(subscription.__aiter__(), None) is None
+
+    arun(_test())
+
+
 def test_event_bus_envelope_has_seq_and_event_type() -> None:
     async def _test() -> None:
         bus = EventBus()
@@ -166,5 +208,22 @@ def test_event_bus_envelope_carries_operation_task_and_causation_metadata() -> N
         assert second.operation_id == "op-explicit"
         assert second.task_id == "task-explicit"
         assert second.causation_id == "req-1"
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("as_events", [False, True])
+def test_event_bus_drains_when_unstarted_iterator_closes(as_events: bool) -> None:
+    async def _test() -> None:
+        bus = EventBus()
+        subscription = bus.subscribe("s1")
+        iterator = subscription.iter_events() if as_events else subscription.__aiter__()
+        await bus.publish(_event("s1", "unread"))
+
+        await iterator.aclose()
+        await bus.publish(_event("s1", "after close"))
+
+        await asyncio.wait_for(subscription.wait_for_drain(), timeout=0.25)
+        assert await anext(subscription.__aiter__(), None) is None
 
     arun(_test())

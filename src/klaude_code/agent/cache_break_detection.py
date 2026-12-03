@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from klaude_code.const import DEFAULT_DEBUG_LOG_DIR
-from klaude_code.protocol import llm_param
+from klaude_code.llm.input_common import attach_developer_messages
+from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import Usage
 
 _REPORT_DIR = DEFAULT_DEBUG_LOG_DIR / "cache-break-reports"
@@ -40,12 +41,35 @@ class _Snapshot:
     model_name: str
     system_chars: int | None
     tool_names: list[str] | None
+    message_hashes: tuple[str, ...] | None = None
+    request_image_hashes: tuple[str, ...] | None = None
+
+
+def _message_hashes(messages: list[message.Message]) -> tuple[str, ...]:
+    hashes: list[str] = []
+    for msg, attachment in attach_developer_messages(messages):
+        payload = msg.model_dump(
+            include={"role", "parts", "phase", "call_id", "status", "output_text"},
+            exclude={"parts": {"__all__": {"duration_s", "byte_size", "source_file_path"}}},
+            exclude_none=True,
+        )
+        payload["attachment"] = (
+            attachment.prefix_text,
+            attachment.text,
+            [
+                image.model_dump(exclude={"byte_size", "source_file_path"}, exclude_none=True)
+                for image in attachment.images
+            ],
+        )
+        hashes.append(_hash(payload))
+    return tuple(hashes)
 
 
 def _make_snapshot(
     system_prompt: str | None,
     tools: list[llm_param.ToolSchema],
     model_name: str,
+    messages: list[message.Message] | None,
 ) -> _Snapshot:
     system_str = system_prompt or ""
     tool_dicts = [tool.model_dump(exclude_none=True) for tool in tools]
@@ -55,7 +79,21 @@ def _make_snapshot(
         model_name=model_name,
         system_chars=len(system_str),
         tool_names=[tool.name for tool in tools],
+        message_hashes=None if messages is None else _message_hashes(messages),
     )
+
+
+def _message_prefix_change(previous: _Snapshot, current: _Snapshot) -> str | None:
+    before, after = previous.message_hashes, current.message_hashes
+    if before is not None and after is not None and before != after[: len(before)]:
+        first_change = next(
+            (index for index, (old, new) in enumerate(zip(before, after, strict=False)) if old != new), len(after)
+        )
+        return f"message prefix changed (first difference at message {first_change + 1}, {len(before)} -> {len(after)} messages)"
+    old_images, new_images = previous.request_image_hashes, current.request_image_hashes
+    if old_images is not None and new_images is not None and old_images != new_images[: len(old_images)]:
+        return "message prefix changed (request images changed)"
+    return None
 
 
 @dataclass
@@ -161,6 +199,10 @@ class CacheBreakReport:
         else:
             lines.append("Tools unchanged")
 
+        prefix_change = _message_prefix_change(self.prev_snapshot, self.curr_snapshot)
+        if prefix_change is not None:
+            lines.append(prefix_change)
+
         path.write_text("\n".join(lines) + "\n")
         return str(path)
 
@@ -205,10 +247,15 @@ class CacheTracker:
         system_prompt: str | None,
         tools: list[llm_param.ToolSchema],
         model_name: str,
+        messages: list[message.Message] | None = None,
     ) -> None:
         """Snapshot prompt/tool state before each LLM call (phase 1 of break detection)."""
-        self._pending_snapshot = _make_snapshot(system_prompt, tools, model_name)
+        self._pending_snapshot = _make_snapshot(system_prompt, tools, model_name, messages)
         self._call_count += 1
+
+    def record_request_image_hashes(self, hashes: tuple[str, ...] | None) -> None:
+        if self._pending_snapshot is not None:
+            self._pending_snapshot.request_image_hashes = hashes
 
     def restore_previous_usage(self, usage: Usage | None) -> None:
         """Restore the previous request baseline persisted in the session."""
@@ -247,7 +294,7 @@ class CacheTracker:
 
         # --- hit rate ---
         if self._prev_step_input_tokens > 0:
-            hit_rate = usage.cached_tokens / self._prev_step_input_tokens
+            hit_rate = max(0.0, min(1.0, usage.cached_tokens / self._prev_step_input_tokens))
             self._hit_rate_sum += hit_rate
             self._hit_rate_count += 1
             self.last_hit_rate = hit_rate
@@ -321,6 +368,9 @@ class CacheTracker:
                 changes.append(f"tools changed (+{len(added)}/-{len(removed)})")
             else:
                 changes.append("tool schema changed (same tool set)")
+        prefix_change = _message_prefix_change(prev_snapshot, snapshot)
+        if prefix_change is not None:
+            changes.append(prefix_change)
 
         time_gap = max(0.0, now - prev_time) if prev_time is not None else None
         if not changes and time_gap is not None:

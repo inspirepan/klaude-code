@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -33,7 +34,7 @@ from klaude_code.skill.loader import (
     discover_skills_near_paths,
     extract_skill_listing_paths_from_xml,
 )
-from klaude_code.tool.file._utils import hash_text_sha256
+from klaude_code.tool.file._utils import hash_text_sha256, open_text
 
 from . import truncate_text_by_lines
 from .collection import get_attachment_user_messages, should_refresh_user_input_attachments
@@ -43,6 +44,12 @@ from .state import is_tracked_file_unchanged
 SLASH_SKILL_PATTERN = re.compile(r"(?:^|\s)(?://|/)skill:(?P<skill>[^\s/]+)(?=\s|$)")
 # Keep the persisted key so existing session trackers remain compatible.
 SKILL_LISTING_MARKER_NAME = ".klaude-system-skill-listing"
+_SKILL_DESCRIPTION_PATTERNS = (
+    re.compile(r'<skill\s[^>]*?name="([^"]*)"[^>]*>(.*?)</skill>', re.DOTALL),
+    re.compile(r"<skill>\s*<name>(.*?)</name>\s*<description>(.*?)</description>", re.DOTALL),
+)
+
+type SkillMetadata = tuple[str, str | None]
 
 
 def _fmt_skill_block(
@@ -145,7 +152,8 @@ def resolve_skill_for_input(session: Session, skill_name: str) -> Skill | None:
 def _read_skill_content(skill: Skill) -> str | None:
     if not skill.skill_path.exists() or not skill.skill_path.is_file():
         return None
-    content = skill.skill_path.read_text(encoding="utf-8", errors="replace")
+    with open_text(str(skill.skill_path)) as file:
+        content = file.read()
     return content or None
 
 
@@ -173,19 +181,26 @@ def _render_skill_inline_content(raw_content: str, skill: Skill) -> str:
 def _mark_skill_loaded(session: Session, path: str, content: str, *, source: Literal["dynamic", "explicit"]) -> None:
     existing = session.file_tracker.get(path)
     try:
-        mtime = Path(path).stat().st_mtime
-    except (OSError, FileNotFoundError):
-        mtime = 0.0
+        stat = Path(path).stat()
+    except OSError:
+        stat = None
+    sha = hash_text_sha256(content)
+    same_content = existing is not None and existing.content_sha256 == sha
     session.file_tracker[path] = FileStatus(
-        mtime=mtime,
-        content_sha256=hash_text_sha256(content),
-        cached_content=existing.cached_content if existing else None,
+        mtime=stat.st_mtime if stat is not None else 0.0,
+        mtime_ns=stat.st_mtime_ns if stat is not None else None,
+        ctime_ns=stat.st_ctime_ns if stat is not None else None,
+        size=stat.st_size if stat is not None else None,
+        content_sha256=sha,
+        cached_content=existing.cached_content if existing is not None and same_content else None,
         is_memory=existing.is_memory if existing else False,
         is_skill=True,
         is_skill_listing=existing.is_skill_listing if existing else False,
         skill_attachment_source=source,
         is_directory=existing.is_directory if existing else False,
-        read_complete=existing.read_complete if existing else False,
+        read_complete=(
+            existing is not None and same_content and existing.mtime_ns is not None and existing.read_complete
+        ),
     )
 
 
@@ -218,7 +233,7 @@ def _is_skill_content_already_in_context(session: Session, path: str) -> bool:
     status = session.file_tracker.get(path)
     if status is None:
         return False
-    if not status.read_complete and status.skill_attachment_source != "explicit":
+    if not (status.read_complete and status.mtime_ns is not None) and status.skill_attachment_source != "explicit":
         return False
     return is_tracked_file_unchanged(session, path)
 
@@ -246,7 +261,9 @@ def _get_skill_listing_marker_path(session: Session) -> str:
     return str((session.work_dir / SKILL_LISTING_MARKER_NAME).resolve())
 
 
-def _extract_skill_listing_paths(message_item: message.DeveloperMessage) -> tuple[dict[str, str], bool] | None:
+def _extract_skill_listing(
+    message_item: message.DeveloperMessage,
+) -> tuple[dict[str, SkillMetadata], list[SkillListingUIItem]] | None:
     if message_item.ui_extra is None:
         return None
 
@@ -255,37 +272,37 @@ def _extract_skill_listing_paths(message_item: message.DeveloperMessage) -> tupl
         return None
 
     listed_names = {name for item in listing_items for name in item.names}
-    parsed_paths = extract_skill_listing_paths_from_xml(message.join_text_parts(message_item.parts))
-    if not parsed_paths:
-        return None
+    text = message.join_text_parts(message_item.parts)
+    parsed_paths = extract_skill_listing_paths_from_xml(text)
+    descriptions = {
+        html.unescape(name): html.unescape(description).replace("\n", " ").strip()
+        for pattern in _SKILL_DESCRIPTION_PATTERNS
+        for name, description in pattern.findall(text)
+    }
+    inventory = {name: (path, descriptions.get(name)) for name, path in parsed_paths.items() if name in listed_names}
+    return inventory, listing_items
 
-    filtered_paths = {name: path for name, path in parsed_paths.items() if name in listed_names}
-    if not filtered_paths:
-        return None
 
-    return filtered_paths, any(item.incremental for item in listing_items)
-
-
-def _restore_available_skill_paths_from_history(session: Session) -> dict[str, str]:
-    restored_paths: dict[str, str] = {}
+def _restore_skill_inventory_from_history(session: Session) -> dict[str, SkillMetadata] | None:
+    inventory: dict[str, SkillMetadata] | None = None
     for item in session.conversation_history:
         if not isinstance(item, message.DeveloperMessage):
             continue
-        extracted = _extract_skill_listing_paths(item)
+        extracted = _extract_skill_listing(item)
         if extracted is None:
             continue
 
-        listed_paths, incremental = extracted
-        if incremental:
-            restored_paths.update(listed_paths)
+        listed, listing_items = extracted
+        if inventory is not None and any(item.incremental for item in listing_items):
+            for listing in listing_items:
+                # Older deltas listed removed names without corresponding XML entries.
+                removed = listing.removed_names or (set(listing.names) - listed.keys())
+                for name in removed:
+                    inventory.pop(name, None)
+            inventory.update(listed)
         else:
-            restored_paths = dict(listed_paths)
-
-    if not restored_paths:
-        return {}
-
-    _mark_skill_listing_loaded(session, restored_paths)
-    return restored_paths
+            inventory = listed
+    return inventory
 
 
 def _load_cached_skill_listing_paths(cached_content: str | None) -> dict[str, str] | None:
@@ -302,30 +319,39 @@ def _load_cached_skill_listing_paths(cached_content: str | None) -> dict[str, st
     return {str(name): str(path) for name, path in loaded_dict.items()}
 
 
-def _get_available_skill_paths_by_name(session: Session) -> dict[str, str]:
+def _get_skill_inventory(session: Session) -> dict[str, SkillMetadata] | None:
     status = session.file_tracker.get(_get_skill_listing_marker_path(session))
     if status is None or not status.is_skill_listing:
-        return {}
-    if status.skill_listing_paths_by_name is not None:
-        return dict(status.skill_listing_paths_by_name)
+        return None
+    paths = status.skill_listing_paths_by_name
+    descriptions = status.skill_listing_descriptions_by_name
+    if paths is not None and descriptions is not None:
+        return {name: (path, descriptions.get(name)) for name, path in paths.items()}
 
-    cached_paths = _load_cached_skill_listing_paths(status.cached_content)
-    if cached_paths is not None:
-        return cached_paths
-    return _restore_available_skill_paths_from_history(session)
+    history = _restore_skill_inventory_from_history(session)
+    if paths is None:
+        paths = _load_cached_skill_listing_paths(status.cached_content)
+    if paths is None:
+        return history
+    inventory: dict[str, SkillMetadata] = {}
+    for name, path in paths.items():
+        historical_path, description = (history or {}).get(name, (path, None))
+        inventory[name] = (path, description if historical_path == path else None)
+    return inventory
 
 
-def _mark_skill_listing_loaded(session: Session, skill_paths_by_name: dict[str, str]) -> None:
+def _mark_skill_listing_loaded(session: Session, inventory: dict[str, tuple[str, str]]) -> None:
     marker_path = _get_skill_listing_marker_path(session)
     existing = session.file_tracker.get(marker_path)
-    serialized_state = json.dumps(skill_paths_by_name, sort_keys=True)
+    serialized_state = json.dumps(inventory, sort_keys=True)
     session.file_tracker[marker_path] = FileStatus(
         mtime=0.0,
         content_sha256=hash_text_sha256(serialized_state),
         is_memory=existing.is_memory if existing else False,
         is_skill=existing.is_skill if existing else False,
         is_skill_listing=True,
-        skill_listing_paths_by_name=dict(skill_paths_by_name),
+        skill_listing_paths_by_name={name: path for name, (path, _) in inventory.items()},
+        skill_listing_descriptions_by_name={name: description for name, (_, description) in inventory.items()},
         skill_attachment_source=existing.skill_attachment_source if existing else None,
         is_directory=existing.is_directory if existing else False,
         read_complete=existing.read_complete if existing else False,
@@ -437,35 +463,57 @@ async def available_skills_attachment_for(
     *,
     get_available_skills_for_session_fn: Callable[[Session], list[Skill]],
 ) -> message.DeveloperMessage | None:
-    """Attach the available-skill listing and re-announce static skills when metadata changes."""
+    """Attach the static skill inventory or announce changes to it."""
 
     skills = _sort_skills_for_listing(get_available_skills_for_session_fn(session))
-    if not skills:
+    previous = _get_skill_inventory(session)
+    if not skills and previous is None:
         return None
 
-    previous_skill_paths = _get_available_skill_paths_by_name(session)
-    current_skill_paths = {skill.name: str(skill.skill_path) for skill in skills}
-    updated_skills = [
-        skill for skill in skills if previous_skill_paths.get(skill.name) != current_skill_paths[skill.name]
-    ]
-    if not updated_skills:
-        return None
+    current = {skill.name: (str(skill.skill_path), skill.description.replace("\n", " ").strip()) for skill in skills}
+    marker = session.file_tracker.get(_get_skill_listing_marker_path(session))
+    if current != previous or marker is None or marker.skill_listing_descriptions_by_name is None:
+        _mark_skill_listing_loaded(session, current)
 
-    _mark_skill_listing_loaded(session, current_skill_paths)
-    content = (
-        _fmt_available_skills_added(_build_skills_xml(updated_skills))
-        if previous_skill_paths
-        else format_available_skills_str(skills)
-    )
+    removed: list[str] = []
+    if previous is None:
+        content = format_available_skills_str(skills)
+        names = [skill.name for skill in skills]
+    else:
+        added: list[str] = []
+        updated: list[str] = []
+        changed_skills: list[Skill] = []
+        for skill in skills:
+            before = previous.get(skill.name)
+            path, description = current[skill.name]
+            if before is None:
+                added.append(skill.name)
+            elif before[0] != path or (before[1] is not None and before[1] != description):
+                updated.append(skill.name)
+            else:
+                continue
+            changed_skills.append(skill)
+        removed = sorted(previous.keys() - current.keys())
+        names = [skill.name for skill in changed_skills] + removed
+        if not names:
+            return None
+
+        sections: list[str] = []
+        if changed_skills:
+            sections.append(_fmt_available_skills_added(_build_skills_xml(changed_skills)))
+        if added:
+            sections.append(f"Added skills: {', '.join(added)}.")
+        if updated:
+            sections.append(f"Updated skills: {', '.join(updated)}.")
+        if removed:
+            sections.append(f"Removed skills: {', '.join(removed)}. Remove these entries from the available skills.")
+        content = "\n\n".join(sections)
+
     return message.DeveloperMessage(
         parts=message.text_parts_from_str(f"<system-reminder>{content}\n</system-reminder>"),
         attachment_position="prepend",
         ui_extra=DeveloperUIExtra(
-            items=[
-                SkillListingUIItem(
-                    names=[skill.name for skill in updated_skills], incremental=bool(previous_skill_paths)
-                )
-            ]
+            items=[SkillListingUIItem(names=names, incremental=previous is not None, removed_names=removed)]
         ),
     )
 

@@ -8,10 +8,11 @@ import anthropic
 import httpx2
 from anthropic import APIError
 from anthropic.types.beta import (
-    BetaCacheControlEphemeralParam,
+    BetaMessageDeltaUsage,
     BetaTextBlockParam,
     BetaThinkingConfigAdaptiveParam,
     BetaThinkingConfigEnabledParam,
+    BetaUsage,
 )
 from anthropic.types.beta.beta_input_json_delta import BetaInputJSONDelta
 from anthropic.types.beta.beta_raw_content_block_delta_event import BetaRawContentBlockDeltaEvent
@@ -34,7 +35,15 @@ from klaude_code.const import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TEMPERATURE,
 )
-from klaude_code.llm.anthropic.input import convert_history_to_input, convert_system_to_input, convert_tool_schema
+from klaude_code.llm.anthropic.input import (
+    AnthropicRequestTooLargeError,
+    convert_history_to_input,
+    convert_system_to_input,
+    convert_tool_schema,
+    enforce_request_byte_limit,
+    ephemeral_cache_control,
+    request_image_hashes,
+)
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.http import create_httpx2_async_http_client, create_httpx2_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
@@ -68,6 +77,8 @@ _ANTHROPIC_STOP_REASON_OVERRIDES: dict[str, StopReason] = {
 
 _ANTHROPIC_USER_AGENT = "klaude-code/2"
 _THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18"
+# Leave room past the wire limit for at least one additional inline image.
+_INLINE_IMAGE_HYDRATION_BUDGET_BYTES = 32 * 1024 * 1024
 
 # Event types this parser consumes. Anthropic-compatible gateways may add custom
 # frames (e.g. `gateway_cost`); newer SDKs pass those through and construct them as
@@ -111,6 +122,20 @@ class AnthropicStreamStateManager:
         self.input_token: int = 0
         self.cached_token: int = 0
         self.cache_write_token: int = 0
+        self.cache_write_1h_token: int = 0
+
+    def update_cache_write_usage(self, usage: BetaUsage | BetaMessageDeltaUsage) -> None:
+        reported_total = getattr(usage, "cache_creation_input_tokens", None)
+        split = getattr(usage, "cache_creation", None)
+        if split is not None:
+            # Message deltas may carry the breakdown as an untyped SDK extra.
+            split_fields = split if isinstance(split, dict) else split.model_dump()
+            one_hour = max(0, split_fields.get("ephemeral_1h_input_tokens") or 0)
+            five_minute = max(0, split_fields.get("ephemeral_5m_input_tokens") or 0)
+            self.cache_write_1h_token = one_hour
+            self.cache_write_token = max(0, reported_total) if reported_total is not None else one_hour + five_minute
+        elif reported_total:
+            self.cache_write_token = max(0, reported_total)
 
     def append_thinking_text(self, text: str) -> None:
         """Append thinking text, merging with the previous ThinkingTextPart when possible."""
@@ -212,19 +237,21 @@ def build_payload(
 ) -> MessageCreateParamsStreaming:
     """Build Anthropic API request parameters."""
     cache_ttl: Literal["5m", "1h"] = "1h" if param.cache_retention == "long" else "5m"
-    messages = convert_history_to_input(param.input, param.model_id, cache_ttl=cache_ttl)
+    messages = convert_history_to_input(
+        param.input,
+        param.model_id,
+        cache_ttl=cache_ttl,
+        inline_payload_budget_bytes=_INLINE_IMAGE_HYDRATION_BUDGET_BYTES,
+    )
     tools = convert_tool_schema(param.tools, str(param.model_id))
     system_messages = [msg for msg in param.input if isinstance(msg, message.SystemMessage)]
     system = convert_system_to_input(param.system, system_messages, cache_ttl=cache_ttl)
 
     # Add identity block at the beginning of the system prompt
-    identity_cache_control: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
-    if cache_ttl == "1h":
-        identity_cache_control["ttl"] = "1h"
     identity_block: BetaTextBlockParam = {
         "type": "text",
         "text": CLAUDE_CODE_IDENTITY,
-        "cache_control": identity_cache_control,
+        "cache_control": ephemeral_cache_control(cache_ttl),
     }
     system = [identity_block, *system]
 
@@ -297,6 +324,20 @@ def build_payload(
     if betas:
         payload["betas"] = betas
 
+    # The SDK sends betas as a header and merges extra_body into the JSON body.
+    body: dict[str, object] = {key: value for key, value in payload.items() if key not in ("betas", "extra_body")}
+    body.update(cast(dict[str, Any], payload).get("extra_body", {}))
+    if enforce_request_byte_limit(body, messages):
+        # With 20 or fewer images, keep the single-image variants stable.
+        messages = convert_history_to_input(
+            param.input,
+            param.model_id,
+            cache_ttl=cache_ttl,
+            inline_payload_budget_bytes=_INLINE_IMAGE_HYDRATION_BUDGET_BYTES,
+            single_image_dimensions=True,
+        )
+        payload["messages"] = body["messages"] = messages
+        enforce_request_byte_limit(body, messages, single_image_dimensions=True)
     return payload
 
 
@@ -326,7 +367,7 @@ async def parse_anthropic_stream(
                 start_usage = getattr(start_message, "usage", None)
                 if start_usage is not None:
                     state.cached_token = start_usage.cache_read_input_tokens or 0
-                    state.cache_write_token = start_usage.cache_creation_input_tokens or 0
+                    state.update_cache_write_usage(start_usage)
                     state.input_token = start_usage.input_tokens or 0
             case BetaRawContentBlockDeltaEvent() as event:
                 match event.delta:
@@ -387,9 +428,7 @@ async def parse_anthropic_stream(
                 delta_cached = getattr(event.usage, "cache_read_input_tokens", None)
                 if delta_cached:
                     state.cached_token = delta_cached
-                delta_cache_write = getattr(event.usage, "cache_creation_input_tokens", None)
-                if delta_cache_write:
-                    state.cache_write_token = delta_cache_write
+                state.update_cache_write_usage(event.usage)
                 total_input = state.input_token + state.cached_token + state.cache_write_token
                 metadata_tracker.set_usage(
                     Usage(
@@ -397,6 +436,7 @@ async def parse_anthropic_stream(
                         output_tokens=event.usage.output_tokens,
                         cached_tokens=state.cached_token,
                         cache_write_tokens=state.cache_write_token,
+                        cache_write_1h_tokens=min(state.cache_write_1h_token, state.cache_write_token),
                         context_size=total_input + event.usage.output_tokens,
                         context_limit=param.context_limit,
                         max_tokens=param.max_tokens,
@@ -509,11 +549,14 @@ class AnthropicClient(LLMClientABC):
 
         # Payload building re-reads and base64-encodes every history image;
         # keep that CPU/disk work off the event loop.
-        payload = await asyncio.to_thread(
-            build_payload,
-            param,
-            allow_thinking_display_updates=supports_thinking_display_updates(self.get_llm_config().base_url),
-        )
+        try:
+            payload = await asyncio.to_thread(
+                build_payload,
+                param,
+                allow_thinking_display_updates=supports_thinking_display_updates(self.get_llm_config().base_url),
+            )
+        except AnthropicRequestTooLargeError as e:
+            return error_llm_stream(metadata_tracker, error=str(e))
 
         log_debug(
             lambda: debug_json(payload),
@@ -529,7 +572,9 @@ class AnthropicClient(LLMClientABC):
                 **payload,
                 extra_headers=extra_headers,
             )
-            return AnthropicLLMStream(stream, param=param, metadata_tracker=metadata_tracker)
+            llm_stream = AnthropicLLMStream(stream, param=param, metadata_tracker=metadata_tracker)
+            llm_stream.request_image_hashes = request_image_hashes(payload["messages"])
+            return llm_stream
         except (APIError, httpx2.HTTPError) as e:
             error_message = f"{e.__class__.__name__} {e!s}"
             return error_llm_stream(metadata_tracker, error=error_message)

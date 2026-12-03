@@ -52,6 +52,7 @@ class SkillListingUIItem(BaseModel):
     type: Literal["skill_listing"] = "skill_listing"
     names: list[str]
     incremental: bool = False
+    removed_names: list[str] = Field(default_factory=list)
 
 
 class AtFileImagesUIItem(BaseModel):

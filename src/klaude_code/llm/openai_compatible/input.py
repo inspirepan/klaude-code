@@ -16,6 +16,7 @@ from klaude_code.llm.input_common import (
     build_tool_message_for_chat_completions,
     collect_text_content,
 )
+from klaude_code.llm.json_stable import canonicalize_json
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 
@@ -99,7 +100,7 @@ def convert_tool_schema(
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters,
+                    "parameters": canonicalize_json(tool.parameters),
                 },
             },
         )

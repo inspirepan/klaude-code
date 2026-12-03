@@ -37,7 +37,7 @@ from .memory import Memory, discover_memory_files_near_paths, format_memory_cont
 from .skills import build_dynamic_skill_listing_attachment
 from .state import (
     build_attachment_tool_context,
-    compute_file_content_sha256,
+    check_tracked_file_content,
     is_memory_loaded,
     is_tracked_file_unchanged,
     mark_directory_accessed,
@@ -118,10 +118,14 @@ async def _load_at_file(
     tool_context = build_attachment_tool_context(session)
 
     if path.exists() and path.is_file():
+        status = session.file_tracker.get(path_str)
         if (
             not should_refresh_user_input_attachments()
-            and is_tracked_file_unchanged(session, path_str)
             and ref.line_start is None
+            and status is not None
+            and status.mtime_ns is not None
+            and status.read_complete
+            and is_tracked_file_unchanged(session, path_str)
         ):
             at_ops.append(AtFileOp(operation="Read", path=path_str))
             formatted_blocks.append(_fmt_file_already_in_context(path_str, tools.READ))
@@ -132,10 +136,8 @@ async def _load_at_file(
         if ref.line_end is not None and ref.line_start is not None:
             limit = ref.line_end - ref.line_start + 1
         args = ReadTool.ReadArguments(file_path=path_str, offset=offset, limit=limit)
-        status = session.file_tracker.get(path_str)
         if should_refresh_user_input_attachments() and status is not None:
-            # ReadTool has its own unchanged-file shortcut.
-            status.read_complete = False
+            status.invalidate_read_complete()
         tool_result = await ReadTool.call_with_args(args, tool_context)
         images = [part for part in tool_result.parts if isinstance(part, (message.ImageURLPart, message.ImageFilePart))]
 
@@ -316,34 +318,32 @@ async def file_changed_externally_attachment(session: Session) -> message.Develo
     changed_files: list[tuple[str, str]] = []
     collected_images: list[message.ImageURLPart] = []
     for path, status in list(session.file_tracker.items()):
-        if status.is_directory:
+        if status.is_directory or status.is_skill_listing:
             continue
         try:
-            current_mtime = Path(path).stat().st_mtime
-            if status.content_sha256 is not None:
-                current_sha256 = compute_file_content_sha256(path)
-                changed = current_sha256 is not None and current_sha256 != status.content_sha256
-            else:
-                changed = current_mtime != status.mtime
-            if not changed:
+            if check_tracked_file_content(path, status) is not False:
                 continue
 
             old_content = status.cached_content
             tool_result = await ReadTool.call_with_args(
                 ReadTool.ReadArguments(file_path=path), build_attachment_tool_context(session)
             )
-            if tool_result.status != "success" or old_content is None:
+            if tool_result.status != "success":
                 continue
 
-            images = [part for part in tool_result.parts if isinstance(part, message.ImageURLPart)]
             new_status = session.file_tracker.get(path)
-            if new_status is None or new_status.cached_content is None:
+            if new_status is None:
+                continue
+            # A diff snapshot may contain truncated lines. A later Read must still show the file.
+            new_status.invalidate_read_complete()
+            if old_content is None or new_status.cached_content is None:
                 continue
 
             snippet = _compute_diff_snippet(old_content, new_status.cached_content, path)
             if not snippet:
                 continue
             changed_files.append((path, snippet))
+            images = [part for part in tool_result.parts if isinstance(part, message.ImageURLPart)]
             if images:
                 collected_images.extend(images)
         except (FileNotFoundError, IsADirectoryError, OSError, PermissionError, UnicodeDecodeError):

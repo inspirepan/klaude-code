@@ -3,13 +3,43 @@
 
 from typing import TYPE_CHECKING
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from klaude_code.protocol.models import Usage
+from klaude_code.protocol.models.task_metadata import TaskMetadata
 
 if TYPE_CHECKING:
     from klaude_code.protocol import llm_param
+
+
+@pytest.mark.parametrize(("explicit_rate", "expected_write_price"), [(None, 0.0016), (7.0, 0.0018), (0.0, 0.0004)])
+def test_cache_write_cost_uses_ttl_breakdown(explicit_rate: float | None, expected_write_price: float) -> None:
+    from klaude_code.llm.usage import calculate_cost
+    from klaude_code.protocol.llm_param import Cost
+
+    usage = Usage(input_tokens=1100, cached_tokens=350, cache_write_tokens=400, cache_write_1h_tokens=200)
+    calculate_cost(usage, Cost(input=3, cache_read=0.3, cache_write=2, cache_write_1h=explicit_rate))
+
+    assert usage.input_cost == pytest.approx(0.00105)
+    assert usage.cache_read_cost == pytest.approx(0.000105)
+    assert usage.cache_write_cost == pytest.approx(expected_write_price)
+
+
+def test_legacy_usage_defaults_to_existing_cache_write_rate_and_aggregates_with_new_usage() -> None:
+    from klaude_code.llm.usage import calculate_cost
+    from klaude_code.protocol.llm_param import Cost
+
+    legacy = Usage.model_validate_json('{"input_tokens":100,"cache_write_tokens":50}')
+    assert legacy.cache_write_1h_tokens == 0
+    calculate_cost(legacy, Cost(input=3, cache_write=4))
+    assert legacy.cache_write_cost == pytest.approx(0.0002)
+
+    TaskMetadata.merge_usage(legacy, Usage(cache_write_tokens=40, cache_write_1h_tokens=30))
+    assert legacy.cache_write_tokens == 90
+    assert legacy.cache_write_1h_tokens == 30
+
 
 # ============================================================================
 # Strategy generators

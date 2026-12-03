@@ -1,3 +1,4 @@
+import json
 import tempfile
 from base64 import b64decode, b64encode
 from io import BytesIO
@@ -15,6 +16,7 @@ from klaude_code.llm import image as image_module
 from klaude_code.llm import input_common as input_common_module
 from klaude_code.llm.anthropic.input import convert_history_to_input as anthropic_history
 from klaude_code.llm.anthropic.input import convert_system_to_input as anthropic_system_input
+from klaude_code.llm.anthropic.input import convert_tool_schema as anthropic_tools
 from klaude_code.llm.google.input import convert_history_to_contents as google_history
 from klaude_code.llm.usage import convert_usage
 from klaude_code.protocol.models import Usage
@@ -22,9 +24,11 @@ from klaude_code.protocol.models import Usage
 if TYPE_CHECKING:
     from klaude_code.protocol import message
 from klaude_code.llm.openai_compatible.input import convert_history_to_input as openai_history
+from klaude_code.llm.openai_compatible.input import convert_tool_schema as openai_tools
 from klaude_code.llm.openai_responses.input import convert_history_to_input as responses_history
+from klaude_code.llm.openai_responses.input import convert_tool_schema as responses_tools
 from klaude_code.llm.openrouter.input import convert_history_to_input as openrouter_history
-from klaude_code.protocol import message
+from klaude_code.protocol import llm_param, message
 
 SAMPLE_IMAGE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII="
 SAMPLE_DATA_URL = f"data:image/png;base64,{SAMPLE_IMAGE_BASE64}"
@@ -656,6 +660,63 @@ def test_developer_message_with_prepend_marker_prepends_user_content_across_prov
     responses_user_content = _ensure_list(responses_user_item["content"])
     assert _ensure_dict(responses_user_content[0])["text"] == "MEMORY\n"
     assert _ensure_dict(responses_user_content[1])["text"] == "USER"
+
+
+def test_developer_message_after_assistant_preserves_prior_user_prefix() -> None:
+    first = message.UserMessage(parts=[message.TextPart(text="first")])
+    assistant = message.AssistantMessage(parts=[message.TextPart(text="reply")])
+    developer = message.DeveloperMessage(
+        parts=[message.TextPart(text="later"), _make_image_part()],
+        attachment_position="prepend",
+    )
+
+    for convert in (
+        lambda history: anthropic_history(history, model_name=None),
+        lambda history: openai_history(history, system=None, model_name=None),
+        lambda history: responses_history(history, model_name=None),
+    ):
+        before = convert([first, assistant])
+        after = convert([first, assistant, developer])
+        if "cache_control" in json.dumps(before[1]):
+            _ensure_list(_ensure_dict(before[1])["content"])[0].pop("cache_control")
+        assert after[:2] == before
+        assert _ensure_dict(after[2])["role"] == "user"
+        assert "later" in json.dumps(after[2])
+        assert SAMPLE_IMAGE_BASE64 in json.dumps(after[2])
+
+
+def test_developer_message_before_tool_results_keeps_tool_calls_and_results_together() -> None:
+    history: list[message.Message] = [
+        message.UserMessage(parts=[message.TextPart(text="first")]),
+        message.AssistantMessage(parts=[message.ToolCallPart(call_id="call_1", tool_name="Read", arguments_json="{}")]),
+        message.DeveloperMessage(parts=[message.TextPart(text="later")]),
+        message.ToolResultMessage(call_id="call_1", status="success", output_text="result"),
+    ]
+
+    messages = openai_history(history, system=None, model_name=None)
+    assert [item["role"] for item in messages] == ["user", "assistant", "tool"]
+    assert "later" not in str(messages[0]["content"])
+    assert messages[2]["content"] == "result\nlater\n"
+
+
+def test_tool_schema_parameters_have_stable_object_keys_and_preserve_array_order() -> None:
+    params = {"type": "object", "required": ["z", "a"], "properties": {"z": {"type": "string", "enum": ["z", "a"]}}}
+    tools = [
+        llm_param.ToolSchema(name=name, type="function", description="description", parameters=parameters)
+        for name, parameters in [("z", params), ("a", dict(reversed(list(params.items()))))]
+    ]
+    for converted, key, wrapped in (
+        (anthropic_tools(tools, model_name=None), "input_schema", False),
+        (openai_tools(tools), "parameters", True),
+        (responses_tools(tools), "parameters", False),
+    ):
+        entries = [_ensure_dict(tool["function"] if wrapped else tool) for tool in converted]  # ty: ignore[invalid-key]
+        assert [entry["name"] for entry in entries] == ["z", "a"]
+        first, second = [_ensure_dict(entry[key]) for entry in entries]
+        assert json.dumps(first) == json.dumps(second)
+        assert list(first) == ["properties", "required", "type"]
+        assert list(first["properties"]["z"]) == ["enum", "type"]
+        assert first["required"] == first["properties"]["z"]["enum"] == ["z", "a"]
 
 
 def test_developer_message_with_prepend_marker_prepends_tool_output_across_providers():

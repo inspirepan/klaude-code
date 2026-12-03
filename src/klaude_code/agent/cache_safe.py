@@ -77,18 +77,25 @@ def build_cache_safe_messages(
 def is_cache_sharable(main_profile: AgentProfile, secondary_client: LLMClientABC) -> bool:
     """Return True when ``secondary_client``'s request will hit ``main_profile``'s prompt cache.
 
-    Compares the cache-key components that can diverge between a main-loop request
-    and a forked request: model_id, provider_name, and thinking config. The
-    remaining components (system prompt, tools, message prefix) are enforced by
-    the fork call site reusing ``main_profile`` and the session's LLM history.
+    The fork call site supplies the same system prompt, tools, and message prefix.
     """
     main_cfg = main_profile.llm_client.get_llm_config()
     other_cfg = secondary_client.get_llm_config()
-    if main_cfg.model_id != other_cfg.model_id:
-        return False
-    if main_cfg.provider_name != other_cfg.provider_name:
-        return False
-    return main_cfg.thinking == other_cfg.thinking
+    cache_fields = (
+        "model_id",
+        "provider_name",
+        "protocol",
+        "base_url",
+        "provider_routing",
+        "thinking",
+        "effort",
+        "verbosity",
+        "fast_mode",
+        "supports_vision",
+    )
+    return all(getattr(main_cfg, field, None) == getattr(other_cfg, field, None) for field in cache_fields) and (
+        getattr(main_cfg, "cache_retention", None) or "short"
+    ) == (getattr(other_cfg, "cache_retention", None) or "short")
 
 
 def build_fork_cache_event(

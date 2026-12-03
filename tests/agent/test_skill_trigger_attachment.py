@@ -289,7 +289,7 @@ def test_available_skills_attachment_injects_listing_once_per_compaction_window(
     assert "<available_skills>" in message.join_text_parts(second_attachment.parts)
 
 
-def test_available_skills_attachment_hot_reloads_only_new_skills(
+def test_available_skills_attachment_hot_reloads_only_changed_skills(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skills = [_make_skill("commit", root=tmp_path, location="user", description="initial commit skill")]
@@ -304,7 +304,12 @@ def test_available_skills_attachment_hot_reloads_only_new_skills(
     assert 'name="commit"' in first_text
 
     skills[0] = _make_skill("commit", root=tmp_path, location="user", description="updated commit skill")
-    assert _arun(skill_attachments.available_skills_attachment(session)) is None
+    update = _arun(skill_attachments.available_skills_attachment(session))
+    assert update is not None
+    update_text = message.join_text_parts(update.parts)
+    assert "Updated skills: commit." in update_text
+    assert 'name="commit"' in update_text
+    assert "updated commit skill" in update_text
 
     skills.append(_make_skill("publish", root=tmp_path, location="user", description="publish skill"))
 
@@ -319,6 +324,28 @@ def test_available_skills_attachment_hot_reloads_only_new_skills(
     assert 'name="commit"' not in second_text
 
     assert _arun(skill_attachments.available_skills_attachment(session)) is None
+
+
+def test_available_skills_attachment_removes_entries_including_last_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills = [_make_skill(name, root=tmp_path, location="user") for name in ["commit", "publish"]]
+    monkeypatch.setattr(skill_attachments, "get_available_skills_for_session", lambda _session: list(skills))
+    session = Session(work_dir=tmp_path)
+    assert _arun(skill_attachments.available_skills_attachment(session)) is not None
+
+    marker_path = str(tmp_path / skill_attachments.SKILL_LISTING_MARKER_NAME)
+    for removed in ["commit", "publish"]:
+        skills.pop(0)
+        update = _arun(skill_attachments.available_skills_attachment(session))
+        assert update is not None
+        assert update.ui_extra is not None
+        assert SkillListingUIItem(names=[removed], incremental=True, removed_names=[removed]) in update.ui_extra.items
+        assert f"Removed skills: {removed}." in message.join_text_parts(update.parts)
+        marker = session.file_tracker[marker_path]
+        assert marker.skill_listing_paths_by_name == {skill.name: str(skill.skill_path) for skill in skills}
+        assert marker.skill_listing_descriptions_by_name == {skill.name: skill.description for skill in skills}
+        assert _arun(skill_attachments.available_skills_attachment(session)) is None
 
 
 def test_available_skills_attachment_reannounces_skill_when_path_changes(
@@ -368,7 +395,12 @@ def test_available_skills_attachment_resume_keeps_listing_state(
     assert resumed.file_tracker[marker_path].skill_listing_paths_by_name == {
         "commit": str((tmp_path / "commit" / "SKILL.md").resolve())
     }
+    assert resumed.file_tracker[marker_path].skill_listing_descriptions_by_name == {"commit": "initial commit skill"}
     assert _arun(skill_attachments.available_skills_attachment(resumed)) is None
+    skills[0] = _make_skill("commit", root=tmp_path, location="user", description="updated while away")
+    update = _arun(skill_attachments.available_skills_attachment(resumed))
+    assert update is not None
+    assert "updated while away" in message.join_text_parts(update.parts)
 
 
 def test_available_skills_attachment_restores_state_from_history_for_legacy_session(
@@ -827,3 +859,30 @@ def test_candidate_skill_dir_discovery_uses_cache(tmp_path: Path) -> None:
     second = get_candidate_skill_dirs_for_anchor.cache_info()
 
     assert second.hits == first.hits + 1
+
+
+@pytest.mark.parametrize("remove_all", [False, True])
+def test_available_skills_attachment_replays_removals_from_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remove_all: bool
+) -> None:
+    skills = [_make_skill("remove-me", root=tmp_path, location="user")]
+    if not remove_all:
+        skills.append(_make_skill("keep-me", root=tmp_path, location="user"))
+    monkeypatch.setattr(skill_attachments, "get_available_skills_for_session", lambda _session: list(skills))
+    session = Session(work_dir=tmp_path)
+    initial = _arun(skill_attachments.available_skills_attachment(session))
+    assert initial is not None
+    removed = skills.pop(0)
+    delta = _arun(skill_attachments.available_skills_attachment(session))
+    assert delta is not None
+    for attachment in (initial, delta):
+        session.conversation_history.append(message.DeveloperMessage.model_validate_json(attachment.model_dump_json()))
+
+    marker_path = str(tmp_path / skill_attachments.SKILL_LISTING_MARKER_NAME)
+    session.file_tracker[marker_path] = FileStatus(mtime=0.0, is_skill_listing=True)
+
+    assert _arun(skill_attachments.available_skills_attachment(session)) is None
+    skills.append(removed)
+    update = _arun(skill_attachments.available_skills_attachment(session))
+    assert update is not None
+    assert "Added skills: remove-me." in message.join_text_parts(update.parts)

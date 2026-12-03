@@ -1,5 +1,6 @@
 """Common utilities for converting message history to LLM input formats."""
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,12 @@ from klaude_code.protocol import message
 
 ImagePart = message.ImageURLPart | message.ImageFilePart
 INLINE_IMAGE_PAYLOAD_BUDGET_BYTES = 8 * 1024 * 1024
+_REQUEST_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def request_json_size_bytes(body: object) -> int:
+    """Measure the compact UTF-8 JSON body without allocating a copy of the whole request."""
+    return sum(len(chunk.encode("utf-8")) for chunk in _REQUEST_JSON_ENCODER.iterencode(body))
 
 
 def _empty_image_parts() -> list[ImagePart]:
@@ -179,6 +186,7 @@ def _kept_image_occurrences(
     occurrences: list[_ImageOccurrence],
     *,
     max_dimension: int,
+    inline_payload_budget_bytes: int,
 ) -> set[tuple[int, str, int]]:
     kept: set[tuple[int, str, int]] = set()
     inline_bytes = 0
@@ -203,7 +211,7 @@ def _kept_image_occurrences(
         if inline_cutoff_reached:
             continue
         size = len(occurrence.request_url.encode("utf-8"))
-        if inline_bytes + size <= INLINE_IMAGE_PAYLOAD_BUDGET_BYTES:
+        if inline_bytes + size <= inline_payload_budget_bytes:
             inline_bytes += size
             kept.add(key)
         else:
@@ -215,6 +223,7 @@ def apply_inline_image_budget(
     attached: list[tuple[message.Message, DeveloperAttachment]],
     *,
     max_dimension: int,
+    inline_payload_budget_bytes: int | None = None,
 ) -> list[tuple[message.Message, DeveloperAttachment]]:
     if count_images(attached) == 0:
         return attached
@@ -223,7 +232,13 @@ def apply_inline_image_budget(
     occurrence_by_key = {
         (occurrence.tuple_index, occurrence.source, occurrence.part_index): occurrence for occurrence in occurrences
     }
-    kept = _kept_image_occurrences(occurrences, max_dimension=max_dimension)
+    kept = _kept_image_occurrences(
+        occurrences,
+        max_dimension=max_dimension,
+        inline_payload_budget_bytes=(
+            INLINE_IMAGE_PAYLOAD_BUDGET_BYTES if inline_payload_budget_bytes is None else inline_payload_budget_bytes
+        ),
+    )
 
     result: list[tuple[message.Message, DeveloperAttachment]] = []
     for tuple_index, (msg, attachment) in enumerate(attached):
@@ -302,23 +317,42 @@ def _extract_developer_content(msg: message.DeveloperMessage) -> tuple[str, list
 def attach_developer_messages(
     messages: Iterable[message.Message],
 ) -> list[tuple[message.Message, DeveloperAttachment]]:
-    """Attach developer messages to the most recent user/tool message.
-
-    Developer messages are removed from the output list and their text/images are
-    attached to the previous user/tool message as out-of-band content for provider input.
-    """
+    """Attach developer content to user/tool messages within the current turn."""
     message_list = list(messages)
     attachments = [DeveloperAttachment() for _ in message_list]
     last_user_tool_idx: int | None = None
+    after_assistant = False
 
     for idx, msg in enumerate(message_list):
+        if isinstance(msg, message.AssistantMessage):
+            last_user_tool_idx = None
+            after_assistant = True
+            continue
         if isinstance(msg, (message.UserMessage, message.ToolResultMessage)):
             last_user_tool_idx = idx
             continue
         if isinstance(msg, message.DeveloperMessage):
-            if last_user_tool_idx is None:
-                continue
             dev_text, dev_images = _extract_developer_content(msg)
+            if not dev_text and not dev_images:
+                continue
+            if last_user_tool_idx is None:
+                if not after_assistant:
+                    continue
+                next_index = next(
+                    (
+                        index
+                        for index in range(idx + 1, len(message_list))
+                        if not isinstance(message_list[index], message.DeveloperMessage)
+                    ),
+                    None,
+                )
+                if next_index is None or not isinstance(message_list[next_index], message.ToolResultMessage):
+                    # Keep new content beyond the previous turn's cache boundary.
+                    message_list[idx] = message.UserMessage(parts=msg.parts)
+                    last_user_tool_idx = idx
+                    continue
+                # Tool results must immediately follow the assistant tool calls.
+                last_user_tool_idx = next_index
             attachment = attachments[last_user_tool_idx]
             if msg.attachment_position == "prepend":
                 attachment.prefix_text += dev_text

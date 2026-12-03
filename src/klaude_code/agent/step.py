@@ -17,6 +17,7 @@ from klaude_code.tool import ToolABC
 from klaude_code.tool.core.context import ToolContext
 
 if TYPE_CHECKING:
+    from klaude_code.agent.cache_break_detection import CacheTracker
     from klaude_code.agent.task import SessionContext
 
 from klaude_code.llm import LLMClientABC
@@ -66,6 +67,7 @@ class StepExecutionContext:
     sub_agent_state: SubAgentState | None = None
     handoff_manager: HandoffManager | None = None
     prev_step_input_tokens: int = 0
+    cache_tracker: CacheTracker | None = None
 
 
 @dataclass
@@ -309,8 +311,12 @@ class StepExecutor:
             prompt_cache_key=session_ctx.prompt_cache_key,
         )
 
+        if ctx.cache_tracker is not None:
+            ctx.cache_tracker.record_pre_call_state(ctx.system_prompt, ctx.tools, ctx.llm_client.model_name, messages)
         self._llm_stream = await ctx.llm_client.call(call_param)
         try:
+            if ctx.cache_tracker is not None:
+                ctx.cache_tracker.record_request_image_hashes(self._llm_stream.request_image_hashes)
             stream_iter = self._llm_stream.__aiter__()
             while True:
                 try:

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from klaude_code.agent.task import MetadataAccumulator
-from klaude_code.protocol import events, message
+from klaude_code.protocol import events, llm_param, message
 from klaude_code.protocol.models import Usage
 
 from .agent_harness import create_harness
@@ -67,5 +67,41 @@ def test_first_step_restores_cache_baseline_from_previous_task(
         assert len(hit_events) == 1
         assert hit_events[0].prev_step_input_tokens == 10_000
         assert hit_events[0].cache_hit_rate == 0.9
+
+    asyncio.run(_test())
+
+
+def test_task_diagnoses_mutation_of_previous_request_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _test() -> None:
+        harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch)
+
+        def first_response(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
+            user = next(item for item in param.input if isinstance(item, message.UserMessage))
+            user.parts.append(message.TextPart(text="edited between requests"))
+            return [
+                message.AssistantMessage(
+                    parts=[
+                        message.ToolCallPart(call_id="call_1", tool_name="MissingTool", arguments_json="{}"),
+                    ],
+                    stop_reason="tool_use",
+                    usage=Usage(input_tokens=10_000, cached_tokens=9_000, output_tokens=10),
+                )
+            ]
+
+        harness.fake_llm.enqueue_factory(first_response)
+        harness.fake_llm.enqueue(
+            message.AssistantMessage(
+                parts=[message.TextPart(text="done")],
+                stop_reason="stop",
+                usage=Usage(input_tokens=11_000, cached_tokens=1_000, output_tokens=10),
+            )
+        )
+        task_events = await harness.run_task("first")
+
+        assert any(
+            isinstance(event, events.ErrorEvent)
+            and "message prefix changed (first difference at message 1" in event.error_message
+            for event in task_events
+        )
 
     asyncio.run(_test())

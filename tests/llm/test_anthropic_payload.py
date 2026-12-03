@@ -1,4 +1,6 @@
 import asyncio
+from base64 import b64decode, b64encode
+from io import BytesIO
 from typing import Any, cast
 
 import pytest
@@ -6,24 +8,224 @@ from anthropic.types.beta.beta_raw_content_block_start_event import BetaRawConte
 from anthropic.types.beta.beta_raw_content_block_stop_event import BetaRawContentBlockStopEvent
 from anthropic.types.beta.beta_raw_message_delta_event import BetaRawMessageDeltaEvent
 from anthropic.types.beta.beta_raw_message_start_event import BetaRawMessageStartEvent
+from PIL import Image
 
 from klaude_code.const import (
     ANTHROPIC_BETA_CONTEXT_MANAGEMENT,
     ANTHROPIC_BETA_INTERLEAVED_THINKING,
     DEFAULT_TEMPERATURE,
 )
+from klaude_code.llm.anthropic import input as anthropic_input
 from klaude_code.llm.anthropic.client import (
+    AnthropicClient,
     AnthropicStreamStateManager,
     build_payload,
     parse_anthropic_stream,
     supports_thinking_display_updates,
 )
+from klaude_code.llm.input_common import request_json_size_bytes
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import llm_param, message
+from klaude_code.protocol.system_prompt import SYSTEM_PROMPT_DYNAMIC_BOUNDARY
 
 
 def _dummy_history() -> list[message.Message]:
     return [message.UserMessage(parts=[message.TextPart(text="hi")])]
+
+
+def _inline_image(width: int = 1) -> message.ImageURLPart:
+    buf = BytesIO()
+    with Image.new("RGB", (width, 1)) as image:
+        image.save(buf, format="PNG")
+    return message.ImageURLPart(url=f"data:image/png;base64,{b64encode(buf.getvalue()).decode()}", frozen=True)
+
+
+def _wire_messages(payload: object) -> list[dict[str, Any]]:
+    return cast(dict[str, Any], payload)["messages"]
+
+
+def _wire_size(payload: object) -> int:
+    options = cast(dict[str, Any], payload)
+    body = {key: value for key, value in options.items() if key not in {"betas", "extra_body"}}
+    return request_json_size_bytes({**body, **options.get("extra_body", {})})
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_system_blocks_are_emitted_once_with_ordered_cache_controls(split: bool) -> None:
+    system = f"static\n{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\ndynamic" if split else "static"
+    payload = build_payload(
+        llm_param.LLMCallParameter(
+            model_id="claude-sonnet-4-6",
+            system=system,
+            input=[*_dummy_history(), message.SystemMessage(parts=[message.TextPart(text="history")])],
+            cache_retention="long",
+        )
+    )
+
+    blocks = list(cast(Any, payload["system"]))
+    assert [block["text"] for block in blocks[1:]] == (
+        ["static", "dynamic", "history"] if split else ["static", "history"]
+    )
+    assert ["cache_control" in block for block in blocks] == (
+        [True, True, True, False] if split else [True, True, False]
+    )
+    markers = [
+        block["cache_control"]
+        for block in [*blocks, *_wire_messages(payload)[0]["content"]]
+        if "cache_control" in block
+    ]
+    assert markers == [{"type": "ephemeral", "ttl": "1h"}] * (4 if split else 3)
+
+
+def test_conversation_breakpoint_looks_back_to_image_before_empty_text_and_thinking() -> None:
+    payload = build_payload(
+        llm_param.LLMCallParameter(
+            model_id="claude-sonnet-4-6",
+            input=[
+                message.UserMessage(parts=[_inline_image(), message.TextPart(text="")]),
+                message.AssistantMessage(
+                    parts=[
+                        message.ThinkingTextPart(text="thinking"),
+                        message.ThinkingSignaturePart(signature="signature"),
+                    ]
+                ),
+            ],
+        )
+    )
+    user, assistant = _wire_messages(payload)
+    assert user["content"][0]["type"] == "image"
+    assert user["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in user["content"][1]
+    assert assistant["content"][0]["type"] == "thinking"
+    assert "cache_control" not in assistant["content"][0]
+
+
+def test_anthropic_only_resizes_large_image_after_twenty_sent_images() -> None:
+    first_image = _inline_image(width=2500)
+    old_turn = message.UserMessage(parts=[first_image])
+    new_turn = message.UserMessage(parts=[message.ImageURLPart(url="https://example.com/new.png")] * 19)
+    tool_result = message.ToolResultMessage(
+        call_id="call_image", status="success", output_text="image", parts=[_inline_image()]
+    )
+    missing_image = message.UserMessage(parts=[message.ImageURLPart(url="data:image/png;base64,invalid")])
+
+    def first_image_bytes(history: list[message.Message]) -> bytes:
+        payload = build_payload(llm_param.LLMCallParameter(input=history, model_id="claude-sonnet-4-6"))
+        return b64decode(_wire_messages(payload)[0]["content"][0]["source"]["data"])
+
+    assert first_image_bytes([old_turn]) == first_image_bytes([old_turn, new_turn, missing_image])
+    with Image.open(BytesIO(first_image_bytes([old_turn, new_turn, tool_result]))) as resized:
+        assert resized.width == 2000
+
+
+def test_anthropic_image_count_limit_replaces_oldest_images_inside_tool_results() -> None:
+    tool_result = message.ToolResultMessage(
+        call_id="call_image", status="success", output_text="image", parts=[_inline_image()]
+    )
+    recent = message.UserMessage(
+        parts=[message.ImageURLPart(url=f"https://example.com/{index}.png") for index in range(101)]
+    )
+    payload = build_payload(llm_param.LLMCallParameter(input=[tool_result, recent], model_id="claude-sonnet-4-6"))
+
+    tool_msg, user_msg = _wire_messages(payload)
+    assert tool_msg["content"][0]["content"][-1]["type"] == "text"
+    assert user_msg["content"][0]["type"] == "text"
+    kept = user_msg["content"][1:]
+    assert [block["source"]["url"] for block in kept] == [f"https://example.com/{index}.png" for index in range(1, 101)]
+    assert kept[-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_anthropic_request_budget_uses_whole_utf8_body_and_evicts_oldest_inline_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_image_msg = message.UserMessage(parts=[_inline_image()])
+    last_image_msg = message.UserMessage(
+        parts=[_inline_image(), message.ImageURLPart(url="https://example.com/image.png")]
+    )
+    param = llm_param.LLMCallParameter(
+        input=[first_image_msg, last_image_msg],
+        system="大" * 512,
+        tools=_dummy_tools(),
+        model_id="claude-sonnet-4-6",
+    )
+    original_payload = build_payload(param)
+    original_messages = _wire_messages(original_payload)
+    original_size = _wire_size(original_payload)
+    monkeypatch.setattr(anthropic_input, "_REQUEST_BYTE_LIMIT", original_size - 1)
+    monkeypatch.setattr(anthropic_input, "_REQUEST_TRIM_TARGET_BYTES", original_size - 70)
+
+    new_messages = _wire_messages(build_payload(param))
+    assert new_messages[0]["content"][0]["text"] == "[image omitted from request: request size limit]"
+    assert new_messages[1] == original_messages[1]
+
+
+def test_anthropic_request_budget_preserves_cache_marker_when_removing_marked_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    param = llm_param.LLMCallParameter(
+        input=[message.UserMessage(parts=[_inline_image()])],
+        model_id="claude-sonnet-4-6",
+        cache_retention="long",
+    )
+    size = _wire_size(build_payload(param))
+    monkeypatch.setattr(anthropic_input, "_REQUEST_BYTE_LIMIT", size - 1)
+    monkeypatch.setattr(anthropic_input, "_REQUEST_TRIM_TARGET_BYTES", size - 70)
+
+    assert _wire_messages(build_payload(param))[0]["content"] == [
+        {
+            "type": "text",
+            "text": "[image omitted from request: request size limit]",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        }
+    ]
+
+
+def test_anthropic_byte_eviction_preserves_full_size_variants_when_twenty_images_remain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_remote = message.ImageURLPart(url="https://example.com/old.png")
+    wide = _inline_image(width=2500)
+    user = message.UserMessage(
+        parts=[old_remote, _inline_image(), wide, *[message.ImageURLPart(url="https://example.com/new.png")] * 18]
+    )
+    param = llm_param.LLMCallParameter(input=[user], model_id="claude-sonnet-4-6")
+    initial_size = _wire_size(build_payload(param))
+    monkeypatch.setattr(anthropic_input, "_REQUEST_BYTE_LIMIT", initial_size - 1)
+    monkeypatch.setattr(anthropic_input, "_REQUEST_TRIM_TARGET_BYTES", initial_size - 32)
+
+    payload = build_payload(param)
+    blocks = _wire_messages(payload)[0]["content"]
+    assert _wire_size(payload) < initial_size
+    assert blocks[0]["source"]["url"] == old_remote.url
+    assert blocks[1]["type"] == "text"
+    assert blocks[2]["source"]["data"] == wide.url.split(",", 1)[1]
+    assert sum(block["type"] == "image" for block in blocks) == 20
+
+
+def test_anthropic_non_image_payload_over_limit_fails_before_sdk_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = AnthropicClient(
+        llm_param.LLMConfigParameter(
+            protocol=llm_param.LLMClientProtocol.ANTHROPIC, model_id="claude-sonnet-4-6", api_key="test"
+        )
+    )
+
+    def _unexpected_create(**kwargs: object) -> None:
+        pytest.fail(f"Unexpected API request with {list(kwargs)}")
+
+    monkeypatch.setattr(client.client.beta.messages, "create", _unexpected_create)
+    param = llm_param.LLMCallParameter(input=_dummy_history(), system="大" * 7_000_000)
+
+    async def _run() -> list[message.LLMStreamItem]:
+        try:
+            stream = await client.call(param)
+            return [item async for item in stream]
+        finally:
+            await client.client.close()
+
+    items = asyncio.run(_run())
+    assert isinstance(items[0], message.StreamErrorItem)
+    assert "20,000,000 bytes" in items[0].error
+    assert "compact the conversation" in items[0].error
 
 
 def _dummy_tools() -> list[llm_param.ToolSchema]:
@@ -427,7 +629,22 @@ def test_build_payload_adds_empty_deepseek_thinking_for_cross_model_tool_use() -
     assert blocks[2]["type"] == "tool_use"
 
 
-def test_parse_anthropic_stream_reads_stop_reason_from_nested_delta() -> None:
+@pytest.mark.parametrize(
+    ("delta_usage", "expected_input", "expected_writes", "expected_1h_writes"),
+    [
+        ({}, 18, 6, 4),
+        ({"cache_creation_input_tokens": 3}, 15, 3, 3),
+        (
+            {"cache_creation": {"ephemeral_1h_input_tokens": 2, "ephemeral_5m_input_tokens": 8}},
+            22,
+            10,
+            2,
+        ),
+    ],
+)
+def test_parse_anthropic_stream_reads_stop_reason_and_cache_write_breakdown(
+    delta_usage: dict[str, object], expected_input: int, expected_writes: int, expected_1h_writes: int
+) -> None:
     param = llm_param.LLMCallParameter(
         input=_dummy_history(),
         model_id="claude-sonnet-4-6",
@@ -448,8 +665,9 @@ def test_parse_anthropic_stream_reads_stop_reason_from_nested_delta() -> None:
                         "usage": {
                             "input_tokens": 10,
                             "output_tokens": 0,
-                            "cache_read_input_tokens": 0,
-                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 2,
+                            "cache_creation_input_tokens": 6,
+                            "cache_creation": {"ephemeral_1h_input_tokens": 4, "ephemeral_5m_input_tokens": 2},
                         },
                     },
                 }
@@ -458,7 +676,7 @@ def test_parse_anthropic_stream_reads_stop_reason_from_nested_delta() -> None:
                 {
                     "type": "message_delta",
                     "delta": {"stop_reason": "tool_use"},
-                    "usage": {"output_tokens": 5},
+                    "usage": {"output_tokens": 5, **delta_usage},
                 }
             ),
         ]
@@ -479,6 +697,10 @@ def test_parse_anthropic_stream_reads_stop_reason_from_nested_delta() -> None:
 
     assert isinstance(items[-1], message.AssistantMessage)
     assert items[-1].stop_reason == "tool_use"
+    assert items[-1].usage is not None
+    assert items[-1].usage.input_tokens == expected_input
+    assert items[-1].usage.cache_write_tokens == expected_writes
+    assert items[-1].usage.cache_write_1h_tokens == expected_1h_writes
 
 
 def test_parse_anthropic_stream_skips_malformed_start_and_custom_gateway_events() -> None:

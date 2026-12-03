@@ -1,26 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from klaude_code.const import EDIT_MAX_FILE_SIZE
 from klaude_code.protocol import llm_param, message, tools
-from klaude_code.protocol.models import FileStatus
 from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.registry import register
+from klaude_code.tool.file._read_core import _track_file_access
 from klaude_code.tool.file._utils import (
     file_exists,
     find_actual_string,
-    hash_text_sha256,
     is_directory,
+    normalize_newlines,
     preserve_quote_style,
-    read_text_with_encoding,
+    read_editable_text,
     strip_trailing_whitespace,
-    write_text,
 )
 from klaude_code.tool.file.diff_builder import build_structured_diff
 from klaude_code.workspace import resolve_workspace_path
@@ -156,16 +154,17 @@ class EditTool(ToolABC):
 
         # Edit existing file: validate and apply
         try:
-            before, file_encoding = await asyncio.to_thread(read_text_with_encoding, file_path)
+            original = await asyncio.to_thread(read_editable_text, file_path)
         except FileNotFoundError:
             return message.ToolResultMessage(
                 status="error",
                 output_text="File has not been read yet. Read it first before writing to it.",
             )
+        before = original.content
 
         # Re-check external modifications using content hash when available.
         if tracked_status.content_sha256 is not None:
-            current_sha256 = hash_text_sha256(before)
+            current_sha256 = original.format.hash_content(before)
             if current_sha256 != tracked_status.content_sha256:
                 return message.ToolResultMessage(
                     status="error",
@@ -188,16 +187,19 @@ class EditTool(ToolABC):
                 )
 
         # Quote normalization: find actual string in file (handles curly quotes)
-        actual_old_string = find_actual_string(before, args.old_string)
+        old_string = normalize_newlines(args.old_string)
+        actual_old_string = find_actual_string(before, old_string)
         if actual_old_string is None:
-            actual_old_string = args.old_string  # fall through to valid() which will report not-found
+            actual_old_string = old_string  # fall through to valid() which will report not-found
 
         # Strip trailing whitespace from new_string (except for markdown files)
         is_markdown = file_path.lower().endswith((".md", ".mdx"))
-        new_string = args.new_string if is_markdown else strip_trailing_whitespace(args.new_string)
+        new_string = normalize_newlines(args.new_string)
+        if not is_markdown:
+            new_string = strip_trailing_whitespace(new_string)
 
         # Preserve curly quote style when old_string was matched via normalization
-        new_string = preserve_quote_style(args.old_string, actual_old_string, new_string)
+        new_string = preserve_quote_style(old_string, actual_old_string, new_string)
 
         err = cls.valid(
             content=before,
@@ -224,9 +226,8 @@ class EditTool(ToolABC):
                 ),
             )
 
-        # Write back (preserve original encoding)
         try:
-            await asyncio.to_thread(write_text, file_path, after, file_encoding)
+            await asyncio.to_thread(original.format.write, file_path, after)
         except (OSError, UnicodeError) as e:  # pragma: no cover
             return message.ToolResultMessage(status="error", output_text=f"<tool_use_error>{e}</tool_use_error>")
 
@@ -239,21 +240,9 @@ class EditTool(ToolABC):
                 path=file_path,
             )
 
-        # Update tracker with new mtime and content hash
-        with contextlib.suppress(Exception):
-            existing = file_tracker.get(file_path)
-            is_mem = existing.is_memory if existing else False
-            is_skill = existing.is_skill if existing else False
-            is_dir = existing.is_directory if existing else False
-            file_tracker[file_path] = FileStatus(
-                mtime=Path(file_path).stat().st_mtime,
-                content_sha256=hash_text_sha256(after),
-                cached_content=after,
-                is_memory=is_mem,
-                is_skill=is_skill,
-                skill_attachment_source=None,
-                is_directory=is_dir,
-            )
+        _track_file_access(
+            file_tracker, file_path, content_sha256=original.format.hash_content(after), cached_content=after
+        )
 
         # Build output message
         if args.replace_all:

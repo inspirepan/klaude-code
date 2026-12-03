@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 
 from klaude_code.const import (
@@ -21,7 +23,7 @@ from klaude_code.const import (
 )
 from klaude_code.protocol.models import FileStatus
 from klaude_code.tool.core.context import FileTracker, ToolContext
-from klaude_code.tool.file._utils import detect_encoding, file_exists, is_directory
+from klaude_code.tool.file._utils import file_exists, is_directory, open_text
 
 _IMAGE_MIME_TYPES: dict[str, str] = {
     ".png": "image/png",
@@ -51,65 +53,100 @@ class ReadOptions:
 class ReadSegmentResult:
     total_lines: int
     selected_lines: list[tuple[int, str]]
-    selected_chars_count: int
     remaining_selected_beyond_cap: int
     remaining_due_to_char_limit: int
+    next_offset: int | None
     content_sha256: str
+    cached_content: str | None
+    read_complete: bool
+    stat: os.stat_result
 
 
 def _read_segment(options: ReadOptions) -> ReadSegmentResult:
     total_lines = 0
-    selected_lines_count = 0
-    remaining_selected_beyond_cap = 0
-    remaining_due_to_char_limit = 0
     selected_lines: list[tuple[int, str]] = []
+    snapshot_lines: list[str] = []
     selected_chars = 0
-    char_limit_reached = False
+    char_limit_reached = line_truncated = False
     hasher = hashlib.sha256()
+    bounds = [limit for limit in (options.limit, options.global_line_cap) if limit is not None]
+    window = range(min(bounds)) if bounds else count()
 
-    encoding = detect_encoding(options.file_path)
-    with open(options.file_path, encoding=encoding, errors="replace") as f:
-        for line_no, raw_line in enumerate(f, start=1):
-            total_lines = line_no
+    with open_text(options.file_path) as f:
+        stat = os.fstat(f.fileno())
+        for _, raw_line in zip(range(options.offset - 1), f, strict=False):
+            total_lines += 1
             hasher.update(raw_line.encode("utf-8"))
-            within = line_no >= options.offset and (options.limit is None or selected_lines_count < options.limit)
-            if not within:
-                continue
-
-            if char_limit_reached:
-                remaining_due_to_char_limit += 1
-                continue
-
-            selected_lines_count += 1
-            content = raw_line.rstrip("\n")
-            original_len = len(content)
-            if options.char_limit_per_line is not None and original_len > options.char_limit_per_line:
-                truncated_chars = original_len - options.char_limit_per_line
-                content = (
-                    content[: options.char_limit_per_line]
-                    + f" … (more {truncated_chars} characters in this line are truncated)"
-                )
+        for _, raw_line in zip(window, f, strict=False):
+            total_lines += 1
+            hasher.update(raw_line.encode("utf-8"))
+            content = raw_line.removesuffix("\n")
+            if total_lines == 1:
+                content = content.removeprefix("\ufeff")
+            char_limit = options.char_limit_per_line
+            if not selected_lines and options.max_total_chars is not None:
+                # Always make progress, even when one line exceeds the page budget.
+                first_line_limit = max(0, options.max_total_chars - 1)
+                char_limit = first_line_limit if char_limit is None else min(char_limit, first_line_limit)
+            truncated = char_limit is not None and len(content) > char_limit
+            if truncated and char_limit is not None:
+                truncated_chars = len(content) - char_limit
+                content = content[:char_limit] + f" … (more {truncated_chars} characters in this line are truncated)"
             line_chars = len(content) + 1
-            selected_chars += line_chars
-
-            if options.max_total_chars is not None and selected_chars > options.max_total_chars:
+            if (
+                selected_lines
+                and options.max_total_chars is not None
+                and selected_chars + line_chars > options.max_total_chars
+            ):
                 char_limit_reached = True
-                selected_lines.append((line_no, content))
-                continue
+                break
+            selected_lines.append((total_lines, content))
+            selected_chars += line_chars
+            line_truncated |= truncated
+            if options.offset == 1 and options.limit is None:
+                newline = "\n" if raw_line.endswith("\n") else ""
+                snapshot_lines.append(content + newline)
 
-            if options.global_line_cap is None or len(selected_lines) < options.global_line_cap:
-                selected_lines.append((line_no, content))
-            else:
-                remaining_selected_beyond_cap += 1
+        # The trailing content only contributes to the hash and line count.
+        last_chunk_terminated = True
+        while chunk := f.read(64 * 1024):
+            hasher.update(chunk.encode("utf-8"))
+            total_lines += chunk.count("\n")
+            last_chunk_terminated = chunk.endswith("\n")
+        total_lines += not last_chunk_terminated
+
+    next_line = options.offset + len(selected_lines)
+    remaining = max(0, total_lines - next_line + 1)
+    remaining_in_window = remaining if options.limit is None else min(remaining, options.limit - len(selected_lines))
+    covers_file = options.offset == 1 and options.limit is None and not remaining
 
     return ReadSegmentResult(
         total_lines=total_lines,
         selected_lines=selected_lines,
-        selected_chars_count=selected_chars,
-        remaining_selected_beyond_cap=remaining_selected_beyond_cap,
-        remaining_due_to_char_limit=remaining_due_to_char_limit,
+        remaining_selected_beyond_cap=remaining_in_window if not char_limit_reached else 0,
+        remaining_due_to_char_limit=remaining_in_window if char_limit_reached else 0,
+        next_offset=next_line if remaining else None,
         content_sha256=hasher.hexdigest(),
+        cached_content="".join(snapshot_lines) if covers_file else None,
+        read_complete=covers_file and not line_truncated,
+        stat=stat,
     )
+
+
+def hash_file_content_sha256(file_path: str) -> str | None:
+    """Hash text as Read decodes it, and images as raw bytes."""
+    try:
+        if _is_supported_image_file(file_path):
+            with open(file_path, "rb") as f:
+                return hashlib.file_digest(f, "sha256").hexdigest()
+
+        hasher = hashlib.sha256()
+        with open_text(file_path) as f:
+            while chunk := f.read(64 * 1024):
+                hasher.update(chunk.encode("utf-8"))
+        return hasher.hexdigest()
+    except OSError:
+        return None
 
 
 def _track_file_access(
@@ -121,6 +158,7 @@ def _track_file_access(
     is_memory: bool = False,
     is_skill: bool = False,
     read_complete: bool = False,
+    stat: os.stat_result | None = None,
 ) -> None:
     if file_tracker is None or not file_exists(file_path) or is_directory(file_path):
         return
@@ -129,8 +167,12 @@ def _track_file_access(
         is_mem = is_memory or (existing.is_memory if existing else False)
         is_skill_file = is_skill or (existing.is_skill if existing else False)
         is_dir = existing.is_directory if existing else False
+        stat = stat if stat is not None else Path(file_path).stat()
         file_tracker[file_path] = FileStatus(
-            mtime=Path(file_path).stat().st_mtime,
+            mtime=stat.st_mtime,
+            mtime_ns=stat.st_mtime_ns,
+            ctime_ns=stat.st_ctime_ns,
+            size=stat.st_size,
             content_sha256=content_sha256,
             cached_content=cached_content,
             is_memory=is_mem,

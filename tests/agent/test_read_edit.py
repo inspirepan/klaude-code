@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from codecs import BOM_UTF8
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ if SRC_DIR.is_dir() and str(SRC_DIR) not in os.sys.path:  # type: ignore
     os.sys.path.insert(0, str(SRC_DIR))  # type: ignore
 
 from klaude_code.agent.attachments.files import at_file_reader_attachment  # noqa: E402
+from klaude_code.agent.attachments.state import reset_attachment_loaded_flags  # noqa: E402
 from klaude_code.protocol import message  # noqa: E402
 from klaude_code.protocol.models import (  # noqa: E402
     AtFileOp,
@@ -196,7 +198,7 @@ class TestReadTool(BaseTempDirTest):
         p = os.path.abspath("manylines.txt")
         with open(p, "w", encoding="utf-8") as f:
             for _ in range(4000):
-                f.write("x" * 20 + "\n")
+                f.write("x" * 40 + "\n")
         res = arun(ReadTool.call(json.dumps({"file_path": p}), self.tool_context))
         self.assertEqual(res.status, "success")
         output = res.output_text or ""
@@ -324,6 +326,20 @@ class TestAttachments(BaseTempDirTest):
         text = message.join_text_parts(attachment.parts)
         self.assertIn("already in context", text)
         self.assertNotIn("hello", text)
+
+    def test_at_file_reader_attachment_resends_truncated_read(self) -> None:
+        file_path = Path("long-line.txt").resolve()
+        file_path.write_text("visible " + "x" * 3000, encoding="utf-8")
+        first = arun(ReadTool.call(json.dumps({"file_path": str(file_path)}), self.tool_context))
+        self.assertIn("characters in this line are truncated", first.output_text or "")
+        self.session.conversation_history.append(
+            message.UserMessage(parts=message.text_parts_from_str(f"@{file_path}"))
+        )
+
+        attachment = arun(at_file_reader_attachment(self.session))
+
+        assert attachment is not None
+        self.assertIn("1→visible", message.join_text_parts(attachment.parts))
 
     def test_at_file_reader_attachment_returns_lightweight_when_touched_but_hash_unchanged(self):
         file_path = os.path.abspath("touched.txt")
@@ -1250,6 +1266,40 @@ class TestUTF16LESupport(BaseTempDirTest):
             raw = f.read()
         content = raw.decode("utf-16-le")
         self.assertIn("HELLO", content)
+        self.assertEqual(raw, b"\xff\xfe" + "HELLO\n".encode("utf-16-le"))
+
+
+class TestReadContextAndFormat(BaseTempDirTest):
+    def test_edit_preserves_crlf_and_utf8_bom_after_compaction(self) -> None:
+        target = Path("bom.txt").resolve()
+        target.write_bytes(BOM_UTF8 + b"first\r\nsecond\r\nthird")
+        read = json.dumps({"file_path": str(target)})
+        first_read = arun(ReadTool.call(read, self.tool_context))
+        self.assertIn("1→first", first_read.output_text or "")
+        status = self.session.file_tracker[str(target)]
+        sha, mtime = status.content_sha256, status.mtime
+
+        reset_attachment_loaded_flags(self.session.file_tracker)
+        self.assertFalse(status.read_complete)
+        self.assertEqual((status.content_sha256, status.mtime), (sha, mtime))
+        result = arun(
+            EditTool.call(
+                json.dumps({"file_path": str(target), "old_string": "first\r\nsecond", "new_string": "FIRST\nsecond"}),
+                self.tool_context,
+            )
+        )
+        self.assertEqual(result.status, "success")
+        self.assertEqual(target.read_bytes(), BOM_UTF8 + b"FIRST\r\nsecond\r\nthird")
+
+    def test_compaction_allows_reading_same_file_again(self) -> None:
+        target = Path("compacted.txt").resolve()
+        target.write_text("visible before compaction\n", encoding="utf-8")
+        read = json.dumps({"file_path": str(target)})
+        first = arun(ReadTool.call(read, self.tool_context))
+
+        reset_attachment_loaded_flags(self.session.file_tracker)
+
+        self.assertEqual(arun(ReadTool.call(read, self.tool_context)).output_text, first.output_text)
 
 
 if __name__ == "__main__":

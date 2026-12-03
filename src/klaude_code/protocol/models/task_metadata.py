@@ -32,6 +32,7 @@ class TaskMetadata(BaseModel):
         dst.input_tokens += src.input_tokens
         dst.cached_tokens += src.cached_tokens
         dst.cache_write_tokens += src.cache_write_tokens
+        dst.cache_write_1h_tokens += src.cache_write_1h_tokens
         dst.reasoning_tokens += src.reasoning_tokens
         dst.output_tokens += src.output_tokens
 

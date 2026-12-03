@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from os import stat_result
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -103,15 +104,31 @@ class FileStatus(BaseModel):
     """Tracks file state including modification time and content hash."""
 
     mtime: float
+    mtime_ns: int | None = None
+    ctime_ns: int | None = None
+    size: int | None = None
     content_sha256: str | None = None
     cached_content: str | None = Field(default=None, exclude=True)
     is_memory: bool = False
     is_skill: bool = False
     is_skill_listing: bool = False
     skill_listing_paths_by_name: dict[str, str] | None = None
+    skill_listing_descriptions_by_name: dict[str, str] | None = None
     skill_attachment_source: Literal["dynamic", "explicit"] | None = None
     is_directory: bool = False
     read_complete: bool = False
+
+    def matches_stat(self, stat: stat_result) -> bool:
+        return self.mtime_ns == stat.st_mtime_ns and self.ctime_ns == stat.st_ctime_ns and self.size == stat.st_size
+
+    def record_stat(self, stat: stat_result) -> None:
+        self.mtime = stat.st_mtime
+        self.mtime_ns = stat.st_mtime_ns
+        self.ctime_ns = stat.st_ctime_ns
+        self.size = stat.st_size
+
+    def invalidate_read_complete(self) -> None:
+        self.read_complete = False
 
 
 __all__ = [

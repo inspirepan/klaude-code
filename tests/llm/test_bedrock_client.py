@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -241,4 +242,38 @@ def test_bedrock_request_fetches_remote_image_urls(monkeypatch: pytest.MonkeyPat
 
     assert request["messages"][0]["content"] == [
         {"image": {"format": "png", "source": {"bytes": b"png-bytes"}}},
+        {"cachePoint": {"type": "default"}},
     ]
+
+
+@pytest.mark.parametrize("converse", [True, False])
+def test_bedrock_oversized_payload_returns_stream_error(monkeypatch: pytest.MonkeyPatch, converse: bool) -> None:
+    from klaude_code.llm.anthropic import input as anthropic_input
+
+    monkeypatch.setattr(bedrock_client_module, "BEDROCK_USE_CONVERSE_STREAM", converse)
+
+    def skip_transport_initialization(self: BedrockClient, config: llm_param.LLMConfigParameter) -> None:
+        pass
+
+    monkeypatch.setattr(BedrockClient, "_init_converse_client", skip_transport_initialization)
+    monkeypatch.setattr(BedrockClient, "_init_messages_client", skip_transport_initialization)
+    monkeypatch.setattr(anthropic_input, "_REQUEST_BYTE_LIMIT", 1000)
+    if converse:
+
+        def reject_request(param: llm_param.LLMCallParameter, *, region: str | None) -> dict[str, Any]:
+            raise anthropic_input.AnthropicRequestTooLargeError("Request exceeds 1,000 bytes")
+
+        monkeypatch.setattr(bedrock_client_module, "build_bedrock_request", reject_request)
+    client = BedrockClient(
+        llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.BEDROCK, model_id="claude-sonnet-4-6")
+    )
+
+    async def _test() -> None:
+        stream = await client.call(
+            llm_param.LLMCallParameter(input=[message.UserMessage(parts=[message.TextPart(text="x" * 2000)])])
+        )
+        items = [item async for item in stream]
+        assert isinstance(items[0], message.StreamErrorItem)
+        assert "1,000 bytes" in items[0].error
+
+    asyncio.run(_test())

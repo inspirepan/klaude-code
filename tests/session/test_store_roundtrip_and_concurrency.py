@@ -28,9 +28,11 @@ from klaude_code.protocol.models import (
     TaskMetadataItem,
     TodoItem,
 )
+from klaude_code.session.codec import encode_jsonl_line
 from klaude_code.session.session import Session
 from klaude_code.session.store import (
     JsonlSessionStore,
+    UserInputFlushResult,
     build_meta_snapshot,
     count_file_lines,
 )
@@ -401,6 +403,64 @@ def test_flush_receipts_calibrate_new_pending_batches_during_overlapping_waits(
 def _make_store(work_dir: Path) -> JsonlSessionStore:
     # get_store_for_path caches per project key; close_default_store cleans up.
     return get_store_for_path(work_dir)
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_flush_wakes_debug_loop_waiters_and_callbacks(tmp_path: Path, write_fails: bool) -> None:
+    async def _test() -> None:
+        store = _make_store(tmp_path)
+        session_id = "session"
+        if write_fails:
+            store.paths.events_file(session_id).mkdir(parents=True)
+
+        item = message.UserMessage(id="input", parts=message.text_parts_from_str("hello"))
+        loop = asyncio.get_running_loop()
+        callback_loop: asyncio.Future[asyncio.AbstractEventLoop] = loop.create_future()
+
+        def on_flush_done(_future: asyncio.Future[UserInputFlushResult | None]) -> None:
+            callback_loop.set_result(asyncio.get_running_loop())
+
+        try:
+            flush = store.append_and_flush(session_id=session_id, items=[item], meta={}, deduplicate_user_inputs=True)
+            assert flush is not None
+            flush.add_done_callback(on_flush_done)
+
+            async with asyncio.timeout(1):
+                if write_fails:
+                    with pytest.raises(IsADirectoryError):
+                        await asyncio.shield(flush)
+                else:
+                    assert await asyncio.shield(flush) == UserInputFlushResult(
+                        line_count=1, user_lines={"input": 0}, background_task_lines={}
+                    )
+                    assert store.load_history(session_id) == [item]
+                assert await callback_loop is loop
+        finally:
+            await close_default_store()
+
+    asyncio.run(_test(), debug=True)
+
+
+@pytest.mark.parametrize("corrupt_middle", [False, True])
+def test_history_load_isolates_invalid_utf8_lines(tmp_path: Path, corrupt_middle: bool) -> None:
+    store = _make_store(tmp_path)
+    session_id = "session"
+    first = message.UserMessage(id="first", parts=message.text_parts_from_str("你好"))
+    second = message.UserMessage(id="second", parts=message.text_parts_from_str("再见"))
+    path = store.paths.events_file(session_id)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(
+        encode_jsonl_line(first).encode("utf-8")
+        + (b"\xff\n" if corrupt_middle else b"")
+        + encode_jsonl_line(second).encode("utf-8")
+        + b'{"type":"UserMessage","data":"\xe4\xb8'
+    )
+
+    assert store.load_history(session_id) == [first, second]
+    if corrupt_middle:
+        assert store.load_history_lines(session_id) == [(0, first), (1, None), (2, second), (3, None)]
+    else:
+        assert store.load_history_lines(session_id) == [(0, first), (1, second), (2, None)]
 
 
 def _seed_meta(store: JsonlSessionStore, session_id: str, work_dir: Path, **overrides: Any) -> dict[str, Any]:

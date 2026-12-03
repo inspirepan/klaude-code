@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from klaude_code.protocol.models import FileStatus
 from klaude_code.tool.shell.file_tracking import (
     ShellFileTracker,
@@ -60,6 +62,29 @@ class TestResolveInDir:
     def test_absolute_path_ignores_base_dir(self, tmp_path: Path) -> None:
         absolute = str(tmp_path / "elsewhere.txt")
         assert resolve_in_dir("/some/other/dir", absolute) == absolute
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "head -n 1 target.txt",
+        "tail --bytes 1 -- target.txt",
+        "rg -A 1 needle target.txt",
+        "rg -ne needle --glob '*.txt' target.txt",
+        "rg --regexp=needle target.txt",
+    ],
+)
+def test_tracks_explicit_read_operands_in_subdirectory(tmp_path: Path, command: str) -> None:
+    subdir = tmp_path / "sub"
+    target = _write(subdir / "target.txt", "needle\n")
+    _write(subdir / "1")
+    _write(subdir / "needle")
+    entries, tracker = _tracker(tmp_path)
+
+    tracker.update_from_command(f"cd sub && {command}")
+
+    assert list(entries) == [str(target)]
+    assert entries[str(target)].read_complete is False
 
 
 class TestCat:
@@ -248,3 +273,21 @@ class TestUnrecognizedInput:
         tracker.update_from_command("wc -l a.txt")
 
         assert entries == {}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg --files target.txt",
+        "rg --files-with-matches needle target.txt",
+        "rg -il needle target.txt",
+        "rg --files-without-match needle target.txt",
+    ],
+)
+def test_rg_listing_filenames_does_not_track_reads(tmp_path: Path, command: str) -> None:
+    _write(tmp_path / "target.txt", "needle\n")
+    entries, tracker = _tracker(tmp_path)
+
+    tracker.update_from_command(command)
+
+    assert entries == {}
