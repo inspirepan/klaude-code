@@ -19,7 +19,7 @@ Run `klaude models` to see locally available models and role bindings. `klaude m
 | `deepseek` | `anthropic` | `DEEPSEEK_API_KEY` |
 | `moonshot-cn` | `anthropic` | `MOONSHOT_API_KEY` |
 | `moonshot-ai` | `openai` | `MOONSHOT_API_KEY` |
-| `opencode-go` | `openai` | `OPENCODE_API_KEY` |
+| `opencode-go` | `openai` | `OPENCODE_GO_API_KEY`; falls back to `OPENCODE_API_KEY` |
 | `chatgpt` | `chatgpt_oauth` | `klaude login chatgpt` |
 | `openrouter` | `openrouter` | `OPENROUTER_API_KEY` |
 

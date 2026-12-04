@@ -29,11 +29,10 @@ def isolate_local_credentials(request: pytest.FixtureRequest) -> Iterator[None]:
     if not network:
         request.getfixturevalue("isolated_home")
     credential_vars = (
-        *(key.env_var for key in SUPPORTED_API_KEYS),
+        *(env_var for key in SUPPORTED_API_KEYS for env_var in key.all_env_vars),
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
         "AZURE_OPENAI_BASE_URL",
-        "OPENCODE_API_KEY",
         "OPENAI_ADMIN_KEY",
         "OPENAI_BASE_URL",
         "AWS_BEDROCK_ACCESS_KEY_ID",

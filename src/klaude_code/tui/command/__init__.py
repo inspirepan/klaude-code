@@ -1,4 +1,5 @@
 import importlib
+import threading
 
 from .command_abc import CommandABC, CommandResult
 from .registry import (
@@ -37,6 +38,7 @@ _COMMAND_MODULES: dict[str, str] = {
     "StopCommand": "stop_cmd",
     "ExitCommand": "exit_cmd",
 }
+_commands_lock = threading.RLock()
 _commands_loaded = False
 
 
@@ -45,10 +47,13 @@ def ensure_commands_loaded() -> None:
     global _commands_loaded
     if _commands_loaded:
         return
-    commands = [__getattr__(name)() for name in _COMMAND_MODULES]
-    for command in commands:
-        register(command)
-    _commands_loaded = True
+    with _commands_lock:
+        if _commands_loaded:
+            return
+        commands = [__getattr__(name)() for name in _COMMAND_MODULES]
+        for command in commands:
+            register(command)
+        _commands_loaded = True
 
 
 def __getattr__(name: str) -> type[CommandABC]:

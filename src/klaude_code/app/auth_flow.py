@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import datetime
+from typing import TYPE_CHECKING
 
 import typer
 
 from klaude_code.log import log
+
+if TYPE_CHECKING:
+    from klaude_code.config.builtin_config import ApiKeyInfo
 
 
 def _configure_api_key(env_var: str) -> bool:
@@ -126,39 +130,43 @@ def execute_login(provider: str) -> bool:
         case "aws-bedrock" | "aws_bedrock" | "bedrock":
             return _configure_aws_bedrock()
         case _:
-            from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
-
-            env_var: str | None = None
-            provider_lower = provider.lower()
-            provider_upper = provider.upper()
-            for key_info in SUPPORTED_API_KEYS:
-                name_lower = key_info.name.lower()
-                if key_info.env_var == provider_upper or name_lower == provider_lower:
-                    env_var = key_info.env_var
-                    break
-                if name_lower.startswith(provider_lower) or provider_lower in name_lower.split():
-                    env_var = key_info.env_var
-                    break
-
-            if env_var:
-                return _configure_api_key(env_var)
-            else:
-                log((f"Error: Unknown provider '{provider}'", "red"))
-                raise typer.Exit(1)
+            key_info = _match_supported_api_key(provider)
+            if key_info is not None:
+                return _configure_api_key(key_info.env_var)
+            log((f"Error: Unknown provider '{provider}'", "red"))
+            raise typer.Exit(1)
 
 
-def _remove_auth_env(env_var: str, label: str) -> None:
-    """Remove a configured auth env var from klaude-auth.json."""
+def _match_supported_api_key(provider: str) -> ApiKeyInfo | None:
+    """Match a CLI/TUI provider selector against SUPPORTED_API_KEYS."""
+    from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
+
+    provider_lower = provider.lower()
+    provider_normalized = provider_lower.replace("-", " ").replace("_", " ")
+    provider_upper = provider.upper()
+    for key_info in SUPPORTED_API_KEYS:
+        name_lower = key_info.name.lower()
+        if provider_upper in key_info.all_env_vars or name_lower in {provider_lower, provider_normalized}:
+            return key_info
+        if name_lower.startswith(provider_normalized) or provider_normalized in name_lower.split():
+            return key_info
+    return None
+
+
+def _remove_auth_env(env_vars: tuple[str, ...], label: str) -> None:
+    """Remove configured auth env vars for a provider from klaude-auth.json."""
     from klaude_code.auth.env import delete_auth_env, get_auth_env
 
-    current_value = get_auth_env(env_var)
-    if not current_value:
-        log(f"No configured {env_var} found.")
+    configured_vars = [env_var for env_var in env_vars if get_auth_env(env_var)]
+    if not configured_vars:
+        log(f"No configured {env_vars[0]} found.")
         return
 
-    if typer.confirm(f"Are you sure you want to remove configured {label} ({env_var})?"):
-        delete_auth_env(env_var)
-        log((f"Removed configured {env_var}.", "green"))
+    vars_display = ", ".join(configured_vars)
+    if typer.confirm(f"Are you sure you want to remove configured {label} ({vars_display})?"):
+        for env_var in configured_vars:
+            delete_auth_env(env_var)
+        log((f"Removed configured {vars_display}.", "green"))
 
 
 def execute_logout(provider: str) -> None:
@@ -201,25 +209,9 @@ def execute_logout(provider: str) -> None:
                     delete_auth_env(v)
                 log(("Removed configured AWS Bedrock credentials.", "green"))
         case _:
-            from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
-
-            env_var: str | None = None
-            label: str | None = None
-            provider_lower = provider.lower()
-            provider_upper = provider.upper()
-            for key_info in SUPPORTED_API_KEYS:
-                name_lower = key_info.name.lower()
-                if key_info.env_var == provider_upper or name_lower == provider_lower:
-                    env_var = key_info.env_var
-                    label = key_info.name
-                    break
-                if name_lower.startswith(provider_lower) or provider_lower in name_lower.split():
-                    env_var = key_info.env_var
-                    label = key_info.name
-                    break
-
-            if env_var and label:
-                _remove_auth_env(env_var, label)
+            key_info = _match_supported_api_key(provider)
+            if key_info is not None:
+                _remove_auth_env(key_info.all_env_vars, key_info.name)
             else:
                 log((f"Error: Unknown provider '{provider}'", "red"))
                 raise typer.Exit(1)

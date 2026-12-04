@@ -26,15 +26,17 @@ def _get_oauth_auth_state(provider_name: str) -> tuple[bool, bool]:
         return False, False
 
 
-def _api_key_source(env_var: str) -> str | None:
+def _api_key_source(env_vars: str | tuple[str, ...]) -> str | None:
     """Return the source of the API key: 'env' for OS environment, 'configured' for auth store, or None."""
+    names = (env_vars,) if isinstance(env_vars, str) else env_vars
     try:
-        env_value = os.environ.get(env_var)
-        if env_value and env_value.strip():
-            return "env"
-        auth_value = get_auth_env(env_var)
-        if auth_value and auth_value.strip():
-            return "configured"
+        for env_var in names:
+            env_value = os.environ.get(env_var)
+            if env_value and env_value.strip():
+                return "env"
+            auth_value = get_auth_env(env_var)
+            if auth_value and auth_value.strip():
+                return "configured"
         return None
     except Exception:
         return None
@@ -63,12 +65,12 @@ def _removed_oauth_title(label: str) -> list[tuple[str, str]]:
     ]
 
 
-def _api_key_title(label: str, env_var: str) -> list[tuple[str, str]]:
+def _api_key_title(label: str, env_vars: tuple[str, ...]) -> list[tuple[str, str]]:
     title: list[tuple[str, str]] = [
         ("", f"{label} "),
-        ("class:meta", f"[{env_var}]"),
+        ("class:meta", f"[{env_vars[0]}]"),
     ]
-    source = _api_key_source(env_var)
+    source = _api_key_source(env_vars)
     if source == "env":
         title.append(("class:accent.green", " ✓ env"))
     elif source == "configured":
@@ -162,12 +164,14 @@ def select_provider(
                 )
             )
         for key_info in SUPPORTED_API_KEYS:
-            if not configured_only or _api_key_source(key_info.env_var) == "configured":
+            if not configured_only or any(
+                (val := get_auth_env(env_var)) is not None and val.strip() for env_var in key_info.all_env_vars
+            ):
                 items.append(
                     SelectItem(
-                        title=_api_key_title(key_info.name, key_info.env_var),
+                        title=_api_key_title(key_info.name, key_info.all_env_vars),
                         value=key_info.env_var,
-                        search_text=key_info.env_var,
+                        search_text=" ".join((key_info.name, *key_info.all_env_vars)),
                     )
                 )
 

@@ -25,6 +25,11 @@ class ApiKeyInfo:
     env_var: str
     name: str
     description: str
+    fallback_env_vars: tuple[str, ...] = ()
+
+    @property
+    def all_env_vars(self) -> tuple[str, ...]:
+        return (self.env_var, *self.fallback_env_vars)
 
 
 # All supported API keys with their metadata
@@ -36,6 +41,12 @@ SUPPORTED_API_KEYS: tuple[ApiKeyInfo, ...] = (
     ApiKeyInfo("GEMINI_API_KEY", "Google Gemini", "Gemini API key (Google AI Studio)"),
     ApiKeyInfo("DEEPSEEK_API_KEY", "DeepSeek", "DeepSeek API key"),
     ApiKeyInfo("MOONSHOT_API_KEY", "Moonshot Kimi", "Moonshot API key (Kimi)"),
+    ApiKeyInfo(
+        "OPENCODE_GO_API_KEY",
+        "OpenCode Go",
+        "OpenCode Go API key",
+        fallback_env_vars=("OPENCODE_API_KEY",),
+    ),
     ApiKeyInfo("PARALLEL_API_KEY", "Parallel Search", "Parallel Search API key (for WebSearch tool)"),
     ApiKeyInfo("BRAVE_API_KEY", "Brave Search", "Brave Search API key (for WebSearch tool)"),
     ApiKeyInfo("EXA_API_KEY", "Exa Search", "Exa Search API key (for WebSearch tool)"),

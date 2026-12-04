@@ -549,7 +549,10 @@ def print_no_available_models_hint() -> None:
     log("Option 2: Set environment variables")
     max_len = max(len(k.env_var) for k in SUPPORTED_API_KEYS)
     for key_info in SUPPORTED_API_KEYS:
-        current_value = os.environ.get(key_info.env_var) or get_auth_env(key_info.env_var)
+        current_value = next(
+            (val for env_var in key_info.all_env_vars if (val := os.environ.get(env_var) or get_auth_env(env_var))),
+            None,
+        )
         if current_value:
             log(f"  {key_info.env_var:<{max_len}}  (set)")
         else:

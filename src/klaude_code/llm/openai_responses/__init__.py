@@ -1,3 +1,15 @@
-from .client import ResponsesClient
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .client import ResponsesClient
 
 __all__ = ["ResponsesClient"]
+
+
+def __getattr__(name: str) -> object:
+    if name == "ResponsesClient":
+        value = getattr(import_module(".client", __name__), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -611,7 +611,7 @@ provider_list:
 # Subscription quota is metered in USD at the published Go token rates.
 - provider_name: opencode-go
   protocol: openai
-  api_key: ${OPENCODE_API_KEY}
+  api_key: ${OPENCODE_GO_API_KEY|OPENCODE_API_KEY}
   base_url: https://opencode.ai/inference/go/openai/v1
   model_list:
 
