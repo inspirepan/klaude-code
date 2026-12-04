@@ -23,15 +23,6 @@ if TYPE_CHECKING:
         ChatGPTTokenExpiredError,
         ChatGPTTokenManager,
     )
-    from klaude_code.auth.xai import (
-        XaiAuthState,
-        XaiDeviceCode,
-        XaiNotLoggedInError,
-        XaiOAuth,
-        XaiOAuthError,
-        XaiTokenExpiredError,
-        XaiTokenManager,
-    )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ChatGPTAuthError": ("klaude_code.auth.chatgpt.exceptions", "ChatGPTAuthError"),
@@ -41,13 +32,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ChatGPTOAuthError": ("klaude_code.auth.chatgpt.exceptions", "ChatGPTOAuthError"),
     "ChatGPTTokenExpiredError": ("klaude_code.auth.chatgpt.exceptions", "ChatGPTTokenExpiredError"),
     "ChatGPTTokenManager": ("klaude_code.auth.chatgpt.token_manager", "ChatGPTTokenManager"),
-    "XaiAuthState": ("klaude_code.auth.xai.token_manager", "XaiAuthState"),
-    "XaiDeviceCode": ("klaude_code.auth.xai.oauth", "XaiDeviceCode"),
-    "XaiNotLoggedInError": ("klaude_code.auth.xai.exceptions", "XaiNotLoggedInError"),
-    "XaiOAuth": ("klaude_code.auth.xai.oauth", "XaiOAuth"),
-    "XaiOAuthError": ("klaude_code.auth.xai.exceptions", "XaiOAuthError"),
-    "XaiTokenExpiredError": ("klaude_code.auth.xai.exceptions", "XaiTokenExpiredError"),
-    "XaiTokenManager": ("klaude_code.auth.xai.token_manager", "XaiTokenManager"),
 }
 
 __all__ = [
@@ -58,13 +42,6 @@ __all__ = [
     "ChatGPTOAuthError",
     "ChatGPTTokenExpiredError",
     "ChatGPTTokenManager",
-    "XaiAuthState",
-    "XaiDeviceCode",
-    "XaiNotLoggedInError",
-    "XaiOAuth",
-    "XaiOAuthError",
-    "XaiTokenExpiredError",
-    "XaiTokenManager",
     "delete_auth_env",
     "get_auth_env",
     "list_auth_env",

@@ -7,12 +7,10 @@ import pytest
 
 from klaude_code.auth.base import BaseAuthState
 from klaude_code.llm.chatgpt import client as chatgpt_client
-from klaude_code.llm.xai_oauth import client as xai_client
 from klaude_code.protocol import llm_param, message
 
 
-@pytest.mark.parametrize("provider", ["chatgpt", "xai"])
-def test_oauth_refresh_keeps_event_loop_responsive(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_oauth_refresh_keeps_event_loop_responsive(monkeypatch: pytest.MonkeyPatch) -> None:
     state = BaseAuthState(access_token="expired", refresh_token="fake-refresh", expires_at=0)
     manager = SimpleNamespace(is_logged_in=lambda: True, get_state=lambda: state)
     requested_tokens: list[str] = []
@@ -32,20 +30,12 @@ def test_oauth_refresh_keeps_event_loop_responsive(provider: str, monkeypatch: p
 
         return SimpleNamespace(responses=SimpleNamespace(create=create_response))
 
-    if provider == "chatgpt":
-        monkeypatch.setattr(chatgpt_client, "ChatGPTTokenManager", lambda: manager)
-        monkeypatch.setattr(chatgpt_client, "AsyncOpenAI", create_client)
-        monkeypatch.setattr(chatgpt_client, "create_async_http_client", lambda: None)
-        client = chatgpt_client.ChatGPTClient(
-            llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.CHATGPT_OAUTH, model_id="gpt-5.4")
-        )
-    else:
-        monkeypatch.setattr(xai_client, "XaiTokenManager", lambda: manager)
-        monkeypatch.setattr(xai_client, "AsyncOpenAI", create_client)
-        monkeypatch.setattr(xai_client, "create_async_http_client", lambda: None)
-        client = xai_client.XaiOAuthClient(
-            llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.XAI_OAUTH, model_id="grok-build-0.1")
-        )
+    monkeypatch.setattr(chatgpt_client, "ChatGPTTokenManager", lambda: manager)
+    monkeypatch.setattr(chatgpt_client, "AsyncOpenAI", create_client)
+    monkeypatch.setattr(chatgpt_client, "create_async_http_client", lambda: None)
+    client = chatgpt_client.ChatGPTClient(
+        llm_param.LLMConfigParameter(protocol=llm_param.LLMClientProtocol.CHATGPT_OAUTH, model_id="gpt-5.4")
+    )
 
     async def run() -> None:
         loop = asyncio.get_running_loop()

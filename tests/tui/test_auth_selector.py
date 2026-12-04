@@ -32,7 +32,7 @@ def test_logout_selector_shows_removed_github_copilot_cleanup(tmp_path: Path, mo
     assert "cleanup only" in title_text
 
 
-def test_selector_includes_xai_and_filters_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_selector_excludes_removed_xai_and_vertex(monkeypatch: pytest.MonkeyPatch) -> None:
     selected_items: list[SelectItem[str]] = []
 
     def _select_one(*, items: list[SelectItem[str]], **_: Any) -> str | None:
@@ -40,12 +40,14 @@ def test_selector_includes_xai_and_filters_unconfigured(monkeypatch: pytest.Monk
         return None
 
     monkeypatch.setattr(auth_selector, "select_one", _select_one)
-    monkeypatch.setattr(
-        auth_selector,
-        "_get_oauth_auth_state",
-        lambda provider: (provider == "xai", False),
-    )
+    monkeypatch.setattr(auth_selector, "_get_oauth_auth_state", lambda _provider: (False, False))
+    monkeypatch.setattr(auth_selector, "_aws_bedrock_source", lambda: None)
+    monkeypatch.setattr(auth_selector, "_api_key_source", lambda _env_var: None)
 
-    auth_selector.select_provider(include_api_keys=False, configured_only=True)
+    auth_selector.select_provider(include_api_keys=True, configured_only=False)
 
-    assert [item.value for item in selected_items] == ["xai"]
+    values = {item.value for item in selected_items}
+    assert "chatgpt" in values
+    assert "xai" not in values
+    assert "google-vertex" not in values
+    assert "MINIMAX_API_KEY" not in values

@@ -19,12 +19,6 @@ def test_supports_vision_defaults_to_true() -> None:
     assert model.supports_vision is True
 
 
-def test_builtin_glm_54_accepts_images() -> None:
-    model = _find_model("openrouter", "glm")
-    assert model.model_id == "z-ai/glm-5.4"
-    assert model.supports_vision is True
-
-
 def test_builtin_deepseek_variants_accept_images() -> None:
     for provider in ("deepseek", "opencode-go"):
         for model_name in ("deepseek-flash", "deepseek-flash:high", "deepseek-flash:max"):
@@ -32,7 +26,6 @@ def test_builtin_deepseek_variants_accept_images() -> None:
 
 
 def test_builtin_keeps_other_models_vision_capable() -> None:
-    assert _find_model("opencode-go", "glm-5.3-flash").supports_vision is True
     assert _find_model("deepseek", "deepseek-flash").supports_vision is True
     assert _find_model("opencode-go", "deepseek-flash").supports_vision is True
     assert _find_model("anthropic", "sonnet").supports_vision is True

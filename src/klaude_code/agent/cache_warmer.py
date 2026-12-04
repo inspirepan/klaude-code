@@ -84,7 +84,7 @@ def get_prompt_cache_ttl_s(llm_config: llm_param.LLMConfigParameter, param: llm_
         return None
     if llm_config.base_url and "volces.com" in llm_config.base_url.lower():
         return None
-    if llm_config.base_url and not llm_config.is_azure and urlsplit(llm_config.base_url).hostname != "api.openai.com":
+    if llm_config.base_url and urlsplit(llm_config.base_url).hostname != "api.openai.com":
         return None
     model_id = param.model_id or llm_config.model_id
     model = (model_id or "").lower().rsplit("/", 1)[-1]

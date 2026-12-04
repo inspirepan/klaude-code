@@ -393,53 +393,11 @@ provider_list:
       reasoning_summary: concise
     cost: { input: 5, output: 30, cache_read: 0.5 }
 
-# ######################################## azure-openai-responses ########################################
-- provider_name: azure-openai-responses
-  protocol: responses
-  is_azure: true
-  api_key: ${AZURE_OPENAI_API_KEY}
-  base_url: ${AZURE_OPENAI_ENDPOINT|AZURE_OPENAI_BASE_URL}
-  azure_api_version: v1
-  model_list:
-
-  - *gpt62astra
-  - *gpt62astra_max
-  - *gpt62sol
-  - *gpt62sol_max
-  - *gpt62sol_pro_max
-  - *gpt61terra
-  - *gpt6luna
-  - *gpt6luna_max
-
 # ######################################## google ########################################
 - provider_name: google
   protocol: google
   api_key: ${GEMINI_API_KEY}
   model_list:
-
-  - &gemini4_argon
-    model_name: gemini-4-argon
-    model_alias: [ argon ]
-    model_id: gemini-4-argon
-    context_limit: 1048576
-    max_tokens: 65536
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 4, output: 20, cache_read: 0.2 }
-
-  - &gemini4_argon_low
-    <<: *gemini4_argon
-    model_name: gemini-4-argon:low
-    model_alias: [ argon:low ]
-    thinking:
-      reasoning_effort: low
-
-  - &gemini4_argon_high
-    <<: *gemini4_argon
-    model_name: gemini-4-argon:high
-    model_alias: [ argon:high ]
-    thinking:
-      reasoning_effort: high
 
   - &gemini4_carbon
     model_name: gemini-4-carbon
@@ -527,29 +485,6 @@ provider_list:
     thinking:
       reasoning_effort: xhigh
 
-  - model_name: gemini-pro
-    model_id: gemini-3.1-pro-preview
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: high
-    cost: { input: 2, output: 12, cache_read: 0.2 }
-
-  - model_name: gemini-flash
-    model_id: gemini-3.8-flash
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 0.75, output: 3.75, cache_read: 0.075 }
-
-  - &gemini_flash_low
-    model_name: gemini-flash:low
-    model_alias: [ gemini-flash:minimal ]
-    model_id: gemini-3.8-flash
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: low
-    cost: { input: 0.75, output: 3.75, cache_read: 0.075 }
-
   - &gemini_flash_lite
     model_name: gemini-flash-lite
     model_id: gemini-3.5-flash-lite
@@ -557,47 +492,6 @@ provider_list:
     thinking:
       reasoning_effort: minimal
     cost: { input: 0.3, output: 2.5, cache_read: 0.03 }
-
-# ######################################## google-vertex ########################################
-- provider_name: google-vertex
-  protocol: google_vertex
-  google_application_credentials: ${GOOGLE_APPLICATION_CREDENTIALS}
-  google_cloud_project: ${GOOGLE_CLOUD_PROJECT}
-  google_cloud_location: ${GOOGLE_CLOUD_LOCATION}
-  model_list:
-
-  - *gemini4_argon
-  - *gemini4_argon_low
-  - *gemini4_argon_high
-  - *gemini4_carbon
-  - *gemini4_carbon_low
-  - *gemini4_carbon_high
-  - *gemini4_neon
-  - *gemini4_neon_low
-  - *gemini4_neon_high
-  - *gemini4_neon_xhigh
-  - *gemini4_hydrogen
-  - *gemini4_hydrogen_low
-  - *gemini4_hydrogen_high
-  - *gemini4_hydrogen_xhigh
-
-  - model_name: gemini-pro
-    model_id: gemini-3.1-pro-preview
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: high
-    cost: { input: 2, output: 12, cache_read: 0.2 }
-
-  - model_name: gemini-flash
-    model_id: gemini-3.8-flash
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 0.75, output: 3.75, cache_read: 0.075 }
-
-  - *gemini_flash_low
-
-  - *gemini_flash_lite
 
 # ######################################## deepseek ########################################
 # DeepSeek V4.1 Flash pricing (CNY / million tokens, effective 2026-09-10):
@@ -713,22 +607,6 @@ provider_list:
     model_id: kimi-k3.1-pro-highspeed
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 4 }
 
-# ######################################## minimax ########################################
-- provider_name: minimax
-  protocol: anthropic
-  api_key: ${MINIMAX_API_KEY}
-  base_url: https://api.minimax.io/anthropic
-  model_list:
-
-  - &minimax_m31_flash
-    model_name: minimax
-    model_alias: [ m3.1-flash, minimax-m3.1-flash ]
-    model_id: MiniMax-M3.1-Flash
-    context_limit: 1000000
-    thinking:
-      type: adaptive
-    cost: { input: 0.15, output: 0.6, cache_read: 0.015 }
-
 # ######################################## opencode-go ########################################
 # Subscription quota is metered in USD at the published Go token rates.
 - provider_name: opencode-go
@@ -736,15 +614,6 @@ provider_list:
   api_key: ${OPENCODE_API_KEY}
   base_url: https://opencode.ai/inference/go/openai/v1
   model_list:
-
-  - model_name: glm-5.3-flash
-    model_alias: [ glm-flash ]
-    model_id: glm-5.3-flash
-    max_tokens: 131072
-    context_limit: 1000000
-    thinking:
-      reasoning_effort: max
-    cost: { input: 0.15, output: 0.5, cache_read: 0.03 }
 
   - model_name: deepseek-flash
     model_alias: [ dsf, v4.1-flash, deepseek-v4.1-flash ]
@@ -791,20 +660,6 @@ provider_list:
   - *gpt61terra_fast
   - *gpt6luna
   - *gpt6luna_max
-
-# ######################################## xai-grok-build ########################################
-- provider_name: xai-grok-build
-  protocol: xai_oauth
-  base_url: https://api.x.ai/v1
-  model_list:
-
-  - model_name: grok-4.7
-    model_alias: [ grok-build, grok-4.7-latest ]
-    model_id: grok-4.7
-    context_limit: 256000
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 2, output: 6, cache_read: 0.5 }
 
 # ######################################## openrouter ########################################
 - provider_name: openrouter
@@ -952,15 +807,6 @@ provider_list:
       type: adaptive
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
-  - <<: *gemini4_argon
-    model_id: google/gemini-4-argon
-
-  - <<: *gemini4_argon_low
-    model_id: google/gemini-4-argon
-
-  - <<: *gemini4_argon_high
-    model_id: google/gemini-4-argon
-
   - <<: *gemini4_carbon
     model_id: google/gemini-4-carbon
 
@@ -994,77 +840,8 @@ provider_list:
   - <<: *gemini4_hydrogen_xhigh
     model_id: google/gemini-4-hydrogen
 
-  - model_name: gemini-pro
-    model_id: google/gemini-3.1-pro-preview
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: high
-    cost: { input: 2, output: 12, cache_read: 0.2 }
-
-  - model_name: gemini-flash
-    model_id: google/gemini-3.8-flash
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: medium
-    cost: { input: 0.75, output: 3.75, cache_read: 0.075 }
-
-  - model_name: gemini-flash:low
-    model_alias: [ gemini-flash:minimal ]
-    model_id: google/gemini-3.8-flash
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: low
-    cost: { input: 0.75, output: 3.75, cache_read: 0.075 }
-
-  - model_name: gemini-flash-lite
+  - <<: *gemini_flash_lite
     model_id: google/gemini-3.5-flash-lite
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: minimal
-    cost: { input: 0.3, output: 2.5, cache_read: 0.03 }
-
-  - <<: *kimi_k31_pro
-    model_id: moonshotai/kimi-k3.1-pro
-    provider_routing: &kimi_openrouter_routing
-      only:
-      - moonshotai
-    cost: &kimi_openrouter_cost { input: 2, output: 10, cache_read: 0.2 }
-
-  - <<: *kimi_k31_pro_low
-    model_id: moonshotai/kimi-k3.1-pro
-    provider_routing: *kimi_openrouter_routing
-    cost: *kimi_openrouter_cost
-
-  - <<: *kimi_k31_pro_high
-    model_id: moonshotai/kimi-k3.1-pro
-    provider_routing: *kimi_openrouter_routing
-    cost: *kimi_openrouter_cost
-
-  - <<: *minimax_m31_flash
-    model_id: minimax/minimax-m3.1-flash
-    max_tokens: 131072
-    context_limit: 1048576
-
-  - model_name: glm
-    model_alias: [ glm-5.4 ]
-    model_id: z-ai/glm-5.4
-    max_tokens: 131072
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: max
-    provider_routing:
-      only:
-      - z-ai
-    cost: { input: 1.4, output: 4.4, cache_read: 0.26 }
-
-  - model_name: glm-flash
-    model_alias: [ glm-5.3-flash ]
-    model_id: z-ai/glm-5.3-flash
-    max_tokens: 131072
-    context_limit: 1048576
-    thinking:
-      reasoning_effort: max
-    cost: { input: 0.15, output: 0.5, cache_read: 0.03 }
 
 # ######################################## web search ########################################
 # WebSearch tool provider chain. Providers are tried in list order; a provider
@@ -1100,7 +877,7 @@ sub_agent_model_decision_tree: |
 sub_agent_models:
   finder:
   - gpt-6-luna
-  - gemini-flash:low
+  - gemini-flash-lite
   - haiku
   code-reviewer:
   - gpt-6.2-sol:max

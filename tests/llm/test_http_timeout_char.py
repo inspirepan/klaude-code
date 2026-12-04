@@ -98,32 +98,6 @@ def test_responses_openai_client_timeout_shape(monkeypatch: pytest.MonkeyPatch) 
     assert timeout.pool == 300.0
 
 
-def test_responses_azure_client_timeout_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    class _FakeAsyncAzureOpenAI:
-        def __init__(self, **kwargs: Any) -> None:
-            captured["kwargs"] = kwargs
-
-    import klaude_code.llm.openai_responses.client as responses_client_module
-
-    monkeypatch.setattr(responses_client_module, "AsyncAzureOpenAI", _FakeAsyncAzureOpenAI)
-
-    config = llm_param.LLMConfigParameter(
-        protocol=llm_param.LLMClientProtocol.RESPONSES,
-        api_key="k",
-        base_url="https://example.openai.azure.com",
-        is_azure=True,
-        azure_api_version="2024-10-01",
-    )
-    responses_client_module.ResponsesClient(config)
-
-    timeout = captured["kwargs"]["timeout"]
-    assert isinstance(timeout, httpx.Timeout)
-    assert timeout.connect == 15.0
-    assert timeout.read == 285.0
-
-
 def test_bedrock_converse_client_uses_botocore_config_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bedrock ConverseStream uses a different timeout shape: botocore Config
     connect_timeout / read_timeout (NO total), not an httpx.Timeout."""

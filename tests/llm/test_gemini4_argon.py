@@ -3,15 +3,12 @@ import json
 
 import httpx
 import pytest
-from google.oauth2.credentials import Credentials
 
 from klaude_code.llm.google.client import GoogleClient
-from klaude_code.llm.google_vertex.client import GoogleVertexClient
 from klaude_code.llm.openrouter.client import build_payload
 from klaude_code.protocol import llm_param, message
 
 
-@pytest.mark.parametrize("vertex", [False, True])
 @pytest.mark.parametrize(
     ("model_id", "thinking", "level"),
     [
@@ -31,7 +28,7 @@ from klaude_code.protocol import llm_param, message
     ],
 )
 def test_gemini4_google_wire_payload(
-    monkeypatch: pytest.MonkeyPatch, vertex: bool, model_id: str, thinking: llm_param.Thinking | None, level: str
+    monkeypatch: pytest.MonkeyPatch, model_id: str, thinking: llm_param.Thinking | None, level: str
 ) -> None:
     requests: list[httpx.Request] = []
 
@@ -47,22 +44,15 @@ def test_gemini4_google_wire_payload(
     async def run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http_client:
             monkeypatch.setattr("klaude_code.llm.google.client.create_async_http_client", lambda: http_client)
-            monkeypatch.setattr(
-                "klaude_code.llm.google_vertex.client.load_credentials_from_file",
-                lambda *args, **kwargs: (Credentials(token="test-token"), None),
-            )
             config = llm_param.LLMConfigParameter(
-                protocol=llm_param.LLMClientProtocol.GOOGLE_VERTEX if vertex else llm_param.LLMClientProtocol.GOOGLE,
+                protocol=llm_param.LLMClientProtocol.GOOGLE,
                 model_id=model_id,
-                api_key=None if vertex else "test-key",
-                google_application_credentials="fake.json" if vertex else None,
-                google_cloud_project="test-project" if vertex else None,
-                google_cloud_location="global" if vertex else None,
+                api_key="test-key",
                 max_tokens=65536,
                 temperature=0.2,
                 thinking=thinking,
             )
-            client = GoogleVertexClient(config) if vertex else GoogleClient(config)
+            client = GoogleClient(config)
             stream = await client.call(
                 llm_param.LLMCallParameter(
                     input=[message.UserMessage(parts=[message.TextPart(text="hi")])],
@@ -77,7 +67,7 @@ def test_gemini4_google_wire_payload(
     asyncio.run(run())
     assert len(requests) == 1
     request = requests[0]
-    assert request.url.path.startswith("/v1beta1/" if vertex else "/v1beta/")
+    assert request.url.path.startswith("/v1beta/")
     assert request.url.path.endswith(f"{model_id}:streamGenerateContent")
     body = json.loads(request.content)
     assert body["generationConfig"] == {

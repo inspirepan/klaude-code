@@ -335,53 +335,6 @@ class TestConfig:
 
         assert resolved == "primary-key"
 
-    def test_google_vertex_provider_requires_all_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        provider = ProviderConfig(
-            provider_name="google-vertex",
-            protocol=llm_param.LLMClientProtocol.GOOGLE_VERTEX,
-            google_application_credentials="${GOOGLE_APPLICATION_CREDENTIALS}",
-            google_cloud_project="${GOOGLE_CLOUD_PROJECT}",
-            google_cloud_location="${GOOGLE_CLOUD_LOCATION}",
-        )
-
-        monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-        monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
-        monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
-        assert provider.is_api_key_missing() is True
-
-        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/service-account.json")
-        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
-        assert provider.is_api_key_missing() is True
-
-        monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-        assert provider.is_api_key_missing() is False
-
-    def test_get_model_config_resolves_google_vertex_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        provider = ProviderConfig(
-            provider_name="google-vertex",
-            protocol=llm_param.LLMClientProtocol.GOOGLE_VERTEX,
-            google_application_credentials="${GOOGLE_APPLICATION_CREDENTIALS}",
-            google_cloud_project="${GOOGLE_CLOUD_PROJECT}",
-            google_cloud_location="${GOOGLE_CLOUD_LOCATION}",
-            model_list=[
-                ModelConfig(
-                    model_name="gemini-flash",
-                    model_id="gemini-3-flash-preview",
-                )
-            ],
-        )
-        config = Config(provider_list=[provider], main_model="gemini-flash")
-
-        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/service-account.json")
-        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
-        monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-
-        llm_config = config.get_model_config("gemini-flash")
-        assert llm_config.protocol == llm_param.LLMClientProtocol.GOOGLE_VERTEX
-        assert llm_config.google_application_credentials == "/tmp/service-account.json"
-        assert llm_config.google_cloud_project == "my-project"
-        assert llm_config.google_cloud_location == "us-central1"
-
     def test_get_model_config_resolves_custom_bedrock_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_config_module, "get_auth_env", _auth_env_none)
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
@@ -478,25 +431,6 @@ class TestConfig:
 
         llm_config = config.get_model_config("gpt-5.2-codex")
         assert llm_config.protocol == llm_param.LLMClientProtocol.CHATGPT_OAUTH
-        assert llm_config.api_key is None
-
-    def test_get_model_config_xai_without_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from klaude_code.auth.xai.token_manager import XaiAuthState, XaiTokenManager
-
-        monkeypatch.setattr(
-            XaiTokenManager,
-            "get_state",
-            lambda _self: XaiAuthState(access_token="access", refresh_token="refresh", expires_at=4102444800),
-        )
-        provider = ProviderConfig(
-            provider_name="xai",
-            protocol=llm_param.LLMClientProtocol.XAI_OAUTH,
-            model_list=[ModelConfig(model_name="grok-build", model_id="grok-build-0.1")],
-        )
-
-        llm_config = Config(provider_list=[provider], main_model="grok-build").get_model_config("grok-build")
-
-        assert llm_config.protocol == llm_param.LLMClientProtocol.XAI_OAUTH
         assert llm_config.api_key is None
 
     @pytest.mark.parametrize("provider_name", ["github-copilot", "copilot"])
@@ -1480,7 +1414,6 @@ class TestLLMConfigParameterIntegration:
             protocol=llm_param.LLMClientProtocol.RESPONSES,
             base_url="https://api.example.com/v1",
             api_key="test-api-key",
-            is_azure=False,
         )
         thinking = llm_param.Thinking(
             reasoning_effort="high",
@@ -1510,7 +1443,6 @@ class TestLLMConfigParameterIntegration:
         assert llm_config.protocol == llm_param.LLMClientProtocol.RESPONSES
         assert llm_config.base_url == "https://api.example.com/v1"
         assert llm_config.api_key == "test-api-key"
-        assert llm_config.is_azure is False
 
         # Model fields
         assert llm_config.model_id == "gpt-5.1-2025"
@@ -2404,36 +2336,6 @@ class TestOutOfBoxExperience:
         assert "openrouter" in available_providers
         # Others should not be available
         assert "anthropic" not in available_providers
-
-    def test_google_vertex_provider_available(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Google Vertex provider should be available when all Vertex env vars are set."""
-        test_config_path = tmp_path / ".klaude" / "klaude-config.yaml"
-        monkeypatch.setattr(_config_module, "config_path", test_config_path)
-        monkeypatch.setattr(_config_module, "get_auth_env", _auth_env_none)
-
-        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/service-account.json")
-        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
-        monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-
-        for env in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "GEMINI_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "MOONSHOT_API_KEY",
-            "MINIMAX_API_KEY",
-        ]:
-            monkeypatch.delenv(env, raising=False)
-
-        load_config.cache_clear()
-        config = load_config()
-
-        available = config.iter_model_entries(only_available=True)
-        available_providers = {m.provider for m in available}
-
-        assert "google-vertex" in available_providers
-        assert "google" not in available_providers
 
     def test_google_provider_available_with_gemini_api_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

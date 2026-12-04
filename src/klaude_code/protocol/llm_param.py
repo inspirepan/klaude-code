@@ -19,9 +19,7 @@ class LLMClientProtocol(Enum):
     ANTHROPIC = "anthropic"
     BEDROCK = "bedrock"
     CHATGPT_OAUTH = "chatgpt_oauth"
-    XAI_OAUTH = "xai_oauth"
     GOOGLE = "google"
-    GOOGLE_VERTEX = "google_vertex"
 
 
 class ToolSchema(BaseModel):
@@ -175,19 +173,12 @@ class LLMConfigProviderParameter(BaseModel):
     protocol: LLMClientProtocol
     base_url: str | None = None
     api_key: str | None = None
-    # Azure OpenAI
-    is_azure: bool = False
-    azure_api_version: str | None = None
     # AWS Bedrock configuration
     aws_access_key: str | None = None
     aws_secret_key: str | None = None
     aws_region: str | None = None
     aws_session_token: str | None = None
     aws_profile: str | None = None
-    # Google Vertex AI configuration
-    google_application_credentials: str | None = None
-    google_cloud_project: str | None = None
-    google_cloud_location: str | None = None
 
 
 # Credential fields that must never leave the process in a dump: the debug log

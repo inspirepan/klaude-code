@@ -67,28 +67,14 @@ def build_payload(param: llm_param.LLMCallParameter) -> tuple[CompletionCreatePa
 class OpenAICompatibleClient(LLMClientABC):
     def __init__(self, config: llm_param.LLMConfigParameter):
         super().__init__(config)
-        if config.is_azure:
-            if not config.base_url:
-                raise ValueError("Azure endpoint is required")
-            client = openai.AsyncAzureOpenAI(
-                api_key=config.api_key,
-                azure_endpoint=str(config.base_url),
-                api_version=config.azure_api_version,
-                default_headers={"User-Agent": _OPENAI_USER_AGENT},
-                max_retries=0,
-                timeout=create_http_timeout(),
-                http_client=create_async_http_client(),
-            )
-        else:
-            client = openai.AsyncOpenAI(
-                api_key=config.api_key,
-                base_url=config.base_url,
-                default_headers={"User-Agent": _OPENAI_USER_AGENT},
-                max_retries=0,
-                timeout=create_http_timeout(),
-                http_client=create_async_http_client(),
-            )
-        self.client: openai.AsyncAzureOpenAI | openai.AsyncOpenAI = client
+        self.client = openai.AsyncOpenAI(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            default_headers={"User-Agent": _OPENAI_USER_AGENT},
+            max_retries=0,
+            timeout=create_http_timeout(),
+            http_client=create_async_http_client(),
+        )
 
     @classmethod
     @override

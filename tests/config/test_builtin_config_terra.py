@@ -20,7 +20,7 @@ def test_terra_resolves_across_builtin_providers(monkeypatch: pytest.MonkeyPatch
         ),
     )
     config = get_builtin_config()
-    expected_providers = ["openai", "azure-openai-responses", "chatgpt", "openrouter"]
+    expected_providers = ["openai", "chatgpt", "openrouter"]
     config.provider_list = [p for p in config.provider_list if p.provider_name in expected_providers]
     for provider in config.provider_list:
         provider.api_key = "test-key"

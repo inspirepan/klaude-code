@@ -17,10 +17,6 @@ def _get_oauth_auth_state(provider_name: str) -> tuple[bool, bool]:
                 from klaude_code.auth.chatgpt.token_manager import ChatGPTTokenManager
 
                 state = ChatGPTTokenManager().get_state()
-            case "xai":
-                from klaude_code.auth.xai.token_manager import XaiTokenManager
-
-                state = XaiTokenManager().get_state()
             case _:
                 return False, False
         if state is None:
@@ -121,46 +117,6 @@ def _aws_bedrock_title() -> list[tuple[str, str]]:
     return title
 
 
-def _google_vertex_source() -> str | None:
-    """Return the source of Google Vertex credentials: 'env', 'configured', or None."""
-    try:
-        required_vars = (
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        )
-        all_from_env = True
-        all_present = True
-        for v in required_vars:
-            env_value = os.environ.get(v)
-            if env_value and env_value.strip():
-                continue
-            all_from_env = False
-            auth_value = get_auth_env(v)
-            if not (auth_value and auth_value.strip()):
-                all_present = False
-                break
-        if not all_present:
-            return None
-        return "env" if all_from_env else "configured"
-    except Exception:
-        return None
-
-
-def _google_vertex_title() -> list[tuple[str, str]]:
-    title: list[tuple[str, str]] = [
-        ("", "Google Vertex "),
-        ("class:meta", "[Cloud credentials]"),
-    ]
-    source = _google_vertex_source()
-    if source == "env":
-        title.append(("class:accent.green", " ✓ env"))
-    elif source == "configured":
-        title.append(("class:accent.green", " ✓ configured"))
-    title.append(("", "\n"))
-    return title
-
-
 def select_provider(
     *,
     include_api_keys: bool = True,
@@ -170,7 +126,7 @@ def select_provider(
     """Display provider selection menu and return selected provider.
 
     Args:
-        include_api_keys: Include API key and Google Vertex providers in the list.
+        include_api_keys: Include API key providers in the list.
         configured_only: Only show providers that have credentials stored in klaude-auth.json
             (not from OS environment variables). Useful for logout flows.
         prompt: The prompt text to display.
@@ -183,14 +139,6 @@ def select_provider(
                 title=_oauth_title("ChatGPT Subscription", "chatgpt"),
                 value="chatgpt",
                 search_text="chatgpt openai codex",
-            )
-        )
-    if not configured_only or _get_oauth_auth_state("xai")[0]:
-        items.append(
-            SelectItem(
-                title=_oauth_title("xAI Grok Subscription", "xai"),
-                value="xai",
-                search_text="xai grok grok-build",
             )
         )
     if configured_only:
@@ -211,14 +159,6 @@ def select_provider(
                     title=_aws_bedrock_title(),
                     value="aws-bedrock",
                     search_text="aws-bedrock aws bedrock",
-                )
-            )
-        if not configured_only or _google_vertex_source() == "configured":
-            items.append(
-                SelectItem(
-                    title=_google_vertex_title(),
-                    value="google-vertex",
-                    search_text="google-vertex vertex google cloud",
                 )
             )
         for key_info in SUPPORTED_API_KEYS:

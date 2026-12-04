@@ -86,7 +86,7 @@ Use `klaude models` for configured available models and role bindings, or `klaud
 
 ## Credentials
 
-`klaude login` opens the provider chooser; `klaude login <provider>` configures a provider. For OAuth, use `klaude login chatgpt` or `klaude login xai`. API keys saved through login are stored in `~/.klaude/klaude-auth.json`.
+`klaude login` opens the provider chooser; `klaude login <provider>` configures a provider. For OAuth, use `klaude login chatgpt`. API keys saved through login are stored in `~/.klaude/klaude-auth.json`.
 
 Login recognizes the installed version's supported builtin credential names, not arbitrary custom provider names. For a custom credential, use an environment variable or, where appropriate and authorized, Klaude's `klaude_code.auth.env.set_auth_env(name, value)` mechanism; it updates the `env` section of the auth store. The store is ordinary JSON and the current implementation does not set restrictive permissions itself. Protect the file and avoid passing the value through command arguments or exposing existing credentials. Prefer the user's own secure input mechanism over copying a key from chat.
 
@@ -101,10 +101,8 @@ A value such as `${MY_API_KEY}` resolves from the environment first, then the st
 | `openai` | OpenAI Chat Completions |
 | `openrouter` | OpenRouter |
 | `google` | Google Gemini |
-| `google_vertex` | Google Vertex AI |
 | `bedrock` | AWS Bedrock for Claude |
 | `chatgpt_oauth` | ChatGPT subscription OAuth |
-| `xai_oauth` | xAI subscription OAuth |
 
 ## Merging Rules
 
@@ -139,8 +137,6 @@ User config merges over builtins at startup:
 | `provider_name`, `protocol` | Provider identifier and API protocol |
 | `api_key`, `base_url`, `disabled` | Credentials, endpoint, and provider availability |
 | `model_list` | Models belonging to this provider |
-| `is_azure`, `azure_api_version` | Azure OpenAI settings |
-| `google_application_credentials`, `google_cloud_project`, `google_cloud_location` | Google Vertex AI settings |
 | `aws_access_key`, `aws_secret_key`, `aws_session_token`, `aws_region`, `aws_profile` | AWS Bedrock settings |
 
 For the complete current schema and allowed values, see `src/klaude_code/config/config.py` and `src/klaude_code/protocol/llm_param.py` in the klaude-code source.

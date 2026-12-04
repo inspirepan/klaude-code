@@ -264,7 +264,6 @@ class ProviderConfig(llm_param.LLMConfigProviderParameter):
 
         For OAuth protocols, checks OAuth login status instead of API key.
         For bedrock protocol, checks AWS credentials instead of API key.
-        For google_vertex protocol, checks Vertex credentials instead of API key.
         """
         from klaude_code.protocol.llm_param import LLMClientProtocol
 
@@ -276,11 +275,6 @@ class ProviderConfig(llm_param.LLMConfigProviderParameter):
             state = token_manager.get_state()
             # Consider available if logged in. Token refresh happens on-demand.
             return state is None
-
-        if self.protocol == LLMClientProtocol.XAI_OAUTH:
-            from klaude_code.auth.xai.token_manager import XaiTokenManager
-
-            return XaiTokenManager().get_state() is None
 
         if self.protocol == LLMClientProtocol.BEDROCK:
             # Bedrock uses AWS credentials, not API key. Region is always required.
@@ -294,13 +288,6 @@ class ProviderConfig(llm_param.LLMConfigProviderParameter):
             _, resolved_access_key = parse_env_var_syntax(self.aws_access_key)
             _, resolved_secret_key = parse_env_var_syntax(self.aws_secret_key)
             return resolved_region is None or resolved_access_key is None or resolved_secret_key is None
-
-        if self.protocol == LLMClientProtocol.GOOGLE_VERTEX:
-            # Vertex AI requires credentials file, project, and location.
-            _, resolved_credentials = parse_env_var_syntax(self.google_application_credentials)
-            _, resolved_project = parse_env_var_syntax(self.google_cloud_project)
-            _, resolved_location = parse_env_var_syntax(self.google_cloud_location)
-            return resolved_credentials is None or resolved_project is None or resolved_location is None
 
         return self.get_resolved_api_key() is None
 
@@ -365,11 +352,6 @@ class UserProviderConfig(BaseModel):
     aws_region: str | None = None
     aws_session_token: str | None = None
     aws_profile: str | None = None
-    google_application_credentials: str | None = None
-    google_cloud_project: str | None = None
-    google_cloud_location: str | None = None
-    is_azure: bool = False
-    azure_api_version: str | None = None
     model_list: list[ModelConfig] = Field(default_factory=lambda: [])
 
     @model_validator(mode="before")
@@ -865,9 +847,6 @@ class Config(BaseModel):
             "aws_region",
             "aws_session_token",
             "aws_profile",
-            "google_application_credentials",
-            "google_cloud_project",
-            "google_cloud_location",
         ):
             _, provider_dump[field] = parse_env_var_syntax(provider_dump.get(field))
         return llm_param.LLMConfigParameter(

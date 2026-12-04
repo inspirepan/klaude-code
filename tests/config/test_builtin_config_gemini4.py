@@ -7,7 +7,6 @@ from klaude_code.protocol import llm_param
 @pytest.mark.parametrize(
     ("element", "cost"),
     [
-        ("argon", llm_param.Cost(input=4, output=20, cache_read=0.2)),
         ("carbon", llm_param.Cost(input=4, output=20, cache_read=0.2)),
         ("neon", llm_param.Cost(input=3, output=15, cache_read=0.15)),
         ("hydrogen", llm_param.Cost(input=1.5, output=7.5, cache_read=0.075)),
@@ -15,14 +14,11 @@ from klaude_code.protocol import llm_param
 )
 def test_gemini4_model_resolves_across_providers(element: str, cost: llm_param.Cost) -> None:
     config = get_builtin_config()
-    expected_providers = ["google", "google-vertex", "openrouter"]
+    expected_providers = ["google", "openrouter"]
     config.provider_list = [p for p in config.provider_list if p.provider_name in expected_providers]
     for provider in config.provider_list:
         provider.disabled = False
         provider.api_key = "test-key"
-        provider.google_application_credentials = "fake.json"
-        provider.google_cloud_project = "test-project"
-        provider.google_cloud_location = "global"
 
     tiers = [("", "medium"), (":low", "low"), (":high", "high")]
     if element in {"neon", "hydrogen"}:
@@ -47,5 +43,65 @@ def test_gemini4_model_resolves_across_providers(element: str, cost: llm_param.C
 
     for provider_name in expected_providers:
         prefix = "google/" if provider_name == "openrouter" else ""
-        assert config.get_model_config(f"gemini-flash@{provider_name}").model_id == f"{prefix}gemini-3.8-flash"
-        assert config.get_model_config(f"gemini-pro@{provider_name}").model_id == f"{prefix}gemini-3.1-pro-preview"
+        assert (
+            config.get_model_config(f"gemini-flash-lite@{provider_name}").model_id == f"{prefix}gemini-3.5-flash-lite"
+        )
+
+
+def test_builtin_config_pruned_providers_and_models() -> None:
+    config = get_builtin_config()
+    by_provider = {p.provider_name: [m.model_name for m in p.model_list] for p in config.provider_list}
+
+    for removed_provider in ("azure-openai-responses", "google-vertex", "minimax", "xai-grok-build"):
+        assert removed_provider not in by_provider
+
+    assert by_provider["chatgpt"] == [
+        "gpt-6.2-astra",
+        "gpt-6.2-astra:fast",
+        "gpt-6.2-astra:max",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol:fast",
+        "gpt-6.2-sol:max",
+        "gpt-6.2-sol:pro:max",
+        "gpt-6.1-terra",
+        "gpt-6.1-terra:fast",
+        "gpt-6-luna",
+        "gpt-6-luna:max",
+    ]
+    assert by_provider["google"] == [
+        "gemini-4-carbon",
+        "gemini-4-carbon:low",
+        "gemini-4-carbon:high",
+        "gemini-4-neon",
+        "gemini-4-neon:low",
+        "gemini-4-neon:high",
+        "gemini-4-neon:xhigh",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen:low",
+        "gemini-4-hydrogen:high",
+        "gemini-4-hydrogen:xhigh",
+        "gemini-flash-lite",
+    ]
+    assert by_provider["opencode-go"] == [
+        "deepseek-flash",
+        "deepseek-flash:high",
+        "deepseek-flash:max",
+    ]
+    openrouter_models = set(by_provider["openrouter"])
+    for removed in (
+        "gemini-4-argon",
+        "gemini-4-argon:low",
+        "gemini-4-argon:high",
+        "gemini-pro",
+        "gemini-flash",
+        "gemini-flash:low",
+        "minimax",
+        "glm",
+        "glm-flash",
+        "kimi",
+        "kimi:low",
+        "kimi:high",
+    ):
+        assert removed not in openrouter_models
+    assert "gemini-flash-lite" in openrouter_models
+    assert {"gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"}.issubset(openrouter_models)

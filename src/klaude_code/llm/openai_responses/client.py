@@ -5,7 +5,7 @@ from typing import Any, Literal, cast, override
 
 import httpx
 import openai
-from openai import AsyncAzureOpenAI, AsyncOpenAI
+from openai import AsyncOpenAI
 from openai.types import responses
 from openai.types.responses.response_create_params import Reasoning, ResponseCreateParamsBase
 
@@ -483,20 +483,8 @@ class ResponsesClient(LLMClientABC):
         self._is_volces_base_url = bool(config.base_url and "volces.com" in config.base_url.lower())
         self.client = self._create_client(config)
 
-    def _create_client(self, config: llm_param.LLMConfigParameter) -> AsyncAzureOpenAI | AsyncOpenAI:
+    def _create_client(self, config: llm_param.LLMConfigParameter) -> AsyncOpenAI:
         """Create the provider SDK client."""
-        if config.is_azure:
-            if not config.base_url:
-                raise ValueError("Azure endpoint is required")
-            return AsyncAzureOpenAI(
-                api_key=config.api_key,
-                azure_endpoint=str(config.base_url),
-                api_version=config.azure_api_version,
-                default_headers={"User-Agent": _OPENAI_USER_AGENT},
-                max_retries=0,
-                timeout=create_http_timeout(),
-                http_client=create_async_http_client(),
-            )
         return AsyncOpenAI(
             api_key=config.api_key,
             base_url=config.base_url,

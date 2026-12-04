@@ -69,19 +69,6 @@ def _format_aws_credentials_display(provider: ProviderConfig) -> list[Text]:
     return parts
 
 
-def _format_google_vertex_credentials_display(provider: ProviderConfig) -> list[Text]:
-    """Format Google Vertex credentials display for provider header."""
-    parts: list[Text] = []
-    for field, label in (
-        (provider.google_cloud_project, "GOOGLE_CLOUD_PROJECT"),
-        (provider.google_cloud_location, "GOOGLE_CLOUD_LOCATION"),
-    ):
-        display = _format_secret_value_display(field, fallback_name=label)
-        if display.plain:
-            parts.append(display)
-    return parts
-
-
 def _build_provider_header(provider: ProviderConfig, *, show_credentials: bool = True) -> Text:
     """Build single-line provider summary shown above the model tree."""
     provider_available = (not provider.disabled) and (not provider.is_api_key_missing())
@@ -96,8 +83,6 @@ def _build_provider_header(provider: ProviderConfig, *, show_credentials: bool =
         details.append(Text("auth", style=ThemeKey.CONFIG_PARAM_LABEL))
     elif provider.protocol == LLMClientProtocol.BEDROCK:
         details.extend(_format_aws_credentials_display(provider))
-    elif provider.protocol == LLMClientProtocol.GOOGLE_VERTEX:
-        details.extend(_format_google_vertex_credentials_display(provider))
     else:
         api_key_display = _format_secret_value_display(provider.api_key, fallback_name="API_KEY")
         if api_key_display.plain:

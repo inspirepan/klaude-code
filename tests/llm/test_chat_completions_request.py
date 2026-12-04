@@ -14,10 +14,10 @@ from klaude_code.protocol import llm_param, message
 
 
 @pytest.mark.parametrize("session_id", ["test-session", None])
-@pytest.mark.parametrize("provider", ["compatible", "azure", "router-claude", "router-gemini4"])
+@pytest.mark.parametrize("provider", ["compatible", "router-claude", "router-gemini4"])
 def test_chat_completions_wire_behavior(monkeypatch: pytest.MonkeyPatch, provider: str, session_id: str | None) -> None:
     is_router = provider.startswith("router")
-    model_id = "google/gemini-4-argon" if provider == "router-gemini4" else "anthropic/claude-sonnet-4.6"
+    model_id = "google/gemini-4-neon" if provider == "router-gemini4" else "anthropic/claude-sonnet-4.6"
     requests: list[httpx.Request] = []
     main_thread = get_ident()
     module = router if is_router else compatible
@@ -48,9 +48,6 @@ def test_chat_completions_wire_behavior(monkeypatch: pytest.MonkeyPatch, provide
                 provider_name="opencode-go",
                 model_id=model_id,
                 api_key="test-key",
-                is_azure=provider == "azure",
-                base_url="https://example.openai.azure.com" if provider == "azure" else None,
-                azure_api_version="2024-10-01",
                 max_tokens=1024,
                 cost=llm_param.Cost(input=1, output=2),
             )
@@ -101,9 +98,6 @@ def test_chat_completions_wire_behavior(monkeypatch: pytest.MonkeyPatch, provide
         ANTHROPIC_BETA_INTERLEAVED_THINKING if provider == "router-claude" else None
     )
     assert request.extensions["timeout"]["read"] == (1200.0 if provider == "router-gemini4" else 285.0)
-    if provider == "azure":
-        assert request.url.path == f"/openai/deployments/{model_id}/chat/completions"
-        assert request.url.params["api-version"] == "2024-10-01"
 
 
 @pytest.mark.parametrize("is_router", [False, True])

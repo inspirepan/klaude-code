@@ -86,39 +86,6 @@ def _configure_aws_bedrock() -> bool:
     return changed
 
 
-def _configure_google_vertex() -> bool:
-    """Configure Google Vertex credentials. Returns False when no field was written."""
-    import os
-
-    from klaude_code.auth.env import get_auth_env, set_auth_env
-
-    fields: list[tuple[str, str]] = [
-        ("GOOGLE_APPLICATION_CREDENTIALS", "Enter GOOGLE_APPLICATION_CREDENTIALS"),
-        ("GOOGLE_CLOUD_PROJECT", "Enter GOOGLE_CLOUD_PROJECT"),
-        ("GOOGLE_CLOUD_LOCATION", "Enter GOOGLE_CLOUD_LOCATION"),
-    ]
-
-    changed = False
-    for env_var, prompt in fields:
-        current_value = os.environ.get(env_var) or get_auth_env(env_var)
-        if current_value:
-            log(f"Current {env_var}: {current_value}")
-            if not typer.confirm("Do you want to update it?"):
-                continue
-
-        value = typer.prompt(prompt)
-        if not value.strip():
-            log((f"Error: {env_var} cannot be empty", "red"))
-            raise typer.Exit(1)
-
-        set_auth_env(env_var, value.strip())
-        changed = True
-
-    if changed:
-        log(("Google Vertex credentials saved successfully!", "green"))
-    return changed
-
-
 def _format_utc_timestamp(timestamp: int) -> str:
     expires_dt = datetime.datetime.fromtimestamp(timestamp, tz=datetime.UTC)
     return expires_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -156,35 +123,8 @@ def execute_login(provider: str) -> bool:
                 log((f"Login failed: {e}", "red"))
                 raise typer.Exit(1) from None
             return True
-        case "xai" | "grok" | "grok-build" | "grok_build":
-            from klaude_code.auth.xai.oauth import XaiDeviceCode, XaiOAuth
-            from klaude_code.auth.xai.token_manager import XaiTokenManager
-
-            token_manager = XaiTokenManager()
-            state = token_manager.get_state()
-            if state and not state.is_expired():
-                log(("You are already logged in to xAI Grok OAuth.", "green"))
-                log(f"  Expires: {_format_utc_timestamp(state.expires_at)}")
-                if not typer.confirm("Do you want to re-login?"):
-                    return False
-
-            def notify(device: XaiDeviceCode) -> None:
-                log("Starting xAI Grok OAuth login flow...")
-                log(f"  Verification URL: {device.verification_url}")
-                log(f"  User code: {device.user_code}")
-
-            try:
-                state = XaiOAuth(token_manager).login(notifier=notify)
-                log(("xAI Grok OAuth login successful!", "green"))
-                log(f"  Expires: {_format_utc_timestamp(state.expires_at)}")
-            except Exception as e:
-                log((f"Login failed: {e}", "red"))
-                raise typer.Exit(1) from None
-            return True
         case "aws-bedrock" | "aws_bedrock" | "bedrock":
             return _configure_aws_bedrock()
-        case "google-vertex" | "google_vertex" | "vertex":
-            return _configure_google_vertex()
         case _:
             from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
 
@@ -236,16 +176,6 @@ def execute_logout(provider: str) -> None:
             if typer.confirm("Are you sure you want to sign out of ChatGPT?"):
                 token_manager.delete()
                 log(("Signed out of ChatGPT.", "green"))
-        case "xai" | "grok" | "grok-build" | "grok_build":
-            from klaude_code.auth.xai.token_manager import XaiTokenManager
-
-            token_manager = XaiTokenManager()
-            if not token_manager.is_logged_in():
-                log("You are not logged in to xAI Grok OAuth.")
-                return
-            if typer.confirm("Are you sure you want to logout from xAI Grok OAuth?"):
-                token_manager.delete()
-                log(("Logged out from xAI Grok OAuth.", "green"))
         case "github-copilot" | "copilot":
             from klaude_code.auth.removed_provider import delete_removed_github_copilot_auth_state
 
@@ -270,23 +200,6 @@ def execute_logout(provider: str) -> None:
                 for v in bedrock_vars:
                     delete_auth_env(v)
                 log(("Removed configured AWS Bedrock credentials.", "green"))
-        case "google-vertex" | "google_vertex" | "vertex":
-            from klaude_code.auth.env import delete_auth_env, get_auth_env
-
-            vertex_vars = (
-                "GOOGLE_APPLICATION_CREDENTIALS",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-            )
-            has_any = any(get_auth_env(v) for v in vertex_vars)
-            if not has_any:
-                log("No configured Google Vertex credentials found.")
-                return
-
-            if typer.confirm("Are you sure you want to remove configured Google Vertex credentials?"):
-                for v in vertex_vars:
-                    delete_auth_env(v)
-                log(("Removed configured Google Vertex credentials.", "green"))
         case _:
             from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
 
