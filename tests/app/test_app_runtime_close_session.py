@@ -144,7 +144,7 @@ def test_runtime_stop_flushes_sessions(tmp_path: Path) -> None:
     class _StubRuntime:
         def __init__(self, session_id: str, session: _StubSession) -> None:
             self.session_id = session_id
-            self._agent = SimpleNamespace(session=session)
+            self._agent = SimpleNamespace(session=session, stop_cache_warming=AsyncMock())
 
         def get_agent(self) -> Any:
             return self._agent

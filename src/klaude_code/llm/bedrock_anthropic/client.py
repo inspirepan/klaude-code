@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 from collections.abc import AsyncGenerator
+from functools import partial
 from importlib.util import find_spec
 from types import ModuleType
 from typing import Any, cast, override
@@ -673,7 +674,8 @@ class BedrockClient(LLMClientABC):
     def _init_messages_client(self, config: llm_param.LLMConfigParameter) -> None:
         import anthropic
 
-        self._messages_client = anthropic.AsyncAnthropicBedrock(
+        create_client = partial(
+            anthropic.AsyncAnthropicBedrock,
             aws_access_key=config.aws_access_key,
             aws_secret_key=config.aws_secret_key,
             aws_session_token=config.aws_session_token,
@@ -683,6 +685,8 @@ class BedrockClient(LLMClientABC):
             timeout=create_httpx2_http_timeout(),
             http_client=create_httpx2_async_http_client(),
         )
+        self._messages_client = create_client()
+        self._warm_messages_client = create_client(max_retries=0)
 
     @classmethod
     @override
@@ -740,8 +744,12 @@ class BedrockClient(LLMClientABC):
         if param.session_id:
             extra_headers["x-session-id"] = param.session_id
 
+        client = self._messages_client
+        if param.before_dispatch is not None:
+            client = self._warm_messages_client
+            param.before_dispatch()
         try:
-            stream = self._messages_client.beta.messages.create(
+            stream = client.beta.messages.create(
                 **payload,
                 extra_headers=extra_headers,
             )

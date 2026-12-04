@@ -394,6 +394,7 @@ class RuntimeFacade:
         await self._operation_dispatcher.stop_auxiliary_tasks()
 
         for agent in sessions_to_flush:
+            await agent.stop_cache_warming()
             with contextlib.suppress(Exception):
                 await agent.session.wait_for_flush()
 

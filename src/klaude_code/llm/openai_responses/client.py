@@ -528,6 +528,8 @@ class ResponsesClient(LLMClientABC):
             debug_type=DebugType.LLM_PAYLOAD,
         )
         extra_headers = session_headers(self.get_llm_config().provider_name, param.session_id)
+        if param.before_dispatch is not None:
+            param.before_dispatch()
         try:
             stream = await self.client.responses.create(
                 **payload,

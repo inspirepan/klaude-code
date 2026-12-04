@@ -14,6 +14,16 @@ if TYPE_CHECKING:
     from openai.types import CompletionUsage
 
 
+def cache_read_rate(cost: llm_param.Cost) -> float:
+    return cost.cache_read or cost.input
+
+
+def cache_write_rate(cost: llm_param.Cost, *, one_hour: bool = False) -> float:
+    if one_hour:
+        return cost.cache_write_1h if cost.cache_write_1h is not None else 2 * cost.input
+    return cost.cache_write or cost.input
+
+
 def calculate_cost(usage: Usage, cost_config: llm_param.Cost | None, *, at: datetime | None = None) -> None:
     """Calculate and set cost fields on usage based on cost configuration.
 
@@ -41,13 +51,13 @@ def calculate_cost(usage: Usage, cost_config: llm_param.Cost | None, *, at: date
     usage.output_cost = (usage.output_tokens / 1_000_000) * cost_config.output
 
     # Cache read cost
-    usage.cache_read_cost = (usage.cached_tokens / 1_000_000) * (cost_config.cache_read or cost_config.input)
+    usage.cache_read_cost = (usage.cached_tokens / 1_000_000) * cache_read_rate(cost_config)
 
     # Cache write cost
     one_hour_tokens = max(0, min(usage.cache_write_1h_tokens, usage.cache_write_tokens))
     five_minute_tokens = usage.cache_write_tokens - one_hour_tokens
-    one_hour_price = cost_config.cache_write_1h if cost_config.cache_write_1h is not None else 2 * cost_config.input
-    five_minute_price = cost_config.cache_write or cost_config.input
+    one_hour_price = cache_write_rate(cost_config, one_hour=True)
+    five_minute_price = cache_write_rate(cost_config)
     usage.cache_write_cost = (five_minute_tokens * five_minute_price + one_hour_tokens * one_hour_price) / 1_000_000
 
 

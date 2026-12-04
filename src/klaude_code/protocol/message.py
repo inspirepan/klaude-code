@@ -275,7 +275,7 @@ class ForkSummaryEntry(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
 
 
-LLMRequestKind = Literal["compaction", "side_question", "fork"]
+LLMRequestKind = Literal["compaction", "side_question", "fork", "cache_warm"]
 LLMRequestStatus = Literal["completed", "error", "interrupted"]
 
 
@@ -287,9 +287,8 @@ class LLMRequestEntry(BaseModel):
     and it is not listed in ``agent/step.py``'s ``message_types``.
 
     Main-agent steps need no entry — ``AssistantMessage.usage`` already carries
-    their timing and tokens. Only the three calls that discard their usage are
-    recorded: compaction, ``/btw`` and ``/rewind``'s fork summary. The entry is
-    appended immediately BEFORE the entry it describes (``CompactionEntry`` /
+    their timing and tokens. A cache warm is a standalone usage record.
+    Other records precede the entry they describe (``CompactionEntry`` /
     ``SideQuestionEntry`` / ``ForkSummaryEntry``), which carries the matching
     ``request_id``, so a reader joins them by id rather than by position.
 

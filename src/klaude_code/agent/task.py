@@ -5,6 +5,7 @@ import random
 import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,7 @@ from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.attachments.collection import AttachmentUserInputs, collect_attachments
 from klaude_code.agent.attachments.state import reset_attachment_loaded_flags
 from klaude_code.agent.cache_break_detection import CacheBreakReport, CacheTracker
+from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.compaction import (
     CompactionReason,
     fixed_thinking_budget,
@@ -266,6 +268,7 @@ class TaskExecutionContext:
     inject_pending_inputs: Callable[[], AsyncGenerator[events.Event]] | None = None
     inject_follow_up: Callable[[], AsyncGenerator[events.Event]] | None = None
     hygiene_state: ContextHygieneState = field(default_factory=ContextHygieneState)
+    cache_warmer: CacheWarmer | None = None
 
 
 def _build_task_file_change_summary(
@@ -324,6 +327,27 @@ class TaskExecutor:
         self._attachment_user_messages: list[message.UserMessage] = []
         self._admitted_attachment_inputs: list[message.UserMessage] = []
         self._refresh_attachment_inputs = False
+
+    def _start_cache_warming(self, client: LLMClientABC, param: llm_param.LLMCallParameter) -> None:
+        ctx = self._context
+        if ctx.cache_warmer is None:
+            return
+        prefix = tuple(ctx.session.conversation_history)
+
+        def is_current() -> bool:
+            history = ctx.session.conversation_history
+            # Real output and tool results extend the cached prefix.
+            return (
+                ctx.profile.llm_client is client
+                and len(history) >= len(prefix)
+                and all(old is new for old, new in zip(prefix, history, strict=False))
+                and not any(
+                    isinstance(item, (message.CompactionEntry, message.RewindEntry, message.RetractEntry))
+                    for item in history[len(prefix) :]
+                )
+            )
+
+        ctx.cache_warmer.start(client, param, is_current=is_current)
 
     def include_attachment_inputs(self, items: Sequence[message.UserMessage]) -> None:
         self._admitted_attachment_inputs.extend(items)
@@ -576,6 +600,8 @@ class TaskExecutor:
         ctx = self._context
         session_ctx = ctx.session_ctx
         result.profile = profile
+        if ctx.cache_warmer is not None:
+            ctx.cache_warmer.cancel("conversation context changed")
         # One log across the fallback retries; owned here so the records of a
         # failed attempt still reach history.
         request_log = LLMRequestLog()
@@ -667,6 +693,8 @@ class TaskExecutor:
         """
         ctx = self._context
         session_ctx = ctx.session_ctx
+        if ctx.cache_warmer is not None:
+            ctx.cache_warmer.cancel("conversation context changed")
         try:
             log_debug("[Handoff] start", debug_type=DebugType.RESPONSE)
             compact_client = ctx.compact_llm_client or profile.llm_client
@@ -726,6 +754,20 @@ class TaskExecutor:
 
     async def run(self, user_input: message.UserInputPayload) -> AsyncGenerator[events.Event]:
         """Execute the task, yielding events as they occur."""
+        warmer = self._context.cache_warmer
+        try:
+            async with aclosing(self._run(user_input)) as events_iter:
+                async for event in events_iter:
+                    yield event
+        except BaseException:
+            if warmer is not None:
+                warmer.cancel()
+            raise
+        finally:
+            if warmer is not None:
+                warmer.on_agent_settled()
+
+    async def _run(self, user_input: message.UserInputPayload) -> AsyncGenerator[events.Event]:
         ctx = self._context
         session_ctx = ctx.session_ctx
         self._started_at = time.perf_counter()
@@ -842,6 +884,7 @@ class TaskExecutor:
                     reasoning_effort_override=effort_override,
                     request_history=preflight.history,
                     max_tokens=preflight.max_tokens,
+                    on_llm_request=self._start_cache_warming if ctx.cache_warmer is not None else None,
                 )
 
                 step = StepExecutor(step_context)

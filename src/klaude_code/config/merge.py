@@ -125,6 +125,7 @@ def merge_configs(user_config: UserConfig | None, builtin_config: Config) -> Con
             sub_agent_models=dict(builtin_config.sub_agent_models),
             sub_agent_model_decision_tree=builtin_config.sub_agent_model_decision_tree,
             theme=builtin_config.theme,
+            cache_warming=builtin_config.cache_warming,
             web_search=_merge_web_search(None, builtin_config.web_search),
             provider_list=revalidated_providers,
         )
@@ -176,6 +177,7 @@ def merge_configs(user_config: UserConfig | None, builtin_config: Config) -> Con
         sub_agent_model_decision_tree=user_config.sub_agent_model_decision_tree
         or builtin_config.sub_agent_model_decision_tree,
         theme=user_config.theme or builtin_config.theme,
+        cache_warming=user_config.cache_warming or builtin_config.cache_warming,
         web_search=_merge_web_search(user_config.web_search, builtin_config.web_search),
         provider_list=revalidated_providers,
     )

@@ -15,11 +15,12 @@ from rich.console import Console
 from rich.table import Table
 
 from klaude_code.agent.session_stats import format_cost, format_tokens
+from klaude_code.protocol import message
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
 from klaude_code.session.codec import decode_jsonl_line
 
 ASCII_HORIZONAL = Box(" -- \n    \n -- \n    \n -- \n -- \n    \n -- \n")
-COST_CACHE_VERSION = 2
+COST_CACHE_VERSION = 3
 COST_CACHE_PATH = Path.home() / ".klaude" / "cache" / "cost_cache.json"
 SPLIT_SUB_PROVIDER = False
 
@@ -267,12 +268,22 @@ def _apply_entries(daily_stats: dict[str, DailyStats], entries: list[dict[str, A
 def _aggregate_session_entries(events_path: Path) -> list[dict[str, Any]]:
     per_day: dict[str, DailyStats] = {}
 
-    for date_str, metadata_item in iter_task_metadata_from_events(events_path):
+    for date_str, item in _iter_cost_entries(events_path):
         day_stats = per_day.setdefault(date_str, DailyStats(date=date_str))
 
-        day_stats.add_task_metadata(metadata_item.main_agent, date_str)
-        for sub_meta in metadata_item.sub_agent_task_metadata:
-            day_stats.add_task_metadata(sub_meta, date_str)
+        if isinstance(item, TaskMetadataItem):
+            day_stats.add_task_metadata(item.main_agent, date_str)
+            for sub_meta in item.sub_agent_task_metadata:
+                day_stats.add_task_metadata(sub_meta, date_str)
+        elif item.usage is not None:
+            day_stats.add_task_metadata(
+                TaskMetadata(
+                    model_name=item.usage.model_name or item.model or "",
+                    provider=item.usage.provider or item.provider,
+                    usage=item.usage,
+                ),
+                date_str,
+            )
 
     entries: list[dict[str, Any]] = []
     for date_str, day_stats in per_day.items():
@@ -335,12 +346,8 @@ def iter_all_sessions() -> Iterator[tuple[str, Path]]:
                         yield session_dir.name, events_file
 
 
-def iter_task_metadata_from_events(events_path: Path) -> Iterator[tuple[str, TaskMetadataItem]]:
-    """Extract TaskMetadataItem entries from events.jsonl with their dates.
-
-    Yields (date_str, TaskMetadataItem) tuples.
-    Skips lines that fail pydantic validation.
-    """
+def _iter_cost_entries(events_path: Path) -> Iterator[tuple[str, TaskMetadataItem | message.LLMRequestEntry]]:
+    """Read billed entries with their ledger dates."""
     try:
         with events_path.open("r", encoding="utf-8") as f:
             for line in f:
@@ -350,7 +357,9 @@ def iter_task_metadata_from_events(events_path: Path) -> Iterator[tuple[str, Tas
                     item = decode_jsonl_line(line)
                 except pydantic.ValidationError:
                     continue
-                if isinstance(item, TaskMetadataItem):
+                if isinstance(item, TaskMetadataItem) or (
+                    isinstance(item, message.LLMRequestEntry) and item.kind == "cache_warm"
+                ):
                     date_str = item.created_at.strftime("%Y-%m-%d")
                     yield date_str, item
     except OSError:

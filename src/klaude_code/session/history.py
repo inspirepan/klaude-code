@@ -58,6 +58,7 @@ class ScanResult:
     active: list[message.HistoryEvent] = field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     active_lines: list[int] = field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     statuses: list[LineStatus] = field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
+    cache_warm_requests: list[message.LLMRequestEntry] = field(default_factory=list)
     # Index into ``active`` of the last compaction's first kept item, or None
     # when the session has no compaction. Display-only cut coordinate.
     first_kept_active_index: int | None = None
@@ -190,6 +191,9 @@ def scan_history(rows: Iterable[tuple[int, message.HistoryEvent | None]]) -> Sca
                 status="sidecar" if isinstance(item, _SIDECAR_ENTRY_TYPES) else "active",
             )
         )
+        if isinstance(item, message.LLMRequestEntry) and item.kind == "cache_warm":
+            result.cache_warm_requests.append(item)
+            continue
         if isinstance(item, message.RewindEntry):
             _apply_rewind(item, line_index)
         elif isinstance(item, message.RetractEntry):

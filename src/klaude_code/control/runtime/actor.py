@@ -198,6 +198,8 @@ class SessionActor:
             if not task.done():
                 task.cancel()
                 tasks_to_await.append(task)
+        if self._state.agent is not None:
+            await self._state.agent.stop_cache_warming()
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
 

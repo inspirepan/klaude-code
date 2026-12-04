@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -77,6 +77,7 @@ class StepExecutionContext:
     reasoning_effort_override: Literal["high", "medium"] | None = None
     request_history: list[message.HistoryEvent] | None = None
     max_tokens: int | None = None
+    on_llm_request: Callable[[LLMClientABC, llm_param.LLMCallParameter], None] | None = None
 
 
 @dataclass
@@ -344,6 +345,8 @@ class StepExecutor:
 
         if ctx.cache_tracker is not None:
             ctx.cache_tracker.record_pre_call_state(ctx.system_prompt, ctx.tools, ctx.llm_client.model_name, messages)
+        if ctx.on_llm_request is not None:
+            ctx.on_llm_request(ctx.llm_client, call_param)
         self._llm_stream = await ctx.llm_client.call(call_param)
         try:
             if ctx.cache_tracker is not None:

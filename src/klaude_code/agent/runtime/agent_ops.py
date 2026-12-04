@@ -1365,6 +1365,7 @@ class AgentOperationHandler:
 
     async def clear_session(self, session_id: str) -> None:
         agent = await self.ensure_agent(session_id)
+        await agent.stop_cache_warming("conversation context changed")
         old_session_id = agent.session.id
         self._cancel_prompt_suggestion(old_session_id)
         self._cancel_auto_away_summary(old_session_id)
@@ -1425,6 +1426,7 @@ class AgentOperationHandler:
     ) -> None:
         """Switch the active session to an already-forked session and replay its history."""
         agent = await self.ensure_agent(session_id)
+        await agent.stop_cache_warming("conversation context changed")
         old_session_id = agent.session.id
         self._cancel_auto_away_summary(old_session_id)
         self._cancel_side_questions(old_session_id)
@@ -1540,9 +1542,8 @@ class AgentOperationHandler:
         # LIVE list is wrong — rewind truncates and retract drops messages in
         # place, so rebuild is not idempotent on it.
         await session.wait_for_flush()
-        loaded_view = (
-            await asyncio.to_thread(Session.load, session.id, work_dir=session.work_dir)
-        ).conversation_history
+        loaded = await asyncio.to_thread(Session.load, session.id, work_dir=session.work_dir)
+        loaded_view = loaded.conversation_history
         pivot_item = loaded_view[pivot_index] if 0 <= pivot_index < len(loaded_view) else None
         if pivot_index >= 0 and not self._pivot_matches(pivot_item, operation):
             await self._emit_event(
@@ -1554,6 +1555,7 @@ class AgentOperationHandler:
             )
             return
 
+        await agent.stop_cache_warming("conversation context changed")
         tokens_before = get_last_context_tokens(session)
         request_log = LLMRequestLog()
         try:
@@ -1587,7 +1589,7 @@ class AgentOperationHandler:
         # clones metadata); the live list would drag in content the client's
         # picker never saw (compacted-away history).
         new_session = session.fork(until_index=0)
-        kept = [item.model_copy(deep=True) for item in loaded_view[:pivot_index]] if pivot_index > 0 else []
+        kept = loaded.copy_history_prefix(until_index=max(0, pivot_index))
         new_session.append_history(
             [
                 *kept,
@@ -1859,6 +1861,7 @@ class AgentOperationHandler:
         # the records outlive a failure so the viewer can still show the dot.
         request_log = LLMRequestLog()
         try:
+            await agent.stop_cache_warming("conversation context changed")
             await self._emit_event(events.CompactionStartEvent(session_id=session_id, reason=reason))
             log_debug(f"[Compact:{reason}] start", debug_type=DebugType.RESPONSE)
             session_clients = self.get_session_llm_clients(session_id)

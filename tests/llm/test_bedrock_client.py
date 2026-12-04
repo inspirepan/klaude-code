@@ -85,11 +85,11 @@ def test_bedrock_converse_client_appends_user_agent(monkeypatch: pytest.MonkeyPa
 
 
 def test_bedrock_messages_client_sets_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
+    captured: list[dict[str, Any]] = []
 
     class _FakeAsyncAnthropicBedrock:
         def __init__(self, **kwargs: Any) -> None:
-            captured["kwargs"] = kwargs
+            captured.append(kwargs)
 
     monkeypatch.setattr("anthropic.AsyncAnthropicBedrock", _FakeAsyncAnthropicBedrock)
     monkeypatch.setattr(bedrock_client_module, "BEDROCK_USE_CONVERSE_STREAM", False)
@@ -100,11 +100,15 @@ def test_bedrock_messages_client_sets_user_agent(monkeypatch: pytest.MonkeyPatch
         aws_access_key="test-access-key",
         aws_secret_key="test-secret-key",
         aws_region="us-east-1",
+        aws_profile="test-profile",
     )
 
     _ = BedrockClient(config)
 
-    assert captured["kwargs"]["default_headers"] == {"User-Agent": "klaude-code/2"}
+    primary, warming = captured
+    assert primary["default_headers"] == {"User-Agent": "klaude-code/2"}
+    assert primary["aws_profile"] == "test-profile"
+    assert warming == {**primary, "max_retries": 0}
 
 
 def test_bedrock_request_uses_converse_fields_for_opus_47(monkeypatch: pytest.MonkeyPatch) -> None:

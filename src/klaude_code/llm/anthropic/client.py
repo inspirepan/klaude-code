@@ -238,7 +238,9 @@ def build_payload(
     allow_thinking_display_updates: bool = False,
 ) -> MessageCreateParamsStreaming:
     """Build Anthropic API request parameters."""
-    cache_ttl: Literal["5m", "1h"] = "1h" if param.cache_retention == "long" else "5m"
+    cache_ttl: Literal["5m", "1h"] | None = None
+    if param.cache_retention != "none":
+        cache_ttl = "1h" if param.cache_retention == "long" else "5m"
     messages = convert_history_to_input(
         param.input,
         param.model_id,
@@ -253,8 +255,9 @@ def build_payload(
     identity_block: BetaTextBlockParam = {
         "type": "text",
         "text": CLAUDE_CODE_IDENTITY,
-        "cache_control": ephemeral_cache_control(cache_ttl),
     }
+    if cache_ttl is not None:
+        identity_block["cache_control"] = ephemeral_cache_control(cache_ttl)
     system = [identity_block, *system]
 
     model_id = str(param.model_id)
@@ -593,6 +596,8 @@ class AnthropicClient(LLMClientABC):
         extra_headers: dict[str, str] = {}
         if param.session_id:
             extra_headers["x-session-id"] = param.session_id
+        if param.before_dispatch is not None:
+            param.before_dispatch()
 
         try:
             stream = self.client.beta.messages.create(

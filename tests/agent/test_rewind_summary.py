@@ -225,7 +225,7 @@ async def _drain_tasks(spawned: list[asyncio.Task[None]], handler: AgentOperatio
         await pending
 
 
-def test_rewind_op_forks_appends_entry_and_emits_ready(
+def test_rewind_op_stops_cache_warming_before_summary_and_forks(
     tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del isolated_home
@@ -243,6 +243,12 @@ def test_rewind_op_forks_appends_entry_and_emits_ready(
         await session.wait_for_flush()
 
         sessions_by_id: dict[str, Session] = {session.id: session}
+        cancelled_source_warming = False
+
+        async def _stop_cache_warming(_reason: str) -> None:
+            nonlocal cancelled_source_warming
+            await asyncio.sleep(0)
+            cancelled_source_warming = True
 
         def _fake_agent(target: Session) -> Any:
             return type(
@@ -253,6 +259,7 @@ def test_rewind_op_forks_appends_entry_and_emits_ready(
                     "profile": object(),
                     "steering_count": staticmethod(lambda: 0),
                     "follow_up_count": staticmethod(lambda: 0),
+                    "stop_cache_warming": staticmethod(_stop_cache_warming),
                 },
             )()
 
@@ -271,6 +278,7 @@ def test_rewind_op_forks_appends_entry_and_emits_ready(
         recorded = message.LLMRequestEntry(kind="fork", label="fork", provider="p", model="m")
 
         async def _fake_summary(*, request_log: Any, **_kwargs: Any) -> RewindSummaryResult:
+            assert cancelled_source_warming
             request_log.entries.append(recorded)
             return RewindSummaryResult(
                 text="SUMMARY BODY",

@@ -1,12 +1,13 @@
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
 from functools import lru_cache
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, field_validator
-from pydantic.json_schema import JsonSchemaValue
+from pydantic import BaseModel, Field, field_validator
+from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
 
 from klaude_code.protocol.message import Message
 
@@ -223,9 +224,10 @@ class LLMConfigModelParameter(BaseModel):
     fast_mode: bool = False
 
     # Prompt cache retention window.
+    # - "none": Do not request a retention tier or warm the prompt cache.
     # - "short" (default): Anthropic cache_control ttl=5m / OpenAI in-memory prompt cache
     # - "long": Anthropic cache_control ttl=1h / OpenAI extended prompt cache when supported
-    cache_retention: Literal["short", "long"] | None = None
+    cache_retention: Literal["none", "short", "long"] | None = None
 
     # Whether the model accepts image input. When False, image parts are
     # stripped from requests and replaced with text placeholders.
@@ -267,3 +269,4 @@ class LLMCallParameter(LLMConfigModelParameter):
     tools: list[ToolSchema] | None = None
     session_id: str | None = None
     prompt_cache_key: str | None = None
+    before_dispatch: SkipJsonSchema[Callable[[], None] | None] = Field(default=None, exclude=True, repr=False)

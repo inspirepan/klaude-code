@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from klaude_code.protocol import message
 from klaude_code.protocol.models import SessionStatsUIExtra, TaskMetadata, TaskMetadataItem, Usage
+from klaude_code.protocol.models.cache_warming import CacheWarmingStatus
 from klaude_code.session.session import Session
 
 
@@ -14,6 +15,7 @@ class AggregatedUsage(BaseModel):
     by_model: list[TaskMetadata]
     main_agent_by_model: list[TaskMetadata]
     sub_agent_runs: list[TaskMetadata]
+    cache_warm_usage: list[Usage]
     task_count: int
 
 
@@ -48,7 +50,7 @@ def format_cost(cost: float | None, currency: str = "USD") -> str:
 
 
 def accumulate_session_usage(session: Session) -> AggregatedUsage:
-    """Accumulate usage statistics from all TaskMetadataItems in session history."""
+    """Accumulate task usage and standalone cache warm usage."""
     main_metadata: list[TaskMetadata] = []
     sub_agent_runs: list[TaskMetadata] = []
     task_count = 0
@@ -98,39 +100,30 @@ def accumulate_session_usage(session: Session) -> AggregatedUsage:
             continue
         usage = meta.usage
 
-        if total.currency == "USD" and usage.currency:
-            total.currency = usage.currency
-
-        total.input_tokens += usage.input_tokens
-        total.cached_tokens += usage.cached_tokens
-        total.cache_write_tokens += usage.cache_write_tokens
-        total.cache_write_1h_tokens += usage.cache_write_1h_tokens
-        total.reasoning_tokens += usage.reasoning_tokens
-        total.output_tokens += usage.output_tokens
-
-        if usage.input_cost is not None:
-            total.input_cost = (total.input_cost or 0.0) + usage.input_cost
-        if usage.output_cost is not None:
-            total.output_cost = (total.output_cost or 0.0) + usage.output_cost
-        if usage.cache_read_cost is not None:
-            total.cache_read_cost = (total.cache_read_cost or 0.0) + usage.cache_read_cost
-        if usage.cache_write_cost is not None:
-            total.cache_write_cost = (total.cache_write_cost or 0.0) + usage.cache_write_cost
+        TaskMetadata.merge_usage(total, usage)
 
         if usage.context_size is not None:
             total.context_size = usage.context_size
         if usage.context_limit is not None:
             total.context_limit = usage.context_limit
 
+    cache_warm_usage = [entry.usage for entry in session.cache_warm_requests if entry.usage is not None]
+    currencies = {meta.usage.currency for meta in by_model if meta.usage is not None}
+    for usage in cache_warm_usage:
+        TaskMetadata.merge_usage(total, usage)
+        currencies.add(usage.currency)
     # A scalar Usage cannot represent costs in multiple currencies.
-    if len({meta.usage.currency for meta in by_model if meta.usage is not None}) > 1:
+    if len(currencies) > 1:
         total.input_cost = total.output_cost = total.cache_read_cost = total.cache_write_cost = None
+    elif currencies:
+        total.currency = next(iter(currencies))
 
     return AggregatedUsage(
         total=total,
         by_model=by_model,
         main_agent_by_model=main_agent_by_model,
         sub_agent_runs=sub_agent_runs,
+        cache_warm_usage=cache_warm_usage,
         task_count=task_count,
     )
 
@@ -160,7 +153,9 @@ def collect_message_stats(session: Session) -> MessageStats:
     )
 
 
-def build_session_stats_ui_extra(session: Session) -> SessionStatsUIExtra:
+def build_session_stats_ui_extra(
+    session: Session, *, cache_warming: CacheWarmingStatus | None = None
+) -> SessionStatsUIExtra:
     aggregated = accumulate_session_usage(session)
     message_stats = collect_message_stats(session)
     events_file_path = str(Session.paths(session.work_dir).events_file(session.id))
@@ -177,4 +172,6 @@ def build_session_stats_ui_extra(session: Session) -> SessionStatsUIExtra:
         by_model=aggregated.by_model,
         main_agent_by_model=aggregated.main_agent_by_model,
         sub_agent_runs=aggregated.sub_agent_runs,
+        cache_warm_usage=aggregated.cache_warm_usage,
+        cache_warming=cache_warming,
     )

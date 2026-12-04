@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, JsonValue
 
+from klaude_code.protocol.models.cache_warming import CacheWarmingStatus
 from klaude_code.protocol.models.task_metadata import TaskMetadata
 from klaude_code.protocol.models.todo import TodoItem
 from klaude_code.protocol.models.usage import Usage
@@ -133,6 +134,8 @@ class SessionStatsUIExtra(BaseModel):
     by_model: list[TaskMetadata] = Field(default_factory=_empty_task_metadata_list)
     main_agent_by_model: list[TaskMetadata] = Field(default_factory=_empty_task_metadata_list)
     sub_agent_runs: list[TaskMetadata] = Field(default_factory=_empty_task_metadata_list)
+    cache_warm_usage: list[Usage] = Field(default_factory=list)
+    cache_warming: CacheWarmingStatus | None = None
 
 
 MultiUIExtraItem = (

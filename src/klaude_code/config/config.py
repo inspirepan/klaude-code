@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from klaude_code.auth.env import get_auth_env
 from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.protocol import llm_param
+from klaude_code.protocol.models.cache_warming import CacheWarmingMode
 from klaude_code.protocol.sub_agent import iter_sub_agent_profiles
 
 type ModelPreference = str | list[str] | None
@@ -409,6 +410,16 @@ def _model_similarity_names(model: ModelEntry) -> list[str]:
     return [model.model_name, *model.model_alias]
 
 
+def _normalize_cache_warming(value: object) -> CacheWarmingMode:
+    match value:
+        case "off" | False:
+            return "off"
+        case "always":
+            return "always"
+        case _:
+            return "streaming"
+
+
 class UserConfig(BaseModel):
     """User configuration (what gets saved to disk)."""
 
@@ -418,10 +429,13 @@ class UserConfig(BaseModel):
     sub_agent_models: dict[str, ModelPreference] = Field(default_factory=dict)
     sub_agent_model_decision_tree: str | None = None
     theme: str | None = None
+    cache_warming: CacheWarmingMode | None = None
     # Max concurrently running headless sessions (spawned via `klaude run`).
     # Web search provider chain override; None means "use builtin defaults".
     web_search: WebSearchConfig | None = None
     provider_list: list[UserProviderConfig] = Field(default_factory=lambda: [])
+
+    _validate_cache_warming = field_validator("cache_warming", mode="before")(_normalize_cache_warming)
 
     @model_validator(mode="before")
     @classmethod
@@ -435,6 +449,7 @@ _MERGEABLE_USER_FIELDS = (
     "compact_model",
     "sub_agent_model_decision_tree",
     "theme",
+    "cache_warming",
     "web_search",
 )
 
@@ -515,6 +530,7 @@ class Config(BaseModel):
     sub_agent_models: dict[str, ModelPreference] = Field(default_factory=dict)
     sub_agent_model_decision_tree: str | None = None
     theme: str | None = None
+    cache_warming: CacheWarmingMode = "streaming"
     # Web search provider chain (merged builtin defaults + user override).
     web_search: WebSearchConfig = Field(default_factory=default_web_search_config)
     provider_list: list[ProviderConfig] = Field(default_factory=lambda: [])
@@ -526,6 +542,8 @@ class Config(BaseModel):
     _user_config_baseline: UserConfig | None = None
     # Internal: lazily built case-insensitive provider index (casefold name -> providers)
     _provider_index: dict[str, list[ProviderConfig]] | None = None
+
+    _validate_cache_warming = field_validator("cache_warming", mode="before")(_normalize_cache_warming)
 
     @model_validator(mode="before")
     @classmethod
@@ -960,6 +978,7 @@ class Config(BaseModel):
             else None
         )
         user_config.theme = self.theme if self.theme != builtin.theme else None
+        user_config.cache_warming = self.cache_warming if self.cache_warming != builtin.cache_warming else None
         user_config.web_search = self.web_search if self.web_search != builtin.web_search else None
 
         # For sub_agent_models, only save entries that differ from builtin

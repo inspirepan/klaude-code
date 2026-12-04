@@ -2,23 +2,34 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from contextlib import aclosing
 
 from klaude_code.agent.agent_profile import AgentProfile, ModelProfileProvider
+from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.agent.user_input import freeze_user_input_for_history
+from klaude_code.config import load_config
 from klaude_code.llm import LLMClientABC
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events, message, user_interaction
 from klaude_code.protocol.background_task import format_task_response
 from klaude_code.protocol.message import QueuedUserInput, UserInputPayload
 from klaude_code.protocol.models import TaskMetadata
+from klaude_code.protocol.models.cache_warming import CacheWarmingMode
 from klaude_code.protocol.peer import validate_external_message_id
 from klaude_code.session import Session
 from klaude_code.tool import build_todo_context, get_registry
 from klaude_code.tool.core.context import PeerControlPort, RunSubtask
 from klaude_code.tool.shell.task_manager import ShellTaskManager
+
+
+def _cache_warming_mode() -> CacheWarmingMode:
+    try:
+        return load_config().cache_warming
+    except (OSError, ValueError):
+        return "off"
 
 
 class Agent:
@@ -47,6 +58,11 @@ class Agent:
         self.session: Session = session
         self.profile: AgentProfile = profile
         self.hygiene_state = ContextHygieneState()
+        self.cache_warmer = (
+            CacheWarmer(session, _cache_warming_mode)
+            if session.sub_agent_state is None and session.parent_session_id is None
+            else None
+        )
         self.compact_llm_client: LLMClientABC | None = compact_llm_client
         self._current_task: TaskExecutor | None = None
         self._steering_queue: list[QueuedUserInput] = list(session.steering_queue)
@@ -352,6 +368,8 @@ class Agent:
         needs to cancel the owning asyncio.Task to inject asyncio.CancelledError.
         """
 
+        if self.cache_warmer is not None:
+            self.cache_warmer.cancel("agent run interrupted")
         self._last_interrupt_show_notice = True
         self._last_interrupt_prefill_text = None
         if self._current_task is not None:
@@ -400,16 +418,22 @@ class Agent:
             apply_llm_client_change=self._apply_llm_client_change,
             inject_pending_inputs=self.inject_pending_inputs,
             inject_follow_up=self.inject_follow_up,
+            cache_warmer=self.cache_warmer,
         )
 
         task = TaskExecutor(context)
         self._current_task = task
 
         try:
-            async for event in task.run(user_input):
-                yield event
+            async with aclosing(task.run(user_input)) as events_iter:
+                async for event in events_iter:
+                    yield event
         finally:
             self._current_task = None
+
+    async def stop_cache_warming(self, reason: str = "inactive") -> None:
+        if self.cache_warmer is not None:
+            await self.cache_warmer.stop(reason)
 
     async def replay_history(self) -> AsyncGenerator[events.Event]:
         """Yield UI events reconstructed from saved conversation history."""
@@ -426,6 +450,8 @@ class Agent:
     def set_model_profile(self, profile: AgentProfile) -> None:
         """Apply a fully constructed profile to the agent."""
 
+        if self.cache_warmer is not None and self.profile.llm_client is not profile.llm_client:
+            self.cache_warmer.cancel("model changed")
         self.profile = profile
         self.session.model_name = profile.llm_client.model_name
 

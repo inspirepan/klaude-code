@@ -1,9 +1,12 @@
+import math
+
 from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
 from klaude_code.protocol import events
-from klaude_code.protocol.models import SessionIdUIExtra, TaskMetadata
+from klaude_code.protocol.models import SessionIdUIExtra, TaskMetadata, Usage
+from klaude_code.protocol.models.cache_warming import CacheWarmingStatus
 from klaude_code.session import Session
 from klaude_code.tui.components.common import truncate_middle
 from klaude_code.tui.components.metadata import SessionMetadataContent
@@ -20,11 +23,10 @@ def render_notice(e: events.NoticeEvent) -> RenderableType:
     return truncate_middle(content, base_style=style)
 
 
-def _session_cost_summary(metadata: list[TaskMetadata]) -> str:
+def _session_cost_summary(metadata: list[TaskMetadata], *, additional_usage: list[Usage] | None = None) -> str:
     costs: dict[str, float] = {}
     unknown = 0
-    for meta in metadata:
-        usage = meta.usage
+    for usage in [*(meta.usage for meta in metadata), *(additional_usage or [])]:
         if usage is not None and usage.total_cost is not None:
             costs[usage.currency] = costs.get(usage.currency, 0.0) + usage.total_cost
         else:
@@ -47,16 +49,35 @@ def _session_usage_list(metadata: list[TaskMetadata], *, show_context_and_time: 
     return grid
 
 
+def _render_cache_warming(status: CacheWarmingStatus) -> Text:
+    text = f"Cache warming  {status.mode} · {status.state}"
+    if status.reason:
+        text += f" ({status.reason})"
+    if status.next_warm_in_s is not None:
+        minutes, seconds = divmod(math.ceil(status.next_warm_in_s), 60)
+        countdown = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+        text += f" · in {countdown}"
+    if status.expected_savings is not None and status.state != "inactive":
+        text += f" · est. savings ${status.expected_savings:.3f}"
+    return Text(text, style=ThemeKey.SESSION_STATUS)
+
+
 def render_session_stats(e: events.SessionStatsEvent) -> RenderableType:
     """Render settled session costs first, retaining all available usage metrics."""
     stats = e.stats
     legacy_metadata = stats.by_model
-    if not legacy_metadata and (stats.usage.total_tokens or stats.usage.total_cost is not None):
+    if (
+        not legacy_metadata
+        and not stats.cache_warm_usage
+        and (stats.usage.total_tokens or stats.usage.total_cost is not None)
+    ):
         legacy_metadata = [TaskMetadata(model_name="All agents", usage=stats.usage)]
     attributed = bool(stats.main_agent_by_model or stats.sub_agent_runs or not legacy_metadata)
     total_metadata = [*stats.main_agent_by_model, *stats.sub_agent_runs] if attributed else legacy_metadata
     total = Text("Total cost  ", style=ThemeKey.SESSION_STATUS)
-    total.append(_session_cost_summary(total_metadata), style=ThemeKey.SESSION_STATUS)
+    total.append(
+        _session_cost_summary(total_metadata, additional_usage=stats.cache_warm_usage), style=ThemeKey.SESSION_STATUS
+    )
     messages = Text(
         f"Messages  {stats.user_messages_count:,} user · {stats.assistant_messages_count:,} assistant\n"
         f"Tools     {stats.tool_calls_count:,} calls · {stats.tool_results_count:,} results",
@@ -96,6 +117,7 @@ def render_session_stats(e: events.SessionStatsEvent) -> RenderableType:
         Text("Settled usage only; running usage excluded.", style=ThemeKey.METADATA_DIM),
         Text(),
         messages,
+        *([_render_cache_warming(stats.cache_warming)] if stats.cache_warming is not None else []),
         Text(),
         usage_content,
         Text(),

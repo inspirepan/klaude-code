@@ -5,6 +5,7 @@ import heapq
 import json
 import time
 import uuid
+from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -79,6 +80,7 @@ class Session(BaseModel):
     work_dir: Path
     title: str | None = None
     conversation_history: list[message.HistoryEvent] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
+    cache_warm_requests: list[message.LLMRequestEntry] = Field(default_factory=list, exclude=True)
     sub_agent_state: SubAgentState | None = None
     file_tracker: dict[str, FileStatus] = Field(default_factory=dict)
     file_change_summary: FileChangeSummary = Field(default_factory=FileChangeSummary)
@@ -262,6 +264,7 @@ class Session(BaseModel):
         session._last_request_usage = last_request_usage(item for _, item in rows if item is not None)
         scan = scan_history(rows)
         session.conversation_history = scan.active
+        session.cache_warm_requests = scan.cache_warm_requests
         session._history_lines = scan.active_lines
         session._line_count = len(rows)
         return session
@@ -369,9 +372,13 @@ class Session(BaseModel):
                 if not isinstance(item, message.UserMessage) or item.id is None or item.id not in existing_ids
             ]
 
-        self.conversation_history.extend(items)
-        # Every appended item becomes exactly one jsonl line, in order.
-        self._history_lines.extend(range(self._line_count, self._line_count + len(items)))
+        # Warming records occupy ledger lines without shifting conversation indices.
+        for line, item in enumerate(items, self._line_count):
+            if isinstance(item, message.LLMRequestEntry) and item.kind == "cache_warm":
+                self.cache_warm_requests.append(item)
+            else:
+                self.conversation_history.append(item)
+                self._history_lines.append(line)
         self._line_count += len(items)
         self._last_request_usage = update_last_request_usage(self._last_request_usage, items)
         self._invalidate_messages_count_cache()
@@ -655,6 +662,20 @@ class Session(BaseModel):
         result = [summary_message, *[_convert(it) for it in kept]]
         return self._strip_dangling_tool_calls(result)
 
+    def copy_history_prefix(self, *, until_index: int | None = None) -> list[message.HistoryEvent]:
+        """Copy the active prefix with compaction anchors rebased to a new ledger."""
+        history = (
+            self.conversation_history[:until_index]
+            if until_index is not None and until_index >= 0
+            else self.conversation_history
+        )
+        copied = [item.model_copy(deep=True) for item in history]
+        for item in copied:
+            if isinstance(item, message.CompactionEntry) and item.first_kept_line is not None:
+                kept = bisect_left(self._history_lines, item.first_kept_line, hi=len(copied))
+                item.first_kept_index = item.first_kept_line = kept
+        return copied
+
     def fork(self, *, new_id: str | None = None, until_index: int | None = None) -> Session:
         """Create a new session as a fork of the current session.
 
@@ -685,12 +706,7 @@ class Session(BaseModel):
         forked.file_change_summary = self.file_change_summary.model_copy(deep=True)
         forked.todos = [todo.model_copy(deep=True) for todo in self.todos]
 
-        history_to_copy = (
-            self.conversation_history[:until_index]
-            if (until_index is not None and until_index >= 0)
-            else self.conversation_history
-        )
-        items = [it.model_copy(deep=True) for it in history_to_copy]
+        items = self.copy_history_prefix(until_index=until_index)
         if items:
             forked.append_history(items)
             # A fork starts a new request lineage even when it shares history.

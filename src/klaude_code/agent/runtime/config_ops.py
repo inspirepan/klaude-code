@@ -550,7 +550,9 @@ class ConfigHandler:
         await self._emit_event(
             events.SessionStatsEvent(
                 session_id=agent.session.id,
-                stats=build_session_stats_ui_extra(agent.session),
+                stats=build_session_stats_ui_extra(
+                    agent.session, cache_warming=agent.cache_warmer.status if agent.cache_warmer is not None else None
+                ),
             )
         )
 

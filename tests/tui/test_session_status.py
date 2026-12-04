@@ -1,14 +1,57 @@
 import asyncio
+from io import StringIO
 
 import pytest
+from rich.console import Console
 
 from klaude_code.protocol import events, tools
+from klaude_code.protocol.models import SessionStatsUIExtra, TaskMetadata, Usage
+from klaude_code.protocol.models.cache_warming import CacheWarmingStatus
 from klaude_code.protocol.models.session_status import SessionStatus
 from klaude_code.tui.commands import PromptStatusLine
+from klaude_code.tui.components.command_output import render_session_stats
+from klaude_code.tui.components.rich.theme import get_theme
 from klaude_code.tui.display import TUIDisplay
 
 from .test_transcript_rebuild import _welcome
 from .test_transcript_toggle import make_envelope, patch_scrollback_writes
+
+
+@pytest.mark.parametrize(
+    ("status", "rendered"),
+    [
+        (
+            CacheWarmingStatus(mode="always", state="scheduled", next_warm_in_s=270, expected_savings=0.075),
+            "always · scheduled · in 4m 30s · est. savings $0.075",
+        ),
+        (
+            CacheWarmingStatus(mode="streaming", state="inactive", reason="expected savings below threshold"),
+            "streaming · inactive (expected savings below threshold)",
+        ),
+    ],
+)
+def test_status_shows_cache_warming_and_includes_its_cost(status: CacheWarmingStatus, rendered: str) -> None:
+    stats = SessionStatsUIExtra(
+        session_id="session",
+        events_file_path="events.jsonl",
+        user_messages_count=1,
+        assistant_messages_count=1,
+        tool_calls_count=0,
+        tool_results_count=0,
+        total_messages_count=2,
+        usage=Usage(input_cost=0.4, cache_read_cost=0.03),
+        task_count=1,
+        main_agent_by_model=[TaskMetadata(model_name="model", usage=Usage(input_cost=0.4))],
+        cache_warm_usage=[Usage(cache_read_cost=0.03)],
+        cache_warming=status,
+    )
+    output = StringIO()
+    Console(file=output, width=120, theme=get_theme().app_theme).print(
+        render_session_stats(events.SessionStatsEvent(session_id="session", stats=stats))
+    )
+    assert f"Cache warming  {rendered}" in output.getvalue()
+    assert "Total cost  USD 0.4300" in output.getvalue()
+    assert "Main agent · USD 0.4000" in output.getvalue()
 
 
 def test_live_status_survives_history_and_transcript_rebuilds(monkeypatch: pytest.MonkeyPatch) -> None:

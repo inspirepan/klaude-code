@@ -8,7 +8,7 @@ def build_prompt_cache_payload(
     cache_retention: str | None,
 ) -> ResponseCreateParamsBase:
     """Build OpenAI prompt cache parameters for Responses-compatible requests."""
-    if cache_retention == "short":
+    if cache_retention in {"none", "short"}:
         return {}
     if supports_prompt_cache_options_ttl(model_id):
         return {"prompt_cache_options": {"ttl": "30m"}}

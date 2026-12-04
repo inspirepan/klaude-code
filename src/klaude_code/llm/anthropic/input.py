@@ -356,7 +356,7 @@ def convert_history_to_input(
     history: list[message.Message],
     model_name: str | None,
     *,
-    cache_ttl: Literal["5m", "1h"] = "5m",
+    cache_ttl: Literal["5m", "1h"] | None = "5m",
     inline_payload_budget_bytes: int | None = None,
     single_image_dimensions: bool = False,
 ) -> list[BetaMessageParam]:
@@ -399,7 +399,8 @@ def convert_history_to_input(
                 continue
 
     flush_tool_blocks()
-    _add_cache_control(messages, ttl=cache_ttl)
+    if cache_ttl is not None:
+        _add_cache_control(messages, ttl=cache_ttl)
     images = list(_image_blocks(messages))
     for contents, index, image in images[: max(0, len(images) - _MAX_REQUEST_IMAGES)]:
         contents[index] = _image_omission(image, "image count limit")
@@ -410,13 +411,14 @@ def convert_system_to_input(
     system: str | None,
     system_messages: list[message.SystemMessage] | None = None,
     *,
-    cache_ttl: Literal["5m", "1h"] = "5m",
+    cache_ttl: Literal["5m", "1h"] | None = "5m",
 ) -> list[BetaTextBlockParam]:
     blocks: list[BetaTextBlockParam] = [
-        {"type": "text", "text": text, "cache_control": ephemeral_cache_control(cache_ttl)}
-        for text in split_system_prompt_for_cache(system)
-        if text and text.strip()
+        {"type": "text", "text": text} for text in split_system_prompt_for_cache(system) if text and text.strip()
     ]
+    if cache_ttl is not None:
+        for block in blocks:
+            block["cache_control"] = ephemeral_cache_control(cache_ttl)
     has_explicit_cache_block = bool(blocks)
 
     if system_messages:
@@ -425,7 +427,7 @@ def convert_system_to_input(
             if system_text.strip():
                 blocks.append({"type": "text", "text": system_text})
 
-    if blocks and not has_explicit_cache_block:
+    if cache_ttl is not None and blocks and not has_explicit_cache_block:
         blocks[-1]["cache_control"] = ephemeral_cache_control(cache_ttl)
     return blocks
 

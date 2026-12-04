@@ -82,6 +82,7 @@ def get_example_config() -> _schema.UserConfig:
         main_model="opus",
         fast_model=["haiku", "gemini-flash", "gpt-5-nano"],
         compact_model=["gemini-flash", "haiku"],
+        cache_warming="streaming",
         sub_agent_models={"general-purpose": "sonnet", "finder": "haiku"},
         provider_list=[
             _schema.UserProviderConfig(
@@ -128,6 +129,7 @@ def create_example_config() -> bool:
         "# Run `klaude models` to see available models.\n"
         "# Tip: you can pick a provider explicitly with `model@provider` (e.g. `sonnet@openrouter`).\n"
         "# If you omit `@provider` (e.g. `sonnet`), klaude picks the first configured provider with credentials.\n"
+        '# Set cache_warming to "off", "streaming", or "always".\n'
         "#\n"
         "# Built-in providers (anthropic, openai, openrouter, deepseek) are available automatically.\n"
         "# Just set the corresponding API key environment variable to use them.\n\n"
