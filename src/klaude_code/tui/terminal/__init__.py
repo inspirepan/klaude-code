@@ -25,6 +25,10 @@ def supports_kitty_graphics() -> bool:
     if "herdr" in term_program or os.environ.get("HERDR_ENV") == "1":
         return True
 
+    # Rex supports Kitty graphics through its terminal server.
+    if term_program == "rex":
+        return True
+
     # Warp supports Kitty graphics protocol since v0.2025.03.26
     if "warp" in term_program:
         return True

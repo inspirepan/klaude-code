@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from klaude_code.tui.terminal import image as terminal_image
+from klaude_code.tui.terminal import supports_kitty_graphics
 
 # Captured before the autouse fixture stubs the module attribute.
 _REAL_FILE_TRANSMISSION_DETECTION = terminal_image._supports_kitty_file_transmission  # pyright: ignore[reportPrivateUsage]
@@ -177,6 +178,25 @@ def test_print_kitty_image_falls_back_when_unsupported(monkeypatch: pytest.Monke
     terminal_image.print_kitty_image(png_path, file=output)
 
     assert output.getvalue().strip() == f"[[Image: {png_path}]]"
+
+
+def test_print_kitty_image_uses_inline_transmission_in_rex(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in ("HERDR_ENV", "KONSOLE_VERSION", "SSH_TTY", "SSH_CONNECTION", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM_PROGRAM", "rex")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(terminal_image, "supports_kitty_graphics", supports_kitty_graphics.__wrapped__)
+    monkeypatch.setattr(terminal_image, "_supports_kitty_file_transmission", _REAL_FILE_TRANSMISSION_DETECTION)
+
+    png_path = tmp_path / "photo.png"
+    data = _png_bytes()
+    png_path.write_bytes(data)
+    output = io.StringIO()
+    terminal_image.print_kitty_image(png_path, file=output)
+
+    payload = output.getvalue()
+    assert "t=f" not in payload
+    assert f";{base64.standard_b64encode(data).decode('ascii')}\033\\" in payload
 
 
 def test_print_kitty_image_uses_file_transmission_when_supported(
