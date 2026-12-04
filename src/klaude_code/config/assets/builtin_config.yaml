@@ -843,6 +843,22 @@ provider_list:
   - <<: *gemini_flash_lite
     model_id: google/gemini-3.5-flash-lite
 
+# ######################################## youtu-gemini ########################################
+- provider_name: youtu-gemini
+  protocol: google
+  api_key: ${YOUTU_API_KEY}
+  base_url: https://api.youtu.uk/gemini
+  model_list:
+
+  - *gemini4_neon
+  - *gemini4_neon_low
+  - *gemini4_neon_high
+  - *gemini4_neon_xhigh
+  - *gemini4_hydrogen
+  - *gemini4_hydrogen_low
+  - *gemini4_hydrogen_high
+  - *gemini4_hydrogen_xhigh
+
 # ######################################## web search ########################################
 # WebSearch tool provider chain. Providers are tried in list order; a provider
 # is skipped when its API key is not set. Users can override the whole list

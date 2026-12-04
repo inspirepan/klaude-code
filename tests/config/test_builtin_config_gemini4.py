@@ -12,16 +12,18 @@ from klaude_code.protocol import llm_param
         ("hydrogen", llm_param.Cost(input=1.5, output=7.5, cache_read=0.075)),
     ],
 )
-def test_gemini4_model_resolves_across_providers(element: str, cost: llm_param.Cost) -> None:
+def test_gemini4_model_resolves_across_providers(
+    monkeypatch: pytest.MonkeyPatch, element: str, cost: llm_param.Cost
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setenv("YOUTU_API_KEY", "test-youtu-key")
     config = get_builtin_config()
-    expected_providers = ["google", "openrouter"]
-    config.provider_list = [p for p in config.provider_list if p.provider_name in expected_providers]
-    for provider in config.provider_list:
-        provider.disabled = False
-        provider.api_key = "test-key"
 
+    expected_providers = ["google", "openrouter"]
     tiers = [("", "medium"), (":low", "low"), (":high", "high")]
     if element in {"neon", "hydrogen"}:
+        expected_providers.append("youtu-gemini")
         tiers.append((":xhigh", "xhigh"))
 
     for suffix, effort in tiers:
@@ -40,8 +42,12 @@ def test_gemini4_model_resolves_across_providers(element: str, cost: llm_param.C
             assert resolved.thinking.reasoning_effort == effort
             assert resolved.thinking.budget_tokens is None
             assert resolved.cost == cost
+            if provider_name == "youtu-gemini":
+                assert resolved.protocol is llm_param.LLMClientProtocol.GOOGLE
+                assert resolved.base_url == "https://api.youtu.uk/gemini"
+                assert resolved.api_key == "test-youtu-key"
 
-    for provider_name in expected_providers:
+    for provider_name in ("google", "openrouter"):
         prefix = "google/" if provider_name == "openrouter" else ""
         assert (
             config.get_model_config(f"gemini-flash-lite@{provider_name}").model_id == f"{prefix}gemini-3.5-flash-lite"
