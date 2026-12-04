@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import shutil
+import signal
 import sys
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from pathlib import Path
@@ -47,6 +48,7 @@ from klaude_code.tui.input.pt_theme import CLASS_TOOL_RESULT, configure_pt_theme
 from klaude_code.tui.terminal.color import is_light_terminal_background
 from klaude_code.tui.terminal.control import install_sigint_interrupt
 from klaude_code.tui.terminal.modal import collect_modal
+from klaude_code.tui.terminal.program_resume import ProgramResumeReporter, ResumeToken
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
 from klaude_code.tui.terminal.selector import (
     DEFAULT_PICKER_STYLE,
@@ -111,9 +113,48 @@ async def run_local(
     debug: bool = False,
     vanilla: bool = False,
     work_dir: Path | None = None,
+    resume_token: str | ResumeToken | None = None,
+    resume_executable: str | None = None,
 ) -> None:
-    with cancel_on_termination():
-        await _run_local_ui(session_id or uuid4().hex, model=model, debug=debug, vanilla=vanilla, work_dir=work_dir)
+    program_resume: ProgramResumeReporter | None = None
+
+    def _suppress_resume() -> None:
+        if program_resume is not None:
+            program_resume.suppress_writes()
+
+    with cancel_on_termination(on_terminate=_suppress_resume) as termination:
+        program_resume = ProgramResumeReporter.from_terminal(
+            token=resume_token,
+            executable=resume_executable,
+            vanilla=vanilla,
+            debug=debug,
+            should_suppress=lambda: termination.terminated_by_signal,
+        )
+        loop = asyncio.get_running_loop()
+        previous_sigcont = None
+        user_initiated_exit = False
+        try:
+            if program_resume is not None and hasattr(signal, "SIGCONT"):
+                previous = signal.getsignal(signal.SIGCONT)
+                if previous in (signal.SIG_DFL, signal.SIG_IGN, None):
+                    with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                        loop.add_signal_handler(signal.SIGCONT, program_resume.force_refresh)
+                        previous_sigcont = signal.SIG_DFL if previous is None else previous
+            user_initiated_exit = await _run_local_ui(
+                session_id or uuid4().hex,
+                model=model,
+                debug=debug,
+                vanilla=vanilla,
+                work_dir=work_dir,
+                program_resume=program_resume,
+            )
+        finally:
+            if previous_sigcont is not None:
+                loop.remove_signal_handler(signal.SIGCONT)
+                signal.signal(signal.SIGCONT, previous_sigcont)
+            if program_resume is not None:
+                with contextlib.suppress(Exception):
+                    await program_resume.close(clear=user_initiated_exit and not termination.terminated_by_signal)
 
 
 async def _run_local_ui(
@@ -123,8 +164,9 @@ async def _run_local_ui(
     debug: bool = False,
     vanilla: bool = False,
     work_dir: Path | None = None,
-) -> None:
-    """Render and operate the conversation owned by this process."""
+    program_resume: ProgramResumeReporter | None = None,
+) -> bool:
+    """Run the conversation and return whether the user deliberately exited."""
 
     update_terminal_title()
 
@@ -404,6 +446,12 @@ async def _run_local_ui(
     def _on_session_info(info: SessionInfoSnapshot) -> None:
         if program_status is not None and info.is_replay_snapshot:
             program_status.report_session_state(info.session_id, info.status, snapshot=True)
+        if program_resume is not None and info.work_dir:
+            program_resume.report_session(
+                session_id=info.session_id,
+                work_dir=info.work_dir,
+                has_user_messages=info.has_user_messages,
+            )
         if info.work_dir:
             # Completers, drag-drop conversion, and path shortening key off
             # the session's directory, which differs from the process CWD
@@ -622,6 +670,8 @@ async def _run_local_ui(
         exit_as_input=True,
     )
     input_provider.set_dequeue_pending_messages(_dequeue_pending_messages)
+    if program_resume is not None:
+        program_resume.add_suppress_check(lambda: input_provider.ended_by_tty_eof)
     from klaude_code.tui.task_panel import TaskPanel
 
     task_panel = TaskPanel(client, input_provider, tui_display.task_attention)
@@ -1002,6 +1052,7 @@ async def _run_local_ui(
     interaction_task: asyncio.Task[None] | None = None
     startup_task: asyncio.Task[None] | None = None
     exited_via_ctrl_c = False
+    user_initiated_exit = False
 
     try:
         await tui_display.start()
@@ -1021,23 +1072,36 @@ async def _run_local_ui(
             async for user_input in inputs:
                 if _is_exit_input(user_input.text):
                     if client.has_running_tasks():
-                        selected = await asyncio.to_thread(
-                            select_one,
-                            message="Stop running tasks, save this session, and exit?",
-                            items=[
-                                SelectItem[bool](
-                                    title=[("class:msg", "Keep working\n")], value=False, search_text="keep"
+                        closed = Event()
+                        try:
+                            selected = await collect_modal(
+                                lambda closed=closed: select_one(
+                                    message="Stop running tasks, save this session, and exit?",
+                                    items=[
+                                        SelectItem[bool](
+                                            title=[("class:msg", "Keep working\n")], value=False, search_text="keep"
+                                        ),
+                                        SelectItem[bool](
+                                            title=[("class:msg", "Stop tasks and exit\n")],
+                                            value=True,
+                                            search_text="stop",
+                                        ),
+                                    ],
+                                    use_search_filter=False,
+                                    initial_value=False,
+                                    style=DEFAULT_PICKER_STYLE(),
+                                    closed=closed,
                                 ),
-                                SelectItem[bool](
-                                    title=[("class:msg", "Stop tasks and exit\n")], value=True, search_text="stop"
-                                ),
-                            ],
-                            use_search_filter=False,
-                            initial_value=False,
-                            style=DEFAULT_PICKER_STYLE(),
-                        )
+                                closed,
+                                return_to_prompt=True,
+                            )
+                        except EOFError:
+                            if program_resume is not None:
+                                program_resume.suppress_writes()
+                            break
                         if selected is not True:
                             continue
+                    user_initiated_exit = True
                     break
                 if user_input.text.strip() == "":
                     continue
@@ -1076,7 +1140,10 @@ async def _run_local_ui(
 
     except KeyboardInterrupt:
         exited_via_ctrl_c = True
+        user_initiated_exit = True
     finally:
+        if program_resume is not None and input_provider.ended_by_tty_eof:
+            program_resume.suppress_writes()
         tui_display.set_progress_ui_suspended(False)
         for task in (watcher_task, interaction_task, startup_task):
             if task is not None and not task.done():
@@ -1121,3 +1188,5 @@ async def _run_local_ui(
             if Session.has_user_messages(client.session_id, work_dir=work_dir):
                 log((f"Session ID: {client.session_id}", info))
                 log((f"Resume with: klaude -r {short_id}", info))
+
+    return user_initiated_exit and not input_provider.ended_by_tty_eof

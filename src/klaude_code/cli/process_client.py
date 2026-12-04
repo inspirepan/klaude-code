@@ -185,6 +185,7 @@ def spawn_process(payload: dict[str, Any]) -> dict[str, Any]:
             stderr=output,
             start_new_session=True,
             cwd=directory,
+            env={key: value for key, value in os.environ.items() if key != "OSC7577_TOKEN"},
         )
     deadline = time.monotonic() + 30
     try:

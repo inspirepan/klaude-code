@@ -109,6 +109,10 @@ class _PromptPaused(Exception):
     """Internal signal used to pause the REPL while another prompt_toolkit app owns stdin."""
 
 
+class _UserCtrlDExit(EOFError):
+    """Ctrl-D on an empty editor."""
+
+
 class _TrackedThreadedCompleter(ThreadedCompleter):
     def __init__(
         self,
@@ -321,6 +325,7 @@ class PromptToolkitInput(InputProviderABC):
         self._agent_running = False
         self._prompt_active = False
         self._exit_requested = False
+        self._ended_by_tty_eof = False
         self._prompt_pause_waiter: asyncio.Future[None] | None = None
         self._external_input_pause_count = 0
         self._external_input_resume_event = asyncio.Event()
@@ -365,6 +370,10 @@ class PromptToolkitInput(InputProviderABC):
     def _handle_user_activity(self, _sender: object) -> None:
         if self._on_user_activity is not None:
             self._on_user_activity()
+
+    @property
+    def ended_by_tty_eof(self) -> bool:
+        return self._ended_by_tty_eof
 
     def request_exit(self) -> None:
         """End the input loop from the host.
@@ -619,6 +628,7 @@ class PromptToolkitInput(InputProviderABC):
             # Avoid reserving extra rows for completion menus in non-fullscreen mode.
             reserve_space_for_menu=0,
             erase_when_done=True,
+            eof_exception=_UserCtrlDExit,
             mouse_support=False,
             prompt_continuation=L0_CONTENT_PAD,
             placeholder=self._build_placeholder,
@@ -1474,9 +1484,9 @@ class PromptToolkitInput(InputProviderABC):
                     raise submitted
                 if submitted is None:
                     await prompt_task
-                    if self._exit_requested:
+                    if self._exit_requested or self._ended_by_tty_eof:
                         return
-                    # EOF/ctrl-c may submit an exit confirmation which the user cancels.
+                    # Ctrl-D/Ctrl-C may submit an exit confirmation which the user cancels.
                     prompt_task = asyncio.create_task(self._run_prompt())
                     continue
                 if self._exit_requested:
@@ -1527,6 +1537,7 @@ class PromptToolkitInput(InputProviderABC):
             await self._external_input_resume_event.wait()
             if self._exit_requested:
                 return
+            self._ended_by_tty_eof = False
             if self._pre_prompt is not None:
                 with contextlib.suppress(Exception):
                     self._pre_prompt()
@@ -1566,10 +1577,17 @@ class PromptToolkitInput(InputProviderABC):
                 queued_edit = self._queued_edit_active
             except _PromptPaused:
                 prompt_paused = True
-            except (EOFError, KeyboardInterrupt):
+            except (_UserCtrlDExit, KeyboardInterrupt):
                 if not self._exit_as_input:
                     raise
                 line = "exit"
+            except EOFError:
+                if self._exit_requested:
+                    return
+                self._ended_by_tty_eof = True
+                if not self._exit_as_input:
+                    raise
+                return
             finally:
                 self._prompt_active = False
                 self._cancel_model_catalog_request()

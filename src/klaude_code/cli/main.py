@@ -1,6 +1,10 @@
 import asyncio
+import contextlib
+import os
 import sys
 from collections.abc import Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +131,18 @@ def _preprocess_cli_args(args: list[str]) -> list[str]:
     return rewritten
 
 
+@dataclass(frozen=True, slots=True)
+class _ResumeStartup:
+    token: str = field(repr=False)
+    argv0: str
+    cwd: Path
+    path_env: str
+    virtual_env: str
+
+
+_resume_startup = ContextVar[_ResumeStartup | None]("resume_startup", default=None)
+
+
 class _PreprocessingTyperGroup(TyperGroup):
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         del ctx
@@ -141,15 +157,30 @@ class _PreprocessingTyperGroup(TyperGroup):
         windows_expand_args: bool = True,
         **extra: Any,
     ) -> Any:
-        click_args = _preprocess_cli_args(list(args) if args is not None else sys.argv[1:])
-        return super().main(
-            args=click_args,
-            prog_name=prog_name,
-            complete_var=complete_var,
-            standalone_mode=standalone_mode,
-            windows_expand_args=windows_expand_args,
-            **extra,
-        )
+        resume_token = os.environ.pop("OSC7577_TOKEN", None)
+        startup = None
+        if resume_token:
+            with contextlib.suppress(OSError):
+                startup = _ResumeStartup(
+                    token=resume_token,
+                    argv0=sys.argv[0] if sys.argv else "",
+                    cwd=Path.cwd(),
+                    path_env=os.environ.get("PATH", os.defpath),
+                    virtual_env=os.environ.get("VIRTUAL_ENV", ""),
+                )
+        context_token = _resume_startup.set(startup)
+        try:
+            click_args = _preprocess_cli_args(list(args) if args is not None else sys.argv[1:])
+            return super().main(
+                args=click_args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=standalone_mode,
+                windows_expand_args=windows_expand_args,
+                **extra,
+            )
+        finally:
+            _resume_startup.reset(context_token)
 
 
 def prepare_debug_logging(debug: bool) -> tuple[bool, Path | None]:
@@ -256,6 +287,8 @@ def main_callback(
 ) -> None:
     # Only run interactive mode when no subcommand is invoked
     if ctx.invoked_subcommand is None:
+        startup = _resume_startup.get()
+        _resume_startup.set(None)
         from klaude_code.app.session_lease import SessionInUseError
         from klaude_code.log import log
         from klaude_code.session import Session
@@ -286,7 +319,13 @@ def main_callback(
             raise typer.Exit(2)
 
         from klaude_code.tui.command.model_picker import ModelSelectStatus, select_model_interactive
+        from klaude_code.tui.terminal.program_resume import (
+            ResumeToken,
+            clear_resume_record_sync,
+            resolve_resume_executable,
+        )
 
+        resume_token = ResumeToken(startup.token) if startup is not None else None
         update_terminal_title()
 
         chosen_model = model
@@ -296,6 +335,8 @@ def main_callback(
             if model_result.status == ModelSelectStatus.SELECTED and model_result.model is not None:
                 chosen_model = model_result.model
             else:
+                if resume_token is not None and model_result.status == ModelSelectStatus.CANCELLED:
+                    clear_resume_record_sync(token=resume_token)
                 return
 
         # Resolve session id before entering asyncio loop
@@ -312,6 +353,8 @@ def main_callback(
                 log((str(exc), "red"))
                 raise typer.Exit(1) from None
             if selected is None:
+                if resume_token is not None:
+                    clear_resume_record_sync(token=resume_token)
                 return
             session_id = selected.id
             session_work_dir = Path(selected.work_dir)
@@ -415,6 +458,8 @@ def main_callback(
                     initial_selector=picker_initial,
                 )
                 if model_result.status != ModelSelectStatus.SELECTED or model_result.model is None:
+                    if resume_token is not None and model_result.status == ModelSelectStatus.CANCELLED:
+                        clear_resume_record_sync(token=resume_token)
                     raise typer.Exit(1)
                 chosen_model = model_result.model
                 # Save the selection as default
@@ -430,6 +475,12 @@ def main_callback(
         from klaude_code.skill.builtin_sync import sync_builtin_skills
         from klaude_code.tui.runner import run_local
 
+        resume_executable = None
+        if startup is not None:
+            resume_executable = resolve_resume_executable(
+                startup.argv0, cwd=startup.cwd, path_env=startup.path_env, virtual_env=startup.virtual_env
+            )
+
         sync_builtin_skills()
         debug_enabled, log_path = prepare_debug_logging(debug)
         if log_path:
@@ -437,7 +488,13 @@ def main_callback(
         try:
             asyncio.run(
                 run_local(
-                    session_id, model=chosen_model, debug=debug_enabled, vanilla=vanilla, work_dir=session_work_dir
+                    session_id,
+                    model=chosen_model,
+                    debug=debug_enabled,
+                    vanilla=vanilla,
+                    work_dir=session_work_dir,
+                    resume_token=resume_token,
+                    resume_executable=resume_executable,
                 )
             )
         except SessionInUseError:

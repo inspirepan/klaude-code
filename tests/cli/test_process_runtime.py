@@ -3,15 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from klaude_code.cli.process_client import request
+import pytest
+
+from klaude_code.cli.process_client import request, spawn_process
 from klaude_code.session import Session
 
 
@@ -27,6 +31,46 @@ for name in ('klaude_code.app.runtime', 'klaude_code.agent', 'klaude_code.llm', 
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
     assert [row["id"] for row in json.loads(proc.stdout)["sessions"]] == [session.id]
+
+
+def test_spawn_process_excludes_osc7577_token_from_worker_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OSC7577_TOKEN", "test-token")
+    monkeypatch.setenv("KLAUDE_TEST_WORKER_ENV", "retained")
+
+    def start_worker(command: list[str], **_kwargs: Any) -> Mock:
+        Path(command[-1]).with_suffix(".ready").write_text('{"ready": true}')
+        child = Mock()
+        child.poll.return_value = None
+        return child
+
+    with patch("klaude_code.cli.process_client.subprocess.Popen", side_effect=start_worker) as popen:
+        assert spawn_process({"work_dir": str(tmp_path)}) == {"ready": True}
+
+    worker_env = popen.call_args.kwargs.get("env", os.environ)
+    token_present = "OSC7577_TOKEN" in worker_env
+    assert not token_present
+    preserved_value = worker_env.get("KLAUDE_TEST_WORKER_ENV")
+    assert preserved_value == "retained"
+    assert os.environ["OSC7577_TOKEN"] == "test-token"
+
+
+def test_headless_entry_strips_osc7577_token(tmp_path: Path) -> None:
+    from klaude_code.cli import process_worker
+
+    async def run_background(_payload: dict[str, Any], ready: Callable[[dict[str, Any]], None]) -> None:
+        ready({"token_present": "OSC7577_TOKEN" in os.environ})
+
+    input_path = tmp_path / "worker.json"
+    input_path.write_text("{}")
+    with (
+        patch.dict(os.environ, {"OSC7577_TOKEN": "test-token"}),
+        patch.object(process_worker, "run_background", run_background),
+    ):
+        process_worker.main(input_path)
+
+    assert json.loads(input_path.with_suffix(".ready").read_text()) == {"token_present": False}
 
 
 def _headless_worker(connection: Connection, directory: str, terminate: bool = False) -> None:

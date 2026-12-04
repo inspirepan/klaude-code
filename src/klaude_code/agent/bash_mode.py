@@ -118,6 +118,7 @@ async def run_bash_command(
     log_path = tmp_root / f"klaude-bash-mode-{secrets.token_hex(8)}.log"
 
     env = os.environ.copy()
+    env.pop("OSC7577_TOKEN", None)
     env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",

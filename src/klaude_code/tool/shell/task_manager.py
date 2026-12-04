@@ -214,13 +214,15 @@ class ShellTaskManager:
             task = _Task(snapshot, directory, operation_id=operation_id, on_success=on_success)
             for suffix in ("log", "stdout", "stderr"):
                 (directory / f"{task_id}.{suffix}").touch()
+            child_env = env.copy()
+            child_env.pop("OSC7577_TOKEN", None)
             spawn = asyncio.create_task(
                 asyncio.create_subprocess_exec(
                     "bash",
                     "-lc",
                     f"set -o pipefail\n{command}",
                     cwd=work_dir,
-                    env=env,
+                    env=child_env,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

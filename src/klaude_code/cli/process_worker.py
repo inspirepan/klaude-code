@@ -70,6 +70,7 @@ async def _run_background(payload: dict[str, Any], ready: Callable[[dict[str, An
 
 
 def main(input_path: Path) -> None:
+    os.environ.pop("OSC7577_TOKEN", None)
     ready_path = input_path.with_suffix(".ready")
     published = False
 

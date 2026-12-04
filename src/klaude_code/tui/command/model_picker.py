@@ -126,6 +126,8 @@ def select_model_interactive(
             initial_search_text=initial_search_text,
             style=DEFAULT_PICKER_STYLE(),
         )
+        if selected is None:
+            return ModelSelectResult(status=ModelSelectStatus.CANCELLED)
         if isinstance(selected, str) and selected in names:
             return ModelSelectResult(status=ModelSelectStatus.SELECTED, model=selected)
     except KeyboardInterrupt:

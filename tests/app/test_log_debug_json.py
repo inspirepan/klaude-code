@@ -81,6 +81,12 @@ def test_debug_json_redacts_credential_keys_at_any_depth() -> None:
     assert '"api_key": null' in result
 
 
+def test_debug_json_redacts_osc7577_token() -> None:
+    result = debug_json({"osc7577_token": "test-token", "env": {"OSC7577_TOKEN": "test-token"}})
+
+    assert result == '{"osc7577_token": "***", "env": {"OSC7577_TOKEN": "***"}}'
+
+
 def test_debug_json_keeps_short_data_urls_and_plain_text() -> None:
     payload = {
         "icon": "data:image/gif;base64,R0lGOD",

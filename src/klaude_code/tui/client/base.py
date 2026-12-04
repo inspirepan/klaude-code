@@ -34,6 +34,7 @@ class SessionInfoSnapshot:
     follow_ups: tuple[str, ...] = field(default_factory=tuple)
     is_replay_snapshot: bool = False
     replay_through_event_seq: int = 0
+    has_user_messages: bool = False
 
 
 class RuntimeClient(Protocol):

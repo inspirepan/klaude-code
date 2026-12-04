@@ -9,6 +9,7 @@ from klaude_code.agent.runtime.llm import LLMClients
 from klaude_code.protocol import events, message, op
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.session import Session
+from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.client.local import LocalRuntimeClient
 from tests.fake_llm import FakeLLMClient
 
@@ -32,12 +33,14 @@ def test_local_turn_replay_and_shutdown(fake_llm: FakeLLMClient, tmp_path: Path)
 
         client = LocalRuntimeClient(None, on_envelope=consume, work_dir=tmp_path, vanilla=True)
         await client.start()
+        assert not client.session_info().has_user_messages
         client.start_display()
         fake_llm.enqueue(message.AssistantMessage(parts=[message.TextPart(text="local answer")]))
         await client.submit_and_wait(
             op.RunAgentOperation(session_id=client.session_id, input=UserInputPayload(text="hello"))
         )
         await client.wait_for_display_idle()
+        assert client.session_info().has_user_messages
         session_id = client.session_id
         await client.close()
         assert any(isinstance(event, events.WelcomeEvent) for event in received)
@@ -52,12 +55,54 @@ def test_local_turn_replay_and_shutdown(fake_llm: FakeLLMClient, tmp_path: Path)
 
         resumed = LocalRuntimeClient(session_id, on_envelope=replay, work_dir=tmp_path, vanilla=True)
         await resumed.start()
+        assert resumed.session_info().has_user_messages
+        assert resumed.session_info().is_replay_snapshot
         resumed.start_display()
         await resumed.wait_for_display_idle()
         assert any(isinstance(event, events.ReplayHistoryEvent) for event in replayed)
         before = fake_llm.call_count
         await resumed.close()
         assert fake_llm.call_count == before
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        message.UserMessage(parts=message.text_parts_from_str("saved prompt")),
+        message.ForkSummaryEntry(
+            summary="summary of the whole conversation",
+            source_session_id="original-session",
+            source_pivot_index=-1,
+            source_message_count=2,
+        ),
+    ],
+    ids=["user-message", "fork-summary-only"],
+)
+def test_resume_publishes_only_snapshots_with_loaded_history(
+    fake_llm: FakeLLMClient, tmp_path: Path, entry: message.HistoryEvent
+) -> None:
+    async def run() -> None:
+        saved = Session.create(work_dir=tmp_path)
+        saved.ensure_meta_exists()
+        saved.append_history([entry])
+        await saved.wait_for_flush()
+        snapshots: list[SessionInfoSnapshot] = []
+
+        async def consume(_envelope: events.EventEnvelope) -> None:
+            pass
+
+        client = LocalRuntimeClient(
+            saved.id, on_envelope=consume, on_session_info=snapshots.append, work_dir=tmp_path, vanilla=True
+        )
+        await client.start()
+        try:
+            assert client.session_info().has_user_messages
+            assert snapshots
+            assert all(info.work_dir == str(tmp_path.resolve()) and info.has_user_messages for info in snapshots)
+        finally:
+            await client.close()
 
     asyncio.run(run())
 
@@ -390,6 +435,9 @@ def test_local_interrupt_retracts_input_and_finishes_operation(
                     break
                 await asyncio.sleep(0.01)
             assert fake_llm.call_count == 1
+            await client.wait_for_display_idle()
+            assert client.session_info().has_user_messages
+            assert not client.session_info().is_replay_snapshot
             await client.submit_and_wait(
                 op.InterruptOperation(
                     session_id=client.session_id,
@@ -401,6 +449,7 @@ def test_local_interrupt_retracts_input_and_finishes_operation(
             await client.wait_for_display_idle()
             assert client.consume_interrupt_prefill() == "interrupt me"
             assert not client.is_running()
+            assert not client.session_info().has_user_messages
         finally:
             await client.close()
 
@@ -451,14 +500,18 @@ def test_buffered_initial_statuses_keep_replay_boundary_after_live_turn(
         saved.persist_runtime()
         await saved.wait_for_flush()
         seen: list[events.EventEnvelope] = []
+        snapshots: list[SessionInfoSnapshot] = []
 
         async def consume(envelope: events.EventEnvelope) -> None:
             seen.append(envelope)
 
-        client = LocalRuntimeClient(saved.id, on_envelope=consume, work_dir=tmp_path, vanilla=True)
+        client = LocalRuntimeClient(
+            saved.id, on_envelope=consume, on_session_info=snapshots.append, work_dir=tmp_path, vanilla=True
+        )
         await client.start()
         boundary = client.session_info().replay_through_event_seq
         assert boundary > 0 and client.session_info().is_replay_snapshot
+        assert snapshots[-1].is_replay_snapshot
         try:
             fake_llm.enqueue(message.AssistantMessage(parts=message.text_parts_from_str("new result")))
             await client.submit_and_wait(
@@ -467,6 +520,11 @@ def test_buffered_initial_statuses_keep_replay_boundary_after_live_turn(
             await client.components.wait_for_display_idle()
             assert not client.session_info().is_replay_snapshot
             assert client.session_info().replay_through_event_seq == boundary
+            assert snapshots[-1].has_user_messages and not snapshots[-1].is_replay_snapshot
+            snapshot_count = len(snapshots)
+            await client.emit_local_event(events.NoticeEvent(session_id=client.session_id, content="unchanged"))
+            await client.components.wait_for_display_idle()
+            assert len(snapshots) == snapshot_count
             client.start_display()
             await client.wait_for_display_idle()
             statuses = [item for item in seen if isinstance(item.event, events.SessionStatusEvent)]
@@ -533,6 +591,8 @@ def test_switch_to_preloaded_rewind_session_emits_welcome_and_replay_once(
             seen.clear()
             await client.switch_session(target.id)
             await client.wait_for_display_idle()
+            assert client.session_info().has_user_messages
+            assert client.session_info().is_replay_snapshot
             assert client.command_agent() is preloaded
             assert (
                 len(

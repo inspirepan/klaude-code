@@ -564,6 +564,7 @@ def test_pause_after_submission_restores_draft_once_and_host_exit_finishes(
                     with pytest.raises(StopAsyncIteration):
                         await asyncio.wait_for(anext(inputs), 3)
                 assert not app.is_running
+                assert not prompt.ended_by_tty_eof
             finally:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
@@ -623,6 +624,36 @@ def test_exit_releases_stdin_and_can_restart_after_cancelled_confirmation(
                     await _wait_until(lambda: app.is_running)
                     pipe.send_text("continue\r")
                     assert (await asyncio.wait_for(pending, 3)).text == "continue"
+                assert not prompt.ended_by_tty_eof
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                await inputs.aclose()
+                await prompt.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("exit_as_input", [False, True])
+def test_closed_input_marks_tty_eof_and_ends_prompt(monkeypatch: pytest.MonkeyPatch, exit_as_input: bool) -> None:
+    from prompt_toolkit.application.current import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    async def run() -> None:
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            prompt = PromptToolkitInput(exit_as_input=exit_as_input)
+            assert not prompt.ended_by_tty_eof
+            inputs = prompt._iter_inputs_inner()
+            pending = asyncio.create_task(anext(inputs))
+            try:
+                await _wait_until(lambda: prompt._session.app.is_running)
+                pipe.close()
+                with pytest.raises(StopAsyncIteration if exit_as_input else EOFError):
+                    await asyncio.wait_for(pending, 3)
+                assert prompt.ended_by_tty_eof
+                assert not prompt._session.app.is_running
             finally:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)

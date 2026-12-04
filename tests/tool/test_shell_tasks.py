@@ -55,6 +55,29 @@ async def _start(
     )
 
 
+def test_shell_task_strips_osc7577_token_from_child_env(tmp_path: Path) -> None:
+    async def run() -> None:
+        manager = ShellTaskManager(storage_root=tmp_path)
+        env = {**os.environ, "OSC7577_TOKEN": "test-token", "KLAUDE_TEST_SHELL_ENV": "kept"}
+        try:
+            snapshot = await manager.start(
+                session_id="test",
+                work_dir=tmp_path,
+                command='printf "%s|%s" "${OSC7577_TOKEN-unset}" "$KLAUDE_TEST_SHELL_ENV"',
+                description="Inspect child environment",
+                timeout_ms=None,
+                env=env,
+            )
+            await manager.wait_task("test", snapshot.task_id, wait_ms=3000)
+            output = await manager.read_output("test", snapshot.task_id)
+            assert output.output == "unset|kept"
+            assert env["OSC7577_TOKEN"] == "test-token"
+        finally:
+            await manager.aclose()
+
+    asyncio.run(run())
+
+
 def test_handoff_keeps_pid_and_executes_once(tmp_path: Path, isolated_home: Path) -> None:
     del isolated_home
 

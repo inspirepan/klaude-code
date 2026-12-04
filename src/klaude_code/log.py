@@ -315,7 +315,16 @@ _TRUNCATE_KEYS = {"thought_signature", "thoughtSignature"}
 
 # Credential keys redacted at any nesting depth; the application writes the debug
 # log unconditionally, so defense-in-depth beyond the call-site excludes.
-_SECRET_KEYS = {"api_key", "aws_access_key", "aws_secret_key", "aws_session_token", "authorization", "x-api-key"}
+_SECRET_KEYS = {
+    "api_key",
+    "aws_access_key",
+    "aws_secret_key",
+    "aws_session_token",
+    "authorization",
+    "osc7577_token",
+    "OSC7577_TOKEN",
+    "x-api-key",
+}
 
 # Sibling keys that mark a dict's "data" field as a media blob (provider image
 # blocks: Anthropic ``media_type``, Google ``mime_type``, OpenAI ``mimeType``).

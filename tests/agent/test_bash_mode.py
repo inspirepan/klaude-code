@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -61,3 +62,23 @@ def test_bash_mode_runs_basic_echo(monkeypatch: pytest.MonkeyPatch) -> None:
     output = _run_and_collect_output(session=session, session_id="s1", command="echo klaude-bash-smoke")
 
     assert "klaude-bash-smoke" in output
+
+
+def test_bash_mode_strips_osc7577_token_from_child_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_bash = shutil.which("bash")
+    if real_bash is None:
+        pytest.skip("bash is required")
+
+    monkeypatch.setenv("SHELL", real_bash)
+    monkeypatch.setenv("OSC7577_TOKEN", "test-token")
+    monkeypatch.setenv("KLAUDE_TEST_SHELL_ENV", "kept")
+    session = Session.create(work_dir=tmp_path)
+
+    output = _run_and_collect_output(
+        session=session,
+        session_id=session.id,
+        command='printf "%s|%s\\n" "${OSC7577_TOKEN-unset}" "$KLAUDE_TEST_SHELL_ENV"',
+    )
+
+    assert "unset|kept" in output.splitlines()
+    assert os.environ["OSC7577_TOKEN"] == "test-token"

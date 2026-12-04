@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -21,7 +22,7 @@ from klaude_code.app.session_state import live_descendant_session_ids
 from klaude_code.config import config_revision, load_config
 from klaude_code.config.model_catalog import build_model_catalog_entry
 from klaude_code.log import log_debug
-from klaude_code.protocol import events, op
+from klaude_code.protocol import events, message, op
 from klaude_code.protocol.background_task import TaskRequest, TaskResponse
 from klaude_code.protocol.model_catalog import ModelCatalog
 from klaude_code.protocol.peer import PeerMessage, PeerReceipt
@@ -269,29 +270,37 @@ class LocalRuntimeClient(DisplayABC):
         await self._display_queue.put(envelope)
 
     def _refresh_info(self) -> None:
-        self._info.is_replay_snapshot = not self._replay_complete.is_set()
         runtime = self.components.runtime
         actor = runtime.session_registry.get_session_actor(self.session_id)
         agent = actor.get_agent() if actor is not None else None
-        if agent is not None:
-            session = agent.session
-            llm = agent.profile.llm_client.get_llm_config()
-            self._info.model_config_name = session.model_config_name
-            self._info.active_model_name = llm.model_id
-            if isinstance(agent.profile.llm_client, FallbackLLMClient):
-                self._info.active_model_name = agent.profile.llm_client.active_candidate.selector.split("@", 1)[0]
-            self._info.provider_name = llm.provider_name
-            self._info.effort = llm.effective_effort
-            self._info.work_dir = str(session.work_dir)
-            self._info.title = session.title
-            self._info.steering = tuple(item.text for item in agent.steering_snapshot())
-            self._info.follow_ups = tuple(item.text for item in agent.follow_up_snapshot())
+        if agent is None:
+            return
+
+        info = replace(self._info, is_replay_snapshot=not self._replay_complete.is_set())
+        session = agent.session
+        llm = agent.profile.llm_client.get_llm_config()
+        info.model_config_name = session.model_config_name
+        info.active_model_name = llm.model_id
+        if isinstance(agent.profile.llm_client, FallbackLLMClient):
+            info.active_model_name = agent.profile.llm_client.active_candidate.selector.split("@", 1)[0]
+        info.provider_name = llm.provider_name
+        info.effort = llm.effective_effort
+        info.work_dir = str(session.work_dir)
+        info.title = session.title
+        info.steering = tuple(item.text for item in agent.steering_snapshot())
+        info.follow_ups = tuple(item.text for item in agent.follow_up_snapshot())
+        info.has_user_messages = bool(session.user_messages) or any(
+            isinstance(item, message.ForkSummaryEntry) for item in session.conversation_history
+        )
         if self._scheduler is not None:
-            self._info.status = self._scheduler.session_status(self.session_id)
-            self._info.state = self._info.status.category
+            info.status = self._scheduler.session_status(self.session_id)
+            info.state = info.status.category
         self._state_changed.set()
+        if info == self._info:
+            return
+        self._info = info
         if self._on_session_info is not None:
-            self._on_session_info(self._info)
+            self._on_session_info(info)
 
     def command_agent(self):
         actor = self.components.runtime.session_registry.get_session_actor(self.session_id)

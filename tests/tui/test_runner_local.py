@@ -233,6 +233,7 @@ class FakeInputProvider:
         self.prefills: list[str | None] = []
         self.interrupt_handler: Callable[[], None] | None = None
         self.startup_loading: list[bool] = []
+        self.ended_by_tty_eof = False
         self.exit_requests = 0
         self.input_text = ""
         self.call_log: list[tuple[str, Any]] = []
