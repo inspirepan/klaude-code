@@ -436,21 +436,43 @@ def select_questions[T](
         return any(_question_has_unconfirmed_edits(idx) for idx in range(len(questions)))
 
     def get_tabs_tokens() -> list[tuple[str, str]]:
+        tabs: list[tuple[str, str]] = []
         tokens: list[tuple[str, str]] = []
         if has_submit_tab:
             tokens.append(("class:meta", "← "))
         for idx, question in enumerate(questions):
             tab_style = "class:question_tab_active" if idx == active_tab_idx else "class:question_tab_inactive"
             check = "◐" if _question_has_unconfirmed_edits(idx) else ("✔" if answered_by_question[idx] else "☐")
-            tokens.append((tab_style, f" {check} {question.header} "))
-            tokens.append(("class:text", " "))
+            tabs.append((tab_style, f" {check} {question.header} "))
 
         if has_submit_tab:
             submit_style = "class:question_tab_active" if _is_submit_tab() else "class:question_tab_inactive"
-            tokens.append((submit_style, " ✔ Submit "))
-            tokens.append(("class:meta", " → · enter to confirm"))
+            tabs.append((submit_style, " ✔ Submit "))
+
+        columns = get_app().output.get_size().columns
+        available = columns - sum(_display_width(label) for _, label in tokens)
+        widths = [_display_width(label) for _, label in tabs]
+        first = 0
+        through_active = sum(widths[: active_tab_idx + 1]) + active_tab_idx
+        while through_active > available and first < active_tab_idx:
+            through_active -= widths[first] + 1
+            first += 1
+
+        for idx in range(first, len(tabs)):
+            style, label = tabs[idx]
+            if widths[idx] > available:
+                if idx == active_tab_idx:
+                    tokens.append((style, _trim_to_display_width(label, available)))
+                break
+            tokens.append((style, label))
+            available -= widths[idx]
+            if idx < len(questions) and available > 0:
+                tokens.append(("class:text", " "))
+                available -= 1
         else:
-            tokens.append(("class:meta", "enter to confirm"))
+            hint = " → · enter to confirm" if has_submit_tab else "enter to confirm"
+            if available > 0:
+                tokens.append(("class:meta", _trim_to_display_width(hint, available)))
         return tokens
 
     def get_header_tokens() -> list[tuple[str, str]]:

@@ -61,7 +61,7 @@ from klaude_code.tui.input.images import (
     capture_clipboard_tag,
     extract_images_from_text,
 )
-from klaude_code.tui.input.key_bindings import create_key_bindings
+from klaude_code.tui.input.key_bindings import create_key_bindings, should_submit_instead_of_accepting_completion
 from klaude_code.tui.input.paste import (
     expand_paste_markers,
     expand_paste_markers_for_history,
@@ -321,6 +321,7 @@ class PromptToolkitInput(InputProviderABC):
 
         self._bottom_bar = PromptBottomBar(
             invalidate=self._invalidate_app,
+            has_draft=lambda: bool(self._session.default_buffer.text),
             refresh_status=refresh_status,
             available_rows=self._get_bottom_bar_budget,
         )
@@ -918,7 +919,16 @@ class PromptToolkitInput(InputProviderABC):
         if status_hint:
             mode_hint = "tab to steer the agent" if self._is_btw_mode_active() else "tab to ask /btw"
             fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint), (CLASS_META, f" · {mode_hint}")])
-        if not self._is_btw_mode_active():
+        buffer = self._session.default_buffer
+        state = buffer.complete_state
+        if (
+            self._current_completion_context() is not None
+            and state is not None
+            and state.current_completion is not None
+            and not should_submit_instead_of_accepting_completion(buffer)
+        ):
+            fragments.append((CLASS_META, " · enter to accept"))
+        elif not self._is_btw_mode_active():
             submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
             fragments.append((CLASS_META, f" · {submit_hint}"))
         for line in self._bottom_bar.metadata_footer_lines:

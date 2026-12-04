@@ -170,6 +170,31 @@ def test_compact_bash_preserves_command_and_status_on_narrow_terminal() -> None:
     assert "Run tests" not in rendered
 
 
+@pytest.mark.parametrize("width", [40, 60, 120])
+@pytest.mark.parametrize(
+    ("status", "exit_code", "suffix"),
+    [("success", 0, "✓"), ("error", 42, "✗ exit 42"), ("error", None, "✗ · permission denied")],
+)
+def test_compact_bash_truncates_long_command_before_status(
+    width: int, status: Literal["success", "error"], exit_code: int | None, suffix: str
+) -> None:
+    renderer, output = _renderer_and_output()
+    renderer.console.width = width
+    asyncio.run(
+        _execute_and_flush(
+            renderer,
+            _bash_commands(
+                arguments=json.dumps({"command": "echo $(printf " + "长" * 200 + ")", "description": "Run command"}),
+                result="\npermission denied\ndetails",
+                status=status,
+                exit_code=exit_code,
+            ),
+        )
+    )
+
+    assert output.getvalue().strip().endswith(f"… {suffix}")
+
+
 def test_expanded_bash_keeps_command_and_output() -> None:
     renderer, output = _renderer_and_output()
     renderer.set_transcript_detail(Detail.FULL)

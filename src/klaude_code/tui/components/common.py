@@ -129,6 +129,16 @@ def truncate_middle_lines(
     return out
 
 
+def _split_trimmed_lines(text: str) -> list[str]:
+    lines = text.expandtabs(TAB_EXPAND_WIDTH).split("\n")
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return lines[start:end]
+
+
 def truncate_middle(
     text: str,
     max_lines: int = TRUNCATE_DISPLAY_MAX_LINES,
@@ -141,9 +151,6 @@ def truncate_middle(
 
     Applies `ThemeKey.TOOL_RESULT_TRUNCATED` style to truncation indicators.
     """
-    # Expand tabs to spaces to ensure correct alignment when Rich applies padding.
-    text = text.expandtabs(TAB_EXPAND_WIDTH)
-
     if max_lines <= 0:
         truncated_lines = text.split("\n")
         remaining = max(0, len(truncated_lines))
@@ -151,7 +158,7 @@ def truncate_middle(
             format_more_lines_indicator(remaining, indent=more_lines_indent), style=ThemeKey.TOOL_RESULT_TRUNCATED
         )
 
-    lines = [line for line in text.split("\n") if line.strip()]
+    lines = _split_trimmed_lines(text)
     truncated_lines = 0
     head_lines: list[str] = []
     tail_lines: list[str] = []
@@ -220,8 +227,7 @@ def truncate_head(
     more_lines_indent: int = 0,
 ) -> Text:
     """Truncate text to show only the first N lines."""
-    text = text.expandtabs(TAB_EXPAND_WIDTH)
-    lines = [line for line in text.split("\n") if line.strip()]
+    lines = _split_trimmed_lines(text)
 
     out = Text(overflow="fold")
     if base_style is not None:

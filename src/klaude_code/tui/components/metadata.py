@@ -9,7 +9,7 @@ from rich.tree import Tree
 from klaude_code.config.formatters import format_number
 from klaude_code.const import DEFAULT_MAX_TOKENS, LOW_CACHE_HIT_RATE_THRESHOLD
 from klaude_code.protocol import events
-from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem
+from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
 from klaude_code.tui.components.common import (
     create_grid,
     format_compact_token_values,
@@ -167,6 +167,14 @@ class _MetricCell:
 _METRIC_COLUMNS = ["in", "cache", "cache_write", "out", "thought", "ctx", "cost", "time", "tps", "steps"]
 
 
+def _net_input_tokens(usage: Usage) -> int:
+    cache_tokens = usage.cached_tokens + usage.cache_write_tokens
+    if usage.input_tokens < cache_tokens:
+        # The recorded input cannot include both cache counts (legacy Bedrock).
+        return usage.input_tokens
+    return usage.input_tokens - cache_tokens
+
+
 def _build_metric_cells(
     metadata: TaskMetadata,
     *,
@@ -179,21 +187,24 @@ def _build_metric_cells(
     usage = metadata.usage
 
     if usage is not None:
-        input_tokens = max(usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens, 0)
+        input_tokens = _net_input_tokens(usage)
         output_tokens = max(usage.output_tokens - usage.reasoning_tokens, 0)
 
         cells["in"] = _MetricCell("in", format_number(input_tokens))
         if usage.cached_tokens > 0:
             rate_suffix = ""
             rate_style: str = ThemeKey.METADATA_DIM
-            if usage.cache_hit_rate is not None:
-                if usage.cache_hit_rate >= 0.995:
+            rate = usage.cache_hit_rate
+            if input_tokens == usage.input_tokens:
+                rate = usage.cached_tokens / (input_tokens + usage.cached_tokens + usage.cache_write_tokens)
+            if rate is not None:
+                if rate >= 0.995:
                     rate_style = ThemeKey.METADATA_GREEN
-                elif usage.cache_hit_rate >= LOW_CACHE_HIT_RATE_THRESHOLD:
+                elif rate >= LOW_CACHE_HIT_RATE_THRESHOLD:
                     rate_style = ThemeKey.METADATA_DIM
                 else:
                     rate_style = ThemeKey.WARN
-                rate_suffix = f" ({usage.cache_hit_rate:.0%})"
+                rate_suffix = f" ({rate:.0%})"
             cells["cache"] = _MetricCell(
                 "cache", format_number(usage.cached_tokens), suffix=rate_suffix, suffix_style=rate_style
             )
@@ -450,7 +461,7 @@ def _compact_token_values(metadata: TaskMetadata) -> dict[str, str]:
     if usage is None:
         return {}
     return format_compact_token_values(
-        input_tokens=max(usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens, 0),
+        input_tokens=_net_input_tokens(usage),
         cached_tokens=usage.cached_tokens,
         cache_write_tokens=usage.cache_write_tokens,
         output_tokens=max(usage.output_tokens - usage.reasoning_tokens, 0),

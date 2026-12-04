@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import json
+import re
 import time
 import uuid
 from bisect import bisect_left
@@ -1093,14 +1094,20 @@ class Session(BaseModel):
                             )
                             yield events.BashCommandStartEvent(session_id=self.id, command=cmd, timestamp=msg_ts)
                         stdout = extract_xml_tag(text, "bash-stdout")
-                        if stdout and stdout != "(no output)":
+                        first_line, _, remaining_output = stdout.partition("\n")
+                        exit_match = re.fullmatch(r"Command exited with code (-?[0-9]+)", first_line)
+                        exit_code = int(exit_match[1]) if exit_match is not None else None
+                        if exit_match is not None:
+                            stdout = remaining_output
+                        cancelled = stdout == "(command cancelled)"
+                        if stdout and not cancelled:
                             yield events.BashCommandOutputDeltaEvent(
                                 session_id=self.id, content=stdout, timestamp=msg_ts
                             )
                         yield events.BashCommandEndEvent(
                             session_id=self.id,
-                            exit_code=None,
-                            cancelled="(command cancelled)" in (stdout or ""),
+                            exit_code=exit_code,
+                            cancelled=cancelled,
                             timestamp=msg_ts,
                         )
                     else:

@@ -15,6 +15,7 @@ from klaude_code.protocol.background_task import (
     BackgroundTaskResult,
     BackgroundTaskSnapshot,
     TaskReference,
+    TaskRequest,
     TaskResponse,
 )
 from klaude_code.protocol.models import SessionIdUIExtra, SubAgentState, TaskMetadata, TaskMetadataItem, Usage
@@ -37,6 +38,7 @@ from klaude_code.tui.commands import (
 from klaude_code.tui.components.background_tasks import (
     render_collaboration_result,
     render_sourced_message,
+    render_task_control,
     render_task_response,
 )
 from klaude_code.tui.components.rich.theme import get_theme
@@ -674,6 +676,25 @@ def test_fork_context_replay_renders_only_its_own_results(
             await display.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("detail", [Detail.COMPACT, Detail.FULL])
+def test_task_list_uses_recorded_time_for_elapsed_duration(detail: Detail) -> None:
+    event = events.TaskControlResultEvent(
+        session_id="main",
+        timestamp=110.0,
+        request=TaskRequest(action="list"),
+        response=TaskResponse(
+            tasks=[
+                task_snapshot(started_at=100.0),
+                task_snapshot("completed", description="completed task", started_at=100.0, ended_at=103.0),
+            ],
+        ),
+    )
+
+    output = plain(render_task_control(event, detail=detail))
+    assert "running · 10s" in output
+    assert "completed · 3s" in output
 
 
 def test_control_result_and_native_tools_are_readable_and_pageable() -> None:

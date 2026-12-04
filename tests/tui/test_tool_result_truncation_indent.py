@@ -4,6 +4,7 @@ from rich.console import Console
 from klaude_code.const import DIFF_MAX_RENDER_WIDTH
 from klaude_code.protocol import events, tools
 from klaude_code.protocol.models import DiffFileDiff, DiffLine, DiffSpan, DiffUIExtra
+from klaude_code.tui.components.common import truncate_head, truncate_middle
 from klaude_code.tui.components.diffs import render_structured_diff
 from klaude_code.tui.components.rich.theme import get_theme
 from klaude_code.tui.components.tools import FULL_TOOL_RESULT_MAX_LINES, render_tool_result
@@ -16,6 +17,11 @@ def _render_event_to_text(event: events.ToolResultEvent, *, detail: Detail = Det
     assert renderable is not None
     console.print(renderable)
     return console.export_text()
+
+
+@pytest.mark.parametrize("truncate", [truncate_head, truncate_middle])
+def test_tool_output_truncation_keeps_paragraph_breaks(truncate) -> None:
+    assert truncate("\n \n  first\n\n  second\n \n", max_lines=3).plain == "  first\n\n  second"
 
 
 def test_web_search_truncation_indicator_uses_result_padding() -> None:

@@ -16,6 +16,30 @@ def _render_metadata(event: events.TaskMetadataEvent, *, width: int, compact: bo
     return console.export_text(styles=False)
 
 
+@pytest.mark.parametrize(
+    ("input_tokens", "recorded_rate", "expected_input", "expected_rate"),
+    [(200, 0.9, 200, "75%"), (200, None, 200, "75%"), (1200, None, 200, None), (1200, 0.9, 200, "90%")],
+)
+def test_metadata_uses_legacy_bedrock_input_when_cache_exceeds_recorded_input(
+    input_tokens: int, recorded_rate: float | None, expected_input: int, expected_rate: str | None
+) -> None:
+    metadata = TaskMetadata(
+        model_name="claude",
+        provider="aws-bedrock",
+        usage=Usage(input_tokens=input_tokens, cached_tokens=900, cache_write_tokens=100, cache_hit_rate=recorded_rate),
+    )
+    event = events.TaskMetadataEvent(session_id="test", metadata=TaskMetadataItem(main_agent=metadata))
+
+    full = _render_metadata(event, width=120, compact=False)
+    assert f"in {expected_input}" in full
+    assert "cache 900" in full
+    if expected_rate is None:
+        assert "%" not in full
+    else:
+        assert f"({expected_rate})" in full
+    assert f"↑{expected_input}" in _render_metadata(event, width=120, compact=True)
+
+
 def test_task_metadata_wraps_details_under_identity_column() -> None:
     usage = Usage(
         input_tokens=10300,

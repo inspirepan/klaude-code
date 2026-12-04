@@ -311,15 +311,8 @@ def _build_context_renderables(
     renderables: list[RenderableType] = []
     warning_items = [warning for scope in ("user", "project") for warning in loaded_skill_warnings.get(scope, [])]
     entries = _aggregate_skill_warnings(warning_items)
-    warned_skills: set[tuple[str, str]] = set()
-    if detail.is_compact:
-        for entry in entries:
-            if isinstance(entry, _DuplicateWarning):
-                warned_skills.update((scope, entry.name) for scope, _path in entry.chain)
-            elif isinstance(entry, _NameMismatchWarning):
-                warned_skills.add((entry.scope, entry.skill_name))
-
     grouped_context: list[tuple[str, list[Text]]] = []
+    skill_summaries: list[Text] = []
     for scope in ("user", "project"):
         paths = loaded_memories.get(scope) or []
         if paths:
@@ -332,19 +325,28 @@ def _build_context_renderables(
 
     for scope in ("user", "project"):
         skills = loaded_skills.get(scope) or []
-        if skills:
-            skill_labels: list[Text] = []
-            for skill in skills:
-                label = Text(skill, style=ThemeKey.WELCOME_INFO)
-                if (scope, skill) in warned_skills:
-                    label.append(" •", style=ThemeKey.WARN)
-                skill_labels.append(label)
-            grouped_context.append((f"{scope} skills", skill_labels))
+        if not skills:
+            continue
+        label = f"{scope} skills"
+        if detail.is_compact:
+            skill_summaries.append(
+                Text.assemble(
+                    (label, ThemeKey.WELCOME_SCOPE),
+                    (f"  {len(skills)}", ThemeKey.WELCOME_INFO),
+                    (" · ", ThemeKey.LINES),
+                    ("ctrl-o to expand", ThemeKey.WELCOME_INFO),
+                )
+            )
+        else:
+            grouped_context.append((label, [Text(skill, style=ThemeKey.WELCOME_INFO) for skill in skills]))
 
-    if grouped_context:
+    if grouped_context or skill_summaries:
         if leading_spacing:
             renderables.append(Text())
-        renderables.append(_build_multi_column_tree("context", grouped_context))
+        context_tree = _build_multi_column_tree("context", grouped_context)
+        for summary in skill_summaries:
+            context_tree.add(summary)
+        renderables.append(context_tree)
 
     if warning_items:
         if leading_spacing or renderables:

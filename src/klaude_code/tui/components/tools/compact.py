@@ -148,30 +148,66 @@ def render_compact_tool_result(
         target_style = ThemeKey.TOOL_PARAM_FILE_PATH if presentation.subject_kind == "path" else ThemeKey.TOOL_PARAM
         if target:
             details.append(target, style=target_style)
+    suffix = Text()
     display_status = "error" if exit_code not in (None, 0) else status
-    _append_status(details, display_status)
+    _append_status(suffix, display_status)
     if exit_code not in (None, 0):
-        details.append(f" exit {exit_code}", style=ThemeKey.ERROR_DIM)
+        suffix.append(f" exit {exit_code}", style=ThemeKey.ERROR_DIM)
     elif display_status in ("error", "aborted"):
         error = next((line.strip() for line in result.splitlines() if line.strip()), "")
         if error:
-            details.append(" · ", style=ThemeKey.METADATA_DIM)
-            details.append(error, style=ThemeKey.ERROR)
+            suffix.append(" · ", style=ThemeKey.METADATA_DIM)
+            suffix.append(error, style=ThemeKey.ERROR)
+
+    if tool_name == tools.BASH:
+        body: RenderableType = _BashDetails(description, _BashResultSubject(details, suffix))
+    else:
+        details.append_text(suffix)
+        body = details
 
     return render_tool_call_tree(
         mark=_COMPACT_MARKS.get(tool_name, MARK_GENERIC),
         tool_name=presentation.name,
-        details=_with_description_column(description, details) if tool_name == tools.BASH else details,
+        details=body,
     )
 
 
+class _BashResultSubject:
+    def __init__(self, command: Text, suffix: Text) -> None:
+        self.command = command
+        self.suffix = suffix
+
+    def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
+        return Measurement(self.suffix.cell_len, self.command.cell_len + self.suffix.cell_len).with_maximum(
+            options.max_width
+        )
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        command_width = options.max_width - self.suffix.cell_len
+        if command_width <= 0:
+            # Diagnostics wider than the whole column need continuation lines.
+            suffix = self.suffix.copy()
+            suffix.overflow = "fold"
+            yield suffix
+            return
+        line = self.command.copy()
+        line.truncate(command_width, overflow="ellipsis")
+        line.append_text(self.suffix)
+        yield line
+
+
 class _BashDetails:
-    def __init__(self, description: str, subject: Text) -> None:
+    def __init__(self, description: str, subject: _BashResultSubject) -> None:
         self.description = description
         self.subject = subject
 
-    def _renderable(self, terminal_width: int) -> RenderableType:
-        if terminal_width < BASH_DESCRIPTION_MIN_TERMINAL_WIDTH:
+    def _renderable(self, terminal_width: int, available_width: int) -> RenderableType:
+        command_width = available_width - BASH_DESCRIPTION_COLUMN_WIDTH - 1
+        if (
+            not self.description
+            or terminal_width < BASH_DESCRIPTION_MIN_TERMINAL_WIDTH
+            or command_width <= self.subject.suffix.cell_len
+        ):
             return self.subject
         grid = Table.grid(padding=(0, 1))
         grid.add_column(width=BASH_DESCRIPTION_COLUMN_WIDTH, no_wrap=True, overflow="ellipsis")
@@ -180,15 +216,10 @@ class _BashDetails:
         return grid
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        yield from console.render(self._renderable(console.width), options)
+        yield from console.render(self._renderable(console.width, options.max_width), options)
 
     def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
-        return Measurement.get(console, options, self._renderable(console.width))
-
-
-def _with_description_column(description: str, subject: Text) -> RenderableType:
-    """Align Bash descriptions while preserving commands on narrow terminals."""
-    return _BashDetails(description, subject) if description else subject
+        return Measurement.get(console, options, self._renderable(console.width, options.max_width))
 
 
 def _bash_parts(args: dict[str, object]) -> tuple[str, str]:

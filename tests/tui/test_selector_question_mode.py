@@ -1,9 +1,20 @@
 from __future__ import annotations
 
 import sys
+import weakref
+from types import SimpleNamespace
 from typing import Any
 
 from _pytest.monkeypatch import MonkeyPatch
+from prompt_toolkit.application import Application
+from prompt_toolkit.application.current import create_app_session, set_app
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+from prompt_toolkit.layout.screen import Screen, WritePosition
+from prompt_toolkit.output import DummyOutput
 
 from klaude_code.tui.terminal import ask_user_question
 from klaude_code.tui.terminal.ask_user_question import (
@@ -61,6 +72,54 @@ def test_select_questions_returns_none_without_tty(monkeypatch: MonkeyPatch) -> 
         ]
     )
     assert result is None
+
+
+def test_question_tabs_follow_selection_in_narrow_pane(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    questions = [
+        QuestionPrompt(
+            header=f"问题 Question {idx}",
+            message="Pick",
+            items=[SelectItem(title=[("", "A")], value="a", search_text="a")],
+            multi_select=False,
+        )
+        for idx in range(1, 5)
+    ]
+
+    class NarrowOutput(DummyOutput):
+        def get_size(self) -> Size:
+            return Size(rows=16, columns=40)
+
+    def check_tabs(app: Application[Any], _closed: object) -> None:
+        tab_bar = app.layout.container.get_children()[0]
+        assert app.key_bindings is not None
+
+        def active_tab() -> str:
+            app.render_counter += 1
+            screen = Screen()
+            tab_bar.write_to_screen(screen, MouseHandlers(), WritePosition(0, 0, 40, 1), "", True, None)
+            return "".join(
+                screen.data_buffer[0][x].char
+                for x in range(40)
+                if "class:question_tab_active" in screen.data_buffer[0][x].style
+            )
+
+        with set_app(app):
+            assert "Question 1" in active_tab()
+            tab = app.key_bindings.get_bindings_for_keys((Keys.Tab,))[-1]
+            event = KeyPressEvent(weakref.ref(app.key_processor), None, [KeyPress(Keys.Tab)], [], False)
+            for idx in range(2, 5):
+                tab.handler(event)
+                assert f"Question {idx}" in active_tab()
+            tab.handler(event)
+            assert "Submit" in active_tab()
+            tab.handler(event)
+            assert "Question 1" in active_tab()
+
+    monkeypatch.setattr(ask_user_question, "run_modal", check_tabs)
+    with create_app_session(input=DummyInput(), output=NarrowOutput()):
+        assert select_questions(questions=questions) is None
 
 
 def test_select_questions_marks_terminal_title_until_cancelled(monkeypatch: MonkeyPatch) -> None:

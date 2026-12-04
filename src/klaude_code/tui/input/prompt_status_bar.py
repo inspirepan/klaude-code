@@ -34,7 +34,6 @@ _STATUS_SPINNER_FRAMES = ("·  ", "·· ", "···", " ··", "  ·", "   ")
 _STATUS_SPINNER_INTERVAL_SECONDS = 0.12
 _STARTUP_LOADING_TEXT = "Preparing session…"
 _QUEUE_DIVIDER = "── task end ──"
-_QUEUE_HINT = "↑ to recall queued messages"
 
 # Refresh the renderer-side status snapshot every N spinner ticks instead of
 # every tick. The snapshot only changes with the elapsed-time clock (second
@@ -61,10 +60,12 @@ class PromptBottomBar:
         self,
         *,
         invalidate: Callable[[], None],
+        has_draft: Callable[[], bool] | None = None,
         refresh_status: Callable[[], None] | None = None,
         available_rows: Callable[[], int | None] | None = None,
     ) -> None:
         self._invalidate = invalidate
+        self._has_draft = has_draft
         self._refresh_status = refresh_status
         self._available_rows = available_rows
 
@@ -448,7 +449,8 @@ class PromptBottomBar:
         # truncates the hint instead of the count.
         if hidden_count:
             header += f" · {hidden_count} more"
-        return f"{header} · {_QUEUE_HINT}"
+        recall_key = "alt-↑" if self._has_draft is not None and self._has_draft() else "↑"
+        return f"{header} · {recall_key} to recall queued messages"
 
     def _pending_entry_fragments(self, index: int, message: str, columns: int) -> StyleAndTextTuples:
         prefix = f"  {index}. "

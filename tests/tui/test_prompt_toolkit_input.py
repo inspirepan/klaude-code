@@ -406,7 +406,12 @@ def test_alt_up_prepends_queued_messages_to_existing_draft(monkeypatch: pytest.M
             pending = asyncio.create_task(anext(inputs))
             try:
                 await _wait_until(lambda: prompt._session.app.is_running)
-                pipe.send_text("draft\x1b\x1b[A")
+                hint = "↑ to recall queued messages"
+                assert prompt._bottom_bar._pending_header(0).endswith(f" · {hint}")
+                pipe.send_text("draft")
+                await _wait_until(lambda: prompt._session.default_buffer.text == "draft")
+                assert prompt._bottom_bar._pending_header(0).endswith(f" · alt-{hint}")
+                pipe.send_text("\x1b\x1b[A")
                 expected = "steer\n\nfollow\n\ndraft"
                 await _wait_until(lambda: prompt._session.default_buffer.text == expected)
                 pipe.send_text("\r")
@@ -1163,20 +1168,32 @@ def test_input_footer_reserves_idle_metadata_row() -> None:
     assert "\n" not in [text for _style, text, *_ in prompt_input._get_input_footer_fragments()]
 
 
-def test_input_footer_stays_visible_across_completion_states() -> None:
-    prompt_input: Any = _build_input("@use")
+@pytest.mark.parametrize(
+    ("text", "completion", "hint"),
+    [("@use", "@user.py", "accept"), ("/ne", "/new ", "accept"), ("/new", "/new ", "send")],
+)
+def test_input_footer_matches_enter_action_across_completion_states(text: str, completion: str, hint: str) -> None:
+    prompt_input: Any = _build_input(text)
     buffer: Any = prompt_input._session.default_buffer
     prompt_input.set_status_lines((_metadata("in 10 · out 2"),))
     original = prompt_input._get_input_footer_fragments()
 
-    for state in (
-        CompletionState(buffer.document),
-        CompletionState(buffer.document, completions=[Completion("@user.py")], complete_index=0),
-        None,
-    ):
-        buffer.complete_state = state
-        assert prompt_input._get_input_footer_height() == 2
-        assert prompt_input._get_input_footer_fragments() == original
+    buffer.complete_state = CompletionState(buffer.document)
+    assert prompt_input._get_input_footer_fragments() == original
+
+    buffer.complete_state = CompletionState(
+        buffer.document,
+        completions=[Completion(completion, start_position=-len(text))],
+        complete_index=0,
+    )
+    fragments = prompt_input._get_input_footer_fragments()
+    assert prompt_input._get_input_footer_height() == 2
+    hint_index = next(index for index, fragment in enumerate(original) if fragment[1] == " · enter to send")
+    original[hint_index] = (original[hint_index][0], f" · enter to {hint}")
+    assert fragments == original
+
+    buffer.complete_state = None
+    assert prompt_input._get_input_footer_fragments()[hint_index][1] == " · enter to send"
 
 
 def test_input_footer_stays_visible_for_non_completion_text_loading_state() -> None:

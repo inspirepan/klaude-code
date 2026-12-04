@@ -13,7 +13,7 @@ from klaude_code.protocol.background_task import ACTIVE_TASK_STATUSES, Backgroun
 from klaude_code.protocol.models import ToolResultUIExtra
 from klaude_code.protocol.models.tool_ui import ControlUIExtra
 from klaude_code.protocol.peer import PeerInfo, PeerReceipt
-from klaude_code.tui.components.common import format_pascal_case, truncate_middle_lines
+from klaude_code.tui.components.common import format_elapsed_compact, format_pascal_case, truncate_middle_lines
 from klaude_code.tui.components.rich.clip import MaxLines
 from klaude_code.tui.components.rich.quote import Quote
 from klaude_code.tui.components.rich.theme import ThemeKey
@@ -221,7 +221,12 @@ def _status_text(task: BackgroundTaskSnapshot) -> Text:
 
 
 def render_task_response(
-    response: TaskResponse, *, detail: Detail, show_output: bool = True, max_lines: int | None = None
+    response: TaskResponse,
+    *,
+    detail: Detail,
+    show_output: bool = True,
+    max_lines: int | None = None,
+    list_timestamp: float | None = None,
 ) -> RenderableType:
     rows: list[RenderableType] = []
     limit = 8 if detail.is_compact else len(response.tasks)
@@ -239,6 +244,10 @@ def render_task_response(
         name = Text(task_label(task), style=ThemeKey.TOOL_RESULT)
         state = Text(f"{'Agent' if task.ref.kind == 'agent' else 'Bash'} · ", style=ThemeKey.METADATA_DIM)
         state.append_text(_status_text(task))
+        if list_timestamp is not None:
+            end = task.ended_at if task.ended_at is not None else list_timestamp
+            elapsed = format_elapsed_compact(end - task.started_at)
+            state.append(f" · {elapsed}", style=ThemeKey.METADATA_DIM)
         task_rows.add_row(name, state)
         if not detail.is_compact:
             identity = Text(f"id: {task.ref.task_id}", style=ThemeKey.METADATA_DIM)
@@ -355,7 +364,11 @@ def render_task_control(event: events.TaskControlResultEvent, *, detail: Detail)
         return Text(f"Tasks {event.request.action} failed: {event.error}", style=ThemeKey.ERROR)
     if event.response is None:
         return Text("Task control returned no result.", style=ThemeKey.ERROR)
-    return render_task_response(event.response, detail=detail)
+    return render_task_response(
+        event.response,
+        detail=detail,
+        list_timestamp=event.timestamp if event.request.action == "list" else None,
+    )
 
 
 _COMPACT_MESSAGE_MAX_LINES = 2

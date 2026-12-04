@@ -57,6 +57,48 @@ def copy_to_clipboard(text: str) -> None:
         pass
 
 
+def should_submit_instead_of_accepting_completion(buf: Buffer) -> bool:
+    """Return True when Enter should submit even if completions are visible.
+
+    We show completions proactively for contexts like `/`.
+    If the user already typed an exact candidate (e.g. `/new`), accepting
+    a completion often only adds a trailing space and makes Enter require
+    two presses. In that case, prefer submitting.
+    """
+    state = buf.complete_state
+    if state is None or not state.completions:
+        return False
+
+    try:
+        doc = buf.document  # type: ignore[reportUnknownMemberType]
+        text = doc.text
+        cursor_pos = doc.cursor_position
+    except Exception:
+        return False
+
+    # Only apply this heuristic when the caret is at the end of the buffer.
+    if cursor_pos != len(text):
+        return False
+
+    for completion in state.completions:
+        try:
+            start = cursor_pos + completion.start_position
+            if start < 0 or start > cursor_pos:
+                continue
+
+            replaced = text[start:cursor_pos]
+            inserted = completion.text
+
+            # If the user already typed an exact candidate, don't force
+            # accepting a completion (which often just adds a space).
+            if replaced == inserted or replaced == inserted.rstrip():
+                return True
+        except Exception:
+            continue
+
+    return False
+
+
 def create_key_bindings(
     capture_clipboard_tag: Callable[[], str | None],
     *,
@@ -356,47 +398,6 @@ def create_key_bindings(
         except Exception:
             return
 
-    def _should_submit_instead_of_accepting_completion(buf: Buffer) -> bool:
-        """Return True when Enter should submit even if completions are visible.
-
-        We show completions proactively for contexts like `/`.
-        If the user already typed an exact candidate (e.g. `/new`), accepting
-        a completion often only adds a trailing space and makes Enter require
-        two presses. In that case, prefer submitting.
-        """
-        state = buf.complete_state
-        if state is None or not state.completions:
-            return False
-
-        try:
-            doc = buf.document  # type: ignore[reportUnknownMemberType]
-            text = doc.text
-            cursor_pos = doc.cursor_position
-        except Exception:
-            return False
-
-        # Only apply this heuristic when the caret is at the end of the buffer.
-        if cursor_pos != len(text):
-            return False
-
-        for completion in state.completions:
-            try:
-                start = cursor_pos + completion.start_position
-                if start < 0 or start > cursor_pos:
-                    continue
-
-                replaced = text[start:cursor_pos]
-                inserted = completion.text
-
-                # If the user already typed an exact candidate, don't force
-                # accepting a completion (which often just adds a space).
-                if replaced == inserted or replaced == inserted.rstrip():
-                    return True
-            except Exception:
-                continue
-
-        return False
-
     def _select_first_completion_if_needed(buf: Buffer) -> None:
         """Ensure the completion menu has an active selection.
 
@@ -617,7 +618,7 @@ def create_key_bindings(
         # Bash mode disables completions entirely, so always prefer submitting.
         if (
             not _is_bash_mode_text(current_text)
-            and not _should_submit_instead_of_accepting_completion(buf)
+            and not should_submit_instead_of_accepting_completion(buf)
             and _accept_current_completion(buf)
         ):
             return
