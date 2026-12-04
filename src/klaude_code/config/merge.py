@@ -53,6 +53,14 @@ def _merge_provider(builtin: ProviderConfig, user: UserProviderConfig) -> Provid
         if model_name in merged_models:
             # Merge with builtin model
             merged_models[model_name] = _merge_model(merged_models[model_name], m)
+        elif not m.model_id:
+            log(
+                (
+                    f"Warning: skipped model '{m.model_name}@{builtin.provider_name}' in {config_path}: "
+                    "not a builtin model and 'model_id' is not set. Remove the entry or add 'model_id'.",
+                    "yellow",
+                )
+            )
         else:
             # New model from user
             merged_models[m.model_name] = m

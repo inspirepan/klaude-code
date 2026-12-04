@@ -602,6 +602,24 @@ class TestConfig:
         assert [p.provider_name for p in merged.provider_list] == ["anthropic"]
         assert "removed-builtin" in capsys.readouterr().out
 
+    def test_removed_builtin_model_override_without_id_is_skipped(self, capsys: pytest.CaptureFixture[str]) -> None:
+        user_config = UserConfig(
+            provider_list=[
+                UserProviderConfig(
+                    provider_name="openrouter",
+                    api_key="test-key",
+                    model_list=[ModelConfig(model_name="gpt-6-luna:max", verbosity="high")],
+                )
+            ]
+        )
+
+        merged = merge_configs(user_config, get_builtin_config())
+
+        candidates = merged.iter_model_config_candidates(["gpt-6-luna:max@openrouter", "gpt-6-luna@openrouter"])
+        assert [candidate.selector for candidate in candidates] == ["gpt-6-luna@openrouter"]
+        assert candidates[0].llm_config.effective_effort == "low"
+        assert "skipped model 'gpt-6-luna:max@openrouter'" in capsys.readouterr().out
+
     @pytest.mark.parametrize("provider_name", ["youtu-anthropic", "anthropic", "aws-bedrock", "openrouter"])
     def test_builtin_opus_max_preserves_xhigh_aliases(self, provider_name: str) -> None:
         config = get_builtin_config()

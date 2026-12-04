@@ -64,15 +64,21 @@ def test_builtin_config_pruned_providers_and_models() -> None:
     assert by_provider["chatgpt"] == [
         "gpt-6.2-astra",
         "gpt-6.2-astra:fast",
+        "gpt-6.2-astra:high",
+        "gpt-6.2-astra:xhigh",
         "gpt-6.2-astra:max",
         "gpt-6.2-sol",
         "gpt-6.2-sol:fast",
+        "gpt-6.2-sol:high",
+        "gpt-6.2-sol:xhigh",
         "gpt-6.2-sol:max",
         "gpt-6.2-sol:pro:max",
         "gpt-6.1-terra",
         "gpt-6.1-terra:fast",
+        "gpt-6.1-terra:high",
+        "gpt-6.1-terra:xhigh",
+        "gpt-6.1-terra:max",
         "gpt-6-luna",
-        "gpt-6-luna:max",
     ]
     assert by_provider["google"] == [
         "gemini-4-carbon",
