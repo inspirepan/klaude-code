@@ -161,25 +161,61 @@ def load_session_summary_from_meta(data: dict[str, Any], *, fallback_session_id:
     )
 
 
+@dataclass(frozen=True)
+class _CachedSummary:
+    dev: int
+    ino: int
+    ctime_ns: int
+    mtime_ns: int
+    size: int
+    summary: SessionSummary | None
+
+
 class SessionIndex:
     def __init__(self, *, home: Path) -> None:
         self._home = home
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
+        self._reload_lock = threading.Lock()
         self._sessions_by_id: dict[str, SessionSummary] = {}
+        self._meta_cache: dict[Path, _CachedSummary] = {}
         self.reload()
 
     def reload(self) -> None:
-        sessions: dict[str, SessionSummary] = {}
-        for meta_path in _iter_meta_files(self._home):
-            data = read_json_dict(meta_path)
-            if data is None:
-                continue
-            summary = load_session_summary_from_meta(data, fallback_session_id=meta_path.parent.name)
-            if summary is None:
-                continue
-            sessions[summary.id] = summary
-        with self._lock:
-            self._sessions_by_id = sessions
+        with self._reload_lock:
+            cache: dict[Path, _CachedSummary] = {}
+            sessions: dict[str, SessionSummary] = {}
+            for meta_path in _iter_meta_files(self._home):
+                try:
+                    stat = meta_path.stat()
+                except OSError:
+                    continue
+                cached = self._meta_cache.get(meta_path)
+                if (
+                    cached is None
+                    or cached.dev != stat.st_dev
+                    or cached.ino != stat.st_ino
+                    or cached.ctime_ns != stat.st_ctime_ns
+                    or cached.mtime_ns != stat.st_mtime_ns
+                    or cached.size != stat.st_size
+                ):
+                    data = read_json_dict(meta_path)
+                    if data is None:
+                        continue
+                    summary = load_session_summary_from_meta(data, fallback_session_id=meta_path.parent.name)
+                    cached = _CachedSummary(
+                        stat.st_dev,
+                        stat.st_ino,
+                        stat.st_ctime_ns,
+                        stat.st_mtime_ns,
+                        stat.st_size,
+                        summary,
+                    )
+                cache[meta_path] = cached
+                if cached.summary is not None:
+                    sessions[cached.summary.id] = cached.summary
+            self._meta_cache = cache
+            with self._lock:
+                self._sessions_by_id = sessions
 
     def list_all(self) -> list[SessionSummary]:
         with self._lock:
@@ -204,6 +240,16 @@ def resolve_session_work_dir_fast(index: SessionIndex | None, home: Path, sessio
 
 
 def resolve_session_work_dir(home: Path, session_id: str) -> Path | None:
+    if session_id and Path(session_id).name == session_id and session_id != "..":
+        projects = home / ".klaude" / "projects"
+        for sessions_dir in projects.glob("*/sessions"):
+            data = read_json_dict(sessions_dir / session_id / "meta.json")
+            if data is not None and data.get("deleted_at") is None and str(data.get("id", session_id)) == session_id:
+                work_dir = data.get("work_dir")
+                if isinstance(work_dir, str) and work_dir:
+                    return Path(work_dir)
+
+    # Legacy metadata may use a different ID than its directory name.
     for meta_path in _iter_meta_files(home):
         data = read_json_dict(meta_path)
         if data is None:

@@ -23,7 +23,6 @@ from typing import Any
 
 from klaude_code.agent.connectivity import is_connectivity_error
 from klaude_code.llm.client import LLMClientABC
-from klaude_code.llm.openai_compatible.stream import provider_exception_item
 from klaude_code.protocol import llm_param, message
 from klaude_code.session.session import Session
 
@@ -241,7 +240,10 @@ async def request_auxiliary_text(
                                 final_message = item
                                 received_output |= bool(item.parts)
             except Exception as exc:
-                error = error or provider_exception_item(exc)
+                if error is None:
+                    from klaude_code.llm.openai_compatible.stream import provider_exception_item
+
+                    error = provider_exception_item(exc)
 
             if cancel is not None and cancel.is_set():
                 raise asyncio.CancelledError

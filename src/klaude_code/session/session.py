@@ -261,14 +261,16 @@ class Session(BaseModel):
     @classmethod
     def load(cls, id: str, work_dir: Path) -> Session:
         session = cls.load_meta(id, work_dir)
-        rows = session._store.load_history_lines(id)
-        session._last_request_usage = last_request_usage(item for _, item in rows if item is not None)
-        scan = scan_history(rows)
-        session.conversation_history = scan.active
-        session.cache_warm_requests = scan.cache_warm_requests
-        session._history_lines = scan.active_lines
-        session._line_count = len(rows)
+        session._restore_history(session._store.load_session_history_lines(id))
         return session
+
+    def _restore_history(self, rows: Sequence[tuple[int, message.HistoryEvent | None]]) -> None:
+        self._last_request_usage = last_request_usage(item for _, item in rows if item is not None)
+        scan = scan_history(rows)
+        self.conversation_history = scan.active
+        self.cache_warm_requests = scan.cache_warm_requests
+        self._history_lines = scan.active_lines
+        self._line_count = len(rows)
 
     @classmethod
     def persist_headless_queued_turn(
@@ -829,6 +831,11 @@ class Session(BaseModel):
     def get_history_item(
         self, *, emit_finish: bool = True, parent_session_id: str | None = None
     ) -> Iterable[events.ReplayEventUnion]:
+        return self._replay_history(emit_finish=emit_finish, parent_session_id=parent_session_id)
+
+    def _replay_history(
+        self, *, emit_finish: bool, parent_session_id: str | None, borrowed_history: bool = False
+    ) -> Iterable[events.ReplayEventUnion]:
         # Preserve each session's lifecycle order while interleaving children
         # by time. A child's whole run must not print at its launch position.
         streams: dict[str, list[tuple[float, int, events.ReplayEventUnion]]] = {}
@@ -844,6 +851,35 @@ class Session(BaseModel):
             timestamp = max(event.timestamp, floor)
             stream.append((timestamp, index, event))
         for _, _, event in heapq.merge(*streams.values()):
+            # Only events carrying mutable history data need to detach from the cache.
+            if (
+                borrowed_history
+                and event.session_id == self.id
+                and (
+                    isinstance(
+                        event,
+                        (
+                            events.CompactionEndEvent,
+                            events.DeveloperMessageEvent,
+                            events.TaskFileChangeSummaryEvent,
+                            events.TaskMetadataEvent,
+                            events.UsageEvent,
+                        ),
+                    )
+                    or (
+                        isinstance(event, events.ToolResultEvent)
+                        and (event.ui_extra is not None or event.task_metadata is not None)
+                    )
+                    or (
+                        isinstance(event, events.UserMessageEvent)
+                        and any(
+                            value is not None
+                            for value in (event.images, event.peer_message, event.shell_tasks, event.task_response)
+                        )
+                    )
+                )
+            ):
+                event = event.model_copy(deep=True)
             yield event
 
     def _get_history_item(
@@ -1250,13 +1286,14 @@ class Session(BaseModel):
         # project key, so replay has to load it from there.
         sub_work_dir = Path(entry.work_dir) if entry is not None and entry.work_dir else self.work_dir
         try:
-            sub_session = Session.load(session_id, work_dir=sub_work_dir)
+            sub_session = Session.load_meta(session_id, work_dir=sub_work_dir)
+            # Child forks can inherit references to agents they do not own.
+            # Top-level forks and legacy children without a parent still replay.
+            if self.parent_session_id is not None and sub_session.parent_session_id not in (None, self.id):
+                return
+            rows = sub_session._store.read_replay_history_lines(session_id)
+            sub_session.conversation_history = scan_history(rows).active
         except (OSError, json.JSONDecodeError, ValueError):
-            return
-        # Child forks inherit references to agents they do not own. Top-level
-        # forks still replay their full transcript; missing legacy parent IDs
-        # retain their existing replay behavior.
-        if self.parent_session_id is not None and sub_session.parent_session_id not in (None, self.id):
             return
         if sub_session.sub_agent_state is None and entry is not None:
             # Meta no longer stores the display state; rebuild it from the
@@ -1272,8 +1309,8 @@ class Session(BaseModel):
                 parent_tool_batch_index=entry.parent_tool_batch_index,
                 parent_tool_batch_size=entry.parent_tool_batch_size,
             )
-        yield from sub_session.get_history_item(
-            emit_finish=sub_session._has_task_completed(), parent_session_id=self.id
+        yield from sub_session._replay_history(
+            emit_finish=sub_session._has_task_completed(), parent_session_id=self.id, borrowed_history=True
         )
 
     def _iter_sub_agent_history(

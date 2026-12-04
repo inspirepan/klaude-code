@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 if TYPE_CHECKING:
     from klaude_code.config.config import Config
 
@@ -46,7 +48,7 @@ def _load_builtin_yaml() -> dict[str, Any]:
     """Load the built-in config YAML asset."""
     assets = resources.files("klaude_code.config.assets")
     yaml_content = (assets / "builtin_config.yaml").read_text()
-    data: dict[str, Any] = yaml.safe_load(yaml_content)
+    data: dict[str, Any] = yaml.load(yaml_content, Loader=SAFE_YAML_LOADER)
     return data
 
 

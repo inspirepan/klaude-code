@@ -20,6 +20,8 @@ import asyncio
 import shutil
 from collections.abc import Callable
 
+from prompt_toolkit.data_structures import Size
+
 # One resize drag fires dozens of SIGWINCHes; a full-transcript repaint per
 # signal would thrash the terminal. Repaint once, when the width stops moving.
 RESIZE_SETTLE_SECONDS = 0.3
@@ -33,18 +35,23 @@ class ResizeWatcher:
         on_repaint_needed: Callable[[], None],
         *,
         settle_seconds: float = RESIZE_SETTLE_SECONDS,
+        initial_width: int | None = None,
     ) -> None:
         self._on_repaint_needed = on_repaint_needed
         self._settle_seconds = settle_seconds
-        self._last_width = self._current_width()
+        self._last_width = self._current_width() if initial_width is None else initial_width
+        self._pending_size: Size | None = None
         self._handle: asyncio.TimerHandle | None = None
 
     @staticmethod
     def _current_width() -> int:
         return shutil.get_terminal_size((120, 24)).columns
 
-    def notify_resize(self) -> None:
-        """Record a SIGWINCH; fires the settle check after the burst ends."""
+    def notify_resize(self, size: Size | None = None) -> None:
+        """Record a new size and wait for the resize burst to settle."""
+        if size is not None and size == self._pending_size:
+            return
+        self._pending_size = size
         self._cancel()
         try:
             loop = asyncio.get_running_loop()
@@ -55,6 +62,7 @@ class ResizeWatcher:
 
     def cancel(self) -> None:
         self._cancel()
+        self._pending_size = None
 
     def _cancel(self) -> None:
         handle = self._handle
@@ -65,7 +73,7 @@ class ResizeWatcher:
 
     def _settle(self) -> None:
         self._handle = None
-        width = self._current_width()
+        width = self._pending_size.columns if self._pending_size is not None else self._current_width()
         if width == self._last_width:
             # Height-only change, or a drag that returned to the original
             # width: nothing on screen rewraps, so don't repaint.

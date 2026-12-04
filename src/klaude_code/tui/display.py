@@ -145,6 +145,7 @@ class TUIDisplay(DisplayABC):
     async def _consume_envelope_locked(self, envelope: events.EventEnvelope) -> None:
         event = envelope.event
         if isinstance(event, events.ReplayHistoryEvent):
+            self._renderer.clear_replay_cache()
             self._tape.record(event)
             # Persisted-history replay: live-turn events follow on the live
             # stream, so dangling "active" states are stale (killed sessions).
@@ -177,9 +178,12 @@ class TUIDisplay(DisplayABC):
             # already on screen, so erasing it needs a clear + re-render, not
             # a state-machine transition.
             self._tape.record(event)
+            self._renderer.clear_replay_cache()
             await self._render_events_to_scrollback(apply_retractions(self._tape.snapshot()), clear_screen=True)
             return
 
+        if isinstance(event, (events.WelcomeEvent, events.RewindEvent)):
+            self._renderer.clear_replay_cache()
         self._handle_prompt_suggestion_event(event)
         if self._machine.handles(type(event)) and not isinstance(event, events.SessionStatusEvent):
             self._tape.record(event)
@@ -207,15 +211,14 @@ class TUIDisplay(DisplayABC):
             self._renderer.set_replay_mode(True)
             self._renderer.reset_replay_state()
             try:
-                # Render the whole transcript into memory first (yielding per
-                # event so the pure-CPU render loop doesn't starve the event
-                # loop), then flush it in a single scrollback write. Routing
+                # Render into memory first, yielding periodically so a long
+                # rebuild does not starve the event loop. Routing
                 # per-event output through the stdout proxy instead paints the
                 # history as dozens of frame-sized chunks, each paying a CPR
                 # round trip and a bottom-UI redraw.
                 with self._renderer.bulk_render_capture() as buffer:
                     await self._renderer.execute(self._machine.begin_rebuild())
-                    for item in items:
+                    for index, item in enumerate(items):
                         log_debug(
                             f"[Rebuild] [{item.__class__.__name__}]",
                             lambda item=item: item.model_dump_json(exclude_none=True),
@@ -224,8 +227,9 @@ class TUIDisplay(DisplayABC):
 
                         commands = self._machine.transition_rebuild(item)
                         if commands:
-                            await self._renderer.execute(commands)
-                        await asyncio.sleep(0)
+                            await self._renderer.execute_replay_event(commands, index)
+                        if index % 16 == 15:
+                            await asyncio.sleep(0)
                     await self._renderer.execute(self._machine.end_rebuild(drop_dangling_tasks=drop_dangling_tasks))
                     self._renderer.flush_rebuild_tails()
                 await write_scrollback_bulk(

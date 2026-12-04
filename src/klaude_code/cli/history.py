@@ -173,7 +173,6 @@ def _reject_active(session: SessionSummary) -> None:
 
 def select_history(target: str | None = None) -> SessionSummary | None:
     index = SessionIndex(home=Path.home())
-    index.reload()
     sessions = [item for item in index.list_all() if not item.archived and item.parent_session_id is None]
     if target is not None:
         try:

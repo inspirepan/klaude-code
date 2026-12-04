@@ -27,7 +27,7 @@ from klaude_code.tui.components.common import format_more_lines_indicator
 from klaude_code.tui.components.rich.markdown import NoInsetMarkdown
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal import title as terminal_title
-from klaude_code.tui.terminal.modal import run_modal
+from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 from klaude_code.tui.terminal.selector import (
     QuestionPrompt,
     QuestionSelectResult,
@@ -966,17 +966,19 @@ def select_questions[T](
     base_style = get_base_style()
     merged_style = merge_styles([base_style, style] if style is not None else [base_style])
 
-    app: Application[list[QuestionSelectResult[T]] | None] = Application(
-        layout=Layout(root, focused_element=list_window),
-        key_bindings=merge_key_bindings([load_key_bindings(), kb]),
-        style=merged_style,
-        mouse_support=False,
-        full_screen=False,
-        erase_when_done=True,
-        before_render=_before_render,
-        # Force 24-bit color so hex styles render exactly as specified
-        # instead of being snapped to the xterm-256 palette.
-        color_depth=ColorDepth.TRUE_COLOR,
+    app: Application[list[QuestionSelectResult[T]] | None] = create_modal_application(
+        lambda: Application(
+            layout=Layout(root, focused_element=list_window),
+            key_bindings=merge_key_bindings([load_key_bindings(), kb]),
+            style=merged_style,
+            mouse_support=False,
+            full_screen=False,
+            erase_when_done=True,
+            before_render=_before_render,
+            # Force 24-bit color so hex styles render exactly as specified
+            # instead of being snapped to the xterm-256 palette.
+            color_depth=ColorDepth.TRUE_COLOR,
+        )
     )
     app.renderer.cpr_not_supported_callback = lambda: None
     terminal_title.set_terminal_title_override("❓")

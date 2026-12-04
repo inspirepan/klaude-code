@@ -1,32 +1,4 @@
-"""Flicker-reduced replacement for prompt_toolkit's ``patch_stdout``.
-
-The default ``patch_stdout`` routes scrollback writes through
-``run_in_terminal``, which performs ``erase → user-write → CPR query → redraw``
-sequentially. The CPR (cursor position request) round-trip leaves the bottom
-prompt UI un-painted for a few milliseconds — visible as a low-frequency
-flicker.
-
-This module:
-
-1. Wraps the entire cycle in DEC mode 2026 (``\\x1b[?2026h``/``\\x1b[?2026l``,
-   "synchronized output"), so terminals that implement it present the
-   intermediate frames atomically. Terminals without support silently ignore
-   the codes — behavior is identical to the standard path.
-2. Awaits the CPR response *inside* the synchronized block before issuing
-   the redraw, so the new bottom UI lands inside the same atomic frame.
-3. Bumps the StdoutProxy throttle from 0.2s to 0.5s, halving the cycle
-   frequency for typical streaming workloads.
-4. Keeps the input attached during the write cycle (stock ``in_terminal``
-   detaches stdin and enters cooked mode, which stalls key processing for
-   the whole erase/write/redraw window). The body only writes, so yielding
-   stdin is unnecessary and typing stays responsive while streaming.
-5. Keeps the cursor hidden for the whole erase/write/redraw cycle.
-   ``Renderer.erase``/``reset`` re-show the cursor, so on terminals without
-   DEC 2026 it visibly jumps between the scrollback write position and the
-   redrawn prompt. The final redraw restores visibility from screen state.
-
-Drop-in replacement for ``patch_stdout(raw=True)``.
-"""
+"""Serialize scrollback, prompt redraws, and terminal handoffs on one output."""
 
 from __future__ import annotations
 
@@ -34,13 +6,18 @@ import asyncio
 import contextlib
 import fcntl
 import os
+import stat
 import sys
 import threading
+import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from typing import Any, TextIO, cast
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app_or_none
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.output import Output
+from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import StdoutProxy
 
 from klaude_code.tui.terminal import tty_state
@@ -180,17 +157,30 @@ async def _write_fd_nonblocking(fd: int, payload: bytes) -> None:
     *some* room; a multi-KB payload can still block mid-write when the
     terminal drains slowly — with the bottom UI already erased. Toggle
     ``O_NONBLOCK`` around each ``os.write`` so partial writes return
-    immediately, and await writability between attempts. After
-    ``_TTY_WRITABLE_WAIT_MAX_S`` (or if flag manipulation fails) fall back
-    to a blocking write so a wedged terminal still makes progress
-    eventually instead of buffering output forever.
+    immediately, and await writability between attempts. On cancellation,
+    hand the remaining bytes to the per-fd non-blocking tail queue so
+    cancelling a write never blocks the event loop or drops ordering.
+    After ``_TTY_WRITABLE_WAIT_MAX_S`` (or if flag manipulation fails)
+    fall back to a blocking write so a wedged terminal still makes
+    progress eventually instead of buffering output forever.
     """
+    if not payload:
+        return
+    initial_identity = _fd_identity(fd)
+    if initial_identity is None:
+        return
+    loop = asyncio.get_running_loop()
+    existing = _get_live_fd_queue(fd)
+    if existing is not None and existing.pending:
+        existing.enqueue(payload, loop, allow_blocking_fallback=False)
+        return
     view = memoryview(payload)
     offset = 0
     total = len(view)
-    loop = asyncio.get_running_loop()
     deadline = loop.time() + _TTY_WRITABLE_WAIT_MAX_S
     while offset < total:
+        if _fd_identity(fd) != initial_identity:
+            return
         try:
             old_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
             fcntl.fcntl(fd, fcntl.F_SETFL, old_flags | os.O_NONBLOCK)
@@ -202,6 +192,9 @@ async def _write_fd_nonblocking(fd: int, payload: bytes) -> None:
                 fcntl.fcntl(fd, fcntl.F_SETFL, old_flags)
         except OSError:
             break
+        refreshed = _fd_identity(fd)
+        if refreshed is not None:
+            initial_identity = refreshed
         offset += written
         if offset >= total:
             return
@@ -209,11 +202,51 @@ async def _write_fd_nonblocking(fd: int, payload: bytes) -> None:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            await _await_fd_writable(fd, remaining)
-    _write_fd_blocking(fd, view, offset)
+            try:
+                await _await_fd_writable(fd, remaining)
+            except asyncio.CancelledError:
+                if _fd_identity(fd) == initial_identity:
+                    _enqueue_fd_tail(fd, bytes(view[offset:]), loop, allow_blocking_fallback=False)
+                raise
+    if _fd_identity(fd) == initial_identity:
+        _write_fd_blocking(fd, view, offset)
 
 
-async def _flush_output_nonblocking(output: object) -> None:
+def _take_output_flush_payload(output: object) -> tuple[int, bytes] | None:
+    buffer = getattr(output, "_buffer", None)
+    if not isinstance(buffer, list) or not buffer:
+        return None
+    fileno = getattr(output, "fileno", None)
+    get_encoding = getattr(output, "encoding", None)
+    if fileno is None or get_encoding is None:
+        return None
+    try:
+        fd = int(fileno())
+        encoding = str(get_encoding() or "utf-8")
+    except Exception:
+        return None
+    data = "".join(cast("list[str]", buffer))
+    buffer.clear()
+    return fd, data.encode(encoding, "replace")
+
+
+def _enqueue_output_nonblocking(output: object, *, flush: Callable[[], None] | None = None) -> None:
+    """Queue buffered output bytes onto the non-blocking fd writer without awaiting."""
+    payload = _take_output_flush_payload(output)
+    if payload is None:
+        flush = flush or getattr(output, "flush", None)
+        if flush is not None:
+            with contextlib.suppress(Exception):
+                flush()
+        return
+    fd, data = payload
+    loop: asyncio.AbstractEventLoop | None = None
+    with contextlib.suppress(RuntimeError):
+        loop = asyncio.get_running_loop()
+    _enqueue_fd_tail(fd, data, loop, allow_blocking_fallback=False)
+
+
+async def _flush_output_nonblocking(output: object, *, flush: Callable[[], None] | None = None) -> None:
     """Drain the prompt_toolkit output buffer without blocking the loop.
 
     Mirrors ``Vt100_Output.flush`` (join ``_buffer``, encode with
@@ -221,31 +254,15 @@ async def _flush_output_nonblocking(output: object) -> None:
     Falls back to the stock blocking ``flush()`` when the output does not
     have the expected Vt100 shape (plain-text outputs in tests, no fd).
     """
-    buffer = getattr(output, "_buffer", None)
-    flush = getattr(output, "flush", None)
-
-    def _flush_blocking() -> None:
+    payload = _take_output_flush_payload(output)
+    if payload is None:
+        flush = flush or getattr(output, "flush", None)
         if flush is not None:
             with contextlib.suppress(Exception):
                 flush()
-
-    if not isinstance(buffer, list) or not buffer:
-        _flush_blocking()
         return
-    fileno = getattr(output, "fileno", None)
-    get_encoding = getattr(output, "encoding", None)
-    if fileno is None or get_encoding is None:
-        _flush_blocking()
-        return
-    try:
-        fd = int(fileno())
-        encoding = str(get_encoding() or "utf-8")
-    except Exception:
-        _flush_blocking()
-        return
-    data = "".join(buffer)
-    buffer.clear()
-    await _write_fd_nonblocking(fd, data.encode(encoding, "replace"))
+    fd, data = payload
+    await _write_fd_nonblocking(fd, data)
 
 
 # Cap the renderer-tail buffer. Under a stalled tty pt keeps rendering
@@ -253,7 +270,199 @@ async def _flush_output_nonblocking(output: object) -> None:
 # the old behavior — rather than buffer without bound.
 _RENDERER_TAIL_MAX_BYTES = 1024 * 1024
 
+
+type _FdIdentity = tuple[int, int, int, int]
+
+
+def _fd_identity(fd: int) -> _FdIdentity | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    # On macOS XNU, closing and recreating a pipe can recycle the same kernel
+    # slab st_ino. Reading a pipe never modifies st_ctime_ns, whereas creating
+    # a new pipe assigns a fresh nanosecond timestamp; we refresh the stored
+    # stamp after every write we perform.
+    ctime_ns = st.st_ctime_ns if stat.S_ISFIFO(st.st_mode) else 0
+    return (st.st_dev, st.st_ino, st.st_mode, ctime_ns)
+
+
+class _NonblockingFdQueue:
+    """Per-fd FIFO tail drained via event-loop writability callbacks."""
+
+    def __init__(self, fd: int, identity: _FdIdentity) -> None:
+        self.fd = fd
+        self._identity = identity
+        self.pending = bytearray()
+        self._sync_tail_bytes = 0
+        self._writer_registered = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def is_alive(self) -> bool:
+        return _fd_identity(self.fd) == self._identity
+
+    def enqueue(
+        self,
+        data: bytes,
+        loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        allow_blocking_fallback: bool = True,
+    ) -> None:
+        if not data:
+            return
+        if not self.is_alive():
+            self.discard()
+            return
+        self.pending.extend(data)
+        if allow_blocking_fallback:
+            self._sync_tail_bytes += len(data)
+        if loop is not None:
+            self._loop = loop
+        elif self._loop is None:
+            with contextlib.suppress(RuntimeError):
+                self._loop = asyncio.get_running_loop()
+        self.drain(allow_blocking_fallback=allow_blocking_fallback)
+
+    def _drain_from_loop(self) -> None:
+        self.drain(allow_blocking_fallback=False)
+
+    def drain(self, *, allow_blocking_fallback: bool = True) -> None:
+        if not self.is_alive():
+            self.discard()
+            return
+        try:
+            while self.pending:
+                old_flags = fcntl.fcntl(self.fd, fcntl.F_GETFL)
+                fcntl.fcntl(self.fd, fcntl.F_SETFL, old_flags | os.O_NONBLOCK)
+                try:
+                    written = os.write(self.fd, self.pending)
+                except BlockingIOError:
+                    written = 0
+                finally:
+                    fcntl.fcntl(self.fd, fcntl.F_SETFL, old_flags)
+                refreshed = _fd_identity(self.fd)
+                if refreshed is not None:
+                    self._identity = refreshed
+                if written == 0:
+                    break
+                del self.pending[:written]
+                self._sync_tail_bytes = min(self._sync_tail_bytes, len(self.pending))
+        except OSError:
+            # Closed/broken fd or failed flag manipulation.
+            if allow_blocking_fallback and self.is_alive():
+                self.drain_blocking()
+            else:
+                self.discard()
+            return
+        if not self.pending:
+            self._sync_tail_bytes = 0
+            self._unpark()
+            return
+        if allow_blocking_fallback and self._sync_tail_bytes > _RENDERER_TAIL_MAX_BYTES:
+            self.drain_blocking()
+            return
+        self._park(allow_blocking_fallback=allow_blocking_fallback)
+
+    def _park(self, *, allow_blocking_fallback: bool = True) -> None:
+        _sync_renderer_tail_pending()
+        if self._loop is None or self._loop.is_closed():
+            if allow_blocking_fallback:
+                self.drain_blocking()
+            else:
+                self.discard()
+            return
+        if self._writer_registered:
+            return
+        try:
+            self._loop.add_writer(self.fd, self._drain_from_loop)
+            self._writer_registered = True
+        except (NotImplementedError, OSError):
+            if allow_blocking_fallback:
+                self.drain_blocking()
+            else:
+                self.discard()
+
+    def _unpark(self) -> None:
+        if self._writer_registered and self._loop is not None:
+            with contextlib.suppress(Exception):
+                self._loop.remove_writer(self.fd)
+            self._writer_registered = False
+        if _fd_write_queues.get(self.fd) is self and not self.pending:
+            _fd_write_queues.pop(self.fd, None)
+        _sync_renderer_tail_pending()
+
+    def discard(self) -> None:
+        self.pending.clear()
+        self._sync_tail_bytes = 0
+        self._unpark()
+
+    def drain_blocking(self) -> None:
+        if not self.is_alive():
+            self.discard()
+            return
+        pending = bytes(self.pending)
+        self.pending.clear()
+        self._sync_tail_bytes = 0
+        self._unpark()
+        if pending:
+            with contextlib.suppress(OSError):
+                _write_fd_blocking(self.fd, memoryview(pending), 0)
+
+
+_fd_write_queues: dict[int, _NonblockingFdQueue] = {}
 _renderer_flush_guard: RendererFlushGuard | None = None
+
+
+def _sync_renderer_tail_pending() -> None:
+    tty_state.set_renderer_tail_pending(any(bool(q.pending) for q in _fd_write_queues.values()))
+
+
+def _check_and_prune_renderer_tails() -> bool:
+    if not _fd_write_queues:
+        return tty_state._renderer_tail_pending
+    for queue in list(_fd_write_queues.values()):
+        if not queue.is_alive():
+            queue.discard()
+    pending = any(bool(q.pending) for q in _fd_write_queues.values())
+    tty_state.set_renderer_tail_pending(pending)
+    return pending
+
+
+tty_state.register_renderer_tail_checker(_check_and_prune_renderer_tails)
+
+
+def _get_live_fd_queue(fd: int) -> _NonblockingFdQueue | None:
+    queue = _fd_write_queues.get(fd)
+    if queue is None:
+        return None
+    if not queue.is_alive():
+        queue.discard()
+        return None
+    return queue
+
+
+def _enqueue_fd_tail(
+    fd: int,
+    data: bytes,
+    loop: asyncio.AbstractEventLoop | None = None,
+    *,
+    allow_blocking_fallback: bool = True,
+) -> None:
+    if not data:
+        return
+    queue = _get_live_fd_queue(fd)
+    if queue is None:
+        identity = _fd_identity(fd)
+        if identity is None:
+            return
+        queue = _NonblockingFdQueue(fd, identity)
+        _fd_write_queues[fd] = queue
+    queue.enqueue(data, loop, allow_blocking_fallback=allow_blocking_fallback)
+
+
+def _has_fd_tail(fd: int) -> bool:
+    queue = _get_live_fd_queue(fd)
+    return queue is not None and bool(queue.pending)
 
 
 class RendererFlushGuard:
@@ -272,9 +481,6 @@ class RendererFlushGuard:
     def __init__(self, output: Any) -> None:
         self._output = output
         self._orig_flush: Callable[[], None] = output.flush
-        self._pending = bytearray()
-        self._writer_fd: int | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
 
     def install(self) -> None:
         self._output.flush = self._flush
@@ -293,83 +499,32 @@ class RendererFlushGuard:
         return data.encode(encoding, "replace")
 
     def _flush(self) -> None:
-        if tty_state.scrollback_write_in_flight() and not self._pending:
-            # Inside a write cycle ordering relies on sequential blocking
-            # writes (cycle start already ensured writability + tail drain).
-            self._orig_flush()
-            return
         try:
             fd = int(self._output.fileno())
             loop = asyncio.get_running_loop()
         except Exception:
             self._orig_flush()
             return
-        self._pending.extend(self._take_buffered_bytes())
-        if not self._pending:
+        if tty_state.scrollback_write_in_flight() and not _has_fd_tail(fd):
+            # Inside a write cycle ordering relies on sequential blocking
+            # writes (cycle start already ensured writability + tail drain).
+            self._orig_flush()
             return
-        self._loop = loop
-        self._drain(fd)
-
-    def _drain(self, fd: int) -> None:
-        try:
-            while self._pending:
-                old_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-                fcntl.fcntl(fd, fcntl.F_SETFL, old_flags | os.O_NONBLOCK)
-                try:
-                    written = os.write(fd, self._pending)
-                except BlockingIOError:
-                    written = 0
-                finally:
-                    fcntl.fcntl(fd, fcntl.F_SETFL, old_flags)
-                if written == 0:
-                    break
-                del self._pending[:written]
-        except OSError:
-            # Flag manipulation or write failed; degrade to the blocking path.
-            self._drain_blocking(fd)
+        data = self._take_buffered_bytes()
+        if not data:
             return
-        if not self._pending:
-            self._unpark(fd)
-            return
-        if len(self._pending) > _RENDERER_TAIL_MAX_BYTES:
-            self._drain_blocking(fd)
-            return
-        self._park(fd)
-
-    def _park(self, fd: int) -> None:
-        tty_state.set_renderer_tail_pending(True)
-        if self._writer_fd is not None or self._loop is None:
-            return
-        try:
-            self._loop.add_writer(fd, self._drain, fd)
-            self._writer_fd = fd
-        except (NotImplementedError, OSError):
-            self._drain_blocking(fd)
-
-    def _unpark(self, fd: int) -> None:
-        if self._writer_fd is not None and self._loop is not None:
-            with contextlib.suppress(Exception):
-                self._loop.remove_writer(self._writer_fd)
-            self._writer_fd = None
-        tty_state.set_renderer_tail_pending(False)
-
-    def _drain_blocking(self, fd: int) -> None:
-        pending = bytes(self._pending)
-        self._pending.clear()
-        self._unpark(fd)
-        if pending:
-            with contextlib.suppress(OSError):
-                _write_fd_blocking(fd, memoryview(pending), 0)
+        _enqueue_fd_tail(fd, data, loop)
 
     def drain_blocking(self) -> None:
         """Force any parked tail out with blocking writes (teardown/fallback)."""
         try:
             fd = int(self._output.fileno())
         except Exception:
-            self._pending.clear()
-            tty_state.set_renderer_tail_pending(False)
+            _sync_renderer_tail_pending()
             return
-        self._drain_blocking(fd)
+        queue = _fd_write_queues.get(fd)
+        if queue is not None:
+            queue.drain_blocking()
 
 
 def install_renderer_flush_guard(output: Any) -> None:
@@ -385,6 +540,8 @@ def install_renderer_flush_guard(output: Any) -> None:
 def drain_renderer_tail_blocking() -> None:
     if _renderer_flush_guard is not None:
         _renderer_flush_guard.drain_blocking()
+    for queue in list(_fd_write_queues.values()):
+        queue.drain_blocking()
 
 
 async def _await_cpr_responses(app: Application[object], timeout: float) -> None:
@@ -413,120 +570,305 @@ async def _await_cpr_responses(app: Application[object], timeout: float) -> None
         await asyncio.wait(futures, timeout=timeout)
 
 
-@contextlib.asynccontextmanager
-async def synchronized_in_terminal() -> AsyncGenerator[None]:
-    """Like ``prompt_toolkit.application.run_in_terminal.in_terminal`` but:
+@contextlib.contextmanager
+def _buffer_output(output: Output) -> Generator[Callable[[], None]]:
+    flush = output.flush
+    output.flush = lambda: None  # ty: ignore[invalid-assignment]
+    try:
+        yield flush
+    finally:
+        output.flush = flush  # ty: ignore[invalid-assignment]
 
-    * Wraps the full erase/write/redraw cycle in DEC 2026 synchronized output.
-    * Awaits CPR response before redraw so the redraw lands inside the
-      synchronized frame rather than a few ms after sync_end.
 
-    Falls back to a plain ``yield`` when no Application is currently running,
-    matching prompt_toolkit's behavior.
-    """
-    app = get_app_or_none()
-    if app is None or not getattr(app, "_is_running", False):
-        # No app: writes below go straight to fd 1. Flush any parked
-        # renderer tail first so they don't land mid-escape-sequence.
-        if tty_state.renderer_tail_pending():
-            drain_renderer_tail_blocking()
+@contextlib.contextmanager
+def _skip_erase_down(output: Output) -> Generator[None]:
+    erase = getattr(output, "erase_down", None)
+    if erase is None:
         yield
         return
-
-    # Chain after any in-progress run_in_terminal calls (mirrors prompt_toolkit).
-    previous_f = app._running_in_terminal_f
-    new_f: asyncio.Future[None] = asyncio.Future()
-    app._running_in_terminal_f = new_f
+    output.erase_down = lambda: None  # ty: ignore[invalid-assignment]
     try:
-        if previous_f is not None:
-            await previous_f
-
-        # Hold the cycle while the terminal is not draining the pty. The erase
-        # and body writes below are synchronous fd-1 writes; issuing them into a
-        # full buffer would block the whole event loop (display, LLM stream)
-        # instead of just delaying this frame. Ordering is safe: later cycles
-        # chain behind this one via app._running_in_terminal_f.
-        await _wait_for_tty_writable()
-        # A partially-drained renderer frame must finish before the erase below,
-        # or the erase sequence lands mid-escape.
-        await _wait_for_renderer_tail_drained()
-
-        # Drain any outstanding CPR response before erasing, so a late reply to
-        # the previous redraw's request is not attributed to the request we issue
-        # after this cycle's reset. Input stays attached, so the response is
-        # consumed by the vt100 parser as soon as it arrives.
-        if app.output.responds_to_cpr:
-            await _await_cpr_responses(app, _CPR_WAIT_TIMEOUT_S)
-    except BaseException:
-        # Cancelled before the cycle began: new_f is already installed in the
-        # chain, and leaving it unresolved would hang every later write cycle
-        # (and run_async's exit) forever. Resolve it — but only after the
-        # still-running previous cycle finishes, so chained waiters cannot
-        # interleave with its writes.
-        if app._running_in_terminal_f is new_f:
-            app._running_in_terminal_f = previous_f
-        if not new_f.done():
-            if previous_f is not None and not previous_f.done():
-
-                def _release(_prev: asyncio.Future[None]) -> None:
-                    if not new_f.done():
-                        new_f.set_result(None)
-
-                previous_f.add_done_callback(_release)
-            else:
-                new_f.set_result(None)
-        raise
-
-    output = app.output
-
-    # Mark the WHOLE cycle (erase through closing redraw) so raw fd-1
-    # writers skip it and the wrapped renderer flush stays blocking inside.
-    tty_state.push_scrollback_cycle()
-
-    # Begin synchronized output before any visible mutation.
-    _safe_write_raw(output, _SYNC_BEGIN)
-
-    app.renderer.erase()
-    # erase() ends with reset(), which re-shows the cursor. Keep it hidden
-    # for the rest of the cycle; the closing redraw restores visibility from
-    # the rendered screen state.
-    _safe_hide_cursor(output)
-    app._running_in_terminal = True
-
-    try:
-        # Unlike prompt_toolkit's stock ``in_terminal`` we do NOT detach the
-        # input or enter cooked mode: the body only writes to stdout, never
-        # reads stdin. Keeping the reader attached lets key presses be
-        # processed (buffer updates, key bindings) during the write cycle
-        # instead of piling up in the tty buffer — detaching here was the
-        # main source of typing latency while the agent streamed output.
-        # ``Application._redraw`` already defers rendering while
-        # ``_running_in_terminal`` is set, so there is no paint race.
         yield
     finally:
-        try:
-            app._running_in_terminal = False
-            app.renderer.reset()
-            _safe_hide_cursor(output)
-            app._request_absolute_cursor_position()
-            # Wait for CPR inside the sync block so the subsequent redraw
-            # actually paints (renderer defers render() while waiting_for_cpr
-            # is set). Without this wait the redraw lands AFTER sync_end and
-            # we lose the atomicity.
-            if output.responds_to_cpr:
-                await _await_cpr_responses(app, _CPR_WAIT_TIMEOUT_S)
-            # The redraw paints the full bottom UI (a few KB) through a
-            # blocking flush; hold it while the pty buffer has zero room so
-            # a stalled terminal can't freeze the loop right at cycle end.
+        output.erase_down = erase
+
+
+class _TerminalFrames:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.scrolling = False
+        self.painted = False
+        self.redraw_after_commit = False
+        self.deferred_erase = ""
+        self.rows_at_origin = 0
+
+
+def _terminal_frames(output: Output) -> _TerminalFrames:
+    frames = getattr(output, "_klaude_terminal_frames", None)
+    if not isinstance(frames, _TerminalFrames):
+        frames = _TerminalFrames()
+        output._klaude_terminal_frames = frames  # ty: ignore[unresolved-attribute]
+    return frames
+
+
+async def wait_for_terminal_output(output: Output) -> None:
+    async with _terminal_frames(output).lock:
+        pass
+
+
+def install_application_frames[T](
+    app: Application[T], *, on_resize: Callable[[Size], None] | None = None
+) -> Callable[[], None]:
+    """Frame normal draws and allow the next app to consume an outgoing erase."""
+    output = app.output
+    frames = _terminal_frames(output)
+    original_redraw = app._redraw
+    original_invalidate = app.invalidate
+    original_request_cpr = app._request_absolute_cursor_position
+    original_exit = app.exit
+    deferred_exit = False
+    defer_erase = False
+    covered_invalidation = False
+
+    def defer_exit_erase() -> None:
+        nonlocal defer_erase
+        defer_erase = True
+
+    def invalidate() -> None:
+        nonlocal covered_invalidation
+        covered_invalidation = False
+        original_invalidate()
+
+    def request_cpr() -> None:
+        if frames.deferred_erase and frames.rows_at_origin:
+            # The new layout starts at the outgoing layout's origin. Its erase
+            # is still buffered, so a query would report the old editor cursor.
+            app.renderer._min_available_height = min(frames.rows_at_origin, output.get_size().rows)
+        elif not frames.deferred_erase:
+            original_request_cpr()
+
+    def exit_after_frame(
+        result: T | None = None, exception: BaseException | type[BaseException] | None = None, style: str = ""
+    ) -> None:
+        nonlocal deferred_exit
+
+        def finish() -> None:
+            if exception is None:
+                original_exit(result=cast("T", result), style=style)
+            else:
+                original_exit(exception=exception, style=style)
+
+        pending = app._running_in_terminal_f
+        if pending is None or pending.done():
+            finish()
+        elif not deferred_exit:
+            deferred_exit = True
+
+            async def finish_after_write() -> None:
+                nonlocal deferred_exit
+                try:
+                    while (write := app._running_in_terminal_f) is not None and not write.done():
+                        await asyncio.shield(write)
+                    if app.is_running and not app.is_done:
+                        finish()
+                finally:
+                    deferred_exit = False
+
+            app.create_background_task(finish_after_write())
+
+    def redraw(render_as_done: bool = False) -> None:
+        nonlocal defer_erase, covered_invalidation
+        if not app.is_running:
+            return
+        if app._running_in_terminal:
+            if frames.painted:
+                if covered_invalidation:
+                    covered_invalidation = False
+                else:
+                    frames.redraw_after_commit = True
+            return
+        if frames.scrolling:
+            original_redraw(render_as_done)
+            covered_invalidation = app.invalidated
+            return
+        if covered_invalidation and not render_as_done:
+            covered_invalidation = False
+            return
+        covered_invalidation = False
+        # Only VT100 outputs have a buffer we can carry across app lifetimes.
+        if render_as_done and defer_erase and isinstance(output, Vt100_Output):
+            defer_erase = False
+            frames.rows_at_origin = max(app.renderer._min_available_height, 0)
+            with _buffer_output(output):
+                original_redraw(render_as_done)
+                frames.deferred_erase += "".join(output._buffer)
+                output._buffer.clear()
+            return
+        if render_as_done:
+            defer_erase = False
+        with _buffer_output(output) as flush:
+            output.write_raw(_SYNC_BEGIN)
+            try:
+                if frames.deferred_erase:
+                    output.write_raw(frames.deferred_erase)
+                    frames.deferred_erase = ""
+                    with _skip_erase_down(output):
+                        original_redraw(render_as_done)
+                else:
+                    original_redraw(render_as_done)
+            finally:
+                output.write_raw(_SYNC_END)
+                flush()
+
+    app._redraw = redraw  # ty: ignore[invalid-assignment]
+    app.exit = exit_after_frame  # ty: ignore[invalid-assignment]
+    app.invalidate = invalidate  # ty: ignore[invalid-assignment]
+    app._request_absolute_cursor_position = request_cpr  # ty: ignore[invalid-assignment]
+    _install_resize_boundary(app, on_resize)
+    return defer_exit_erase
+
+
+def _install_resize_boundary[T](app: Application[T], on_resize: Callable[[Size], None] | None) -> None:
+    last_size = app.output.get_size()
+    pending_size: Size | None = None
+    resize_task: asyncio.Task[None] | None = None
+
+    def resize_needed() -> bool:
+        return app.renderer._last_size != pending_size
+
+    async def apply_resize() -> None:
+        nonlocal pending_size
+        while pending_size is not None and app.is_running:
+            await asyncio.sleep(app.min_redraw_interval or 0.02)
+            async with synchronized_in_terminal(app.output, app=app, redraw_needed=resize_needed):
+                # The next paint uses the latest size after the active frame.
+                pending_size = None
+
+    def record_size(size: Size) -> bool:
+        nonlocal last_size
+        if size == last_size:
+            return False
+        last_size = size
+        if on_resize is not None:
+            on_resize(size)
+        return True
+
+    def request_resize() -> None:
+        nonlocal pending_size, resize_task
+        size = app.output.get_size()
+        if not record_size(size):
+            return
+        pending_size = size
+        if app.is_running and (resize_task is None or resize_task.done()):
+            resize_task = app.create_background_task(apply_resize())
+
+    def record_starting_size(_app: Application[T]) -> None:
+        record_size(app.output.get_size())
+
+    # Record changes that happened while another app had the resize handler.
+    app.on_reset += record_starting_size
+    app._on_resize = request_resize  # ty: ignore[invalid-assignment]
+
+
+@contextlib.asynccontextmanager
+async def synchronized_in_terminal(
+    output: Output | None = None,
+    *,
+    clear_screen: bool = False,
+    app: Application[Any] | None = None,
+    redraw_needed: Callable[[], bool] | None = None,
+) -> AsyncGenerator[None]:
+    """Buffer the erase, payload and redraw, splitting only for a CPR reply."""
+    app = app or get_app_or_none()
+    if output is None:
+        if app is None or not app._is_running:
+            await _wait_for_renderer_tail_drained()
+            yield
+            return
+        output = app.output
+    frames = _terminal_frames(output)
+    previous = app._running_in_terminal_f if app is not None else None
+    complete: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    if app is not None:
+        app._running_in_terminal_f = complete
+    try:
+        if previous is not None:
+            await asyncio.shield(previous)
+        async with frames.lock:
             await _wait_for_tty_writable()
-            app._redraw()
-        finally:
-            _safe_write_raw(output, _SYNC_END)
-            with contextlib.suppress(Exception):
-                output.flush()
-            tty_state.pop_scrollback_cycle()
-            if not new_f.done():
-                new_f.set_result(None)
+            await _wait_for_renderer_tail_drained()
+            if app is not None and not app._is_running:
+                app = None
+            if app is not None:
+                interval = getattr(app, "min_redraw_interval", None)
+                if interval:
+                    delay = interval - (time.time() - app._last_redraw_time)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                if output.responds_to_cpr:
+                    await _await_cpr_responses(app, _CPR_WAIT_TIMEOUT_S)
+            if redraw_needed is not None and not redraw_needed():
+                yield
+                return
+
+            tty_state.push_scrollback_cycle()
+            frames.scrolling = True
+            try:
+                with _buffer_output(output) as flush:
+                    _safe_write_raw(output, _SYNC_BEGIN)
+                    if frames.deferred_erase:
+                        _safe_write_raw(output, frames.deferred_erase)
+                        frames.deferred_erase = ""
+                    if app is not None:
+                        app._running_in_terminal = True
+                    cancelled = False
+                    try:
+                        if app is not None:
+                            if clear_screen:
+                                app.renderer.reset()
+                            else:
+                                app.renderer.erase()
+                            _safe_hide_cursor(output)
+                        yield
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+                    finally:
+                        try:
+                            if not cancelled and app is not None and app._is_running:
+                                app._request_absolute_cursor_position()
+                                if output.responds_to_cpr and app.renderer._waiting_for_cpr_futures:
+                                    await _flush_output_nonblocking(output, flush=flush)
+                                    await _await_cpr_responses(app, _CPR_WAIT_TIMEOUT_S)
+                                app._running_in_terminal = False
+                                # The outgoing view or full screen is already clear.
+                                with _skip_erase_down(output):
+                                    app._redraw()
+                                app._running_in_terminal = True
+                                frames.painted = True
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            raise
+                        finally:
+                            _safe_write_raw(output, _SYNC_END)
+                            if cancelled:
+                                _enqueue_output_nonblocking(output, flush=flush)
+                            else:
+                                await _flush_output_nonblocking(output, flush=flush)
+            finally:
+                if app is not None:
+                    app._running_in_terminal = False
+                frames.scrolling = False
+                frames.painted = False
+                if frames.redraw_after_commit and app is not None:
+                    app.invalidate()
+                frames.redraw_after_commit = False
+                tty_state.pop_scrollback_cycle()
+    finally:
+        if previous is not None and not previous.done():
+            previous.add_done_callback(lambda _: complete.set_result(None))
+        else:
+            complete.set_result(None)
 
 
 def _safe_write_raw(output: object, text: str) -> None:
@@ -554,10 +896,18 @@ class FlickerSafeStdoutProxy(StdoutProxy):
     """
 
     def __init__(self, sleep_between_writes: float = 0.2, raw: bool = False) -> None:
+        try:
+            self._owner_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._owner_loop = None
         super().__init__(sleep_between_writes=sleep_between_writes, raw=raw)
         self._pending_in_terminal: set[asyncio.Future[None]] = set()
         self._pending_lock = threading.Lock()
         self._active_write_handoffs = 0
+
+    def _get_app_loop(self) -> asyncio.AbstractEventLoop | None:
+        # Keep paused writes on the same loop as the next prompt or modal.
+        return self._owner_loop or super()._get_app_loop()
 
     def _write_and_flush(self, loop: asyncio.AbstractEventLoop | None, text: str) -> None:
         def _buffer_frame(frame: str) -> None:
@@ -568,13 +918,8 @@ class FlickerSafeStdoutProxy(StdoutProxy):
                 self._output.write(frame)
 
         async def run(frame: str) -> None:
-            async with synchronized_in_terminal():
+            async with synchronized_in_terminal(self._output):
                 _buffer_frame(frame)
-                # Drain via non-blocking fd writes: the bottom UI is erased
-                # at this point, and a blocking flush into a slow-draining
-                # terminal would freeze the loop (spinner, display consumer,
-                # LLM stream) with the UI torn down.
-                await _flush_output_nonblocking(self._output)
 
         if loop is None:
             _buffer_frame(text)
@@ -682,7 +1027,8 @@ async def write_scrollback_bulk(
         if before_write is not None:
             before_write()
         if clear_screen:
-            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+            clear = "\x1b[2J\x1b[3J\x1b[H" + text
+            text = _SYNC_BEGIN + clear + _SYNC_END if sys.stdout.isatty() else clear
         sys.stdout.write(text)
         with contextlib.suppress(Exception):
             sys.stdout.flush()
@@ -691,14 +1037,13 @@ async def write_scrollback_bulk(
     # must land before the transcript.
     await proxy.wait_for_pending_writes()
     output = proxy._output
-    async with synchronized_in_terminal():
+    async with synchronized_in_terminal(output, clear_screen=clear_screen):
         if before_write is not None:
             before_write()
         output.enable_autowrap()
         if clear_screen:
             output.write_raw("\x1b[2J\x1b[3J\x1b[H")
         output.write_raw(text)
-        await _flush_output_nonblocking(output)
 
 
 async def settle_flicker_safe_stdout(*, timeout: float = 2.0) -> None:

@@ -530,10 +530,13 @@ class ResponsesClient(LLMClientABC):
         extra_headers = session_headers(self.get_llm_config().provider_name, param.session_id)
         if param.before_dispatch is not None:
             param.before_dispatch()
+        # These structures already use wire field names. Bypass SDK schema traversal.
+        extra_body = {"input": payload.pop("input"), "tools": payload.pop("tools")}
         try:
             stream = await self.client.responses.create(
                 **payload,
                 stream=True,
+                extra_body=extra_body,
                 extra_headers=extra_headers,
             )
         except (openai.OpenAIError, httpx.HTTPError) as e:

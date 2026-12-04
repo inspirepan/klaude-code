@@ -27,6 +27,21 @@ _MERGEABLE_DELTA_TYPES = (
 )
 
 
+def _merge_welcome_context(items: list[events.Event], event: events.WelcomeContextEvent) -> bool:
+    """Merge delayed welcome context into the session's initial WelcomeEvent."""
+    for idx, item in enumerate(items):
+        if isinstance(item, events.WelcomeEvent) and item.session_id == event.session_id:
+            items[idx] = item.model_copy(
+                update={
+                    "loaded_skills": event.loaded_skills,
+                    "loaded_skill_warnings": event.loaded_skill_warnings,
+                    "loaded_memories": event.loaded_memories,
+                }
+            )
+            return True
+    return False
+
+
 def apply_retractions(items: list[events.Event]) -> list[events.Event]:
     """Project a tape snapshot with retracted turns hidden.
 
@@ -40,6 +55,8 @@ def apply_retractions(items: list[events.Event]) -> list[events.Event]:
     """
     result: list[events.Event] = []
     for event in items:
+        if isinstance(event, events.WelcomeContextEvent) and _merge_welcome_context(result, event):
+            continue
         if not isinstance(event, events.UserMessageRetractedEvent):
             result.append(event)
             continue
@@ -75,6 +92,11 @@ class EventTape:
             if self._session_id is not None and self._session_id != event.session_id:
                 self.clear()
             self._session_id = event.session_id
+        if isinstance(event, events.WelcomeContextEvent):
+            if self._session_id is not None and event.session_id != self._session_id:
+                return
+            if _merge_welcome_context(self._items, event):
+                return
         if isinstance(event, events.ReplayHistoryEvent):
             # History replay is already a flat batch; store the inner events so
             # a rebuild is one uniform pass over the tape.

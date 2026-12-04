@@ -90,6 +90,49 @@ def test_cjk_text_is_not_underestimated_like_chars_over_four() -> None:
     assert estimated <= len(chinese)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "x" * 19,
+        "print({'path': '/tmp/a-b.py'})",
+        "这是中文，包含标点。",
+        "ひらがな・カタカナ・ｶﾀｶﾅ",
+        "안녕하세요",
+        "😀🎉𠀀" * 5,
+        "build 你好！ テスト 안녕 🙂" * 19,
+        "".join(
+            chr(value)
+            for low, high in [
+                (0x3000, 0x303F),
+                (0x3040, 0x30FF),
+                (0x3400, 0x4DBF),
+                (0x4E00, 0x9FFF),
+                (0xAC00, 0xD7AF),
+                (0xF900, 0xFAFF),
+                (0xFF00, 0xFFEF),
+            ]
+            for value in (low - 1, low, high, high + 1)
+        ),
+    ],
+)
+def test_token_estimate_preserves_legacy_ranges_and_rounding(text: str) -> None:
+    ranges = (
+        (0x3000, 0x303F),
+        (0x3040, 0x30FF),
+        (0x3400, 0x4DBF),
+        (0x4E00, 0x9FFF),
+        (0xAC00, 0xD7AF),
+        (0xF900, 0xFAFF),
+        (0xFF00, 0xFFEF),
+    )
+    for end in range(len(text) + 1):
+        prefix = text[:end]
+        cjk = sum(any(low <= ord(char) <= high for low, high in ranges) for char in prefix)
+        expected = max(1, round(cjk * 0.7 + (len(prefix) - cjk) / 3.8)) if prefix else 0
+        assert estimate_text_tokens(prefix) == expected
+
+
 def test_english_prose_stays_close_to_chars_over_four() -> None:
     prose = "the quick brown fox jumps over the lazy dog and keeps running for a while"
 

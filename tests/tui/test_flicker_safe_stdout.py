@@ -6,6 +6,8 @@ import os
 import time
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_synchronized_in_terminal_no_app_yields_cleanly() -> None:
     """When no prompt-toolkit Application is running we must transparently
@@ -650,3 +652,312 @@ def test_captured_markdown_does_not_close_outer_synchronized_frame() -> None:
         )
     assert "The answer." in buffer.getvalue()
     assert "\x1b[?2026" not in buffer.getvalue()
+
+
+def test_resize_during_partial_ansi_write_waits_for_frame(monkeypatch) -> None:
+    import io
+
+    from prompt_toolkit.application.current import create_app_session, set_app
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    import klaude_code.tui.input.flicker_safe_stdout as module
+    from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
+
+    async def scenario() -> None:
+        size = Size(rows=24, columns=80)
+        stream = io.StringIO()
+        output = Vt100_Output(stream, lambda: size, term="xterm", enable_cpr=False)
+        monkeypatch.setattr(output, "fileno", lambda: 1)
+        monkeypatch.setattr("klaude_code.tui.input.prompt_toolkit.install_renderer_flush_guard", lambda _: None)
+
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            rebuilds: list[int] = []
+            prompt = PromptToolkitInput(request_refresh_transcript=lambda: rebuilds.append(size.columns))
+            app = prompt._session.app
+            ready = asyncio.Event()
+            resized = asyncio.Event()
+            app.after_render += lambda _: ready.set()
+            app.after_render += lambda _: resized.set() if app.renderer._last_size == size and size.rows == 32 else None
+            task = asyncio.create_task(app.run_async())
+            await asyncio.wait_for(ready.wait(), 1)
+            stream.seek(0)
+            stream.truncate()
+            writes: list[bytes] = []
+
+            async def partial_write(_fd: int, payload: bytes) -> None:
+                nonlocal size
+                writes.append(payload)
+                marker = payload.find(b"\x1b[31mcolor")
+                if marker == -1:
+                    stream.write(payload.decode())
+                    return
+                split = marker + 2
+                stream.write(payload[:split].decode())
+                visible_bytes = stream.getvalue()
+                for rows in range(25, 33):
+                    size = Size(rows=rows, columns=80)
+                    app._on_resize()
+                    app._on_resize()
+                # Let the resize task reach the terminal boundary.
+                await asyncio.sleep(0.06)
+                assert stream.getvalue() == visible_bytes
+                stream.write(payload[split:].decode())
+
+            monkeypatch.setattr(module, "_write_fd_nonblocking", partial_write)
+            try:
+                with set_app(app):
+                    async with module.synchronized_in_terminal():
+                        output.write_raw("\x1b[31mcolor\x1b[0m\n")
+                        app.invalidate()
+                await asyncio.wait_for(resized.wait(), 1)
+                await asyncio.sleep(0.32)
+                result = stream.getvalue()
+                assert "\x1b[31mcolor\x1b[0m" in result
+                assert result.count("\x1b[J") == 2
+                assert result.count("\x1b[?2026h") == result.count("\x1b[?2026l") == 2
+                assert len(writes) == 2
+                assert rebuilds == []
+            finally:
+                app.exit()
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_paused_prompt_rebuild_emits_one_synchronized_clear(monkeypatch) -> None:
+    import io
+    import sys
+
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    from klaude_code.tui.input.flicker_safe_stdout import FlickerSafeStdoutProxy, write_scrollback_bulk
+
+    stream = io.StringIO()
+    output = Vt100_Output(stream, lambda: Size(rows=24, columns=80), term="xterm", enable_cpr=False)
+    with FlickerSafeStdoutProxy(raw=True) as proxy:
+        proxy._output = output
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", proxy)
+            asyncio.run(write_scrollback_bulk("rebuilt\n", clear_screen=True))
+    assert stream.getvalue() == "\x1b[?2026h\x1b[?7h\x1b[2J\x1b[3J\x1b[Hrebuilt\n\x1b[?2026l"
+
+
+def test_cancelled_write_queues_tail_without_blocking_loop() -> None:
+    """Cancelling a blocked terminal write must hand remaining bytes and _SYNC_END
+    to the non-blocking fd queue instead of blocking the event loop."""
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    from klaude_code.tui.input import flicker_safe_stdout as module
+    from klaude_code.tui.terminal import tty_state
+
+    async def _run() -> None:
+        read_fd, write_fd = os.pipe()
+        received = bytearray()
+        try:
+            # Fill pipe until O_NONBLOCK writes stop accepting bytes.
+            flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+            fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            filler_len = 0
+            try:
+                while True:
+                    filler_len += os.write(write_fd, b"X" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
+
+            writer_file = os.fdopen(write_fd, "w", buffering=1, closefd=False)
+            output = Vt100_Output(writer_file, lambda: Size(rows=24, columns=80), term="xterm", enable_cpr=False)
+            body = "A" * 16384 + "END_MARKER"
+
+            async def _write_frame() -> None:
+                async with module.synchronized_in_terminal(output):
+                    output.write_raw(body)
+
+            task = asyncio.create_task(_write_frame())
+            await asyncio.sleep(0.02)
+            assert not task.done()
+
+            # Cancel while the pipe is still full; the event loop must stay free.
+            t0 = asyncio.get_running_loop().time()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancel_elapsed = asyncio.get_running_loop().time() - t0
+            assert cancel_elapsed < 0.1
+            assert tty_state.renderer_tail_pending()
+
+            # A short timer fires immediately while the reader is still stalled.
+            t1 = asyncio.get_running_loop().time()
+            await asyncio.sleep(0.01)
+            assert asyncio.get_running_loop().time() - t1 < 0.1
+
+            # Drain the pipe asynchronously and confirm all bytes + _SYNC_END arrive in order.
+            expected = ("\x1b[?2026h" + body + "\x1b[?2026l").encode("utf-8")
+            total_expected = filler_len + len(expected)
+            rflags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
+            fcntl.fcntl(read_fd, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while len(received) < total_expected and asyncio.get_running_loop().time() < deadline:
+                try:
+                    chunk = os.read(read_fd, 65536)
+                    if chunk:
+                        received.extend(chunk)
+                except BlockingIOError:
+                    await asyncio.sleep(0.005)
+            assert bytes(received[filler_len:]) == expected
+            await asyncio.sleep(0.01)
+            assert not tty_state.renderer_tail_pending()
+            writer_file.close()
+        finally:
+            module.drain_renderer_tail_blocking()
+            tty_state.set_renderer_tail_pending(False)
+            os.close(read_fd)
+            os.close(write_fd)
+
+    asyncio.run(_run())
+
+
+def test_cancelled_oversized_frame_does_not_block_loop() -> None:
+    """Cancelling a >1 MiB write on a full pipe must stay non-blocking."""
+    from klaude_code.tui.input import flicker_safe_stdout as module
+    from klaude_code.tui.terminal import tty_state
+
+    async def _run() -> None:
+        read_fd, write_fd = os.pipe()
+        try:
+            flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+            fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            try:
+                while True:
+                    os.write(write_fd, b"X" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
+
+            oversized = b"B" * (module._RENDERER_TAIL_MAX_BYTES + 131072)
+            task = asyncio.create_task(module._write_fd_nonblocking(write_fd, oversized))
+            await asyncio.sleep(0.02)
+            assert not task.done()
+
+            t0 = asyncio.get_running_loop().time()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert asyncio.get_running_loop().time() - t0 < 0.1
+            assert tty_state.renderer_tail_pending()
+
+            # Subsequent synchronous renderer flush onto the >1 MiB async tail must also stay non-blocking.
+            t_flush = asyncio.get_running_loop().time()
+            module._enqueue_fd_tail(write_fd, b"NEXT_REDRAW", asyncio.get_running_loop())
+            assert asyncio.get_running_loop().time() - t_flush < 0.1
+
+            t1 = asyncio.get_running_loop().time()
+            await asyncio.sleep(0.01)
+            assert asyncio.get_running_loop().time() - t1 < 0.1
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+            assert not tty_state.renderer_tail_pending()
+
+    asyncio.run(_run())
+
+
+def test_cancelled_write_does_not_leak_to_reused_fd_during_await() -> None:
+    """If the fd is closed and reused while awaiting writability, cancellation must not write stale bytes to the new fd."""
+    from klaude_code.tui.input import flicker_safe_stdout as module
+    from klaude_code.tui.terminal import tty_state
+
+    async def _run() -> None:
+        read_fd, write_fd = os.pipe()
+        read_fd2: int | None = None
+        write_fd2: int | None = None
+        try:
+            flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+            fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            try:
+                while True:
+                    os.write(write_fd, b"X" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
+
+            task = asyncio.create_task(module._write_fd_nonblocking(write_fd, b"STALE_FRAME" * 4096))
+            await asyncio.sleep(0.02)
+            assert not task.done()
+
+            # Close old pipe and open a new pipe (reusing write_fd) while the write is suspended.
+            os.close(write_fd)
+            os.close(read_fd)
+            read_fd2, write_fd2 = os.pipe()
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.02)
+
+            # New pipe must receive zero bytes from the cancelled old frame.
+            rflags = fcntl.fcntl(read_fd2, fcntl.F_GETFL)
+            fcntl.fcntl(read_fd2, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
+            with pytest.raises(BlockingIOError):
+                os.read(read_fd2, 4096)
+            assert not tty_state.renderer_tail_pending()
+        finally:
+            if read_fd2 is not None:
+                os.close(read_fd2)
+            if write_fd2 is not None:
+                os.close(write_fd2)
+            tty_state.set_renderer_tail_pending(False)
+
+    asyncio.run(_run())
+
+
+def test_closed_and_reused_fd_discards_stale_tail() -> None:
+    """Closing a fd with parked tail bytes must clear pending state and never leak bytes to a reused fd."""
+    from klaude_code.tui.input import flicker_safe_stdout as module
+    from klaude_code.tui.terminal import tty_state
+
+    async def _run() -> None:
+        read_fd, write_fd = os.pipe()
+        read_fd2: int | None = None
+        write_fd2: int | None = None
+        try:
+            flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+            fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            try:
+                while True:
+                    os.write(write_fd, b"X" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
+
+            module._enqueue_fd_tail(write_fd, b"STALE_OLD_TAIL", asyncio.get_running_loop())
+            assert tty_state.renderer_tail_pending()
+
+            # Close old pipe; pending state clears immediately and writer is unregistered.
+            os.close(write_fd)
+            os.close(read_fd)
+            assert not tty_state.renderer_tail_pending()
+
+            # Reopen a new pipe (typically reusing the same fd number) and write fresh data.
+            read_fd2, write_fd2 = os.pipe()
+            module._enqueue_fd_tail(write_fd2, b"FRESH_DATA", asyncio.get_running_loop())
+            await asyncio.sleep(0.02)
+            data = os.read(read_fd2, 4096)
+            assert data == b"FRESH_DATA"
+            assert not tty_state.renderer_tail_pending()
+        finally:
+            if read_fd2 is not None:
+                os.close(read_fd2)
+            if write_fd2 is not None:
+                os.close(write_fd2)
+            tty_state.set_renderer_tail_pending(False)
+
+    asyncio.run(_run())

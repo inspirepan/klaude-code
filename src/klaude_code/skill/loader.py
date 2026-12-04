@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -10,6 +11,7 @@ from xml.sax.saxutils import escape
 
 import yaml
 
+from klaude_code.config.builtin_config import SAFE_YAML_LOADER
 from klaude_code.log import log_debug
 
 SKILL_XML_ENTRY_PATTERN = re.compile(
@@ -114,6 +116,63 @@ class Skill:
         return self.description
 
 
+def _stat(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+type _DirStamp = tuple[int, int, int, int]
+type _FileStamp = tuple[int, int, int, int, int]
+
+
+def _directory_stamp(stat: os.stat_result | None) -> _DirStamp | None:
+    return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns) if stat is not None else None
+
+
+def _file_stamp(stat: os.stat_result | None) -> _FileStamp | None:
+    return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size) if stat is not None else None
+
+
+@lru_cache(maxsize=4096)
+def _read_frontmatter(path: Path, dev: int, ino: int, ctime_ns: int, mtime_ns: int, size: int) -> dict[str, object]:
+    del dev, ino, ctime_ns, mtime_ns, size
+    content = path.read_text(encoding="utf-8")
+    if content.startswith("---"):
+        parts = content.split("---", 2)
+        if len(parts) >= 3:
+            loaded: object = yaml.load(parts[1], Loader=SAFE_YAML_LOADER)
+            if isinstance(loaded, dict):
+                return dict(loaded)  # type: ignore[arg-type]
+    return {}
+
+
+@dataclass
+class _DiscoverySnapshot:
+    directories: dict[str, _DirStamp | None]
+    files: dict[str, _FileStamp | None]
+    skills: list[Skill]
+    selected: dict[str, Skill]
+    warnings: dict[str, list[str]]
+
+    def is_current(self) -> bool:
+        return all(_directory_stamp(_stat(path)) == stamp for path, stamp in self.directories.items()) and all(
+            _file_stamp(_stat(path)) == stamp for path, stamp in self.files.items()
+        )
+
+
+class _DiscoveryCache:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.snapshot: _DiscoverySnapshot | None = None
+
+
+@lru_cache(maxsize=32)
+def _discovery_cache(work_dir: Path, user_dirs: tuple[Path, ...], project_dirs: tuple[Path, ...]) -> _DiscoveryCache:
+    return _DiscoveryCache()
+
+
 class SkillLoader:
     """Load and manage Claude Skills from SKILL.md files"""
 
@@ -135,55 +194,44 @@ class SkillLoader:
         self.skill_warnings_by_location: dict[str, list[str]] = {"user": [], "project": []}
 
     def iter_skill_files(self, root_dir: Path) -> list[Path]:
+        return self._scan_skill_files(root_dir, {})
+
+    def _scan_skill_files(self, root_dir: Path, directories: dict[str, _DirStamp | None]) -> list[Path]:
         skill_files: list[Path] = []
-        visited_dirs: set[Path] = set()
+        visited_dirs: set[tuple[int, int]] = set()
 
-        for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=True):
-            current_dir = Path(dirpath)
-            try:
-                current_real = current_dir.resolve()
-            except OSError:
+        for dirpath, dirnames, filenames in os.walk(str(root_dir), topdown=True, followlinks=True):
+            stamp = _directory_stamp(_stat(dirpath))
+            directories[dirpath] = stamp
+            if stamp is None or stamp[:2] in visited_dirs:
                 dirnames[:] = []
                 continue
-
-            if current_real in visited_dirs:
-                dirnames[:] = []
-                continue
-            visited_dirs.add(current_real)
-
-            kept_dirnames: list[str] = []
-            for dirname in dirnames:
-                if dirname.startswith("."):
-                    continue
-                child_dir = current_dir / dirname
-                try:
-                    child_real = child_dir.resolve()
-                except OSError:
-                    continue
-                if child_real in visited_dirs:
-                    continue
-                kept_dirnames.append(dirname)
-            dirnames[:] = kept_dirnames
+            visited_dirs.add(stamp[:2])
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
 
             if "SKILL.md" in filenames:
-                skill_files.append(current_dir / "SKILL.md")
+                skill_files.append(Path(dirpath) / "SKILL.md")
 
         return skill_files
 
-    def _get_project_skill_dirs(self, work_dir: Path) -> list[Path]:
-        cwd = work_dir.resolve()
-        seen = {directory.expanduser().resolve() for directory in self.USER_SKILLS_DIRS}
+    def _get_project_skill_candidates(self, work_dir: Path) -> tuple[Path, ...]:
+        return tuple(
+            ancestor / project_dir
+            for ancestor in (work_dir, *work_dir.parents)
+            for project_dir in reversed(self.PROJECT_SKILLS_DIRS)
+        )
+
+    @staticmethod
+    def _get_project_skill_dirs(user_dirs: tuple[Path, ...], candidates: tuple[Path, ...]) -> list[Path]:
+        seen = {directory.resolve() for directory in user_dirs}
         dirs: list[Path] = []
         # Deduplicate highest priority first, then load distant ancestors first.
-        for ancestor in (cwd, *cwd.parents):
-            for project_dir in reversed(self.PROJECT_SKILLS_DIRS):
-                resolved = (
-                    (ancestor / project_dir).resolve() if not project_dir.is_absolute() else project_dir.resolve()
-                )
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                dirs.append(resolved)
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            dirs.append(resolved)
         return dirs[::-1]
 
     def load_skill(self, skill_path: Path, location: str) -> Skill | None:
@@ -196,20 +244,15 @@ class SkillLoader:
         Returns:
             Skill object or None if loading failed
         """
-        if not skill_path.exists():
+        stamp = _file_stamp(_stat(str(skill_path)))
+        if stamp is None:
             return None
+        return self._load_skill(skill_path, location, stamp)
 
+    def _load_skill(self, skill_path: Path, location: str, stamp: _FileStamp) -> Skill | None:
         try:
-            content = skill_path.read_text(encoding="utf-8")
-
-            frontmatter: dict[str, object] = {}
-
-            if content.startswith("---"):
-                parts = content.split("---", 2)
-                if len(parts) >= 3:
-                    loaded: object = yaml.safe_load(parts[1])
-                    if isinstance(loaded, dict):
-                        frontmatter = dict(loaded)  # type: ignore[arg-type]
+            resolved = skill_path.resolve()
+            frontmatter = _read_frontmatter(resolved, *stamp)
 
             name_val = frontmatter.get("name")
             description = str(frontmatter.get("description", ""))
@@ -246,7 +289,7 @@ class SkillLoader:
                 license=str(license_val) if license_val is not None else None,
                 allowed_tools=allowed_tools,
                 metadata=metadata,
-                skill_path=skill_path.resolve(),
+                skill_path=resolved,
                 base_dir=skill_path.parent.resolve(),
             )
 
@@ -270,14 +313,31 @@ class SkillLoader:
         Returns:
             List of successfully loaded Skill objects
         """
+        work_dir = work_dir.resolve()
+        user_dirs = tuple(directory.expanduser() for directory in self.USER_SKILLS_DIRS)
+        cache = _discovery_cache(work_dir, user_dirs, tuple(self.PROJECT_SKILLS_DIRS))
+        with cache.lock:
+            snapshot = cache.snapshot
+            if snapshot is None or not snapshot.is_current():
+                snapshot = self._discover_skills(work_dir, user_dirs)
+                cache.snapshot = snapshot
+            self.loaded_skills = snapshot.selected.copy()
+            self.skill_warnings_by_location = {key: values.copy() for key, values in snapshot.warnings.items()}
+            return snapshot.skills.copy()
+
+    def _discover_skills(self, work_dir: Path, user_dirs: tuple[Path, ...]) -> _DiscoverySnapshot:
         skills: list[Skill] = []
         priority = {"user": 0, "project": 1}
+        selected: dict[str, Skill] = {}
         self.skill_warnings_by_location = {"user": [], "project": []}
+        candidates = self._get_project_skill_candidates(work_dir)
+        directories = {str(path): _directory_stamp(_stat(str(path))) for path in (*user_dirs, *candidates)}
+        files: dict[str, _FileStamp | None] = {}
 
         def register(skill: Skill) -> None:
-            existing = self.loaded_skills.get(skill.name)
+            existing = selected.get(skill.name)
             if existing is None:
-                self.loaded_skills[skill.name] = skill
+                selected[skill.name] = skill
                 return
 
             # Same resolved path found through different directory entries (e.g. symlinks) — skip silently.
@@ -291,7 +351,7 @@ class SkillLoader:
                     f"- [{skill.location}] {skill.skill_path} (using this)"
                 )
                 self.skill_warnings_by_location.setdefault(skill.location, []).append(warning)
-                self.loaded_skills[skill.name] = skill
+                selected[skill.name] = skill
                 return
 
             warning = (
@@ -301,35 +361,27 @@ class SkillLoader:
             )
             self.skill_warnings_by_location.setdefault(skill.location, []).append(warning)
 
-        for user_dir in self.USER_SKILLS_DIRS:
-            expanded_dir = user_dir.expanduser()
-            if expanded_dir.exists():
-                for skill_file in self.iter_skill_files(expanded_dir):
-                    skill = self.load_skill(skill_file, location="user")
+        for location, roots in (("user", user_dirs), ("project", self._get_project_skill_dirs(user_dirs, candidates))):
+            for root in roots:
+                for skill_file in self._scan_skill_files(root, directories):
+                    path = str(skill_file)
+                    stamp = files[path] = _file_stamp(_stat(path))
+                    skill = self._load_skill(skill_file, location, stamp) if stamp is not None else None
                     if skill:
                         skills.append(skill)
                         register(skill)
 
-        for resolved_dir in self._get_project_skill_dirs(work_dir):
-            if resolved_dir.exists():
-                for skill_file in self.iter_skill_files(resolved_dir):
-                    skill = self.load_skill(skill_file, location="project")
-                    if skill:
-                        skills.append(skill)
-                        register(skill)
-
-        if self.loaded_skills:
-            selected = list(self.loaded_skills.values())
-            user_count = sum(1 for s in selected if s.location == "user")
-            project_count = sum(1 for s in selected if s.location == "project")
+        if selected:
+            user_count = sum(1 for s in selected.values() if s.location == "user")
+            project_count = sum(1 for s in selected.values() if s.location == "project")
             parts: list[str] = []
             if user_count > 0:
                 parts.append(f"{user_count} user")
             if project_count > 0:
                 parts.append(f"{project_count} project")
-            log_debug(f"Loaded {len(self.loaded_skills)} Claude Skills ({', '.join(parts)})")
+            log_debug(f"Loaded {len(selected)} Claude Skills ({', '.join(parts)})")
 
-        return skills
+        return _DiscoverySnapshot(directories, files, skills, selected, self.skill_warnings_by_location)
 
     def get_skill(self, name: str) -> Skill | None:
         """Get loaded skill by name

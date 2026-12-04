@@ -28,12 +28,20 @@ def create_read_only_app(*, home_dir: Path | None = None, web_port: int = 8765) 
         limit: int = 200, include_children: bool = False, include_archived: bool = False
     ) -> dict[str, Any]:
         state.index.reload()
+        summaries = sorted(
+            (
+                summary
+                for summary in state.index.list_all()
+                if (include_children or summary.parent_session_id is None)
+                and (include_archived or not summary.archived)
+            ),
+            key=lambda summary: summary.updated_at,
+            reverse=True,
+        )
+        if limit > 0:
+            summaries = summaries[:limit]
         rows = []
-        for summary in state.index.list_all():
-            if not include_children and summary.parent_session_id is not None:
-                continue
-            if not include_archived and summary.archived:
-                continue
+        for summary in summaries:
             session = Session.load_meta(summary.id, work_dir=Path(summary.work_dir))
             status = persisted_status(session)
             row = asdict(summary)
@@ -43,8 +51,7 @@ def create_read_only_app(*, home_dir: Path | None = None, web_port: int = 8765) 
                 model=summary.model_config_name or summary.model_name,
             )
             rows.append(row)
-        rows.sort(key=lambda row: row["updated_at"], reverse=True)
-        return {"sessions": rows[:limit] if limit > 0 else rows}
+        return {"sessions": rows}
 
     app.include_router(web_router)
     return app

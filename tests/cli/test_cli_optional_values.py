@@ -72,6 +72,22 @@ def test_model_value_becomes_picker_search(interactive, monkeypatch: pytest.Monk
     assert interactive["model"] == "picked-model"
 
 
+def test_interactive_cli_syncs_before_launch(interactive, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "klaude_code.tui.command.model_picker.select_model_interactive",
+        lambda **_kwargs: ModelSelectResult(status=ModelSelectStatus.SELECTED, model="picked-model"),
+    )
+    monkeypatch.setattr("klaude_code.skill.builtin_sync.sync_builtin_skills", lambda: calls.append("sync"))
+
+    async def run_local(*_args: object, **_kwargs: object) -> None:
+        calls.append("run")
+
+    monkeypatch.setattr("klaude_code.tui.runner.run_local", run_local)
+    invoke(model="picked-model")
+    assert calls == ["sync", "run"]
+
+
 @pytest.mark.parametrize("model_source", ["selector", "model_id", "main_model"])
 def test_continue_resolves_local_history_model_before_default(
     interactive,

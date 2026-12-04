@@ -5,7 +5,7 @@ import contextlib
 import io
 import shutil
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -177,18 +177,8 @@ SPINNER_UPDATE_MIN_INTERVAL_S = 1 / 10
 
 # Dedup key for the displayed spinner snapshot.
 _SpinnerUpdateKey = tuple[object, object, object]
-
-
-def _thinking_preview_text(buffer: str) -> str:
-    """Squeeze the reasoning tail into contiguous non-empty lines.
-
-    The preview window is only a few rows tall, so blank lines between
-    paragraphs would spend a third of it on nothing. Source line breaks are
-    kept -- they carry the shape of the reasoning -- but blank ones are dropped
-    and intra-line whitespace is normalized.
-    """
-    lines = (" ".join(line.split()) for line in buffer.splitlines())
-    return "\n".join(line for line in lines if line)
+_REPLAY_CACHE_ENTRIES = 4096
+_REPLAY_CACHE_CHARS = 4 * 1024 * 1024
 
 
 def _text_fingerprint(text: Text) -> tuple[str, str, tuple[tuple[int, int, str], ...]]:
@@ -226,19 +216,32 @@ class _StreamState:
             return
         self._active.append(content)
 
-    def render(self, *, transform: Callable[[str], str] | None = None, final: bool = False) -> bool:
+    def render(self, *, transform: Callable[[str], str] | None = None) -> bool:
         if self._active is None:
             return False
         text = self._active.buffer
         if transform is not None:
             text = transform(text)
-        self._active.mdstream.update(text, final=final)
-        if final:
-            self._active = None
+        self._active.mdstream.update(text)
         return True
 
-    def finalize(self, *, transform: Callable[[str], str] | None = None) -> bool:
-        return self.render(transform=transform, final=True)
+    def finalize(self, paint: Callable[[MarkdownStream, str], None]) -> bool:
+        if self._active is None:
+            return False
+        paint(self._active.mdstream, self._active.buffer)
+        self._active = None
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayPaint:
+    inputs: tuple[object, ...]
+    ansi: str
+    rendered: bool
+    boundary: bool
+    open_block: str | None
+    last_print_key: tuple[str, ...] | None
+    size: int
 
 
 @dataclass
@@ -267,6 +270,7 @@ class TUICommandRenderer:
         detail: TranscriptDetail | None = None,
         task_directory: TaskDirectory | None = None,
     ) -> None:
+        self._theme_name = theme
         self.themes = get_theme(theme)
         self.console: Console = Console(theme=self.themes.app_theme)
         self.console.push_theme(self.themes.markdown_theme)
@@ -303,6 +307,10 @@ class TUICommandRenderer:
         # When enabled, we avoid bottom Live rendering and defer markdown rendering until
         # the corresponding stream End event.
         self._replay_mode: bool = False
+        self._replay_paints: OrderedDict[tuple[object, ...], _ReplayPaint] = OrderedDict()
+        self._replay_paint_chars = 0
+        self._replay_event_index: int | None = None
+        self._replay_geometry: tuple[object, ...] = ()
 
         self._bash_stream_active: bool = False
         self._bash_live_tail_lines: deque[str] = deque(maxlen=BASH_LIVE_TAIL_MAX_LINES)
@@ -313,6 +321,8 @@ class TUICommandRenderer:
 
         self._thinking_live_active: bool = False
         self._thinking_live_buffer: str = ""
+        self._thinking_preview_width = 0
+        self._thinking_wrapped_lines: dict[str, tuple[str, ...]] = {}
         self._thinking_live_last_render_at: float = 0.0
         self._thinking_live_flush_handle: asyncio.TimerHandle | None = None
 
@@ -338,9 +348,11 @@ class TUICommandRenderer:
         previous pair on the console's theme stack; already-printed
         scrollback keeps its old colors until the next full repaint.
         """
+        self._theme_name = theme
         self.themes = get_theme(theme)
         self.console.push_theme(self.themes.app_theme)
         self.console.push_theme(self.themes.markdown_theme)
+        self.clear_replay_cache()
 
     def set_transcript_detail(self, detail: Detail) -> None:
         # The preview only exists in compact mode, and the rebuild that follows
@@ -374,6 +386,69 @@ class TUICommandRenderer:
         """
 
         self._replay_mode = enabled
+
+    def clear_replay_cache(self) -> None:
+        self._replay_paints.clear()
+        self._replay_paint_chars = 0
+
+    async def execute_replay_event(self, commands: list[RenderCommand], index: int) -> None:
+        self._replay_event_index = index
+        try:
+            await self.execute(commands)
+        finally:
+            self._replay_event_index = None
+
+    def _replay_paint(self, part: str, draw: Callable[[], bool], *inputs: object) -> bool:
+        buffer = self.console.file
+        if self._replay_event_index is None or not isinstance(buffer, io.StringIO):
+            return draw()
+
+        key = (self._replay_event_index, part, *self._replay_geometry, self._detail.current, self._detail.folds_diffs)
+        # The tape position is stable on append. Compare the current inputs as
+        # well, since retractions, rewinds, and edited events can reuse a slot.
+        inputs = (
+            self._current_sub_agent_color,
+            self._scrollback_boundary_printed,
+            self._continuous_block_session_id,
+            self._last_print_key,
+            *(value.model_dump_json() if isinstance(value, events.Event) else value for value in inputs),
+        )
+        cached = self._replay_paints.pop(key, None)
+        if cached is not None:
+            if cached.inputs == inputs:
+                self._replay_paints[key] = cached
+                buffer.write(cached.ansi)
+                self._set_scrollback_boundary(cached.boundary)
+                self._continuous_block_session_id = cached.open_block
+                self._last_print_key = cached.last_print_key
+                return cached.rendered
+            self._replay_paint_chars -= cached.size
+
+        start = buffer.tell()
+        rendered = draw()
+        buffer.seek(start)
+        ansi = buffer.read()
+        size = len(ansi) + sum(len(value) for value in inputs if isinstance(value, str))
+        # Rich assigns hyperlink IDs at render time, and local image previews
+        # may reflect a file that changed since the previous pass.
+        if (
+            size <= _REPLAY_CACHE_CHARS // 64
+            and "\x1b]8;" not in ansi
+            and not any(isinstance(value, str) and "![" in value for value in inputs)
+        ):
+            self._replay_paints[key] = _ReplayPaint(
+                inputs,
+                ansi,
+                rendered,
+                self._scrollback_boundary_printed,
+                self._continuous_block_session_id,
+                self._last_print_key,
+                size,
+            )
+            self._replay_paint_chars += size
+            while len(self._replay_paints) > _REPLAY_CACHE_ENTRIES or self._replay_paint_chars > _REPLAY_CACHE_CHARS:
+                self._replay_paint_chars -= self._replay_paints.popitem(last=False)[1].size
+        return rendered
 
     def reset_replay_state(self) -> None:
         self._sessions = {}
@@ -431,6 +506,15 @@ class TUICommandRenderer:
         old_file = console._file  # pyright: ignore[reportPrivateUsage]
         console.size = size
         console.file = buffer
+        if self._replay_mode:
+            self._replay_geometry = (
+                size.width,
+                size.height,
+                self._theme_name,
+                console.color_system,
+                console.is_terminal,
+                console.no_color,
+            )
         try:
             yield buffer
         finally:
@@ -1106,6 +1190,19 @@ class TUICommandRenderer:
     def _flush_assistant(self) -> None:
         self._assistant_stream.render()
 
+    def _paint_final_markdown(self, stream: MarkdownStream, text: str, *, thinking: bool = False) -> None:
+        if thinking:
+            text = c_thinking.normalize_thinking_content(text)
+
+        def draw() -> bool:
+            stream.update(text, final=True)
+            return True
+
+        if "![" in text:
+            draw()
+        else:
+            self._replay_paint("thinking" if thinking else "assistant", draw, text)
+
     # ---------------------------------------------------------------------
     # Event-specific rendering helpers
     # ---------------------------------------------------------------------
@@ -1113,6 +1210,12 @@ class TUICommandRenderer:
     def _print_keyed(self, renderable: RenderableType, key: tuple[str, ...]) -> None:
         self.print(renderable)
         self._last_print_key = key
+
+    def _print_if_present(self, renderable: RenderableType | None) -> bool:
+        if renderable is None:
+            return False
+        self.print(renderable)
+        return True
 
     def display_tool_call(self, e: events.ToolCallEvent, *, shell_task: ShellTaskSnapshot | None = None) -> bool:
         is_agent_launch = c_tools.is_sub_agent_tool(e.tool_name)
@@ -1152,6 +1255,8 @@ class TUICommandRenderer:
                 render_collaboration_call(e.tool_name, e.arguments, self._task_directory, detail=self._detail.current)
             )
             return True
+        if e.tool_name not in {tools.MANAGE_TASKS, tools.MANAGE_SHELL, tools.LIST_PEERS}:
+            return self._replay_paint("tool-call", lambda: self._print_if_present(c_tools.render_tool_call(e)), e)
         renderable = c_tools.render_tool_call(e, shell_task=shell_task, task_directory=self._task_directory)
         if renderable is not None:
             self.print(renderable)
@@ -1223,31 +1328,36 @@ class TUICommandRenderer:
             self.display_image(e.ui_extra.file_path)
 
         max_lines = c_tools.SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES if is_sub_agent else c_tools.FULL_TOOL_RESULT_MAX_LINES
-        renderable = c_tools.render_tool_result(
-            e,
-            code_theme=self.themes.code_theme,
-            detail=self._detail.current,
-            max_lines=max_lines,
-            show_shell_task_identity=show_shell_task_identity,
-            task_action=task_action,
-            task_directory=self._task_directory,
-            fold_diffs=self._detail.folds_diffs,
-        )
-        if renderable is not None:
-            self.print(renderable)
-            return True
-        return False
+
+        def draw() -> bool:
+            return self._print_if_present(
+                c_tools.render_tool_result(
+                    e,
+                    code_theme=self.themes.code_theme,
+                    detail=self._detail.current,
+                    max_lines=max_lines,
+                    show_shell_task_identity=show_shell_task_identity,
+                    task_action=task_action,
+                    task_directory=self._task_directory,
+                    fold_diffs=self._detail.folds_diffs,
+                )
+            )
+
+        if e.tool_name in {tools.MANAGE_TASKS, tools.MANAGE_SHELL, tools.LIST_PEERS, tools.MESSAGE_PEER}:
+            return draw()
+        return self._replay_paint("tool-result", draw, e, is_sub_agent)
 
     def display_compact_tool_result(self, event: events.ToolResultEvent, arguments: str) -> None:
         exit_code = event.ui_extra.exit_code if isinstance(event.ui_extra, BashUIExtra) else None
-        self.print(
-            c_tools.render_compact_tool_result(
-                event.tool_name,
-                arguments,
-                event.result,
-                status=event.status,
-                exit_code=exit_code,
-            )
+        self._replay_paint(
+            "compact-tool-result",
+            lambda: self._print_if_present(
+                c_tools.render_compact_tool_result(
+                    event.tool_name, arguments, event.result, status=event.status, exit_code=exit_code
+                )
+            ),
+            event,
+            arguments,
         )
 
     def display_developer_message(self, e: events.DeveloperMessageEvent) -> bool:
@@ -1425,6 +1535,7 @@ class TUICommandRenderer:
         self._cancel_thinking_live_flush()
         self._thinking_live_active = True
         self._thinking_live_buffer = ""
+        self._thinking_wrapped_lines.clear()
 
     def _append_thinking_live_tail(self, content: str) -> None:
         if not self._thinking_live_active or not content:
@@ -1472,14 +1583,33 @@ class TUICommandRenderer:
 
     def _render_thinking_live_tail(self) -> None:
         self._thinking_live_last_render_at = time.monotonic()
-        text = _thinking_preview_text(self._thinking_live_buffer)
-        if not text:
-            return
-        self.set_stream_renderable(
-            c_tools.AdaptiveIndent(Text(text, overflow="fold"), THINKING_LIVE_TAIL_LEFT_PADDING),
-            style_class=CLASS_THINKING,
-            max_lines=THINKING_LIVE_TAIL_MAX_LINES,
-        )
+        width = self.console.width
+        if width != self._thinking_preview_width:
+            self._thinking_wrapped_lines.clear()
+            self._thinking_preview_width = width
+
+        # The window only shows the last few physical rows. Wrap backwards and
+        # retain the visible source lines for the next frame.
+        wrapped: dict[str, tuple[str, ...]] = {}
+        rows: list[str] = []
+        for source_line in reversed(self._thinking_live_buffer.splitlines()):
+            text = " ".join(source_line.split())
+            if not text:
+                continue
+            lines = self._thinking_wrapped_lines.get(text)
+            if lines is None:
+                lines = self._prompt_stream_lines(
+                    c_tools.AdaptiveIndent(Text(text, overflow="fold"), THINKING_LIVE_TAIL_LEFT_PADDING)
+                )
+            wrapped[text] = lines
+            rows.extend(reversed(lines))
+            if len(rows) >= THINKING_LIVE_TAIL_MAX_LINES:
+                break
+        self._thinking_wrapped_lines = wrapped
+        if wrapped:
+            visible = tuple(reversed(rows[:THINKING_LIVE_TAIL_MAX_LINES]))
+            self._stream_renderable = Text("\n".join(visible), no_wrap=True)
+            self._emit_prompt_stream(visible, style_class=CLASS_THINKING)
 
     def display_welcome(self, event: events.WelcomeEvent) -> None:
         self._task_directory.name_main(event.session_id)
@@ -1592,7 +1722,12 @@ class TUICommandRenderer:
             if self._compact:
                 return True
         else:
-            self.print(c_user_input.render_user_input(event.content))
+            if "/" in event.content:
+                self.print(c_user_input.render_user_input(event.content))
+            else:
+                self._replay_paint(
+                    "user", lambda: self._print_if_present(c_user_input.render_user_input(event.content)), event.content
+                )
         self.print()
         return False
 
@@ -2206,7 +2341,9 @@ class TUICommandRenderer:
                         self._end_thinking_live_tail()
                     else:
                         had_content = bool(self._thinking_stream.buffer.strip())
-                        finalized = self._thinking_stream.finalize(transform=c_thinking.normalize_thinking_content)
+                        finalized = self._thinking_stream.finalize(
+                            lambda stream, text: self._paint_final_markdown(stream, text, thinking=True)
+                        )
                         if finalized and had_content:
                             self.print()
                 case RenderSubAgentThinking(
@@ -2217,7 +2354,13 @@ class TUICommandRenderer:
                         self.console.use_theme(self.themes.thinking_markdown_theme),
                         self.session_print_context(session_id),
                     ):
-                        self.print(c_thinking.render_sub_agent_thinking(content, code_theme=self.themes.code_theme))
+                        self._replay_paint(
+                            "sub-agent-thinking",
+                            lambda: self._print_if_present(
+                                c_thinking.render_sub_agent_thinking(content, code_theme=self.themes.code_theme)
+                            ),
+                            content,
+                        )
                 case StartAssistantStream(session_id=_):
                     if not self._assistant_stream.is_active:
                         self._assistant_stream.start(self._new_assistant_mdstream())
@@ -2228,7 +2371,7 @@ class TUICommandRenderer:
                             self._flush_assistant()
                 case EndAssistantStream(session_id=_):
                     had_content = bool(self._assistant_stream.buffer.strip())
-                    finalized = self._assistant_stream.finalize()
+                    finalized = self._assistant_stream.finalize(self._paint_final_markdown)
                     if finalized and had_content:
                         self.print()
                 case RenderToolCall(event=event, shell_task=shell_task):

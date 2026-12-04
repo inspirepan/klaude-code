@@ -24,7 +24,6 @@ from klaude_code.session import Session
 
 def _summaries() -> list[SessionSummary]:
     index = SessionIndex(home=Path.home())
-    index.reload()
     return index.list_all()
 
 
@@ -41,12 +40,14 @@ async def _online() -> dict[str, EndpointRecord]:
 
 
 async def _request(method: str, path: str, body: dict[str, Any], params: dict[str, Any]) -> Any:
-    summaries = await asyncio.to_thread(_summaries)
     online = await _online()
     if path == "/api/headless/sessions" and method == "GET":
-        targets = str(params.get("targets") or "").split(",")
-        selected = [_resolve(summaries, target) for target in targets if target]
+        targets = [target for target in str(params.get("targets") or "").split(",") if target]
         include_history = bool(params.get("history", False))
+        if not online and not include_history and not targets:
+            return {"sessions": []}
+        summaries = await asyncio.to_thread(_summaries)
+        selected = [_resolve(summaries, target) for target in targets]
         candidates = selected if selected else summaries
         rows = []
         for summary in candidates:
@@ -65,6 +66,7 @@ async def _request(method: str, path: str, body: dict[str, Any], params: dict[st
             session = Session.load_meta(summary.id, work_dir=Path(summary.work_dir))
             status = offline_status(session)
             row.update(
+                runtime=summary.runtime.model_dump(mode="json") if summary.runtime is not None else None,
                 state=status.category,
                 status=status.model_dump(mode="json"),
                 pending=False,
@@ -89,6 +91,7 @@ async def _request(method: str, path: str, body: dict[str, Any], params: dict[st
     prefix = "/api/headless/sessions/"
     if not path.startswith(prefix):
         raise ValueError("Unsupported process command")
+    summaries = await asyncio.to_thread(_summaries)
     target, _, action = path[len(prefix) :].partition("/")
     summary = _resolve(summaries, target)
     record = online.get(summary.id)
@@ -151,6 +154,7 @@ def spawn_process(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"work_dir does not exist: {directory}")
     from klaude_code.config import load_config
     from klaude_code.protocol.sub_agent import get_all_names
+    from klaude_code.skill.builtin_sync import sync_builtin_skills
 
     agent = payload.get("agent") or "main"
     if agent not in {"main", *get_all_names()}:
@@ -162,6 +166,7 @@ def spawn_process(payload: dict[str, Any]) -> dict[str, Any]:
     name = payload.get("name")
     if name and any(item.name == name and not item.archived for item in _summaries()):
         raise ValueError(f"Name is already used: {name}")
+    sync_builtin_skills()
     session_id = uuid4().hex
     root = Path.home() / ".klaude" / "run" / "spawn"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)

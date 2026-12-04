@@ -5,6 +5,8 @@ import io
 import re
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -180,6 +182,24 @@ class MermaidAwareCodeBlock(CodeBlock):
         return _render_mermaid_block(console, options, code)
 
 
+@lru_cache(maxsize=128)
+def _highlight_fence(code: str, lexer: str, theme: str) -> Text:
+    # Highlighting is independent of width. Rich still lays out each panel.
+    return Syntax(code, lexer, theme=theme, word_wrap=True).highlight(code)
+
+
+class _FenceSyntax(Syntax):
+    def __init__(self, code: str, lexer: str, theme: str) -> None:
+        super().__init__(code, lexer, theme=theme, word_wrap=True, padding=(0, 0))
+        self._fence_lexer = lexer
+        self._fence_theme = theme
+
+    def highlight(self, code: str, line_range: tuple[int | None, int | None] | None = None) -> Text:
+        if line_range is not None or len(code) > 8192:
+            return super().highlight(code, line_range)
+        return _highlight_fence(code, self._fence_lexer, self._fence_theme).copy()
+
+
 class NoInsetCodeBlock(MermaidAwareCodeBlock):
     """A code block with syntax highlighting, framed in a panel instead of ``` markers."""
 
@@ -194,13 +214,7 @@ class NoInsetCodeBlock(MermaidAwareCodeBlock):
             yield art
             return
         try:
-            body: RenderableType = Syntax(
-                code,
-                self.lexer_name,
-                theme=self.theme,
-                word_wrap=True,
-                padding=(0, 0),
-            )
+            body: RenderableType = _FenceSyntax(code, self.lexer_name, self.theme)
         except Exception:
             # Fallback to plain text if the pygments lexer is unavailable.
             body = Text(code)
@@ -440,6 +454,15 @@ class ThinkingMarkdown(SectionIndentMarkdown):
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _StreamCheckpoint:
+    offset: int
+    source_lines: int
+    rendered_lines: int
+    width: int
+    inside_section: bool
+
+
 class MarkdownStream:
     """Block-based streaming Markdown renderer.
 
@@ -485,6 +508,8 @@ class MarkdownStream:
         # Once the stable prefix holds a heading, the live tail is inside that
         # heading's section and must be indented to match.
         self._stable_has_heading: bool = False
+        self._checkpoint: _StreamCheckpoint | None = None
+        self._previous_text = ""
 
         if mdargs:
             self.mdargs: dict[str, Any] = mdargs
@@ -697,41 +722,75 @@ class MarkdownStream:
         if not stable_source:
             return "", []
 
-        render_source = stable_source
-        if not final and has_live_suffix and not self._stable_prefix_ends_inside_list(stable_source):
-            render_source = self._append_nonfinal_sentinel(stable_source)
-
-        lines, images = self._render_markdown_to_lines(render_source, apply_mark=True)
+        lines, images = self._render_stable_lines(stable_source, has_live_suffix=has_live_suffix and not final)
         return "".join(lines), images
 
-    def _stable_prefix_ends_inside_list(self, stable_source: str) -> bool:
-        stable_line = len(stable_source.splitlines(keepends=True))
-        if stable_line == 0:
-            return False
-
+    def _parse_stable_source(self, source: str) -> list[Token]:
         try:
-            tokens = self._parser.parse(stable_source)
-        except Exception:
-            return False
-
-        list_tokens = [
-            token
-            for token in tokens
-            if token.type in {"bullet_list_open", "ordered_list_open"} and token.level == 0 and token.map is not None
-        ]
-        if not list_tokens:
-            return False
-
-        last_list = list_tokens[-1]
-        assert last_list.map is not None
-        return last_list.map[1] == stable_line
-
-    def _source_has_heading(self, source: str) -> bool:
-        try:
-            tokens = self._parser.parse(source)
+            return self._parser.parse(source)
         except Exception:  # markdown-it-py may raise various internal errors during parsing
-            return False
-        return any(token.type == "heading_open" for token in tokens)
+            return []
+
+    def _render_stable_lines(
+        self,
+        source: str,
+        *,
+        has_live_suffix: bool,
+        apply_mark: bool = True,
+        inside_section: bool = False,
+        tokens: list[Token] | None = None,
+        source_line_count: int | None = None,
+    ) -> tuple[list[str], list[tuple[str, str]]]:
+        if has_live_suffix:
+            if tokens is None:
+                tokens = self._parse_stable_source(source)
+            if source_line_count is None:
+                source_line_count = len(source.splitlines(keepends=True))
+            ends_with_list = any(
+                token.level == 0
+                and token.type in {"bullet_list_open", "ordered_list_open"}
+                and token.map is not None
+                and token.map[1] == source_line_count
+                for token in reversed(tokens)
+            )
+            if not ends_with_list:
+                source = self._append_nonfinal_sentinel(source)
+        return self._render_markdown_to_lines(source, apply_mark=apply_mark, inside_section=inside_section)
+
+    def _advance_checkpoint(
+        self,
+        source: str,
+        tokens: list[Token],
+        lines: list[str],
+        *,
+        has_live_suffix: bool,
+        checkpoint: _StreamCheckpoint,
+    ) -> _StreamCheckpoint:
+        # Retain the last block as the anchor. Rich uses the preceding element
+        # to decide spacing, including when this block is an open list.
+        last = next((token for token in reversed(tokens) if token.level == 0 and token.map is not None), None)
+        if last is None or last.map is None or last.map[0] == 0:
+            return checkpoint
+        start = last.map[0]
+        source_lines = source.splitlines(keepends=True)
+        offset = sum(len(line) for line in source_lines[:start])
+        inside_section = checkpoint.inside_section or any(
+            token.type == "heading_open" and token.map is not None and token.map[0] < start for token in tokens
+        )
+        if not inside_section and any(token.type == "heading_open" for token in tokens):
+            return checkpoint
+        anchor_lines, _ = self._render_stable_lines(
+            source[offset:], has_live_suffix=has_live_suffix, apply_mark=False, inside_section=inside_section
+        )
+        if anchor_lines and lines[-len(anchor_lines) :] == anchor_lines:
+            return _StreamCheckpoint(
+                checkpoint.offset + offset,
+                checkpoint.source_lines + start,
+                checkpoint.rendered_lines + len(lines) - len(anchor_lines),
+                checkpoint.width,
+                inside_section,
+            )
+        return checkpoint
 
     def _append_nonfinal_sentinel(self, stable_source: str) -> str:
         """Make Rich render stable content as if it isn't the last block.
@@ -894,11 +953,23 @@ class MarkdownStream:
             return
         self.when = now
 
+        width = self._get_base_width()
+        root = _StreamCheckpoint(0, 0, 0, width, False)
+        checkpoint = self._checkpoint or root
+        # Reference definitions can change earlier tokens. Local image spacing
+        # can depend on adjacent blocks on either side of a checkpoint.
+        incremental = (
+            self.markdown_class in (NoInsetMarkdown, ThinkingMarkdown) and "]:" not in text and "![" not in text
+        )
+        if not incremental or checkpoint.width != width or not text.startswith(self._previous_text):
+            checkpoint = root
+        self._previous_text = text
+
         previous_stable_line = self._stable_source_line_count
 
         stable_source, live_source, stable_line = self.split_blocks(
-            text,
-            min_stable_line=previous_stable_line,
+            text[checkpoint.offset :],
+            min_stable_line=previous_stable_line - checkpoint.source_lines,
             final=final,
         )
 
@@ -906,18 +977,40 @@ class MarkdownStream:
 
         stable_chunk_to_print: str | None = None
         new_images: list[tuple[str, str]] = []
-        stable_changed = final or stable_line > self._stable_source_line_count
+        stable_changed = final or stable_line + checkpoint.source_lines > previous_stable_line
         if stable_changed and stable_source:
-            stable_ansi, collected_images = self.render_stable_ansi(
-                stable_source, has_live_suffix=bool(live_source), final=final
+            tokens = (
+                self._parse_stable_source(stable_source)
+                if not final or (checkpoint.offset and not self._stable_has_heading)
+                else []
             )
-            stable_lines = stable_ansi.splitlines(keepends=True)
-            new_lines = stable_lines[len(self._stable_rendered_lines) :]
+            has_heading = any(token.type == "heading_open" for token in tokens)
+            if checkpoint.offset and has_heading and not self._stable_has_heading:
+                # A first heading reserves width even for earlier blocks.
+                checkpoint = root
+                stable_source, live_source, stable_line = self.split_blocks(
+                    text, min_stable_line=previous_stable_line, final=final
+                )
+                tokens = self._parse_stable_source(stable_source)
+            has_live_suffix = bool(live_source) and not final
+            stable_lines, collected_images = self._render_stable_lines(
+                stable_source,
+                has_live_suffix=has_live_suffix,
+                apply_mark=checkpoint.offset == 0,
+                inside_section=checkpoint.inside_section,
+                tokens=tokens,
+                source_line_count=stable_line,
+            )
+            new_lines = stable_lines[len(self._stable_rendered_lines) - checkpoint.rendered_lines :]
             if new_lines:
                 stable_chunk_to_print = "".join(new_lines)
-            self._stable_rendered_lines = stable_lines
-            self._stable_source_line_count = stable_line
-            self._stable_has_heading = self._stable_has_heading or self._source_has_heading(stable_source)
+            self._stable_rendered_lines[checkpoint.rendered_lines :] = stable_lines
+            self._stable_source_line_count = stable_line + checkpoint.source_lines
+            self._stable_has_heading = self._stable_has_heading or has_heading
+            if incremental and not final:
+                checkpoint = self._advance_checkpoint(
+                    stable_source, tokens, stable_lines, has_live_suffix=has_live_suffix, checkpoint=checkpoint
+                )
             for img_path, img_alt in collected_images:
                 if img_path not in self._displayed_images:
                     new_images.append((img_path, img_alt))
@@ -925,6 +1018,7 @@ class MarkdownStream:
         elif final and not stable_source:
             self._stable_rendered_lines = []
             self._stable_source_line_count = stable_line
+        self._checkpoint = checkpoint
 
         live_text_to_set: Text | None = None
         if not final and MARKDOWN_STREAM_LIVE_REPAINT_ENABLED and self._live_sink is not None:
@@ -938,7 +1032,7 @@ class MarkdownStream:
             # When nothing is stable yet, we still want to show incremental output.
             # Apply the mark only for the first (all-live) frame so it stays anchored
             # to the first visible line of the full message.
-            apply_mark_to_live = stable_line == 0
+            apply_mark_to_live = self._stable_source_line_count == 0
             live_lines, _ = self._render_markdown_to_lines(
                 live_source,
                 apply_mark=apply_mark_to_live,

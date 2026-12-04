@@ -290,18 +290,18 @@ def test_anthropic_history_keeps_contiguous_recent_tool_images_when_trimming(
     ]
     monkeypatch.setattr(input_common_module, "INLINE_IMAGE_PAYLOAD_BUDGET_BYTES", budget)
     hydrated_urls: list[str] = []
-    original_image_part_to_request_url = input_common_module.image_part_to_request_url
+    original_prepare_request_image = input_common_module.prepare_request_image
 
     def _track_hydration(
         image: message.ImageURLPart | message.ImageFilePart,
         *,
         max_dimension: int,
-    ) -> str | None:
+    ) -> image_module.InlineRequestImage | str:
         if isinstance(image, message.ImageURLPart):
             hydrated_urls.append(image.url)
-        return original_image_part_to_request_url(image, max_dimension=max_dimension)
+        return original_prepare_request_image(image, max_dimension=max_dimension)
 
-    monkeypatch.setattr(input_common_module, "image_part_to_request_url", _track_hydration)
+    monkeypatch.setattr(input_common_module, "prepare_request_image", _track_hydration)
 
     messages = anthropic_history(history, model_name=None)
 

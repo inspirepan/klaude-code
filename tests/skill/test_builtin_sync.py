@@ -172,8 +172,25 @@ def test_invalid_manifest_and_symlink_are_left_alone(tmp_path: Path) -> None:
     assert (external / "SKILL.md").read_text() == "user"
 
 
-def test_cli_invokes_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("args", [["--help"], ["--version"], ["models", "--json"], ["ps", "--json"], ["cost"]])
+def test_read_only_cli_skips_sync(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
     calls: list[bool] = []
     monkeypatch.setattr(builtin_sync, "sync_builtin_skills", lambda: calls.append(True))
-    assert CliRunner().invoke(app, ["--help"]).exit_code == 0
+    assert CliRunner().invoke(app, args).exit_code == 0
+    assert not calls
+
+
+def test_headless_spawn_syncs_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from klaude_code.cli.process_client import spawn_process
+
+    calls: list[bool] = []
+    monkeypatch.setattr(builtin_sync, "sync_builtin_skills", lambda: calls.append(True))
+
+    def launch(*_args: object, **_kwargs: object) -> None:
+        assert calls == [True]
+        raise OSError("stopped before launch")
+
+    monkeypatch.setattr("klaude_code.cli.process_client.subprocess.Popen", launch)
+    with pytest.raises(OSError, match="stopped before launch"):
+        spawn_process({"work_dir": str(tmp_path)})
     assert calls == [True]

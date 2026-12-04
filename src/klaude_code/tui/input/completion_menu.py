@@ -1,18 +1,44 @@
 from __future__ import annotations
 
+import re
+
 import prompt_toolkit.layout.menus as pt_menus
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.completion import Completion
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.formatted_text import StyleAndTextTuples, fragment_list_width, to_formatted_text
+from prompt_toolkit.formatted_text import StyleAndTextTuples, to_formatted_text
 from prompt_toolkit.layout.containers import Container, FloatContainer, Window
 from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsMenu
-from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.utils import get_cwidth
 
 COMPLETION_TRUNCATION_SYMBOL = "…"
 _MENU_PREFIX_WIDTH = 2
+_PRINTABLE_ASCII_RUNS = re.compile(r"[ -~]+|[^ -~]+")
+
+
+def _cell_width(text: str) -> int:
+    return len(text) if text.isascii() and text.isprintable() else get_cwidth(text)
+
+
+def _fragment_width(fragments: StyleAndTextTuples) -> int:
+    return sum(_cell_width(text) for style, text, *_ in fragments if "[ZeroWidthEscape]" not in style)
+
+
+def _prefix_length(text: str, width: int) -> tuple[int, int]:
+    for run in _PRINTABLE_ASCII_RUNS.finditer(text):
+        value = run[0]
+        if value.isascii() and value.isprintable():
+            if len(value) > width:
+                return run.start() + width, 0
+            width -= len(value)
+        else:
+            for index, char in enumerate(value, start=run.start()):
+                char_width = get_cwidth(char)
+                if char_width > width:
+                    return index, width
+                width -= char_width
+    return len(text), width
 
 
 def customize_completion_menus(container: Container) -> None:
@@ -46,7 +72,7 @@ def _trim_formatted_text_with_ellipsis(
 ) -> tuple[StyleAndTextTuples, int]:
     """Trim completion text and use a single unicode ellipsis on overflow."""
 
-    width = fragment_list_width(formatted_text)
+    width = _fragment_width(formatted_text)
     if width <= max_width:
         return formatted_text, width
 
@@ -57,13 +83,22 @@ def _trim_formatted_text_with_ellipsis(
     remaining_width = max(0, max_width - ellipsis_width)
     result: StyleAndTextTuples = []
 
-    for style_and_ch in explode_text_fragments(formatted_text):
-        ch_width = get_cwidth(style_and_ch[1])
-        if ch_width <= remaining_width:
-            result.append(style_and_ch)
-            remaining_width -= ch_width
+    for item in formatted_text:
+        text = item[1]
+        if not text:
             continue
-        break
+        span_width = _cell_width(text)
+        if span_width <= remaining_width:
+            result.append(item)
+            remaining_width -= span_width
+        else:
+            length, remaining_width = _prefix_length(text, remaining_width)
+            if length:
+                if len(item) == 3:
+                    result.append((item[0], text[:length], item[2]))  # ty: ignore[index-out-of-bounds]
+                else:
+                    result.append((item[0], text[:length]))
+            break
 
     result.append(("", COMPLETION_TRUNCATION_SYMBOL))
     used_width = max_width - remaining_width
@@ -146,7 +181,7 @@ def build_completion_panel_fragments(
     visible = completions[start : start + height]
 
     display_width = min(
-        max(20, max(fragment_list_width(completion.display) for completion in visible) + _MENU_PREFIX_WIDTH + 1),
+        max(20, max(_fragment_width(completion.display) for completion in visible) + _MENU_PREFIX_WIDTH + 1),
         max(1, width),
     )
     meta_width = max(0, width - display_width)
@@ -172,7 +207,7 @@ def build_completion_panel_fragments(
         padding = " " * max(0, display_width - _MENU_PREFIX_WIDTH - text_width)
         fragments.extend(to_formatted_text([("", prefix), *text, ("", padding)], style=item_style))
 
-        if meta_width > 1 and fragment_list_width(completion.display_meta) > 0:
+        if meta_width > 1 and _fragment_width(completion.display_meta) > 0:
             meta, meta_text_width = _trim_formatted_text_with_ellipsis(completion.display_meta, meta_width - 1)
             meta_padding = " " * max(0, meta_width - 1 - meta_text_width)
             fragments.extend(to_formatted_text([("", " "), *meta, ("", meta_padding)], style=meta_style))

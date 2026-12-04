@@ -60,6 +60,18 @@ from klaude_code.tui.terminal.title import update_terminal_title
 from klaude_code.tui.workspace import set_active_work_dir
 
 
+async def _consume_transcript_envelope(display: TUIDisplay, envelope: events.EventEnvelope) -> None:
+    if isinstance(envelope.event, events.ToggleDiffDetailEvent) and not display.compact_transcript:
+        # Full detail always expands diffs. Keep the preference in the same
+        # display queue so the next compact render sees it.
+        async def toggle_diff_preference() -> None:
+            display._machine.toggle_diff_preference()
+
+        display._queue_display_change(toggle_diff_preference)
+        return
+    await display.consume_envelope(envelope)
+
+
 def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPayload, ...]:
     if user_input.images:
         return (user_input,)
@@ -288,9 +300,13 @@ async def _run_local_ui(
 
             try:
                 if request_event.source == "operation_model":
-                    selected = await collect_modal(lambda: _pick_model_with_model_picker_style(payload, closed), closed)
+                    selected = await collect_modal(
+                        lambda: _pick_model_with_model_picker_style(payload, closed), closed, return_to_prompt=True
+                    )
                 else:
-                    selected = await collect_modal(lambda: _pick_option_with_selector_style(payload, closed), closed)
+                    selected = await collect_modal(
+                        lambda: _pick_option_with_selector_style(payload, closed), closed, return_to_prompt=True
+                    )
             finally:
                 resume_repl()
                 if restore_progress_ui:
@@ -334,6 +350,7 @@ async def _run_local_ui(
                     closed=closed,
                 ),
                 closed,
+                return_to_prompt=True,
             )
         finally:
             resume_repl()
@@ -430,7 +447,7 @@ async def _run_local_ui(
                 _spawn(_switch_to_rewound(event))
             return
         _report_program_status(envelope)
-        await tui_display.consume_envelope(envelope)
+        await _consume_transcript_envelope(tui_display, envelope)
 
     client = LocalRuntimeClient(
         session_id,

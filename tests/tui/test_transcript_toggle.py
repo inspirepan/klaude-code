@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.keys import Keys
+from rich.console import Console
 
 from klaude_code.protocol import events
 from klaude_code.protocol.models import SubAgentState, TaskMetadata, TaskMetadataItem, Usage
+from klaude_code.protocol.models.tool_ui import MarkdownDocUIExtra
 from klaude_code.tui import display as display_module
 from klaude_code.tui.display import TUIDisplay
 from klaude_code.tui.input.key_bindings import create_key_bindings
@@ -177,5 +181,91 @@ def test_refresh_rerenders_tape_without_toggling(monkeypatch: Any) -> None:
         payload, clear_screen = writes[-1]
         assert clear_screen is True
         assert "hello tape" in payload
+
+    asyncio.run(_test())
+
+
+def test_warm_rebuild_matches_uncached_ansi_after_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("COLUMNS", raising=False)
+
+    async def _test() -> None:
+        writes = patch_scrollback_writes(monkeypatch)
+        display = TUIDisplay()
+        renderer = display._renderer
+        renderer.console = Console(file=io.StringIO(), force_terminal=True, width=70, theme=renderer.themes.app_theme)
+        renderer.console.push_theme(renderer.themes.markdown_theme)
+        sid = "ansi-replay"
+        text = events.AssistantTextDeltaEvent(
+            session_id=sid, content="答复有 **粗体**。\n\n```python\nprint('你好')\n```\n"
+        )
+        user = events.UserMessageEvent(session_id=sid, content="请运行检查")
+        result = events.ToolResultEvent(
+            session_id=sid,
+            tool_call_id="write",
+            tool_name="Write",
+            result="wrote notes",
+            ui_extra=MarkdownDocUIExtra(file_path="notes.md", content="\n".join(f"- 第 {i} 行" for i in range(30))),
+            status="success",
+        )
+        tape: list[events.ReplayEventUnion] = [
+            user,
+            events.TaskStartEvent(session_id=sid, model_id="test-model"),
+            events.ToolCallEvent(
+                session_id=sid, tool_call_id="write", tool_name="Write", arguments='{"file_path":"notes.md"}'
+            ),
+            result,
+            events.AssistantTextStartEvent(session_id=sid),
+            text,
+            events.AssistantTextEndEvent(session_id=sid),
+        ]
+        await display.consume_envelope(
+            make_envelope(events.ReplayHistoryEvent(session_id=sid, events=tape, updated_at=user.timestamp))
+        )
+        toggle = make_envelope(events.ToggleTranscriptDetailEvent(session_id=sid))
+        refresh = make_envelope(events.RefreshDisplayEvent(session_id=sid))
+
+        async def check_against_uncached() -> str:
+            await display.consume_envelope(refresh)
+            warm, clear = writes[-1]
+            assert clear
+            renderer.clear_replay_cache()
+            await display.consume_envelope(refresh)
+            assert writes[-1] == (warm, True)
+            assert "\x1b[" in warm
+            return warm
+
+        await display.consume_envelope(toggle)
+        original = await check_against_uncached()
+        assert "你好" in original
+        assert "第 29 行" in original
+
+        renderer.console.width = 38
+        narrow = await check_against_uncached()
+        assert narrow != original
+
+        renderer.set_theme("light")
+        light = await check_against_uncached()
+        assert light != narrow
+
+        await display.consume_envelope(toggle)
+        folded = await check_against_uncached()
+        assert "第 29 行" not in folded
+        await display.consume_envelope(make_envelope(events.ToggleDiffDetailEvent(session_id=sid)))
+        unfolded = await check_against_uncached()
+        assert "第 29 行" in unfolded
+
+        text.content = "更新后的 **答复**。"
+        updated = await check_against_uncached()
+        assert "更新后的" in updated
+        assert "你好" not in updated
+
+        await display.consume_envelope(
+            make_envelope(events.UserMessageRetractedEvent(session_id=sid, content=user.content))
+        )
+        await display.consume_envelope(toggle)
+        assert "更新后的" not in writes[-1][0]
+        assert "请运行检查" not in writes[-1][0]
 
     asyncio.run(_test())

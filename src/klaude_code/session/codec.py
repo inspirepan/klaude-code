@@ -4,6 +4,7 @@ import json
 from typing import Any, cast, get_args
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import from_json
 
 from klaude_code.protocol import message
 
@@ -59,17 +60,28 @@ def decode_conversation_item(obj: dict[str, Any]) -> message.HistoryEvent | None
 
 
 def encode_jsonl_line(item: message.HistoryEvent) -> str:
-    return json.dumps(encode_conversation_item(item), ensure_ascii=False) + "\n"
+    data = item.model_dump_json(exclude_none=True)
+    if "null" in data:
+        # Preserve non-finite floats, which Pydantic's JSON serializer writes as null.
+        data = json.dumps(item.model_dump(mode="json", exclude_none=True), ensure_ascii=False, separators=(",", ":"))
+    return f'{{"type":"{type(item).__name__}","data":{data}}}\n'
+
+
+def decode_jsonl_envelope(line: str | bytes) -> dict[str, Any] | None:
+    try:
+        obj = from_json(line, cache_strings="keys")
+    except ValueError:
+        # Keep legacy whitespace, escaped surrogates, and deeper nesting support.
+        text = line.decode("utf-8") if isinstance(line, bytes) else line
+        try:
+            obj = json.loads(text.strip())
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(obj, dict):
+        return None
+    return cast(dict[str, Any], obj)
 
 
 def decode_jsonl_line(line: str) -> message.HistoryEvent | None:
-    line = line.strip()
-    if not line:
-        return None
-    try:
-        obj = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    return decode_conversation_item(cast(dict[str, Any], obj))
+    envelope = decode_jsonl_envelope(line)
+    return None if envelope is None else decode_conversation_item(envelope)

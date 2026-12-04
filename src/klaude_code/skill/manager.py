@@ -18,17 +18,15 @@ _loaders_lock = threading.Lock()
 def get_skill_loader(work_dir: Path) -> SkillLoader:
     """Get the skill loader for a project directory.
 
-    Lazily discovers skills relative to *work_dir* on first call; the loader
-    is cached for the process lifetime (matching the previous singleton's
-    no-refresh behavior).
+    Reuse discovery results while their filesystem stamps remain current.
     """
     key = work_dir.resolve()
     with _loaders_lock:
         loader = _loaders.get(key)
         if loader is None:
             loader = SkillLoader()
-            loader.discover_skills(work_dir=key)
             _loaders[key] = loader
+        loader.discover_skills(work_dir=key)
     return loader
 
 

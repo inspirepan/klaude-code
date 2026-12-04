@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, cast
 
 
@@ -12,7 +13,7 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def _contains_cjk(text: str) -> bool:
-    return any(_is_cjk_char(ch) for ch in text)
+    return not text.isascii() and any(_is_cjk_char(ch) for ch in text)
 
 
 def _is_ascii_word_char(ch: str) -> bool:
@@ -135,7 +136,7 @@ def install_rich_cjk_wrap_patch() -> bool:
 
         return False
 
-    def divide_line_patched(text: str, width: int, fold: bool = True) -> list[int]:
+    def divide_line_uncached(text: str, width: int, fold: bool) -> list[int]:
         break_positions: list[int] = []
 
         def append(pos: int) -> None:
@@ -225,6 +226,15 @@ def install_rich_cjk_wrap_patch() -> bool:
                 break
 
         return break_positions
+
+    @lru_cache(maxsize=512)
+    def cached_breaks(text: str, width: int, fold: bool) -> tuple[int, ...]:
+        return tuple(divide_line_uncached(text, width, fold))
+
+    def divide_line_patched(text: str, width: int, fold: bool = True) -> list[int]:
+        if len(text) > 1024:
+            return divide_line_uncached(text, width, fold)
+        return list(cached_breaks(text, width, fold))
 
     cast(Any, _wrap).divide_line = divide_line_patched  # pyright: ignore[reportPrivateImportUsage]
     cast(Any, _text).divide_line = divide_line_patched  # pyright: ignore[reportPrivateImportUsage]

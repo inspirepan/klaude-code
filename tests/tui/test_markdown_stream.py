@@ -636,3 +636,35 @@ def test_effective_min_delay_scales_with_buffer_size() -> None:
 
     # ...and is capped so very long messages still repaint at least once per second.
     assert stream._effective_min_delay(MARKDOWN_STREAM_ADAPTIVE_DELAY_CHARS * 10_000) == MARKDOWN_STREAM_MAX_DELAY_S
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 29])
+def test_streaming_mixed_blocks_matches_full_document_ansi(chunk_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from klaude_code.tui.components.rich import install_rich_cjk_wrap_patch
+
+    install_rich_cjk_wrap_patch()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("COLUMNS", raising=False)
+    source = (
+        "# 标题\n\n"
+        "中文和 ASCII **加粗** 以及 `inline`。一行再长一些，让它在当前宽度换行。\n\n"
+        "> 引用里的项目\n> - 苹果\n>   - 青苹果\n> - 梨\n\n"
+        "- [x] 第一项\n- 第二项\n\n    空行后的内容\n\n"
+        "```python\n# 中文注释\ndef example(x=1):\n    return x * 2\n```\n\n"
+        "9. 上一项\n   - 子项\n\n4. 下一项\n\n   ```python\n   print('你好')\n   ```\n\n"
+        "`````markdown\n```go\nfunc hello() { }\n```\n`````\n\n"
+        "最后一段（长中文说明和路径 src/klaude_code/tui/renderer.py）。\n"
+    )
+    streamed = _make_stream(width=61)
+    for end in range(chunk_size, len(source), chunk_size):
+        streamed.when = 0
+        streamed.update(source[:end])
+    streamed.update(source, final=True)
+
+    full = _make_stream(width=61)
+    full.update(source, final=True)
+    assert isinstance(streamed.console.file, io.StringIO)
+    assert isinstance(full.console.file, io.StringIO)
+    assert "\x1b[" in full.console.file.getvalue()
+    assert streamed.console.file.getvalue() == full.console.file.getvalue()

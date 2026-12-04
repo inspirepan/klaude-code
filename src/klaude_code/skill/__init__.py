@@ -13,13 +13,16 @@ Public API (all take the project work_dir; loaders are cached per directory):
 - SkillLoader - Skill loader class
 """
 
-from klaude_code.skill.loader import Skill, SkillLoader
-from klaude_code.skill.manager import (
-    get_available_skills,
-    get_skill,
-    get_skill_loader,
-    list_skill_names,
-)
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from klaude_code.skill.loader import Skill, SkillLoader
+    from klaude_code.skill.manager import (
+        get_available_skills,
+        get_skill,
+        get_skill_loader,
+        list_skill_names,
+    )
 
 __all__ = [
     "Skill",
@@ -29,3 +32,15 @@ __all__ = [
     "get_skill_loader",
     "list_skill_names",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"Skill", "SkillLoader"}:
+        from klaude_code.skill import loader
+
+        return getattr(loader, name)
+    if name in __all__:
+        from klaude_code.skill import manager
+
+        return getattr(manager, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

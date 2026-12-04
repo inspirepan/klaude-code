@@ -6,9 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, override
 
 from rich.cells import cell_len, set_cell_size
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 
 from klaude_code.config.formatters import format_number
@@ -694,7 +695,7 @@ class SpinnerStatusState:
             built = self._build_metadata_text(narrow=narrow, include_elapsed=False)
             return built if built is not None else Text("")
 
-        return r_status.ResponsiveDynamicText(
+        return _StatusMetadataText(
             lambda: _render(narrow=False),
             lambda: _render(narrow=True),
         )
@@ -707,6 +708,14 @@ class SpinnerStatusState:
         if elapsed is None:
             return STATUS_HINT_TEXT
         return f"{elapsed} · {STATUS_HINT_TEXT}"
+
+
+class _StatusMetadataText(r_status.ResponsiveDynamicText):
+    @override
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        # The stopped spinner renders metadata directly for the prompt footer.
+        # Use the same narrow form as the running status stack.
+        yield r_status.StackedStatusText(metadata_text=self, show_hint=False, shimmer=False)
 
 
 @dataclass
@@ -1465,6 +1474,9 @@ class DisplayStateMachine:
         self._spinner.set_toast_status(None)
         return self._spinner_update_commands()
 
+    def toggle_diff_preference(self) -> None:
+        self._detail.toggle_diffs()
+
     def begin_rebuild(self) -> list[RenderCommand]:
         # A rebuild repaints the terminal view from the display's event tape; clear
         # session state so it is reconstructed from the taped events.
@@ -1728,6 +1740,8 @@ class DisplayStateMachine:
 
     def _handle_WelcomeContextEvent(self, e: events.WelcomeContextEvent, *, s: _SessionState) -> list[RenderCommand]:
         del s
+        if self._primary_session_id not in (None, e.session_id):
+            return []
         return [RenderWelcomeContext(e)]
 
     def _handle_UserMessageEvent(self, e: events.UserMessageEvent, *, s: _SessionState) -> list[RenderCommand]:

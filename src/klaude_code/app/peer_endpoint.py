@@ -10,20 +10,22 @@ import os
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import BaseModel
 
 from klaude_code.app.interaction_reply import HeadlessRespondRequest, _build_interaction_response
 from klaude_code.app.process_queries import session_snapshot
-from klaude_code.app.runtime_facade import RuntimeFacade
-from klaude_code.app.scheduler import HeadlessRuntime
 from klaude_code.app.session_state import live_descendant_session_ids
 from klaude_code.app.session_view import serialize_pending_request
 from klaude_code.protocol import events, op
 from klaude_code.protocol.background_task import TaskRequest
 from klaude_code.protocol.peer import PeerInfo, PeerMessage, PeerReceipt
+
+if TYPE_CHECKING:
+    from klaude_code.app.runtime_facade import RuntimeFacade
+    from klaude_code.app.scheduler import HeadlessRuntime
 
 _FRAME_LIMIT = 64 * 1024 * 1024
 

@@ -81,7 +81,11 @@ class PromptBottomBar:
         self._pending_follow_ups: tuple[str, ...] = ()
 
         self._status_spinner_task: asyncio.Task[None] | None = None
-        self._status_spinner_frame: int = 0
+        self._status_spinner_interval: float | None = None
+        self._status_spinner_frame = 0
+        self._refreshing_status = False
+        self._frame_columns: int | None = None
+        self._frame_layout: tuple[tuple[int, int, int, int, int, int], _BarLayout] | None = None
 
     # ---- public mutators -------------------------------------------------
 
@@ -108,48 +112,33 @@ class PromptBottomBar:
         *,
         separator_text: str | None = None,
     ) -> None:
-        status_lines = tuple(line for line in lines if line.text.strip())
-        metadata_footer_lines = tuple(line.text for line in status_lines if line.kind == "metadata")
-        visible_status_lines = tuple(line for line in status_lines if line.kind != "metadata")
-        if status_lines == self._status_lines and separator_text == self._running_separator_label:
-            if metadata_footer_lines:
-                self._metadata_footer_lines = metadata_footer_lines
-            if visible_status_lines or self._startup_loading or self._agent_running:
-                self._ensure_status_spinner()
-            else:
-                self._cancel_status_spinner()
-            return
-
+        status_lines = tuple(line for line in lines if line.kind != "metadata" and line.text.strip())
+        metadata = tuple(line.text for line in lines if line.kind == "metadata" and line.text.strip())
+        metadata = metadata or self._metadata_footer_lines
+        changed = (
+            status_lines != self._status_lines
+            or metadata != self._metadata_footer_lines
+            or separator_text != self._running_separator_label
+        )
         self._status_lines = status_lines
-        if metadata_footer_lines:
-            self._metadata_footer_lines = metadata_footer_lines
+        self._metadata_footer_lines = metadata
         self._running_separator_label = separator_text
-        if visible_status_lines or self._startup_loading or self._agent_running:
-            self._ensure_status_spinner()
-        else:
-            self._cancel_status_spinner()
-        self._invalidate()
+        self._update_status_spinner()
+        if changed and not self._refreshing_status:
+            self._invalidate()
 
     def set_startup_loading(self, loading: bool) -> None:
         if self._startup_loading == loading:
             return
-
         self._startup_loading = loading
-        if loading or self._visible_status_lines() or self._agent_running:
-            self._ensure_status_spinner()
-        else:
-            self._cancel_status_spinner()
+        self._update_status_spinner()
         self._invalidate()
 
     def set_agent_running(self, running: bool) -> None:
         if self._agent_running == running:
             return
-
         self._agent_running = running
-        if running or self._visible_status_lines() or self._startup_loading:
-            self._ensure_status_spinner()
-        else:
-            self._cancel_status_spinner()
+        self._update_status_spinner()
         self._invalidate()
 
     def set_startup_loading_title(self, title: str | None) -> None:
@@ -190,7 +179,30 @@ class PromptBottomBar:
         """Return the current number of rows reserved by build_containers()."""
         return self._layout().rows
 
+    def begin_frame(self, columns: int) -> None:
+        self._frame_columns = columns
+        self._frame_layout = None
+
+    def end_frame(self) -> None:
+        self._frame_columns = None
+        self._frame_layout = None
+
     def _layout(self) -> _BarLayout:
+        if self._frame_columns is None:
+            return self._compute_layout()
+        key = (
+            self._frame_columns,
+            id(self._status_lines),
+            len(self._metadata_footer_lines),
+            len(self._stream_lines),
+            len(self._pending_messages),
+            len(self._pending_follow_ups),
+        )
+        if self._frame_layout is None or self._frame_layout[0] != key:
+            self._frame_layout = (key, self._compute_layout())
+        return self._frame_layout[1]
+
+    def _compute_layout(self) -> _BarLayout:
         steering_count = len(self._pending_messages)
         follow_up_count = len(self._pending_follow_ups)
         pending_count = steering_count + follow_up_count
@@ -323,7 +335,7 @@ class PromptBottomBar:
         return self._layout().head + self._layout().tail
 
     def _visible_status_lines(self) -> tuple[PromptStatusLine, ...]:
-        return tuple(line for line in self._status_lines if line.kind != "metadata")
+        return self._status_lines
 
     def _status_head_lines(self) -> tuple[PromptStatusLine, ...]:
         """Leading rows that carry the plain spinner: the main agent and `/btw` asides."""
@@ -464,39 +476,63 @@ class PromptBottomBar:
 
     # ---- spinner task ----------------------------------------------------
 
-    async def _spin_status(self) -> None:
-        tick = 0
-        while True:
-            await asyncio.sleep(_STATUS_SPINNER_INTERVAL_SECONDS)
-            if not self._visible_status_lines() and not self._startup_loading and not self._agent_running:
-                return
-            # Skip animation frames while the tty is not draining: the redraw
-            # this invalidate triggers would block the event loop on a full
-            # pty buffer, freezing the display consumer and the LLM stream.
-            if not stdout_writable():
-                continue
-            self._status_spinner_frame = (self._status_spinner_frame + 1) % len(_STATUS_SPINNER_FRAMES)
-            tick += 1
-            if self._refresh_status is not None and tick % _STATUS_REFRESH_EVERY_TICKS == 0:
-                with contextlib.suppress(Exception):
-                    self._refresh_status()
-            with contextlib.suppress(Exception):
-                self._invalidate()
+    def _has_animated_status(self) -> bool:
+        if not self._status_lines:
+            return self._startup_loading or self._agent_running
+        return any(
+            not line.waiting and (line.show_spinner or line.inline_spinner_style is not None)
+            for line in self._status_lines
+        )
 
-    def _ensure_status_spinner(self) -> None:
-        if self._status_spinner_task is not None and not self._status_spinner_task.done():
+    def _update_status_spinner(self) -> None:
+        if self._has_animated_status():
+            interval = _STATUS_SPINNER_INTERVAL_SECONDS
+        elif self._refresh_status is not None and self._agent_running and self._running_separator_label:
+            interval = 1.0
+        else:
+            self._cancel_status_spinner()
             return
+        if self._status_spinner_interval == interval and self._status_spinner_task is not None:
+            return
+        self._cancel_status_spinner()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._status_spinner_task = loop.create_task(self._spin_status())
+        self._status_spinner_interval = interval
+        self._status_spinner_task = loop.create_task(self._spin_status(interval))
+
+    async def _spin_status(self, interval: float) -> None:
+        animate = interval == _STATUS_SPINNER_INTERVAL_SECONDS
+        tick = 0
+        while True:
+            await asyncio.sleep(interval)
+            if not stdout_writable():
+                continue
+            if not animate:
+                # The elapsed clock can still change on an otherwise static row.
+                if self._refresh_status is not None:
+                    with contextlib.suppress(Exception):
+                        self._refresh_status()
+                continue
+            self._status_spinner_frame = (self._status_spinner_frame + 1) % len(_STATUS_SPINNER_FRAMES)
+            tick += 1
+            if self._refresh_status is not None and tick % _STATUS_REFRESH_EVERY_TICKS == 0:
+                self._refreshing_status = True
+                try:
+                    with contextlib.suppress(Exception):
+                        self._refresh_status()
+                finally:
+                    self._refreshing_status = False
+            with contextlib.suppress(Exception):
+                self._invalidate()
 
     def _cancel_status_spinner(self) -> None:
         task = self._status_spinner_task
         if task is None:
             return
         self._status_spinner_task = None
+        self._status_spinner_interval = None
         if not task.done():
             task.cancel()
 

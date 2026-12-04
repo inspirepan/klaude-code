@@ -109,3 +109,22 @@ def test_width_change_repaints_without_recent_activity(monkeypatch: Any) -> None
         assert fired == [80]
 
     asyncio.run(_test())
+
+
+def test_duplicate_terminal_size_does_not_restart_settle() -> None:
+    from prompt_toolkit.data_structures import Size
+
+    async def scenario() -> None:
+        fired = asyncio.Event()
+        watcher = ResizeWatcher(fired.set, settle_seconds=0.1, initial_width=100)
+        size = Size(rows=25, columns=90)
+        watcher.notify_resize(size)
+        settle = watcher._handle
+        assert settle is not None
+        watcher.notify_resize(size)
+        assert watcher._handle is settle
+        await asyncio.wait_for(fired.wait(), 1)
+        watcher.notify_resize(size)
+        assert watcher._handle is None
+
+    asyncio.run(scenario())

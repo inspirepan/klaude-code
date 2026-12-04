@@ -1,13 +1,22 @@
 """Shared read-only history and interaction presentation."""
 
-from typing import Any, Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
-from klaude_code.app.scheduler import format_tool_call_activity
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.protocol import message, user_interaction
 from klaude_code.session.ledger import is_auto_user_message
+
+if TYPE_CHECKING:
+    from klaude_code.control.user_interaction import PendingUserInteractionRequest
+
+
+def _format_tool_call_activity(tool_name: str, arguments: str) -> str:
+    from klaude_code.app.scheduler import format_tool_call_activity
+
+    return format_tool_call_activity(tool_name, arguments, max_len=120)
 
 
 def serialize_pending_request(request: PendingUserInteractionRequest) -> dict[str, Any]:
@@ -84,7 +93,7 @@ def _brief_turn_activity(history: list[message.HistoryEvent], *, streaming_text:
                     activity.recent_tool_calls.append(
                         BriefToolCall(
                             call_id=part.call_id,
-                            activity=format_tool_call_activity(part.tool_name, part.arguments_json, max_len=120),
+                            activity=_format_tool_call_activity(part.tool_name, part.arguments_json),
                             status=result.status if result is not None else "pending",
                         )
                     )
@@ -114,7 +123,7 @@ def _render_transcript_items(history: list[message.HistoryEvent]) -> list[str]:
                 blocks.append(text)
             for part in item.parts:
                 if isinstance(part, message.ToolCallPart):
-                    blocks.append(f"[{format_tool_call_activity(part.tool_name, part.arguments_json, max_len=120)}]")
+                    blocks.append(f"[{_format_tool_call_activity(part.tool_name, part.arguments_json)}]")
         elif isinstance(item, message.ToolResultMessage):
             result = " ".join(item.output_text.split())
             if len(result) > 200:

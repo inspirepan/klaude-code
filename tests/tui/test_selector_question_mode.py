@@ -129,22 +129,12 @@ def test_select_questions_marks_terminal_title_until_cancelled(monkeypatch: Monk
 
     calls: list[str] = []
 
-    class _Renderer:
-        cpr_not_supported_callback: Any = None
-
-    class _Application:
-        renderer = _Renderer()
-
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        def run(self) -> None:
-            assert calls == ["set:❓"]
-            return None
+    def run(_app: Any) -> None:
+        assert calls == ["set:❓"]
 
     monkeypatch.setattr(sys, "stdin", _TTY())
     monkeypatch.setattr(sys, "stdout", _TTY())
-    monkeypatch.setattr(ask_user_question, "Application", _Application)
+    monkeypatch.setattr(ask_user_question.Application, "run", run)
     monkeypatch.setattr(
         ask_user_question.terminal_title,
         "set_terminal_title_override",
@@ -156,16 +146,21 @@ def test_select_questions_marks_terminal_title_until_cancelled(monkeypatch: Monk
         lambda: calls.append("clear"),
     )
 
-    result = ask_user_question.select_questions(
-        questions=[
-            QuestionPrompt(
-                header="H1",
-                message="Pick",
-                items=[SelectItem(title=[("", "1. A\n")], value="a", search_text="a")],
-                multi_select=False,
-            )
-        ]
-    )
+    from prompt_toolkit.application.current import create_app_session
+    from prompt_toolkit.input import DummyInput
+    from prompt_toolkit.output import DummyOutput
+
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        result = ask_user_question.select_questions(
+            questions=[
+                QuestionPrompt(
+                    header="H1",
+                    message="Pick",
+                    items=[SelectItem(title=[("", "1. A\n")], value="a", search_text="a")],
+                    multi_select=False,
+                )
+            ]
+        )
 
     assert result is None
     assert calls == ["set:❓", "clear"]

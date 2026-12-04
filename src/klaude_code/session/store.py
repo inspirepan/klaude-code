@@ -23,7 +23,12 @@ from klaude_code.protocol.models import (
     TodoItem,
 )
 from klaude_code.protocol.models.session_status import SessionRuntimeFacts
-from klaude_code.session.codec import decode_jsonl_line, encode_conversation_item, encode_jsonl_line
+from klaude_code.session.codec import (
+    decode_conversation_item,
+    decode_jsonl_envelope,
+    encode_conversation_item,
+    encode_jsonl_line,
+)
 from klaude_code.session.history import ScanResult, scan_history
 from klaude_code.session.ledger import TurnOrdinals, scan_turn_ordinals
 from klaude_code.session.meta import read_json_dict
@@ -70,9 +75,9 @@ def count_file_lines(path: Path) -> int:
     return total if last == b"\n" else total + 1
 
 
-def _decode_history_line(line: bytes, events_path: Path, line_index: int) -> message.HistoryEvent | None:
+def _decode_history_envelope(line: bytes, events_path: Path, line_index: int) -> dict[str, Any] | None:
     try:
-        return decode_jsonl_line(line.decode("utf-8"))
+        return decode_jsonl_envelope(line)
     except UnicodeDecodeError:
         log_debug(f"Invalid UTF-8 in {events_path} at line {line_index + 1}")
         return None
@@ -207,7 +212,10 @@ class JsonlSessionWriter:
                 # Retry only missing IDs on the serialized writer.
                 f.seek(0)
                 for line_index, line in enumerate(f):
-                    item = _decode_history_line(line, events_path, line_index)
+                    envelope = _decode_history_envelope(line, events_path, line_index)
+                    if envelope is None or envelope.get("type") not in ("UserMessage", "TaskMetadataItem"):
+                        continue
+                    item = decode_conversation_item(envelope)
                     if isinstance(item, message.UserMessage) and item.id is not None:
                         user_lines[item.id] = line_index
                         user_sources[item.id] = item.source
@@ -408,6 +416,14 @@ class JsonlSessionStore:
             for line_index, item in self._cached_rows(session_id)
         ]
 
+    def load_session_history_lines(self, session_id: str) -> list[tuple[int, message.HistoryEvent | None]]:
+        """Give a mutable session fresh rows on a cache miss and copies on a hit."""
+        return self._cached_rows(session_id, owned=True)
+
+    def read_replay_history_lines(self, session_id: str) -> Sequence[tuple[int, message.HistoryEvent | None]]:
+        """Borrow cached rows for replay. Callers must isolate any mutable data they emit."""
+        return self._cached_rows(session_id)
+
     def history_line_count(self, session_id: str) -> int:
         """Number of physical lines in the session's events file."""
         return len(self._cached_rows(session_id))
@@ -497,7 +513,7 @@ class JsonlSessionStore:
             return None
         return stat.st_mtime_ns, stat.st_size
 
-    def _cached_rows(self, session_id: str) -> list[tuple[int, message.HistoryEvent | None]]:
+    def _cached_rows(self, session_id: str, *, owned: bool = False) -> list[tuple[int, message.HistoryEvent | None]]:
         events_path = self._paths.events_file(session_id)
         try:
             stat = events_path.stat()
@@ -508,19 +524,23 @@ class JsonlSessionStore:
 
         with self._history_cache_lock:
             entry = self._history_cache.get(session_id)
-            if entry is not None and entry.mtime_ns == mtime_ns and entry.size == size:
-                return entry.rows
+        if entry is not None and entry.mtime_ns == mtime_ns and entry.size == size:
+            if owned:
+                return [(index, item.model_copy(deep=True) if item is not None else None) for index, item in entry.rows]
+            return entry.rows
 
         rows = list(self._decode_history_lines(events_path))
-        with self._history_cache_lock:
-            self._history_cache[session_id] = _HistoryCacheEntry(mtime_ns=mtime_ns, size=size, rows=rows)
+        if not owned:
+            with self._history_cache_lock:
+                self._history_cache[session_id] = _HistoryCacheEntry(mtime_ns=mtime_ns, size=size, rows=rows)
         return rows
 
     def _decode_history_lines(self, events_path: Path) -> Iterable[tuple[int, message.HistoryEvent | None]]:
         try:
             with events_path.open("rb") as f:
                 for line_index, line in enumerate(f):
-                    yield line_index, _decode_history_line(line, events_path, line_index)
+                    envelope = _decode_history_envelope(line, events_path, line_index)
+                    yield line_index, None if envelope is None else decode_conversation_item(envelope)
         except OSError:
             return
 

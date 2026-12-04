@@ -150,6 +150,72 @@ def test_apply_retractions_without_anchor_hides_nothing() -> None:
     assert kinds == ["UserMessageEvent"]
 
 
+def test_late_welcome_context_survives_turn1_retraction_and_rejects_stale_session() -> None:
+    welcome_s1 = _welcome("s1")
+    ctx_s1 = events.WelcomeContextEvent(
+        session_id="s1",
+        work_dir="/tmp",
+        loaded_skills={"user": ["demo-skill"]},
+        loaded_memories={"user": ["/tmp/AGENTS.md"]},
+    )
+    items: list[events.Event] = [
+        welcome_s1,
+        events.UserMessageEvent(session_id="s1", content="first turn"),
+        ctx_s1,
+        events.UserMessageRetractedEvent(session_id="s1", content="first turn"),
+    ]
+
+    # Raw retraction preserves late WelcomeContextEvent by merging it into WelcomeEvent.
+    filtered = apply_retractions(items)
+    assert len(filtered) == 1
+    assert isinstance(filtered[0], events.WelcomeEvent)
+    assert filtered[0].loaded_skills == {"user": ["demo-skill"]}
+
+    # EventTape merges matching context and drops stale-session context after switch.
+    tape = EventTape()
+    for ev in items:
+        tape.record(ev)
+    retracted_tape = apply_retractions(tape.snapshot())
+    assert len(retracted_tape) == 1
+    assert isinstance(retracted_tape[0], events.WelcomeEvent)
+    assert retracted_tape[0].loaded_skills == {"user": ["demo-skill"]}
+
+    tape.record(_welcome("s2"))
+    tape.record(ctx_s1)
+    switched = tape.snapshot()
+    assert len(switched) == 1
+    assert isinstance(switched[0], events.WelcomeEvent)
+    assert switched[0].session_id == "s2"
+    assert switched[0].loaded_skills == {}
+
+    # DisplayStateMachine ignores delayed WelcomeContextEvent from a previous session.
+    machine = DisplayStateMachine(detail=TranscriptDetail(Detail.COMPACT))
+    machine.transition(welcome_s1)
+    machine.transition(_welcome("s2"))
+    assert machine.transition(ctx_s1) == []
+
+    # Same-session model switch after turn 1 still keeps delayed context on initial WelcomeEvent.
+    model_switch_items: list[events.Event] = [
+        welcome_s1,
+        events.UserMessageEvent(session_id="s1", content="first turn"),
+        _welcome("s1"),
+        ctx_s1,
+        events.UserMessageRetractedEvent(session_id="s1", content="first turn"),
+    ]
+    tape2 = EventTape()
+    for ev in model_switch_items:
+        tape2.record(ev)
+    surviving = apply_retractions(tape2.snapshot())
+    assert len(surviving) == 1
+    assert isinstance(surviving[0], events.WelcomeEvent)
+    assert surviving[0].loaded_skills == {"user": ["demo-skill"]}
+
+    surviving_raw = apply_retractions(model_switch_items)
+    assert len(surviving_raw) == 1
+    assert isinstance(surviving_raw[0], events.WelcomeEvent)
+    assert surviving_raw[0].loaded_skills == {"user": ["demo-skill"]}
+
+
 # ---------------------------------------------------------------------------
 # Machine state invariant: half live + rebuild + half live == all live
 # ---------------------------------------------------------------------------

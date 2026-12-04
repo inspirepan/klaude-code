@@ -14,8 +14,6 @@ from pydantic import BaseModel, ConfigDict
 from klaude_code.agent.llm_request import LLMRequestRecord
 from klaude_code.const import BEDROCK_USE_CONVERSE_STREAM
 from klaude_code.llm import LLMClientABC
-from klaude_code.llm.input_common import apply_config_defaults
-from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
 from klaude_code.llm.usage import cache_read_rate, cache_write_rate
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import llm_param, message
@@ -92,6 +90,8 @@ def get_prompt_cache_ttl_s(llm_config: llm_param.LLMConfigParameter, param: llm_
     model = (model_id or "").lower().rsplit("/", 1)[-1]
     if not (is_gpt5_plus_model(model) or model.startswith(("gpt-4o", "gpt-4.1", "o1", "o3", "o4"))):
         return None
+    from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
+
     payload = build_prompt_cache_payload(model_id, retention)
     if payload.get("prompt_cache_retention") == "24h":
         return 86400.0 if supports_extended_prompt_cache(model_id) else None
@@ -225,6 +225,8 @@ class CacheWarmer:
         if delay_s > MAX_WARMING_AGE_S:
             self._reason = "one-hour safety limit reached"
             return
+        from klaude_code.llm.input_common import apply_config_defaults
+
         snapshot = apply_config_defaults(param.model_copy(), config).model_copy(deep=True)
         next_warm_at = started_at + delay_s
         run = _ActiveRun(

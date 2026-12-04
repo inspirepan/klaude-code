@@ -245,7 +245,7 @@ class LocalRuntimeClient(DisplayABC):
             self._interactions.put_nowait(event)
         elif isinstance(event, events.UserInteractionResolvedEvent | events.UserInteractionCancelledEvent):
             self._interaction_closed.setdefault((event.session_id, event.request_id), Event()).set()
-        if event.session_id == self.session_id:
+        if event.session_id == self.session_id and not isinstance(event, events.WelcomeContextEvent):
             if isinstance(event, events.TaskStartEvent):
                 self._active_operation_id = envelope.operation_id
             elif isinstance(event, events.TaskFinishEvent | events.InterruptEvent) or (

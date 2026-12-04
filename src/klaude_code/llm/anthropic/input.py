@@ -25,7 +25,7 @@ from klaude_code.llm.image import (
     ANTHROPIC_MANY_IMAGE_DIMENSION,
     ANTHROPIC_MANY_IMAGE_THRESHOLD,
     MAX_IMAGE_DIMENSION,
-    parse_data_url,
+    InlineRequestImage,
 )
 from klaude_code.llm.input_common import (
     DeveloperAttachment,
@@ -33,9 +33,7 @@ from klaude_code.llm.input_common import (
     apply_inline_image_budget,
     attach_developer_messages,
     count_images,
-    image_part_to_request_url,
     merge_attachment_text,
-    missing_image_placeholder,
     request_json_size_bytes,
     split_thinking_parts,
 )
@@ -69,12 +67,11 @@ class AnthropicRequestTooLargeError(ValueError):
     """The request still exceeds the byte limit after removing inline images."""
 
 
-def _image_part_to_block(image: ImagePart, *, max_dimension: int) -> BetaImageBlockParam | None:
-    url = image_part_to_request_url(image, max_dimension=max_dimension)
-    if url is None:
-        return None
-    if url.startswith("data:"):
-        media_type, base64_payload, _ = parse_data_url(url)
+def _image_part_to_block(image: ImagePart, inline_images: dict[int, InlineRequestImage]) -> BetaImageBlockParam:
+    assert isinstance(image, message.ImageURLPart)
+    if image.url.startswith("data:"):
+        prepared = inline_images[id(image)]
+        media_type = prepared.media_type
         if media_type not in _INLINE_IMAGE_MEDIA_TYPES:
             raise ValueError(f"Unsupported inline image media type: {media_type}")
         source = cast(
@@ -82,12 +79,12 @@ def _image_part_to_block(image: ImagePart, *, max_dimension: int) -> BetaImageBl
             {
                 "type": "base64",
                 "media_type": media_type,
-                "data": base64_payload,
+                "data": prepared.base64_payload,
             },
         )
         return {"type": "image", "source": source}
 
-    source_url: BetaURLImageSourceParam = {"type": "url", "url": url}
+    source_url: BetaURLImageSourceParam = {"type": "url", "url": image.url}
     return {"type": "image", "source": source_url}
 
 
@@ -95,7 +92,7 @@ def _user_message_to_message(
     msg: message.UserMessage,
     attachment: DeveloperAttachment,
     *,
-    max_dimension: int,
+    inline_images: dict[int, InlineRequestImage],
 ) -> BetaMessageParam:
     blocks: list[BetaTextBlockParam | BetaImageBlockParam] = []
     if attachment.prefix_text:
@@ -104,18 +101,11 @@ def _user_message_to_message(
         if isinstance(part, message.TextPart):
             blocks.append(cast(BetaTextBlockParam, {"type": "text", "text": part.text}))
         elif isinstance(part, (message.ImageURLPart, message.ImageFilePart)):
-            block = _image_part_to_block(part, max_dimension=max_dimension)
-            if block is not None:
-                blocks.append(block)
-            else:
-                blocks.append(cast(BetaTextBlockParam, {"type": "text", "text": missing_image_placeholder(part)}))
+            blocks.append(_image_part_to_block(part, inline_images))
     if attachment.text:
         blocks.append(cast(BetaTextBlockParam, {"type": "text", "text": attachment.text}))
     for image in attachment.images:
-        if (block := _image_part_to_block(image, max_dimension=max_dimension)) is not None:
-            blocks.append(block)
-        else:
-            blocks.append(cast(BetaTextBlockParam, {"type": "text", "text": missing_image_placeholder(image)}))
+        blocks.append(_image_part_to_block(image, inline_images))
     if not blocks:
         blocks.append(cast(BetaTextBlockParam, {"type": "text", "text": ""}))
     return {"role": "user", "content": blocks}
@@ -125,7 +115,7 @@ def _tool_message_to_block(
     msg: message.ToolResultMessage,
     attachment: DeveloperAttachment,
     *,
-    max_dimension: int,
+    inline_images: dict[int, InlineRequestImage],
 ) -> BetaToolResultBlockParam:
     """Convert a single tool result message to a tool_result block."""
     tool_content: list[BetaTextBlockParam | BetaImageBlockParam] = []
@@ -135,16 +125,11 @@ def _tool_message_to_block(
         prefix_text=attachment.prefix_text,
     )
     tool_content.append(cast(BetaTextBlockParam, {"type": "text", "text": merged_text}))
-    for image in [part for part in msg.parts if isinstance(part, (message.ImageURLPart, message.ImageFilePart))]:
-        if (block := _image_part_to_block(image, max_dimension=max_dimension)) is not None:
-            tool_content.append(block)
-        else:
-            tool_content.append(cast(BetaTextBlockParam, {"type": "text", "text": missing_image_placeholder(image)}))
+    for part in msg.parts:
+        if isinstance(part, (message.ImageURLPart, message.ImageFilePart)):
+            tool_content.append(_image_part_to_block(part, inline_images))
     for image in attachment.images:
-        if (block := _image_part_to_block(image, max_dimension=max_dimension)) is not None:
-            tool_content.append(block)
-        else:
-            tool_content.append(cast(BetaTextBlockParam, {"type": "text", "text": missing_image_placeholder(image)}))
+        tool_content.append(_image_part_to_block(image, inline_images))
     return {
         "type": "tool_result",
         "tool_use_id": msg.call_id,
@@ -337,10 +322,15 @@ def enforce_request_byte_limit(
     for contents, index, image in images:
         if size <= _REQUEST_TRIM_TARGET_BYTES and remaining <= image_target:
             break
-        if image["source"]["type"] != "base64":
+        source = image["source"]
+        if source["type"] != "base64":
             continue
         placeholder = _image_omission(image, "request size limit")
-        size -= request_json_size_bytes(image) - request_json_size_bytes(placeholder)
+        # Validated base64 is ASCII and needs no JSON escaping.
+        image_size = len(cast(str, source["data"])) + request_json_size_bytes(
+            {**image, "source": {**source, "data": ""}}
+        )
+        size -= image_size - request_json_size_bytes(placeholder)
         contents[index] = placeholder
         remaining -= 1
 
@@ -365,13 +355,21 @@ def convert_history_to_input(
     max_dim = MAX_IMAGE_DIMENSION
     if not single_image_dimensions and count_images(attached) > ANTHROPIC_MANY_IMAGE_THRESHOLD:
         max_dim = ANTHROPIC_MANY_IMAGE_DIMENSION
+    inline_images: dict[int, InlineRequestImage] = {}
     prepared = apply_inline_image_budget(
-        attached, max_dimension=max_dim, inline_payload_budget_bytes=inline_payload_budget_bytes
+        attached,
+        max_dimension=max_dim,
+        inline_payload_budget_bytes=inline_payload_budget_bytes,
+        inline_images=inline_images,
     )
     if max_dim != MAX_IMAGE_DIMENSION and count_images(prepared) <= ANTHROPIC_MANY_IMAGE_THRESHOLD:
         max_dim = MAX_IMAGE_DIMENSION
+        inline_images.clear()
         prepared = apply_inline_image_budget(
-            attached, max_dimension=max_dim, inline_payload_budget_bytes=inline_payload_budget_bytes
+            attached,
+            max_dimension=max_dim,
+            inline_payload_budget_bytes=inline_payload_budget_bytes,
+            inline_images=inline_images,
         )
 
     messages: list[BetaMessageParam] = []
@@ -386,10 +384,10 @@ def convert_history_to_input(
     for msg, attachment in prepared:
         match msg:
             case message.ToolResultMessage():
-                pending_tool_blocks.append(_tool_message_to_block(msg, attachment, max_dimension=max_dim))
+                pending_tool_blocks.append(_tool_message_to_block(msg, attachment, inline_images=inline_images))
             case message.UserMessage():
                 flush_tool_blocks()
-                messages.append(_user_message_to_message(msg, attachment, max_dimension=max_dim))
+                messages.append(_user_message_to_message(msg, attachment, inline_images=inline_images))
             case message.AssistantMessage():
                 flush_tool_blocks()
                 messages.append(_assistant_message_to_message(msg, model_name))

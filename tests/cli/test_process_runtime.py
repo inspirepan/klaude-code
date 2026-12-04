@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import multiprocessing
+import subprocess
+import sys
 import time
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -11,6 +13,20 @@ from unittest.mock import AsyncMock, patch
 
 from klaude_code.cli.process_client import request
 from klaude_code.session import Session
+
+
+def test_ps_reads_history_without_loading_execution_modules(tmp_path: Path, isolated_home: Path) -> None:
+    session = Session.create(work_dir=tmp_path)
+    session.ensure_meta_exists()
+    script = """
+import sys
+from klaude_code.cli.main import app
+app(['ps', '--history', '--json'], standalone_mode=False)
+for name in ('klaude_code.app.runtime', 'klaude_code.agent', 'klaude_code.llm', 'klaude_code.tool'):
+    assert name not in sys.modules, name
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert [row["id"] for row in json.loads(proc.stdout)["sessions"]] == [session.id]
 
 
 def _headless_worker(connection: Connection, directory: str, terminate: bool = False) -> None:

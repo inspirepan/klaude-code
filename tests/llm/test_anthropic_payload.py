@@ -1,6 +1,7 @@
 import asyncio
 from base64 import b64decode, b64encode
 from io import BytesIO
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -16,6 +17,7 @@ from klaude_code.const import (
     ANTHROPIC_BETA_INTERLEAVED_THINKING,
     DEFAULT_TEMPERATURE,
 )
+from klaude_code.llm import image as image_module
 from klaude_code.llm.anthropic import input as anthropic_input
 from klaude_code.llm.anthropic.client import (
     AnthropicClient,
@@ -49,6 +51,43 @@ def _wire_size(payload: object) -> int:
     options = cast(dict[str, Any], payload)
     body = {key: value for key, value in options.items() if key not in {"betas", "extra_body"}}
     return request_json_size_bytes({**body, **options.get("extra_body", {})})
+
+
+def test_anthropic_payload_reuses_prepared_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = [tmp_path / f"{index}.png" for index in range(8)]
+    payloads: list[str] = []
+    for index, path in enumerate(paths):
+        _, data = _inline_image(width=index + 1).url.split(",", 1)
+        path.write_bytes(b64decode(data))
+        payloads.append(data)
+
+    read_paths: list[Path] = []
+    original_read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        read_paths.append(path)
+        return original_read(path)
+
+    def unexpected_decode(*_args: object, **_kwargs: object) -> bytes:
+        pytest.fail("File-backed request images should never need base64 decoding")
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(image_module, "b64decode", unexpected_decode)
+    images = [message.ImageFilePart(file_path=str(path), frozen=True) for path in paths]
+    payload = build_payload(
+        llm_param.LLMCallParameter(
+            model_id="claude-sonnet-4-6",
+            input=[
+                message.UserMessage(parts=[*images[:4]]),
+                message.ToolResultMessage(status="success", output_text="images", parts=[*images[4:]]),
+            ],
+        )
+    )
+    assert sorted(read_paths) == paths
+    user, tool = _wire_messages(payload)
+    blocks = user["content"] + tool["content"][0]["content"][1:]
+    assert [block["source"]["data"] for block in blocks] == payloads
+    assert all(block["source"]["media_type"] == "image/png" for block in blocks)
 
 
 @pytest.mark.parametrize("split", [False, True])

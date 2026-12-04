@@ -59,3 +59,56 @@ def test_loader_cache_is_keyed_by_resolved_work_dir(tmp_path: Path, isolated_man
 
     assert manager.get_skill("cached-skill", project) is not None
     assert manager.list_skill_names(project) == ["cached-skill"]
+
+
+def test_skill_discovery_refreshes_existing_and_fresh_loaders(tmp_path: Path, isolated_manager: None) -> None:
+    assert not manager.get_available_skills(tmp_path)
+    _write_project_skill(tmp_path, "one")
+    skill_file = tmp_path / ".claude/skills/one/SKILL.md"
+
+    def inventory() -> list[tuple[str, str, str]]:
+        managed = manager.get_available_skills(tmp_path)
+        fresh = SkillLoader().discover_skills(tmp_path)
+        assert managed == [(skill.name, skill.description, skill.location) for skill in fresh]
+        return managed
+
+    assert inventory() == [("one", "project skill", "project")]
+    skill_file.write_text("---\nname: one\ndescription: changed in place\n---\n", encoding="utf-8")
+    assert inventory() == [("one", "changed in place", "project")]
+    renamed = skill_file.parent.with_name("two")
+    skill_file.parent.rename(renamed)
+    assert inventory() == [("one", "changed in place", "project")]
+    skill = manager.get_skill("one", tmp_path)
+    assert skill is not None and skill.base_dir == renamed.resolve()
+    (renamed / "SKILL.md").rename(renamed / "NOT-A-SKILL.md")
+    assert not inventory()
+
+
+def test_skill_loader_invalidates_atomic_replace_with_same_size_and_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from klaude_code.skill.loader import SkillLoader
+
+    monkeypatch.setattr(SkillLoader, "USER_SKILLS_DIRS", [])
+    skill_dir = tmp_path / ".claude" / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    old_text = "---\nname: demo\ndescription: AAAA\n---\n"
+    new_text = "---\nname: demo\ndescription: BBBB\n---\n"
+    assert len(old_text) == len(new_text)
+    skill_file.write_text(old_text, encoding="utf-8")
+    old_stat = skill_file.stat()
+
+    loader = SkillLoader()
+    first = loader.discover_skills(tmp_path)
+    assert [s.description for s in first] == ["AAAA"]
+
+    tmp_file = skill_dir / "SKILL.md.tmp"
+    tmp_file.write_text(new_text, encoding="utf-8")
+    os.utime(tmp_file, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    os.replace(tmp_file, skill_file)
+
+    second = loader.discover_skills(tmp_path)
+    assert [s.description for s in second] == ["BBBB"]

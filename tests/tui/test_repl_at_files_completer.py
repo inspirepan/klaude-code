@@ -4,11 +4,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from prompt_toolkit.completion import Completion
 from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import FormattedText
 
 from klaude_code.tui.input.completers import (  # pyright: ignore[reportPrivateUsage]
     _AtFilesCompleter,
     _CmdResult,
+    _path_match_rank,
+    cached_completion_matches,
     path_matches_query,
 )
 
@@ -406,7 +410,7 @@ def test_git_paths_for_keyword_includes_all_tools_dirs_even_when_many_files_matc
 
     def fake_run_cmd(cmd: list[str], cwd: Path | None = None, *, timeout_sec: float) -> _CmdResult:
         assert cmd[:4] == ["git", "-c", "core.quotePath=false", "ls-files"]
-        return _CmdResult(True, git_lines)
+        return _CmdResult(True, [f"? {line}" for line in git_lines])
 
     monkeypatch.setattr(completer, "_run_cmd", fake_run_cmd)
 
@@ -436,7 +440,7 @@ def test_git_paths_for_keyword_returns_cross_segment_fuzzy_matches(
         del cwd, timeout_sec
         if "--recurse-submodules" in cmd:
             return _CmdResult(True, [])
-        return _CmdResult(True, git_lines)
+        return _CmdResult(True, [f"? {line}" for line in git_lines])
 
     monkeypatch.setattr(completer, "_run_cmd", fake_run_cmd)
 
@@ -465,7 +469,7 @@ def test_complete_paths_refines_past_incomplete_git_results(monkeypatch: pytest.
 
     def fake_run_cmd(cmd: list[str], cwd: Path | None = None, *, timeout_sec: float) -> _CmdResult:
         assert cmd[:4] == ["git", "-c", "core.quotePath=false", "ls-files"]
-        return _CmdResult(True, git_lines)
+        return _CmdResult(True, [f"? {line}" for line in git_lines])
 
     monkeypatch.setattr(completer, "_run_cmd", fake_run_cmd)
 
@@ -491,7 +495,7 @@ def test_git_paths_for_keyword_decodes_git_quoted_cjk_paths(
 
     def fake_run_cmd(cmd: list[str], cwd: Path | None = None, *, timeout_sec: float) -> _CmdResult:
         assert cmd[:4] == ["git", "-c", "core.quotePath=false", "ls-files"]
-        return _CmdResult(True, git_lines)
+        return _CmdResult(True, [f"? {line}" for line in git_lines])
 
     monkeypatch.setattr(completer, "_run_cmd", fake_run_cmd)
 
@@ -500,3 +504,51 @@ def test_git_paths_for_keyword_decodes_git_quoted_cjk_paths(
     assert not truncated
     assert "cases/wechat-longform/case-1-农行/source.txt" in candidates
     assert "cases/wechat-longform/case-3-高原/source.txt" in candidates
+
+
+@pytest.mark.parametrize(
+    ("path", "query", "expected"),
+    [
+        (".\\src/Tools/open_File.py/", "of", (4, -2, 4, 2, 10)),
+        ("crates/workspace/src/file_system/fuzzy.rs", "fsfz", (5, -3, 11, 4, 21)),
+        ("docs/工具/配置说明.md", "具说", (5, 0, 3, 2, 6)),
+        ("src/RepeatRepeat/repair.py", "rpr", (5, -2, 4, 3, 4)),
+        ("src/RepeatRepeat/repair.py", "rrp", (5, -3, 12, 3, 10)),
+        ("src/RepeatRepeat/repair.py", "rzp", None),
+        ("abcdeeeffgghhiijjkklllmnopqrst", "bq", None),
+        ("src/ẞ/İstanbul.py", "i\u0307st", (1, 0, 0, 0, 6)),
+    ],
+)
+def test_path_match_rank_preserves_subsequence_ordering(
+    path: str, query: str, expected: tuple[int, int, int, int, int] | None
+) -> None:
+    assert _path_match_rank(path, query) == expected
+
+
+def test_gitlinks_include_tracked_submodule_paths_from_nested_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    completer = _AtFilesCompleter()
+    monkeypatch.setattr(completer, "_get_git_repo_root", lambda _cwd: tmp_path)
+
+    def run(cmd: list[str], cwd: Path | None = None, *, timeout_sec: float) -> _CmdResult:
+        assert cwd == tmp_path
+        if "--recurse-submodules" in cmd:
+            return _CmdResult(True, ["src/deps/a.py", "src-backup/deps/b.py"])
+        return _CmdResult(True, ["H 160000 012345 0\tsrc/deps", "H 100644 012345 0\tsrc/a.py", "? src/added.py"])
+
+    monkeypatch.setattr(completer, "_run_cmd", run)
+    candidates, truncated = completer._git_paths_for_keyword(tmp_path / "src", "py", max_results=20)
+    assert not truncated
+    assert set(candidates) == {"a.py", "added.py", "deps/a.py"}
+
+
+def test_cached_completion_matches_styled_label_and_metadata() -> None:
+    completion = Completion(
+        text="/example ",
+        display=FormattedText([("class:meta", "• "), ("", "Example")]),
+        display_meta="中文说明 Mixed CASE",
+    )
+    assert cached_completion_matches(completion, "slash", "mixed case")
+    assert cached_completion_matches(completion, "slash", "• example")
+    assert not cached_completion_matches(completion, "at", "mixed case")

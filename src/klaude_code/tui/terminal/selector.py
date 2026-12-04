@@ -28,7 +28,7 @@ from prompt_toolkit.styles.base import BaseStyle
 from klaude_code.config.formatters import format_model_params
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
-from klaude_code.tui.terminal.modal import run_modal
+from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 
 
 def _default_picker_style_factory() -> Style:
@@ -771,17 +771,19 @@ def select_one[T](
         root_children.append(search_container)
     root_children.append(list_window)
 
-    app: Application[T | None] = Application(
-        layout=Layout(HSplit(root_children), focused_element=search_input_window or list_window),
-        key_bindings=merge_key_bindings([load_key_bindings(), kb]),
-        style=merged_style,
-        mouse_support=False,
-        full_screen=False,
-        erase_when_done=True,
-        refresh_interval=1.0 if items_provider is not None else None,
-        # Force 24-bit color so hex styles render exactly as specified
-        # instead of being snapped to the xterm-256 palette.
-        color_depth=ColorDepth.TRUE_COLOR,
+    app: Application[T | None] = create_modal_application(
+        lambda: Application(
+            layout=Layout(HSplit(root_children), focused_element=search_input_window or list_window),
+            key_bindings=merge_key_bindings([load_key_bindings(), kb]),
+            style=merged_style,
+            mouse_support=False,
+            full_screen=False,
+            erase_when_done=True,
+            refresh_interval=1.0 if items_provider is not None else None,
+            # Force 24-bit color so hex styles render exactly as specified
+            # instead of being snapped to the xterm-256 palette.
+            color_depth=ColorDepth.TRUE_COLOR,
+        )
     )
     app.renderer.cpr_not_supported_callback = lambda: None
     return run_modal(app, closed)

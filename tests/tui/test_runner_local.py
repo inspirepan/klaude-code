@@ -1139,3 +1139,44 @@ def test_local_switch_commands_refuse_owned_background_tasks(monkeypatch: pytest
     assert not client.submitted
     assert not client.emitted_user_messages
     assert any(isinstance(event, events.NoticeEvent) and "/stop" in event.content for event in client.local_events)
+
+
+def test_ctrl_t_in_full_detail_records_preference_without_clearing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from klaude_code.tui.display import TUIDisplay
+    from klaude_code.tui.transcript_detail import Detail
+
+    async def scenario() -> None:
+        display = TUIDisplay(theme="dark")
+        display._machine.set_transcript_detail(Detail.FULL)
+        bulk = AsyncMock()
+        monkeypatch.setattr("klaude_code.tui.display.write_scrollback_bulk", bulk)
+
+        async def press_ctrl_t() -> None:
+            event = events.ToggleDiffDetailEvent(session_id="sess-1")
+            await runner_module._consume_transcript_envelope(
+                display,
+                events.EventEnvelope(
+                    event_id="ctrl-t",
+                    event_seq=1,
+                    session_id=event.session_id,
+                    event_type="display.toggle_diffs",
+                    durability="ephemeral",
+                    timestamp=event.timestamp,
+                    event=event,
+                ),
+            )
+
+        await press_ctrl_t()
+        assert display._display_tail is not None
+        await display._display_tail
+        bulk.assert_not_awaited()
+        display._machine.set_transcript_detail(Detail.COMPACT)
+        assert not display._detail.folds_diffs
+        await press_ctrl_t()
+        assert display._detail.folds_diffs
+        assert bulk.await_count == 1
+        assert bulk.await_args.kwargs["clear_screen"] is True
+
+    asyncio.run(scenario())

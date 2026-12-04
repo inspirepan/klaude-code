@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -104,6 +105,35 @@ def reports(client: LocalRuntimeClient) -> list[message.UserMessage]:
         for item in client.command_agent().session.conversation_history
         if isinstance(item, message.UserMessage) and item.source == "task_completion"
     ]
+
+
+def test_welcome_context_does_not_block_local_startup(local_group, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def build_context(*, session_id: str, work_dir: Path) -> events.WelcomeContextEvent:
+        started.set()
+        assert release.wait(10)
+        return events.WelcomeContextEvent(
+            session_id=session_id, work_dir=str(work_dir), loaded_skills={"user": ["example"]}
+        )
+
+    monkeypatch.setattr("klaude_code.agent.runtime.agent_ops.build_welcome_context_event", build_context)
+
+    async def run() -> None:
+        async with local_group() as env:
+            try:
+                async with asyncio.timeout(5):
+                    client = await env.create()
+                    await eventually(started.is_set)
+                captured = env.events[client.session_id]
+                assert any(isinstance(envelope.event, events.WelcomeEvent) for envelope in captured)
+                assert not any(isinstance(envelope.event, events.WelcomeContextEvent) for envelope in captured)
+            finally:
+                release.set()
+            await eventually(lambda: any(isinstance(e.event, events.WelcomeContextEvent) for e in captured))
+
+    asyncio.run(run())
 
 
 def test_native_agent_is_async_reports_once_and_replays_without_execution(

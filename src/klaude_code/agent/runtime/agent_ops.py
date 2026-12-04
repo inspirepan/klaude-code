@@ -43,9 +43,10 @@ from klaude_code.agent.skill_inventory import (
     get_skill_warnings_by_location,
 )
 from klaude_code.agent.user_input import freeze_user_input_for_history
+from klaude_code.agent.welcome_context import build_welcome_context_event
 from klaude_code.config import format_model_preference, load_config
 from klaude_code.config.config import Config, ModelConfigCandidate, ModelPreference
-from klaude_code.control.event_bus import event_publish_context
+from klaude_code.control.event_bus import detached_context, event_publish_context
 from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.llm.client import LLMClientABC
@@ -271,6 +272,7 @@ class AgentOperationHandler:
         self._request_user_interaction_callback = request_user_interaction
         self._primary_session_id: str | None = None
         self._title_refresh_tasks: dict[str, asyncio.Task[None]] = {}
+        self._welcome_context_tasks: dict[str, asyncio.Task[None]] = {}
         self._prompt_suggestion_tasks: dict[str, asyncio.Task[None]] = {}
         self._auto_away_summary_tasks: dict[str, asyncio.Task[None]] = {}
         self._side_question_tasks: dict[str, _PendingSideQuestion] = {}
@@ -486,7 +488,12 @@ class AgentOperationHandler:
     async def stop_auxiliary_tasks(self, session_id: str | None = None) -> None:
         tasks = [
             task
-            for group in (self._title_refresh_tasks, self._prompt_suggestion_tasks, self._auto_away_summary_tasks)
+            for group in (
+                self._title_refresh_tasks,
+                self._welcome_context_tasks,
+                self._prompt_suggestion_tasks,
+                self._auto_away_summary_tasks,
+            )
             for owner, task in group.items()
             if session_id is None or owner == session_id
         ]
@@ -700,13 +707,6 @@ class AgentOperationHandler:
                 work_dir=str(session.work_dir),
                 llm_config=agent.profile.llm_client.get_llm_config(),
                 title=session.title,
-                loaded_skills={} if defer_welcome_context else get_skill_names_by_location(session.work_dir),
-                loaded_skill_warnings=(
-                    {} if defer_welcome_context else get_skill_warnings_by_location(session.work_dir)
-                ),
-                loaded_memories=(
-                    {} if defer_welcome_context else get_existing_memory_paths_by_location(work_dir=session.work_dir)
-                ),
                 startup_info=events.WelcomeStartupInfo(
                     update_info=(
                         events.WelcomeUpdateInfo(
@@ -719,6 +719,27 @@ class AgentOperationHandler:
                 ),
             )
         )
+        if not defer_welcome_context:
+            previous = self._welcome_context_tasks.get(session.id)
+            if previous is not None:
+                previous.cancel()
+            task = asyncio.create_task(self._emit_welcome_context(session), context=detached_context())
+            self._welcome_context_tasks[session.id] = task
+
+            def _cleanup(completed: asyncio.Task[None]) -> None:
+                if self._welcome_context_tasks.get(session.id) is completed:
+                    self._welcome_context_tasks.pop(session.id, None)
+
+            task.add_done_callback(_cleanup)
+
+    async def _emit_welcome_context(self, session: Session) -> None:
+        try:
+            event = await asyncio.to_thread(
+                build_welcome_context_event, session_id=session.id, work_dir=session.work_dir
+            )
+            await self._emit_event(event)
+        except Exception as exc:
+            log_debug(f"Failed to load welcome context for {session.id}: {exc}", debug_type=DebugType.EXECUTION)
 
     async def init_agent(
         self,

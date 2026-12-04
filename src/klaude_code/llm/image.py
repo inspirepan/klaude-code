@@ -15,6 +15,7 @@ import tempfile
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from collections import deque
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -351,27 +352,32 @@ def _data_url_within_request_limits(url: str, *, max_dimension: int) -> bool:
         mime_type, base64_payload, decoded = parse_data_url(url)
     except ValueError:
         return True
+    return _inline_image_within_request_limits(mime_type, base64_payload, decoded, max_dimension=max_dimension)
 
+
+def _inline_image_within_request_limits(
+    mime_type: str, base64_payload: str, decoded: bytes, *, max_dimension: int
+) -> bool:
     detected = detect_mime_type_from_bytes(decoded)
     media_type = detected or mime_type
     return (
         (detected is None or _same_image_mime_type(mime_type, detected))
         and _image_bytes_within_limits(decoded)
-        and len(base64_payload.encode("ascii")) <= _MAX_BASE64_IMAGE_SIZE_BYTES
+        and len(base64_payload) <= _MAX_BASE64_IMAGE_SIZE_BYTES
         and _image_dimensions_within_limit(decoded, media_type, max_dimension)
     )
 
 
-def image_data_url_within_single_image_limits(url: str) -> bool:
-    """Return whether a data URL fits the provider-facing single-image size limits."""
+@dataclass(frozen=True, slots=True)
+class InlineRequestImage:
+    url: str
+    media_type: str
+    base64_payload: str
+    decoded_size: int
 
-    if not url.startswith("data:"):
-        return True
-    try:
-        _, base64_payload, decoded = parse_data_url(url)
-    except ValueError:
-        return False
-    return _image_bytes_within_limits(decoded) and len(base64_payload.encode("ascii")) <= _MAX_BASE64_IMAGE_SIZE_BYTES
+    @property
+    def within_size_limits(self) -> bool:
+        return self.decoded_size <= _MAX_IMAGE_SIZE_BYTES and len(self.base64_payload) <= _MAX_BASE64_IMAGE_SIZE_BYTES
 
 
 def _image_bytes_within_target(image_bytes: bytes) -> bool:
@@ -579,8 +585,24 @@ def normalize_image_data_url(url: str, *, max_dimension: int = MAX_IMAGE_DIMENSI
     if not url.startswith("data:"):
         return url
 
-    mime_type, _, decoded = parse_data_url(url)
+    mime_type, payload, decoded = parse_data_url(url)
+    return _normalize_inline_image(url, mime_type, payload, decoded, max_dimension=max_dimension).url
 
+
+def _encode_inline_image(decoded: bytes, mime_type: str) -> InlineRequestImage:
+    payload = b64encode(decoded).decode("ascii")
+    return InlineRequestImage(f"data:{mime_type};base64,{payload}", mime_type, payload, len(decoded))
+
+
+def _normalize_inline_image(
+    url: str,
+    mime_type: str,
+    payload: str,
+    decoded: bytes,
+    *,
+    max_dimension: int,
+    validate_output: bool = False,
+) -> InlineRequestImage:
     # Correct MIME type if magic bytes disagree with declared type
     detected = detect_mime_type_from_bytes(decoded)
     if detected:
@@ -588,9 +610,10 @@ def normalize_image_data_url(url: str, *, max_dimension: int = MAX_IMAGE_DIMENSI
 
     resized, output_mime_type = _compress_image_bytes_for_request(decoded, mime_type, max_dimension=max_dimension)
     if resized is decoded and output_mime_type == mime_type.lower() and detected is None:
-        return url
-    encoded = b64encode(resized).decode("ascii")
-    return f"data:{output_mime_type};base64,{encoded}"
+        return InlineRequestImage(url, mime_type, payload, len(decoded))
+    if validate_output and resized is not decoded:
+        validate_image_bytes(resized)
+    return _encode_inline_image(resized, output_mime_type)
 
 
 def freeze_image_for_history(
@@ -835,7 +858,12 @@ def image_file_to_data_url(image: message.ImageFilePart, *, max_dimension: int =
         decoded = file_path.read_bytes()
     except FileNotFoundError:
         return None
+    decoded, mime_type = _prepare_file_image_bytes(image, decoded, max_dimension=max_dimension)
+    return _encode_inline_image(decoded, mime_type).url
 
+
+def _prepare_file_image_bytes(image: message.ImageFilePart, decoded: bytes, *, max_dimension: int) -> tuple[bytes, str]:
+    file_path = Path(image.file_path)
     mime_type = image.mime_type
     if not mime_type:
         guessed, _ = mimetypes.guess_type(str(file_path))
@@ -851,19 +879,31 @@ def image_file_to_data_url(image: message.ImageFilePart, *, max_dimension: int =
         and _image_bytes_within_limits(decoded)
         and _image_dimensions_within_limit(decoded, mime_type, max_dimension)
     ):
-        encoded = b64encode(decoded).decode("ascii")
-        return f"data:{mime_type};base64,{encoded}"
+        return decoded, mime_type
 
     if not image.frozen and _can_preserve_existing_snapshot(file_path, decoded, mime_type, max_dimension=max_dimension):
-        encoded = b64encode(decoded).decode("ascii")
-        return f"data:{mime_type};base64,{encoded}"
+        return decoded, mime_type
 
-    decoded, mime_type = _request_ready_image_bytes(
-        image,
-        decoded,
-        mime_type,
-        max_dimension=max_dimension,
-    )
+    return _request_ready_image_bytes(image, decoded, mime_type, max_dimension=max_dimension)
 
-    encoded = b64encode(decoded).decode("ascii")
-    return f"data:{mime_type};base64,{encoded}"
+
+def prepare_request_image(
+    image: message.ImageURLPart | message.ImageFilePart, *, max_dimension: int
+) -> InlineRequestImage | str:
+    """Validate the source once and keep the normalized inline payload with its metadata."""
+    if isinstance(image, message.ImageFilePart):
+        decoded = Path(image.file_path).read_bytes()
+        validate_image_bytes(decoded)
+        prepared, mime_type = _prepare_file_image_bytes(image, decoded, max_dimension=max_dimension)
+        if prepared is not decoded:
+            validate_image_bytes(prepared)
+        return _encode_inline_image(prepared, mime_type)
+
+    url = image.url
+    if not url.startswith("data:"):
+        return url
+    mime_type, payload, decoded = parse_data_url(url)
+    validate_image_bytes(decoded)
+    if image.frozen and _inline_image_within_request_limits(mime_type, payload, decoded, max_dimension=max_dimension):
+        return InlineRequestImage(url, mime_type, payload, len(decoded))
+    return _normalize_inline_image(url, mime_type, payload, decoded, max_dimension=max_dimension, validate_output=True)

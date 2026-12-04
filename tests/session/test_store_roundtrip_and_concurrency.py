@@ -28,7 +28,7 @@ from klaude_code.protocol.models import (
     TaskMetadataItem,
     TodoItem,
 )
-from klaude_code.session.codec import encode_jsonl_line
+from klaude_code.session.codec import decode_jsonl_line, encode_conversation_item, encode_jsonl_line
 from klaude_code.session.session import Session
 from klaude_code.session.store import (
     JsonlSessionStore,
@@ -461,6 +461,19 @@ def test_history_load_isolates_invalid_utf8_lines(tmp_path: Path, corrupt_middle
         assert store.load_history_lines(session_id) == [(0, first), (1, None), (2, second), (3, None)]
     else:
         assert store.load_history_lines(session_id) == [(0, first), (1, second), (2, None)]
+
+
+def test_jsonl_decoder_preserves_legacy_tool_result_with_invalid_ui_extra() -> None:
+    result = message.ToolResultMessage(call_id="old", status="success", output_text="你好")
+    envelope = encode_conversation_item(result)
+    envelope["data"]["ui_extra"] = {"type": "obsolete"}
+    assert decode_jsonl_line("\u3000" + json.dumps(envelope) + "\n") == result
+
+
+def test_jsonl_encoder_preserves_nonfinite_float_values() -> None:
+    item = message.CacheHitRateEntry(cache_hit_rate=float("inf"), cached_tokens=1, prev_step_input_tokens=1)
+    assert json.loads(encode_jsonl_line(item)) == encode_conversation_item(item)
+    assert decode_jsonl_line(encode_jsonl_line(item)) == item
 
 
 def _seed_meta(store: JsonlSessionStore, session_id: str, work_dir: Path, **overrides: Any) -> dict[str, Any]:

@@ -3,21 +3,17 @@
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-
-from PIL.Image import DecompressionBombError
 
 if TYPE_CHECKING:
     from klaude_code.protocol.llm_param import LLMCallParameter, LLMConfigParameter
 
 from klaude_code.const import DEFAULT_MAX_TOKENS
 from klaude_code.llm.image import (
-    image_data_url_within_single_image_limits,
+    InlineRequestImage,
     image_file_to_data_url,
     image_url_to_request_url,
-    parse_data_url,
-    validate_image_bytes,
+    prepare_request_image,
 )
 from klaude_code.prompts.messages import EMPTY_TOOL_OUTPUT_MESSAGE
 from klaude_code.protocol import message
@@ -29,7 +25,10 @@ _REQUEST_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":
 
 def request_json_size_bytes(body: object) -> int:
     """Measure the compact UTF-8 JSON body without allocating a copy of the whole request."""
-    return sum(len(chunk.encode("utf-8")) for chunk in _REQUEST_JSON_ENCODER.iterencode(body))
+    return sum(
+        len(chunk) if chunk.isascii() else len(chunk.encode("utf-8"))
+        for chunk in _REQUEST_JSON_ENCODER.iterencode(body)
+    )
 
 
 def _empty_image_parts() -> list[ImagePart]:
@@ -49,7 +48,7 @@ class _ImageOccurrence:
     source: Literal["message", "attachment"]
     part_index: int
     image: ImagePart
-    request_url: str | None = None
+    prepared: InlineRequestImage | str | None = None
     unavailable: bool = False
 
 
@@ -62,29 +61,13 @@ def count_images(messages: list[tuple[message.Message, DeveloperAttachment]]) ->
     return count
 
 
-def image_part_to_request_url(image: ImagePart, *, max_dimension: int) -> str | None:
-    try:
-        if isinstance(image, message.ImageFilePart):
-            validate_image_bytes(Path(image.file_path).read_bytes())
-            url = image_file_to_data_url(image, max_dimension=max_dimension)
-        else:
-            if image.url.startswith("data:"):
-                _, _, image_bytes = parse_data_url(image.url)
-                validate_image_bytes(image_bytes)
-            url = image_url_to_request_url(image, max_dimension=max_dimension)
-        if url is not None and url.startswith("data:"):
-            _, _, image_bytes = parse_data_url(url)
-            validate_image_bytes(image_bytes)
-        return url
-    except (OSError, ValueError, SyntaxError, EOFError, DecompressionBombError):
-        return None
-
-
-def image_placeholder(image: ImagePart, request_url: str | None) -> str:
+def _image_placeholder(image: ImagePart, prepared: InlineRequestImage | str | None) -> str:
     source = image.source_file_path if isinstance(image, message.ImageURLPart) else image.file_path
     source_text = f" source={source}" if source else ""
-    if request_url is not None:
-        size_bytes = len(request_url.encode("utf-8"))
+    if isinstance(prepared, InlineRequestImage):
+        size_bytes = len(prepared.url.encode("utf-8")) if not prepared.url.isascii() else len(prepared.url)
+    elif prepared is not None:
+        size_bytes = len(prepared.encode("utf-8"))
     elif isinstance(image, message.ImageFilePart) and image.byte_size is not None:
         size_bytes = ((image.byte_size + 2) // 3) * 4
     elif isinstance(image, message.ImageURLPart):
@@ -92,11 +75,7 @@ def image_placeholder(image: ImagePart, request_url: str | None) -> str:
     else:
         size_bytes = 0
     size_kb = size_bytes / 1024
-    if (
-        request_url is not None
-        and request_url.startswith("data:")
-        and not image_data_url_within_single_image_limits(request_url)
-    ):
+    if isinstance(prepared, InlineRequestImage) and not prepared.within_size_limits:
         reason = "single image size limit exceeded"
     else:
         reason = "inline image payload budget exceeded"
@@ -159,13 +138,18 @@ def strip_images_for_text_only_model(messages: list[message.Message]) -> list[me
     return result
 
 
-def _frozen_url_part(image: ImagePart, request_url: str) -> message.ImageURLPart:
-    return message.ImageURLPart(
-        url=request_url,
+def _frozen_url_part(
+    image: ImagePart, prepared: InlineRequestImage | str, inline_images: dict[int, InlineRequestImage] | None
+) -> message.ImageURLPart:
+    part = message.ImageURLPart(
+        url=prepared.url if isinstance(prepared, InlineRequestImage) else prepared,
         id=image.id if isinstance(image, message.ImageURLPart) else None,
         frozen=True,
         source_file_path=image.source_file_path if isinstance(image, message.ImageURLPart) else image.file_path,
     )
+    if inline_images is not None and isinstance(prepared, InlineRequestImage):
+        inline_images[id(part)] = prepared
+    return part
 
 
 def _collect_image_occurrences(
@@ -188,6 +172,10 @@ def _kept_image_occurrences(
     max_dimension: int,
     inline_payload_budget_bytes: int,
 ) -> set[tuple[int, str, int]]:
+    if not occurrences:
+        return set()
+    from PIL.Image import DecompressionBombError
+
     kept: set[tuple[int, str, int]] = set()
     inline_bytes = 0
     inline_cutoff_reached = False
@@ -199,18 +187,18 @@ def _kept_image_occurrences(
         ):
             continue
 
-        occurrence.request_url = image_part_to_request_url(image, max_dimension=max_dimension)
-        if occurrence.request_url is None:
+        try:
+            prepared = prepare_request_image(image, max_dimension=max_dimension)
+        except (OSError, ValueError, SyntaxError, EOFError, DecompressionBombError):
             occurrence.unavailable = True
             continue
-        if not occurrence.request_url.startswith("data:"):
+        occurrence.prepared = prepared
+        if isinstance(prepared, str):
             kept.add(key)
             continue
-        if not image_data_url_within_single_image_limits(occurrence.request_url):
+        if not prepared.within_size_limits:
             continue
-        if inline_cutoff_reached:
-            continue
-        size = len(occurrence.request_url.encode("utf-8"))
+        size = len(prepared.url) if prepared.url.isascii() else len(prepared.url.encode("utf-8"))
         if inline_bytes + size <= inline_payload_budget_bytes:
             inline_bytes += size
             kept.add(key)
@@ -224,6 +212,7 @@ def apply_inline_image_budget(
     *,
     max_dimension: int,
     inline_payload_budget_bytes: int | None = None,
+    inline_images: dict[int, InlineRequestImage] | None = None,
 ) -> list[tuple[message.Message, DeveloperAttachment]]:
     if count_images(attached) == 0:
         return attached
@@ -257,11 +246,11 @@ def apply_inline_image_budget(
                 if occurrence is None or occurrence.unavailable:
                     placeholder = missing_image_placeholder(part)
                 elif key in kept:
-                    assert occurrence.request_url is not None
-                    new_parts.append(_frozen_url_part(part, occurrence.request_url))
+                    assert occurrence.prepared is not None
+                    new_parts.append(_frozen_url_part(part, occurrence.prepared, inline_images))
                     continue
                 else:
-                    placeholder = image_placeholder(part, occurrence.request_url)
+                    placeholder = _image_placeholder(part, occurrence.prepared)
                 if isinstance(msg, message.ToolResultMessage):
                     omitted_message_text.append(placeholder)
                 else:
@@ -284,10 +273,10 @@ def apply_inline_image_budget(
             if occurrence is None or occurrence.unavailable:
                 omitted_attachment_text.append(missing_image_placeholder(image))
             elif key in kept:
-                assert occurrence.request_url is not None
-                attachment_images.append(_frozen_url_part(image, occurrence.request_url))
+                assert occurrence.prepared is not None
+                attachment_images.append(_frozen_url_part(image, occurrence.prepared, inline_images))
             else:
-                omitted_attachment_text.append(image_placeholder(image, occurrence.request_url))
+                omitted_attachment_text.append(_image_placeholder(image, occurrence.prepared))
         if attachment_changed:
             attachment_text = attachment.text
             if omitted_attachment_text:

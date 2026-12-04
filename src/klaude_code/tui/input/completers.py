@@ -66,6 +66,26 @@ def _command_display(name: str, hint: str) -> FormattedText:
     return FormattedText([("class:meta", "•"), ("", f" {name}"), ("class:meta", hint)])
 
 
+class _SearchableCompletion(Completion):
+    def __init__(self, text: str, start_position: int, display: FormattedText, display_meta: str | None = None) -> None:
+        super().__init__(text, start_position=start_position, display=display, display_meta=display_meta)
+        self._display_text = super().display_text
+        self.search_text = f"{text} {self._display_text} {display_meta or ''}".lower()
+
+    @property
+    def display_text(self) -> str:
+        return self._display_text
+
+
+def cached_completion_matches(completion: Completion, context_key: str, query: str) -> bool:
+    """Filter a previously computed completion while the next results are pending."""
+    if context_key == "at":
+        return path_matches_query(completion.display_text, query)
+    if isinstance(completion, _SearchableCompletion):
+        return query in completion.search_text
+    return query in f"{completion.text} {completion.display_text} {completion.display_meta_text}".lower()
+
+
 def _skill_match_rank(name: str, desc: str, frag_lower: str) -> tuple[int, int, int, int, int, int, int] | None:
     """Return rank tuple for skill completion relevance, or None when not matched."""
 
@@ -124,6 +144,12 @@ def _path_match_rank(path: str, query: str) -> _PathMatchRank | None:
     if path_pos >= 0:
         return (3, 0, 0, 0, path_pos)
 
+    next_index = 0
+    for char in query_lower:
+        next_index = path_lower.find(char, next_index) + 1
+        if next_index == 0:
+            return None
+
     preserves_indices = len(normalized) == len(path_lower)
 
     def is_boundary(index: int) -> bool:
@@ -142,24 +168,26 @@ def _path_match_rank(path: str, query: str) -> _PathMatchRank | None:
     }
     for query_char in query_lower[1:]:
         next_states: dict[int, tuple[int, int, int, int]] = {}
-        for index, char in enumerate(path_lower):
-            if char != query_char:
-                continue
-            candidates = []
-            for previous_index, state in states.items():
-                if previous_index >= index:
-                    continue
-                step_gap = index - previous_index - 1
-                candidates.append(
-                    (
-                        state[0] - int(is_boundary(index)),
-                        state[1] + step_gap,
-                        state[2] + int(step_gap > 0),
-                        state[3],
-                    )
-                )
-            if candidates:
-                next_states[index] = min(candidates)
+        endpoints = iter(states.items())
+        previous = next(endpoints, None)
+        best_gap: tuple[int, int, int, int] | None = None
+        index = path_lower.find(query_char)
+        while index >= 0:
+            # Non-adjacent candidates all add the same index to their gap.
+            while previous is not None and previous[0] < index - 1:
+                previous_index, (boundary, gap, runs, start) = previous
+                candidate = (boundary, gap - previous_index, runs + 1, start)
+                best_gap = candidate if best_gap is None else min(best_gap, candidate)
+                previous = next(endpoints, None)
+            best = states.get(index - 1)
+            if best_gap is not None:
+                boundary, gap, runs, start = best_gap
+                candidate = (boundary, gap + index - 1, runs, start)
+                best = candidate if best is None else min(best, candidate)
+            if best is not None:
+                boundary, gap, runs, start = best
+                next_states[index] = (boundary - int(is_boundary(index)), gap, runs, start)
+            index = path_lower.find(query_char, index + 1)
         states = next_states
         if not states:
             return None
@@ -319,7 +347,7 @@ class _SlashCommandCompleter(Completer):
 
             for cmd_info in [*matched_prefix, *matched_name_contains, *matched_summary_contains]:
                 hint = f" [{cmd_info.placeholder}]" if cmd_info.support_addition_params else ""
-                yield Completion(
+                yield _SearchableCompletion(
                     text=f"/{cmd_info.name} ",
                     start_position=start_position,
                     display=_command_display(cmd_info.name, hint),
@@ -327,7 +355,7 @@ class _SlashCommandCompleter(Completer):
                 )
 
         for name, desc, location in matched_skills:
-            yield Completion(
+            yield _SearchableCompletion(
                 text=f"{prefix}{_SKILL_PREFIX}{name} ",
                 start_position=start_position,
                 display=_skill_display(name, location),
@@ -400,7 +428,7 @@ class _SkillCompleter(Completer):
 
         for name, desc, location in matched:
             completion_text = f"{prefix}{_SKILL_PREFIX}{name} "
-            yield Completion(
+            yield _SearchableCompletion(
                 text=completion_text,
                 start_position=start_position,
                 display=_skill_display(name, location),
@@ -538,7 +566,7 @@ class _AtFilesCompleter(Completer):
                 return []  # type: ignore[reportUnknownVariableType]
             start_position = token_start_in_input - len(text_before)
             for s in suggestions[: self._max_results]:
-                yield Completion(
+                yield _SearchableCompletion(
                     text=self._format_completion_text(s, is_quoted=is_quoted),
                     start_position=start_position,
                     display=self._format_display_label(s),
@@ -553,7 +581,7 @@ class _AtFilesCompleter(Completer):
         # Prepare Completion objects. Replace from the '@' character.
         start_position = token_start_in_input - len(text_before)  # negative
         for s in suggestions[: self._max_results]:
-            yield Completion(
+            yield _SearchableCompletion(
                 text=self._format_completion_text(s, is_quoted=is_quoted),
                 start_position=start_position,
                 display=self._format_display_label(s),
@@ -749,7 +777,7 @@ class _AtFilesCompleter(Completer):
             or self._git_file_list_cwd != cwd
             or now - self._git_file_list_time > git_cache_ttl
         ):
-            cmd = ["git", "-c", "core.quotePath=false", "ls-files", "-co", "--exclude-standard"]
+            cmd = ["git", "-c", "core.quotePath=false", "ls-files", "-t", "--stage", "-co", "--exclude-standard"]
             r = self._run_cmd(cmd, cwd=repo_root, timeout_sec=self._cmd_timeout_sec)
             if not r.ok:
                 self._git_file_list = []
@@ -757,31 +785,47 @@ class _AtFilesCompleter(Completer):
                 self._git_file_list_time = now
                 self._git_file_list_cwd = cwd
             else:
-                all_lines = [self._decode_git_path_line(line) for line in r.lines]
-                # Supplement with submodule contents: git ls-files -co doesn't
-                # recurse into submodules (they appear as single gitlink entries).
-                r_sub = self._run_cmd(
-                    ["git", "-c", "core.quotePath=false", "ls-files", "--recurse-submodules"],
-                    cwd=repo_root,
-                    timeout_sec=self._cmd_timeout_sec,
-                )
-                if r_sub.ok:
-                    main_set = set(all_lines)
-                    all_lines.extend(
-                        rel for line in r_sub.lines if (rel := self._decode_git_path_line(line)) not in main_set
+                all_lines: list[str] = []
+                has_gitlinks = False
+                for line in r.lines:
+                    if line.startswith("? "):
+                        path = line[2:]
+                    else:
+                        stage, _, path = line.partition("\t")
+                        has_gitlinks = has_gitlinks or stage[2:].startswith("160000 ")
+                    all_lines.append(self._decode_git_path_line(path.strip()))
+                # Only gitlinks need a second pass. Git cannot combine recursive
+                # submodule listing with untracked files.
+                if has_gitlinks:
+                    r_sub = self._run_cmd(
+                        ["git", "-c", "core.quotePath=false", "ls-files", "--recurse-submodules"],
+                        cwd=repo_root,
+                        timeout_sec=self._cmd_timeout_sec,
                     )
+                    if r_sub.ok:
+                        main_set = set(all_lines)
+                        all_lines.extend(
+                            rel for line in r_sub.lines if (rel := self._decode_git_path_line(line)) not in main_set
+                        )
 
                 cwd_resolved = cwd.resolve()
                 root_resolved = repo_root.resolve()
+                cwd_prefix = cwd_resolved.as_posix().rstrip("/") + "/"
+                root_prefix = root_resolved.as_posix().rstrip("/") + "/"
                 files: list[str] = []
                 directories: set[str] = set()
                 for rel in all_lines:
-                    abs_path = root_resolved / rel
-                    try:
-                        rel_to_cwd = abs_path.relative_to(cwd_resolved)
-                    except ValueError:
-                        continue
-                    rel_posix = rel_to_cwd.as_posix()
+                    if os.name == "nt":
+                        # Keep Windows drive and case handling in pathlib.
+                        try:
+                            rel_posix = (root_resolved / rel).relative_to(cwd_resolved).as_posix()
+                        except ValueError:
+                            continue
+                    else:
+                        abs_path = root_prefix + rel
+                        if not abs_path.startswith(cwd_prefix):
+                            continue
+                        rel_posix = abs_path[len(cwd_prefix) :]
                     files.append(rel_posix)
                     parent = os.path.dirname(rel_posix)
                     while parent and parent != ".":
@@ -859,13 +903,12 @@ class _AtFilesCompleter(Completer):
             return line
 
     def _get_git_repo_root(self, cwd: Path) -> Path | None:
-        if not self._has_cmd("git"):
-            return None
-
         now = time.monotonic()
         ttl = max(self._cache_ttl, 30.0)
         if self._git_repo_root_cwd == cwd and now - self._git_repo_root_time < ttl:
             return self._git_repo_root
+        if not self._has_cmd("git"):
+            return None
 
         r = self._run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=cwd, timeout_sec=0.5)
         root = Path(r.lines[0]) if r.ok and r.lines else None

@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 
 from klaude_code.app.process_queries import persisted_status
-from klaude_code.app.session_index import resolve_session_work_dir_fast
+from klaude_code.app.session_index import resolve_session_work_dir
 from klaude_code.const import get_system_temp
 from klaude_code.server import system_context
 from klaude_code.server.web_state import ReadOnlyWebState, get_web_state
@@ -65,16 +65,23 @@ class _SessionRef:
 def _resolve_session(state: ReadOnlyWebState, session_id: str) -> _SessionRef:
     """Locate a session on disk without touching the runtime.
 
-    The live index answers first; the fallback scan finds sessions the index
-    hides or has not seen (created by another process since startup).
+    Check indexed metadata first and locate sessions created since the last refresh on disk.
     """
-    state.index.reload()
-    index = state.index
-    work_dir = resolve_session_work_dir_fast(index, state.home_dir, session_id)
-    if work_dir is None:
-        raise HTTPException(status_code=404, detail="session not found")
-    store = get_store_for_path(work_dir)
-    return _SessionRef(session_id=session_id, work_dir=work_dir, store=store, meta=store.load_meta(session_id) or {})
+    summary = state.index.get(session_id)
+    work_dir = Path(summary.work_dir) if summary is not None and summary.work_dir else None
+    if work_dir is not None:
+        store = get_store_for_path(work_dir)
+        meta = store.load_meta(session_id)
+        if meta is not None and meta.get("deleted_at") is None and str(meta.get("id", session_id)) == session_id:
+            return _SessionRef(session_id=session_id, work_dir=work_dir, store=store, meta=meta)
+
+    work_dir = resolve_session_work_dir(state.home_dir, session_id)
+    if work_dir is not None:
+        store = get_store_for_path(work_dir)
+        return _SessionRef(
+            session_id=session_id, work_dir=work_dir, store=store, meta=store.load_meta(session_id) or {}
+        )
+    raise HTTPException(status_code=404, detail="session not found")
 
 
 def _optional_str(meta: dict[str, Any], key: str) -> str | None:

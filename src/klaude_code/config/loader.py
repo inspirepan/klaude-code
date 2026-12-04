@@ -17,7 +17,7 @@ from pydantic import ValidationError
 import klaude_code.config.config as _schema
 from klaude_code.auth import base as _auth_base
 from klaude_code.auth.env import get_auth_env
-from klaude_code.config.builtin_config import SUPPORTED_API_KEYS, get_builtin_config
+from klaude_code.config.builtin_config import SAFE_YAML_LOADER, SUPPORTED_API_KEYS, get_builtin_config
 from klaude_code.config.merge import merge_configs
 from klaude_code.log import DebugType, log, log_debug
 from klaude_code.protocol import llm_param
@@ -145,7 +145,7 @@ def _load_user_config() -> _schema.UserConfig | None:
 
     config_yaml = _schema.config_path.read_text()
     try:
-        config_dict = yaml.safe_load(config_yaml)
+        config_dict = yaml.load(config_yaml, Loader=SAFE_YAML_LOADER)
     except yaml.YAMLError as e:
         message = (
             f"Invalid config file: {_schema.config_path}\n"

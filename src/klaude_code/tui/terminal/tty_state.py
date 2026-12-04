@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import select
 import sys
+from collections.abc import Callable
 
 
 def stdout_writable() -> bool:
@@ -44,6 +45,7 @@ _scrollback_cycle_depth = 0
 # on fd 1 (tty stopped draining mid-write). The tail is drained by a loop
 # writer callback; until then fd 1 may be mid-escape-sequence.
 _renderer_tail_pending = False
+_renderer_tail_checker: Callable[[], bool] | None = None
 
 
 def push_scrollback_cycle() -> None:
@@ -61,7 +63,14 @@ def set_renderer_tail_pending(pending: bool) -> None:
     _renderer_tail_pending = pending
 
 
+def register_renderer_tail_checker(checker: Callable[[], bool] | None) -> None:
+    global _renderer_tail_checker
+    _renderer_tail_checker = checker
+
+
 def renderer_tail_pending() -> bool:
+    if _renderer_tail_pending and _renderer_tail_checker is not None:
+        return _renderer_tail_checker()
     return _renderer_tail_pending
 
 
@@ -76,7 +85,7 @@ def scrollback_write_in_flight() -> bool:
     direct writers must skip or reroute while this is set.
     """
 
-    if _scrollback_cycle_depth > 0 or _renderer_tail_pending:
+    if _scrollback_cycle_depth > 0 or renderer_tail_pending():
         return True
     try:
         from prompt_toolkit.application.current import get_app_or_none

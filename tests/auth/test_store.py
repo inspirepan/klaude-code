@@ -28,3 +28,13 @@ def test_auth_writers_share_path_and_preserve_other_sections(tmp_path: Path, mon
 
     save_store(path, {})
     assert path.read_text() == "{}"
+
+
+def test_auth_lazy_packages_expose_all_in_dir() -> None:
+    import klaude_code.auth as auth_pkg
+    import klaude_code.auth.chatgpt as chatgpt_pkg
+    import klaude_code.auth.xai as xai_pkg
+
+    for pkg in (auth_pkg, chatgpt_pkg, xai_pkg):
+        names = set(dir(pkg))
+        assert set(pkg.__all__).issubset(names)

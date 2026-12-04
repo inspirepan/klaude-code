@@ -141,9 +141,6 @@ class _PreprocessingTyperGroup(TyperGroup):
         windows_expand_args: bool = True,
         **extra: Any,
     ) -> Any:
-        from klaude_code.skill.builtin_sync import sync_builtin_skills
-
-        sync_builtin_skills()
         click_args = _preprocess_cli_args(list(args) if args is not None else sys.argv[1:])
         return super().main(
             args=click_args,
@@ -430,8 +427,10 @@ def main_callback(
             elif isinstance(main_model, str):
                 chosen_model = main_model
 
+        from klaude_code.skill.builtin_sync import sync_builtin_skills
         from klaude_code.tui.runner import run_local
 
+        sync_builtin_skills()
         debug_enabled, log_path = prepare_debug_logging(debug)
         if log_path:
             log(f"Debug log: {log_path}")

@@ -12,21 +12,15 @@ API usage report exists, prefer calibrating against it (see ``agent/context_usag
 
 from __future__ import annotations
 
+import re
+
 # Roughly one token per CJK character; Claude's tokenizer lands a little under 1.
 _CJK_TOKENS_PER_CHAR = 0.7
 # Latin text averages ~3.8 chars/token across prose and punctuation-dense code.
 _LATIN_CHARS_PER_TOKEN = 3.8
 
 # CJK ideographs, kana, hangul, and fullwidth/CJK punctuation.
-_CJK_RANGES: tuple[tuple[int, int], ...] = (
-    (0x3000, 0x303F),  # CJK symbols and punctuation
-    (0x3040, 0x30FF),  # hiragana + katakana
-    (0x3400, 0x4DBF),  # CJK unified ideographs extension A
-    (0x4E00, 0x9FFF),  # CJK unified ideographs
-    (0xAC00, 0xD7AF),  # hangul syllables
-    (0xF900, 0xFAFF),  # CJK compatibility ideographs
-    (0xFF00, 0xFFEF),  # halfwidth and fullwidth forms
-)
+_CJK_RUN = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]+")
 
 # Every message carries role and structural framing on the wire beyond its text.
 MESSAGE_OVERHEAD_TOKENS = 4
@@ -35,17 +29,12 @@ MESSAGE_OVERHEAD_TOKENS = 4
 IMAGE_TOKENS = 1600
 
 
-def _is_cjk(char: str) -> bool:
-    code_point = ord(char)
-    return any(start <= code_point <= end for start, end in _CJK_RANGES)
-
-
 def estimate_text_tokens(text: str) -> int:
     """Estimate the token count of ``text``, weighting CJK characters separately."""
     if not text:
         return 0
 
-    cjk_chars = sum(1 for char in text if _is_cjk(char))
+    cjk_chars = 0 if text.isascii() else sum(map(len, _CJK_RUN.findall(text)))
     latin_chars = len(text) - cjk_chars
     estimated = cjk_chars * _CJK_TOKENS_PER_CHAR + latin_chars / _LATIN_CHARS_PER_TOKEN
     return max(1, round(estimated))

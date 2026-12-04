@@ -395,3 +395,45 @@ def test_browser_defaults_to_subagents_and_combines_kind_status_and_search() -> 
     browser.update([agent], {})
     assert browser.selected_id is None
     assert browser.kind == "shell"
+
+
+def test_task_browser_poll_does_not_redraw_an_unchanged_list_and_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.application.current import set_app
+    from prompt_toolkit.input import DummyInput
+
+    from klaude_code.tui.task_browser import TaskBrowser
+
+    async def scenario() -> None:
+        polls = 0
+        twice = asyncio.Event()
+
+        class Client:
+            async def manage_tasks(self, request: TaskRequest) -> TaskResponse:
+                nonlocal polls
+                if request.action == "list":
+                    return TaskResponse(tasks=[task_snapshot()])
+                polls += 1
+                if polls == 2:
+                    twice.set()
+                return TaskResponse(tasks=[], output="stable output")
+
+        browser = TaskBrowser(on_select=lambda _: None, on_cancel=lambda: None, get_reserved_rows=lambda: 0)
+        app: Application[None] = Application(input=DummyInput(), output=DummyOutput())
+        invalidate = Mock()
+        monkeypatch.setattr(app, "invalidate", invalidate)
+        panel = TaskPanel(cast(RuntimeClient, Client()), cast(PromptToolkitInput, object()), lambda: {})
+        with set_app(app):
+            poll = asyncio.create_task(panel._refresh_browser(browser))
+            try:
+                await until(lambda: browser.preview.endswith("stable output"))
+                invalidate.reset_mock()
+                await asyncio.wait_for(twice.wait(), 2)
+                invalidate.assert_not_called()
+            finally:
+                poll.cancel()
+                await asyncio.gather(poll, return_exceptions=True)
+
+    asyncio.run(scenario())

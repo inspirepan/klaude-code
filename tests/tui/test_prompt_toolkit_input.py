@@ -50,7 +50,7 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._prompt_text = USER_MESSAGE_MARK
     prompt_input._session = SimpleNamespace(
         default_buffer=SimpleNamespace(text=text, document=document, complete_state=None),
-        app=SimpleNamespace(invalidate=invalidate),
+        app=SimpleNamespace(invalidate=invalidate, _running_in_terminal_f=None),
     )
     prompt_input._refresh_status = None
     prompt_input._request_interrupt = None
@@ -64,6 +64,7 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._last_completion_panel_completions = ()
     prompt_input._last_completion_panel_selected_index = None
     prompt_input._last_completion_panel_context_key = None
+    prompt_input._completion_panel_rows = 0
     prompt_input._empty_completion_document = None
     prompt_input._pending_completion_document = None
     prompt_input._completion_task = None
@@ -75,6 +76,7 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._agent_running = False
     prompt_input._prompt_active = False
     prompt_input._prompt_pause_waiter = None
+    prompt_input._defer_prompt_erase = lambda: None
     prompt_input._external_input_pause_count = 0
     prompt_input._external_input_resume_event = asyncio.Event()
     prompt_input._external_input_resume_event.set()
@@ -673,7 +675,7 @@ def test_status_lines_render_above_prompt() -> None:
     )
     bar = prompt_input._bottom_bar
 
-    assert bar._status_lines == (_status("Loading..."), _metadata("in 10"))
+    assert bar._visible_status_lines() == (_status("Loading..."),)
     assert bar._running_separator_label == "1m51s · esc to interrupt"
     assert bar._get_status_fragments() == [
         ("class:meta", "·   "),
@@ -1010,7 +1012,13 @@ def _build_model_picker_input(get_catalog: Callable[[], Awaitable[ModelCatalog |
     prompt_input._get_model_catalog = get_catalog
     prompt_input._session = SimpleNamespace(
         default_buffer=prompt_input._session.default_buffer,
-        app=SimpleNamespace(is_running=True, is_done=False, create_background_task=asyncio.create_task, exit=Mock()),
+        app=SimpleNamespace(
+            is_running=True,
+            is_done=False,
+            create_background_task=asyncio.create_task,
+            exit=Mock(),
+            _running_in_terminal_f=None,
+        ),
     )
     picker = Mock(is_open=False)
     picker.open.side_effect = lambda: setattr(picker, "is_open", True)
@@ -2278,3 +2286,253 @@ def test_completion_panel_shrinks_before_editor_and_status(
         assert ("model 0" in rendered) == (panel_height > 0)
     finally:
         prompt._bottom_bar.stop()
+
+
+def test_prompt_frame_computes_layout_once_and_coalesces_key_invalidations(monkeypatch: pytest.MonkeyPatch) -> None:
+    from prompt_toolkit.application.current import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+
+    async def scenario() -> None:
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            prompt = PromptToolkitInput()
+            app = prompt._session.app
+            bar = prompt._bottom_bar
+            # Measure the underlying calculation, excluding cached reads.
+            compute = Mock(wraps=bar._compute_layout)
+            monkeypatch.setattr(bar, "_compute_layout", compute)
+            rendered = asyncio.Event()
+            app.after_render += lambda _: rendered.set()
+            task = asyncio.create_task(app.run_async())
+            try:
+                await asyncio.wait_for(rendered.wait(), 1)
+                layout_calls = compute.call_count
+                invalidations = Mock(wraps=app.invalidate)
+                monkeypatch.setattr(app, "invalidate", invalidations)
+                typed = asyncio.Event()
+                buffer = prompt._session.default_buffer
+                buffer.on_text_changed += lambda _: typed.set() if len(buffer.text) == 100 else None
+                pipe.send_text("x" * 100)
+                await asyncio.wait_for(typed.wait(), 1)
+                await asyncio.sleep(0.03)
+                assert invalidations.call_count <= 102
+                assert layout_calls == 1
+            finally:
+                app.exit()
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_static_status_starts_no_spinner() -> None:
+    async def scenario() -> None:
+        invalidate = Mock()
+        bar = PromptBottomBar(invalidate=invalidate)
+        try:
+            bar.set_status_lines((PromptStatusLine("◈ 1 shells", show_spinner=False),))
+            assert bar._status_spinner_task is None
+        finally:
+            bar.stop()
+
+    asyncio.run(scenario())
+
+
+def test_completion_height_holds_until_new_results_settle() -> None:
+    prompt: Any = _build_input("@f")
+    buffer = prompt._session.default_buffer
+    initial = Document("@f", 2)
+    buffer.complete_state = CompletionState(initial, [Completion(f"file-{index}") for index in range(12)])
+    assert prompt._get_completion_panel_height() == 10
+
+    updated = Document("@filter", 7)
+    buffer.document = updated
+    buffer.complete_state = None
+    prompt._pending_completion_document = updated
+    assert prompt._get_completion_panel_height() == 10
+
+    buffer.complete_state = CompletionState(updated, [Completion("filtered")])
+    assert prompt._get_completion_panel_height() == 10
+    prompt._completion_finished(updated, True)
+    assert prompt._get_completion_panel_height() == 1
+
+
+def test_narrow_metadata_keeps_same_footer_height_after_turn() -> None:
+    from prompt_toolkit.application import Application
+
+    from klaude_code.tui.machine import _StatusMetadataText
+
+    prompt = _build_input("")
+    output = DummyOutput()
+    output.get_size = lambda: Size(rows=24, columns=33)  # ty: ignore[invalid-assignment]
+    app: Application[None] = Application(input=DummyInput(), output=output)
+    renderer = TUICommandRenderer(
+        theme="dark", status_sink=lambda lines, separator: prompt.set_status_lines(lines, separator_text=separator)
+    )
+    renderer.console.width = 33
+    renderer.set_progress_ui_suspended(True)
+    renderer.spinner_start()
+    renderer.spinner_update(
+        metadata_text=_StatusMetadataText(
+            lambda: Text("in 252.3k · cache 246.1k (97%) · out 4.3k"),
+            lambda: Text("252.3k 246.1k 4.3k"),
+        ),
+        status_lines=(SpinnerStatusLine(text="Working"),),
+    )
+
+    with set_app(app):
+        running_height = prompt._get_input_footer_height()
+        running_metadata = prompt._bottom_bar.metadata_footer_lines
+        renderer.spinner_stop()
+        assert prompt._get_input_footer_height() == running_height == 2
+        assert prompt._bottom_bar.metadata_footer_lines == running_metadata == ("252.3k 246.1k 4.3k",)
+
+
+def test_pause_for_external_input_preserves_late_edits_and_releases_on_cancel() -> None:
+    from prompt_toolkit.buffer import Buffer
+
+    async def _run() -> None:
+        prompt = _build_input("draft")
+        prompt._session.default_buffer = Buffer(document=Document("draft", cursor_position=5))
+        prompt._prompt_active = True
+        loop = asyncio.get_running_loop()
+        in_flight: asyncio.Future[None] = loop.create_future()
+        prompt._session.app._running_in_terminal_f = in_flight  # pyright: ignore[reportPrivateUsage]
+
+        exited = False
+
+        def fake_exit(*, exception: BaseException | None = None) -> None:
+            nonlocal exited
+            del exception
+            exited = True
+            prompt._prompt_active = False
+            waiter = prompt._prompt_pause_waiter
+            prompt._prompt_pause_waiter = None
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
+
+        prompt._session.app.exit = fake_exit  # ty: ignore[invalid-assignment]
+
+        pause_task = asyncio.create_task(prompt.pause_for_external_input())
+        await asyncio.sleep(0)
+        # User continues typing while the previous terminal frame finishes.
+        prompt._session.default_buffer.insert_text(" more")
+        in_flight.set_result(None)
+        resume = await pause_task
+        assert exited
+        assert prompt._resumed_buffer_text == "draft more"
+        assert prompt._resumed_cursor_position == 10
+        resume()
+        assert prompt._external_input_pause_count == 0
+        assert prompt._external_input_resume_event.is_set()
+
+        # Cancelling while awaiting an in-flight write releases pause state cleanly.
+        prompt._prompt_active = True
+        in_flight_2: asyncio.Future[None] = loop.create_future()
+        prompt._session.app._running_in_terminal_f = in_flight_2  # pyright: ignore[reportPrivateUsage]
+        cancel_task = asyncio.create_task(prompt.pause_for_external_input())
+        await asyncio.sleep(0)
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        assert prompt._external_input_pause_count == 0
+        assert prompt._external_input_resume_event.is_set()
+        assert prompt._prompt_pause_waiter is None
+
+    asyncio.run(_run())
+
+
+def test_concurrent_pause_second_caller_waits_when_first_cancels() -> None:
+    from prompt_toolkit.buffer import Buffer
+
+    async def _run() -> None:
+        prompt = _build_input("draft")
+        prompt._session.default_buffer = Buffer(document=Document("draft", cursor_position=5))
+        prompt._prompt_active = True
+        loop = asyncio.get_running_loop()
+        in_flight: asyncio.Future[None] = loop.create_future()
+        prompt._session.app._running_in_terminal_f = in_flight  # pyright: ignore[reportPrivateUsage]
+
+        exited = False
+
+        def fake_exit(*, exception: BaseException | None = None) -> None:
+            nonlocal exited
+            del exception
+            exited = True
+            prompt._prompt_active = False
+            waiter = prompt._prompt_pause_waiter
+            prompt._prompt_pause_waiter = None
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
+
+        prompt._session.app.exit = fake_exit  # ty: ignore[invalid-assignment]
+
+        first = asyncio.create_task(prompt.pause_for_external_input())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(prompt.pause_for_external_input())
+        await asyncio.sleep(0)
+
+        # Cancel the first caller while write is still in flight: second must NOT acquire stdin early.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0)
+        assert not second.done()
+        assert not exited
+        assert prompt._external_input_pause_count == 1
+
+        # Once the write finishes, the second caller takes over, pauses the prompt, and resolves.
+        in_flight.set_result(None)
+        resume = await second
+        assert exited
+        assert not prompt._prompt_active
+        resume()
+        assert prompt._external_input_pause_count == 0
+        assert prompt._external_input_resume_event.is_set()
+
+    asyncio.run(_run())
+
+
+def test_prompt_loop_defers_prompt_if_paused_during_output_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _run() -> None:
+        prompt = _build_input("")
+        prompt._pre_prompt = None
+        prompt._on_prompt_start = None
+        prompt._on_prompt_end = None
+        prompt._exit_requested = False
+        prompt._session.app.output = DummyOutput()
+
+        loop = asyncio.get_running_loop()
+        output_gate: asyncio.Future[None] = loop.create_future()
+        wait_entered = asyncio.Event()
+        prompt_started = asyncio.Event()
+
+        async def fake_wait_for_output(_output: object) -> None:
+            wait_entered.set()
+            await output_gate
+
+        async def fake_prompt_async(**_kwargs: object) -> str:
+            prompt_started.set()
+            prompt._exit_requested = True
+            return ""
+
+        monkeypatch.setattr("klaude_code.tui.input.prompt_toolkit.wait_for_terminal_output", fake_wait_for_output)
+        prompt._session.prompt_async = fake_prompt_async  # ty: ignore[invalid-assignment]
+
+        loop_task = asyncio.create_task(prompt._run_prompt_loop())
+        await wait_entered.wait()
+
+        # Pause starts and returns immediately while REPL is awaiting terminal output.
+        resume = await prompt.pause_for_external_input()
+        assert prompt._external_input_pause_count == 1
+
+        # Releasing terminal output must NOT start prompt_async while still paused.
+        output_gate.set_result(None)
+        await asyncio.sleep(0.02)
+        assert not prompt_started.is_set()
+        assert not prompt._prompt_active
+
+        # Resuming lets prompt_async start and exit cleanly.
+        resume()
+        await asyncio.wait_for(loop_task, timeout=1.0)
+        assert prompt_started.is_set()
+
+    asyncio.run(_run())

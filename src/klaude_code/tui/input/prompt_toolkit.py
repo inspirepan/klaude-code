@@ -27,6 +27,7 @@ from prompt_toolkit.layout.processors import Processor, Transformation, Transfor
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.styles import DynamicStyle
 from prompt_toolkit.utils import get_cwidth
+from rich.text import Text
 
 from klaude_code.app.ports import InputProviderABC
 from klaude_code.config import load_config
@@ -46,8 +47,8 @@ from klaude_code.tui.input.color_scheme import (
 from klaude_code.tui.input.completers import (
     AT_TOKEN_PATTERN,
     SKILL_TOKEN_PATTERN,
+    cached_completion_matches,
     create_repl_completer,
-    path_matches_query,
 )
 from klaude_code.tui.input.completion_menu import (
     build_completion_panel_fragments,
@@ -56,7 +57,12 @@ from klaude_code.tui.input.completion_menu import (
 )
 from klaude_code.tui.input.csi_u import KITTY_KEYBOARD_RESET, install_csi_u_sequences
 from klaude_code.tui.input.drag_drop import convert_dropped_text
-from klaude_code.tui.input.flicker_safe_stdout import flicker_safe_patch_stdout, install_renderer_flush_guard
+from klaude_code.tui.input.flicker_safe_stdout import (
+    flicker_safe_patch_stdout,
+    install_application_frames,
+    install_renderer_flush_guard,
+    wait_for_terminal_output,
+)
 from klaude_code.tui.input.images import (
     capture_clipboard_tag,
     extract_images_from_text,
@@ -300,6 +306,7 @@ class PromptToolkitInput(InputProviderABC):
         self._prompt_suggestion: str | None = None
         self._last_completion_panel_completions: tuple[Completion, ...] = ()
         self._last_completion_panel_selected_index: int | None = None
+        self._completion_panel_rows = 0
         self._last_completion_panel_context_key: str | None = None
         self._empty_completion_document: Document | None = None
         self._pending_completion_document: Document | None = None
@@ -345,28 +352,14 @@ class PromptToolkitInput(InputProviderABC):
         self._session.app.key_processor.before_key_press += self._handle_user_activity
         self._setup_model_picker()
         self._apply_layout_customizations()
-        self._attach_resize_watcher()
-
-    def _attach_resize_watcher(self) -> None:
-        """Chain a transcript re-wrap trigger onto the app's SIGWINCH callback.
-
-        prompt-toolkit binds `self._on_resize` fresh on every `run_async`, so
-        wrapping the attribute on the session's application survives prompt
-        restarts without touching the signal handler itself.
-        """
-        if self._request_refresh_transcript is None:
-            return
-        self._resize_watcher = ResizeWatcher(self._request_refresh_transcript)
         app = self._session.app
-        original_on_resize = app._on_resize  # pyright: ignore[reportPrivateUsage]
-
-        def _on_resize_with_transcript() -> None:
-            original_on_resize()
-            watcher = self._resize_watcher
-            if watcher is not None:
-                watcher.notify_resize()
-
-        app._on_resize = _on_resize_with_transcript  # pyright: ignore[reportPrivateUsage]  # ty: ignore[invalid-assignment]
+        if self._request_refresh_transcript is not None:
+            self._resize_watcher = ResizeWatcher(
+                self._request_refresh_transcript, initial_width=app.output.get_size().columns
+            )
+        self._defer_prompt_erase = install_application_frames(
+            app, on_resize=self._resize_watcher.notify_resize if self._resize_watcher is not None else None
+        )
 
     def _handle_user_activity(self, _sender: object) -> None:
         if self._on_user_activity is not None:
@@ -490,32 +483,61 @@ class PromptToolkitInput(InputProviderABC):
         self.close_task_overlay()
         self._external_input_resume_event.clear()
 
+        resumed = False
+
         def _resume() -> None:
+            nonlocal resumed
+            if resumed:
+                return
+            resumed = True
             self._external_input_pause_count = max(0, self._external_input_pause_count - 1)
             if self._external_input_pause_count == 0:
                 self._external_input_resume_event.set()
 
-        if not self._prompt_active:
-            return _resume
-        if self._prompt_pause_waiter is not None:
-            await self._prompt_pause_waiter
-            return _resume
+        while self._prompt_active:
+            existing = self._prompt_pause_waiter
+            if existing is not None:
+                try:
+                    await asyncio.shield(existing)
+                except BaseException:
+                    _resume()
+                    raise
+                continue
 
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[None] = loop.create_future()
-        self._prompt_pause_waiter = waiter
-        with contextlib.suppress(Exception):
-            text = self._session.default_buffer.text
-            self._resumed_buffer_text = text or None
-            self._resumed_cursor_position = self._session.default_buffer.cursor_position
-        try:
-            self._session.app.exit(exception=_PromptPaused())
-        except Exception:
-            self._prompt_pause_waiter = None
-            if not waiter.done():
-                waiter.set_result(None)
-            return _resume
-        await waiter
+            loop = asyncio.get_running_loop()
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._prompt_pause_waiter = waiter
+            app = self._session.app
+            try:
+                while (write := app._running_in_terminal_f) is not None and not write.done():
+                    await asyncio.shield(write)
+                if not self._prompt_active:
+                    self._prompt_pause_waiter = None
+                    if not waiter.done():
+                        waiter.set_result(None)
+                    break
+                # Snapshot the latest draft after in-flight writes finish so edits
+                # typed during the handoff wait are not lost.
+                with contextlib.suppress(Exception):
+                    text = self._session.default_buffer.text
+                    self._resumed_buffer_text = text or None
+                    self._resumed_cursor_position = self._session.default_buffer.cursor_position
+                self._defer_prompt_erase()
+                app.exit(exception=_PromptPaused())
+            except BaseException as exc:
+                self._prompt_pause_waiter = None
+                if not waiter.done():
+                    waiter.set_result(None)
+                if isinstance(exc, asyncio.CancelledError):
+                    _resume()
+                    raise
+                break
+            try:
+                await asyncio.shield(waiter)
+            except BaseException:
+                _resume()
+                raise
+            break
         return _resume
 
     @override
@@ -527,9 +549,12 @@ class PromptToolkitInput(InputProviderABC):
         (see ``key_bindings.py``). Clearing the buffer shows the suggestion again.
         """
         normalized = text.strip() if isinstance(text, str) else None
-        self._prompt_suggestion = normalized or None
-        with contextlib.suppress(Exception):
-            self._session.app.invalidate()
+        suggestion = normalized or None
+        if suggestion == self._prompt_suggestion:
+            return
+        self._prompt_suggestion = suggestion
+        if not self._is_agent_running() and not self._session.default_buffer.text and not self._is_picker_open():
+            self._invalidate_app()
 
     def _get_prompt_suggestion(self) -> str | None:
         return self._prompt_suggestion
@@ -573,6 +598,7 @@ class PromptToolkitInput(InputProviderABC):
                 self._completion_task = None
             self._empty_completion_document = None
             self._last_completion_panel_completions = ()
+            self._completion_panel_rows = 0
             self._completion_panel_snapshot_cache = None
 
         return PromptSession(
@@ -588,6 +614,7 @@ class PromptToolkitInput(InputProviderABC):
                 self._completion_finished,
             ),
             complete_while_typing=False,
+            validate_while_typing=False,
             # Avoid reserving extra rows for completion menus in non-fullscreen mode.
             reserve_space_for_menu=0,
             erase_when_done=True,
@@ -852,6 +879,35 @@ class PromptToolkitInput(InputProviderABC):
         self._session.default_buffer.on_cursor_position_changed += self._clear_empty_completion
 
         self._install_bottom_windows()
+        app = self._session.app
+        app.before_render += lambda _: self._bottom_bar.begin_frame(app.output.get_size().columns)
+        app.after_render += lambda _: self._bottom_bar.end_frame()
+
+        last_control_invalidation = -1
+
+        def invalidate_control(_sender: object) -> None:
+            nonlocal last_control_invalidation
+            if not app.invalidated or last_control_invalidation != app.render_counter:
+                last_control_invalidation = app.render_counter
+                app.invalidate()
+
+        def update_invalidate_events() -> None:
+            events = list(
+                dict.fromkeys(
+                    event for control in app.layout.find_all_controls() for event in control.get_invalidate_events()
+                )
+            )
+            for event in app._invalidate_events:
+                if event not in events:
+                    event -= invalidate_control
+            for event in events:
+                if event not in app._invalidate_events:
+                    event += invalidate_control
+            app._invalidate_events = events
+
+        # Application also removes these handlers when the prompt stops.
+        app._invalidate_handler = invalidate_control  # ty: ignore[invalid-assignment]
+        app._update_invalidate_events = update_invalidate_events  # ty: ignore[invalid-assignment]
 
     def _install_bottom_windows(self) -> None:
         root = self._session.app.layout.container
@@ -931,8 +987,11 @@ class PromptToolkitInput(InputProviderABC):
         elif not self._is_btw_mode_active():
             submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
             fragments.append((CLASS_META, f" · {submit_hint}"))
+        columns = max(1, get_app().output.get_size().columns - 2)
         for line in self._bottom_bar.metadata_footer_lines:
-            fragments.extend([("", "\n"), (CLASS_METADATA_FOOTER, f"  {line}")])
+            metadata = Text(line)
+            metadata.truncate(columns, overflow="ellipsis")
+            fragments.extend([("", "\n"), (CLASS_METADATA_FOOTER, f"  {metadata.plain}")])
         return fragments
 
     def _get_input_footer_height(self) -> int:
@@ -1032,15 +1091,7 @@ class PromptToolkitInput(InputProviderABC):
         if not fragment:
             return cached
 
-        result: list[Completion] = []
-        for completion in cached:
-            display_text = to_plain_text(completion.display)
-            meta_text = to_plain_text(completion.display_meta)
-            haystack = f"{completion.text} {display_text} {meta_text}".lower()
-            matches = path_matches_query(display_text, fragment) if context_key == "at" else fragment in haystack
-            if matches:
-                result.append(completion)
-        return result
+        return [completion for completion in cached if cached_completion_matches(completion, context_key, fragment)]
 
     def _current_completion_context(self) -> tuple[str, str] | None:
         try:
@@ -1081,8 +1132,17 @@ class PromptToolkitInput(InputProviderABC):
             return 0
         completions, _selected_index = self._get_completion_panel_snapshot()
         if not completions and not self._is_completion_active():
+            self._completion_panel_rows = 0
             return 0
         height = min(10, max(1, len(completions)))
+        context = self._current_completion_context()
+        if (
+            self._pending_completion_document == self._session.default_buffer.document
+            and context is not None
+            and context[0] == self._last_completion_panel_context_key
+        ):
+            height = max(height, self._completion_panel_rows)
+        self._completion_panel_rows = height
         try:
             rows = get_app().output.get_size().rows
         except Exception:
@@ -1279,6 +1339,10 @@ class PromptToolkitInput(InputProviderABC):
             or (pending == document and completed)
         ):
             self._pending_completion_document = None
+            if pending == document and completed and self._completion_panel_rows > 1:
+                final_rows = min(10, max(1, len(buffer.complete_state.completions) if buffer.complete_state else 0))
+                if final_rows != self._completion_panel_rows:
+                    self._invalidate_app()
         elif buffer.complete_state is None:
             self._refresh_completion(buffer)
 
@@ -1293,6 +1357,7 @@ class PromptToolkitInput(InputProviderABC):
             self._completion_task = None
         if self._current_completion_context() is None:
             self._last_completion_panel_completions = ()
+            self._completion_panel_rows = 0
             self._completion_panel_snapshot_cache = None
 
     def _mark_queued_edit_active(self, _text: str) -> None:
@@ -1475,6 +1540,12 @@ class PromptToolkitInput(InputProviderABC):
             line = ""
             queued_edit = False
             try:
+                await wait_for_terminal_output(self._session.app.output)
+                if self._external_input_pause_count > 0 or not self._external_input_resume_event.is_set():
+                    prompt_paused = True
+                    continue
+                if self._exit_requested:
+                    return
                 self._prompt_active = True
                 # Take both so neither can linger into a later prompt; the
                 # user's own restored text wins over an interrupt prefill.

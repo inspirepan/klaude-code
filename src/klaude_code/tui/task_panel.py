@@ -93,7 +93,9 @@ class TaskPanel:
     async def _refresh_browser(self, browser: TaskBrowser) -> None:
         from prompt_toolkit.application import get_app
 
+        previous_list: list[tuple[str, str, str | None, str, str]] | None = None
         while True:
+            previous_preview = (browser.preview_id, browser.preview, browser.notice)
             try:
                 response = await self.client.manage_tasks(TaskRequest(action="list"))
                 attention = self.attention()
@@ -110,7 +112,13 @@ class TaskPanel:
                         -task.started_at,
                     ),
                 )
-                browser.update(tasks, attention)
+                list_view = [
+                    (task.ref.kind, task.ref.task_id, task.ref.session_id, task.status, task_label(task))
+                    for task in tasks
+                ]
+                if list_view != previous_list or attention != browser.attention:
+                    browser.update(tasks, attention)
+                    previous_list = list_view
                 browser.notice = ""
                 task_id = browser.selected_id
                 if task_id:
@@ -136,7 +144,8 @@ class TaskPanel:
                         )
             except Exception:
                 browser.notice = "Refresh failed; showing last snapshot · esc to quit"
-            get_app().invalidate()
+            if previous_preview != (browser.preview_id, browser.preview, browser.notice):
+                get_app().invalidate()
             for _ in range(10):
                 await asyncio.sleep(0.1)
                 if browser.selected_id != browser.preview_id:
