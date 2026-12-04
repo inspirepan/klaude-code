@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
@@ -81,22 +82,18 @@ def test_update_terminal_title_prefers_session_title(monkeypatch: pytest.MonkeyP
         session_title="生成的标题",
     )
 
-    assert captured == ["✔ 生成的标题 · project"]
+    assert captured == ["✔ 生成的标题 | project"]
 
 
-def test_update_terminal_title_falls_back_to_default_title(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_update_terminal_title_falls_back_to_current_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured: list[str] = []
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(terminal_title, "set_terminal_title", captured.append)
 
-    terminal_title.update_terminal_title(
-        model_name="gpt-5@openai",
-        prefix="✔",
-        work_dir="/tmp/project",
-        session_title=None,
-    )
+    terminal_title.update_terminal_title(session_title=None)
 
-    assert captured == ["✔ klaude · project"]
+    assert captured == [tmp_path.name]
 
 
 def test_confirmed_native_status_removes_prefix_and_stops_animation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,7 +106,7 @@ def test_confirmed_native_status_removes_prefix_and_stops_animation(monkeypatch:
         assert terminal_title.is_title_blinking()
         terminal_title.set_native_status_supported(True)
         try:
-            assert captured[-1] == "Session name · project"
+            assert captured[-1] == "Session name | project"
             assert not terminal_title.is_title_blinking()
             terminal_title.start_terminal_title_blink("model", "Session name")
             assert not terminal_title.is_title_blinking()
@@ -118,13 +115,13 @@ def test_confirmed_native_status_removes_prefix_and_stops_animation(monkeypatch:
             terminal_title.set_terminal_title_override("❓")
             terminal_title.clear_terminal_title_override()
             assert captured == before_question
-            assert captured[-1] == "New session name · project"
+            assert captured[-1] == "New session name | project"
             terminal_title.update_terminal_title(prefix="error", work_dir="/tmp/project", session_title="Session name")
-            assert captured[-1] == "Session name · project"
+            assert captured[-1] == "Session name | project"
         finally:
             terminal_title.set_native_status_supported(False)
         terminal_title.update_terminal_title(prefix="done", work_dir="/tmp/project", session_title="Session name")
-        assert captured[-1] == "done Session name · project"
+        assert captured[-1] == "done Session name | project"
 
     asyncio.run(_test())
 
@@ -208,11 +205,11 @@ def test_locator_survives_title_updates_and_restores_current_title(
             assert {title.index("HERE") for title in writes[start:] if "HERE" in title} == {2}
             assert terminal_title._locate_task is None
             if running and not finish:
-                assert writes[-1].endswith("New title · project")
+                assert writes[-1].endswith("New title | project")
                 assert writes[-1].split()[0] in terminal_title._BLINK_PREFIXES
                 assert terminal_title.is_title_blinking()
             else:
-                assert writes[-1] == ("New title · project" if native else "done New title · project")
+                assert writes[-1] == ("New title | project" if native else "done New title | project")
         finally:
             terminal_title.clear_terminal_title_locator()
             terminal_title.stop_terminal_title_blink()
