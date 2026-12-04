@@ -109,6 +109,7 @@ from klaude_code.tui.components.rich.theme import ThemeKey
 from klaude_code.tui.components.tools import get_agent_active_form, get_tool_active_form, is_sub_agent_tool
 from klaude_code.tui.components.tools._manage_shell import extract_shell_task_ui_extra
 from klaude_code.tui.components.tools._presentation import parse_tool_arguments
+from klaude_code.tui.layout import STATUS_TASK_FOOTER_MARK
 from klaude_code.tui.status_runtime import current_elapsed_text
 from klaude_code.tui.transcript_detail import Detail, TranscriptDetail, is_visible
 
@@ -1420,8 +1421,8 @@ class DisplayStateMachine:
         )
         if not parts:
             return None
-        # The mark sits where sub-agent rows put theirs, so all row text shares column 4.
-        return f" ◈  {' · '.join(parts)}  /tasks"
+        # Top-level footer on the L0 grid: mark at column 0, text at column 2.
+        return f"{STATUS_TASK_FOOTER_MARK} {' · '.join(parts)}  /tasks"
 
     def _main_status_fallback(self) -> str | None:
         if self._main_task_active():

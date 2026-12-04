@@ -12,8 +12,10 @@ from prompt_toolkit.layout.controls import UIContent
 from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsMenu
 from prompt_toolkit.utils import get_cwidth
 
+from klaude_code.tui.layout import GUTTER_WIDTH, L0_CONTENT_PAD
+
 COMPLETION_TRUNCATION_SYMBOL = "…"
-_MENU_PREFIX_WIDTH = 2
+_MENU_PREFIX_WIDTH = GUTTER_WIDTH
 _PRINTABLE_ASCII_RUNS = re.compile(r"[ -~]+|[^ -~]+")
 
 
@@ -169,7 +171,7 @@ def build_completion_panel_fragments(
     if max_height <= 0:
         return []
     if not completions:
-        return [("class:meta", "  no match")]
+        return [("class:meta", f"{L0_CONTENT_PAD}no match")]
 
     selected = selected_index or 0
     selected = max(0, min(selected, len(completions) - 1))
@@ -199,7 +201,7 @@ def build_completion_panel_fragments(
         if not is_current:
             item_style = "class:completion-menu.completion " + completion.style
             meta_style = "class:completion-menu.meta.completion"
-            prefix = "  "
+            prefix = L0_CONTENT_PAD
 
         text, text_width = _trim_formatted_text_with_ellipsis(completion.display, display_width - _MENU_PREFIX_WIDTH)
         if is_current:
@@ -218,7 +220,7 @@ def build_completion_panel_fragments(
 class _KlaudeCompletionsMenuControl(pt_menus.CompletionsMenuControl):
     """CompletionsMenuControl with stable 2-char left prefix."""
 
-    _PREFIX_WIDTH = 2
+    _PREFIX_WIDTH = GUTTER_WIDTH
 
     def _get_menu_width(self, max_width: int, complete_state: pt_menus.CompletionState) -> int:  # pyright: ignore[reportPrivateImportUsage]
         """Return the width of the main column."""

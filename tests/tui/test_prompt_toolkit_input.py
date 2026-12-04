@@ -258,7 +258,7 @@ def test_running_placeholder_prompts_for_steering() -> None:
 
     placeholder = prompt_input._build_placeholder()
 
-    assert placeholder == [("class:placeholder", "   Steer the main agent")]
+    assert placeholder == [("class:placeholder", "Steer the main agent")]
 
 
 async def _wait_until(predicate: Callable[[], bool]) -> None:
@@ -678,7 +678,7 @@ def test_status_lines_render_above_prompt() -> None:
     assert bar._visible_status_lines() == (_status("Loading..."),)
     assert bar._running_separator_label == "1m51s · esc to interrupt"
     assert bar._get_status_fragments() == [
-        ("class:meta", "·   "),
+        ("class:meta", "⠋ "),
         ("class:meta", "Loading..."),
     ]
     assert bar.metadata_footer_lines == ("in 10",)
@@ -694,7 +694,7 @@ def test_startup_loading_survives_agent_status_clear_without_marking_agent_runni
         assert prompt_input._is_agent_running() is False
         assert prompt_input._build_placeholder() == []
         assert bar._get_status_fragments() == [
-            ("class:meta", "·   "),
+            ("class:meta", "⠋ "),
             ("class:meta", "Preparing session…"),
         ]
 
@@ -702,7 +702,7 @@ def test_startup_loading_survives_agent_status_clear_without_marking_agent_runni
         prompt_input.set_status_lines(())
 
         assert bar._get_status_fragments() == [
-            ("class:meta", "·   "),
+            ("class:meta", "⠋ "),
             ("class:meta", "Preparing session…"),
         ]
 
@@ -799,7 +799,7 @@ def test_status_reserved_height_shrinks_with_remaining_status_rows() -> None:
 
     assert bar._status_window_height() == 1
     assert bar._get_status_fragments() == [
-        ("class:meta", "·   "),
+        ("class:meta", "⠋ "),
         ("class:meta", "Loading…"),
     ]
 
@@ -1716,7 +1716,7 @@ def test_sub_agent_status_line_does_not_add_global_spinner() -> None:
     bottom_bar.set_status_lines(
         (
             PromptStatusLine(
-                "··· Finder · Thinking… · 2s",
+                "  ⠋ Finder · Thinking… · 2s",
                 fragments=(("fg:#55aaff bold", "Finder"), ("class:meta", " · Thinking… · 2s")),
                 show_spinner=False,
                 inline_spinner_style="fg:#55aaff bold",
@@ -1728,7 +1728,7 @@ def test_sub_agent_status_line_does_not_add_global_spinner() -> None:
     assert bottom_bar._get_status_fragments() == []
     fragments = bottom_bar._get_status_tail_fragments()
     assert fragments == [
-        ("fg:#55aaff bold", "·   "),
+        ("fg:#55aaff bold", "  ⠋ "),
         ("fg:#55aaff bold", "Finder"),
         ("class:meta", " · Thinking… · 2s"),
     ]
@@ -1862,10 +1862,10 @@ def test_status_spinner_prefixes_each_status_line_but_not_metadata() -> None:
 
     bar = prompt_input._bottom_bar
     assert bar._get_status_fragments() == [
-        ("class:meta", "··  "),
+        ("class:meta", "⠙ "),
         ("class:meta", "Finding: session"),
         ("", "\n"),
-        ("class:meta", "··  "),
+        ("class:meta", "⠙ "),
         ("class:meta", "Thinking…"),
     ]
     assert bar.metadata_footer_lines == (
@@ -1887,7 +1887,7 @@ def test_status_spinner_does_not_prefix_wrapped_token_metadata() -> None:
     )
 
     assert prompt_input._bottom_bar._get_status_fragments() == [
-        ("class:meta", "  · "),
+        ("class:meta", "⣠ "),
         ("class:meta", "Loading…"),
     ]
     assert prompt_input._bottom_bar.metadata_footer_lines == (
@@ -1902,7 +1902,7 @@ def test_status_metadata_kind_controls_spinner_prefix() -> None:
     prompt_input.set_status_lines((_status("Loading…"), _metadata("not token-shaped metadata")))
 
     assert prompt_input._bottom_bar._get_status_fragments() == [
-        ("class:meta", "··· "),
+        ("class:meta", "⠸ "),
         ("class:meta", "Loading…"),
     ]
     assert prompt_input._bottom_bar.metadata_footer_lines == ("not token-shaped metadata",)
@@ -1919,12 +1919,12 @@ def test_pending_messages_render_above_prompt() -> None:
     # no trailing blank between the queue and the input rule.
     assert bar.reserved_layout_rows() == 6
     assert bar._get_pending_message_fragments() == [
-        ("class:meta", "Steering (2 pending) · next safe step · ↑ to recall queued messages"),
+        ("class:meta", "  Steering (2 pending) · next safe step · ↑ to recall queued messages"),
         ("", "\n"),
-        ("class:meta", "  1. "),
+        ("class:meta", "    1. "),
         ("class:user.input", "first queued"),
         ("", "\n"),
-        ("class:meta", "  2. "),
+        ("class:meta", "    2. "),
         ("class:user.input", "second queued"),
     ]
 
@@ -1966,7 +1966,7 @@ def test_queue_places_task_end_divider_between_steering_and_follow_up() -> None:
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
 
     assert "Queued 2 · 1 steering · 1 follow-up" in rendered
-    assert rendered.index("  1. ") < rendered.index("── task end ──") < rendered.index("  2. ")
+    assert rendered.index("    1. ") < rendered.index("    ── task end ──") < rendered.index("    2. ")
     assert rendered.index("first steer msg") < rendered.index("second follow msg")
 
 
@@ -1976,7 +1976,7 @@ def test_pending_message_preview_truncates_to_one_row() -> None:
 
     fragments = bar._get_pending_message_fragments()
 
-    prefix = "  1. "
+    prefix = "    1. "
     assert fragments[2] == ("class:meta", prefix)
     preview = fragments[3][1]
     assert preview.endswith("…")
@@ -1986,7 +1986,7 @@ def test_pending_message_preview_truncates_to_one_row() -> None:
 def test_narrow_queue_header_keeps_hidden_count(monkeypatch: pytest.MonkeyPatch) -> None:
     import klaude_code.tui.input.prompt_status_bar as module
 
-    monkeypatch.setattr(module, "_available_columns", lambda: 45)
+    monkeypatch.setattr(module, "_available_columns", lambda: 47)
     bar = PromptBottomBar(invalidate=lambda: None, available_rows=lambda: 4)
     bar.set_pending_messages(("first", "second"))
     bar.set_pending_follow_ups(("third",))

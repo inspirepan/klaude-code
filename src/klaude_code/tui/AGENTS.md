@@ -1,5 +1,23 @@
 # TUI Rendering Notes
 
+## Indentation & Left-Gutter Grid
+
+Shared constants live in `tui/layout.py` and govern every transcript and prompt
+surface on a 2-column step grid:
+
+- **L0 (`Col 0` mark, `Col 2` content)**: top-level conversation backbone
+  (welcome `▌`, user `❯`, assistant `●`, expanded thinking `∵`, compact
+  thinking preview, compact sub-agent `▌` cards, fatal error `✘`, interrupt `●`,
+  recap `※`, time marker `⏱`, main Braille spinner / waiting `↳`, task footer
+  `◈`, queue header, prompt input/placeholder/continuation, completion menu `→`,
+  bottom footer).
+- **L1 (`Col 2` mark, `Col 4` content)**: secondary execution rows (tool calls
+  and callbacks, developer `+` attachments, retry errors, status-bar sub-agent
+  `  ⠋ `/`  ● ` rows, block-level tool results, queue items and divider).
+- **L2 (`Col 4` mark, `Col 6` / `Col 12` content)**: status-bar sub-agent tool
+  continuations (`    ↳ ` at Col 4) and aligned tool arguments/textual outputs
+  (`TOOL_SUBJECT_INDENT = 12`).
+
 ## Keyboard Hints
 
 - Use lowercase key names in user-visible hints: `enter`, `tab`, `esc`, `ctrl-c`, `pgup/pgdn`.
@@ -137,7 +155,7 @@ also preserve sub-agent coloring/truncation semantics and metadata formatting.
   children run; hidden only while a blocking Agent call is pending), then the
   live tail (thinking preview / bash output), then compact child groups (type,
   description, model, tool count, up to the latest tool rows; attention first,
-  under the height budget), then one ` ◈  N agents · N shells … /tasks …` footer
+  under the height budget), then one `◈ N agents · N shells … /tasks …` footer
   (`MainTaskStatus`). Its category, execution, attention and active owned-task
   counts come from `SessionStatusEvent` / `session_info.status`, not local task
   boundaries. Show only attention labels and active background task counts with

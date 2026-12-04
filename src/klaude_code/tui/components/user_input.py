@@ -114,7 +114,7 @@ def render_user_input(content: str) -> RenderableType:
         return Text("", style=ThemeKey.USER_INPUT)
 
     return TreeQuote(
-        Padding(Group(*renderables), (0, 1), style=ThemeKey.USER_INPUT),
+        Padding(Group(*renderables), (0, 1, 0, 0), style=ThemeKey.USER_INPUT),
         prefix_first=USER_MESSAGE_MARK,
         prefix_middle=" " * len(USER_MESSAGE_MARK),
         prefix_last=" " * len(USER_MESSAGE_MARK),

@@ -28,9 +28,16 @@ from pydantic import BaseModel
 from klaude_code.const import STATUS_WAITING_TEXT
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.input.pt_theme import CLASS_META, CLASS_TOOL_RESULT, CLASS_USER_INPUT
+from klaude_code.tui.layout import (
+    L0_CONTENT_PAD,
+    L1_CONTENT_PAD,
+    L1_MARK_PAD,
+    STATUS_SPINNER_FRAMES,
+    STATUS_WAITING_PREFIX,
+)
 from klaude_code.tui.terminal.tty_state import stdout_writable
 
-_STATUS_SPINNER_FRAMES = ("·  ", "·· ", "···", " ··", "  ·", "   ")
+_STATUS_SPINNER_FRAMES = STATUS_SPINNER_FRAMES
 _STATUS_SPINNER_INTERVAL_SECONDS = 0.12
 _STARTUP_LOADING_TEXT = "Preparing session…"
 _QUEUE_DIVIDER = "── task end ──"
@@ -412,9 +419,9 @@ class PromptBottomBar:
             if index:
                 fragments.append(("", "\n"))
             if line.waiting:
-                fragments.append((CLASS_META, " ↳  "))
+                fragments.append((CLASS_META, STATUS_WAITING_PREFIX))
             elif line.inline_spinner_style is not None:
-                fragments.append((line.inline_spinner_style, f"{spinner} "))
+                fragments.append((line.inline_spinner_style, f"{L1_MARK_PAD}{spinner} "))
             elif line.show_spinner:
                 fragments.append((CLASS_META, f"{spinner} "))
             if line.fragments:
@@ -432,7 +439,7 @@ class PromptBottomBar:
         visible_steering, visible_follow_ups, divider = self._visible_queue(max(0, layout.queue - 1))
         visible_count = visible_steering + visible_follow_ups
         fragments: StyleAndTextTuples = [
-            (CLASS_META, _truncate_line(self._pending_header(count - visible_count), columns))
+            (CLASS_META, _truncate_line(f"{L0_CONTENT_PAD}{self._pending_header(count - visible_count)}", columns))
         ]
         index = 0
         for message in self._pending_messages[:visible_steering]:
@@ -440,7 +447,7 @@ class PromptBottomBar:
             fragments.extend(self._pending_entry_fragments(index, message, columns))
         if divider:
             fragments.append(("", "\n"))
-            fragments.append((CLASS_META, _truncate_line(f"  {_QUEUE_DIVIDER}", columns)))
+            fragments.append((CLASS_META, _truncate_line(f"{L1_CONTENT_PAD}{_QUEUE_DIVIDER}", columns)))
         for message in self._pending_follow_ups[:visible_follow_ups]:
             index += 1
             fragments.extend(self._pending_entry_fragments(index, message, columns))
@@ -465,7 +472,7 @@ class PromptBottomBar:
         return f"{header} · {recall_key} to recall queued messages"
 
     def _pending_entry_fragments(self, index: int, message: str, columns: int) -> StyleAndTextTuples:
-        prefix = f"  {index}. "
+        prefix = f"{L1_CONTENT_PAD}{index}. "
         preview = " ".join(message.split())
         available = max(1, columns - get_cwidth(prefix))
         return [

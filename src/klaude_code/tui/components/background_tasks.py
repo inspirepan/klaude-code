@@ -556,7 +556,7 @@ def render_agent_launch(
     identity = Style(color=color.color) if color is not None else None
     row = Text(no_wrap=True, overflow="ellipsis")
     if multiple:
-        row.append(" " * (TOOL_GROUP_INDENT + 2))
+        row.append(" " * TOOL_RESULT_INDENT)
         row.append("↳ ", style=identity if identity is not None else ThemeKey.TOOL_RESULT_TREE_PREFIX)
     row.append(agent_type, style=identity + Style(bold=True) if identity is not None else ThemeKey.TOOL_NAME)
     if description := one_line(args.get("description", "")):

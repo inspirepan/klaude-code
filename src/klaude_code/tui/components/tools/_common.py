@@ -15,6 +15,7 @@ from klaude_code.protocol.sub_agent import is_sub_agent_tool as _is_sub_agent_to
 from klaude_code.tui.components.common import create_grid, shorten_path, truncate_middle, truncate_middle_lines
 from klaude_code.tui.components.rich.quote import TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
+from klaude_code.tui.layout import GUTTER_WIDTH, L1_CONTENT_INDENT, L1_MARK_INDENT
 from klaude_code.tui.transcript_detail import Detail
 
 # Tool markers (Unicode symbols for UI display)
@@ -39,17 +40,17 @@ SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES = 6
 
 # The tool block sits one level below the assistant narration: the assistant's
 # bullet occupies column 0 and its prose column 2, so tool marks start at column 2.
-TOOL_GROUP_INDENT = 2
+TOOL_GROUP_INDENT = L1_MARK_INDENT
 # Pads short tool names ("Bash", "Read") so the subject column lines up across rows.
 # Longer names ("Update To-Dos") simply push their own subject right.
 TOOL_NAME_COLUMN_WIDTH = 6
 # Column where a tool's subject (command, path, query) starts: group indent, the
 # "$ " mark, the name column, and the grid's cell padding. Textual tool output
 # lines up here too, directly under the arguments it came from.
-TOOL_SUBJECT_INDENT = TOOL_GROUP_INDENT + 2 + TOOL_NAME_COLUMN_WIDTH + 2
+TOOL_SUBJECT_INDENT = TOOL_GROUP_INDENT + GUTTER_WIDTH + TOOL_NAME_COLUMN_WIDTH + 2
 # Block-level results (panels) stay shallower: their border already sets them
 # apart, and a deep indent would just eat width.
-TOOL_RESULT_INDENT = TOOL_GROUP_INDENT + 2
+TOOL_RESULT_INDENT = L1_CONTENT_INDENT
 BASH_OUTPUT_LEFT_PADDING = TOOL_SUBJECT_INDENT
 # Below this, the indent gives way rather than squeezing content to nothing.
 MIN_INDENTED_CONTENT_WIDTH = 8

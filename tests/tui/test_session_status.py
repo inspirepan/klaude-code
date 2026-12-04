@@ -87,7 +87,7 @@ def test_live_status_survives_history_and_transcript_rebuilds(monkeypatch: pytes
             for control in (events.RefreshDisplayEvent, events.ToggleTranscriptDetailEvent):
                 await emit(control(session_id="main"))
                 footer = updates[-1][-1]
-                assert footer.text == " ◈  Needs input · 3 agents running · 2 background shells running  /tasks"
+                assert footer.text == "◈ Needs input · 3 agents running · 2 background shells running  /tasks"
                 assert not footer.show_spinner
             assert not any(isinstance(item, events.SessionStatusEvent) for item in display._tape.snapshot())
             await emit(events.SessionStatusEvent(session_id="main", status=SessionStatus()))

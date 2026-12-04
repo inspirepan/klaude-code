@@ -573,7 +573,7 @@ def test_status_bar_keeps_main_row_above_live_tail_and_children_below(monkeypatc
             for frame in range(6):
                 bar._status_spinner_frame = frame
                 main_text = "".join(fragment[1] for fragment in bar._get_status_fragments())
-                assert main_text == f" ↳  {texts[0]}"
+                assert main_text == f"↳ {texts[0]}"
                 child_frames.add("".join(fragment[1] for fragment in bar._get_status_tail_fragments()))
             assert len(child_frames) == 6
         finally:
@@ -581,7 +581,7 @@ def test_status_bar_keeps_main_row_above_live_tail_and_children_below(monkeypatc
         assert "Waiting for Find the panel" in texts[0]
         assert "Finder Find the panel · 1 tool" in texts[1]
         assert any("Reading" in text and "src/app.py" in text for text in texts)
-        assert texts[-1] == " ◈  1 agent running  /tasks"
+        assert texts[-1] == "◈ 1 agent running  /tasks"
         # The live tail (thinking preview) renders between the main row and the child rows.
         assert head == texts[:1]
         assert tail == texts[1:]

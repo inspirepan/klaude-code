@@ -82,6 +82,7 @@ from klaude_code.tui.input.pt_theme import (
     get_base_style,
 )
 from klaude_code.tui.input.resize_watcher import ResizeWatcher
+from klaude_code.tui.layout import L0_CONTENT_INDENT, L0_CONTENT_PAD
 from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
 from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, build_model_select_items
@@ -619,7 +620,7 @@ class PromptToolkitInput(InputProviderABC):
             reserve_space_for_menu=0,
             erase_when_done=True,
             mouse_support=False,
-            prompt_continuation="  ",
+            prompt_continuation=L0_CONTENT_PAD,
             placeholder=self._build_placeholder,
             rprompt=self._get_rprompt_message,
             # Force 24-bit color so hex styles render exactly as specified
@@ -646,7 +647,7 @@ class PromptToolkitInput(InputProviderABC):
         When a prompt suggestion is pending, show it with an accept hint.
         """
         if self._is_agent_running():
-            text = "   Steer the main agent"
+            text = "Steer the main agent"
             return FormattedText([("class:placeholder", text)])
 
         if self._prompt_suggestion:
@@ -970,7 +971,7 @@ class PromptToolkitInput(InputProviderABC):
     def _get_input_footer_fragments(self) -> StyleAndTextTuples:
         if self._is_picker_open():
             return []
-        fragments = self._build_prompt_context_fragments(prefix="  ")
+        fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
         status_hint = self._bottom_bar.running_separator_label
         if status_hint:
             mode_hint = "tab to steer the agent" if self._is_btw_mode_active() else "tab to ask /btw"
@@ -987,11 +988,11 @@ class PromptToolkitInput(InputProviderABC):
         elif not self._is_btw_mode_active():
             submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
             fragments.append((CLASS_META, f" · {submit_hint}"))
-        columns = max(1, get_app().output.get_size().columns - 2)
+        columns = max(1, get_app().output.get_size().columns - L0_CONTENT_INDENT)
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")
-            fragments.extend([("", "\n"), (CLASS_METADATA_FOOTER, f"  {metadata.plain}")])
+            fragments.extend([("", "\n"), (CLASS_METADATA_FOOTER, f"{L0_CONTENT_PAD}{metadata.plain}")])
         return fragments
 
     def _get_input_footer_height(self) -> int:
@@ -1273,7 +1274,7 @@ class PromptToolkitInput(InputProviderABC):
         if not text:
             text = to_plain_text(self._build_placeholder())
 
-        prompt_width = max(get_cwidth(self._prompt_text), get_cwidth("  "))
+        prompt_width = max(get_cwidth(self._prompt_text), get_cwidth(L0_CONTENT_PAD))
         available = max(1, columns - prompt_width)
         rows = 0
         for line in text.split("\n"):

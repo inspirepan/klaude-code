@@ -131,6 +131,13 @@ from klaude_code.tui.components.tools._manage_shell import ManageShellRow, rende
 from klaude_code.tui.components.tools._presentation import parse_tool_arguments
 from klaude_code.tui.input.flicker_safe_stdout import FlickerSafeStdoutProxy, write_scrollback_bulk
 from klaude_code.tui.input.pt_theme import CLASS_THINKING, CLASS_TOOL_RESULT
+from klaude_code.tui.layout import (
+    L0_CONTENT_INDENT,
+    L2_MARK_PAD,
+    STATUS_SUB_AGENT_ANIMATED_PLACEHOLDER,
+    STATUS_SUB_AGENT_PREFIX_WIDTH,
+    STATUS_SUB_AGENT_STATIC_PREFIX,
+)
 from klaude_code.tui.status_runtime import clear_task_start, set_task_start
 from klaude_code.tui.terminal import tty_state
 from klaude_code.tui.terminal.image import print_kitty_image
@@ -167,7 +174,7 @@ BASH_LIVE_TAIL_MIN_INTERVAL_S = 1 / 30
 THINKING_LIVE_TAIL_MAX_LINES = 3
 THINKING_LIVE_TAIL_BUFFER_CHARS = 1200
 THINKING_LIVE_TAIL_MIN_INTERVAL_S = 1 / 20
-THINKING_LIVE_TAIL_LEFT_PADDING = 3
+THINKING_LIVE_TAIL_LEFT_PADDING = L0_CONTENT_INDENT
 
 # Spinner updates are emitted per streamed LLM delta; rebuilding the Rich
 # status snapshot for each one costs far more than the visible change (the
@@ -942,7 +949,7 @@ class TUICommandRenderer:
                     show_spinner = False
                     if spec.sub_agent_animated and fragments:
                         inline_spinner_style = fragments[0][0]
-                        fragments = self._strip_prompt_fragment_prefix(fragments, 4)
+                        fragments = self._strip_prompt_fragment_prefix(fragments, STATUS_SUB_AGENT_PREFIX_WIDTH)
             result.append(
                 PromptStatusLine(
                     line,
@@ -1081,11 +1088,11 @@ class TUICommandRenderer:
                     if line.continuation_leading
                     else c_sub_agent.COMPACT_CONTINUATION_INDENT
                 )
-                prefix_text = f"      {marker}"
+                prefix_text = f"{L2_MARK_PAD}{marker}"
             elif line.sub_agent_animated:
-                prefix_text = "··· "
+                prefix_text = STATUS_SUB_AGENT_ANIMATED_PLACEHOLDER
             else:
-                prefix_text = " ●  "
+                prefix_text = STATUS_SUB_AGENT_STATIC_PREFIX
             prefix = Text(prefix_text, style=fg_only)
             rendered = Text.assemble(prefix, content)
             if not line.sub_agent_continuation:
@@ -1732,7 +1739,7 @@ class TUICommandRenderer:
         return False
 
     def display_time_marker(self, label: str) -> None:
-        self.print(Text(f" ⏱ {label} ", style=ThemeKey.TIME_MARKER))
+        self.print(Text(f"⏱ {label}", style=ThemeKey.TIME_MARKER))
         self.print()
 
     def display_task_start(self, event: events.TaskStartEvent) -> None:

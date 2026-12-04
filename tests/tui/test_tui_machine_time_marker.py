@@ -92,7 +92,7 @@ def test_renderer_outputs_clock_label_followed_by_blank_line() -> None:
     renderer = TUICommandRenderer()
     with renderer.bulk_render_capture() as buf:
         renderer.display_time_marker("19:10")
-    assert " ⏱ 19:10 \n\n" in buf.getvalue()
+    assert "⏱ 19:10\n\n" in buf.getvalue()
     style = renderer.console.get_style(ThemeKey.TIME_MARKER)
     assert style.color == Color.parse(DARK_PALETTE.magenta)
     assert style.reverse is True

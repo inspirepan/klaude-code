@@ -301,7 +301,7 @@ def test_background_rows_and_counts_survive_root_end_toggle_refresh_and_authorit
                 assert any("inspect shared tasks" in line.text for line in rows)
                 footer = rows[-1].text
                 state = "Paused · " if finish == "interrupt" else ""
-                assert footer == f" ◈  {state}1 agent running · 1 background shell running  /tasks"
+                assert footer == f"◈ {state}1 agent running · 1 background shell running  /tasks"
                 if finish == "finish":
                     assert rows[0].text == "Waiting for agents"
                 assert (
@@ -960,7 +960,7 @@ def test_attention_priority_bounded_rows_and_finished_access_survive_replay(
             assert "Investigate component 7" in before[0] and "Needs input" in before[0]
             assert sum("Investigate component" in line for line in before) == 8
             assert not any("unread" in line.lower() or "Completed failure" in line for line in before)
-            assert before[-1] == " ◈  Needs input · Paused · 8 agents running  /tasks"
+            assert before[-1] == "◈ Needs input · Paused · 8 agents running  /tasks"
             for control in (
                 events.RefreshDisplayEvent,
                 events.ToggleTranscriptDetailEvent,
