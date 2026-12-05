@@ -26,6 +26,7 @@ from prompt_toolkit.keys import Keys
 from klaude_code.tui.input.completers import AT_TOKEN_PATTERN, _is_at_effective_line_start, _SearchableCompletion
 from klaude_code.tui.input.drag_drop import convert_dropped_text
 from klaude_code.tui.input.images import IMAGE_MARKER_RE
+from klaude_code.tui.input.input_highlighter import snap_out_of_folded_marker
 from klaude_code.tui.input.paste import PASTE_MARKER_RE, store_paste
 from klaude_code.tui.terminal import clipboard
 from klaude_code.tui.workspace import active_work_dir
@@ -81,7 +82,7 @@ def create_key_bindings(
     set_follow_up_submission: Callable[[bool], None] | None = None,
     show_toast: Callable[[str], None] | None = None,
     confirm_idle_exit: Callable[[KeyPressEvent], None] | None = None,
-    confirm_idle_rewind: Callable[[], None] | None = None,
+    confirm_idle_rewind: Callable[[bool], None] | None = None,
     completion_panel_visible: Callable[[], bool] | None = None,
 ) -> KeyBindings:
     """Create REPL key bindings with injected dependencies.
@@ -365,6 +366,14 @@ def create_key_bindings(
                     target_source_col = display_to_source_fn(chosen_display_col)
 
             doc = buf.document  # type: ignore[reportUnknownMemberType]
+            if 0 <= target_row < len(doc.lines):
+                current_col = doc.cursor_position_col if doc.cursor_position_row == target_row else -1
+                target_source_col = snap_out_of_folded_marker(
+                    doc.lines[target_row],
+                    current_col,
+                    target_source_col,
+                    delta_visible_y=delta_visible_y,
+                )
             new_index = doc.translate_row_col_to_index(target_row, target_source_col)  # type: ignore[reportUnknownMemberType]
             buf.cursor_position = new_index  # type: ignore[reportUnknownMemberType]
             event.app.invalidate()  # type: ignore[reportUnknownMemberType]
@@ -411,6 +420,18 @@ def create_key_bindings(
             cursor = len(inserted) - int(completion.text.endswith('/"'))
             buf.complete_state = None
             buf.set_document(Document(inserted + after, cursor_position=cursor))
+        elif completion.text.startswith("/") and state is not None:
+            doc = state.original_document
+            before, after = doc.text_before_cursor, doc.text_after_cursor
+            # Replace the remainder of the current command/skill token after the caret.
+            suffix_match = re.match(r"[^\s/]+", after)
+            if suffix_match:
+                after = after[suffix_match.end() :]
+            inserted = before[: len(before) + completion.start_position] + completion.text
+            if inserted.endswith(" ") and after.startswith(" "):
+                after = after[1:]
+            buf.complete_state = None
+            buf.set_document(Document(inserted + after, cursor_position=len(inserted)))
         else:
             buf.apply_completion(completion)
         return True
@@ -599,7 +620,7 @@ def create_key_bindings(
             if _accept_current_completion(buf):
                 if not submit_completion:
                     return
-                buf.text = buf.text.rstrip()
+                buf.text = buf.text.strip()
 
         # Convert any remaining file:// drops that bypassed bracketed paste.
         # Paste markers are NOT expanded here -- iter_inputs() handles expansion
@@ -871,13 +892,31 @@ def create_key_bindings(
             request_interrupt()
 
     if confirm_idle_rewind is not None:
-
-        @kb.add(
-            "escape",
-            filter=enabled & no_completion_panel & ~is_searching & has_no_text & ~agent_running & ~can_interrupt,
+        idle_rewind_filter = (
+            enabled & no_completion_panel & ~is_searching & has_no_text & ~agent_running & ~can_interrupt
         )
-        def _rewind(_event: KeyPressEvent) -> None:
-            confirm_idle_rewind()
+
+        @kb.add("escape", filter=idle_rewind_filter)
+        def _rewind(event: KeyPressEvent) -> None:
+            # Never treat the Escape prefix of an Alt+<key> burst as a standalone Escape.
+            if any(kp.key != Keys.Escape for kp in event.key_processor.input_queue):
+                return
+            confirm_idle_rewind(False)
+
+        @kb.add("escape", "escape", filter=idle_rewind_filter)
+        def _rewind_double(_event: KeyPressEvent) -> None:
+            # Rapid double-Esc within timeoutlen triggers /rewind directly instead of
+            # being swallowed by the ("escape", Keys.Any) Alt-chord guard.
+            confirm_idle_rewind(True)
+
+        # Consume unbound Alt+<key> chords while idle and empty so their leading Escape
+        # cannot confirm a pending double-Esc rewind. Explicit bindings (Alt+Enter,
+        # Alt+Up, Alt+Down, Shift+Enter CSI sequences, and rapid Esc+Esc) are more
+        # specific and continue to win.
+        def _ignore_alt_chord(_event: KeyPressEvent) -> None:
+            return
+
+        kb.add("escape", Keys.Any, filter=idle_rewind_filter)(_ignore_alt_chord)
 
     if open_external_editor is not None:
 

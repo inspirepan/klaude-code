@@ -245,6 +245,13 @@ def _add_ranked_path(ranked: list[_RankedPath], path: str, query: str, *, limit:
     return True
 
 
+def _is_existing_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def create_repl_completer(
     command_info_provider: Callable[[], list[CommandInfo]] | None = None,
 ) -> Completer:
@@ -575,7 +582,7 @@ class _AtFilesCompleter(Completer):
 
         if search_frag.strip() == "":
             suggestions = self._suggest_for_empty_fragment(cwd)
-        elif search_frag.endswith("/") and (cwd / search_frag).is_dir():
+        elif search_frag.endswith("/") and _is_existing_dir(cwd / search_frag):
             suggestions = [search_frag + child for child in self._suggest_for_empty_fragment(cwd / search_frag)]
         else:
             suggestions = self._complete_paths(cwd, search_frag)
@@ -711,7 +718,7 @@ class _AtFilesCompleter(Completer):
         if directory_hint and not any(part in excluded for part in Path(directory_hint).parts):
             # Visit an existing directory prefix before spending the root scan budget.
             hinted_path = cwd / directory_hint
-            if hinted_path.is_dir():
+            if _is_existing_dir(hinted_path):
                 pending.append((directory_hint, str(hinted_path)))
         visited: set[str] = set()
         deadline = time.monotonic() + self._filesystem_scan_timeout_sec

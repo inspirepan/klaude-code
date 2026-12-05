@@ -1118,11 +1118,20 @@ class SelectOverlay[T]:
             except StopIteration:
                 self._pointed_at = 0
 
-    def open(self) -> None:
+    def _min_required_rows(self) -> int:
+        chrome_rows = 3 + (1 if self._use_search_filter else 0)
+        min_host_rows = 1 if self._get_reserved_rows is not None else 0
+        return chrome_rows + 1 + min_host_rows
+
+    def open(self) -> bool:
         if self._is_open:
-            return
-        self._is_open = True
+            return True
         app = get_app()
+        with contextlib.suppress(Exception):
+            terminal_rows = app.output.get_size().rows
+            if 0 < terminal_rows < self._min_required_rows():
+                return False
+        self._is_open = True
         self._prev_focus = cast(Window | None, getattr(app.layout, "current_window", None))
         with contextlib.suppress(Exception):
             if self._use_search_filter and self._search_input_window is not None:
@@ -1130,6 +1139,7 @@ class SelectOverlay[T]:
             elif self._list_window is not None:
                 app.layout.focus(self._list_window)
         app.invalidate()
+        return True
 
     def close(self) -> None:
         if not self._is_open:

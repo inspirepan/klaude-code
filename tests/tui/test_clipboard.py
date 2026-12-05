@@ -40,7 +40,6 @@ def test_copies_to_platform_clipboard(
 
 
 def test_linux_tries_other_clipboards_when_the_first_two_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SSH_CONNECTION", "remote")
     monkeypatch.setenv("DISPLAY", ":0")
     copy = Mock(side_effect=[FileNotFoundError(), subprocess.CalledProcessError(1, "xclip"), None])
     monkeypatch.setattr(clipboard.subprocess, "run", copy)
@@ -51,6 +50,34 @@ def test_linux_tries_other_clipboards_when_the_first_two_fail(monkeypatch: pytes
         ("wl-copy",),
         ("xclip", "-selection", "clipboard"),
         ("xsel", "--clipboard", "--input"),
+    ]
+    assert stream.getvalue() == ""
+
+
+def test_ssh_macos_prefers_osc52_over_remote_pbcopy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clipboard.sys, "platform", "darwin")
+    monkeypatch.setenv("SSH_CONNECTION", "remote")
+    copy = Mock()
+    monkeypatch.setattr(clipboard.subprocess, "run", copy)
+    stream = FakeTTY()
+
+    assert clipboard.copy_text("remote-text", stream=stream)
+    copy.assert_not_called()
+    assert stream.getvalue() == "\033]52;c;cmVtb3RlLXRleHQ=\a"
+
+
+def test_ssh_linux_falls_back_to_forwarded_display_when_osc52_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SSH_CONNECTION", "remote")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("KLAUDE_OSC52", "off")
+    copy = Mock(side_effect=[FileNotFoundError(), None])
+    monkeypatch.setattr(clipboard.subprocess, "run", copy)
+    stream = FakeTTY()
+
+    assert clipboard.copy_text("forwarded", stream=stream)
+    assert [call.args[0] for call in copy.call_args_list] == [
+        ("wl-copy",),
+        ("xclip", "-selection", "clipboard"),
     ]
     assert stream.getvalue() == ""
 
@@ -69,15 +96,30 @@ def test_headless_ssh_copies_through_terminal_without_trying_local_clipboard(
     assert stream.getvalue() == "\033]52;c;5L2g5aW9Cg==\a"
 
 
-def test_failed_local_copy_falls_back_to_tmux_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_local_copy_falls_back_to_tmux_osc52_based_on_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TMUX", "/tmp/tmux,1,0")
-    copy = Mock(side_effect=FileNotFoundError)
-    monkeypatch.setattr(clipboard.subprocess, "run", copy)
-    stream = FakeTTY()
 
-    assert clipboard.copy_text("abc", stream=stream)
-    assert copy.called
-    assert stream.getvalue() == "\033Ptmux;\033\033]52;c;YWJj\a\033\\"
+    def run_with_passthrough(cmd: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if cmd[0] == "tmux":
+            return subprocess.CompletedProcess(cmd, 0, stdout="on\n", stderr="")
+        raise FileNotFoundError
+
+    monkeypatch.setattr(clipboard.subprocess, "run", run_with_passthrough)
+    stream_on = FakeTTY()
+    assert clipboard.copy_text("abc", stream=stream_on)
+    assert stream_on.getvalue() == "\033Ptmux;\033\033]52;c;YWJj\a\033\\"
+
+    def run_without_passthrough(cmd: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if cmd[0] == "tmux":
+            return subprocess.CompletedProcess(cmd, 0, stdout="off\n", stderr="")
+        raise FileNotFoundError
+
+    monkeypatch.setattr(clipboard.subprocess, "run", run_without_passthrough)
+    stream_off = FakeTTY()
+    assert clipboard.copy_text("abc", stream=stream_off)
+    assert stream_off.getvalue() == "\033]52;c;YWJj\a"
 
 
 def test_tui_clipboard_uses_osc52_on_headless_ssh(monkeypatch: pytest.MonkeyPatch) -> None:

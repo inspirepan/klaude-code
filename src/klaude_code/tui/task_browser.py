@@ -195,7 +195,9 @@ class TaskBrowser(SelectOverlay[str]):
             DynamicContainer(lambda: body if self.browsing else fallback), filter=Condition(lambda: self.is_open)
         )
 
-    def open(self) -> None:
-        super().open()
+    def open(self) -> bool:
+        if not super().open():
+            return False
         if self.browsing:
             get_app().layout.focus(self._browser_search)
+        return True

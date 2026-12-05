@@ -11,7 +11,7 @@ import tempfile
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import Any, override
+from typing import Any, NamedTuple, override
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application.current import get_app, set_app
@@ -69,6 +69,7 @@ from klaude_code.tui.input.flicker_safe_stdout import (
     flicker_safe_patch_stdout,
     install_application_frames,
     install_renderer_flush_guard,
+    suspend_flicker_safe_stdout,
     wait_for_terminal_output,
 )
 from klaude_code.tui.input.images import (
@@ -119,6 +120,11 @@ _git_info_cache: tuple[float, Path, tuple[str | None, str | None]] | None = None
 
 class _PromptPaused(Exception):
     """Internal signal used to pause the REPL while another prompt_toolkit app owns stdin."""
+
+
+class _SubmittedInput(NamedTuple):
+    payload: UserInputPayload
+    session_id: str | None
 
 
 class _UserCtrlDExit(EOFError):
@@ -348,6 +354,7 @@ class PromptToolkitInput(InputProviderABC):
         self._prompt_suggestion: str | None = None
         self._toast: tuple[str, str] | None = None
         self._toast_timer: asyncio.TimerHandle | None = None
+        self._toast_deadline: float | None = None
         self._idle_exit_deadline: float | None = None
         self._idle_rewind_deadline: float | None = None
         self._idle_shortcut_just_armed = False
@@ -372,7 +379,7 @@ class PromptToolkitInput(InputProviderABC):
         self._external_input_pause_count = 0
         self._external_input_resume_event = asyncio.Event()
         self._external_input_resume_event.set()
-        self._submitted_inputs: asyncio.Queue[UserInputPayload | BaseException | None] = asyncio.Queue()
+        self._submitted_inputs: asyncio.Queue[_SubmittedInput | BaseException | None] = asyncio.Queue()
 
         self._bottom_bar = PromptBottomBar(
             invalidate=self._invalidate_app,
@@ -421,6 +428,7 @@ class PromptToolkitInput(InputProviderABC):
         self._idle_exit_deadline = None
         self._idle_rewind_deadline = None
         self._toast = (style, " ".join(message.splitlines()))
+        self._toast_deadline = time.monotonic() + duration_s
         with contextlib.suppress(RuntimeError):
             self._toast_timer = asyncio.get_running_loop().call_later(duration_s, self.clear_toast)
         self._invalidate_app()
@@ -429,6 +437,7 @@ class PromptToolkitInput(InputProviderABC):
         if self._toast_timer is not None:
             self._toast_timer.cancel()
             self._toast_timer = None
+        self._toast_deadline = None
         self._idle_exit_deadline = None
         self._idle_rewind_deadline = None
         if self._toast is not None:
@@ -446,11 +455,11 @@ class PromptToolkitInput(InputProviderABC):
             self._idle_exit_deadline = now + duration_s
             self._idle_shortcut_just_armed = True
 
-    def _confirm_idle_rewind(self) -> None:
+    def _confirm_idle_rewind(self, immediate: bool = False) -> None:
         now = time.monotonic()
-        if self._idle_rewind_deadline is not None and now < self._idle_rewind_deadline:
+        if immediate or (self._idle_rewind_deadline is not None and now < self._idle_rewind_deadline):
             self.clear_toast()
-            self._submitted_inputs.put_nowait(UserInputPayload(text="/rewind"))
+            self._submitted_inputs.put_nowait(_SubmittedInput(UserInputPayload(text="/rewind"), self._session_id))
         else:
             self.show_toast("esc again to rewind", duration_s=_REWIND_CONFIRM_DELAY_S)
             self._idle_rewind_deadline = now + _REWIND_CONFIRM_DELAY_S
@@ -496,11 +505,36 @@ class PromptToolkitInput(InputProviderABC):
                 return bool(self._session.default_buffer.text)
         return bool(self._resumed_buffer_text if self._resumed_buffer_text is not None else self._next_prefill_text)
 
+    def _preserve_stale_session_inputs(self, old_session_id: str) -> None:
+        """Drain queued submissions belonging to the outgoing session and preserve them as its draft."""
+        kept: list[_SubmittedInput | BaseException | None] = []
+        stale_texts: list[str] = []
+        while True:
+            try:
+                item = self._submitted_inputs.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(item, _SubmittedInput) and item.session_id == old_session_id:
+                if item.payload.text.strip():
+                    stale_texts.append(item.payload.text)
+            else:
+                kept.append(item)
+        for item in kept:
+            self._submitted_inputs.put_nowait(item)
+        if stale_texts and self._draft_store is not None:
+            existing = self._draft_store.load(old_session_id)
+            parts = [*stale_texts, *([existing] if existing else [])]
+            self._draft_store.save(old_session_id, "\n\n".join(parts))
+
     def set_active_session(self, session_id: str) -> None:
         if session_id == self._session_id:
             return
+        if self._draft_store is None:
+            self._draft_store = SessionDraftStore()
         if self._session_id is not None:
+            old_session_id = self._session_id
             self._flush_draft()
+            self._preserve_stale_session_inputs(old_session_id)
             self._close_overlays()
             self._next_prefill_text = None
             self._resumed_buffer_text = None
@@ -508,8 +542,6 @@ class PromptToolkitInput(InputProviderABC):
             self._editor_undo_document = None
             self._queued_edit_active = False
         self._session_id = session_id
-        if self._draft_store is None:
-            self._draft_store = SessionDraftStore()
         if self._resumed_buffer_text is not None or self._next_prefill_text is not None:
             return
         if self._prompt_active:
@@ -525,7 +557,8 @@ class PromptToolkitInput(InputProviderABC):
     def _schedule_draft_save(self, _buffer: Buffer) -> None:
         if self._session_id is not None:
             self._cancel_draft_timer()
-            self._draft_timer = asyncio.get_running_loop().call_later(_DRAFT_SAVE_DELAY_S, self._flush_draft)
+            with contextlib.suppress(RuntimeError):
+                self._draft_timer = asyncio.get_running_loop().call_later(_DRAFT_SAVE_DELAY_S, self._flush_draft)
 
     def _flush_draft(self) -> None:
         self._cancel_draft_timer()
@@ -1024,7 +1057,10 @@ class PromptToolkitInput(InputProviderABC):
                 item_style_transform=item_style_transform,
             )
             picker.set_content(message=message, items=items, initial_value=initial_value)
-            picker.open()
+            if not picker.open():
+                self._inline_choice = None
+                self.show_toast("Terminal too small for picker")
+                return None
             try:
                 return await choice
             finally:
@@ -1054,7 +1090,8 @@ class PromptToolkitInput(InputProviderABC):
             items.append(SelectItem(title=[("class:msg", preview.plain + "\n")], value=entry, search_text=entry))
         self._cancel_model_catalog_request()
         picker.set_content(message="Input history", items=items)
-        picker.open()
+        if not picker.open():
+            self.show_toast("Terminal too small for picker")
 
     def _open_shortcut_help(self) -> None:
         if self._shortcut_overlay is not None:
@@ -1082,30 +1119,31 @@ class PromptToolkitInput(InputProviderABC):
         original = Document(self._resumed_buffer_text or "", self._resumed_cursor_position)
         path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", delete=False) as draft:
-                path = Path(draft.name)
-                draft.write(original.text)
-            process = await asyncio.create_subprocess_exec(*command, str(path))
-            try:
-                return_code = await process.wait()
-            except asyncio.CancelledError:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
-                raise
-            if return_code != 0:
-                self.show_toast(f"Editor exited with code {return_code}")
-                return
+            async with suspend_flicker_safe_stdout():
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", delete=False) as draft:
+                    path = Path(draft.name)
+                    draft.write(original.text)
+                process = await asyncio.create_subprocess_exec(*command, str(path))
+                try:
+                    return_code = await process.wait()
+                except asyncio.CancelledError:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+                    raise
+                if return_code != 0:
+                    self.show_toast(f"Editor exited with code {return_code}")
+                    return
 
-            edited = path.read_text(encoding="utf-8")
-            if not original.text.endswith("\n"):
-                edited = edited.removesuffix("\n")
-            if edited != original.text and self._session_id == session_id:
-                self._resumed_buffer_text = edited
-                self._resumed_cursor_position = len(edited)
-                self._editor_undo_document = original
-                self._flush_draft()
-                self.show_toast("Updated draft from editor")
+                edited = path.read_text(encoding="utf-8")
+                if not original.text.endswith("\n"):
+                    edited = edited.removesuffix("\n")
+                if edited != original.text and self._session_id == session_id:
+                    self._resumed_buffer_text = edited
+                    self._resumed_cursor_position = len(edited)
+                    self._editor_undo_document = original
+                    self._flush_draft()
+                    self.show_toast("Updated draft from editor")
         except FileNotFoundError:
             self.show_toast("No $EDITOR found")
         except (OSError, UnicodeError):
@@ -1150,7 +1188,11 @@ class PromptToolkitInput(InputProviderABC):
             picker.browsing = browser_refresh is not None
             picker.text_entry = text_entry
             picker.set_content(message=heading, items=items)
-            picker.open()
+            if not picker.open():
+                picker.browsing = False
+                self._task_choice = None
+                self.show_toast("Terminal too small for picker")
+                return None
             refresh_task = asyncio.create_task(browser_refresh(picker)) if browser_refresh else None
             try:
                 result = await choice
@@ -1289,6 +1331,13 @@ class PromptToolkitInput(InputProviderABC):
             return []
         fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
         width = get_app().output.get_size().columns
+        if self._toast is not None and self._toast_deadline is not None:
+            remaining = self._toast_deadline - time.monotonic()
+            if remaining <= 0:
+                self.clear_toast()
+            elif self._toast_timer is None:
+                with contextlib.suppress(RuntimeError):
+                    self._toast_timer = asyncio.get_running_loop().call_later(remaining, self.clear_toast)
         if self._toast is not None:
             style, message = self._toast
             if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
@@ -1735,7 +1784,8 @@ class PromptToolkitInput(InputProviderABC):
                 with contextlib.suppress(Exception):
                     initial = self._get_current_model_config_name()
             self._model_picker.set_content(message="Select a model:", items=items, initial_value=initial)
-            self._model_picker.open()
+            if not self._model_picker.open():
+                self.show_toast("Terminal too small for picker")
         finally:
             self._model_catalog_task = None
 
@@ -1817,15 +1867,29 @@ class PromptToolkitInput(InputProviderABC):
                     continue
                 if self._exit_requested:
                     return
+                if isinstance(submitted, _SubmittedInput):
+                    if (
+                        submitted.session_id is not None
+                        and self._session_id is not None
+                        and submitted.session_id != self._session_id
+                    ):
+                        if submitted.payload.text.strip() and self._draft_store is not None:
+                            existing = self._draft_store.load(submitted.session_id)
+                            parts = [submitted.payload.text, *([existing] if existing else [])]
+                            self._draft_store.save(submitted.session_id, "\n\n".join(parts))
+                        continue
+                    payload = submitted.payload
+                else:
+                    payload = submitted
                 if self._post_prompt is not None:
                     with contextlib.suppress(Exception):
                         self._post_prompt()
 
-                line = expand_paste_markers(submitted.text)
+                line = expand_paste_markers(payload.text)
                 line = convert_dropped_text(line, cwd=active_work_dir())
                 images = extract_images_from_text(line)
                 yield UserInputPayload(
-                    text=line, images=images or None, queued_edit=submitted.queued_edit, delivery=submitted.delivery
+                    text=line, images=images or None, queued_edit=payload.queued_edit, delivery=payload.delivery
                 )
         finally:
             self._flush_draft()
@@ -1843,10 +1907,13 @@ class PromptToolkitInput(InputProviderABC):
             self._session.app.exit(result=buffer.text)
             return True
         self._submitted_inputs.put_nowait(
-            UserInputPayload(
-                text=buffer.text,
-                queued_edit=self._queued_edit_active,
-                delivery="follow_up" if self._follow_up_submission else "steering",
+            _SubmittedInput(
+                UserInputPayload(
+                    text=buffer.text,
+                    queued_edit=self._queued_edit_active,
+                    delivery="follow_up" if self._follow_up_submission else "steering",
+                ),
+                self._session_id,
             )
         )
         self._prompt_suggestion = None
@@ -1918,6 +1985,7 @@ class PromptToolkitInput(InputProviderABC):
             except _PromptPaused:
                 prompt_paused = True
             except (_UserCtrlDExit, KeyboardInterrupt):
+                self._flush_draft()
                 if not self._exit_as_input:
                     raise
                 line = "exit"
@@ -1951,7 +2019,12 @@ class PromptToolkitInput(InputProviderABC):
                 continue
             follow_up, self._prompt_result_follow_up = self._prompt_result_follow_up, False
             self._submitted_inputs.put_nowait(
-                UserInputPayload(text=line, queued_edit=queued_edit, delivery="follow_up" if follow_up else "steering")
+                _SubmittedInput(
+                    UserInputPayload(
+                        text=line, queued_edit=queued_edit, delivery="follow_up" if follow_up else "steering"
+                    ),
+                    self._session_id,
+                )
             )
             return
 

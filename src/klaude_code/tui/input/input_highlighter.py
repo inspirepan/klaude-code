@@ -52,11 +52,52 @@ def _marker_edits(marker: re.Match[str], cursor: int | None) -> Iterator[_Edit]:
         yield _Edit(retained_end, closing_bracket, "")
 
 
+def _iter_markers(line: str) -> Iterator[re.Match[str]]:
+    """Scan paste/image markers in linear time, even on unclosed brackets."""
+    pos = 0
+    length = len(line)
+    while pos < length:
+        bracket = line.find("[", pos)
+        if bracket < 0:
+            return
+        if line.startswith('[image "', bracket):
+            close_quote = line.find('"]', bracket + len('[image "'))
+            if close_quote < 0:
+                return
+            close = close_quote + 1
+        elif line.startswith("[paste ", bracket) or line.startswith("[image ", bracket):
+            close = line.find("]", bracket + 1)
+            if close < 0:
+                return
+        else:
+            pos = bracket + 1
+            continue
+        match = _MARKER_RE.match(line, bracket, close + 1)
+        if match is not None:
+            yield match
+            pos = close + 1
+        else:
+            pos = bracket + 1
+
+
+def snap_out_of_folded_marker(line: str, current_col: int, target_col: int, *, delta_visible_y: int) -> int:
+    """Keep vertical cursor movement from entering and expanding a folded marker."""
+    for marker in _iter_markers(line):
+        start, end = marker.start(), marker.end()
+        if start < target_col < end:
+            if start < current_col < end:
+                return target_col
+            if delta_visible_y < 0:
+                return start if start != current_col else end
+            return end if end != current_col else start
+    return target_col
+
+
 def fold_input_markers(line: str, cursor: int | None = None) -> str:
     """Return the same visible text used for the editor's height estimate."""
     parts: list[str] = []
     start = 0
-    for marker in _MARKER_RE.finditer(line):
+    for marker in _iter_markers(line):
         for edit in _marker_edits(marker, cursor):
             parts.extend((line[start : edit.start], edit.text))
             start = edit.end
@@ -129,7 +170,7 @@ class InputHighlightProcessor(Processor):
         cursor = None
         if ti.lineno == ti.document.cursor_position_row:
             cursor = ti.source_to_display(ti.document.cursor_position_col)
-        for marker in _MARKER_RE.finditer(text):
+        for marker in _iter_markers(text):
             spans.append((*marker.span(), _MARKER_STYLE))
             edits.extend(_marker_edits(marker, cursor))
         if not spans:

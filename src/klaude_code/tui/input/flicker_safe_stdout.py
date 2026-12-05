@@ -10,7 +10,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator
 from typing import Any, TextIO, cast
 
 from prompt_toolkit.application import Application
@@ -904,12 +904,62 @@ class FlickerSafeStdoutProxy(StdoutProxy):
         self._pending_in_terminal: set[asyncio.Future[None]] = set()
         self._pending_lock = threading.Lock()
         self._active_write_handoffs = 0
+        self._writes_suspended = 0
+        self._suspended_chunks: list[str] = []
+        self._writes_resumed_event: asyncio.Event | None = None
 
     def _get_app_loop(self) -> asyncio.AbstractEventLoop | None:
         # Keep paused writes on the same loop as the next prompt or modal.
         return self._owner_loop or super()._get_app_loop()
 
+    def suspend_terminal_writes(self) -> None:
+        """Buffer incoming scrollback writes while an external TUI owns the terminal."""
+        with self._pending_lock:
+            self._writes_suspended += 1
+            if self._writes_resumed_event is not None:
+                self._writes_resumed_event.clear()
+
+    def resume_terminal_writes(self) -> None:
+        """Flush buffered scrollback writes once the external TUI exits."""
+        buffered = ""
+        resumed_event: asyncio.Event | None = None
+        with self._pending_lock:
+            if self._writes_suspended <= 0:
+                return
+            self._writes_suspended -= 1
+            if self._writes_suspended > 0:
+                return
+            if self._suspended_chunks:
+                buffered = "".join(self._suspended_chunks)
+                self._suspended_chunks.clear()
+            resumed_event = self._writes_resumed_event
+        if buffered:
+            self._write_and_flush(self._get_app_loop(), buffered)
+        if resumed_event is not None:
+            loop = self._get_app_loop()
+            if loop is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(resumed_event.set)
+            else:
+                resumed_event.set()
+
+    async def wait_until_writes_resumed(self) -> None:
+        """Suspend callers until external terminal ownership finishes."""
+        while True:
+            with self._pending_lock:
+                if self._writes_suspended <= 0:
+                    return
+                if self._writes_resumed_event is None:
+                    self._writes_resumed_event = asyncio.Event()
+                event = self._writes_resumed_event
+            await event.wait()
+
     def _write_and_flush(self, loop: asyncio.AbstractEventLoop | None, text: str) -> None:
+        with self._pending_lock:
+            if self._writes_suspended > 0:
+                self._suspended_chunks.append(text)
+                return
+
         def _buffer_frame(frame: str) -> None:
             self._output.enable_autowrap()
             if self.raw:
@@ -1035,6 +1085,7 @@ async def write_scrollback_bulk(
         return
     # Writes already queued through the proxy (welcome banner, notices)
     # must land before the transcript.
+    await proxy.wait_until_writes_resumed()
     await proxy.wait_for_pending_writes()
     output = proxy._output
     async with synchronized_in_terminal(output, clear_screen=clear_screen):
@@ -1044,6 +1095,21 @@ async def write_scrollback_bulk(
         if clear_screen:
             output.write_raw("\x1b[2J\x1b[3J\x1b[H")
         output.write_raw(text)
+
+
+@contextlib.asynccontextmanager
+async def suspend_flicker_safe_stdout(*, settle_timeout: float = 2.0) -> AsyncIterator[None]:
+    """Wait for pending writes, buffer new scrollback writes while yielded, then flush."""
+    proxy = sys.stdout
+    if not isinstance(proxy, FlickerSafeStdoutProxy):
+        yield
+        return
+    await proxy.wait_for_pending_writes(timeout=settle_timeout)
+    proxy.suspend_terminal_writes()
+    try:
+        yield
+    finally:
+        proxy.resume_terminal_writes()
 
 
 async def settle_flicker_safe_stdout(*, timeout: float = 2.0) -> None:

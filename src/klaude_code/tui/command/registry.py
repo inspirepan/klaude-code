@@ -139,8 +139,9 @@ async def dispatch_command(
     select_inline: InlineSelector | None = None,
 ) -> CommandResult:
     _ensure_commands_loaded()
-    # Detect command name
-    raw = user_input.text
+    # Detect command name (ignore leading whitespace/newlines so effective line-start
+    # slash completions dispatch identically to top-line commands).
+    raw = user_input.text.lstrip()
     if not raw.startswith("/"):
         return CommandResult(
             operations=[

@@ -337,7 +337,11 @@ def test_page_keys_scroll_output_viewport_on_first_press(columns: int, down: str
                 output=Output(),
                 full_screen=True,
             )
-            pending = asyncio.create_task(app.run_async(pre_run=browser.open))
+
+            def open_browser() -> None:
+                browser.open()
+
+            pending = asyncio.create_task(app.run_async(pre_run=open_browser))
 
             def visible_output() -> list[str]:
                 screen = app.renderer._last_screen
