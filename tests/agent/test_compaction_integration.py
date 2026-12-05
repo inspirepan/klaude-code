@@ -15,7 +15,7 @@ from klaude_code.llm.client import LLMStreamABC
 from klaude_code.prompts.compaction import (
     TASK_PREFIX_SUMMARIZATION_PROMPT,
 )
-from klaude_code.protocol import llm_param, message
+from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import DiffFileDiff, DiffUIExtra, FileStatus
 from klaude_code.session.session import Session
 from klaude_code.session.store_registry import close_default_store
@@ -534,15 +534,35 @@ def test_compaction_waits_for_sibling_summary_to_settle_on_truncation(tmp_path: 
     arun(_test())
 
 
-def test_repeated_compaction_uses_checkpoint_even_when_cut_precedes_its_entry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recovered_bash", [False, True])
+def test_repeated_compaction_uses_checkpoint_even_when_cut_precedes_its_entry(
+    tmp_path: Path, recovered_bash: bool
+) -> None:
+    discarded: list[message.HistoryEvent] = [_text_user("discarded operator instruction")]
+    if recovered_bash:
+        discarded.extend(
+            [
+                message.AssistantMessage(
+                    parts=[
+                        message.ToolCallPart(call_id="shell", tool_name=tools.BASH, arguments_json='{"command":"pwd"}')
+                    ]
+                ),
+                message.ToolResultMessage(call_id="shell", tool_name=tools.BASH, status="success", output_text="done"),
+                _text_assistant("discarded shell reply"),
+            ]
+        )
     session = Session(
         work_dir=tmp_path,
         prompt_cache_key="parent",
         conversation_history=[
-            _text_user("discarded operator instruction"),
+            *discarded,
             _text_user("kept operator instruction"),
             _text_assistant("still recent " * 1000),
-            message.CompactionEntry(summary="previous checkpoint", first_kept_index=1),
+            message.CompactionEntry(
+                summary="previous checkpoint",
+                first_kept_index=len(discarded) - int(recovered_bash),
+                first_kept_line=len(discarded) if recovered_bash else None,
+            ),
         ],
     )
     config = llm_param.LLMConfigParameter(
@@ -565,6 +585,7 @@ def test_repeated_compaction_uses_checkpoint_even_when_cut_precedes_its_entry(tm
     assert client.calls and all(call.prompt_cache_key is None for call in client.calls)
     summary_prompts = "\n".join(message.join_text_parts(item.parts) for call in client.calls for item in call.input)
     assert "discarded operator instruction" not in summary_prompts
+    assert "discarded shell reply" not in summary_prompts
     assert "kept operator instruction" in summary_prompts
     assert "previous checkpoint" in result.summary
 

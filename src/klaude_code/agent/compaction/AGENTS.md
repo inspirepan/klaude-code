@@ -40,8 +40,8 @@ There are three entry paths:
 
 ## Cut and Summary Invariants
 
-- Start after the previous compaction's `first_kept_index`; repeated compactions must summarize the
-  previous summary rather than resurrect already-compacted history.
+- Resolve the previous compaction's boundary from `first_kept_line`, falling back to
+  `first_kept_index` if no line was recorded. Repeated compactions must not summarize old history again.
 - Never leave the kept suffix beginning with dangling tool results or split an assistant tool call
   from its results. Preserve developer/user anchors around the cut.
 - Prefer the cache-sharing fork summary path when the compact model and main profile are compatible;

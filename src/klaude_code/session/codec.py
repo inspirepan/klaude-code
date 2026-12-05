@@ -25,14 +25,22 @@ def _build_type_registry() -> dict[str, type[BaseModel]]:
         if not isinstance(tp, type) or not issubclass(tp, BaseModel):
             continue
         registry[tp.__name__] = tp
+    # Older logs used the runtime subclass name for foreground Bash results.
+    registry["ToolResultWithOutputPath"] = message.ToolResultMessage
     return registry
 
 
 _CONVERSATION_ITEM_TYPES: dict[str, type[BaseModel]] = _build_type_registry()
 
 
+def _conversation_item_type_name(item: message.HistoryEvent) -> str:
+    if isinstance(item, message.ToolResultMessage):
+        return message.ToolResultMessage.__name__
+    return type(item).__name__
+
+
 def encode_conversation_item(item: message.HistoryEvent) -> dict[str, Any]:
-    return {"type": item.__class__.__name__, "data": item.model_dump(mode="json", exclude_none=True)}
+    return {"type": _conversation_item_type_name(item), "data": item.model_dump(mode="json", exclude_none=True)}
 
 
 def decode_conversation_item(obj: dict[str, Any]) -> message.HistoryEvent | None:
@@ -64,7 +72,7 @@ def encode_jsonl_line(item: message.HistoryEvent) -> str:
     if "null" in data:
         # Preserve non-finite floats, which Pydantic's JSON serializer writes as null.
         data = json.dumps(item.model_dump(mode="json", exclude_none=True), ensure_ascii=False, separators=(",", ":"))
-    return f'{{"type":"{type(item).__name__}","data":{data}}}\n'
+    return f'{{"type":"{_conversation_item_type_name(item)}","data":{data}}}\n'
 
 
 def decode_jsonl_envelope(line: str | bytes) -> dict[str, Any] | None:

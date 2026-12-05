@@ -89,7 +89,7 @@ def find_checkpoint_index_in_history(
     return None
 
 
-def _compaction_cut(
+def compaction_cut(
     entry: message.CompactionEntry,
     active_lines: Sequence[int],
     active_len: int,
@@ -173,7 +173,7 @@ def scan_history(rows: Iterable[tuple[int, message.HistoryEvent | None]]) -> Sca
         # and is cut when a request is built. Lines already marked keep their
         # mark — 'retracted'/'rewound' are stronger, 'sidecar' says what the
         # line IS rather than what happened to it.
-        cut = _compaction_cut(entry, active_lines, len(active))
+        cut = compaction_cut(entry, active_lines, len(active))
         for idx in range(min(cut, len(active))):
             pos = status_pos.get(active_lines[idx])
             if pos is None or statuses[pos].status != "active":
@@ -208,7 +208,7 @@ def scan_history(rows: Iterable[tuple[int, message.HistoryEvent | None]]) -> Sca
     for idx in range(len(active) - 1, -1, -1):
         entry = active[idx]
         if isinstance(entry, message.CompactionEntry):
-            result.first_kept_active_index = _compaction_cut(entry, active_lines, len(active))
+            result.first_kept_active_index = compaction_cut(entry, active_lines, len(active))
             break
 
     return result

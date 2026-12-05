@@ -36,6 +36,7 @@ from klaude_code.protocol.models.session_status import (
 )
 from klaude_code.session.codec import decode_jsonl_line
 from klaude_code.session.history import (
+    compaction_cut,
     extract_xml_tag,
     last_request_usage,
     scan_history,
@@ -152,6 +153,9 @@ class Session(BaseModel):
         if active_index >= len(self._history_lines):
             return self._line_count
         return self._history_lines[max(active_index, 0)]
+
+    def compaction_start_index(self, entry: message.CompactionEntry) -> int:
+        return compaction_cut(entry, self._history_lines, len(self.conversation_history))
 
     @property
     def messages_count(self) -> int:

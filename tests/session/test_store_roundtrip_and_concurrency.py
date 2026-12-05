@@ -20,8 +20,9 @@ from typing import Any
 
 import pytest
 
-from klaude_code.protocol import events, llm_param, message
+from klaude_code.protocol import events, llm_param, message, tools
 from klaude_code.protocol.models import (
+    BashUIExtra,
     FileChangeSummary,
     FileStatus,
     SubAgentState,
@@ -37,6 +38,7 @@ from klaude_code.session.store import (
     count_file_lines,
 )
 from klaude_code.session.store_registry import close_default_store, get_store_for_path
+from klaude_code.tool.core.offload import ToolResultWithOutputPath
 
 
 def arun[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -468,6 +470,33 @@ def test_jsonl_decoder_preserves_legacy_tool_result_with_invalid_ui_extra() -> N
     envelope = encode_conversation_item(result)
     envelope["data"]["ui_extra"] = {"type": "obsolete"}
     assert decode_jsonl_line("\u3000" + json.dumps(envelope) + "\n") == result
+
+
+def test_jsonl_bash_result_with_output_path_round_trip(tmp_path: Path) -> None:
+    result = message.ToolResultMessage(
+        call_id="bash-1", tool_name=tools.BASH, status="success", output_text="done", ui_extra=BashUIExtra(exit_code=0)
+    )
+    data = result.model_dump(mode="json", exclude_none=True)
+    runtime_result = ToolResultWithOutputPath(**data, output_path=tmp_path / "bash.log")
+    expected = {"type": "ToolResultMessage", "data": data}
+    line = encode_jsonl_line(runtime_result)
+    assert json.loads(line) == expected
+    assert encode_conversation_item(runtime_result) == expected
+    assert decode_jsonl_line(line) == result
+
+
+def test_jsonl_decoder_preserves_legacy_bash_result_with_output_path() -> None:
+    result = decode_jsonl_line(
+        '{"type":"ToolResultWithOutputPath","data":{"created_at":"2026-12-05T16:44:00",'
+        '"role":"tool","call_id":"bash-1","tool_name":"Bash","status":"success",'
+        '"output_text":"done","parts":[],"ui_extra":{"type":"bash","exit_code":0}}}\n'
+    )
+    assert isinstance(result, message.ToolResultMessage)
+    assert result.call_id == "bash-1"
+    assert result.tool_name == tools.BASH
+    assert result.status == "success"
+    assert result.output_text == "done"
+    assert result.ui_extra == BashUIExtra(exit_code=0)
 
 
 def test_jsonl_encoder_preserves_nonfinite_float_values() -> None:

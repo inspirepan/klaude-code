@@ -279,7 +279,7 @@ async def run_compaction(
     if not history:
         raise ValueError("No conversation history to compact")
     last_compaction_index, last_compaction = _find_last_compaction(history)
-    base_start_index = last_compaction.first_kept_index if last_compaction else 0
+    base_start_index = session.compaction_start_index(last_compaction) if last_compaction else 0
 
     cut_index = _find_cut_index(history, base_start_index, compaction_config.keep_recent_tokens)
     cut_index = _adjust_cut_index(history, cut_index, base_start_index)
