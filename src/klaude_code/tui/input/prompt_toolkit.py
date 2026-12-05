@@ -1432,7 +1432,7 @@ class PromptToolkitInput(InputProviderABC):
             and not completion_submits_on_enter(buffer)
         )
 
-    def _running_input_hint_lines(self, columns: int, rows: int) -> list[str]:
+    def _running_input_hint_lines(self, columns: int, rows: int) -> list[StyleAndTextTuples]:
         if not self._agent_running or self._toast is not None:
             return []
 
@@ -1447,25 +1447,22 @@ class PromptToolkitInput(InputProviderABC):
         btw = self._is_btw_mode_active()
         draft = buffer.text.strip()
         question_hint = _side_question_hint(draft)
-        narrow = columns < len("enter to send at next step")
-        hints: list[str] = []
+        hints: list[tuple[str, str]] = []
         if question_hint is not None:
             if question_hint:
-                hints.append(question_hint)
+                hints.append(("enter", "ask"))
         elif not (requires_client_dispatch(draft) or is_exit_input(draft)):
-            if narrow:
-                hints.extend(("enter: next step", "alt-enter: task end"))
-            else:
-                hints.extend(("enter to send at next step", "alt-enter for task end"))
+            hints.append(("alt-enter", "task end"))
         if btw:
-            hints.append("tab: task input" if narrow else "tab back to task input")
+            hints.append(("tab", "task input"))
         elif question_hint is None:
-            hints.append("tab: side question" if narrow else "tab for a side question")
+            hints.append(("tab", "side question"))
 
-        lines: list[str] = []
-        for hint in hints:
-            if lines and get_cwidth(f"{lines[-1]} · {hint}") <= columns:
-                lines[-1] += f" · {hint}"
+        lines: list[StyleAndTextTuples] = []
+        for key, label in hints:
+            hint: StyleAndTextTuples = [("class:accent.cyan", key), (CLASS_PROMPT_CONTEXT, f" {label}")]
+            if lines and fragment_list_width(lines[-1]) + get_cwidth(" · ") + fragment_list_width(hint) <= columns:
+                lines[-1].extend([(CLASS_META, " · "), *hint])
             else:
                 lines.append(hint)
         return lines[:hint_rows]
@@ -1506,8 +1503,8 @@ class PromptToolkitInput(InputProviderABC):
                 hints=tuple(hints),
             )
             if self._agent_running and not accepts_completion:
-                for hint in self._running_input_hint_lines(columns, size.rows):
-                    fragments.extend([("", "\n"), (CLASS_PROMPT_CONTEXT, f"{L0_CONTENT_PAD}{hint}")])
+                for line in self._running_input_hint_lines(columns, size.rows):
+                    fragments.extend([("", "\n"), ("", L0_CONTENT_PAD), *line])
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")

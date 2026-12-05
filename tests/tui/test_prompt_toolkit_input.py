@@ -1551,27 +1551,35 @@ def test_input_footer_renders_interrupt_hint_after_context() -> None:
     prompt_input._bottom_bar._running_separator_label = "1m51s · esc to interrupt"
 
     assert prompt_input._get_input_footer_height() == 2
-    assert prompt_input._get_input_footer_fragments()[-4:] == [
+    assert prompt_input._get_input_footer_fragments()[-9:] == [
         ("class:meta", " · "),
         ("class:meta", "1m51s · esc to interrupt"),
         ("", "\n"),
-        ("class:prompt-context", "  enter to send at next step · alt-enter for task end · tab for a side question"),
+        ("", "  "),
+        ("class:accent.cyan", "alt-enter"),
+        ("class:prompt-context", " task end"),
+        ("class:meta", " · "),
+        ("class:accent.cyan", "tab"),
+        ("class:prompt-context", " side question"),
     ]
 
     prompt_input._agent_running = True
     prompt_input._session.default_buffer.text = "/btw ask this"
 
-    assert prompt_input._get_input_footer_fragments()[-1] == (
-        "class:prompt-context",
-        "  enter to ask · tab back to task input",
-    )
+    assert prompt_input._get_input_footer_fragments()[-5:] == [
+        ("class:accent.cyan", "enter"),
+        ("class:prompt-context", " ask"),
+        ("class:meta", " · "),
+        ("class:accent.cyan", "tab"),
+        ("class:prompt-context", " task input"),
+    ]
 
 
 @pytest.mark.parametrize(
     ("columns", "rows", "expected_hints"),
     [
-        (34, 24, ["enter to send at next step", "alt-enter for task end", "tab for a side question"]),
-        (24, 24, ["enter: next step", "alt-enter: task end", "tab: side question"]),
+        (40, 24, ["alt-enter task end · tab side question"]),
+        (39, 24, ["alt-enter task end", "tab side question"]),
         (34, 7, []),
     ],
 )
@@ -2404,14 +2412,9 @@ def test_input_footer_renders_metadata_below_context_line() -> None:
     )
 
     assert prompt_input._get_input_footer_height() == 3
-    assert prompt_input._get_input_footer_fragments()[-6:] == [
-        ("class:meta", " · "),
-        ("class:meta", "11s · esc to interrupt"),
-        ("", "\n"),
-        ("class:prompt-context", "  enter to send at next step · alt-enter for task end · tab for a side question"),
-        ("", "\n"),
-        ("class:metadata.footer", "  in 15.3k · cache 28.2k"),
-    ]
+    fragments = prompt_input._get_input_footer_fragments()
+    assert ("class:meta", "11s · esc to interrupt") in fragments
+    assert fragments[-2:] == [("", "\n"), ("class:metadata.footer", "  in 15.3k · cache 28.2k")]
 
 
 def test_renderer_status_sink_separates_interrupt_hint() -> None:
