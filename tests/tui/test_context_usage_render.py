@@ -81,6 +81,7 @@ def test_render_lists_every_category_and_the_model() -> None:
         messages=3_000,
         free=182_000,
     )
+    usage.model_label = "Active Model Label"
     console = Console(theme=get_theme(None).app_theme, width=120, no_color=True)
 
     with console.capture() as capture:
@@ -88,8 +89,8 @@ def test_render_lists_every_category_and_the_model() -> None:
     output = capture.get()
 
     assert "Context Usage" in output
-    assert "Test Model" in output
-    assert "test-model" in output
+    assert "Test Model" not in output
+    assert output.index("Active Model Label") < output.index("Model ID: test-model")
     assert "18k/200k tokens (9.0%)" in output
     for label in ("system_prompt", "system_tools", "messages", "free"):
         assert label in output
@@ -103,6 +104,7 @@ def test_uncalibrated_render_says_the_numbers_are_estimates() -> None:
         console.print(render_context_usage(events.ContextUsageEvent(session_id="s", usage=usage)))
     output = capture.get()
 
+    assert "Test Model" in output
     assert "Estimated usage by category" in output
     assert "Estimated locally" in output
 

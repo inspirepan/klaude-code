@@ -7,15 +7,19 @@ from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeVar, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from klaude_code.agent.agent import Agent
+from klaude_code.agent.agent_profile import VanillaModelProfileProvider
 from klaude_code.agent.runtime import config_ops as runtime_mod
 from klaude_code.agent.runtime.llm import FallbackLLMClient, clone_llm_client
 from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_matcher import ModelMatchResult
-from klaude_code.protocol import events, op, user_interaction
+from klaude_code.protocol import events, llm_param, op, user_interaction
 from klaude_code.session.session import Session
+from klaude_code.session.store_registry import get_store_for_path
 
 T = TypeVar("T")
 
@@ -66,6 +70,7 @@ def _build_handler(
     session: Session,
     emitted: list[events.Event],
     interaction_response: user_interaction.UserInteractionResponse,
+    runner: _FakeAgentOperationHandler | None = None,
 ) -> runtime_mod.ConfigHandler:
     async def _emit_event(event: events.Event) -> None:
         emitted.append(event)
@@ -79,7 +84,7 @@ def _build_handler(
         return interaction_response
 
     return runtime_mod.ConfigHandler(
-        agent_operation_handler=cast(Any, _FakeAgentOperationHandler(session)),
+        agent_operation_handler=cast(Any, runner or _FakeAgentOperationHandler(session)),
         model_switcher=cast(Any, object()),
         emit_event=_emit_event,
         request_user_interaction=_request_user_interaction,
@@ -96,10 +101,12 @@ def test_request_model_operation_single_match_dispatches_change(
         session = Session(work_dir=tmp_path)
         session.model_config_name = "old-model"
         emitted: list[events.Event] = []
+        runner = _FakeAgentOperationHandler(session)
         handler = _build_handler(
             session=session,
             emitted=emitted,
             interaction_response=user_interaction.UserInteractionResponse(status="cancelled", payload=None),
+            runner=runner,
         )
 
         def _match_model(_preferred: str | None) -> ModelMatchResult:
@@ -111,10 +118,26 @@ def test_request_model_operation_single_match_dispatches_change(
 
         monkeypatch.setattr(runtime_mod, "match_model_from_config", _match_model)
 
+        config = Config.model_validate(
+            {
+                "provider_list": [
+                    {
+                        "provider_name": "test",
+                        "protocol": "openai",
+                        "api_key": "test-key",
+                        "model_list": [{"model_name": "new-model", "model_label": "New Model", "model_id": "api-id"}],
+                    }
+                ]
+            }
+        )
         captured: list[op.ChangeModelOperation] = []
 
         async def _capture_change(change_op: op.ChangeModelOperation) -> None:
             captured.append(change_op)
+            agent = await runner.ensure_agent(session.id)
+            agent.profile = SimpleNamespace(
+                llm_client=FallbackLLMClient(config.iter_model_config_candidates(change_op.model_name))
+            )
 
         monkeypatch.setattr(handler, "handle_change_model", _capture_change)
 
@@ -127,9 +150,58 @@ def test_request_model_operation_single_match_dispatches_change(
         if save_as_default:
             assert len(emitted) == 1
             assert isinstance(emitted[0], events.NoticeEvent)
-            assert emitted[0].content == "Saved default: new-model"
+            assert emitted[0].content == "Saved default: New Model"
         else:
             assert emitted == []
+
+    arun(_test())
+
+
+def test_context_usage_reports_active_fallback_model(tmp_path: Path) -> None:
+    async def _test() -> None:
+        session = Session(work_dir=tmp_path, model_config_name="primary@test")
+        config = Config.model_validate(
+            {
+                "provider_list": [
+                    {
+                        "provider_name": "test",
+                        "protocol": "openai",
+                        "api_key": "test-key",
+                        "model_list": [
+                            {"model_id": "primary", "model_label": "Primary Model"},
+                            {
+                                "model_name": "backup",
+                                "model_id": "backup-upstream",
+                                "model_label": "Backup Model",
+                                "context_limit": 80_000,
+                            },
+                        ],
+                    }
+                ]
+            }
+        )
+        client = FallbackLLMClient(config.iter_model_config_candidates(["primary@test", "backup@test"]))
+        assert client.fallback_to_next() is not None
+
+        runner = _FakeAgentOperationHandler(session)
+        agent = await runner.ensure_agent(session.id)
+        agent.profile = SimpleNamespace(llm_client=client, system_prompt="Test system prompt", tools=[])
+        emitted: list[events.Event] = []
+        handler = _build_handler(
+            session=session,
+            emitted=emitted,
+            interaction_response=user_interaction.UserInteractionResponse(status="cancelled", payload=None),
+            runner=runner,
+        )
+
+        await handler.handle_get_context_usage(op.GetContextUsageOperation(session_id=session.id))
+
+        (event,) = emitted
+        assert isinstance(event, events.ContextUsageEvent)
+        assert event.usage.model_label == "Backup Model"
+        assert event.usage.model_id == "backup-upstream"
+        assert event.usage.context_limit == 80_000
+        assert event.usage.used_tokens > 0
 
     arun(_test())
 
@@ -376,21 +448,22 @@ def test_request_model_operation_same_runtime_model_still_saves_default(
                 filter_hint=None,
             )
 
-        class _FakeConfig:
-            def __init__(self) -> None:
-                self.main_model = "opus@anthropic"
-                self.model_efforts: dict[str, str] = {}
-                self.saved = False
-
-            def get_model_config(self, model_name: str) -> None:
-                assert model_name == "gpt@openai"
-
-            async def save(self) -> None:
-                self.saved = True
-
-        fake_config = _FakeConfig()
+        config = Config.model_validate(
+            {
+                "main_model": "opus@anthropic",
+                "provider_list": [
+                    {
+                        "provider_name": "openai",
+                        "provider_label": "OpenAI",
+                        "protocol": "openai",
+                        "api_key": "test-key",
+                        "model_list": [{"model_id": "gpt", "model_label": "GPT"}],
+                    }
+                ],
+            }
+        )
         monkeypatch.setattr(runtime_mod, "match_model_from_config", _match_model)
-        monkeypatch.setattr(runtime_mod, "load_config", lambda: cast(Any, fake_config))
+        monkeypatch.setattr(runtime_mod, "load_config", lambda: config)
 
         async def _unexpected_change(_change_op: op.ChangeModelOperation) -> None:
             raise AssertionError("should not reapply the current model when only saving default")
@@ -399,11 +472,10 @@ def test_request_model_operation_same_runtime_model_still_saves_default(
 
         await handler.handle_request_model(op.RequestModelOperation(session_id=session.id))
 
-        assert fake_config.main_model == ["gpt@openai", "opus@anthropic"]
-        assert fake_config.saved is True
+        assert config.main_model == ["gpt@openai", "opus@anthropic"]
         assert len(emitted) == 1
         assert isinstance(emitted[0], events.NoticeEvent)
-        assert emitted[0].content == "Main model: gpt@openai > opus@anthropic (saved in ~/.klaude/klaude-config.yaml)"
+        assert emitted[0].content == "Main model: GPT (OpenAI) > opus@anthropic (saved in ~/.klaude/klaude-config.yaml)"
 
     arun(_test())
 
@@ -529,6 +601,84 @@ def test_save_model_preferences_retries_after_write_failure(
     arun(_test())
 
 
+def test_change_model_keeps_session_when_config_save_fails(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
+) -> None:
+    primary = "primary@save-test"
+    backup = "backup@save-test"
+    config_path = isolated_home / ".klaude" / "klaude-config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    original_config = json.dumps(
+        {
+            "main_model": primary,
+            "model_efforts": {primary: "medium"},
+            "provider_list": [
+                {
+                    "provider_name": "save-test",
+                    "protocol": "openai",
+                    "api_key": "test-only-key",
+                    "model_list": [{"model_id": "primary"}, {"model_id": "backup"}],
+                }
+            ],
+        }
+    )
+    config_path.write_text(original_config, encoding="utf-8")
+    config = runtime_mod.load_config()
+
+    session = Session(
+        work_dir=tmp_path,
+        model_config_name=primary,
+        model_from_role=True,
+        model_effort="medium",
+        model_thinking=llm_param.Thinking(type="enabled", reasoning_effort="medium"),
+    )
+    provider = VanillaModelProfileProvider()
+    client = FallbackLLMClient(config.iter_model_config_candidates(primary))
+    profile = provider.build_profile(client, work_dir=tmp_path, allow_user_interaction=True)
+    agent = Agent(session=session, profile=profile)
+    session.persist_model_state()
+    original_session = session.model_dump()
+    store = get_store_for_path(tmp_path)
+    original_meta = store.load_meta(session.id)
+    assert original_meta is not None
+
+    runner = Mock(spec=runtime_mod.AgentOperationHandler)
+    runner.ensure_agent.return_value = agent
+    handler = runtime_mod.ConfigHandler(
+        agent_operation_handler=runner,
+        model_switcher=runtime_mod.ModelSwitcher(provider),
+        emit_event=AsyncMock(),
+        request_user_interaction=AsyncMock(),
+        current_session_id=lambda: session.id,
+        on_model_change=None,
+    )
+
+    replace = Path.replace
+
+    def deny_config_replace(path: Path, target: Path) -> Path:
+        if target == config_path:
+            raise PermissionError("config directory is not writable")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", deny_config_replace)
+    with pytest.raises(PermissionError, match="config directory is not writable"):
+        arun(
+            handler.handle_change_model(
+                op.ChangeModelOperation(
+                    session_id=session.id, model_name=backup, save_as_default=True, model_efforts={backup: "high"}
+                )
+            )
+        )
+
+    assert config.main_model == primary
+    assert config.model_efforts == {primary: "medium"}
+    assert config_path.read_text(encoding="utf-8") == original_config
+    assert agent.profile is profile
+    assert session.model_dump() == original_session
+    assert store.load_meta(session.id) == original_meta
+    runner.set_session_main_client.assert_not_called()
+
+
 @pytest.mark.parametrize("selector", [None, "primary:fast@speed-test"])
 def test_request_model_prefills_standard_speed_from_active_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str | None
@@ -615,33 +765,21 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
         request_payloads: list[user_interaction.UserInteractionRequestPayload] = []
         selected_option_ids = iter(["__fast__", "fast-model@openai"])
 
-        class _FakeConfig:
-            def __init__(self) -> None:
-                self.main_model = "main-model"
-                self.fast_model: str | list[str] | None = None
-                self.compact_model: str | list[str] | None = None
-                self.sub_agent_models: dict[str, str] = {}
-                self.saved = False
-
-            def iter_model_entries(self, *, only_available: bool, include_disabled: bool) -> list[Any]:
-                assert only_available is True
-                assert include_disabled is False
-                return [
-                    ModelEntry(
-                        provider="openai",
-                        model_id="fast-model-id",
-                        model_name="fast-model",
-                    )
-                ]
-
-            def get_model_config(self, model_name: str) -> Any:
-                assert model_name == "fast-model@openai"
-                return SimpleNamespace(model_name=model_name)
-
-            async def save(self) -> None:
-                self.saved = True
-
-        fake_config = _FakeConfig()
+        config = Config.model_validate(
+            {
+                "provider_list": [
+                    {
+                        "provider_name": "openai",
+                        "provider_label": "OpenAI",
+                        "protocol": "openai",
+                        "api_key": "test-key",
+                        "model_list": [
+                            {"model_id": "fast-model-id", "model_name": "fast-model", "model_label": "Fast Model"}
+                        ],
+                    }
+                ],
+            }
+        )
 
         async def _emit_event(event: events.Event) -> None:
             emitted.append(event)
@@ -660,15 +798,9 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
                 ),
             )
 
-        monkeypatch.setattr(runtime_mod, "load_config", lambda: cast(Any, fake_config))
-
-        def _create_llm_client(_llm_config: Any) -> Any:
-            return SimpleNamespace(model_name="fast-model-id")
-
+        monkeypatch.setattr(runtime_mod, "load_config", lambda: config)
         monkeypatch.setattr(
-            runtime_mod,
-            "create_llm_client",
-            _create_llm_client,
+            runtime_mod, "create_llm_client", lambda llm_config: SimpleNamespace(model_name=llm_config.model_id)
         )
 
         handler = runtime_mod.ConfigHandler(
@@ -695,18 +827,17 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
         assert fast_payload.options[0].description == "inherit from main agent: main-model"
         assert fast_payload.options[0].model is None
         assert fast_payload.options[1].model == runtime_mod.build_model_catalog_entry(
-            fake_config.iter_model_entries(only_available=True, include_disabled=False)[0]
+            config.iter_model_entries(only_available=True, include_disabled=False)[0]
         )
         assert all(option.model is None for option in top_level_payload.options)
 
         assert runner.get_session_llm_clients(session.id).fast is not None
         assert runner.get_session_llm_clients(session.id).fast.model_name == "fast-model-id"
-        assert fake_config.fast_model == "fast-model@openai"
-        assert fake_config.saved is True
+        assert config.fast_model == "fast-model@openai"
 
         assert len(emitted) == 1
         assert isinstance(emitted[0], events.NoticeEvent)
-        assert emitted[0].content == "Fast model: fast-model-id (saved in ~/.klaude/klaude-config.yaml)"
+        assert emitted[0].content == "Fast model: Fast Model (OpenAI) (saved in ~/.klaude/klaude-config.yaml)"
 
     arun(_test())
 
@@ -839,7 +970,7 @@ def test_request_sub_agent_model_operation_selects_compact_model(
                 self, model_selector: str, fallback_preference: Any
             ) -> list[Any]:
                 assert model_selector == "compact-model@openai"
-                return [SimpleNamespace(selector=model_selector)]
+                return [SimpleNamespace(selector=model_selector, model_label="Compact Model")]
 
             async def save(self) -> None:
                 self.saved = True
@@ -889,7 +1020,7 @@ def test_request_sub_agent_model_operation_selects_compact_model(
         assert len(emitted) == 1
         assert isinstance(emitted[0], events.CompactModelChangedEvent)
         assert emitted[0].saved_as_default is True
-        assert "saved in ~/.klaude/klaude-config.yaml" in emitted[0].model_display
+        assert emitted[0].model_display == "Compact Model (saved in ~/.klaude/klaude-config.yaml)"
 
     asyncio.run(_test())
 
@@ -912,7 +1043,7 @@ def test_change_sub_agent_model_always_persists_to_config(
 
             def iter_model_config_candidates(self, model_name: str) -> list[Any]:
                 assert model_name == "new-model@openai"
-                return [SimpleNamespace(model_name="new-model", selector="new-model@openai")]
+                return [SimpleNamespace(model_name="new-model", model_label="New Model", selector="new-model@openai")]
 
             async def save(self) -> None:
                 self.saved = True
@@ -948,7 +1079,7 @@ def test_change_sub_agent_model_always_persists_to_config(
         assert fake_config.saved is True
         assert len(emitted) == 1
         assert isinstance(emitted[0], events.SubAgentModelChangedEvent)
-        assert emitted[0].model_display == "new-model (saved in ~/.klaude/klaude-config.yaml)"
+        assert emitted[0].model_display == "New Model (saved in ~/.klaude/klaude-config.yaml)"
         assert emitted[0].saved_as_default is True
 
     arun(_test())

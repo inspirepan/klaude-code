@@ -604,7 +604,8 @@ async def _run_local_ui(
             )
         )
         if result.save_as_default and input_provider is not None:
-            input_provider.show_toast(f"Saved default: {result.selector}")
+            label = client.session_info().model_label or result.selector
+            input_provider.show_toast(f"Saved default: {label}")
 
     async def _cycle_effort_from_prompt() -> None:
         nonlocal pending_effort_for_session
@@ -620,7 +621,7 @@ async def _run_local_ui(
         target = next_effort(info.supported_efforts, base_effort)
         if target is None:
             if input_provider is not None:
-                label = info.active_model_name or info.model_config_name or "Current model"
+                label = info.model_label or info.active_model_name or info.model_config_name or "Current model"
                 input_provider.show_toast(f"{label} does not support switching effort")
             return
         pending_effort_for_session = (session_id, target)

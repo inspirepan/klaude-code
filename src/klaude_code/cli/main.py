@@ -468,7 +468,7 @@ def main_callback(
                 from klaude_code.log import log
 
                 asyncio.run(cfg.save())
-                log(f"Saved main_model={chosen_model} to {config_path}")
+                log(f"Saved main_model={cfg.format_model_selector_for_display(chosen_model)} to {config_path}")
             elif isinstance(main_model, str):
                 chosen_model = main_model
 

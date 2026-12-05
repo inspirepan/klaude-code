@@ -80,6 +80,8 @@ async def _request(method: str, path: str, body: dict[str, Any], params: dict[st
                     if not include_history:
                         continue
                     row["online"] = False
+            if params.get("include_model_source") and not row["online"]:
+                row["_model_source"] = "selector" if summary.model_config_name else "api_id"
             states = params.get("state")
             if states and row["state"] not in states:
                 continue
@@ -96,11 +98,17 @@ async def _request(method: str, path: str, body: dict[str, Any], params: dict[st
     summary = _resolve(summaries, target)
     record = online.get(summary.id)
     if action in {"output", "brief"}:
+        include_model_source = action == "brief" and params.get("include_model_source")
+        if include_model_source:
+            params = {key: value for key, value in params.items() if key != "include_model_source"}
         if record is not None:
             with contextlib.suppress(OSError, ValueError, TimeoutError):
                 return await call_endpoint(record, "snapshot", session_id=summary.id, **params)
         session = await asyncio.to_thread(Session.load, summary.id, work_dir=Path(summary.work_dir))
-        return session_snapshot(session, turns=params.get("turns"), transcript=bool(params.get("transcript")))
+        snapshot = session_snapshot(session, turns=params.get("turns"), transcript=bool(params.get("transcript")))
+        if include_model_source:
+            snapshot["_model_source"] = "selector" if session.model_config_name else "api_id"
+        return snapshot
     if record is None:
         raise ValueError(f"Session {summary.id} is offline; resume it explicitly with klaude -r")
     if action in {"send", "send-active"}:

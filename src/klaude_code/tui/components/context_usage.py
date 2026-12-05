@@ -88,10 +88,9 @@ def _render_grid_rows(usage: ContextUsageUIExtra) -> list[Text]:
 
 def _render_side_lines(usage: ContextUsageUIExtra) -> list[Text]:
     limit = usage.context_limit
-    lines: list[Text] = [
-        Text(usage.model_name, style=ThemeKey.SESSION_STATUS_BOLD),
-        Text(usage.model_id, style=ThemeKey.CONTEXT_FREE),
-    ]
+    lines = [Text(usage.model_label or usage.model_name, style=ThemeKey.SESSION_STATUS_BOLD)]
+    if usage.model_id:
+        lines.append(Text(f"Model ID: {usage.model_id}", style=ThemeKey.CONTEXT_FREE))
 
     if limit > 0:
         total = Text(

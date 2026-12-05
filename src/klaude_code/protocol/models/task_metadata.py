@@ -49,7 +49,7 @@ class TaskMetadata(BaseModel):
 
     @staticmethod
     def aggregate_by_model(metadata_list: list[TaskMetadata]) -> list[TaskMetadata]:
-        """Aggregate multiple TaskMetadata by (model_name, provider, currency)."""
+        """Group usage by (model_name, provider, currency), keeping the last non-empty labels."""
         aggregated: dict[tuple[str, str | None, str], TaskMetadata] = {}
 
         for meta in metadata_list:
@@ -70,6 +70,8 @@ class TaskMetadata(BaseModel):
             if agg.usage is None:
                 continue
 
+            agg.model_label = meta.model_label or agg.model_label
+            agg.provider_label = meta.provider_label or agg.provider_label
             TaskMetadata.merge_usage(agg.usage, usage)
 
         return sorted(

@@ -11,6 +11,8 @@ from typer.testing import CliRunner
 
 from klaude_code.app.session_lease import SessionInUseError
 from klaude_code.cli import main as cli_main
+from klaude_code.config.config import Config
+from klaude_code.config.loader import load_user_config_from_disk
 from klaude_code.tui.command.model_picker import ModelSelectResult, ModelSelectStatus
 
 
@@ -131,23 +133,34 @@ def test_continue_with_explicit_model_uses_local_runtime(interactive, monkeypatc
 
 
 def test_picker_selection_saved_before_local_start(interactive, monkeypatch: pytest.MonkeyPatch) -> None:
-    saved = []
-
-    class Config:
-        main_model = None
-
-        async def save(self):
-            saved.append(self.main_model)
-
-    config = Config()
+    config = Config.model_validate(
+        {
+            "provider_list": [
+                {
+                    "provider_name": "test",
+                    "provider_label": "Test Provider",
+                    "protocol": "openai",
+                    "api_key": "test-only-key",
+                    "model_list": [{"model_name": "picked", "model_id": "upstream-id", "model_label": "Picked Model"}],
+                }
+            ]
+        }
+    )
+    selector = "picked@test"
+    logged: list[str] = []
     monkeypatch.setattr("klaude_code.config.load_config", lambda: config)
+    monkeypatch.setattr("klaude_code.log.log", logged.append)
     monkeypatch.setattr(
         "klaude_code.tui.command.model_picker.select_model_interactive",
-        lambda **_kwargs: ModelSelectResult(status=ModelSelectStatus.SELECTED, model="sonnet@openrouter"),
+        lambda **_kwargs: ModelSelectResult(status=ModelSelectStatus.SELECTED, model=selector),
     )
     invoke()
-    assert saved == ["sonnet@openrouter"]
-    assert interactive["model"] == "sonnet@openrouter"
+
+    saved = load_user_config_from_disk()
+    assert saved is not None
+    assert saved.main_model == selector
+    assert interactive["model"] == selector
+    assert any(line.startswith("Saved main_model=Picked Model (Test Provider) to ") for line in logged)
 
 
 def test_resume_by_id_uses_selected_history_directory(

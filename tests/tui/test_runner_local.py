@@ -536,7 +536,10 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("save_as_default", [False, True])
-def test_prompt_picker_submits_all_saved_efforts(monkeypatch: pytest.MonkeyPatch, save_as_default: bool) -> None:
+@pytest.mark.parametrize("model_label", ["Selected Model", None])
+def test_prompt_picker_submits_all_saved_efforts(
+    monkeypatch: pytest.MonkeyPatch, save_as_default: bool, model_label: str | None
+) -> None:
     from klaude_code.tui.terminal.model_selector import ModelSelectionResult
 
     selection = ModelSelectionResult(
@@ -544,6 +547,15 @@ def test_prompt_picker_submits_all_saved_efforts(monkeypatch: pytest.MonkeyPatch
         save_as_default=save_as_default,
         model_efforts={"one@provider": "high", "two@provider": "low"},
     )
+
+    original_submit_and_wait = FakeRuntimeClient.submit_and_wait
+
+    async def submit_and_wait(client: FakeRuntimeClient, operation: op.Operation) -> None:
+        await original_submit_and_wait(client, operation)
+        if isinstance(operation, op.ChangeModelOperation):
+            client._info = replace(client.session_info(), model_config_name=selection.selector, model_label=model_label)
+
+    monkeypatch.setattr(FakeRuntimeClient, "submit_and_wait", submit_and_wait)
 
     async def script(_client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
         assert FakeInputProvider.instance is not None
@@ -557,7 +569,27 @@ def test_prompt_picker_submits_all_saved_efforts(monkeypatch: pytest.MonkeyPatch
     assert operation.model_efforts == selection.model_efforts
     provider = FakeInputProvider.instance
     assert provider is not None
-    assert (("toast", f"Saved default: {selection.selector}") in provider.call_log) is save_as_default
+    toasts = [call for call in provider.call_log if call[0] == "toast"]
+    assert toasts == ([("toast", f"Saved default: {model_label or selection.selector}")] if save_as_default else [])
+
+
+def test_prompt_effort_toast_uses_active_model_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
+        provider = FakeInputProvider.instance
+        assert provider is not None
+        client._info = replace(
+            client.session_info(),
+            model_config_name="selected@provider",
+            active_model_name="fallback",
+            model_label="Fallback Model",
+            supported_efforts=(),
+        )
+        await provider.kwargs["on_cycle_effort"]()
+        assert ("toast", "Fallback Model does not support switching effort") in provider.call_log
+        yield UserInputPayload(text="exit")
+
+    client = run_scenario(monkeypatch, script)
+    assert client.ops_of(op.ChangeEffortOperation) == []
 
 
 @pytest.mark.parametrize("result", ["models", "empty", "error"])

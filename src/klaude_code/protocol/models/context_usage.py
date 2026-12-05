@@ -47,6 +47,7 @@ class ContextUsageUIExtra(BaseModel):
 
     model_name: str
     model_id: str
+    model_label: str | None = None
     used_tokens: int
     context_limit: int
     categories: list[ContextCategory] = Field(default_factory=lambda: [])

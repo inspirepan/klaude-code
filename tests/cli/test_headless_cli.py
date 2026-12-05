@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
-from klaude_code.cli import headless_cmd
+from klaude_code.cli import cost_cmd, headless_cmd, process_client
 from klaude_code.cli.headless_cmd import (
     EXIT_FAILED,
     EXIT_WAITING_INPUT,
@@ -20,6 +21,10 @@ from klaude_code.cli.headless_cmd import (
     _split_targets,  # pyright: ignore[reportPrivateUsage]
     _watch_ps_rows,  # pyright: ignore[reportPrivateUsage]
 )
+from klaude_code.config import Config, model_display
+from klaude_code.config.config import ModelConfig, ProviderConfig
+from klaude_code.protocol.llm_param import LLMClientProtocol
+from klaude_code.session import Session
 
 
 def test_split_targets_mixes_spaces_and_commas() -> None:
@@ -125,7 +130,7 @@ def test_brief_shows_request_and_recent_tools(
             "diff_lines_removed": 2,
         },
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args: body)
+    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
 
     result = CliRunner().invoke(app, ["brief", "session-id", *(["--json"] if json_mode else [])])
 
@@ -156,7 +161,7 @@ def test_brief_preserves_latest_text_and_both_ends_of_earlier_text(
         "last_assistant_message": latest,
         "assistant_streaming": streaming,
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args: body)
+    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
 
     result = CliRunner().invoke(app, ["brief", "session-id", "--max-chars", "1400"])
 
@@ -184,7 +189,7 @@ def test_brief_long_latest_text_preserves_tail_or_full_text(
         "recent_assistant_messages": ["earlier", latest],
         "last_assistant_message": latest,
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args: body)
+    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
 
     args = ["brief", "session-id", "--max-chars", "500", *(["--full-last"] if full_last else [])]
     result = CliRunner().invoke(app, args)
@@ -239,6 +244,154 @@ def test_ps_watch_and_json_are_mutually_exclusive() -> None:
 
     assert result.exit_code == 2
     assert "--watch and --json are mutually exclusive" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "raw", "display"),
+    [
+        (["ps"], "live:high@test", "live:high@test"),
+        (["ps", "--watch"], "unique-id", "Legacy Model"),
+        (["brief", "session-id"], "unique-id", "Legacy Model"),
+        (["brief", "session-id"], "shared-id", "shared-id"),
+    ],
+)
+def test_headless_model_labels_are_display_only(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], raw: str, display: str
+) -> None:
+    from klaude_code.cli.main import app
+
+    config = Config(
+        provider_list=[
+            ProviderConfig(
+                provider_name="test",
+                provider_label="T",
+                protocol=LLMClientProtocol.OPENAI,
+                model_list=[
+                    ModelConfig(
+                        model_name="live",
+                        model_id="shared-id",
+                        model_alias=["shared-id"],
+                        model_label="Live",
+                        supported_efforts=["high"],
+                    ),
+                    ModelConfig(model_name="legacy", model_id="unique-id", model_label="Legacy Model"),
+                ],
+            ),
+            ProviderConfig(
+                provider_name="other",
+                protocol=LLMClientProtocol.OPENAI,
+                model_list=[ModelConfig(model_id="shared-id", model_label="Other Model")],
+            ),
+        ],
+    )
+    monkeypatch.setattr(model_display, "load_config", lambda: config)
+    body = {"id": "session-id", "state": "idle", "model": raw}
+    monkeypatch.setattr(
+        headless_cmd, "_api", lambda *_args, **_kwargs: {"sessions": [body]} if args[0] == "ps" else body
+    )
+
+    def watch_once(fetch: Callable[[], list[dict[str, Any]]], update: Callable[[list[dict[str, Any]]], None]) -> None:
+        _watch_ps_rows(fetch, update, max_refreshes=1)
+
+    monkeypatch.setattr(headless_cmd, "_watch_ps_rows", watch_once)
+    runner = CliRunner()
+    result = runner.invoke(app, args, env={"COLUMNS": "120"})
+    assert result.exit_code == 0, result.output
+    assert display in result.output
+    if raw != display:
+        assert raw not in result.output
+
+    machine = runner.invoke(app, [*[arg for arg in args if arg != "--watch"], "--json"])
+    assert machine.exit_code == 0, machine.output
+    assert json.loads(machine.output) == ({"sessions": [body]} if args[0] == "ps" else body)
+
+
+@pytest.mark.parametrize(
+    ("selector", "online", "expected"),
+    [("shared", False, "First Model"), (None, False, "Second Model"), ("shared", True, "shared")],
+)
+def test_headless_model_label_uses_known_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str | None, online: bool, expected: str
+) -> None:
+    from klaude_code.cli.main import app
+
+    config = Config(
+        provider_list=[
+            ProviderConfig(
+                provider_name="first",
+                protocol=LLMClientProtocol.OPENAI,
+                model_list=[
+                    ModelConfig(model_name="shared", model_id="first-actual", model_label="First Model"),
+                ],
+            ),
+            ProviderConfig(
+                provider_name="second",
+                protocol=LLMClientProtocol.OPENAI,
+                model_list=[
+                    ModelConfig(model_name="second-model", model_id="shared", model_label="Second Model"),
+                ],
+            ),
+        ],
+    )
+    monkeypatch.setattr(model_display, "load_config", lambda: config)
+    session = Session.create(work_dir=tmp_path)
+    session.model_config_name = selector
+    session.model_name = "first-actual" if selector else "shared"
+    session.ensure_meta_exists()
+
+    if online:
+
+        async def online_sessions() -> dict[str, object]:
+            return {session.id: object()}
+
+        async def snapshot(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+            assert "include_model_source" not in kwargs
+            return {"id": session.id, "state": "idle", "model": "shared"}
+
+        monkeypatch.setattr(process_client, "_online", online_sessions)
+        monkeypatch.setattr(process_client, "call_endpoint", snapshot)
+
+    runner = CliRunner()
+    for args in (["ps", "--history"], ["brief", session.id]):
+        human = runner.invoke(app, args)
+        assert human.exit_code == 0, human.output
+        assert expected in human.output
+        assert all(label not in human.output for label in {"First Model", "Second Model"} - {expected})
+
+        machine = runner.invoke(app, [*args, "--json"])
+        assert machine.exit_code == 0, machine.output
+        payload = json.loads(machine.output)
+        row = payload["sessions"][0] if args[0] == "ps" else payload
+        assert row["model"] == "shared"
+        assert row.get("model_config_name") == (selector if args[0] == "ps" else None)
+        assert "_model_source" not in row
+
+
+@pytest.mark.parametrize(
+    "invalid_config",
+    [b"provider_list:\n  - provider_name: test\n    model_list: [typo]\n", b"\xff", b"main_model: 2026-02-30\n"],
+    ids=["invalid-model-entry", "non-utf8", "invalid-date"],
+)
+def test_invalid_config_keeps_saved_views_readable(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path, invalid_config: bytes
+) -> None:
+    from klaude_code.cli.main import app
+
+    config_path = isolated_home / ".klaude" / "klaude-config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_bytes(invalid_config)
+    session = Session.create(work_dir=tmp_path)
+    session.model_config_name = "saved-raw-model"
+    session.ensure_meta_exists()
+    stats = cost_cmd.ModelUsageStats(model_name="saved-raw-model", provider="test", input_tokens=100)
+    day = cost_cmd.DailyStats(date="2026-01-01", by_model={(stats.model_name, stats.provider): stats})
+    monkeypatch.setattr(cost_cmd, "aggregate_all_sessions", lambda: {day.date: day})
+
+    runner = CliRunner()
+    for args in (["ps", "--history"], ["brief", session.id], ["cost", "--all"]):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.exception
+        assert "saved-raw-model" in result.output
 
 
 def test_ps_json_omits_null_fields(monkeypatch: pytest.MonkeyPatch) -> None:

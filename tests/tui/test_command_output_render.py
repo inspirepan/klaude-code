@@ -116,12 +116,12 @@ def test_session_stats_empty_state(width: int) -> None:
 
 
 def test_session_stats_legacy_does_not_invent_agent_attribution() -> None:
-    meta = TaskMetadata(model_name="old-model", usage=Usage(input_tokens=10, input_cost=1))
+    meta = TaskMetadata(model_name="old-model", provider="old-provider", usage=Usage(input_tokens=10, input_cost=1))
 
     output = _render_stats(_stats(by_model=[meta]), 80)
 
     assert "Agent attribution unavailable (legacy)" in output
-    assert "old-model" in output and "USD 1.0000" in output
+    assert "old-model via old-provider" in output and "USD 1.0000" in output
     assert "Main agent" not in output
 
 
@@ -171,7 +171,15 @@ def test_session_stats_cost_first_sorting_preserves_metrics_and_unknowns(width: 
     unknown = cheap.model_copy(update={"description": "unknown run", "usage": None})
     runs = [cheap, unknown, free, expensive]
 
-    output = _render_stats(_stats(sub_agent_runs=runs), width)
+    main = TaskMetadata(
+        model_name="routed-model",
+        provider="openrouter/Amazon Bedrock",
+        model_label="Routed Model",
+        provider_label="OpenRouter",
+        usage=Usage(input_cost=1),
+    )
+    stats = _stats(main_agent_by_model=TaskMetadata.aggregate_by_model([main]), sub_agent_runs=runs)
+    output = _render_stats(stats, width)
     flat = " ".join(output.split())
 
     assert output.index("expensive run") < output.index("cheap run") < output.index("free run")
@@ -191,7 +199,9 @@ def test_session_stats_cost_first_sorting_preserves_metrics_and_unknowns(width: 
     ]:
         assert metric in flat
     assert "1m05s" in flat
-    assert "model via chatgpt" in flat
+    assert flat.count("Model Label via ChatGPT") == len(runs)
+    assert "Routed Model via OpenRouter / Amazon Bedrock" in flat
+    assert "routed-model" not in flat and "model via chatgpt" not in flat
     assert runs == [cheap, unknown, free, expensive]
 
 

@@ -7,9 +7,12 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import typer
+
+if TYPE_CHECKING:
+    from klaude_code.config import Config
 
 WAIT_POLL_INTERVAL_SECONDS = 1.0
 PS_WATCH_INTERVAL_SECONDS = 1.0
@@ -146,6 +149,7 @@ def _fetch_rows(
     include_archived: bool = False,
     include_children: bool = False,
     include_history: bool = True,
+    include_model_source: bool = False,
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"limit": limit, "history": include_history}
     if targets:
@@ -160,6 +164,8 @@ def _fetch_rows(
         params["include_archived"] = True
     if include_children:
         params["include_children"] = True
+    if include_model_source:
+        params["include_model_source"] = True
     body = _api("GET", "/api/headless/sessions", params=params)
     sessions = body.get("sessions", [])
     return sessions if isinstance(sessions, list) else []
@@ -253,7 +259,34 @@ def _ps_status_text(status: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _ps_table_rows(rows: list[dict[str, Any]]) -> list[tuple[str, ...]]:
+def _format_session_model(row: dict[str, Any], config: Config | None) -> str:
+    model = row.get("model")
+    if not model:
+        return "-"
+    if config is None:
+        return model
+
+    from klaude_code.config.model_display import format_model_id_for_display
+
+    source = row.get("_model_source")
+    if source == "selector":
+        return config.format_model_selector_for_display(model)
+    id_label = format_model_id_for_display(config, model)
+    if source == "api_id" or id_label is None:
+        return id_label or model
+
+    selector_label = config.format_model_selector_for_display(model)
+    if id_label == selector_label:
+        return selector_label
+    # A merged snapshot may contain a selector even when it has no label.
+    try:
+        is_selector = config.resolve_model_location(model) is not None
+    except ValueError:
+        is_selector = False
+    return model if is_selector else id_label
+
+
+def _ps_table_rows(rows: list[dict[str, Any]], config: Config | None = None) -> list[tuple[str, ...]]:
     table_rows: list[tuple[str, ...]] = []
     for row in rows:
         updated_at = float(row.get("updated_at") or 0.0)
@@ -273,7 +306,7 @@ def _ps_table_rows(rows: list[dict[str, Any]]) -> list[tuple[str, ...]]:
             (
                 session,
                 _ps_status_text(row.get("status") or {}),
-                _ps_text(row.get("model") or "-", 28),
+                _ps_text(_format_session_model(row, config), 28),
                 recent,
                 _ps_text(_abbrev_home(str(row.get("work_dir") or "-")), 40),
             )
@@ -281,10 +314,12 @@ def _ps_table_rows(rows: list[dict[str, Any]]) -> list[tuple[str, ...]]:
     return table_rows
 
 
-def _print_ps_table(rows: list[dict[str, Any]]) -> None:
+def _print_ps_table(rows: list[dict[str, Any]], config: Config | None) -> None:
     from rich.console import Console
 
-    Console(file=sys.stdout, width=120, color_system=None, force_terminal=False).print(_build_ps_rich_table(rows))
+    Console(file=sys.stdout, width=120, color_system=None, force_terminal=False).print(
+        _build_ps_rich_table(rows, config)
+    )
 
 
 _PS_STATE_STYLES = {
@@ -295,14 +330,14 @@ _PS_STATE_STYLES = {
 _PS_COLUMN_STYLES = {"SESSION": "cyan", "MODEL": "dim", "DIR": "dim"}
 
 
-def _build_ps_rich_table(rows: list[dict[str, Any]]) -> Any:
+def _build_ps_rich_table(rows: list[dict[str, Any]], config: Config | None) -> Any:
     from rich.table import Table
     from rich.text import Text
 
     table = Table(box=None, expand=True, header_style="bold", pad_edge=False, leading=1)
     for column, minimum, ratio in zip(_PS_COLUMNS, (18, 20, 8, 10, 8), (3, 4, 2, 3, 2), strict=True):
         table.add_column(column, min_width=minimum, ratio=ratio, no_wrap=True, overflow="ellipsis")
-    for raw, cells in zip(rows, _ps_table_rows(rows), strict=True):
+    for raw, cells in zip(rows, _ps_table_rows(rows, config), strict=True):
         state = (raw.get("status") or {}).get("category", "")
         rich_cells: list[Any] = []
         for column, cell in zip(_PS_COLUMNS, cells, strict=True):
@@ -319,10 +354,10 @@ def _build_ps_rich_table(rows: list[dict[str, Any]]) -> Any:
     return table
 
 
-def _print_ps_rich_table(rows: list[dict[str, Any]]) -> None:
+def _print_ps_rich_table(rows: list[dict[str, Any]], config: Config | None) -> None:
     from rich.console import Console
 
-    Console().print(_build_ps_rich_table(rows))
+    Console().print(_build_ps_rich_table(rows, config))
 
 
 def _watch_ps_rows(
@@ -347,9 +382,12 @@ def _run_ps_watch(fetch: Callable[[], list[dict[str, Any]]]) -> None:
     from rich.console import Console
     from rich.live import Live
 
+    from klaude_code.config.model_display import load_model_display_config
+
+    config = load_model_display_config()
     console = Console()
-    with Live(_build_ps_rich_table([]), console=console, refresh_per_second=4) as live:
-        _watch_ps_rows(fetch, lambda rows: live.update(_build_ps_rich_table(rows), refresh=True))
+    with Live(_build_ps_rich_table([], config), console=console, refresh_per_second=4) as live:
+        _watch_ps_rows(fetch, lambda rows: live.update(_build_ps_rich_table(rows, config), refresh=True))
 
 
 def _write_follow_text(text: str) -> None:
@@ -594,6 +632,7 @@ def ps_command(
             include_archived=show_all,
             include_children=tree,
             include_history=history or show_all,
+            include_model_source=not json_,
         )
         return _order_rows_as_tree(rows) if tree else rows
 
@@ -612,11 +651,14 @@ def ps_command(
         typer.echo("no sessions")
         return
 
+    from klaude_code.config.model_display import load_model_display_config
+
+    config = load_model_display_config()
     # Pipes share the human layout without terminal control sequences.
     if sys.stdout.isatty():
-        _print_ps_rich_table(rows)
+        _print_ps_rich_table(rows, config)
     else:
-        _print_ps_table(rows)
+        _print_ps_table(rows, config)
 
 
 # -- brief --
@@ -655,10 +697,13 @@ def brief_command(
     In-progress assistant text is included and marked as streaming.
     Metadata and pending requests are never cut to meet the budget.
     """
-    body = _api("GET", f"/api/headless/sessions/{target}/brief")
+    params = None if json_ else {"include_model_source": True}
+    body = _api("GET", f"/api/headless/sessions/{target}/brief", params=params)
     if json_:
         _print_json(body)
         return
+
+    from klaude_code.config.model_display import load_model_display_config
 
     lines: list[str] = []
     name = body.get("name")
@@ -678,7 +723,7 @@ def brief_command(
         lines.append(f"background agents: {body['background_agent_count']} running")
     if body.get("title"):
         lines.append(f"title: {body.get('title')}")
-    lines.append(f"model: {body.get('model') or '-'}")
+    lines.append(f"model: {_format_session_model(body, load_model_display_config())}")
     lines.append(f"dir: {_abbrev_home(str(body.get('work_dir') or '-'))}")
     if body.get("agent_type"):
         lines.append(f"agent: {body.get('agent_type')}")

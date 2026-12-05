@@ -11,7 +11,7 @@ from klaude_code.agent.context_usage import analyze_context_usage
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.agent.runtime.llm import FallbackLLMClient, create_llm_client_for_candidates
 from klaude_code.agent.session_stats import build_session_stats_ui_extra
-from klaude_code.config import format_model_preference, load_config, prioritize_model_preference
+from klaude_code.config import load_config, prioritize_model_preference
 from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_catalog import build_model_catalog_entry
 from klaude_code.config.model_matcher import match_model_from_config
@@ -246,7 +246,7 @@ class ConfigHandler:
             if not candidates:
                 _ = config.get_model_config(model_name)
                 raise ValueError(f"Unknown model: {model_name}")
-            display_model = candidates[0].model_name
+            display_model = candidates[0].model_label or candidates[0].model_name
 
         role_key = get_sub_agent_profile(sub_agent_type).name
         if model_name is None:
@@ -284,6 +284,8 @@ class ConfigHandler:
             session_clients.compact = new_client
             agent.compact_llm_client = new_client
             display_model = new_client.model_name
+            if operation.save_as_default and candidates[0].model_label:
+                display_model = candidates[0].model_label
 
         if operation.save_as_default:
             config.compact_model = model_name
@@ -464,12 +466,14 @@ class ConfigHandler:
                     )
                     if saved:
                         if save_as_default:
+                            display_model = SubAgentModelResolver(config).format_model_preference_for_display(
+                                config.main_model
+                            )
                             await self._emit_event(
                                 events.NoticeEvent(
                                     session_id=operation.session_id,
                                     content=(
-                                        "Main model: "
-                                        f"{format_model_preference(config.main_model) or selected_model} "
+                                        f"Main model: {display_model or selected_model} "
                                         "(saved in ~/.klaude/klaude-config.yaml)"
                                     ),
                                 )
@@ -487,8 +491,14 @@ class ConfigHandler:
                 )
             )
             if save_as_default:
+                llm_client = agent.profile.llm_client
+                model_label = (
+                    llm_client.active_candidate.model_label if isinstance(llm_client, FallbackLLMClient) else None
+                )
                 await self._emit_event(
-                    events.NoticeEvent(session_id=operation.session_id, content=f"Saved default: {selected_model}")
+                    events.NoticeEvent(
+                        session_id=operation.session_id, content=f"Saved default: {model_label or selected_model}"
+                    )
                 )
 
         await self._agent_operation_handler.run_background_operation(
@@ -630,6 +640,8 @@ class ConfigHandler:
                 if operation.save_as_default:
                     config.fast_model = config_model
                     await config.save()
+                    if config_model is not None:
+                        display_model = config.format_model_selector_for_display(config_model)
 
                 saved_note = " (saved in ~/.klaude/klaude-config.yaml)" if operation.save_as_default else ""
                 await self._emit_event(
@@ -695,15 +707,13 @@ class ConfigHandler:
         agent = await self._agent_operation_handler.ensure_agent(operation.session_id)
         profile = agent.profile
         llm_client = profile.llm_client
-        await self._emit_event(
-            events.ContextUsageEvent(
-                session_id=agent.session.id,
-                usage=await analyze_context_usage(
-                    session=agent.session,
-                    system_prompt=profile.system_prompt,
-                    tools=profile.tools,
-                    llm_config=llm_client.get_llm_config(),
-                    model_name=llm_client.model_name,
-                ),
-            )
+        model_label = llm_client.active_candidate.model_label if isinstance(llm_client, FallbackLLMClient) else None
+        usage = await analyze_context_usage(
+            session=agent.session,
+            system_prompt=profile.system_prompt,
+            tools=profile.tools,
+            llm_config=llm_client.get_llm_config(),
+            model_name=llm_client.model_name,
         )
+        usage.model_label = model_label
+        await self._emit_event(events.ContextUsageEvent(session_id=agent.session.id, usage=usage))

@@ -74,22 +74,31 @@ def test_main_model_summary_retains_context_and_execution_metrics(tmp_path: Path
     session = Session(work_dir=tmp_path)
     first = TaskMetadata(
         model_name="main",
+        provider="main-provider",
+        model_label="Old Model Label",
+        provider_label="Main Provider",
         usage=Usage(output_tokens=100, throughput_tps=10, context_size=1000, context_limit=10000, max_tokens=1000),
         task_duration_s=20,
         step_count=2,
     )
-    latest = TaskMetadata(
+    renamed = TaskMetadata(
         model_name="main",
+        provider="main-provider",
+        model_label="New Model Label",
         usage=Usage(output_tokens=300, throughput_tps=30, context_size=2000),
         task_duration_s=40,
         step_count=3,
     )
     other = TaskMetadata(model_name="other", usage=Usage(output_tokens=100), task_duration_s=99, step_count=9)
-    session.conversation_history.extend(TaskMetadataItem(main_agent=meta) for meta in [first, other, latest])
+    legacy = TaskMetadata(model_name="main", provider="main-provider", usage=Usage())
+    session.conversation_history.extend(TaskMetadataItem(main_agent=meta) for meta in [first, other, renamed, legacy])
 
     stats = build_session_stats_ui_extra(session)
     main = next(meta for meta in stats.main_agent_by_model if meta.model_name == "main")
 
+    assert main.provider == "main-provider"
+    assert main.model_label == "New Model Label"
+    assert main.provider_label == "Main Provider"
     assert main.task_duration_s == 60
     assert main.step_count == 5
     assert main.usage is not None
@@ -97,6 +106,7 @@ def test_main_model_summary_retains_context_and_execution_metrics(tmp_path: Path
     assert main.usage.context_limit == 10000
     assert main.usage.max_tokens == 1000
     assert main.usage.throughput_tps == 25
+    assert first.model_label == "Old Model Label"
     assert first.task_duration_s == 20 and first.step_count == 2
     assert first.usage is not None and first.usage.context_size == 1000
 

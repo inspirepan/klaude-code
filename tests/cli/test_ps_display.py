@@ -43,7 +43,8 @@ def test_rich_keeps_attention_and_execution_visible_at_narrow_widths(width: int)
         owned={"active_agents": 2, "active_shells": 1},
     )
     output = io.StringIO()
-    Console(file=output, width=width, color_system=None).print(headless_cmd._build_ps_rich_table([row]))  # pyright: ignore[reportPrivateUsage]
+    table = headless_cmd._build_ps_rich_table([row], config=None)  # pyright: ignore[reportPrivateUsage]
+    Console(file=output, width=width, color_system=None).print(table)
     text = output.getvalue()
 
     for expected in (

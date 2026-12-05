@@ -12,9 +12,11 @@ import pydantic
 import typer
 from rich.box import Box
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from klaude_code.agent.session_stats import format_cost, format_tokens
+from klaude_code.config.model_display import format_model_id_for_display, load_model_display_config
 from klaude_code.protocol import message
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
 from klaude_code.session.codec import decode_jsonl_line
@@ -97,22 +99,15 @@ def group_models_by_provider(
 ) -> dict[str, ProviderGroup]:
     """Group models by provider hierarchy.
 
-    When split_sub_provider is True, provider strings like "openrouter/Anthropic"
-    are split into top-level "openrouter" and sub-provider "Anthropic".
-    When False (default), the full string is used as the top-level provider.
+    Group by the part before the first slash, with separate subgroups if requested.
 
     Returns dict of ProviderGroup sorted by cost desc.
     """
     provider_groups: dict[str, ProviderGroup] = {}
 
     for stats in models.values():
-        provider_raw = stats.provider or "(unknown)"
-
-        if "/" in provider_raw:
-            top_provider, raw_sub = provider_raw.split("/", 1)
-            sub_provider = raw_sub if split_sub_provider else ""
-        else:
-            top_provider, sub_provider = provider_raw, ""
+        top_provider, _, upstream = (stats.provider or "(unknown)").partition("/")
+        sub_provider = upstream if split_sub_provider else ""
 
         # Initialize top-level provider group
         if top_provider not in provider_groups:
@@ -445,6 +440,10 @@ def format_date_display(date_str: str) -> str:
 
 def render_cost_table(daily_stats: dict[str, DailyStats]) -> Table:
     """Render the cost table using rich."""
+    config = load_model_display_config()
+    configured_providers = (
+        frozenset(entry.provider_name.casefold() for entry in config.provider_list) if config else frozenset()
+    )
     table = Table(
         title="Usage Statistics",
         show_header=True,
@@ -465,10 +464,22 @@ def render_cost_table(daily_stats: dict[str, DailyStats]) -> Table:
     sorted_dates = sorted(daily_stats.keys())
     global_by_model: dict[ModelKey, ModelUsageStats] = {}
 
-    def add_stats_row(stats: ModelUsageStats, prefix: str = "", row_style: str = "") -> None:
+    def add_stats_row(stats: ModelUsageStats, prefix: str = "", row_style: str = "", *, is_model: bool = False) -> None:
         """Add a single stats row to the table."""
         usd_str, cny_str = format_cost_dual(stats.cost_usd, stats.cost_cny)
-        model_col = f"[bright_black dim]{prefix}[/bright_black dim]{stats.model_name}" if prefix else stats.model_name
+        name = stats.model_name
+        if is_model and config is not None:
+            provider = stats.provider
+            base, _, upstream = provider.partition("/")
+            is_router_route = (
+                bool(upstream) and base.casefold() == "openrouter" and "openrouter" in configured_providers
+            )
+            # The full name may also identify a custom provider.
+            if not (is_router_route and provider.casefold() in configured_providers):
+                label = format_model_id_for_display(config, name, provider=base if is_router_route else provider)
+                if label and label != name:
+                    name = escape(label)
+        model_col = f"[bright_black dim]{prefix}[/bright_black dim]{name}" if prefix else name
 
         def fmt(val: str) -> str:
             return f"[{row_style}]{val}[/{row_style}]" if row_style else val
@@ -511,13 +522,13 @@ def render_cost_table(daily_stats: dict[str, DailyStats]) -> Table:
                             model_prefix = "     ╰─ " if is_last_model else "     ├─ "
                         else:
                             model_prefix = " │   ╰─ " if is_last_model else " │   ├─ "
-                        add_stats_row(stats, prefix=model_prefix, row_style="dim")
+                        add_stats_row(stats, prefix=model_prefix, row_style="dim", is_model=True)
             else:
                 # No sub-providers: render two-level tree (direct models)
                 for model_idx, stats in enumerate(group.models):
                     is_last_model = model_idx == len(group.models) - 1
                     model_prefix = " ╰─ " if is_last_model else " ├─ "
-                    add_stats_row(stats, prefix=model_prefix, row_style="dim")
+                    add_stats_row(stats, prefix=model_prefix, row_style="dim", is_model=True)
 
         if show_subtotal:
             subtotal = ModelUsageStats(model_name="(subtotal)")
