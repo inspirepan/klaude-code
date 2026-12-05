@@ -403,6 +403,8 @@ class ModelSelectOverlay:
 
         self._is_open = False
         self._message = "Switch Model"
+        self._models: list[Any] = []
+        self._current_selector: str | None = None
         self._items: list[SelectItem[str]] = []
         self._pointed_at = 0
         self._state = ModelPickerState({})
@@ -482,16 +484,19 @@ class ModelSelectOverlay:
         @kb.add(Keys.Left, filter=is_open, eager=True)
         def _(event: KeyPressEvent) -> None:
             if self._state.step_effort(self._pointed_selector(), -1):
+                self._rebuild_items()
                 event.app.invalidate()
 
         @kb.add(Keys.Right, filter=is_open, eager=True)
         def _(event: KeyPressEvent) -> None:
             if self._state.step_effort(self._pointed_selector(), +1):
+                self._rebuild_items()
                 event.app.invalidate()
 
         @kb.add(Keys.Tab, filter=is_open, eager=True)
         def _(event: KeyPressEvent) -> None:
             if self._state.cycle_speed(self._pointed_selector()):
+                self._rebuild_items()
                 event.app.invalidate()
 
         @kb.add(Keys.Enter, filter=is_open, eager=True)
@@ -640,6 +645,14 @@ class ModelSelectOverlay:
         )
         return ConditionalContainer(content=framed, filter=Condition(lambda: self._is_open))
 
+    def _rebuild_items(self) -> None:
+        self._items = build_model_select_items(
+            self._models,
+            current_selector=self._current_selector,
+            effort_for_selector=self._state.active_effort,
+            speed_for_selector=self._state.active_speed,
+        )
+
     def set_content(
         self,
         *,
@@ -653,12 +666,14 @@ class ModelSelectOverlay:
     ) -> None:
         self._message = message
         self._allow_save_default = allow_save_default
-        self._items = build_model_select_items(list(models), current_selector=initial_selector)
+        self._models = list(models)
+        self._current_selector = initial_selector
         self._state = ModelPickerState(
             build_model_option_infos(models),
             initial_effort=initial_effort,
             initial_speed=initial_speed,
         )
+        self._rebuild_items()
         search = initial_search_text or ""
         self._search_buffer.set_document(Document(text=search, cursor_position=len(search)), bypass_readonly=True)
         self._pointed_at = 0
@@ -728,21 +743,28 @@ def select_model_modal(
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return None
 
-    items = build_model_select_items(
-        list(models),
-        highlighted_selectors=highlighted_selectors,
-        current_selector=initial_selector,
-    )
-    if leading_items:
-        items = [*leading_items, *items]
-    if not items:
-        return None
-
+    model_list = list(models)
     state = ModelPickerState(
-        build_model_option_infos(models),
+        build_model_option_infos(model_list),
         initial_effort=initial_effort,
         initial_speed=initial_speed,
     )
+
+    def build_items() -> list[SelectItem[str]]:
+        built = build_model_select_items(
+            model_list,
+            highlighted_selectors=highlighted_selectors,
+            current_selector=initial_selector,
+            effort_for_selector=state.active_effort,
+            speed_for_selector=state.active_speed,
+        )
+        if leading_items:
+            return [*leading_items, *built]
+        return built
+
+    items = build_items()
+    if not items:
+        return None
     pointed_at = 0
     initial_search = initial_search_text or ""
     search_buffer = Buffer(document=Document(text=initial_search, cursor_position=len(initial_search)))
@@ -835,17 +857,23 @@ def select_model_modal(
 
     @kb.add(Keys.Left, eager=True)
     def _(event: KeyPressEvent) -> None:
+        nonlocal items
         if state.step_effort(pointed_selector(), -1):
+            items = build_items()
             event.app.invalidate()
 
     @kb.add(Keys.Right, eager=True)
     def _(event: KeyPressEvent) -> None:
+        nonlocal items
         if state.step_effort(pointed_selector(), +1):
+            items = build_items()
             event.app.invalidate()
 
     @kb.add(Keys.Tab, eager=True)
     def _(event: KeyPressEvent) -> None:
+        nonlocal items
         if state.cycle_speed(pointed_selector()):
+            items = build_items()
             event.app.invalidate()
 
     @kb.add(Keys.Enter, eager=True)

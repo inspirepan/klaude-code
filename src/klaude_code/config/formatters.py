@@ -47,13 +47,10 @@ def format_model_params(model_params: "LLMConfigModelParameter") -> list[str]:
         parts.append(f"verbosity {model_params.verbosity}")
 
     speed = getattr(model_params, "speed", None)
-    speeds = getattr(model_params, "speeds", None)
     if speed:
         parts.append(f"{speed} mode")
     elif model_params.fast_mode:
         parts.append("fast mode")
-    elif speeds:
-        parts.append(f"speeds {'/'.join(speeds)}")
 
     if model_params.cache_retention:
         parts.append(f"cache retention {model_params.cache_retention}")

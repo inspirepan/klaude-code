@@ -105,11 +105,58 @@ class QuestionPrompt[T]:
 # ---------------------------------------------------------------------------
 
 
+def _format_picker_meta_parts(
+    model: Any,
+    *,
+    effort_override: str | None = None,
+    speed_override: str | None = None,
+) -> list[tuple[str, str]]:
+    """Format concise picker row metadata: ``<effort>`` + ``<speed>`` (omitting noise).
+
+    Drops verbose protocol fields (``summary``, ``verbosity``, ``adaptive thinking``,
+    ``provider routing``, redundant ``reasoning``/``effort`` prefixes) and never
+    shows ``fast`` unless a speed tier is actually active.
+    """
+    parts: list[tuple[str, str]] = []
+
+    if isinstance(model, ModelCatalogEntry):
+        raw_params = model.params
+        effort = effort_override if effort_override is not None else model.default_effort
+        supported_speeds = model.supported_speeds
+        active_speed = speed_override
+    else:
+        raw_params = format_model_params(model)
+        effort = effort_override if effort_override is not None else getattr(model, "effective_effort", None)
+        raw_speeds = getattr(model, "speeds", None)
+        supported_speeds = list(raw_speeds.keys()) if isinstance(raw_speeds, dict) else []
+        active_speed = speed_override if speed_override is not None else getattr(model, "effective_speed", None)
+
+    # Preserve reasoning mode label (e.g. "pro max") when present.
+    pro_label = next((p.removeprefix("reasoning ") for p in raw_params if p.startswith("reasoning pro")), None)
+    if pro_label:
+        parts.append(("class:meta", pro_label))
+    elif effort:
+        parts.append(("class:meta", effort))
+
+    if active_speed:
+        parts.append(("class:accent.yellow", active_speed))
+    elif supported_speeds:
+        parts.append(("class:meta", "standard"))
+
+    for param in raw_params:
+        if param.startswith("thinking budget ") or param == "no vision":
+            parts.append(("class:meta", param))
+
+    return parts
+
+
 def build_model_select_items(
     models: list[Any],
     *,
     highlighted_selectors: set[str] | None = None,
     current_selector: str | None = None,
+    effort_for_selector: Callable[[str], str | None] | None = None,
+    speed_for_selector: Callable[[str], str | None] | None = None,
 ) -> list[SelectItem[str]]:
     """Build SelectItem list from local config or model catalog entries.
 
@@ -172,18 +219,28 @@ def build_model_select_items(
             model_id_str = m.model_id or "N/A"
             display_name = m.model_name
             first_line_prefix = f"{display_name:<{max_model_name_length}}"
-            meta_parts = m.params if isinstance(m, ModelCatalogEntry) else format_model_params(m)
-            meta_str = " · ".join(meta_parts) if meta_parts else ""
+            effort_override = effort_for_selector(m.selector) if effort_for_selector is not None else None
+            speed_override = speed_for_selector(m.selector) if speed_for_selector is not None else None
+            meta_tokens = _format_picker_meta_parts(
+                m,
+                effort_override=effort_override,
+                speed_override=speed_override,
+            )
             title: list[tuple[str, str]] = [
                 ("class:meta", f"{model_idx:>{num_width}}. "),
                 ("class:msg", first_line_prefix),
-                ("class:msg", " → "),
-                ("class:msg class:accent.blue", model_id_str),
             ]
+            if model_id_str != display_name:
+                title.append(("class:msg", " → "))
+                title.append(("class:msg class:accent.blue", model_id_str))
 
-            if meta_str:
-                title.append(("class:msg", " · "))
-                title.append(("class:meta", meta_str))
+            if meta_tokens:
+                sep = " · " if model_id_str != display_name else "  "
+                title.append(("class:meta", sep))
+                for idx_tok, (tok_style, tok_text) in enumerate(meta_tokens):
+                    if idx_tok > 0:
+                        title.append(("class:meta", " · "))
+                    title.append((tok_style, tok_text))
 
             if current_selector and m.selector == current_selector:
                 title.append(("class:meta", "  (current)"))
