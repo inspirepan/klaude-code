@@ -1,18 +1,10 @@
 from __future__ import annotations
 
-import difflib
 import re
 import shlex
 from pathlib import Path
 
-from klaude_code.const import ATTACHMENT_DIFF_MAX_LINES, ATTACHMENT_DIFF_SOURCE_MAX_BYTES
-from klaude_code.prompts.attachments import (
-    FILE_ALREADY_IN_CONTEXT_TEMPLATE,
-    FILE_CHANGED_DIFF_SKIPPED_TEMPLATE,
-    FILE_CHANGED_DIFF_TRUNCATED_TEMPLATE,
-    FILE_CHANGED_EXTERNALLY_TEMPLATE,
-    TOOL_RESULT_TEMPLATE,
-)
+from klaude_code.prompts.attachments import FILE_ALREADY_IN_CONTEXT_TEMPLATE, TOOL_RESULT_TEMPLATE
 from klaude_code.protocol import message, tools
 from klaude_code.protocol.input_syntax import AT_FILE_PATTERN
 from klaude_code.protocol.models import (
@@ -21,7 +13,6 @@ from klaude_code.protocol.models import (
     AtFileOpsUIItem,
     DeveloperUIExtra,
     DeveloperUIItem,
-    ExternalFileChangesUIItem,
     MemoryFileLoaded,
     MemoryLoadedUIItem,
     UserImagesUIItem,
@@ -31,13 +22,11 @@ from klaude_code.skill.loader import discover_skills_near_paths
 from klaude_code.tool import BashTool, ReadTool
 from klaude_code.workspace import resolve_workspace_path
 
-from . import truncate_text_by_lines
 from .collection import get_attachment_user_messages, should_refresh_user_input_attachments
 from .memory import Memory, discover_memory_files_near_paths, format_memory_content
 from .skills import build_dynamic_skill_listing_attachment
 from .state import (
     build_attachment_tool_context,
-    check_tracked_file_content,
     is_memory_loaded,
     is_tracked_file_unchanged,
     mark_directory_accessed,
@@ -51,10 +40,6 @@ def _fmt_file_already_in_context(path: str, read_tool_name: str) -> str:
 
 def _fmt_tool_result(tool_name: str, tool_args: str, output: str) -> str:
     return TOOL_RESULT_TEMPLATE.format(tool_name=tool_name, tool_args=tool_args, output=output)
-
-
-def _fmt_file_changed_externally(file_path: str, file_content: str) -> str:
-    return FILE_CHANGED_EXTERNALLY_TEMPLATE.format(file_path=file_path, file_content=file_content)
 
 
 class AtFileRef:
@@ -249,120 +234,6 @@ async def at_file_reader_attachment(session: Session) -> message.DeveloperMessag
             collected_images or None,
         ),
         ui_extra=DeveloperUIExtra(items=ui_items),
-    )
-
-
-def _compute_diff_snippet(old_content: str, new_content: str, file_path: str) -> str:
-    """Render a small unified-style diff, capped so it cannot blow up context.
-
-    Guards (see ``const.ATTACHMENT_DIFF_*``):
-
-    * If ``old_content + new_content`` already exceeds the source size limit,
-      skip ``difflib`` entirely. Large HTML/minified blobs produce diffs that
-      approach ``2x`` the source, which in past sessions pushed the next step
-      past the 1M-token ceiling even after a successful compaction.
-    * After the diff is built, keep only the first ``ATTACHMENT_DIFF_MAX_LINES``
-      lines and append a Read-tool-style notice, mirroring how the Read tool
-      truncates long files.
-    """
-    combined_size_bytes = len(old_content.encode("utf-8")) + len(new_content.encode("utf-8"))
-    if combined_size_bytes > ATTACHMENT_DIFF_SOURCE_MAX_BYTES:
-        return FILE_CHANGED_DIFF_SKIPPED_TEMPLATE.format(
-            total_bytes=combined_size_bytes,
-            limit_bytes=ATTACHMENT_DIFF_SOURCE_MAX_BYTES,
-            file_path=file_path,
-        )
-
-    old_lines = old_content.splitlines(keepends=True)
-    new_lines = new_content.splitlines(keepends=True)
-
-    diff_lines: list[str] = []
-    for group in difflib.SequenceMatcher(None, old_lines, new_lines).get_grouped_opcodes(3):
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                for idx, line in enumerate(new_lines[j1:j2]):
-                    line_no = j1 + idx + 1
-                    diff_lines.append(f"  {line_no:>6}\t{line.rstrip()}")
-            elif tag == "replace":
-                for line in old_lines[i1:i2]:
-                    diff_lines.append(f"       -\t{line.rstrip()}")
-                for idx, line in enumerate(new_lines[j1:j2]):
-                    line_no = j1 + idx + 1
-                    diff_lines.append(f"  {line_no:>6}+\t{line.rstrip()}")
-            elif tag == "delete":
-                for line in old_lines[i1:i2]:
-                    diff_lines.append(f"       -\t{line.rstrip()}")
-            elif tag == "insert":
-                for idx, line in enumerate(new_lines[j1:j2]):
-                    line_no = j1 + idx + 1
-                    diff_lines.append(f"  {line_no:>6}+\t{line.rstrip()}")
-        diff_lines.append("  ------")
-
-    rendered = "\n".join(diff_lines).rstrip("\n -")
-    truncation = truncate_text_by_lines(rendered, max_lines=ATTACHMENT_DIFF_MAX_LINES)
-    if truncation.truncated:
-        return truncation.text + FILE_CHANGED_DIFF_TRUNCATED_TEMPLATE.format(
-            hidden_lines=truncation.hidden_lines,
-            total_lines=truncation.total_lines,
-            file_path=file_path,
-        )
-    return truncation.text
-
-
-async def file_changed_externally_attachment(session: Session) -> message.DeveloperMessage | None:
-    """Notify agent about user/linter changes, showing a diff snippet when possible."""
-
-    if not session.file_tracker:
-        return None
-
-    changed_files: list[tuple[str, str]] = []
-    collected_images: list[message.ImageURLPart] = []
-    for path, status in list(session.file_tracker.items()):
-        if status.is_directory or status.is_skill_listing:
-            continue
-        try:
-            if check_tracked_file_content(path, status) is not False:
-                continue
-
-            old_content = status.cached_content
-            tool_result = await ReadTool.call_with_args(
-                ReadTool.ReadArguments(file_path=path), build_attachment_tool_context(session)
-            )
-            if tool_result.status != "success":
-                continue
-
-            new_status = session.file_tracker.get(path)
-            if new_status is None:
-                continue
-            # A diff snapshot may contain truncated lines. A later Read must still show the file.
-            new_status.invalidate_read_complete()
-            if old_content is None or new_status.cached_content is None:
-                continue
-
-            snippet = _compute_diff_snippet(old_content, new_status.cached_content, path)
-            if not snippet:
-                continue
-            changed_files.append((path, snippet))
-            images = [part for part in tool_result.parts if isinstance(part, message.ImageURLPart)]
-            if images:
-                collected_images.extend(images)
-        except (FileNotFoundError, IsADirectoryError, OSError, PermissionError, UnicodeDecodeError):
-            continue
-
-    if not changed_files:
-        return None
-
-    changed_files_str = "\n\n".join(
-        _fmt_file_changed_externally(file_path, file_content) for file_path, file_content in changed_files
-    )
-    return message.DeveloperMessage(
-        parts=message.parts_from_text_and_images(
-            f"<system-reminder>{changed_files_str}</system-reminder>",
-            collected_images or None,
-        ),
-        ui_extra=DeveloperUIExtra(
-            items=[ExternalFileChangesUIItem(paths=[file_path for file_path, _ in changed_files])]
-        ),
     )
 
 

@@ -57,7 +57,6 @@ class ReadSegmentResult:
     remaining_due_to_char_limit: int
     next_offset: int | None
     content_sha256: str
-    cached_content: str | None
     read_complete: bool
     stat: os.stat_result
 
@@ -65,7 +64,6 @@ class ReadSegmentResult:
 def _read_segment(options: ReadOptions) -> ReadSegmentResult:
     total_lines = 0
     selected_lines: list[tuple[int, str]] = []
-    snapshot_lines: list[str] = []
     selected_chars = 0
     char_limit_reached = line_truncated = False
     hasher = hashlib.sha256()
@@ -103,9 +101,6 @@ def _read_segment(options: ReadOptions) -> ReadSegmentResult:
             selected_lines.append((total_lines, content))
             selected_chars += line_chars
             line_truncated |= truncated
-            if options.offset == 1 and options.limit is None:
-                newline = "\n" if raw_line.endswith("\n") else ""
-                snapshot_lines.append(content + newline)
 
         # The trailing content only contributes to the hash and line count.
         last_chunk_terminated = True
@@ -127,7 +122,6 @@ def _read_segment(options: ReadOptions) -> ReadSegmentResult:
         remaining_due_to_char_limit=remaining_in_window if char_limit_reached else 0,
         next_offset=next_line if remaining else None,
         content_sha256=hasher.hexdigest(),
-        cached_content="".join(snapshot_lines) if covers_file else None,
         read_complete=covers_file and not line_truncated,
         stat=stat,
     )
@@ -154,7 +148,6 @@ def _track_file_access(
     file_path: str,
     *,
     content_sha256: str | None = None,
-    cached_content: str | None = None,
     is_memory: bool = False,
     is_skill: bool = False,
     read_complete: bool = False,
@@ -174,7 +167,6 @@ def _track_file_access(
             ctime_ns=stat.st_ctime_ns,
             size=stat.st_size,
             content_sha256=content_sha256,
-            cached_content=cached_content,
             is_memory=is_mem,
             is_skill=is_skill_file,
             skill_attachment_source=None,

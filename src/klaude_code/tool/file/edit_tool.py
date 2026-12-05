@@ -240,9 +240,7 @@ class EditTool(ToolABC):
                 path=file_path,
             )
 
-        _track_file_access(
-            file_tracker, file_path, content_sha256=original.format.hash_content(after), cached_content=after
-        )
+        _track_file_access(file_tracker, file_path, content_sha256=original.format.hash_content(after))
 
         # Build output message
         if args.replace_all:

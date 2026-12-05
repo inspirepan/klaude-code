@@ -46,7 +46,6 @@ def get_attachment_user_messages(session: Session) -> Sequence[message.UserMessa
 _SEQUENTIAL_ATTACHMENTS: frozenset[str] = frozenset(
     {
         "at_file_reader_attachment",
-        "file_changed_externally_attachment",
         "last_path_memory_attachment",
         "last_path_skill_attachment",
     }

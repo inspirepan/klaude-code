@@ -241,7 +241,7 @@ async def read_text_file(
     """Read a text file segment, render it and track access.
 
     Dedup and pre-checks remain in ReadTool; this handler owns the actual
-    segment read, rendering, caching and tracking once the file is known to
+    segment read, rendering and tracking once the file is known to
     be a readable text file.
     """
     try:
@@ -271,7 +271,6 @@ async def read_text_file(
         context.file_tracker,
         file_path,
         content_sha256=read_result.content_sha256,
-        cached_content=read_result.cached_content,
         read_complete=read_result.read_complete,
         stat=read_result.stat,
     )

@@ -6,7 +6,6 @@ from klaude_code.protocol import events
 from klaude_code.protocol.models import (
     AtFileImagesUIItem,
     AtFileOpsUIItem,
-    ExternalFileChangesUIItem,
     MemoryLoadedUIItem,
     SkillActivatedUIItem,
     SkillDiscoveredUIItem,
@@ -55,7 +54,7 @@ def _render_available_skills(names: list[str], *, incremental: bool) -> Renderab
 def render_developer_message(e: events.DeveloperMessageEvent) -> RenderableType:
     """Render developer message details into a single group.
 
-    Includes: memory paths, skill listings, external file changes, todo attachment, @file operations.
+    Includes: memory paths, skill listings, todo attachment, @file operations.
     Command output is excluded; render it separately via `render_command_output`.
     """
     parts: list[RenderableType] = []
@@ -78,20 +77,6 @@ def render_developer_message(e: events.DeveloperMessageEvent) -> RenderableType:
                             ),
                         ),
                     )
-                    parts.append(grid)
-                case ExternalFileChangesUIItem() as item:
-                    grid = create_grid()
-                    for file_path in item.paths:
-                        grid.add_row(
-                            Text(ATTACHMENT_BULLET, style=ThemeKey.TOOL_MARK),
-                            Text.assemble(
-                                # The verb reads like a tool name, matching `→ Read` rows.
-                                ("Read", ThemeKey.TOOL_NAME),
-                                (" ", ThemeKey.ATTACHMENT),
-                                render_path(file_path, ThemeKey.ATTACHMENT_BOLD),
-                                (" after external changes", ThemeKey.ATTACHMENT),
-                            ),
-                        )
                     parts.append(grid)
                 case TodoAttachmentUIItem() as item:
                     match item.reason:

@@ -157,9 +157,6 @@ TOOL_OUTPUT_TRUNCATION_DIR = get_system_temp()  # Directory for saving full trun
 ATTACHMENT_MEMORY_MAX_LINES = 200  # Lines to keep from a single memory file
 ATTACHMENT_MEMORY_MAX_BYTES_PER_FILE = 32 * 1024  # Byte cap per memory file after line truncation
 
-ATTACHMENT_DIFF_MAX_LINES = 500  # Lines to keep from a single external-change diff snippet
-ATTACHMENT_DIFF_SOURCE_MAX_BYTES = 256 * 1024  # If old+new content exceeds this, skip diffing entirely
-
 ATTACHMENT_SKILL_MAX_LINES = 500  # Lines to keep from a single SKILL.md inlined via /skill:xxx
 
 # =============================================================================

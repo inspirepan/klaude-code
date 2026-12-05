@@ -192,7 +192,6 @@ def _mark_skill_loaded(session: Session, path: str, content: str, *, source: Lit
         ctime_ns=stat.st_ctime_ns if stat is not None else None,
         size=stat.st_size if stat is not None else None,
         content_sha256=sha,
-        cached_content=existing.cached_content if existing is not None and same_content else None,
         is_memory=existing.is_memory if existing else False,
         is_skill=True,
         is_skill_listing=existing.is_skill_listing if existing else False,

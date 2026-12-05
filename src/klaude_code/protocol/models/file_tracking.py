@@ -108,6 +108,7 @@ class FileStatus(BaseModel):
     ctime_ns: int | None = None
     size: int | None = None
     content_sha256: str | None = None
+    # Legacy skill listing inventory.
     cached_content: str | None = Field(default=None, exclude=True)
     is_memory: bool = False
     is_skill: bool = False

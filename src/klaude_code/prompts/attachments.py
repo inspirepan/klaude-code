@@ -106,22 +106,6 @@ TOOL_RESULT_TEMPLATE = (
     "{output}\n"
 )
 
-FILE_CHANGED_EXTERNALLY_TEMPLATE = (
-    "Note: {file_path} was modified outside this session, either by the user, a linter, or another agent. "
-    "Take this change into account as you proceed, and do not revert it unless the user asks you to. "
-    "Here are the relevant changes:\n\n{file_content}"
-)
-
-FILE_CHANGED_DIFF_TRUNCATED_TEMPLATE = (
-    "\n\n... ({hidden_lines} more diff lines omitted; total {total_lines} lines of diff. "
-    "Use the Read tool with offset/limit to inspect the current file at: {file_path})"
-)
-
-FILE_CHANGED_DIFF_SKIPPED_TEMPLATE = (
-    "[diff skipped: combined old+new content is {total_bytes} bytes, exceeding the "
-    "{limit_bytes}-byte limit. Use the Read tool with offset/limit to inspect the current file at: {file_path}]"
-)
-
 PASTE_REFERENCE_TEMPLATE = (
     "<system-reminder>The user pasted a large text block. It was saved to {path}. "
     "Use the Read tool to inspect it.</system-reminder>"

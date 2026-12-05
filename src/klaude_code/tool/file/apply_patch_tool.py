@@ -86,9 +86,7 @@ class ApplyPatchHandler:
                 raise ap.DiffError(f"Cannot overwrite directory: {path}")
             file_format.write(resolved, content)
             formats[resolved] = file_format
-            _track_file_access(
-                file_tracker, resolved, content_sha256=file_format.hash_content(content), cached_content=content
-            )
+            _track_file_access(file_tracker, resolved, content_sha256=file_format.hash_content(content))
 
         def remove_fn(path: str) -> None:
             resolved = resolve_path(path)

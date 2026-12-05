@@ -6,14 +6,14 @@ from rich.console import Console
 from klaude_code.protocol import events, message
 from klaude_code.protocol.models import (
     DeveloperUIExtra,
-    ExternalFileChangesUIItem,
     MemoryFileLoaded,
     MemoryLoadedUIItem,
     SkillActivatedUIItem,
     SkillDiscoveredUIItem,
     SkillListingUIItem,
 )
-from klaude_code.tui.components.developer import render_developer_message
+from klaude_code.session.codec import decode_conversation_item
+from klaude_code.tui.components.developer import need_render_developer_message, render_developer_message
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 
 
@@ -147,18 +147,16 @@ def test_render_developer_message_incremental_available_skills_lists_names() -> 
     assert all(style == console.get_style(ThemeKey.ATTACHMENT) for text, style in parts if text.strip(" +"))
 
 
-def test_render_developer_message_external_change_read_verb_is_bold_like_tool_rows() -> None:
-    console = Console(width=120, record=False, force_terminal=False, theme=get_theme().app_theme)
-    event = events.DeveloperMessageEvent(
-        session_id="test-session",
-        item=message.DeveloperMessage(
-            parts=[],
-            ui_extra=DeveloperUIExtra(items=[ExternalFileChangesUIItem(paths=["src/app.py"])]),
-        ),
+def test_legacy_external_change_message_loads_without_a_transcript_row() -> None:
+    item = decode_conversation_item(
+        {
+            "type": "DeveloperMessage",
+            "data": {
+                "parts": [{"type": "text", "text": "Previous external change"}],
+                "ui_extra": {"items": [{"type": "external_file_changes", "paths": ["src/app.py"]}]},
+            },
+        }
     )
-
-    line = console.render_lines(render_developer_message(event), console.options, pad=False)[0]
-    parts: list[tuple[str, object]] = [(segment.text, segment.style) for segment in line]
-    assert "".join(text for text, _ in parts) == "  + Read ./src/app.py after external changes"
-    assert next(style for text, style in parts if text == "Read") == console.get_style(ThemeKey.TOOL_NAME)
-    assert console.get_style(ThemeKey.TOOL_NAME).bold
+    assert isinstance(item, message.DeveloperMessage)
+    assert message.join_text_parts(item.parts) == "Previous external change"
+    assert not need_render_developer_message(events.DeveloperMessageEvent(session_id="test-session", item=item))

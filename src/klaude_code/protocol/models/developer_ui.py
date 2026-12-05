@@ -12,11 +12,6 @@ class MemoryLoadedUIItem(BaseModel):
     files: list[MemoryFileLoaded]
 
 
-class ExternalFileChangesUIItem(BaseModel):
-    type: Literal["external_file_changes"] = "external_file_changes"
-    paths: list[str]
-
-
 class TodoAttachmentUIItem(BaseModel):
     type: Literal["todo_attachment"] = "todo_attachment"
     reason: Literal["empty", "not_used_recently"]
@@ -68,7 +63,6 @@ class PasteFilesUIItem(BaseModel):
 
 DeveloperUIItem = (
     MemoryLoadedUIItem
-    | ExternalFileChangesUIItem
     | TodoAttachmentUIItem
     | AtFileOpsUIItem
     | UserImagesUIItem
@@ -94,7 +88,6 @@ __all__ = [
     "AtFileOpsUIItem",
     "DeveloperUIExtra",
     "DeveloperUIItem",
-    "ExternalFileChangesUIItem",
     "MemoryFileLoaded",
     "MemoryLoadedUIItem",
     "PasteFilesUIItem",

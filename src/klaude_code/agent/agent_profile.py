@@ -9,11 +9,7 @@ if TYPE_CHECKING:
 
 from klaude_code.agent.attachments.autonomy import autonomy_attachment
 from klaude_code.agent.attachments.collection import Attachment
-from klaude_code.agent.attachments.files import (
-    at_file_reader_attachment,
-    file_changed_externally_attachment,
-    image_attachment,
-)
+from klaude_code.agent.attachments.files import at_file_reader_attachment, image_attachment
 from klaude_code.agent.attachments.memory import last_path_memory_attachment, memory_attachment
 from klaude_code.agent.attachments.skills import (
     available_skills_attachment,
@@ -180,7 +176,6 @@ def load_agent_attachments(
         memory_attachment,
         available_skills_attachment,
         at_file_reader_attachment,
-        file_changed_externally_attachment,
         last_path_memory_attachment,
         last_path_skill_attachment,
         image_attachment,

@@ -24,8 +24,8 @@ from openai.types.chat import ChatCompletionChunk
 import klaude_code.agent.runtime.llm as runtime_llm
 import klaude_code.agent.task as task_module
 from klaude_code.agent.agent import Agent
-from klaude_code.agent.agent_profile import AgentProfile
-from klaude_code.agent.attachments.files import at_file_reader_attachment, file_changed_externally_attachment
+from klaude_code.agent.agent_profile import AgentProfile, load_agent_attachments
+from klaude_code.agent.attachments.files import at_file_reader_attachment
 from klaude_code.agent.attachments.skills import skill_attachment
 from klaude_code.agent.compaction import CompactionResult
 from klaude_code.agent.runtime.llm import FallbackLLMClient
@@ -39,13 +39,7 @@ from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, Op
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker, error_stream_items
 from klaude_code.protocol import events, llm_param, message
-from klaude_code.protocol.models import (
-    AtFileOpsUIItem,
-    ExternalFileChangesUIItem,
-    SubAgentState,
-    TaskMetadataItem,
-    Usage,
-)
+from klaude_code.protocol.models import AtFileOpsUIItem, SubAgentState, TaskMetadataItem, Usage
 from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.session import store as session_store
 from klaude_code.session.codec import encode_jsonl_line
@@ -563,52 +557,49 @@ def test_restored_admission_loads_all_references_without_scanning_stale_history(
     arun(_test())
 
 
-def test_repeated_external_file_transitions_reach_each_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_external_file_edit_does_not_reread_or_notify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def _test() -> None:
         harness = await create_harness(work_dir=tmp_path, monkeypatch=monkeypatch)
         file_path = tmp_path / "state.txt"
-        file_path.write_text("A\n")
+        file_path.write_text("ORIGINAL_CONTENT\n")
+        original_stat = file_path.stat()
         agent = Agent(
             harness.session,
             AgentProfile(
                 llm_client=harness.fake_llm,
                 system_prompt="test",
                 tools=[],
-                attachments=[at_file_reader_attachment, file_changed_externally_attachment],
+                attachments=load_agent_attachments(harness.fake_llm.model_name),
             ),
         )
         harness.session.append_history([message.UserMessage(parts=message.text_parts_from_str("@state.txt"))])
-        transitions: list[str] = []
-        request_count = 0
 
-        def request(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
-            nonlocal request_count
-            changes = [
-                item
+        def first_request(_param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
+            assert harness.session.file_tracker[str(file_path)].matches_stat(original_stat)
+            file_path.write_text("UPDATED_BY_ANOTHER_SESSION\n")
+            agent.steer(message.UserInputPayload(text="continue"))
+            return [_text_assistant_message("first response")]
+
+        def second_request(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
+            content = "\n".join(
+                message.join_text_parts(item.parts)
                 for item in param.input
                 if isinstance(item, message.DeveloperMessage)
-                and item.ui_extra is not None
-                and any(isinstance(extra, ExternalFileChangesUIItem) for extra in item.ui_extra.items)
-            ]
-            assert len(changes) == request_count
-            if changes:
-                transitions.append(message.join_text_parts(changes[-1].parts))
-                assert f"+\t{'B' if request_count % 2 else 'A'}" in transitions[-1]
-            assert harness.session.file_tracker[str(file_path)].cached_content == (
-                "B\n" if request_count % 2 else "A\n"
             )
-            request_count += 1
-            if request_count < 4:
-                file_path.write_text("B\n" if request_count % 2 else "A\n")
-                agent.steer(message.UserInputPayload(text="continue"))
+            assert "ORIGINAL_CONTENT" in content
+            assert "UPDATED_BY_ANOTHER_SESSION" not in content
+            assert harness.session.file_tracker[str(file_path)].matches_stat(original_stat)
             return [_text_assistant_message("done")]
 
-        for _ in range(4):
-            harness.fake_llm.enqueue_factory(request)
+        harness.fake_llm.enqueue_factory(first_request)
+        harness.fake_llm.enqueue_factory(second_request)
         collected = [event async for event in agent.run_task(message.UserInputPayload(text="@state.txt"))]
-        assert request_count == 4
-        assert transitions[0] == transitions[2]
-        assert len([event for event in collected if isinstance(event, events.DeveloperMessageEvent)]) == 4
+        assert any(isinstance(event, events.TaskFinishEvent) and event.task_result == "done" for event in collected)
+        assert all(
+            "UPDATED_BY_ANOTHER_SESSION" not in message.join_text_parts(event.item.parts)
+            for event in collected
+            if isinstance(event, events.DeveloperMessageEvent)
+        )
 
     arun(_test())
 
