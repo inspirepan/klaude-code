@@ -153,3 +153,17 @@ def test_shift_tab_key_binding_triggers_cycle_effort() -> None:
     event = SimpleNamespace(current_buffer=buf, app=SimpleNamespace(invalidate=Mock()))
     matching[0].handler(cast(Any, event))
     cycled.assert_called_once()
+
+
+def test_footer_height_stays_constant_across_all_model_capabilities() -> None:
+    from klaude_code.tui.terminal.model_selector import _build_footer_tokens, _footer_row_count
+
+    infos = build_model_option_infos(_sample_catalog())
+    state = ModelPickerState(infos)
+
+    for columns in (55, 80, 120):
+        row_counts = {
+            _footer_row_count(_build_footer_tokens(state, sel, allow_save_default=True, columns=columns))
+            for sel in (*infos.keys(), None)
+        }
+        assert len(row_counts) == 1, f"footer height varied at columns={columns}: {row_counts}"

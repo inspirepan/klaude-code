@@ -121,6 +121,11 @@ class ModelPickerState:
         self._options = options_by_selector
         self.desired_effort: str | None = initial_effort
         self.desired_speed: str | None = initial_speed
+        self.has_any_effort_slider: bool = any(len(o.supported_efforts) > 1 for o in options_by_selector.values())
+        self.has_any_effort: bool = any(
+            bool(o.supported_efforts) or o.default_effort is not None for o in options_by_selector.values()
+        )
+        self.has_any_speed: bool = any(bool(o.supported_speeds) for o in options_by_selector.values())
 
     def info_for(self, selector: str | None) -> ModelOptionInfo | None:
         if selector is None:
@@ -354,6 +359,31 @@ def _footer_row_count(tokens: StyleAndTextTuples) -> int:
     return 1 + sum(item[1].count("\n") for item in tokens)
 
 
+def _stable_hint_tokens(
+    state: ModelPickerState,
+    info: ModelOptionInfo | None,
+    *,
+    allow_save_default: bool,
+    columns: int,
+) -> StyleAndTextTuples:
+    """Pad keyboard hints to the picker's widest row count so wrapping never shifts layout."""
+    hint_tokens = build_model_picker_hints(info, allow_save_default=allow_save_default, columns=columns)
+    max_cap_info = ModelOptionInfo(
+        selector="",
+        model_name="",
+        provider="",
+        supported_efforts=("low", "high") if state.has_any_effort_slider else (),
+        supported_speeds=("fast",) if state.has_any_speed else (),
+    )
+    max_hint_rows = _footer_row_count(
+        build_model_picker_hints(max_cap_info, allow_save_default=allow_save_default, columns=columns)
+    )
+    hint_rows = _footer_row_count(hint_tokens)
+    if hint_rows < max_hint_rows:
+        hint_tokens = [*hint_tokens, *([("", "\n")] * (max_hint_rows - hint_rows))]
+    return hint_tokens
+
+
 def _build_footer_tokens(
     state: ModelPickerState,
     pointed_selector: str | None,
@@ -361,18 +391,36 @@ def _build_footer_tokens(
     allow_save_default: bool,
     columns: int,
 ) -> StyleAndTextTuples:
+    """Build footer tokens with a constant row height across all models in ``state``.
+
+    Keeping the footer height invariant prevents the selector frame and list
+    viewport from jumping up/down (and forcing full-overlay repaints) when
+    navigating between models with different effort/speed capabilities.
+    """
     info = state.info_for(pointed_selector)
     effort_tokens = build_effort_bar_tokens(info, state.active_effort(pointed_selector))
     speed_tokens = build_speed_bar_tokens(info, state.active_speed(pointed_selector))
-    hint_tokens = build_model_picker_hints(info, allow_save_default=allow_save_default, columns=columns)
+    hint_tokens = _stable_hint_tokens(state, info, allow_save_default=allow_save_default, columns=columns)
 
+    target_effort_rows = 2 if state.has_any_effort_slider else (1 if state.has_any_effort else 0)
     tokens: StyleAndTextTuples = []
-    if effort_tokens:
+    if target_effort_rows > 0:
         tokens.append(("", "\n"))
-        tokens.extend(effort_tokens)
-    if speed_tokens:
+        if effort_tokens:
+            tokens.extend(effort_tokens)
+            effort_rows = _footer_row_count(effort_tokens)
+        else:
+            effort_rows = 1
+        if effort_rows < target_effort_rows:
+            tokens.extend([("", "\n")] * (target_effort_rows - effort_rows))
+
+    if state.has_any_speed:
         tokens.append(("", "\n"))
-        tokens.extend(speed_tokens)
+        if speed_tokens:
+            tokens.extend(speed_tokens)
+        elif info is not None:
+            tokens.extend([("class:meta", "  Speed    "), ("class:lines", "standard (fixed)")])
+
     tokens.append(("", "\n"))
     tokens.extend(hint_tokens)
     return tokens
@@ -561,7 +609,8 @@ class ModelSelectOverlay:
         if _footer_row_count(full) <= budget:
             return full
         # On very short terminals, drop the extra blank lines / hints so the list keeps a visible row.
-        compact = build_model_picker_hints(
+        compact = _stable_hint_tokens(
+            self._state,
             self._state.info_for(self._pointed_selector()),
             allow_save_default=self._allow_save_default,
             columns=self._columns(),
