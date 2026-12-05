@@ -60,7 +60,7 @@ from klaude_code.tui.layout import (
     L1_CONTENT_INDENT,
     L1_MARK_INDENT,
     L2_MARK_INDENT,
-    STATUS_SPINNER_FRAMES,
+    STATUS_SPINNER_MARK,
 )
 from klaude_code.tui.machine import DisplayStateMachine
 from klaude_code.tui.renderer import THINKING_LIVE_TAIL_LEFT_PADDING, TUICommandRenderer
@@ -94,11 +94,8 @@ def test_layout_grid_constants_and_glyph_widths() -> None:
     assert TOOL_SUBJECT_INDENT == 12
     assert THINKING_LIVE_TAIL_LEFT_PADDING == L0_CONTENT_INDENT == 2
     assert cell_len(USER_MESSAGE_MARK) == GUTTER_WIDTH
-    assert len(STATUS_SPINNER_FRAMES) == 8
-    assert all(cell_len(frame) == 1 for frame in STATUS_SPINNER_FRAMES)
-    # 4x2 (8-dot) Braille frames cover the bottom row (dots 7 and 8: bits 0x40 and 0x80).
-    assert any((ord(frame) - 0x2800) & 0x40 for frame in STATUS_SPINNER_FRAMES)
-    assert any((ord(frame) - 0x2800) & 0x80 for frame in STATUS_SPINNER_FRAMES)
+    assert STATUS_SPINNER_MARK == "●"
+    assert cell_len(STATUS_SPINNER_MARK) == 1
 
 
 def test_scrollback_l0_components_align_mark_at_col_0_and_body_at_col_2() -> None:
@@ -288,14 +285,14 @@ def test_status_bar_thinking_tail_queue_and_prompt_align_globally() -> None:
     bar = PromptBottomBar(invalidate=lambda: None)
     bar.set_status_lines(status_updates[-1])
 
-    for frame_index, glyph in enumerate(STATUS_SPINNER_FRAMES):
+    for frame_index in (0, 10, 19):
         bar._status_spinner_frame = frame_index
         head_text = _fragments_to_text(bar._get_status_fragments())
-        assert _cell_column(head_text, glyph) == 0
+        assert _cell_column(head_text, "●") == 0
         assert _cell_column(head_text, "Thinking…") == L0_CONTENT_INDENT
 
         tail_lines = _fragments_to_text(bar._get_status_tail_fragments()).splitlines()
-        assert _cell_column(tail_lines[0], glyph) == L1_MARK_INDENT
+        assert _cell_column(tail_lines[0], "●") == L1_MARK_INDENT
         assert _cell_column(tail_lines[0], "Finder: running") == L1_CONTENT_INDENT
         assert _cell_column(tail_lines[1], "↳") == L2_MARK_INDENT
         assert _cell_column(tail_lines[1], "Read layout.py") == L2_MARK_INDENT + GUTTER_WIDTH

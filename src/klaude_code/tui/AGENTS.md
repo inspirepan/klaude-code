@@ -8,12 +8,12 @@ surface on a 2-column step grid:
 - **L0 (`Col 0` mark, `Col 2` content)**: top-level conversation backbone
   (welcome `▌`, user `❯`, assistant `●`, expanded thinking `∵`, compact
   thinking preview, compact sub-agent `▌` cards, fatal error `✘`, interrupt `●`,
-  recap `※`, time marker `⏱`, main Braille spinner / waiting `↳`, task footer
+  recap `※`, time marker `⏱`, breathing `●` / waiting `↳`, task footer
   `◈`, queue header, prompt input/placeholder/continuation, completion menu `→`,
   bottom footer).
 - **L1 (`Col 2` mark, `Col 4` content)**: secondary execution rows (tool calls
   and callbacks, developer `+` attachments, retry errors, status-bar sub-agent
-  `  ⠋ `/`  ● ` rows, block-level tool results, queue items and divider).
+  `  ● ` rows, block-level tool results, queue items and divider).
 - **L2 (`Col 4` mark, `Col 6` / `Col 12` content)**: status-bar sub-agent tool
   continuations (`    ↳ ` at Col 4) and aligned tool arguments/textual outputs
   (`TOOL_SUBJECT_INDENT = 12`).
@@ -147,8 +147,8 @@ The status data still originates in the existing renderer/status pipeline:
 3. `TUICommandRenderer(status_sink=...)` sends those lines to
    `PromptToolkitInput.set_status_lines()`.
 4. `PromptToolkitInput` displays those lines in a prompt-toolkit window and
-   adds the lightweight prompt-toolkit spinner prefix. Sub-agent rows reuse the
-   same frames with their identity color; completed rows use a static marker.
+   adds a `●` prefix that breathes in gray. Active compact sub-agent rows use the
+   same animation; their labels and static markers retain identity colors.
 5. `PromptToolkitInput` periodically asks the renderer to refresh the status
    snapshot so elapsed-time metadata keeps updating while only the spinner is
    animating.

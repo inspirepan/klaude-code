@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import Callable
 
 from prompt_toolkit.application.current import get_app
@@ -25,28 +26,28 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.utils import get_cwidth
 from pydantic import BaseModel
 
-from klaude_code.const import STATUS_WAITING_TEXT
+from klaude_code.const import SPINNER_BREATH_PERIOD_SECONDS, STATUS_WAITING_TEXT
 from klaude_code.tui.commands import PromptStatusLine
-from klaude_code.tui.input.pt_theme import CLASS_META, CLASS_TOOL_RESULT, CLASS_USER_INPUT
+from klaude_code.tui.input.pt_theme import CLASS_META, CLASS_TOOL_RESULT, CLASS_USER_INPUT, status_spinner_style
 from klaude_code.tui.layout import (
     L0_CONTENT_PAD,
     L1_CONTENT_PAD,
-    L1_MARK_PAD,
-    STATUS_SPINNER_FRAMES,
+    STATUS_SPINNER_MARK,
+    STATUS_SUB_AGENT_PREFIX,
     STATUS_WAITING_PREFIX,
 )
 from klaude_code.tui.terminal.tty_state import stdout_writable
 
-_STATUS_SPINNER_FRAMES = STATUS_SPINNER_FRAMES
-_STATUS_SPINNER_INTERVAL_SECONDS = 0.12
+_STATUS_SPINNER_INTERVAL_SECONDS = 0.1
+_STATUS_SPINNER_BREATH_TICKS = round(SPINNER_BREATH_PERIOD_SECONDS / _STATUS_SPINNER_INTERVAL_SECONDS)
 _STARTUP_LOADING_TEXT = "Preparing session…"
 _QUEUE_DIVIDER = "── task end ──"
 
 # Refresh the renderer-side status snapshot every N spinner ticks instead of
 # every tick. The snapshot only changes with the elapsed-time clock (second
 # granularity), while each refresh re-renders the status block through Rich;
-# ~0.48s cadence keeps the clock fresh at a fraction of the cost.
-_STATUS_REFRESH_EVERY_TICKS = 4
+# A half-second cadence keeps the clock fresh at a fraction of the cost.
+_STATUS_REFRESH_EVERY_TICKS = 5
 
 
 class _BarLayout(BaseModel):
@@ -348,7 +349,7 @@ class PromptBottomBar:
         """Leading rows that carry the plain spinner: the main agent and `/btw` asides."""
         lines = self._visible_status_lines()
         count = 0
-        while count < len(lines) and lines[count].show_spinner and lines[count].inline_spinner_style is None:
+        while count < len(lines) and lines[count].show_spinner and not lines[count].inline_spinner:
             count += 1
         return lines[:count]
 
@@ -366,7 +367,6 @@ class PromptBottomBar:
 
     def _get_status_fragments(self) -> StyleAndTextTuples:
         fragments: StyleAndTextTuples = []
-        spinner = self._spinner_frame()
         head_lines = self._status_head_lines()
         limit = self._layout().head
         visible_lines = head_lines[:limit]
@@ -376,14 +376,14 @@ class PromptBottomBar:
                 loading_text = _STARTUP_LOADING_TEXT
                 if self._startup_loading_title:
                     loading_text = f"Preparing session · {_truncate_line(self._startup_loading_title, 48)}…"
-                fragments.extend([(CLASS_META, f"{spinner} "), (CLASS_META, loading_text)])
+                fragments.extend([self._spinner_fragment(), (CLASS_META, loading_text)])
                 return fragments
             # A task has been submitted but no status snapshot has arrived yet
             # (agent runtime is still starting up). Show the waiting text
             # immediately so submission feedback is not tied to backend
             # startup latency.
             if show_waiting:
-                fragments.extend([(CLASS_META, f"{spinner} "), (CLASS_META, STATUS_WAITING_TEXT)])
+                fragments.extend([self._spinner_fragment(), (CLASS_META, STATUS_WAITING_TEXT)])
             return fragments
         if len(head_lines) > limit and limit > 1:
             fragments = self._append_status_line_fragments(fragments, visible_lines[:-1])
@@ -397,7 +397,8 @@ class PromptBottomBar:
         limit = self._layout().tail
         if len(lines) > limit and limit:
             if limit == 1:
-                return [(CLASS_META, f"… {len(lines) - 1} more · {lines[-1].text}")]
+                prefix = f"… {len(lines) - 1} more · "
+                return self._append_status_line_fragments([(CLASS_META, prefix)], lines[-1:])
             kept = lines[: limit - 2]
             fragments = self._append_status_line_fragments([], kept)
             if fragments:
@@ -408,22 +409,23 @@ class PromptBottomBar:
             return fragments
         return self._append_status_line_fragments([], lines[:limit])
 
-    def _spinner_frame(self) -> str:
-        return _STATUS_SPINNER_FRAMES[self._status_spinner_frame % len(_STATUS_SPINNER_FRAMES)]
+    def _spinner_fragment(self, prefix: str = f"{STATUS_SPINNER_MARK} ") -> tuple[str, str]:
+        phase = self._status_spinner_frame / _STATUS_SPINNER_BREATH_TICKS
+        intensity = (1.0 - math.cos(math.tau * phase)) / 2.0
+        return status_spinner_style(intensity), prefix
 
     def _append_status_line_fragments(
         self, fragments: StyleAndTextTuples, lines: tuple[PromptStatusLine, ...]
     ) -> StyleAndTextTuples:
-        spinner = self._spinner_frame()
         for index, line in enumerate(lines):
             if index:
                 fragments.append(("", "\n"))
             if line.waiting:
                 fragments.append((CLASS_META, STATUS_WAITING_PREFIX))
-            elif line.inline_spinner_style is not None:
-                fragments.append((line.inline_spinner_style, f"{L1_MARK_PAD}{spinner} "))
+            elif line.inline_spinner:
+                fragments.append(self._spinner_fragment(STATUS_SUB_AGENT_PREFIX))
             elif line.show_spinner:
-                fragments.append((CLASS_META, f"{spinner} "))
+                fragments.append(self._spinner_fragment())
             if line.fragments:
                 fragments.extend(line.fragments)
             else:
@@ -486,15 +488,15 @@ class PromptBottomBar:
     def _has_animated_status(self) -> bool:
         if not self._status_lines:
             return self._startup_loading or self._agent_running
-        return any(
-            not line.waiting and (line.show_spinner or line.inline_spinner_style is not None)
-            for line in self._status_lines
-        )
+        return any(not line.waiting and (line.show_spinner or line.inline_spinner) for line in self._status_lines)
 
     def _update_status_spinner(self) -> None:
         if self._has_animated_status():
             interval = _STATUS_SPINNER_INTERVAL_SECONDS
-        elif self._refresh_status is not None and self._agent_running and self._running_separator_label:
+        elif self._refresh_status is not None and (
+            (self._agent_running and self._running_separator_label)
+            or any(line.refresh_elapsed for line in self._status_lines)
+        ):
             interval = 1.0
         else:
             self._cancel_status_spinner()
@@ -522,7 +524,7 @@ class PromptBottomBar:
                     with contextlib.suppress(Exception):
                         self._refresh_status()
                 continue
-            self._status_spinner_frame = (self._status_spinner_frame + 1) % len(_STATUS_SPINNER_FRAMES)
+            self._status_spinner_frame = (self._status_spinner_frame + 1) % _STATUS_SPINNER_BREATH_TICKS
             tick += 1
             if self._refresh_status is not None and tick % _STATUS_REFRESH_EVERY_TICKS == 0:
                 self._refreshing_status = True

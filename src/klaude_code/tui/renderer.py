@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -134,9 +134,8 @@ from klaude_code.tui.input.pt_theme import CLASS_THINKING, CLASS_TOOL_RESULT
 from klaude_code.tui.layout import (
     L0_CONTENT_INDENT,
     L2_MARK_PAD,
-    STATUS_SUB_AGENT_ANIMATED_PLACEHOLDER,
+    STATUS_SUB_AGENT_PREFIX,
     STATUS_SUB_AGENT_PREFIX_WIDTH,
-    STATUS_SUB_AGENT_STATIC_PREFIX,
 )
 from klaude_code.tui.status_runtime import clear_task_start, set_task_start
 from klaude_code.tui.terminal import tty_state
@@ -938,8 +937,9 @@ class TUICommandRenderer:
             if not line:
                 continue
             fragments = self._prompt_status_fragments(rendered_line)
-            inline_spinner_style: str | None = None
+            inline_spinner = False
             show_spinner = True
+            refresh_elapsed = False
             spec = self._status_line_specs[status_index] if status_index < len(self._status_line_specs) else None
             if spec is not None:
                 status_index += 1
@@ -947,8 +947,9 @@ class TUICommandRenderer:
                     show_spinner = False
                 elif spec.session_id is not None and self.is_sub_agent_session(spec.session_id):
                     show_spinner = False
-                    if spec.sub_agent_animated and fragments:
-                        inline_spinner_style = fragments[0][0]
+                    refresh_elapsed = spec.sub_agent_animated and not self._compact
+                    if self._compact and spec.sub_agent_animated and fragments:
+                        inline_spinner = True
                         fragments = self._strip_prompt_fragment_prefix(fragments, STATUS_SUB_AGENT_PREFIX_WIDTH)
             result.append(
                 PromptStatusLine(
@@ -956,19 +957,13 @@ class TUICommandRenderer:
                     "status",
                     fragments,
                     show_spinner,
-                    inline_spinner_style,
+                    inline_spinner,
                     waiting=spec.waiting if spec is not None else False,
+                    refresh_elapsed=refresh_elapsed,
                 )
             )
         if self._status_metadata_text is not None:
-            result[-1] = PromptStatusLine(
-                result[-1].text,
-                "metadata",
-                result[-1].fragments,
-                result[-1].show_spinner,
-                result[-1].inline_spinner_style,
-                waiting=result[-1].waiting,
-            )
+            result[-1] = replace(result[-1], kind="metadata")
         return tuple(result)
 
     @staticmethod
@@ -1089,10 +1084,8 @@ class TUICommandRenderer:
                     else c_sub_agent.COMPACT_CONTINUATION_INDENT
                 )
                 prefix_text = f"{L2_MARK_PAD}{marker}"
-            elif line.sub_agent_animated:
-                prefix_text = STATUS_SUB_AGENT_ANIMATED_PLACEHOLDER
             else:
-                prefix_text = STATUS_SUB_AGENT_STATIC_PREFIX
+                prefix_text = STATUS_SUB_AGENT_PREFIX
             prefix = Text(prefix_text, style=fg_only)
             rendered = Text.assemble(prefix, content)
             if not line.sub_agent_continuation:

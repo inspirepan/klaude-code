@@ -1,4 +1,5 @@
 import asyncio
+import re
 import shlex
 import stat
 import sys
@@ -17,7 +18,7 @@ from prompt_toolkit.buffer import Buffer, CompletionState
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion, DummyCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
-from prompt_toolkit.formatted_text import FormattedText, to_formatted_text
+from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples, to_formatted_text
 from prompt_toolkit.input import DummyInput, PipeInput, create_pipe_input
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import to_dimension
@@ -1284,6 +1285,13 @@ def test_btw_prefix_shows_inline_placeholder() -> None:
     assert transformation.fragments == [("", "/btw "), ("class:placeholder", "Ask a side question")]
 
 
+def _assert_status_dot(fragments: StyleAndTextTuples, *, inline: bool = False) -> str:
+    style = fragments[0][0]
+    assert re.fullmatch(r"fg:#([0-9a-f]{2})\1\1(?: hidden)?", style)
+    assert fragments[0] == (style, "  ● " if inline else "● ")
+    return style
+
+
 def test_status_lines_render_above_prompt() -> None:
     prompt_input = _build_input("")
 
@@ -1294,10 +1302,9 @@ def test_status_lines_render_above_prompt() -> None:
 
     assert bar._visible_status_lines() == (_status("Loading..."),)
     assert bar._running_separator_label == "1m51s · esc to interrupt"
-    assert bar._get_status_fragments() == [
-        ("class:meta", "⠋ "),
-        ("class:meta", "Loading..."),
-    ]
+    fragments = bar._get_status_fragments()
+    _assert_status_dot(fragments)
+    assert fragments[1:] == [("class:meta", "Loading...")]
     assert bar.metadata_footer_lines == ("in 10",)
 
 
@@ -1310,18 +1317,15 @@ def test_startup_loading_survives_agent_status_clear_without_marking_agent_runni
 
         assert prompt_input._is_agent_running() is False
         assert prompt_input._build_placeholder() == []
-        assert bar._get_status_fragments() == [
-            ("class:meta", "⠋ "),
-            ("class:meta", "Preparing session…"),
-        ]
+        fragments = bar._get_status_fragments()
+        _assert_status_dot(fragments)
+        assert fragments[1:] == [("class:meta", "Preparing session…")]
+        assert bar._status_spinner_interval == 0.1
 
         prompt_input.set_status_lines((_status("Replaying…"),))
         prompt_input.set_status_lines(())
 
-        assert bar._get_status_fragments() == [
-            ("class:meta", "⠋ "),
-            ("class:meta", "Preparing session…"),
-        ]
+        assert bar._get_status_fragments() == fragments
 
         prompt_input.set_startup_loading(False)
 
@@ -1346,14 +1350,17 @@ def test_agent_running_animates_waiting_without_status_lines() -> None:
             initial_frame = bar._status_spinner_frame
 
             assert spinner_task is not None
-            # StyleAndTextTuples fragments are (style, text[, handler]); index
-            # instead of unpacking so the optional handler stays allowed.
-            assert "Loading…" in "".join(fragment[1] for fragment in bar._get_status_fragments())
+            fragments = bar._get_status_fragments()
+            initial_style = _assert_status_dot(fragments)
+            assert fragments[1:] == [("class:meta", "Loading…")]
 
             await asyncio.sleep(0.03)
 
             assert bar._status_spinner_frame != initial_frame
             assert invalidations.count > 1
+            animated = bar._get_status_fragments()
+            assert _assert_status_dot(animated) != initial_style
+            assert animated[1:] == fragments[1:]
 
             prompt_input.set_agent_running(False)
             assert bar._status_spinner_task is None
@@ -1415,10 +1422,9 @@ def test_status_reserved_height_shrinks_with_remaining_status_rows() -> None:
     prompt_input.set_status_lines((_status("Loading…"),))
 
     assert bar._status_window_height() == 1
-    assert bar._get_status_fragments() == [
-        ("class:meta", "⠋ "),
-        ("class:meta", "Loading…"),
-    ]
+    fragments = bar._get_status_fragments()
+    _assert_status_dot(fragments)
+    assert fragments[1:] == [("class:meta", "Loading…")]
 
 
 def test_running_fallback_uses_only_its_visible_row() -> None:
@@ -2389,27 +2395,66 @@ def test_renderer_status_sink_separates_interrupt_hint() -> None:
     assert updates[-1][1] == "1m52s · esc to interrupt"
 
 
-def test_sub_agent_status_line_does_not_add_global_spinner() -> None:
-    bottom_bar = PromptBottomBar(invalidate=lambda: None)
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_sub_agent_status_line_keeps_animated_dot_and_identity_fragments(collapsed: bool) -> None:
+    bottom_bar = PromptBottomBar(invalidate=lambda: None, available_rows=lambda: 3 if collapsed else None)
+    body = (("fg:#55aaff bold", "Finder"), ("class:meta", " · Thinking… · 2s"))
+    hidden_lines = (PromptStatusLine("  ● Reviewer · Done", show_spinner=False),) if collapsed else ()
     bottom_bar.set_status_lines(
         (
+            *hidden_lines,
             PromptStatusLine(
-                "  ⠋ Finder · Thinking… · 2s",
-                fragments=(("fg:#55aaff bold", "Finder"), ("class:meta", " · Thinking… · 2s")),
+                "  ● Finder · Thinking… · 2s",
+                fragments=body,
                 show_spinner=False,
-                inline_spinner_style="fg:#55aaff bold",
+                inline_spinner=True,
             ),
         )
     )
 
-    # Sub-agent rows render below the live tail, not in the main status head.
     assert bottom_bar._get_status_fragments() == []
-    fragments = bottom_bar._get_status_tail_fragments()
-    assert fragments == [
-        ("fg:#55aaff bold", "  ⠋ "),
-        ("fg:#55aaff bold", "Finder"),
-        ("class:meta", " · Thinking… · 2s"),
-    ]
+    styles = []
+    for frame in (0, 10):
+        bottom_bar._status_spinner_frame = frame
+        fragments = bottom_bar._get_status_tail_fragments()
+        if collapsed:
+            assert fragments[0] == ("class:meta", "… 1 more · ")
+            fragments = fragments[1:]
+        styles.append(_assert_status_dot(fragments, inline=True))
+        assert fragments[1:] == list(body)
+    assert styles[0] != styles[1]
+
+
+def test_collapsed_side_question_status_keeps_breathing_dot() -> None:
+    bottom_bar = PromptBottomBar(invalidate=lambda: None, available_rows=lambda: 3)
+    bottom_bar.set_status_lines(
+        (
+            PromptStatusLine("  ● Finder · Thinking…", show_spinner=False, inline_spinner=True),
+            PromptStatusLine("Asking aside…"),
+        )
+    )
+
+    prefix, *status = bottom_bar._get_status_tail_fragments()
+    assert prefix == ("class:meta", "… 1 more · ")
+    _assert_status_dot(status)
+    assert status[1:] == [("class:meta", "Asking aside…")]
+
+
+def test_expanded_child_clock_refreshes_without_animating() -> None:
+    async def _scenario() -> None:
+        refreshed = asyncio.Event()
+        bar = PromptBottomBar(invalidate=lambda: None, refresh_status=refreshed.set)
+        with patch("klaude_code.tui.input.prompt_status_bar.stdout_writable", return_value=True):
+            bar.set_status_lines(
+                (PromptStatusLine("Finder · Thinking… · 0s", show_spinner=False, refresh_elapsed=True),)
+            )
+            try:
+                await asyncio.wait_for(refreshed.wait(), timeout=3)
+                assert bar._get_status_tail_fragments() == [("class:meta", "Finder · Thinking… · 0s")]
+            finally:
+                bar.stop()
+
+    asyncio.run(_scenario())
 
 
 def test_interrupt_handler_invalidates_running_separator() -> None:
@@ -2526,7 +2571,6 @@ def test_new_stream_after_ended_stream_resets_high_water() -> None:
 
 def test_status_spinner_prefixes_each_status_line_but_not_metadata() -> None:
     prompt_input = _build_input("")
-    prompt_input._bottom_bar._status_spinner_frame = 1
 
     prompt_input.set_status_lines(
         (
@@ -2539,13 +2583,24 @@ def test_status_spinner_prefixes_each_status_line_but_not_metadata() -> None:
     )
 
     bar = prompt_input._bottom_bar
-    assert bar._get_status_fragments() == [
-        ("class:meta", "⠙ "),
-        ("class:meta", "Finding: session"),
-        ("", "\n"),
-        ("class:meta", "⠙ "),
-        ("class:meta", "Thinking…"),
-    ]
+    styles = []
+    for frame in range(21):
+        bar._status_spinner_frame = frame
+        fragments = bar._get_status_fragments()
+        style = _assert_status_dot(fragments)
+        styles.append(style)
+        assert fragments[1:] == [
+            ("class:meta", "Finding: session"),
+            ("", "\n"),
+            (style, "● "),
+            ("class:meta", "Thinking…"),
+        ]
+    start, peak = styles[0], styles[10]
+    assert styles[:11] == sorted(set(styles[:11]), reverse=start > peak)
+    assert styles[10:] == sorted(set(styles[10:]), reverse=peak > start)
+    assert styles[-1] == start
+    assert start.endswith(" hidden")
+    assert all("hidden" not in style for style in styles[1:-1])
     assert bar.metadata_footer_lines == (
         "in 12 · cache 3k",
         "↑104.8k ◎390.1k ↓5.5k ∵404 · 77.7k/272k (28.6%) · $0.8975",
@@ -2564,10 +2619,9 @@ def test_status_spinner_does_not_prefix_wrapped_token_metadata() -> None:
         )
     )
 
-    assert prompt_input._bottom_bar._get_status_fragments() == [
-        ("class:meta", "⣠ "),
-        ("class:meta", "Loading…"),
-    ]
+    fragments = prompt_input._bottom_bar._get_status_fragments()
+    _assert_status_dot(fragments)
+    assert fragments[1:] == [("class:meta", "Loading…")]
     assert prompt_input._bottom_bar.metadata_footer_lines == (
         "in 18.2k · cache 33.8k · out 1.1k · thought 89 · 26.7k/272k (9.8%) · cost $0.1430 · 7",
     )
@@ -2579,10 +2633,9 @@ def test_status_metadata_kind_controls_spinner_prefix() -> None:
 
     prompt_input.set_status_lines((_status("Loading…"), _metadata("not token-shaped metadata")))
 
-    assert prompt_input._bottom_bar._get_status_fragments() == [
-        ("class:meta", "⠸ "),
-        ("class:meta", "Loading…"),
-    ]
+    fragments = prompt_input._bottom_bar._get_status_fragments()
+    _assert_status_dot(fragments)
+    assert fragments[1:] == [("class:meta", "Loading…")]
     assert prompt_input._bottom_bar.metadata_footer_lines == ("not token-shaped metadata",)
 
 

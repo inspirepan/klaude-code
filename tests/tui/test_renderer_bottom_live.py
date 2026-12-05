@@ -195,7 +195,7 @@ def test_sub_agent_status_sink_preserves_identity_color() -> None:
     assert line.fragments
     assert line.show_spinner is False
     assert "".join(text for _, text in line.fragments) == line.text
-    assert line.inline_spinner_style is None
+    assert line.inline_spinner is False
     assert line.fragments[0][0].startswith("fg:#")
     title_style = next(style for style, text in line.fragments if "Finder" in text)
     colon_style = next(style for style, text in line.fragments if ": " in text)
@@ -511,14 +511,17 @@ def test_hidden_nested_agent_launches_reserve_same_colors_as_full_mode() -> None
     assert colors[Detail.COMPACT] == colors[Detail.FULL] == [2, 3]
 
 
-def test_active_sub_agent_status_uses_colored_inline_spinner() -> None:
+@pytest.mark.parametrize("detail", [Detail.COMPACT, Detail.FULL])
+def test_active_sub_agent_status_preserves_identity_text_in_both_modes(detail: Detail) -> None:
     from klaude_code.protocol.models import SubAgentState
     from klaude_code.tui.commands import PromptStatusLine, SpinnerStatusLine
     from klaude_code.tui.components.rich.theme import ThemeKey
     from klaude_code.tui.renderer import TUICommandRenderer
 
     status_updates: list[tuple[tuple[PromptStatusLine, ...], str | None]] = []
-    renderer = TUICommandRenderer(status_sink=lambda lines, separator: status_updates.append((lines, separator)))
+    renderer = TUICommandRenderer(
+        detail=TranscriptDetail(detail), status_sink=lambda lines, separator: status_updates.append((lines, separator))
+    )
     _renderer_console(renderer)
     renderer.register_session(
         "child",
@@ -549,22 +552,28 @@ def test_active_sub_agent_status_uses_colored_inline_spinner() -> None:
     )
 
     line, tool_line = status_updates[-1][0]
-    assert line.text == "  ⠋ Finder: inspect status · Thinking… · 2s"
+    compact = detail == Detail.COMPACT
+    body = "Finder: inspect status · Thinking… · 2s"
+    assert line.text == (f"  ● {body}" if compact else body)
     assert line.show_spinner is False
-    assert line.inline_spinner_style is not None
-    assert line.inline_spinner_style.startswith("fg:#")
-    assert "".join(text for _, text in line.fragments) == "Finder: inspect status · Thinking… · 2s"
+    assert line.inline_spinner is compact
+    assert line.refresh_elapsed is not compact
+    assert "".join(text for _, text in line.fragments) == body
     title_style = next(style for style, text in line.fragments if "Finder" in text)
     colon_style = next(style for style, text in line.fragments if ": " in text)
     description_style = next(style for style, text in line.fragments if "inspect status" in text)
+    identity_color = renderer._get_session_sub_agent_color("child").color
+    assert identity_color is not None
+    assert title_style.startswith(f"fg:{identity_color.get_truecolor().hex}")
     assert "bold" in title_style
     assert "bold" not in colon_style
     assert "italic" not in colon_style
     assert "bold" not in description_style
     assert "italic" in description_style
-    assert tool_line.text == "    ↳ Bash inspect files ✓"
+    assert tool_line.text == ("    ↳ Bash inspect files ✓" if compact else "Bash inspect files ✓")
     assert tool_line.show_spinner is False
-    assert tool_line.inline_spinner_style is None
+    assert tool_line.inline_spinner is False
+    assert tool_line.refresh_elapsed is False
     tool_name_style = next(style for style, text in tool_line.fragments if "Bash" in text)
     assert "bold" in tool_name_style
     tool_description_style = next(style for style, text in tool_line.fragments if "inspect files" in text)

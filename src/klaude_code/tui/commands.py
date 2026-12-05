@@ -29,8 +29,9 @@ class PromptStatusLine:
     kind: PromptStatusLineKind = "status"
     fragments: PromptStatusFragments = ()
     show_spinner: bool = True
-    inline_spinner_style: str | None = None
+    inline_spinner: bool = False
     waiting: bool = False
+    refresh_elapsed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

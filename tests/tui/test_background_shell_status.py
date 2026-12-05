@@ -93,7 +93,7 @@ def test_background_shell_status_survives_task_finish_rebuild_and_session_switch
             fragment[1] for fragment in [*bar._get_status_fragments(), ("", "\n"), *bar._get_status_tail_fragments()]
         )
         spinner_line = next(line for line in running_lines if line.show_spinner)
-        for frame in range(8):
+        for frame in (0, 10):
             bar._status_spinner_frame = frame
             visible = "".join(
                 fragment[1]
@@ -101,7 +101,8 @@ def test_background_shell_status_survives_task_finish_rebuild_and_session_switch
             ).splitlines()
             main_line = next(text for text in visible if spinner_line.text in text)
             background = next(text for text in visible if "◈ 2 background shells running" in text)
-            assert main_line.index(spinner_line.text) == background.index("2 background shells running") == 2
+            assert main_line == f"● {spinner_line.text}"
+            assert background.index("2 background shells running") == 2
 
         await emit(control(session_id="main"))
         display.refresh_prompt_status()
