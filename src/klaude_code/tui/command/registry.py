@@ -153,7 +153,7 @@ async def dispatch_command(
             ]
         )
 
-    splits = raw.split(" ", maxsplit=1)
+    splits = raw.split(maxsplit=1)
     command_name_raw = splits[0][1:]
     rest = " ".join(splits[1:]) if len(splits) > 1 else ""
 
@@ -204,9 +204,10 @@ async def dispatch_command(
 
 def _resolve_command(raw: str) -> "CommandABC | None":
     _ensure_commands_loaded()
+    raw = raw.lstrip()
     if not raw.startswith("/"):
         return None
-    splits = raw.split(" ", maxsplit=1)
+    splits = raw.split(maxsplit=1)
     command_key = _resolve_command_key(splits[0][1:])
     if command_key is None:
         return None
