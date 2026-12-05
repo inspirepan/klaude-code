@@ -34,6 +34,7 @@ from klaude_code.tui.components.tools._presentation import (
     get_tool_call_presentation,
     one_line,
     parse_tool_arguments,
+    summarize_shell_diagnostic,
 )
 
 # Compact rows keep the same marks as their expanded tool calls, so a mixed
@@ -157,7 +158,7 @@ def render_compact_tool_result(
         error = next((line.strip() for line in result.splitlines() if line.strip()), "")
         if error:
             suffix.append(" · ", style=ThemeKey.METADATA_DIM)
-            suffix.append(error, style=ThemeKey.ERROR)
+            suffix.append(summarize_shell_diagnostic(error) if tool_name == tools.BASH else error, style=ThemeKey.ERROR)
 
     if tool_name == tools.BASH:
         body: RenderableType = _BashDetails(description, _BashResultSubject(details, suffix))

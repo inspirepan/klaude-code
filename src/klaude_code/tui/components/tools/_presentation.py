@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +57,12 @@ def parse_tool_arguments(arguments: str) -> dict[str, object]:
 
 def one_line(value: object) -> str:
     return " ".join(str(value).replace("\\\n", " ").split())
+
+
+def summarize_shell_diagnostic(diagnostic: str) -> str:
+    # Timeout details include the command, which already has its own transcript subject.
+    timeout = re.match(r"(Timeout after [0-9]+ ms) running:", diagnostic)
+    return timeout.group(1) if timeout else diagnostic
 
 
 def display_path(value: object) -> str:

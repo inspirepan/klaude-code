@@ -8,6 +8,7 @@ from rich.console import Console
 from rich.segment import Segment
 
 from klaude_code.protocol import events, message, tools
+from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference, TaskResponse
 from klaude_code.protocol.models import ShellTaskUIExtra
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
 from klaude_code.tui.commands import RenderUserMessage
@@ -127,6 +128,45 @@ def test_unsuccessful_completion_keeps_status_exit_reason_and_never_claims_succe
     ]
     assert status_segments
     assert all(segment.style == console.get_style(style) for segment in status_segments)
+
+
+@pytest.mark.parametrize("source", ["task_completion", "shell_completion"])
+def test_compact_timeout_completion_shows_duration_without_repeating_command(source: str) -> None:
+    command = "sleep 60 --long-command-argument\n" + "echo more-arguments; " * 20
+    task = _task(
+        command=command, status="timed_out", exit_code=-15, reason=f"Timeout after 60000 ms running: {command}"
+    )
+    if source == "task_completion":
+        event = events.UserMessageEvent(
+            session_id="main",
+            content=_REPORT,
+            source="task_completion",
+            task_response=TaskResponse(
+                tasks=[
+                    BackgroundTaskSnapshot(
+                        ref=TaskReference(kind="shell", owner_session_id="main", task_id=_TASK_ID, run_id=_TASK_ID),
+                        status="timed_out",
+                        description=task.description,
+                        started_at=task.started_at,
+                        shell=task,
+                        delivery_id=f"task-result:{_TASK_ID}",
+                    ),
+                ]
+            ),
+        )
+    else:
+        event = _event([task])
+
+    compact = _render(event, width=60)
+    assert "› Shell" in compact
+    assert "timed_out · exit -15 · Timeout after 60000 ms" in " ".join(compact.split())
+    assert "long-command-argument" not in compact
+    assert "more-arguments" not in compact
+    assert len(compact.splitlines()) <= 2
+
+    if source == "shell_completion":
+        expanded = _render(event, detail=Detail.FULL)
+        assert "Timeout after 60000 ms running: sleep 60 --long-command-argument" in " ".join(expanded.split())
 
 
 @pytest.mark.parametrize("tasks", [None, []])

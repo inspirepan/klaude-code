@@ -151,6 +151,27 @@ def test_compact_bash_failure_shows_concise_exit_code() -> None:
     assert "failed test details" not in rendered
 
 
+def test_compact_bash_timeout_shows_duration_without_repeating_command() -> None:
+    renderer, output = _renderer_and_output()
+    renderer.console.width = 60
+    command = "sleep 60 --long-command-argument" + " more-arguments" * 20
+
+    asyncio.run(
+        _execute_and_flush(
+            renderer,
+            _bash_commands(
+                arguments=json.dumps({"command": command, "description": "Wait for process"}),
+                result=f"Timeout after 60000 ms running: {command}\n[stderr before timeout]\nmore output",
+                status="error",
+            ),
+        )
+    )
+
+    rendered = output.getvalue().strip()
+    assert rendered.endswith("✗ · Timeout after 60000 ms")
+    assert len(rendered.splitlines()) == 1
+
+
 def test_compact_bash_preserves_command_and_status_on_narrow_terminal() -> None:
     renderer, output = _renderer_and_output()
     renderer.console.width = 32

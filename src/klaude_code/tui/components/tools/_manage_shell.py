@@ -24,7 +24,7 @@ from klaude_code.tui.components.tools._common import (
     AdaptiveIndent,
     render_tool_call_tree,
 )
-from klaude_code.tui.components.tools._presentation import one_line, parse_tool_arguments
+from klaude_code.tui.components.tools._presentation import one_line, parse_tool_arguments, summarize_shell_diagnostic
 from klaude_code.tui.transcript_detail import Detail
 
 _COMPACT_MAX_LINES = 5
@@ -125,7 +125,7 @@ def render_shell_callback(task: ShellTaskSnapshot) -> RenderableType:
     description = one_line(task.description)
     what = Text(description or one_line(task.command), style=ThemeKey.BASH_TOOL_DESCRIPTION)
     status = Text(style=_task_status_style(task))
-    status.append_text(_render_task(task, show_identity=False))
+    status.append_text(_render_task(task, detail=Detail.COMPACT, show_identity=False))
     return ManageShellRow(_ClippedSubject(what, status), mark=MARK_CALLBACK)
 
 
@@ -170,22 +170,23 @@ def _task_status_style(task: ShellTaskSnapshot) -> ThemeKey:
     return ThemeKey.METADATA_DIM
 
 
-def _render_task(task: ShellTaskSnapshot, *, full_id: bool = False, show_identity: bool = True) -> Text:
+def _render_task(task: ShellTaskSnapshot, *, detail: Detail, show_identity: bool) -> Text:
     line = Text(overflow="fold")
     if show_identity:
         description = one_line(task.description) or one_line(task.command)
         if description:
             line.append(description, style=ThemeKey.BASH_TOOL_DESCRIPTION)
-        if full_id or not description:
+        if not detail.is_compact or not description:
             if description:
                 line.append(" ")
-            line.append(task.task_id if full_id else task.task_id[:8], style=ThemeKey.METADATA_DIM)
+            line.append(task.task_id[:8] if detail.is_compact else task.task_id, style=ThemeKey.METADATA_DIM)
     style = _task_status_style(task)
     line.append(f" · {task.status}" if show_identity else task.status, style=style)
     if task.exit_code is not None:
         line.append(f" · exit {task.exit_code}", style=style)
     if task.reason:
-        line.append(f" · {one_line(task.reason)}", style=style)
+        reason = summarize_shell_diagnostic(task.reason) if detail.is_compact else task.reason
+        line.append(f" · {one_line(reason)}", style=style)
     if task.output_expired:
         line.append(" · output expired", style=ThemeKey.WARN)
     return line
@@ -220,9 +221,7 @@ def render_manage_shell_result(
         sections.append(Text("No managed shell tasks.", style=ThemeKey.METADATA_DIM))
     else:
         selected, more = _select_tasks(tasks, limit)
-        sections.extend(
-            _render_task(task, full_id=not detail.is_compact, show_identity=show_task_identity) for task in selected
-        )
+        sections.extend(_render_task(task, detail=detail, show_identity=show_task_identity) for task in selected)
         if more is not None:
             sections.append(more)
         if show_task_identity and not detail.is_compact and len(tasks) == 1 and tasks[0].description.strip():
