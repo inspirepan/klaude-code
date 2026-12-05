@@ -67,12 +67,29 @@ def _build_total_cost_text(costs: list[tuple[str, float]], *, label: str = "tota
     return line
 
 
+def _provider_display_name(metadata: TaskMetadata, *, use_labels: bool = True) -> str:
+    provider = metadata.provider or ""
+    if use_labels and metadata.provider_label:
+        # OpenRouter prefixes its reported upstream; other slashes may be part of a provider name.
+        router, _, upstream = provider.partition("/")
+        if router == "openrouter" and upstream:
+            return f"{metadata.provider_label} / {upstream}"
+        return metadata.provider_label
+    return provider.rsplit("/", 1)[-1]
+
+
+def _append_model_identity(identity: Text, model_name: str, provider: str) -> None:
+    identity.append(model_name, style=ThemeKey.METADATA_MODEL)
+    if provider:
+        identity.append(f" via {provider}", style=ThemeKey.METADATA_MODEL_DIM)
+
+
 def _should_split_sub_agent_identity(metadata: TaskMetadata, *, max_width: int) -> bool:
     if not metadata.sub_agent_name:
         return False
 
     name_cells = cell_len(f" {metadata.sub_agent_name} ")
-    model_cells = cell_len(metadata.model_name)
+    model_cells = cell_len(metadata.model_label or metadata.model_name)
     one_line_cells = name_cells + 1 + model_cells
     split_cells = max(name_cells, model_cells)
 
@@ -83,7 +100,7 @@ def _should_split_sub_agent_identity(metadata: TaskMetadata, *, max_width: int) 
     return details_width <= METADATA_MIN_DETAILS_WIDTH_FOR_SINGLE_LINE_IDENTITY
 
 
-def _build_identity_text(metadata: TaskMetadata, *, split_sub_agent_and_model: bool) -> Text:
+def _build_identity_text(metadata: TaskMetadata, *, split_sub_agent_and_model: bool, use_labels: bool = True) -> Text:
     identity = Text()
     has_description = bool(metadata.description)
 
@@ -107,11 +124,8 @@ def _build_identity_text(metadata: TaskMetadata, *, split_sub_agent_and_model: b
         identity.append_text(Text(metadata.description or "", style=ThemeKey.METADATA_ITALIC))
         identity.append_text(Text(" ", style=ThemeKey.METADATA_DIM))
 
-    identity.append_text(Text(metadata.model_name, style=ThemeKey.METADATA_MODEL))
-    if metadata.provider:
-        sub_provider = metadata.provider.rsplit("/", 1)[-1] if "/" in metadata.provider else metadata.provider
-        identity.append_text(Text(" via ", style=ThemeKey.METADATA_MODEL_DIM))
-        identity.append_text(Text(sub_provider, style=ThemeKey.METADATA_MODEL_DIM))
+    model_name = (metadata.model_label if use_labels else None) or metadata.model_name
+    _append_model_identity(identity, model_name, _provider_display_name(metadata, use_labels=use_labels))
     return identity
 
 
@@ -310,7 +324,7 @@ class SessionMetadataContent:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         metadata = self.metadata
         identity = _build_identity_text(
-            metadata.model_copy(update={"description": None}), split_sub_agent_and_model=False
+            metadata.model_copy(update={"description": None}), split_sub_agent_and_model=False, use_labels=False
         )
         if metadata.description:
             title = Text(metadata.description, style=ThemeKey.SESSION_STATUS)
@@ -391,10 +405,7 @@ def _build_aligned_identity_line(metadata: TaskMetadata, *, badge_width: int, de
         if description:
             line.append(description, style=ThemeKey.METADATA_ITALIC)
         line.append(" " * (description_width - cell_len(description) + METRIC_COLUMN_GAP))
-    line.append(metadata.model_name, style=ThemeKey.METADATA_MODEL)
-    if metadata.provider:
-        sub_provider = metadata.provider.rsplit("/", 1)[-1] if "/" in metadata.provider else metadata.provider
-        line.append(f" via {sub_provider}", style=ThemeKey.METADATA_MODEL_DIM)
+    _append_model_identity(line, metadata.model_label or metadata.model_name, _provider_display_name(metadata))
     line.rstrip()
     return line
 
@@ -478,12 +489,11 @@ def _truncate_to_cells(value: str, max_cells: int) -> str:
 
 
 def _build_compact_identity(
-    metadata: TaskMetadata,
     *,
     sub_agent_name: str,
     description: str,
     model_name: str,
-    show_provider: bool,
+    provider: str,
 ) -> Text:
     identity = Text()
     if sub_agent_name:
@@ -494,10 +504,7 @@ def _build_compact_identity(
     if model_name:
         if identity.plain:
             identity.append(" ", style=ThemeKey.METADATA_DIM)
-        identity.append(model_name, style=ThemeKey.METADATA_MODEL)
-        if show_provider and metadata.provider:
-            provider = metadata.provider.rsplit("/", 1)[-1]
-            identity.append(f"@{provider}", style=ThemeKey.METADATA_MODEL_DIM)
+        _append_model_identity(identity, model_name, provider)
     return identity
 
 
@@ -511,8 +518,8 @@ def _build_compact_row(
 ) -> Text:
     sub_agent_name = format_pascal_case(metadata.sub_agent_name) if metadata.sub_agent_name else ""
     description = " ".join((metadata.description or "").split())
-    model_name = " ".join(metadata.model_name.split())
-    show_provider = bool(model_name and metadata.provider)
+    model_name = " ".join((metadata.model_label or metadata.model_name).split())
+    provider = " ".join(_provider_display_name(metadata).split()) if model_name else ""
     show_cost = _positive_cost(metadata) is not None
     hidden_tokens: set[str] = set()
     token_values = _compact_token_values(metadata)
@@ -520,11 +527,10 @@ def _build_compact_row(
     def build(*, include_tail: bool = True) -> Text:
         groups: list[Text] = []
         identity = _build_compact_identity(
-            metadata,
             sub_agent_name=sub_agent_name,
             description=description,
             model_name=model_name,
-            show_provider=show_provider,
+            provider=provider,
         )
         if identity.plain:
             groups.append(identity)
@@ -566,8 +572,8 @@ def _build_compact_row(
         if cell_len(line.plain) <= max_width:
             return line
 
-    if show_provider:
-        show_provider = False
+    if provider:
+        provider = ""
         line = build()
         if cell_len(line.plain) <= max_width:
             return line
@@ -643,7 +649,8 @@ def _build_compact_total_cost_row(costs: list[tuple[str, float]], *, prefix: str
 
 def _has_compact_content(metadata: TaskMetadata, *, interrupted: bool = False) -> bool:
     return bool(
-        metadata.model_name
+        metadata.model_label
+        or metadata.model_name
         or metadata.sub_agent_name
         or metadata.description
         or metadata.usage is not None

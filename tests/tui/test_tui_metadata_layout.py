@@ -256,8 +256,10 @@ def test_task_metadata_keeps_duration_and_steps_inline_without_worked_summary() 
 
 def test_compact_task_metadata_uses_status_bar_token_symbols() -> None:
     metadata = TaskMetadata(
-        model_name="gpt-5.6-sol",
-        provider="openai/openrouter",
+        model_name="gpt-6.2-sol",
+        provider="chatgpt",
+        model_label="GPT 6.2 Sol",
+        provider_label="ChatGPT",
         usage=Usage(
             input_tokens=30_000,
             cached_tokens=20_000,
@@ -272,8 +274,33 @@ def test_compact_task_metadata_uses_status_bar_token_symbols() -> None:
     event = events.TaskMetadataEvent(session_id="test", metadata=TaskMetadataItem(main_agent=metadata))
 
     assert _render_metadata(event, width=120, compact=True) == (
-        "• gpt-5.6-sol@openrouter ↑5k ◎20k ⊕5k ↓2k ∵382 $0.0207\n"
+        "• GPT 6.2 Sol via ChatGPT ↑5k ◎20k ⊕5k ↓2k ∵382 $0.0207\n"
     )
+    assert _render_metadata(event, width=120, compact=False).splitlines()[0].rstrip() == "• GPT 6.2 Sol via ChatGPT"
+
+
+@pytest.mark.parametrize(
+    ("provider", "provider_label", "model_label", "identity"),
+    [
+        ("openrouter/Amazon Bedrock", "OpenRouter", "GPT 6.2 Sol", "GPT 6.2 Sol via OpenRouter / Amazon Bedrock"),
+        ("openai/codex", "ChatGPT", "GPT 6.2 Sol", "GPT 6.2 Sol via ChatGPT"),
+        ("openrouter/Amazon Bedrock", None, None, "gpt-6.2-sol via Amazon Bedrock"),
+    ],
+)
+def test_task_metadata_only_appends_openrouter_upstream_to_provider_labels(
+    provider: str, provider_label: str | None, model_label: str | None, identity: str
+) -> None:
+    metadata = TaskMetadata(
+        model_name="gpt-6.2-sol",
+        provider=provider,
+        model_label=model_label,
+        provider_label=provider_label,
+        usage=Usage(input_tokens=1_000, output_tokens=200),
+    )
+    event = events.TaskMetadataEvent(session_id="test", metadata=TaskMetadataItem(main_agent=metadata))
+
+    assert _render_metadata(event, width=120, compact=True) == f"• {identity} ↑1k ↓200\n"
+    assert _render_metadata(event, width=120, compact=False).splitlines()[0].rstrip() == f"• {identity}"
 
 
 def test_compact_task_metadata_shows_sub_agents_and_currency_totals() -> None:
@@ -291,6 +318,7 @@ def test_compact_task_metadata_shows_sub_agents_and_currency_totals() -> None:
                     sub_agent_name="finder",
                     description="scan repo",
                     model_name="sub-model",
+                    model_label="Sub Model",
                     provider="provider/sub",
                     usage=Usage(input_tokens=2_000, output_tokens=300, input_cost=0.01),
                     task_duration_s=5,
@@ -300,6 +328,7 @@ def test_compact_task_metadata_shows_sub_agents_and_currency_totals() -> None:
                     description="apply fix",
                     model_name="other-model",
                     provider="provider/other",
+                    provider_label="Other Provider",
                     usage=Usage(input_tokens=3_000, output_tokens=400, input_cost=0.03, currency="CNY"),
                     task_duration_s=8,
                 ),
@@ -308,18 +337,24 @@ def test_compact_task_metadata_shows_sub_agents_and_currency_totals() -> None:
     )
 
     assert _render_metadata(event, width=160, compact=True).splitlines() == [
-        "• main-model@main ↑1k ↓200 ¥0.0200",
-        "  ├─ Finder: scan repo sub-model@sub ↑2k ↓300 $0.0100 5s",
-        "  ├─ GeneralPurpose: apply fix other-model@other ↑3k ↓400 ¥0.0300 8s",
+        "• main-model via main ↑1k ↓200 ¥0.0200",
+        "  ├─ Finder: scan repo Sub Model via sub ↑2k ↓300 $0.0100 5s",
+        "  ├─ GeneralPurpose: apply fix other-model via Other Provider ↑3k ↓400 ¥0.0300 8s",
         "  ╰─ total cost ¥0.0500 $0.0100",
     ]
-    assert "total cost ¥0.0500 $0.0100" in _render_metadata(event, width=160, compact=False)
+    expanded = _render_metadata(event, width=160, compact=False)
+    assert "• main-model via main" in expanded
+    assert "Sub Model via sub" in expanded
+    assert "other-model via Other Provider" in expanded
+    assert "total cost ¥0.0500 $0.0100" in expanded
 
 
 def test_compact_task_metadata_preserves_tokens_duration_and_interrupt_on_narrow_console() -> None:
     metadata = TaskMetadata(
-        model_name="very-long-model-name",
-        provider="provider/long-provider",
+        model_name="model",
+        provider="provider",
+        model_label="Very Long Model Name",
+        provider_label="Very Long Provider Name",
         usage=Usage(
             input_tokens=300_000,
             cached_tokens=200_000,
@@ -366,7 +401,14 @@ def test_expanded_task_metadata_marks_interrupt_and_uses_compact_tree_guides() -
         metadata=TaskMetadataItem(
             main_agent=TaskMetadata(model_name="main-model"),
             sub_agent_task_metadata=[
-                TaskMetadata(sub_agent_name="finder", model_name="sub-model", usage=Usage(input_cost=0.01))
+                TaskMetadata(
+                    sub_agent_name="finder",
+                    model_name="sub-model",
+                    provider="sub-provider",
+                    model_label="Sub Model",
+                    provider_label="Sub Provider",
+                    usage=Usage(input_cost=0.01),
+                )
             ],
         ),
         is_partial=True,
@@ -374,7 +416,7 @@ def test_expanded_task_metadata_marks_interrupt_and_uses_compact_tree_guides() -
 
     lines = _render_metadata(event, width=120, compact=False).splitlines()
     assert "• main-model interrupted" in lines[0]
-    assert any(line.startswith("  ├─ ") and "finder" in line for line in lines)
+    assert any(line.startswith("  ├─ ") and "finder  Sub Model via Sub Provider" in line for line in lines)
     assert lines[-1] == "  ╰─ total cost $0.0100"
 
 

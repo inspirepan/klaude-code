@@ -2925,6 +2925,109 @@ def test_real_prompt_renderer_keeps_footer_pinned_across_scrollback_and_resize(m
         prompt._bottom_bar.stop()
 
 
+def test_real_prompt_renderer_prioritizes_model_footer_on_resize(monkeypatch: pytest.MonkeyPatch) -> None:
+    import klaude_code.tui.input.prompt_toolkit as module
+
+    output = DummyOutput()
+    columns = 132
+    monkeypatch.setattr(output, "get_size", lambda: Size(rows=24, columns=columns))
+    monkeypatch.setattr(module, "install_renderer_flush_guard", lambda _: None)
+    monkeypatch.setattr(module, "active_work_dir", lambda: Path("/work/很长的工作目录"))
+    monkeypatch.setattr(
+        module, "_get_git_info_cached", lambda: ("long-organization/项目引擎", "feature/very-long-branch-name")
+    )
+    with create_app_session(input=DummyInput(), output=output):
+        prompt = PromptToolkitInput(
+            get_active_model_name=lambda: "active-model",
+            get_current_model_config_name=lambda: "stored-model",
+            get_current_model_provider_name=lambda: "raw-provider",
+            get_model_label=lambda: "模型-Pro",
+            get_provider_label=lambda: "网关",
+            get_current_model_effort=lambda: "high",
+            get_current_model_speed=lambda: "fast",
+        )
+    app = prompt._session.app
+    monkeypatch.setattr(prompt._session.default_buffer, "load_history_if_not_yet_loaded", lambda: None)
+    prompt.set_status_lines((_metadata("ok"),))
+    model_info = "模型-Pro high fast via 网关"
+    wide = (
+        f"  long-organization/项目引擎 [很长的工作目录] (feature/very-long-branch-name) > {model_info} · enter to send"
+    )
+
+    try:
+        with set_app(app):
+            app.renderer.report_absolute_cursor_row(1)
+            for columns, expected in [
+                (132, wide),
+                (74, f"  long-organization/项目引擎 > {model_info} · enter to send"),
+                (53, f"  项目… > {model_info} · enter to send"),
+                (29, f"  {model_info}"),
+                (19, "  模型-Pro via 网关"),
+                (8, "  模型-…"),
+                (4, "  模"),
+                (132, wide),
+            ]:
+                app.render_counter += 1
+                app.renderer.render(app, app.layout)
+                screen = app.renderer._last_screen
+                assert screen is not None
+                lines = [
+                    "".join(screen.data_buffer[row][col].char for col in range(columns)).rstrip()
+                    for row in range(screen.height)
+                ]
+                assert lines[-3:] == ["─" * columns, expected, "  ok"]
+    finally:
+        prompt._bottom_bar.stop()
+
+
+def test_real_prompt_renderer_keeps_running_hint_as_elapsed_grows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import klaude_code.tui.input.prompt_toolkit as module
+
+    output = DummyOutput()
+    columns = 132
+    monkeypatch.setattr(output, "get_size", lambda: Size(rows=24, columns=columns))
+    monkeypatch.setattr(module, "install_renderer_flush_guard", lambda _: None)
+    monkeypatch.setattr(module, "active_work_dir", lambda: Path("/work/repo"))
+    monkeypatch.setattr(module, "_get_git_info_cached", lambda: ("repo", "main"))
+    model = "Claude Sonnet 5.5"
+    model_info = f"{model} high via Anthropic"
+    with create_app_session(input=DummyInput(), output=output):
+        prompt = PromptToolkitInput(
+            get_active_model_name=lambda: "claude-sonnet-5-5",
+            get_model_label=lambda: model,
+            get_provider_label=lambda: "Anthropic",
+            get_current_model_effort=lambda: "high",
+        )
+    app = prompt._session.app
+    monkeypatch.setattr(prompt._session.default_buffer, "load_history_if_not_yet_loaded", lambda: None)
+    prompt.set_agent_running(True)
+
+    try:
+        with set_app(app):
+            app.renderer.report_absolute_cursor_row(1)
+            for columns, elapsed, expected in [
+                (132, "9s", f"  repo (main) > {model_info} · 9s · esc to interrupt"),
+                (62, "9s", f"  {model_info} · 9s · esc to interrupt"),
+                (62, "10s", f"  {model} via Anthropic · 10s · esc to interrupt"),
+                (31, "10s", f"  {model} · 10s · esc"),
+                (11, "10s", "  10s · esc"),
+                (132, "10s", f"  repo (main) > {model_info} · 10s · esc to interrupt"),
+            ]:
+                prompt.set_status_lines((_status("Loading…"),), separator_text=f"{elapsed} · esc to interrupt")
+                app.render_counter += 1
+                app.renderer.render(app, app.layout)
+                screen = app.renderer._last_screen
+                assert screen is not None
+                lines = [
+                    "".join(screen.data_buffer[row][col].char for col in range(columns)).rstrip()
+                    for row in range(screen.height)
+                ]
+                footer_row = max(row for row, line in enumerate(lines) if line == "─" * columns) + 1
+                assert lines[footer_row] == expected
+    finally:
+        prompt._bottom_bar.stop()
+
+
 @pytest.mark.parametrize("draft", ["", "\n".join(f"draft {i}" for i in range(60))])
 def test_24_row_renderer_keeps_editor_with_large_status_and_queue(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
     from prompt_toolkit.application.current import create_app_session, set_app

@@ -36,6 +36,7 @@ class ProviderState:
     disabled: bool
     source: str
     model_count: int
+    label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,7 @@ def build_provider_states(config: Config) -> list[ProviderState]:
             disabled=provider.disabled,
             source="builtin" if provider.provider_name in builtin_names else "custom",
             model_count=len(provider.model_list),
+            label=provider.provider_label,
         )
         for provider in config.provider_list
         if provider.provider_name not in builtin_names or not provider.is_api_key_missing()
@@ -166,9 +168,10 @@ def manage_providers_interactive(
         tokens: list[tuple[str, str]] = []
         if states:
             tokens.append(("class:meta bold", "  LLM providers\n"))
-            name_width = max(len(state.name) for state in states)
+            name_width = max(len(state.label or state.name) for state in states)
             for index, state in enumerate(states):
                 selected = index == pointed_at
+                display_name = state.label or state.name
                 tokens.append(("class:pointer" if selected else "class:text", "  → " if selected else "    "))
                 if selected:
                     tokens.append(("[SetCursorPosition]", ""))
@@ -180,7 +183,7 @@ def manage_providers_interactive(
                             "class:accent.red" if disabled else "class:accent.green",
                             "disabled  " if disabled else "enabled   ",
                         ),
-                        ("class:highlighted" if selected else "class:msg", f"{state.name:<{name_width}}"),
+                        ("class:highlighted" if selected else "class:msg", f"{display_name:<{name_width}}"),
                         ("class:meta", f"  {state.source}  {state.model_count} models"),
                         ("class:meta", "\n"),
                     ]

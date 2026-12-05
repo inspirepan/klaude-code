@@ -36,6 +36,7 @@ from klaude_code.agent.model_fallback import (
     fallback_llm_client,
     is_fallbackable_llm_error,
 )
+from klaude_code.agent.runtime.llm import FallbackLLMClient
 from klaude_code.agent.step import StepError, StepExecutionContext, StepExecutor
 from klaude_code.const import (
     DEFAULT_MAX_TOKENS,
@@ -117,7 +118,9 @@ class MetadataAccumulator:
     def last_step_prev_input_tokens(self) -> int:
         return self.cache.last_prev_input_tokens
 
-    def add(self, step_usage: Usage) -> CacheBreakReport | None:
+    def add(
+        self, step_usage: Usage, *, model_label: str | None = None, provider_label: str | None = None
+    ) -> CacheBreakReport | None:
         """Merge a step's usage into the accumulated state.
 
         Returns a ``CacheBreakReport`` when a prompt-prefix cache break is
@@ -156,6 +159,8 @@ class MetadataAccumulator:
             self._main_agent.provider = usage.provider
         if usage.model_name:
             self._main_agent.model_name = usage.model_name
+        self._main_agent.model_label = model_label
+        self._main_agent.provider_label = provider_label
 
         return cache_break
 
@@ -185,12 +190,8 @@ class MetadataAccumulator:
 
         usage_copy.cache_hit_rate = self.cache.avg_hit_rate
 
-        return TaskMetadata(
-            model_name=self._main_agent.model_name,
-            provider=self._main_agent.provider,
-            usage=usage_copy,
-            task_duration_s=task_duration_s,
-            step_count=self._step_count,
+        return self._main_agent.model_copy(
+            update={"usage": usage_copy, "task_duration_s": task_duration_s, "step_count": self._step_count}
         )
 
     def get_partial_item(self, task_duration_s: float) -> TaskMetadataItem | None:
@@ -909,7 +910,13 @@ class TaskExecutor:
                             case events.ResponseCompleteEvent() as am:
                                 yield am
                             case events.UsageEvent() as e:
-                                cache_break = metadata_accumulator.add(e.usage)
+                                client = step_context.llm_client
+                                candidate = client.active_candidate if isinstance(client, FallbackLLMClient) else None
+                                cache_break = metadata_accumulator.add(
+                                    e.usage,
+                                    model_label=candidate.model_label if candidate is not None else None,
+                                    provider_label=candidate.provider_label if candidate is not None else None,
+                                )
                                 yield e
                                 if metadata_accumulator.last_step_cache_hit_rate is not None:
                                     cache_hit_entry = message.CacheHitRateEntry(

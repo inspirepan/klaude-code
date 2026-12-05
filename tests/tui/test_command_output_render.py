@@ -147,6 +147,8 @@ def test_session_stats_cost_first_sorting_preserves_metrics_and_unknowns(width: 
     cheap = TaskMetadata(
         model_name="model",
         provider="chatgpt",
+        model_label="Model Label",
+        provider_label="ChatGPT",
         sub_agent_name="finder",
         description="cheap run",
         usage=Usage(
@@ -189,7 +191,7 @@ def test_session_stats_cost_first_sorting_preserves_metrics_and_unknowns(width: 
     ]:
         assert metric in flat
     assert "1m05s" in flat
-    assert "via chatgpt" in flat
+    assert "model via chatgpt" in flat
     assert runs == [cheap, unknown, free, expensive]
 
 

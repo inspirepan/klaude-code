@@ -137,6 +137,27 @@ class TestBuildWebSearchConfig:
 class TestInteractiveKeyBindings:
     """Drive the interactive app through a pipe to lock in key-binding behavior."""
 
+    def test_llm_provider_label_is_rendered_but_toggle_and_save_use_name(self, monkeypatch) -> None:
+        provider = _provider("openai", "test-key").model_copy(update={"provider_label": "OpenAI Cloud"})
+        states = provider_manager.build_provider_states(Config(provider_list=[provider, _provider("custom")]))
+        search_states = [SearchProviderState(name="openai", enabled=True, has_api_key=True, model=None)]
+        output = DummyOutput()
+        fragments: list[str] = []
+        monkeypatch.setattr(output, "write", fragments.append)
+
+        with create_pipe_input() as inp:
+            inp.send_text(" s")
+            result = provider_manager.manage_providers_interactive(states, search_states, _input=inp, _output=output)
+
+        llm_text, search_text = "".join(fragments).split("Web search providers (priority order)", 1)
+        assert "OpenAI Cloud" in llm_text
+        assert "custom" in llm_text
+        assert "openai" not in llm_text
+        assert "openai" in search_text
+        assert result is not None
+        assert result.disabled_by_name == {"openai": True, "custom": False}
+        assert result.search_provider_names == ["openai"]
+
     def _search_states(self) -> list[SearchProviderState]:
         return [
             SearchProviderState(name="exa", enabled=True, has_api_key=True, model=None),

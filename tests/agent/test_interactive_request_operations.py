@@ -692,6 +692,7 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
         fast_payload = cast(user_interaction.OperationSelectRequestPayload, request_payloads[1])
         assert fast_payload.header == "Fast"
         assert fast_payload.options[0].id == "__default__"
+        assert fast_payload.options[0].description == "inherit from main agent: main-model"
         assert fast_payload.options[0].model is None
         assert fast_payload.options[1].model == runtime_mod.build_model_catalog_entry(
             fake_config.iter_model_entries(only_available=True, include_disabled=False)[0]
@@ -708,6 +709,100 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
         assert emitted[0].content == "Fast model: fast-model-id (saved in ~/.klaude/klaude-config.yaml)"
 
     arun(_test())
+
+
+@pytest.mark.parametrize("target", ["__compact__", "__fast__", "general-purpose", "code-reviewer"])
+def test_sub_agent_model_picker_displays_labels_in_summaries_and_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: str
+) -> None:
+    model = {
+        "model_name": "shared",
+        "model_label": "Shared Model",
+        "model_alias": ["alias"],
+        "model_id": "upstream-id",
+        "supported_efforts": ["medium", "high"],
+        "speeds": {"fast": {"fast_mode": True}},
+    }
+    chain = ["alias:max:fast", "shared@second", "plain@second", "missing@second"]
+    config = Config.model_validate(
+        {
+            "main_model": ["shared@first", "shared:high:fast@second"],
+            "compact_model": chain,
+            "fast_model": chain,
+            "sub_agent_models": {"code-reviewer": chain, "finder": "missing@second"},
+            "provider_list": [
+                {
+                    "provider_name": "first",
+                    "provider_label": "First Cloud",
+                    "protocol": "openai",
+                    "api_key": "test-key",
+                    "model_list": [model],
+                },
+                {
+                    "provider_name": "second",
+                    "provider_label": "Second Cloud",
+                    "protocol": "openai",
+                    "api_key": "test-key",
+                    "model_list": [model, {"model_name": "plain"}],
+                },
+            ],
+        }
+    )
+    monkeypatch.setattr(runtime_mod, "load_config", lambda: config)
+    session = Session(work_dir=tmp_path)
+    runner = _FakeAgentOperationHandler(session)
+    main = FallbackLLMClient(config.iter_model_config_candidates(config.main_model))
+    assert main.fallback_to_next() is not None
+    runner.get_session_llm_clients(session.id).main = main
+    payloads: list[user_interaction.OperationSelectRequestPayload] = []
+
+    async def _emit(_event: events.Event) -> None:
+        pass
+
+    async def _request(
+        _session_id: str,
+        _request_id: str,
+        source: user_interaction.UserInteractionSource,
+        payload: user_interaction.UserInteractionRequestPayload,
+    ) -> user_interaction.UserInteractionResponse:
+        assert isinstance(payload, user_interaction.OperationSelectRequestPayload)
+        payloads.append(payload)
+        if source == "operation_sub_agent_model":
+            return user_interaction.UserInteractionResponse(
+                status="submitted",
+                payload=user_interaction.OperationSelectResponsePayload(selected_option_id=target),
+            )
+        return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
+
+    handler = runtime_mod.ConfigHandler(
+        agent_operation_handler=cast(Any, runner),
+        model_switcher=cast(Any, object()),
+        emit_event=_emit,
+        request_user_interaction=_request,
+        current_session_id=lambda: session.id,
+        on_model_change=None,
+    )
+    arun(handler.handle_request_sub_agent_model(op.RequestSubAgentModelOperation(session_id=session.id)))
+
+    display_chain = "Shared Model:max:fast > Shared Model (Second Cloud) > plain@second > missing@second"
+    active_display = "Shared Model:high:fast (Second Cloud)"
+    summaries = {option.id: option.description for option in payloads[0].options}
+    assert summaries["__compact__"] == summaries["__fast__"] == summaries["code-reviewer"] == display_chain
+    assert summaries["general-purpose"] == f"(use default behavior: {active_display})"
+    assert summaries["finder"] == f"missing@second (unavailable; inherits {active_display})"
+
+    default = payloads[1].options[0]
+    assert default.id == "__default__"
+    assert (
+        default.description
+        == {
+            "__compact__": f"inherit from main agent: {active_display}",
+            "__fast__": f"inherit from main agent: {active_display}",
+            "general-purpose": f"-> use default behavior: {active_display}",
+            "code-reviewer": f"-> use default behavior: {display_chain}",
+        }[target]
+    )
+    assert [option.id for option in payloads[1].options[1:]] == ["shared@first", "shared@second", "plain@second"]
 
 
 def test_request_sub_agent_model_operation_selects_compact_model(

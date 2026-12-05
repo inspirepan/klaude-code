@@ -505,31 +505,39 @@ class ConfigHandler:
             session_clients = self._agent_operation_handler.get_session_llm_clients(agent.session.id)
             config = load_config()
             helper = SubAgentModelResolver(config)
-            main_model_name = session_clients.main.model_name
+            main_client = session_clients.main
+            main_model_name = main_client.model_name
+            main_model_display = main_model_name
+            if isinstance(main_client, FallbackLLMClient):
+                active = main_client.active_candidate
+                if active.model_label:
+                    suffix = active.model_name.removeprefix(active.base_model_name or active.model_name)
+                    main_model_display = f"{active.model_label}{suffix} ({active.provider_label or active.provider})"
 
             target_options: list[user_interaction.OperationSelectOption] = [
                 user_interaction.OperationSelectOption(
                     id="__compact__",
                     label="compact",
-                    description=format_model_preference(config.compact_model)
-                    or f"(inherit from main agent: {main_model_name})",
+                    description=helper.format_model_preference_for_display(config.compact_model)
+                    or f"(inherit from main agent: {main_model_display})",
                 ),
                 user_interaction.OperationSelectOption(
                     id="__fast__",
                     label="fast",
-                    description=format_model_preference(config.fast_model)
-                    or f"(inherit from main agent: {main_model_name})",
+                    description=helper.format_model_preference_for_display(config.fast_model)
+                    or f"(inherit from main agent: {main_model_display})",
                 ),
             ]
             for sub_agent in helper.get_available_sub_agents():
                 if sub_agent.configured_model:
-                    model_display = format_model_preference(sub_agent.configured_model) or ""
+                    model_display = helper.format_model_preference_for_display(sub_agent.configured_model) or ""
                     if sub_agent.falls_back_to_main:
-                        model_display = f"{model_display} (unavailable; inherits {main_model_name})"
+                        model_display = f"{model_display} (unavailable; inherits {main_model_display})"
                 else:
                     behavior = helper.describe_empty_model_config_behavior(
                         sub_agent.profile.name,
                         main_model_name=main_model_name,
+                        main_model_display=main_model_display,
                     )
                     model_display = f"({behavior.description})"
                 target_options.append(
@@ -559,7 +567,7 @@ class ConfigHandler:
                     user_interaction.OperationSelectOption(
                         id="__default__",
                         label="(Use default behavior)",
-                        description=f"inherit from main agent: {main_model_name}",
+                        description=f"inherit from main agent: {main_model_display}",
                     )
                 ]
                 for entry in config.iter_model_entries(only_available=True, include_disabled=False):
@@ -590,7 +598,7 @@ class ConfigHandler:
                     user_interaction.OperationSelectOption(
                         id="__default__",
                         label="(Use default behavior)",
-                        description=f"inherit from main agent: {main_model_name}",
+                        description=f"inherit from main agent: {main_model_display}",
                     )
                 ]
                 for entry in config.iter_model_entries(only_available=True, include_disabled=False):
@@ -632,7 +640,9 @@ class ConfigHandler:
                 )
                 return
 
-            default_behavior = helper.describe_empty_model_config_behavior(target, main_model_name=main_model_name)
+            default_behavior = helper.describe_empty_model_config_behavior(
+                target, main_model_name=main_model_name, main_model_display=main_model_display
+            )
             sub_model_options = [
                 user_interaction.OperationSelectOption(
                     id="__default__",

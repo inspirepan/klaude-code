@@ -18,6 +18,8 @@ class TaskMetadata(BaseModel):
     description: str | None = None
     task_duration_s: float | None = None
     step_count: int = 0
+    model_label: str | None = None
+    provider_label: str | None = None
 
     @model_validator(mode="before")
     @classmethod

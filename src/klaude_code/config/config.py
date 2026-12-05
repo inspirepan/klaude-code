@@ -854,47 +854,56 @@ class Config(BaseModel):
                 break
         return results
 
+    def _find_model_match(
+        self, requested_model: str, requested_provider: str | None, *, only_available: bool
+    ) -> tuple[ProviderConfig, ModelConfig, llm_param.EffortLevel | None, str | None] | None:
+        for provider in self._providers_for(requested_provider):
+            if only_available and (provider.disabled or provider.is_api_key_missing()):
+                continue
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            if resolved is not None and (not only_available or not resolved[0].disabled):
+                return provider, *resolved
+        return None
+
+    def _resolve_model_location(self, model_selector: str, *, only_available: bool) -> tuple[str, str] | None:
+        requested_model, requested_provider = self._split_model_selector(model_selector)
+        match = self._find_model_match(requested_model, requested_provider, only_available=only_available)
+        if match is None:
+            return None
+        provider, model, effort, speed = match
+        return _canonical_resolved_model_name(model, effort=effort, speed=speed), provider.provider_name
+
     def resolve_model_location(self, model_selector: str) -> tuple[str, str] | None:
         """Resolve a selector to (canonical_model_name, provider_name), without auth checks.
 
         - If the selector is provider-qualified, returns that provider.
         - If unqualified, returns the first provider that defines the model.
         """
-
-        model_name, provider_name = self._split_model_selector(model_selector)
-        providers = self._providers_for(provider_name) if provider_name is not None else self.provider_list
-        for provider in providers:
-            resolved = _resolve_model_in_provider(provider, model_name)
-            if resolved is not None:
-                model, effort, speed = resolved
-                return (
-                    _canonical_resolved_model_name(model, effort=effort, speed=speed),
-                    provider.provider_name,
-                )
-        return None
+        return self._resolve_model_location(model_selector, only_available=False)
 
     def resolve_model_location_prefer_available(self, model_selector: str) -> tuple[str, str] | None:
-        """Resolve a selector to (canonical_model_name, provider_name), preferring usable providers.
+        """Resolve a selector to (canonical_model_name, provider_name), only considering usable providers."""
+        return self._resolve_model_location(model_selector, only_available=True)
 
-        This uses the same availability logic as :meth:`get_model_config`.
-        """
+    def format_model_selector_for_display(self, selector: str) -> str:
+        """Label a selector, preserving its modifiers and explicit provider qualification."""
+        try:
+            requested_model, requested_provider = self._split_model_selector(selector)
+        except ValueError:
+            return selector
 
-        requested_model, requested_provider = self._split_model_selector(model_selector)
-
-        for provider in self._providers_for(requested_provider):
-            if provider.disabled or provider.is_api_key_missing():
-                continue
-
-            resolved = _resolve_model_in_provider(provider, requested_model)
-            if resolved is None or resolved[0].disabled:
-                continue
-            model, effort, speed = resolved
-            return (
-                _canonical_resolved_model_name(model, effort=effort, speed=speed),
-                provider.provider_name,
-            )
-
-        return None
+        match = self._find_model_match(
+            requested_model, requested_provider, only_available=True
+        ) or self._find_model_match(requested_model, requested_provider, only_available=False)
+        if match is None:
+            return selector
+        provider, model, effort, speed = match
+        if not model.model_label:
+            return selector
+        display = llm_param.format_model_selector(model.model_label, effort=effort, speed=speed)
+        if requested_provider is not None:
+            return f"{display} ({provider.provider_label or provider.provider_name})"
+        return display
 
     def parse_model_selector_modifiers(
         self,

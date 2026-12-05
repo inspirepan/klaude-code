@@ -56,11 +56,18 @@ class SubAgentModelResolver:
         profile = get_sub_agent_profile(sub_agent_type)
         return profile.name
 
+    def format_model_preference_for_display(self, preference: ModelPreference) -> str | None:
+        selectors = [preference] if isinstance(preference, str) else preference or []
+        return format_model_preference(
+            [self._config.format_model_selector_for_display(selector) for selector in selectors]
+        )
+
     def describe_empty_model_config_behavior(
         self,
         sub_agent_type: str,
         *,
         main_model_name: str,
+        main_model_display: str | None = None,
     ) -> EmptySubAgentModelBehavior:
         """Describe what happens when a sub-agent model is not configured.
 
@@ -70,8 +77,9 @@ class SubAgentModelResolver:
         role_key = self._role_key_for_sub_agent_type(sub_agent_type)
         role_model = self._config.sub_agent_models.get(role_key)
         resolved = format_model_preference(role_model) or main_model_name
+        display = self.format_model_preference_for_display(role_model) or main_model_display or main_model_name
         return EmptySubAgentModelBehavior(
-            description=f"use default behavior: {resolved}",
+            description=f"use default behavior: {display}",
             resolved_model_name=resolved,
         )
 

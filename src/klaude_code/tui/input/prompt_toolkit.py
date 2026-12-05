@@ -37,7 +37,7 @@ from rich.text import Text
 
 from klaude_code.app.ports import InputProviderABC
 from klaude_code.config import load_config
-from klaude_code.const import project_key_from_path
+from klaude_code.const import STATUS_HINT_TEXT, project_key_from_path
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
 from klaude_code.tui.command.registry import has_standalone_command, is_exit_input, requires_client_dispatch
@@ -82,7 +82,7 @@ from klaude_code.tui.input.paste import (
     expand_paste_markers_for_history,
 )
 from klaude_code.tui.input.program_status import ProgramStatusParser
-from klaude_code.tui.input.prompt_status_bar import PromptBottomBar
+from klaude_code.tui.input.prompt_status_bar import PromptBottomBar, _truncate_line
 from klaude_code.tui.input.pt_theme import (
     CLASS_LINES,
     CLASS_META,
@@ -883,8 +883,15 @@ class PromptToolkitInput(InputProviderABC):
 
         return FormattedText([])
 
-    def _build_prompt_context_fragments(self, *, prefix: str = "") -> StyleAndTextTuples:
-        """Build the idle prompt context shown below the input frame."""
+    def _build_prompt_context_fragments(
+        self,
+        *,
+        prefix: str = "",
+        width: int | None = None,
+        running_hint: str | None = None,
+        hints: tuple[StyleAndTextTuples, ...] = (),
+    ) -> StyleAndTextTuples:
+        """Fit the context and inline hints below the input frame."""
 
         repo_display, branch = _get_git_info_cached()
         work_dir = active_work_dir()
@@ -919,37 +926,97 @@ class PromptToolkitInput(InputProviderABC):
             with contextlib.suppress(Exception):
                 speed = get_speed()
 
-        parts = [dir_name]
-        # Show the workspace dir in brackets when it differs from the repo name
-        if repo_display and cwd_name != repo_display.rsplit("/", 1)[-1]:
-            parts.append(f"[{cwd_name}]")
-        if branch:
-            parts.append(f"({branch})")
-
-        suffix = ""
-        if len(parts) > 1:
-            suffix = " " + " ".join(parts[1:])
-        fragments: StyleAndTextTuples = [
-            ("class:placeholder", prefix),
-            (CLASS_PROMPT_CONTEXT, dir_name),
-            (f"{CLASS_PROMPT_CONTEXT} italic", suffix),
-        ]
-        if not model_name:
-            return fragments
+        repo_name = repo_display.rsplit("/", 1)[-1] if repo_display else cwd_name
+        workspace = f" [{cwd_name}]" if repo_name != cwd_name else ""
+        branch_suffix = f" ({branch})" if branch else ""
+        fragments: StyleAndTextTuples = [("class:placeholder", prefix)]
+        context_style = f"{CLASS_PROMPT_CONTEXT} italic"
+        if not model_name and not running_hint:
+            return [
+                *fragments,
+                (CLASS_PROMPT_CONTEXT, dir_name),
+                (context_style, workspace + branch_suffix),
+                *(fragment for hint in hints for fragment in hint),
+            ]
         model_label: str | None = None
-        if self._get_model_label is not None:
+        if model_name and self._get_model_label is not None:
             with contextlib.suppress(Exception):
                 model_label = self._get_model_label()
-        if self._get_provider_label is not None:
+        if model_name and self._get_provider_label is not None:
             with contextlib.suppress(Exception):
                 provider_name = self._get_provider_label() or provider_name
-        fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_label or model_name)])
-        if effort and format_model_with_effort(model_name, effort) != model_name:
-            fragments.append(("class:accent.blue", f" {effort}"))
-        if speed and speed not in model_name.split(":")[1:]:
-            fragments.extend([(CLASS_META, " "), ("class:accent.yellow", speed)])
-        if provider_name:
-            fragments.append((CLASS_PROMPT_CONTEXT, f" via {provider_name}"))
+        shown_model = model_label or model_name or ""
+        model_style = "class:accent.blue"
+        effort_info: StyleAndTextTuples = []
+        speed_info: StyleAndTextTuples = []
+        provider_info: StyleAndTextTuples = []
+        if model_name and effort and format_model_with_effort(model_name, effort) != model_name:
+            effort_info = [(model_style, f" {effort}")]
+        if model_name and speed and speed not in model_name.split(":")[1:]:
+            speed_info = [(CLASS_META, " "), ("class:accent.yellow", speed)]
+        if model_name and provider_name:
+            provider_info = [(CLASS_PROMPT_CONTEXT, f" via {provider_name}")]
+
+        separator = " > " if shown_model else ""
+        inline_fields = [provider_info, effort_info, speed_info, *hints]
+        remaining = width - get_cwidth(prefix) if width is not None else None
+        if remaining is not None and remaining <= 0:
+            return fragments
+        model_width = get_cwidth(shown_model)
+        hint_separator = " · "
+        running_info: StyleAndTextTuples = []
+        if running_hint:
+            if remaining is not None:
+                separator_width = get_cwidth(hint_separator)
+                model_budget = model_width + separator_width if shown_model else 0
+                hint_width = get_cwidth(running_hint)
+                # Drop the action before clipping the model, but reserve the clock and key first.
+                if hint_width + model_budget > remaining and running_hint.endswith(STATUS_HINT_TEXT):
+                    running_hint = running_hint.removesuffix(STATUS_HINT_TEXT) + STATUS_HINT_TEXT.split()[0]
+                    hint_width = get_cwidth(running_hint)
+                if hint_width + separator_width >= remaining:
+                    if hint_width > remaining:
+                        running_hint = _truncate_line(running_hint.partition(hint_separator)[0], remaining)
+                    return [*fragments, (CLASS_META, running_hint)]
+                remaining -= hint_width + separator_width
+            running_info = [(CLASS_META, hint_separator), (CLASS_META, running_hint)]
+
+        if remaining is not None:
+            if shown_model and model_width > remaining:
+                short_model = _truncate_line(shown_model, remaining)
+                if short_model == "…" and get_cwidth(shown_model[0]) <= remaining:
+                    short_model = shown_model[0]
+                return [*fragments, (model_style, short_model), *running_info]
+
+            remaining -= model_width
+            # Allocate whole fields by priority, then render them in their usual order.
+            for index, field in enumerate(inline_fields):
+                field_width = fragment_list_width(field)
+                if field_width <= remaining:
+                    remaining -= field_width
+                else:
+                    inline_fields[index] = []
+
+            dir_budget = remaining - get_cwidth(separator)
+            if get_cwidth(dir_name + workspace + branch_suffix) > dir_budget:
+                workspace = ""
+            if get_cwidth(dir_name + branch_suffix) > dir_budget:
+                branch_suffix = ""
+            if get_cwidth(dir_name) > dir_budget:
+                dir_name = _truncate_line(repo_name, dir_budget)
+                if dir_name == "…":
+                    dir_name = ""
+
+        if dir_name:
+            fragments.extend(
+                [(CLASS_PROMPT_CONTEXT, dir_name), (context_style, workspace + branch_suffix), (CLASS_META, separator)]
+            )
+        provider_info, effort_info, speed_info, *kept_hints = inline_fields
+        if shown_model:
+            fragments.extend([(model_style, shown_model), *effort_info, *speed_info, *provider_info])
+        fragments.extend(running_info if dir_name or shown_model else running_info[1:])
+        for hint in kept_hints:
+            fragments.extend(hint)
         return fragments
 
     def _is_bash_mode_active(self) -> bool:
@@ -1406,7 +1473,6 @@ class PromptToolkitInput(InputProviderABC):
     def _get_input_footer_fragments(self) -> StyleAndTextTuples:
         if self._is_picker_open():
             return []
-        fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
         size = get_app().output.get_size()
         width = size.columns
         if self._toast is not None and self._toast_deadline is not None:
@@ -1418,24 +1484,30 @@ class PromptToolkitInput(InputProviderABC):
                     self._toast_timer = asyncio.get_running_loop().call_later(remaining, self.clear_toast)
         columns = max(1, width - L0_CONTENT_INDENT)
         if self._toast is not None:
+            fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
             style, message = self._toast
             if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
                 fragments.append((style, f" · {message}"))
             else:
                 fragments[:] = [("", L0_CONTENT_PAD), (style, message)]
         else:
-            status_hint = self._bottom_bar.running_separator_label
-            if status_hint:
-                fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint)])
-            if self._enter_accepts_completion():
-                fragments.append((CLASS_META, " · enter to accept"))
-            elif self._agent_running:
-                for hint in self._running_input_hint_lines(columns, size.rows):
-                    fragments.extend([("", "\n"), (CLASS_PROMPT_CONTEXT, f"{L0_CONTENT_PAD}{hint}")])
-            else:
+            hints: list[StyleAndTextTuples] = []
+            accepts_completion = self._enter_accepts_completion()
+            if accepts_completion:
+                hints.append([(CLASS_META, " · enter to accept")])
+            elif not self._agent_running:
                 hint = _side_question_hint(self._session.default_buffer.text)
                 if hint != "":
-                    fragments.append((CLASS_META, f" · {hint or 'enter to send'}"))
+                    hints.append([(CLASS_META, f" · {hint or 'enter to send'}")])
+            fragments = self._build_prompt_context_fragments(
+                prefix=L0_CONTENT_PAD,
+                width=width,
+                running_hint=self._bottom_bar.running_separator_label,
+                hints=tuple(hints),
+            )
+            if self._agent_running and not accepts_completion:
+                for hint in self._running_input_hint_lines(columns, size.rows):
+                    fragments.extend([("", "\n"), (CLASS_PROMPT_CONTEXT, f"{L0_CONTENT_PAD}{hint}")])
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")

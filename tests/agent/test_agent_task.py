@@ -1583,12 +1583,16 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
                     model_name="gpt-5.5",
                     provider="openai",
                     llm_config=first_config,
+                    model_label="GPT 5.5",
+                    provider_label="OpenAI",
                 ),
                 ModelConfigCandidate(
                     selector="gpt-5.4@openrouter",
                     model_name="gpt-5.4",
                     provider="openrouter",
                     llm_config=second_config,
+                    model_label="GPT 5.4",
+                    provider_label="OpenRouter",
                 ),
             ]
         )
@@ -1635,25 +1639,40 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
         collected: list[events.Event] = []
         async for event in executor.run(message.UserInputPayload(text="try fallback")):
             collected.append(event)
+            if isinstance(event, events.UsageEvent):
+                partial = executor.get_partial_metadata()
+                assert partial is not None
+                assert (partial.model_name, partial.provider) == (event.usage.model_name, event.usage.provider)
+                assert (partial.model_label, partial.provider_label) == ("GPT 5.4", "OpenRouter")
 
         fallback_events = [e for e in collected if isinstance(e, events.FallbackModelConfigWarnEvent)]
         assert len(fallback_events) == 1
-        assert fallback_events[0].from_provider == "openai"
-        assert fallback_events[0].to_provider == "openrouter"
+        fallback = fallback_events[0]
+        assert (fallback.from_model, fallback.from_provider) == ("gpt-5.5", "openai")
+        assert (fallback.to_model, fallback.to_provider) == ("gpt-5.4", "openrouter")
+        assert first_client.calls[0].system == "prompt gpt-5.5"
         assert second_client.calls[0].system == "prompt gpt-5.4"
         assert any(isinstance(item, message.FallbackModelConfigWarnEntry) for item in session.conversation_history)
         assert "recovered" in [e.task_result for e in collected if isinstance(e, events.TaskFinishEvent)]
         usage_events = [e for e in collected if isinstance(e, events.UsageEvent)]
         assert len(usage_events) == 1
-        assert usage_events[0].usage.total_cost is None
+        usage = usage_events[0].usage
+        assert (usage.model_name, usage.provider) == ("fake-model", "test")
+        assert usage.total_cost is None
         metadata_events = [e for e in collected if isinstance(e, events.TaskMetadataEvent)]
         assert len(metadata_events) == 1
-        assert metadata_events[0].metadata.main_agent.usage is not None
-        assert metadata_events[0].metadata.main_agent.usage.total_cost is None
+        metadata = metadata_events[0].metadata.main_agent
+        assert metadata.usage is not None
+        assert metadata.usage.total_cost is None
+        assert (metadata.model_name, metadata.provider) == ("fake-model", "test")
+        assert (metadata.model_label, metadata.provider_label) == ("GPT 5.4", "OpenRouter")
 
         await session.wait_for_flush()
         replayed = list(Session.load(session.id, work_dir=project_dir).get_history_item())
         assert any(isinstance(event, events.FallbackModelConfigWarnEvent) for event in replayed)
+        assert [event.metadata.main_agent for event in replayed if isinstance(event, events.TaskMetadataEvent)] == [
+            metadata
+        ]
 
     arun(_test())
 
