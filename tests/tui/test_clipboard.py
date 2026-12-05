@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from klaude_code.tui.input.key_bindings import copy_to_clipboard
 from klaude_code.tui.terminal import clipboard, tty_state
 
 
@@ -77,6 +78,19 @@ def test_failed_local_copy_falls_back_to_tmux_passthrough(monkeypatch: pytest.Mo
     assert clipboard.copy_text("abc", stream=stream)
     assert copy.called
     assert stream.getvalue() == "\033Ptmux;\033\033]52;c;YWJj\a\033\\"
+
+
+def test_tui_clipboard_uses_osc52_on_headless_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SSH_CONNECTION", "remote")
+    stream = FakeTTY()
+    monkeypatch.setattr(clipboard.sys, "__stdout__", stream)
+
+    assert copy_to_clipboard("abc")
+    assert stream.getvalue() == "\033]52;c;YWJj\a"
+
+    monkeypatch.setenv("KLAUDE_OSC52", "off")
+    assert not copy_to_clipboard("abc")
+    assert stream.getvalue() == "\033]52;c;YWJj\a"
 
 
 @pytest.mark.parametrize("setting", ["0", "OFF", " false "])

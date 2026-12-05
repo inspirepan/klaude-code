@@ -18,7 +18,7 @@ from typing import Any, Literal
 import pytest
 
 import klaude_code.tui.runner as runner_module
-from klaude_code.protocol import events, op, user_interaction
+from klaude_code.protocol import events, message, op, user_interaction
 from klaude_code.protocol.background_task import TaskRequest, TaskResponse
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog, ModelCatalogEntry
@@ -257,6 +257,9 @@ class FakeInputProvider:
         self.agent_running_states.append(running)
         self.call_log.append(("agent_running", running))
 
+    def set_active_session(self, session_id: str) -> None:
+        self.call_log.append(("session", session_id))
+
     def set_interrupt_handler(self, handler: Callable[[], None] | None) -> None:
         self.interrupt_handler = handler
 
@@ -299,6 +302,13 @@ class FakeInputProvider:
 
     async def choose_task_action(self, *args: Any, **kwargs: Any) -> str | None:
         return None
+
+    async def choose_inline_option(self, heading: str, items: list[Any], **kwargs: Any) -> Any:
+        self.call_log.append(("inline_choice", heading))
+        return kwargs.get("initial_value")
+
+    def show_toast(self, message: str) -> None:
+        self.call_log.append(("toast", message))
 
     def close_task_overlay(self) -> None:
         return None
@@ -908,8 +918,8 @@ def test_new_command_creates_and_switches_session(monkeypatch: pytest.MonkeyPatc
         lambda self: _FakeCommandAgent(self.session_id, Path("/nonexistent-work-dir")),
     )
 
-    async def _fake_dispatch(user_input: UserInputPayload, agent: Any, *, submission_id: str) -> Any:
-        del agent, submission_id
+    async def _fake_dispatch(user_input: UserInputPayload, agent: Any, *, submission_id: str, **kwargs: Any) -> Any:
+        del agent, submission_id, kwargs
         assert user_input.text == "/new"
         from klaude_code.tui.command.command_abc import CommandResult
 
@@ -925,6 +935,40 @@ def test_new_command_creates_and_switches_session(monkeypatch: pytest.MonkeyPatc
 
     assert client.switched_to == ["new-session-id"]
     assert created and created[0]["model"] is None
+    assert FakeInputProvider.instance is not None
+    assert [value for action, value in FakeInputProvider.instance.call_log if action == "session"] == [
+        "sess-1",
+        "new-session-id",
+    ]
+
+
+@pytest.mark.parametrize("copied", [True, False])
+def test_local_copy_routes_success_to_footer_and_keeps_failure_notice(
+    monkeypatch: pytest.MonkeyPatch, copied: bool
+) -> None:
+    monkeypatch.setattr("klaude_code.tui.command.copy_cmd.copy_to_clipboard", lambda _: copied)
+    history = [message.AssistantMessage(parts=message.text_parts_from_str("message to copy"))]
+    monkeypatch.setattr(
+        FakeRuntimeClient,
+        "command_agent",
+        lambda self: SimpleNamespace(
+            session=SimpleNamespace(id=self.session_id, conversation_history=history), profile=None
+        ),
+    )
+
+    async def script(client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
+        yield UserInputPayload(text="/copy 1")
+
+    client = run_scenario(monkeypatch, script)
+    assert FakeInputProvider.instance is not None
+    toasts = [value for action, value in FakeInputProvider.instance.call_log if action == "toast"]
+    notices = [event for event in client.local_events if isinstance(event, events.NoticeEvent)]
+    if copied:
+        assert toasts == ["Copied last assistant message (15 chars)"]
+        assert notices == []
+    else:
+        assert toasts == []
+        assert [(notice.content, notice.is_error) for notice in notices] == [("Could not copy to clipboard.", True)]
 
 
 def test_dequeue_pending_messages_returns_runtime_confirmed_pop(monkeypatch: pytest.MonkeyPatch) -> None:

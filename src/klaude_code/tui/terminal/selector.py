@@ -30,6 +30,8 @@ from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 
+type ItemStyleTransform = Callable[[list[tuple[str, str]], int, int], list[tuple[str, str]]]
+
 
 def _default_picker_style_factory() -> Style:
     """Backwards-compatible alias kept for call sites.
@@ -359,6 +361,7 @@ def _matches_search_token(search_text: str, token: str) -> bool:
 def _filter_items[T](
     items: list[SelectItem[T]],
     filter_text: str,
+    match_token: Callable[[str, str], bool] = _matches_search_token,
 ) -> tuple[list[int], bool]:
     """Return visible item indices and whether any matched the filter."""
     if not items:
@@ -371,7 +374,7 @@ def _filter_items[T](
         return list(range(len(items))), True
 
     def _is_match(it: SelectItem[T]) -> bool:
-        return all(_matches_search_token(it.search_text, token) for token in tokens)
+        return all(match_token(it.search_text, token) for token in tokens)
 
     matched_items = [i for i, it in enumerate(items) if not it.is_header and _is_match(it)]
     if not matched_items:
@@ -449,7 +452,7 @@ def _build_choices_tokens[T](
     empty_message: str = "(no items)",
     highlight_pointed_item: bool = True,
     closed: Event | None = None,
-    item_style_transform: (Callable[[list[tuple[str, str]], int, int], list[tuple[str, str]]] | None) = None,
+    item_style_transform: ItemStyleTransform | None = None,
 ) -> list[tuple[str, str]]:
     """Build formatted tokens for the choice list."""
     if not visible_indices:
@@ -860,6 +863,9 @@ class SelectOverlay[T]:
         search_placeholder: str = "type to search",
         list_height: int = 8,
         highlight_pointed_item: bool = True,
+        item_style_transform: ItemStyleTransform | None = None,
+        match_search_token: Callable[[str, str], bool] = _matches_search_token,
+        escape_clears_search: bool = True,
         closed: Event | None = None,
         on_select: Callable[[T], Coroutine[Any, Any, None] | None] | None = None,
         on_cancel: Callable[[], Coroutine[Any, Any, None] | None] | None = None,
@@ -873,6 +879,9 @@ class SelectOverlay[T]:
         # for itself while the overlay is open, so the list can shrink to fit.
         self._get_reserved_rows = get_reserved_rows
         self._highlight_pointed_item = highlight_pointed_item
+        self._item_style_transform = item_style_transform
+        self._match_search_token = match_search_token
+        self._escape_clears_search = escape_clears_search
         self._on_select = on_select
         self._on_cancel = on_cancel
 
@@ -883,7 +892,7 @@ class SelectOverlay[T]:
         self._pointed_at = 0
 
         self._prev_focus: Window | None = None
-        self._search_buffer: Buffer | None = Buffer() if use_search_filter else None
+        self._search_buffer = Buffer(on_text_changed=self._on_search_changed)
 
         self._list_window: Window | None = None
         self._search_input_window: Window | None = None
@@ -891,18 +900,13 @@ class SelectOverlay[T]:
         self.key_bindings = self._build_key_bindings()
         self.container = self._build_layout()
 
-        if self._use_search_filter and self._search_buffer is not None:
-            self._search_buffer.on_text_changed += self._on_search_changed
-
     def _get_filter_text(self) -> str:
-        if self._use_search_filter and self._search_buffer is not None:
-            return self._search_buffer.text
-        return ""
+        return self._search_buffer.text if self._use_search_filter else ""
 
     def _get_visible_indices(self) -> tuple[list[int], bool]:
         if self.text_entry:
             return list(range(len(self._items))), True
-        return _filter_items(self._items, self._get_filter_text())
+        return _filter_items(self._items, self._get_filter_text(), self._match_search_token)
 
     @property
     def input_text(self) -> str:
@@ -936,28 +940,6 @@ class SelectOverlay[T]:
             event.app.invalidate()
 
         @kb.add(Keys.Enter, filter=is_open_filter, eager=True)
-        def _(event: KeyPressEvent) -> None:
-            indices, _ = self._get_visible_indices()
-            if not indices:
-                return
-
-            self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            idx = indices[self._pointed_at % len(indices)]
-            if not self._items[idx].selectable:
-                return
-            value = self._items[idx].value
-            if value is None:
-                self.close()
-                return
-            self.close()
-
-            if self._on_select is None:
-                return
-
-            result = self._on_select(value)
-            if hasattr(result, "__await__"):
-                event.app.create_background_task(result)
-
         @kb.add(Keys.Tab, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
             indices, _ = self._get_visible_indices()
@@ -970,7 +952,7 @@ class SelectOverlay[T]:
                 return
             value = self._items[idx].value
             if value is None:
-                self.close()
+                self._close_and_invoke_cancel(event)
                 return
             self.close()
 
@@ -983,7 +965,7 @@ class SelectOverlay[T]:
 
         @kb.add(Keys.Escape, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
-            if self._use_search_filter and self._search_buffer is not None and self._search_buffer.text:
+            if self._escape_clears_search and self._get_filter_text():
                 self._search_buffer.reset(append_to_history=False)
                 self._pointed_at = 0
                 event.app.invalidate()
@@ -992,7 +974,7 @@ class SelectOverlay[T]:
 
         @kb.add(Keys.Backspace, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
-            if self._use_search_filter and self._search_buffer is not None and self._search_buffer.text:
+            if self._get_filter_text():
                 self._search_buffer.delete_before_cursor()
                 event.app.invalidate()
                 return
@@ -1032,6 +1014,7 @@ class SelectOverlay[T]:
                 self._pointer,
                 empty_message="(no match)" if filter_text and not matched else "(no items)",
                 highlight_pointed_item=self._highlight_pointed_item,
+                item_style_transform=self._item_style_transform,
             )
 
         header_window = Window(
@@ -1079,7 +1062,7 @@ class SelectOverlay[T]:
             return max(1, min(cap, visible_lines))
 
         list_window = Window(
-            FormattedTextControl(get_choices_tokens),
+            FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
             height=get_list_height,
             # See select_one(): keep header rows visible when wrapping.
             # For embedded overlays, avoid reserving extra blank lines near the
@@ -1091,18 +1074,16 @@ class SelectOverlay[T]:
         )
         self._list_window = list_window
 
-        search_container: Container | None = None
-        if self._use_search_filter and self._search_buffer is not None:
-            self._search_input_window, search_container = _build_search_container(
-                self._search_buffer,
-                self._search_placeholder,
-                frame=False,
-            )
-
-        root_children: list[Container] = [header_window]
-        if search_container is not None:
-            root_children.append(search_container)
-        root_children.append(list_window)
+        self._search_input_window, search_container = _build_search_container(
+            self._search_buffer,
+            self._search_placeholder,
+            frame=False,
+        )
+        root_children: list[Container] = [
+            header_window,
+            ConditionalContainer(search_container, filter=Condition(lambda: self._use_search_filter)),
+            list_window,
+        ]
 
         framed_content = _build_rounded_frame(HSplit(root_children, padding=0), padding_x=1)
         return ConditionalContainer(content=framed_content, filter=Condition(lambda: self._is_open))
@@ -1111,10 +1092,24 @@ class SelectOverlay[T]:
     def is_open(self) -> bool:
         return self._is_open
 
+    def configure(
+        self,
+        *,
+        pointer: str = "→",
+        use_search_filter: bool = True,
+        highlight_pointed_item: bool = True,
+        item_style_transform: ItemStyleTransform | None = None,
+    ) -> None:
+        self._pointer = pointer
+        self._use_search_filter = use_search_filter
+        self._highlight_pointed_item = highlight_pointed_item
+        self._item_style_transform = item_style_transform
+
     def set_content(self, *, message: str, items: list[SelectItem[T]], initial_value: T | None = None) -> None:
         self._message = message
         self._items = items
 
+        self._search_buffer.reset(append_to_history=False)
         self._pointed_at = 0
         if initial_value is not None:
             try:
@@ -1123,9 +1118,6 @@ class SelectOverlay[T]:
             except StopIteration:
                 self._pointed_at = 0
 
-        if self._use_search_filter and self._search_buffer is not None:
-            self._search_buffer.reset(append_to_history=False)
-
     def open(self) -> None:
         if self._is_open:
             return
@@ -1133,7 +1125,7 @@ class SelectOverlay[T]:
         app = get_app()
         self._prev_focus = cast(Window | None, getattr(app.layout, "current_window", None))
         with contextlib.suppress(Exception):
-            if self._search_input_window is not None:
+            if self._use_search_filter and self._search_input_window is not None:
                 app.layout.focus(self._search_input_window)
             elif self._list_window is not None:
                 app.layout.focus(self._list_window)

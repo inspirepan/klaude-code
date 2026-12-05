@@ -1,14 +1,16 @@
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from klaude_code.protocol import events, message, op
 
-from .command_abc import Agent, CommandResult
+from .command_abc import Agent, CommandResult, InlineSelector
 from .types import CommandInfo, CommandName
 
 if TYPE_CHECKING:
     from .command_abc import CommandABC
 
 _COMMANDS: dict[CommandName | str, "CommandABC"] = {}
+inline_selector: ContextVar[InlineSelector | None] = ContextVar("inline_selector", default=None)
 
 
 def _command_key_to_str(key: CommandName | str) -> str:
@@ -129,7 +131,13 @@ def command_switches_session(text: str) -> bool:
     }
 
 
-async def dispatch_command(user_input: message.UserInputPayload, agent: Agent, *, submission_id: str) -> CommandResult:
+async def dispatch_command(
+    user_input: message.UserInputPayload,
+    agent: Agent,
+    *,
+    submission_id: str,
+    select_inline: InlineSelector | None = None,
+) -> CommandResult:
     _ensure_commands_loaded()
     # Detect command name
     raw = user_input.text
@@ -163,6 +171,7 @@ async def dispatch_command(user_input: message.UserInputPayload, agent: Agent, *
     command = _COMMANDS[command_key]
     command_identifier: CommandName | str = command.name
 
+    token = inline_selector.set(select_inline if command.supports_inline_selection else None)
     try:
         user_input_for_command = message.UserInputPayload(text=rest, images=user_input.images)
         result = await command.run(agent, user_input_for_command)
@@ -188,6 +197,8 @@ async def dispatch_command(user_input: message.UserInputPayload, agent: Agent, *
                 )
             ]
         )
+    finally:
+        inline_selector.reset(token)
 
 
 def _resolve_command(raw: str) -> "CommandABC | None":
@@ -204,6 +215,11 @@ def _resolve_command(raw: str) -> "CommandABC | None":
 def has_interactive_command(raw: str) -> bool:
     command = _resolve_command(raw)
     return command is not None and command.is_interactive
+
+
+def has_standalone_command(raw: str) -> bool:
+    command = _resolve_command(raw)
+    return command is not None and command.is_interactive and not command.supports_inline_selection
 
 
 def has_background_command(raw: str) -> bool:

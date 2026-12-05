@@ -1,16 +1,11 @@
-import asyncio
-import sys
-from typing import Literal
-
 from klaude_code.protocol import events, message, op
-from klaude_code.tui.terminal.selector import SelectItem, select_one
+from klaude_code.tui.terminal.selector import SelectItem
 
 from .command_abc import Agent, CommandABC, CommandResult
 from .fork_session_cmd import (
     ForkPoint,
     _build_fork_points,
-    _fork_select_style,
-    _style_fork_item,
+    _select_history_boundary,
     _truncate,
 )
 from .types import CommandName
@@ -78,46 +73,6 @@ def _build_rewind_select_items(fork_points: list[ForkPoint]) -> list[SelectItem[
     return items
 
 
-def _select_rewind_point_sync(fork_points: list[ForkPoint]) -> int | Literal["cancelled"]:
-    """Interactive rewind point selection (sync version for asyncio.to_thread).
-
-    Returns:
-        - int: pivot index into conversation_history (exclusive), -1 = entire conversation
-        - "cancelled": user cancelled selection
-    """
-
-    items = _build_rewind_select_items(fork_points)
-    if not items:
-        return -1
-
-    last_value = items[-1].value
-    if last_value is None:
-        return -1
-
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return last_value
-
-    try:
-        result = select_one(
-            message=(
-                "Select rewind point (messages from this point to the end will be summarized into the new session):"
-            ),
-            items=items,
-            pointer="→",
-            style=_fork_select_style(),
-            initial_value=last_value,
-            highlight_pointed_item=True,
-            # Same visual grammar as /fork: the pointed boundary's separator
-            # turns green; rows at/after it dim (summarized, not kept).
-            item_style_transform=_style_fork_item,
-        )
-        if result is None:
-            return "cancelled"
-        return result
-    except KeyboardInterrupt:
-        return "cancelled"
-
-
 class RewindCommand(CommandABC):
     """Rewind the conversation to an earlier point.
 
@@ -136,6 +91,10 @@ class RewindCommand(CommandABC):
 
     @property
     def is_interactive(self) -> bool:
+        return True
+
+    @property
+    def supports_inline_selection(self) -> bool:
         return True
 
     async def run(self, agent: Agent, user_input: message.UserInputPayload) -> CommandResult:
@@ -158,8 +117,11 @@ class RewindCommand(CommandABC):
             )
             return CommandResult(events=[event])
 
-        result = await asyncio.to_thread(_select_rewind_point_sync, fork_points)
-        if result == "cancelled":
+        result = await _select_history_boundary(
+            "Select rewind point (messages from this point to the end will be summarized into the new session):",
+            _build_rewind_select_items(fork_points),
+        )
+        if result is None:
             event = events.NoticeEvent(
                 session_id=agent.session.id,
                 content="(rewind cancelled)",

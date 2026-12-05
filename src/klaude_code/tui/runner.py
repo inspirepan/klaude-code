@@ -30,13 +30,12 @@ from klaude_code.tui.command import (
     dispatch_command,
     get_command_info_list,
     has_background_command,
-    has_interactive_command,
     is_exit_command,
     is_registered_command,
 )
 from klaude_code.tui.command.command_abc import Agent as CommandAgent
 from klaude_code.tui.command.command_abc import CommandResult
-from klaude_code.tui.command.registry import command_switches_session
+from klaude_code.tui.command.registry import command_switches_session, has_standalone_command
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 from klaude_code.tui.diagnostics import diagnostic_phase
@@ -917,6 +916,7 @@ async def _run_local_ui(
     async def _switch_session(new_session_id: str) -> None:
         await _display_idle_bounded()
         await client.switch_session(new_session_id)
+        input_provider.set_active_session(client.session_id)
         client.start_display()
         try:
             await asyncio.wait_for(client.wait_for_replay_complete(), timeout=15.0)
@@ -959,6 +959,8 @@ async def _run_local_ui(
             client.state_changed_event().set()
 
     async def _handle_command_result(result: CommandResult) -> None:
+        if result.toast is not None:
+            input_provider.show_toast(result.toast)
         for evt in result.events or []:
             await client.emit_local_event(evt)
         for operation in result.operations or []:
@@ -1015,10 +1017,12 @@ async def _run_local_ui(
             return
 
         if text.lstrip().startswith("/"):
-            run_in_foreground = has_interactive_command(text)
+            run_in_foreground = has_standalone_command(text)
             try:
                 agent = await asyncio.to_thread(_load_command_agent, text)
-                result = await dispatch_command(user_input, agent, submission_id=uuid4().hex)
+                result = await dispatch_command(
+                    user_input, agent, submission_id=uuid4().hex, select_inline=input_provider.choose_inline_option
+                )
             except Exception as exc:
                 await _emit_local_notice(f"Command failed: {exc}")
                 return
@@ -1028,20 +1032,6 @@ async def _run_local_ui(
                 for evt in result.events or []:
                     await client.emit_local_event(evt)
                 for operation in result.operations or []:
-                    if isinstance(operation, op.ForkAndSwitchSessionOperation):
-                        # Session switches must update the local client; submitting
-                        # an operation alone would leave the display on the old session.
-                        await _switch_to_forked(operation)
-                        continue
-                    if isinstance(operation, op.RewindWithSummaryOperation):
-                        # Summary generation can run long; submit without the
-                        # bounded inline wait. ForkSummaryReadyEvent
-                        # (intercepted in _on_envelope) drives the switch when
-                        # the new session is ready; _track_foreground_op keeps
-                        # the prompt busy meanwhile.
-                        await client.submit(operation)
-                        _track_foreground_op(operation.id)
-                        continue
                     try:
                         # The op keeps running in-process after a timeout;
                         # only the inline wait is bounded — a frozen Runtime
@@ -1070,6 +1060,7 @@ async def _run_local_ui(
     try:
         await tui_display.start()
         await client.start()
+        input_provider.set_active_session(client.session_id)
         await away_summary_coordinator.start()
 
         watcher_task = asyncio.create_task(_watch_state())

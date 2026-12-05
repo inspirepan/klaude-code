@@ -11,6 +11,7 @@ from klaude_code.session import Session
 from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
 
 from .command_abc import Agent, CommandABC, CommandResult
+from .registry import inline_selector
 from .types import CommandName
 
 
@@ -277,42 +278,31 @@ def _build_select_items(fork_points: list[ForkPoint]) -> list[SelectItem[int]]:
     return items
 
 
-def _select_fork_point_sync(fork_points: list[ForkPoint]) -> int | Literal["cancelled"]:
-    """Interactive fork point selection (sync version for asyncio.to_thread).
-
-    Returns:
-        - int: history index to fork at (exclusive), -1 means fork entire conversation
-        - "cancelled": user cancelled selection
-    """
-    items = _build_select_items(fork_points)
+async def _select_history_boundary(heading: str, items: list[SelectItem[int]]) -> int | None:
     if not items:
         return -1
 
-    # Default to the last option (fork entire conversation)
-    last_value = items[-1].value
-    if last_value is None:
-        # Should not happen as we populate all items with int values
-        return -1
+    initial_value = items[-1].value
+    select = inline_selector.get()
+    if select is not None:
+        return await select(heading, items, initial_value=initial_value, item_style_transform=_style_fork_item)
 
-    # Non-interactive environments default to forking entire conversation
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return last_value
+        return initial_value if initial_value is not None else -1
 
-    try:
-        result = select_one(
-            message="Select fork point (messages before this point will be included):",
+    def _select() -> int | None:
+        return select_one(
+            message=heading,
             items=items,
-            pointer="→",
             style=_fork_select_style(),
-            initial_value=last_value,
-            highlight_pointed_item=True,
+            initial_value=initial_value,
             item_style_transform=_style_fork_item,
         )
-        if result is None:
-            return "cancelled"
-        return result
+
+    try:
+        return await asyncio.to_thread(_select)
     except KeyboardInterrupt:
-        return "cancelled"
+        return None
 
 
 class ForkSessionCommand(CommandABC):
@@ -328,6 +318,10 @@ class ForkSessionCommand(CommandABC):
 
     @property
     def is_interactive(self) -> bool:
+        return True
+
+    @property
+    def supports_inline_selection(self) -> bool:
         return True
 
     async def run(self, agent: Agent, user_input: message.UserInputPayload) -> CommandResult:
@@ -346,16 +340,15 @@ class ForkSessionCommand(CommandABC):
 
         selected: int | None = None
         if fork_points:
-            # Interactive selection
-            result = await asyncio.to_thread(_select_fork_point_sync, fork_points)
-
-            if result == "cancelled":
+            selected = await _select_history_boundary(
+                "Select fork point (messages before this point will be included):", _build_select_items(fork_points)
+            )
+            if selected is None:
                 event = events.NoticeEvent(
                     session_id=agent.session.id,
                     content="(fork cancelled)",
                 )
                 return CommandResult(events=[event])
-            selected = result
 
         # Perform the fork
         new_session = agent.session.fork(until_index=selected)
@@ -364,8 +357,8 @@ class ForkSessionCommand(CommandABC):
         # Compute original session short id for the "switch back" hint
         original_short_id = Session.shortest_unique_prefix(agent.session.id, work_dir=agent.session.work_dir)
 
-        # Clear terminal before switching
-        os.system("cls" if os.name == "nt" else "clear")
+        if inline_selector.get() is None:
+            os.system("cls" if os.name == "nt" else "clear")
 
         return CommandResult(
             operations=[

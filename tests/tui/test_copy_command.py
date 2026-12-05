@@ -35,8 +35,9 @@ def test_copy_command_selects_assistant_message(monkeypatch: pytest.MonkeyPatch)
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
     monkeypatch.setattr(copy_cmd, "_select_copy_entry_sync", lambda items: items[1].value)
@@ -62,7 +63,11 @@ def test_copy_command_includes_btw_answers_in_selector(monkeypatch: pytest.Monke
         selected_items.extend(items)
         return items[0].value
 
-    monkeypatch.setattr(copy_cmd, "copy_to_clipboard", copied.append)
+    def _copy(text: str) -> bool:
+        copied.append(text)
+        return True
+
+    monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
     monkeypatch.setattr(copy_cmd, "_select_copy_entry_sync", _select)
 
     result = arun(copy_cmd.CopyCommand().run(_DummyAgent(session), message.UserInputPayload(text="")))
@@ -77,6 +82,7 @@ def test_copy_command_includes_btw_answers_in_selector(monkeypatch: pytest.Monke
     assert all(style == "class:msg class:accent.magenta" for style, _ in selected_items[0].title[1:])
     assert all(style == "class:msg" for style, _ in selected_items[1].title[1:])
     assert result.events is not None
+    assert result.events[0].content == "Copied selected btw answer to clipboard."
 
 
 def test_copy_preview_uses_two_terminal_width_aware_lines() -> None:
@@ -110,8 +116,9 @@ def test_copy_command_ignores_assistant_images_without_text(monkeypatch: pytest.
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
 
@@ -133,8 +140,9 @@ def test_copy_command_uses_last_assistant_message(monkeypatch: pytest.MonkeyPatc
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
 
@@ -155,8 +163,9 @@ def test_copy_command_nth_latest(monkeypatch: pytest.MonkeyPatch) -> None:
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
 
@@ -174,8 +183,9 @@ def test_copy_command_invalid_n(monkeypatch: pytest.MonkeyPatch) -> None:
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
 
@@ -195,8 +205,9 @@ def test_copy_command_no_assistant_message(monkeypatch: pytest.MonkeyPatch) -> N
 
     copied: list[str] = []
 
-    def _copy(text: str) -> None:
+    def _copy(text: str) -> bool:
         copied.append(text)
+        return True
 
     monkeypatch.setattr(copy_cmd, "copy_to_clipboard", _copy)
 

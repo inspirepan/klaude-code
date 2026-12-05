@@ -1,4 +1,7 @@
 import asyncio
+import shlex
+import stat
+import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,9 +17,9 @@ from prompt_toolkit.buffer import Buffer, CompletionState
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion, DummyCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import FormattedText, to_formatted_text
 from prompt_toolkit.input import DummyInput, PipeInput, create_pipe_input
-from prompt_toolkit.layout.controls import BufferControl
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import to_dimension
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.processors import TransformationInput
@@ -24,12 +27,15 @@ from prompt_toolkit.layout.screen import Screen, WritePosition
 from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
+from klaude_code.protocol import message, op
 from klaude_code.protocol.message import ImageFilePart, UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog, ModelCatalogEntry
-from klaude_code.tui.command import get_command_info_list
+from klaude_code.session.session import Session
+from klaude_code.tui.command import dispatch_command, get_command_info_list
 from klaude_code.tui.commands import DynamicSeparatorText, PromptStatusLine, SpinnerStatusLine
 from klaude_code.tui.components.user_input import USER_MESSAGE_MARK
 from klaude_code.tui.input.completers import _SearchableCompletion
+from klaude_code.tui.input.draft_store import SessionDraftStore
 from klaude_code.tui.input.key_bindings import merge_dequeued_messages, split_queued_message_edit_text
 from klaude_code.tui.input.paste import expand_paste_markers, store_paste
 from klaude_code.tui.input.prompt_status_bar import PromptBottomBar
@@ -40,6 +46,7 @@ from klaude_code.tui.input.prompt_toolkit import (
     _TrackedThreadedCompleter,
 )
 from klaude_code.tui.renderer import TUICommandRenderer
+from klaude_code.tui.terminal.selector import SelectItem
 
 
 def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> PromptToolkitInput:
@@ -68,7 +75,8 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._toast = None
     prompt_input._toast_timer = None
     prompt_input._idle_exit_deadline = None
-    prompt_input._idle_exit_just_armed = False
+    prompt_input._idle_rewind_deadline = None
+    prompt_input._idle_shortcut_just_armed = False
     prompt_input._last_completion_panel_completions = ()
     prompt_input._last_completion_panel_selected_index = None
     prompt_input._last_completion_panel_context_key = None
@@ -94,7 +102,16 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._exit_requested = False
     prompt_input._task_picker = None
     prompt_input._task_choice = None
+    prompt_input._inline_picker = None
+    prompt_input._inline_choice = None
+    prompt_input._history_picker = None
+    prompt_input._shortcut_overlay = None
     prompt_input._resumed_cursor_position = None
+    prompt_input._editor_undo_document = None
+    prompt_input._external_editor_task = None
+    prompt_input._session_id = None
+    prompt_input._draft_store = None
+    prompt_input._draft_timer = None
     return prompt_input  # type: ignore[return-value]
 
 
@@ -277,7 +294,7 @@ async def _wait_until(predicate: Callable[[], bool]) -> None:
 
 @asynccontextmanager
 async def _live_input(
-    *, commands: bool = False
+    *, commands: bool = False, draft_store: SessionDraftStore | None = None, session_id: str | None = None
 ) -> AsyncGenerator[tuple[PipeInput, PromptToolkitInput, asyncio.Task[UserInputPayload]]]:
     with (
         pytest.MonkeyPatch.context() as patch_env,
@@ -286,8 +303,12 @@ async def _live_input(
     ):
         patch_env.setenv("TERM", "xterm-256color")
         prompt = PromptToolkitInput(
-            exit_as_input=True, command_info_provider=get_command_info_list if commands else None
+            exit_as_input=True,
+            command_info_provider=get_command_info_list if commands else None,
+            draft_store=draft_store,
         )
+        if session_id is not None:
+            prompt.set_active_session(session_id)
         inputs = prompt._iter_inputs_inner()
         pending = asyncio.create_task(anext(inputs))
         try:
@@ -298,6 +319,364 @@ async def _live_input(
             await asyncio.gather(pending, return_exceptions=True)
             await inputs.aclose()
             await prompt.stop()
+
+
+@pytest.mark.parametrize(("exit_code", "original_text"), [(0, "draft"), (0, "draft\n"), (7, "draft")])
+def test_ctrl_g_hands_off_terminal_and_restores_undoable_edit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_code: int, original_text: str
+) -> None:
+    editor = tmp_path / "test editor.py"
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    editor.write_text(
+        """
+import sys
+import time
+from pathlib import Path
+
+ready, release, code, draft = sys.argv[1:]
+Path(ready).write_text(draft)
+for _ in range(200):
+    if Path(release).exists():
+        break
+    time.sleep(0.01)
+else:
+    sys.exit(91)
+Path(draft).write_bytes(b"updated\\r\\nsecond line\\r\\n\\r\\n")
+sys.exit(int(code))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VISUAL", shlex.join([sys.executable, str(editor), str(ready), str(release), str(exit_code)]))
+    monkeypatch.setenv("EDITOR", "unused-editor")
+
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            app = prompt._session.app
+            buffer = prompt._session.default_buffer
+            original = Document(original_text, cursor_position=2)
+            buffer.set_document(original)
+            pipe.send_text("\x07")
+            await _wait_until(ready.exists)
+            draft = Path(ready.read_text())
+            try:
+                assert not app.is_running
+                assert draft.suffix == ".md"
+                assert stat.S_IMODE(draft.stat().st_mode) == 0o600
+                assert draft.read_text() == original_text
+                assert not pending.done()
+            finally:
+                release.touch()
+            await _wait_until(lambda: app.is_running)
+            assert not draft.exists()
+            assert not pending.done()
+            if exit_code:
+                assert prompt._toast == ("class:meta", f"Editor exited with code {exit_code}")
+                assert buffer.document == original
+            else:
+                expected = "updated\nsecond line\n" + ("\n" if original_text.endswith("\n") else "")
+                assert prompt._toast == ("class:meta", "Updated draft from editor")
+                assert buffer.document == Document(expected)
+                pipe.send_text("\x1f")
+                await _wait_until(lambda: buffer.document == original)
+
+    asyncio.run(run())
+
+
+def test_ctrl_g_without_an_editor_keeps_draft_and_live_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.delenv("EDITOR", raising=False)
+    monkeypatch.setattr("klaude_code.tui.input.prompt_toolkit.shutil.which", lambda _: None)
+
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            original = Document("keep draft", cursor_position=3)
+            prompt._session.default_buffer.set_document(original)
+            pipe.send_text("\x07")
+            await _wait_until(lambda: prompt._toast == ("class:meta", "No $EDITOR found"))
+            assert prompt._session.app.is_running
+            assert prompt._session.default_buffer.document == original
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+def test_ctrl_r_searches_full_history_newest_first_and_supports_undo() -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            buffer = prompt._session.default_buffer
+            original = Document("current draft", cursor_position=3)
+            buffer.set_document(original)
+            full_entry = "First line " + "a" * 100 + "\nsecondary @hidden-marker"
+            for entry in ("oldest", full_entry, "latest", full_entry, "  "):
+                prompt._session.history.append_string(entry)
+
+            pipe.send_text("\x12")
+            await _wait_until(prompt._is_picker_open)
+            pipe.send_text("\x1b[B\r")
+            await _wait_until(lambda: buffer.text == "latest")
+            pipe.send_text("\x1f")
+            await _wait_until(lambda: buffer.document == original)
+
+            pipe.send_text("\x12@hdn-mkr\r")
+            await _wait_until(lambda: buffer.document == Document(full_entry))
+            assert not prompt._is_picker_open()
+            pipe.send_text("\x1f")
+            await _wait_until(lambda: buffer.document == original)
+
+            pipe.send_text("\x12nothing\x1b")
+            await _wait_until(lambda: not prompt._is_picker_open())
+            assert buffer.document == original
+            assert prompt._session.app.is_running
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+def test_ctrl_r_on_empty_history_shows_footer_feedback() -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            pipe.send_text("\x12")
+            await _wait_until(lambda: prompt._toast == ("class:meta", "No input history yet"))
+            assert not prompt._is_picker_open()
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("dismissal", ["x", "\r", "\x07", "\x12", "\x1b"])
+def test_question_mark_only_opens_help_on_empty_input(dismissal: str) -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            overlay = prompt._shortcut_overlay
+            assert overlay is not None
+            pipe.send_text("?")
+            await _wait_until(lambda: overlay.is_open)
+            assert prompt._is_picker_open()
+            assert prompt._session.default_buffer.text == ""
+            pipe.send_text(dismissal)
+            await _wait_until(lambda: not overlay.is_open)
+            assert prompt._session.default_buffer.text == ""
+            pipe.send_text("what?")
+            await _wait_until(lambda: prompt._session.default_buffer.text == "what?")
+            assert not prompt._is_picker_open()
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+def test_idle_escape_rewinds_only_after_two_presses_and_running_escape_interrupts() -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+
+            async def arm_rewind() -> None:
+                pipe.send_text("\x1b")
+                await _wait_until(lambda: prompt._toast == ("class:meta", "esc again to rewind"))
+                assert not pending.done()
+
+            await arm_rewind()
+            pipe.send_text("x\x7f")
+            await _wait_until(lambda: prompt._toast is None and prompt._session.default_buffer.text == "")
+            await arm_rewind()
+            await _wait_until(lambda: prompt._toast is None)
+            assert not pending.done()
+            await arm_rewind()
+
+            interrupted = asyncio.Event()
+            prompt.set_agent_running(True)
+            prompt.set_interrupt_handler(interrupted.set)
+            assert prompt._toast is None
+            pipe.send_text("\x1b")
+            await asyncio.wait_for(interrupted.wait(), 0.5)
+            assert not pending.done()
+
+            prompt.set_interrupt_handler(None)
+            prompt.set_agent_running(False)
+            await arm_rewind()
+            pipe.send_text("\x1b")
+            assert (await asyncio.wait_for(pending, 3)).text == "/rewind"
+            assert prompt._toast is None
+            assert prompt._session.app.is_running
+
+    asyncio.run(run())
+
+
+def test_session_drafts_save_restore_clear_and_keep_session_undo_separate(tmp_path: Path) -> None:
+    store = SessionDraftStore(tmp_path)
+    store.save("one", "first saved draft")
+    store.save("two", "second saved draft")
+
+    async def run() -> None:
+        async with _live_input(draft_store=store, session_id="one") as (pipe, prompt, pending):
+            buffer = prompt._session.default_buffer
+            assert buffer.text == "first saved draft"
+            pipe.send_text(" updated")
+            await _wait_until(lambda: store.load("one") == "first saved draft updated")
+
+            prompt.set_active_session("two")
+            assert buffer.text == "second saved draft"
+            buffer.undo()
+            assert buffer.text == "second saved draft"
+            buffer.set_document(Document("saved on pause", 4))
+            resume = await prompt.pause_for_external_input()
+            assert store.load("two") == "saved on pause"
+            resume()
+            await _wait_until(lambda: prompt._session.app.is_running)
+            assert buffer.document == Document("saved on pause", 4)
+            pipe.send_text("\r")
+            assert (await asyncio.wait_for(pending, 3)).text == "saved on pause"
+            assert store.load("two") is None
+
+            prompt.set_active_session("one")
+            assert buffer.text == "first saved draft updated"
+            prompt.set_active_session("new")
+            assert buffer.text == ""
+            buffer.set_document(Document("saved on exit"))
+
+        assert store.load("new") == "saved on exit"
+        assert store.load("one") == "first saved draft updated"
+        assert store.load("two") is None
+
+    asyncio.run(run())
+
+
+def test_session_prefill_takes_priority_over_saved_draft(tmp_path: Path) -> None:
+    store = SessionDraftStore(tmp_path)
+    store.save("session", "saved")
+
+    async def run() -> None:
+        async with _live_input(draft_store=store) as (_, prompt, _):
+            resume = await prompt.pause_for_external_input()
+            prompt.set_next_prefill("pending prefill")
+            prompt.set_active_session("session")
+            resume()
+            await _wait_until(lambda: prompt._session.app.is_running)
+            assert prompt._session.default_buffer.text == "pending prefill"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("command", ["/copy", "/rewind", "/fork-session", "/tasks"])
+def test_inline_commands_keep_application_running_with_live_draft(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = Session.create(work_dir=tmp_path)
+    answer = "assistant response " * 20
+    session.conversation_history = [
+        message.UserMessage(parts=message.text_parts_from_str("first question")),
+        message.AssistantMessage(parts=message.text_parts_from_str(answer)),
+        message.UserMessage(parts=message.text_parts_from_str("second question")),
+        message.AssistantMessage(parts=message.text_parts_from_str("second answer")),
+    ]
+    agent = SimpleNamespace(session=session, profile=None)
+    copy = Mock(return_value=True)
+    monkeypatch.setattr("klaude_code.tui.command.copy_cmd.copy_to_clipboard", copy)
+    monkeypatch.setattr("klaude_code.tui.command.fork_session_cmd.os.system", Mock(side_effect=AssertionError))
+
+    async def run() -> None:
+        async with _live_input(commands=True) as (pipe, prompt, pending):
+            app = prompt._session.app
+            reset = Mock(wraps=app.renderer.reset)
+            monkeypatch.setattr(app.renderer, "reset", reset)
+            pipe.send_text(command + "\r")
+            payload = await asyncio.wait_for(pending, 3)
+            assert payload.text == command
+            assert app.is_running and not app.is_done
+            original = Document("unsent draft", 4)
+            prompt._session.default_buffer.set_document(original)
+            async with asyncio.TaskGroup() as tasks:
+                dispatch = tasks.create_task(
+                    dispatch_command(payload, agent, submission_id="test", select_inline=prompt.choose_inline_option)
+                )
+                if command == "/tasks":
+                    assert (await dispatch).open_task_panel
+                    choices = [SelectItem(title=[("class:msg", "task\n")], value="task", search_text="task")]
+                    task_choice = tasks.create_task(prompt.choose_task_action("Tasks", choices))
+                    await _wait_until(prompt._is_picker_open)
+                    pipe.send_text("\x1b")
+                    assert await task_choice is None
+                else:
+                    await _wait_until(prompt._is_picker_open)
+                    assert app.is_running
+                    if command in {"/rewind", "/fork-session"}:
+                        # Point at the boundary above the final user and inspect the row styles.
+                        if command == "/fork-session":
+                            pipe.send_text("\x1b[A")
+
+                        def styled_boundary() -> bool:
+                            picker = prompt._inline_picker
+                            assert picker is not None and picker._list_window is not None
+                            control = picker._list_window.content
+                            assert isinstance(control, FormattedTextControl)
+                            fragments = to_formatted_text(control.text)
+                            return any("class:fork.selected-separator" in style for style, *_ in fragments) and any(
+                                "class:fork.excluded" in style and "second question" in text
+                                for style, text, *_ in fragments
+                            )
+
+                        await _wait_until(styled_boundary)
+                    pipe.send_text("\r")
+                    result = await dispatch
+                    if command == "/copy":
+                        copy.assert_called_once_with(answer.strip())
+                        assert result.toast == f"Copied selected assistant message ({len(answer.strip())} chars)"
+                        assert result.events is None
+                    else:
+                        assert result.operations is not None
+                        expected = (
+                            op.RewindWithSummaryOperation if command == "/rewind" else op.ForkAndSwitchSessionOperation
+                        )
+                        assert isinstance(result.operations[0], expected)
+            assert not prompt._is_picker_open()
+            assert prompt._session.default_buffer.document == original
+            assert app.is_running and not app.is_done
+            reset.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_inline_chooser_replaces_other_panel_and_resets_options_on_reopen() -> None:
+    items = [SelectItem(title=[("class:msg", "choice\n")], value=1, search_text="choice")]
+
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            pipe.send_text("?")
+            await _wait_until(prompt._is_picker_open)
+            async with asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(
+                    prompt.choose_inline_option(
+                        "Choose", items, pointer="*", use_search_filter=False, highlight_pointed_item=False
+                    )
+                )
+                picker = prompt._inline_picker
+                assert picker is not None and picker._list_window is not None
+                await _wait_until(lambda: picker.is_open)
+                assert prompt._shortcut_overlay is not None and not prompt._shortcut_overlay.is_open
+                assert prompt._session.app.layout.current_window is picker._list_window
+                control = picker._list_window.content
+                assert isinstance(control, FormattedTextControl)
+                assert ("class:pointer", " * ") in to_formatted_text(control.text)
+                assert not any("class:highlighted" in style for style, *_ in to_formatted_text(control.text))
+                pipe.send_text("ignored\r")
+                assert await first == 1
+
+                second = tasks.create_task(prompt.choose_inline_option("Choose again", items))
+                await _wait_until(lambda: picker.is_open)
+                assert ("class:pointer", " → ") in to_formatted_text(control.text)
+                assert any("class:highlighted" in style for style, *_ in to_formatted_text(control.text))
+                pipe.send_text("no match\r")
+                await _wait_until(lambda: picker.input_text == "no match")
+                assert not second.done()
+                pipe.send_text("\x1b")
+                await _wait_until(lambda: picker.input_text == "")
+                pipe.send_text("\x1b")
+                assert await second is None
+
+            assert not prompt._is_picker_open()
+            assert prompt._session.default_buffer.text == ""
+            assert not pending.done()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("clear_key", ["\x18", "\x03"])
@@ -796,9 +1175,6 @@ def test_pause_after_submission_restores_draft_once_and_host_exit_finishes(
         "/model\r",
         "/login\r",
         "/logout\r",
-        "/copy\r",
-        "/fork-session\r",
-        "/rewind\r",
         "/manage-providers\r",
     ],
 )

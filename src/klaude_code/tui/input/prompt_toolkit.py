@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
+import shlex
+import shutil
 import sys
+import tempfile
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import override
+from typing import Any, override
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application.current import get_app, set_app
@@ -36,7 +40,8 @@ from klaude_code.config import load_config
 from klaude_code.const import project_key_from_path
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
-from klaude_code.tui.command import has_interactive_command, is_exit_command
+from klaude_code.tui.command import is_exit_command
+from klaude_code.tui.command.registry import has_standalone_command
 from klaude_code.tui.command.types import CommandInfo
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.components.common import format_model_with_effort
@@ -58,6 +63,7 @@ from klaude_code.tui.input.completion_menu import (
     remove_completion_menu_floats,
 )
 from klaude_code.tui.input.csi_u import KITTY_KEYBOARD_RESET, install_csi_u_sequences
+from klaude_code.tui.input.draft_store import SessionDraftStore
 from klaude_code.tui.input.drag_drop import convert_dropped_text
 from klaude_code.tui.input.flicker_safe_stdout import (
     flicker_safe_patch_stdout,
@@ -85,10 +91,11 @@ from klaude_code.tui.input.pt_theme import (
     get_base_style,
 )
 from klaude_code.tui.input.resize_watcher import ResizeWatcher
+from klaude_code.tui.input.shortcut_overlay import ShortcutHelpOverlay
 from klaude_code.tui.layout import L0_CONTENT_INDENT, L0_CONTENT_PAD
 from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
-from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, build_model_select_items
+from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay, build_model_select_items
 from klaude_code.tui.workspace import active_work_dir
 
 # Style class tokens used by the REPL prompt. The concrete colors live in
@@ -98,6 +105,8 @@ INPUT_PROMPT_RUNNING_STYLE = "class:prompt.running"
 INPUT_PROMPT_BASH_STYLE = "class:prompt.bash"
 INPUT_RULE_BTW_STYLE = "class:input.rule.btw"
 _INPUT_HEIGHT_SAFETY_ROWS = 1
+_DRAFT_SAVE_DELAY_S = 0.5
+_REWIND_CONFIRM_DELAY_S = 0.8
 
 _REMOTE_URL_RE = re.compile(r"(?:.*[:/])([^/]+)/([^/]+?)(?:\.git)?$")
 
@@ -253,6 +262,25 @@ class _PasteAwareFileHistory(FileHistory):
     def append_string(self, string: str) -> None:
         super().append_string(expand_paste_markers_for_history(string))
 
+    def newest_entries(self) -> list[str]:
+        entries = reversed(self.get_strings()) if self._loaded else self.load_history_strings()
+        return list(dict.fromkeys(entry for entry in entries if entry.strip()))
+
+
+def _history_matches(text: str, token: str) -> bool:
+    characters = iter(text.casefold())
+    return all(character in characters for character in token.casefold())
+
+
+def _editor_command() -> list[str]:
+    for name in ("VISUAL", "EDITOR"):
+        if command := shlex.split(os.getenv(name, "")):
+            return command
+    for executable in ("nvim", "vim", "vi", "nano"):
+        if path := shutil.which(executable):
+            return [path]
+    return []
+
 
 # ---------------------------------------------------------------------------
 # PromptToolkitInput
@@ -284,6 +312,7 @@ class PromptToolkitInput(InputProviderABC):
         get_model_catalog: Callable[[], Awaitable[ModelCatalog | None]] | None = None,
         program_status: ProgramStatusReporter | None = None,
         exit_as_input: bool = False,
+        draft_store: SessionDraftStore | None = None,
     ):
         self._exit_as_input = exit_as_input
         self._prompt_text = prompt
@@ -311,11 +340,17 @@ class PromptToolkitInput(InputProviderABC):
         self._next_prefill_text: str | None = None
         self._resumed_buffer_text: str | None = None
         self._resumed_cursor_position: int | None = None
+        self._editor_undo_document: Document | None = None
+        self._external_editor_task: asyncio.Task[None] | None = None
+        self._session_id: str | None = None
+        self._draft_store = draft_store
+        self._draft_timer: asyncio.TimerHandle | None = None
         self._prompt_suggestion: str | None = None
         self._toast: tuple[str, str] | None = None
         self._toast_timer: asyncio.TimerHandle | None = None
         self._idle_exit_deadline: float | None = None
-        self._idle_exit_just_armed = False
+        self._idle_rewind_deadline: float | None = None
+        self._idle_shortcut_just_armed = False
         self._last_completion_panel_completions: tuple[Completion, ...] = ()
         self._last_completion_panel_selected_index: int | None = None
         self._completion_panel_rows = 0
@@ -363,8 +398,8 @@ class PromptToolkitInput(InputProviderABC):
             )
             self._session.app.before_render += lambda _: program_status.start_detection()
         self._session.app.key_processor.before_key_press += self._handle_user_activity
-        self._session.app.key_processor.after_key_press += self._cancel_idle_exit_after_other_key
-        self._setup_model_picker()
+        self._session.app.key_processor.after_key_press += self._cancel_idle_shortcut_after_other_key
+        self._setup_overlays()
         self._apply_layout_customizations()
         app = self._session.app
         if self._request_refresh_transcript is not None:
@@ -384,6 +419,7 @@ class PromptToolkitInput(InputProviderABC):
             self._toast_timer.cancel()
             self._toast_timer = None
         self._idle_exit_deadline = None
+        self._idle_rewind_deadline = None
         self._toast = (style, " ".join(message.splitlines()))
         with contextlib.suppress(RuntimeError):
             self._toast_timer = asyncio.get_running_loop().call_later(duration_s, self.clear_toast)
@@ -394,6 +430,7 @@ class PromptToolkitInput(InputProviderABC):
             self._toast_timer.cancel()
             self._toast_timer = None
         self._idle_exit_deadline = None
+        self._idle_rewind_deadline = None
         if self._toast is not None:
             self._toast = None
             self._invalidate_app()
@@ -407,12 +444,22 @@ class PromptToolkitInput(InputProviderABC):
             duration_s = 2.0
             self.show_toast("ctrl-c again to exit", duration_s=duration_s)
             self._idle_exit_deadline = now + duration_s
-            self._idle_exit_just_armed = True
+            self._idle_shortcut_just_armed = True
 
-    def _cancel_idle_exit_after_other_key(self, _sender: object) -> None:
-        if self._idle_exit_just_armed:
-            self._idle_exit_just_armed = False
-        elif self._idle_exit_deadline is not None:
+    def _confirm_idle_rewind(self) -> None:
+        now = time.monotonic()
+        if self._idle_rewind_deadline is not None and now < self._idle_rewind_deadline:
+            self.clear_toast()
+            self._submitted_inputs.put_nowait(UserInputPayload(text="/rewind"))
+        else:
+            self.show_toast("esc again to rewind", duration_s=_REWIND_CONFIRM_DELAY_S)
+            self._idle_rewind_deadline = now + _REWIND_CONFIRM_DELAY_S
+            self._idle_shortcut_just_armed = True
+
+    def _cancel_idle_shortcut_after_other_key(self, _sender: object) -> None:
+        if self._idle_shortcut_just_armed:
+            self._idle_shortcut_just_armed = False
+        elif self._idle_exit_deadline is not None or self._idle_rewind_deadline is not None:
             self.clear_toast()
 
     @property
@@ -427,6 +474,8 @@ class PromptToolkitInput(InputProviderABC):
         triggers normal Runtime cleanup.
         """
         self._exit_requested = True
+        self._flush_draft()
+        self._close_overlays()
         self._external_input_resume_event.set()
         self._cancel_model_catalog_request()
         if self._prompt_active:
@@ -445,7 +494,46 @@ class PromptToolkitInput(InputProviderABC):
         if self._prompt_active:
             with contextlib.suppress(Exception):
                 return bool(self._session.default_buffer.text)
-        return bool(self._resumed_buffer_text or self._next_prefill_text)
+        return bool(self._resumed_buffer_text if self._resumed_buffer_text is not None else self._next_prefill_text)
+
+    def set_active_session(self, session_id: str) -> None:
+        if session_id == self._session_id:
+            return
+        if self._session_id is not None:
+            self._flush_draft()
+            self._close_overlays()
+            self._next_prefill_text = None
+            self._resumed_buffer_text = None
+            self._resumed_cursor_position = None
+            self._editor_undo_document = None
+            self._queued_edit_active = False
+        self._session_id = session_id
+        if self._draft_store is None:
+            self._draft_store = SessionDraftStore()
+        if self._resumed_buffer_text is not None or self._next_prefill_text is not None:
+            return
+        if self._prompt_active:
+            self._session.default_buffer.reset(Document(self._draft_store.load(session_id) or ""))
+            self._dismiss_completion()
+            self._invalidate_app()
+
+    def _cancel_draft_timer(self) -> None:
+        if self._draft_timer is not None:
+            self._draft_timer.cancel()
+            self._draft_timer = None
+
+    def _schedule_draft_save(self, _buffer: Buffer) -> None:
+        if self._session_id is not None:
+            self._cancel_draft_timer()
+            self._draft_timer = asyncio.get_running_loop().call_later(_DRAFT_SAVE_DELAY_S, self._flush_draft)
+
+    def _flush_draft(self) -> None:
+        self._cancel_draft_timer()
+        if self._session_id is None or self._draft_store is None:
+            return
+        text = self._session.default_buffer.text if self._prompt_active else self._resumed_buffer_text
+        if text is not None:
+            self._draft_store.save(self._session_id, text)
 
     def set_next_prefill(self, text: str | None) -> None:
         self._next_prefill_text = text
@@ -501,6 +589,8 @@ class PromptToolkitInput(InputProviderABC):
         if self._agent_running == running:
             return
         self._agent_running = running
+        if running and self._idle_rewind_deadline is not None:
+            self.clear_toast()
         self._bottom_bar.set_agent_running(running)
 
     def set_startup_loading(self, loading: bool) -> None:
@@ -527,16 +617,21 @@ class PromptToolkitInput(InputProviderABC):
         if request_interrupt is self._request_interrupt:
             return
         self._request_interrupt = request_interrupt
-        if request_interrupt is not None and self._idle_exit_deadline is not None:
+        if request_interrupt is not None and (
+            self._idle_exit_deadline is not None or self._idle_rewind_deadline is not None
+        ):
             self.clear_toast()
         self._invalidate_app()
 
     async def pause_for_external_input(self) -> Callable[[], None]:
         """Pause the active REPL prompt so a modal selector can read stdin exclusively."""
 
+        editor = self._external_editor_task
+        if editor is not None and editor is not asyncio.current_task():
+            await asyncio.shield(editor)
         self._external_input_pause_count += 1
         self._cancel_model_catalog_request()
-        self.close_task_overlay()
+        self._close_overlays()
         self._external_input_resume_event.clear()
 
         resumed = False
@@ -578,6 +673,7 @@ class PromptToolkitInput(InputProviderABC):
                     text = self._session.default_buffer.text
                     self._resumed_buffer_text = text or None
                     self._resumed_cursor_position = self._session.default_buffer.cursor_position
+                self._flush_draft()
                 self._defer_prompt_erase()
                 app.exit(exception=_PromptPaused())
             except BaseException as exc:
@@ -622,9 +718,12 @@ class PromptToolkitInput(InputProviderABC):
         history_path.parent.mkdir(parents=True, exist_ok=True)
         history_path.touch(exist_ok=True)
 
-        # The model picker will be set up later; create placeholder condition.
         self._model_picker: SelectOverlay[str] | None = None
         self._task_picker: TaskBrowser | None = None
+        self._history_picker: SelectOverlay[str] | None = None
+        self._inline_picker: SelectOverlay[Any] | None = None
+        self._shortcut_overlay: ShortcutHelpOverlay | None = None
+        self._inline_choice: asyncio.Future[Any] | None = None
         self._task_choice: asyncio.Future[str | None] | None = None
         input_enabled = Condition(lambda: not self._is_picker_open())
 
@@ -632,6 +731,9 @@ class PromptToolkitInput(InputProviderABC):
             capture_clipboard_tag=capture_clipboard_tag,
             input_enabled=input_enabled,
             open_model_picker=self._open_model_picker,
+            open_external_editor=self._request_external_editor,
+            open_history_picker=self._open_history_picker,
+            open_shortcut_help=self._open_shortcut_help,
             get_prompt_suggestion=self._get_prompt_suggestion,
             dequeue_pending_messages=self._dequeue_pending_messages_confirmed,
             mark_dequeued_messages_for_edit=self._mark_queued_edit_active,
@@ -645,19 +747,13 @@ class PromptToolkitInput(InputProviderABC):
             on_color_scheme_change=self._handle_color_scheme_change if self._on_color_scheme_change else None,
             show_toast=self.show_toast,
             confirm_idle_exit=self._confirm_idle_exit,
+            confirm_idle_rewind=self._confirm_idle_rewind,
+            completion_panel_visible=self._is_completion_panel_visible,
         )
 
         @kb.add("escape", filter=input_enabled & Condition(self._is_completion_active))
-        def _dismiss_completion(_event: object) -> None:
-            self._session.default_buffer.cancel_completion()
-            self._pending_completion_document = None
-            if self._completion_task is not None:
-                self._completion_task.cancel()
-                self._completion_task = None
-            self._empty_completion_document = None
-            self._last_completion_panel_completions = ()
-            self._completion_panel_rows = 0
-            self._completion_panel_snapshot_cache = None
+        def _(_event: object) -> None:
+            self._dismiss_completion()
 
         return PromptSession(
             # Use a stable prompt string; we override the style dynamically in prompt_async.
@@ -689,6 +785,17 @@ class PromptToolkitInput(InputProviderABC):
             # (mode-2031 report) restyles the prompt without a rebuild.
             style=DynamicStyle(get_base_style),
         )
+
+    def _dismiss_completion(self) -> None:
+        self._session.default_buffer.cancel_completion()
+        self._pending_completion_document = None
+        if self._completion_task is not None:
+            self._completion_task.cancel()
+            self._completion_task = None
+        self._empty_completion_document = None
+        self._last_completion_panel_completions = ()
+        self._completion_panel_rows = 0
+        self._completion_panel_snapshot_cache = None
 
     def _handle_color_scheme_change(self, theme: str) -> None:
         """Forward a terminal color-scheme report and repaint the bottom UI."""
@@ -834,9 +941,8 @@ class PromptToolkitInput(InputProviderABC):
             return FormattedText([])
         return FormattedText([(INPUT_PROMPT_BASH_STYLE, "(bash mode)")])
 
-    def _setup_model_picker(self) -> None:
-        """Initialize the model picker overlay and attach it to the layout."""
-        model_picker = SelectOverlay[str](
+    def _setup_overlays(self) -> None:
+        self._model_picker = SelectOverlay[str](
             pointer="→",
             use_search_filter=True,
             search_placeholder="type to search",
@@ -844,18 +950,171 @@ class PromptToolkitInput(InputProviderABC):
             on_select=self._handle_model_selected,
             get_reserved_rows=self._get_picker_reserved_rows,
         )
-        self._model_picker = model_picker
         self._task_picker = TaskBrowser(
             get_reserved_rows=self._get_picker_reserved_rows,
             on_select=self._select_task_choice,
             on_cancel=self.close_task_overlay,
         )
+        self._history_picker = SelectOverlay[str](
+            search_placeholder="search input history",
+            on_select=self._replace_input_text,
+            match_search_token=_history_matches,
+            escape_clears_search=False,
+            get_reserved_rows=self._get_picker_reserved_rows,
+        )
+        self._inline_picker = SelectOverlay[Any](
+            list_height=20,
+            on_select=self._resolve_inline_choice,
+            on_cancel=lambda: self._resolve_inline_choice(None),
+            get_reserved_rows=self._get_picker_reserved_rows,
+        )
+        self._shortcut_overlay = ShortcutHelpOverlay(get_reserved_rows=self._get_picker_reserved_rows)
 
-        # Merge overlay key bindings with existing session key bindings
         existing_kb = self._session.key_bindings
         if existing_kb is not None:
-            merged_kb = merge_key_bindings([existing_kb, model_picker.key_bindings, self._task_picker.key_bindings])
-            self._session.key_bindings = merged_kb
+            self._session.key_bindings = merge_key_bindings(
+                [existing_kb, *(overlay.key_bindings for overlay in self._overlays() if overlay is not None)]
+            )
+
+    def _overlays(self) -> tuple[SelectOverlay[Any] | ShortcutHelpOverlay | None, ...]:
+        return (
+            self._model_picker,
+            self._task_picker,
+            self._history_picker,
+            self._inline_picker,
+            self._shortcut_overlay,
+        )
+
+    def _close_overlays(self) -> None:
+        with set_app(self._session.app):
+            for overlay in self._overlays():
+                if overlay is not None:
+                    overlay.close()
+        if self._task_choice is not None and not self._task_choice.done():
+            self._task_choice.set_result(None)
+        self._resolve_inline_choice(None)
+
+    def _resolve_inline_choice(self, value: Any) -> None:
+        if self._inline_choice is not None and not self._inline_choice.done():
+            self._inline_choice.set_result(value)
+
+    async def choose_inline_option[T](
+        self,
+        message: str,
+        items: list[SelectItem[T]],
+        *,
+        initial_value: T | None = None,
+        pointer: str = "→",
+        use_search_filter: bool = True,
+        highlight_pointed_item: bool = True,
+        item_style_transform: ItemStyleTransform | None = None,
+    ) -> T | None:
+        picker = self._inline_picker
+        if picker is None or not items or not self._can_show_overlay():
+            return None
+        self._cancel_model_catalog_request()
+        self._close_overlays()
+        choice: asyncio.Future[T | None] = asyncio.get_running_loop().create_future()
+        self._inline_choice = choice
+        with set_app(self._session.app):
+            picker.configure(
+                pointer=pointer,
+                use_search_filter=use_search_filter,
+                highlight_pointed_item=highlight_pointed_item,
+                item_style_transform=item_style_transform,
+            )
+            picker.set_content(message=message, items=items, initial_value=initial_value)
+            picker.open()
+            try:
+                return await choice
+            finally:
+                if self._inline_choice is choice:
+                    picker.close()
+                    self._inline_choice = None
+
+    def _replace_input_text(self, text: str) -> None:
+        buffer = self._session.default_buffer
+        buffer.save_to_undo_stack()
+        buffer.set_document(Document(text))
+
+    def _open_history_picker(self) -> None:
+        picker = self._history_picker
+        history = self._session.history
+        if picker is None or not isinstance(history, _PasteAwareFileHistory):
+            return
+        entries = history.newest_entries()
+        if not entries:
+            self.show_toast("No input history yet")
+            return
+        width = max(1, self._session.app.output.get_size().columns - 7)
+        items: list[SelectItem[str]] = []
+        for entry in entries:
+            preview = Text(" ".join(entry.split()))
+            preview.truncate(width, overflow="ellipsis")
+            items.append(SelectItem(title=[("class:msg", preview.plain + "\n")], value=entry, search_text=entry))
+        self._cancel_model_catalog_request()
+        picker.set_content(message="Input history", items=items)
+        picker.open()
+
+    def _open_shortcut_help(self) -> None:
+        if self._shortcut_overlay is not None:
+            self._cancel_model_catalog_request()
+            self._shortcut_overlay.open()
+
+    def _request_external_editor(self) -> None:
+        if self._external_editor_task is None or self._external_editor_task.done():
+            self._external_editor_task = asyncio.create_task(self.open_external_editor())
+
+    async def open_external_editor(self) -> None:
+        try:
+            command = _editor_command()
+        except ValueError:
+            self.show_toast("Invalid $EDITOR command")
+            return
+        if not command:
+            self.show_toast("No $EDITOR found")
+            return
+        if not self._can_show_overlay() or self._is_picker_open():
+            return
+
+        resume = await self.pause_for_external_input()
+        session_id = self._session_id
+        original = Document(self._resumed_buffer_text or "", self._resumed_cursor_position)
+        path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", delete=False) as draft:
+                path = Path(draft.name)
+                draft.write(original.text)
+            process = await asyncio.create_subprocess_exec(*command, str(path))
+            try:
+                return_code = await process.wait()
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+                raise
+            if return_code != 0:
+                self.show_toast(f"Editor exited with code {return_code}")
+                return
+
+            edited = path.read_text(encoding="utf-8")
+            if not original.text.endswith("\n"):
+                edited = edited.removesuffix("\n")
+            if edited != original.text and self._session_id == session_id:
+                self._resumed_buffer_text = edited
+                self._resumed_cursor_position = len(edited)
+                self._editor_undo_document = original
+                self._flush_draft()
+                self.show_toast("Updated draft from editor")
+        except FileNotFoundError:
+            self.show_toast("No $EDITOR found")
+        except (OSError, UnicodeError):
+            self.show_toast("Could not edit draft")
+        finally:
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+            resume()
 
     def _select_task_choice(self, value: str) -> None:
         if self._task_choice is not None and not self._task_choice.done():
@@ -863,7 +1122,8 @@ class PromptToolkitInput(InputProviderABC):
 
     def close_task_overlay(self) -> None:
         if self._task_picker is not None:
-            self._task_picker.close()
+            with set_app(self._session.app):
+                self._task_picker.close()
         if self._task_choice is not None and not self._task_choice.done():
             self._task_choice.set_result(None)
 
@@ -879,15 +1139,14 @@ class PromptToolkitInput(InputProviderABC):
             if self._external_input_pause_count or self._exit_requested:
                 return None
             await asyncio.sleep(0.01)
-        if self._external_input_pause_count or self._task_picker is None:
+        if not self._can_show_overlay() or self._task_picker is None:
             return None
         picker = self._task_picker
         self._cancel_model_catalog_request()
+        self._close_overlays()
         choice = asyncio.get_running_loop().create_future()
         self._task_choice = choice
         with set_app(self._session.app):
-            if self._model_picker is not None:
-                self._model_picker.close()
             picker.browsing = browser_refresh is not None
             picker.text_entry = text_entry
             picker.set_content(message=heading, items=items)
@@ -897,12 +1156,13 @@ class PromptToolkitInput(InputProviderABC):
                 result = await choice
                 return picker.input_text if text_entry and result is not None else result
             finally:
+                if self._task_choice is choice:
+                    picker.close()
+                    picker.browsing = False
+                    self._task_choice = None
                 if refresh_task is not None:
                     refresh_task.cancel()
                     await asyncio.gather(refresh_task, return_exceptions=True)
-                picker.close()
-                picker.browsing = False
-                self._task_choice = None
 
     def _apply_layout_customizations(self) -> None:
         """Apply layout customizations after session is created."""
@@ -935,6 +1195,7 @@ class PromptToolkitInput(InputProviderABC):
         # Ensure completion menu has default selection
         self._session.default_buffer.on_completions_changed += self._select_first_completion_on_open  # pyright: ignore[reportUnknownMemberType]
         self._session.default_buffer.on_text_changed += self._refresh_completion
+        self._session.default_buffer.on_text_changed += self._schedule_draft_save
         self._session.default_buffer.on_cursor_position_changed += self._clear_empty_completion
 
         self._install_bottom_windows()
@@ -999,10 +1260,7 @@ class PromptToolkitInput(InputProviderABC):
         dynamic_panels: list[Container] = [
             ConditionalContainer(completion_panel, filter=Condition(self._is_completion_panel_visible))
         ]
-        if self._model_picker is not None:
-            dynamic_panels.append(self._model_picker.container)
-        if self._task_picker is not None:
-            dynamic_panels.append(self._task_picker.container)
+        dynamic_panels.extend(overlay.container for overlay in self._overlays() if overlay is not None)
         self._session.app.layout.container = HSplit(
             [
                 *bar_containers,
@@ -1080,7 +1338,7 @@ class PromptToolkitInput(InputProviderABC):
             return False
 
     def _is_picker_open(self) -> bool:
-        return any(picker is not None and picker.is_open for picker in (self._model_picker, self._task_picker))
+        return any(overlay is not None and overlay.is_open for overlay in self._overlays())
 
     def _is_completion_active(self) -> bool:
         try:
@@ -1443,16 +1701,17 @@ class PromptToolkitInput(InputProviderABC):
         if self._model_catalog_task is not None:
             self._model_catalog_task.cancel()
 
-    def _can_open_model_picker(self) -> bool:
+    def _can_show_overlay(self) -> bool:
         return (
-            self._model_picker is not None
-            and self._prompt_active
+            self._prompt_active
             and self._session.app.is_running
             and not self._session.app.is_done
             and not self._exit_requested
             and not self._external_input_pause_count
-            and not self._is_picker_open()
         )
+
+    def _can_open_model_picker(self) -> bool:
+        return self._model_picker is not None and self._can_show_overlay() and not self._is_picker_open()
 
     def _open_model_picker(self) -> None:
         if self._get_model_catalog is None or not self._can_open_model_picker():
@@ -1501,6 +1760,11 @@ class PromptToolkitInput(InputProviderABC):
         pass
 
     async def stop(self) -> None:
+        self._flush_draft()
+        self._close_overlays()
+        if self._external_editor_task is not None:
+            self._external_editor_task.cancel()
+            await asyncio.gather(self._external_editor_task, return_exceptions=True)
         self.clear_toast()
         self._cancel_model_catalog_request()
         self._bottom_bar.stop()
@@ -1564,13 +1828,17 @@ class PromptToolkitInput(InputProviderABC):
                     text=line, images=images or None, queued_edit=submitted.queued_edit, delivery=submitted.delivery
                 )
         finally:
+            self._flush_draft()
             prompt_task.cancel()
             await asyncio.gather(prompt_task, return_exceptions=True)
 
     def _accept_input(self, buffer: Buffer) -> bool:
         stripped = buffer.text.strip()
-        if stripped.lower() in {"exit", ":q", "quit"} or is_exit_command(stripped) or has_interactive_command(stripped):
-            # Exit confirmation and interactive commands use standalone stdin readers.
+        self._cancel_draft_timer()
+        if self._session_id is not None and self._draft_store is not None:
+            self._draft_store.clear(self._session_id)
+        if stripped.lower() in {"exit", ":q", "quit"} or is_exit_command(stripped) or has_standalone_command(stripped):
+            # Standalone commands and exit confirmation need exclusive stdin.
             self._prompt_result_follow_up = self._follow_up_submission
             self._session.app.exit(result=buffer.text)
             return True
@@ -1625,8 +1893,18 @@ class PromptToolkitInput(InputProviderABC):
                 # user's own restored text wins over an interrupt prefill.
                 resumed_text = self._take_resumed_buffer_text()
                 prefill_text = self._take_next_prefill_text()
-                default_text = resumed_text or prefill_text
-                if default_text is None:
+                default_text = resumed_text if resumed_text is not None else prefill_text
+                if default_text is None and self._session_id is not None and self._draft_store is not None:
+                    default_text = self._draft_store.load(self._session_id)
+                editor_undo, self._editor_undo_document = self._editor_undo_document, None
+                if editor_undo is not None and resumed_text is not None:
+                    self._resumed_cursor_position = None
+                    line = await self._session.prompt_async(
+                        message=self._get_prompt_message,
+                        default=editor_undo,
+                        pre_run=lambda text=resumed_text: self._replace_input_text(text),
+                    )
+                elif default_text is None:
                     line = await self._session.prompt_async(message=self._get_prompt_message)
                 else:
                     default = (
@@ -1644,6 +1922,7 @@ class PromptToolkitInput(InputProviderABC):
                     raise
                 line = "exit"
             except EOFError:
+                self._flush_draft()
                 if self._exit_requested:
                     return
                 self._ended_by_tty_eof = True
@@ -1652,6 +1931,7 @@ class PromptToolkitInput(InputProviderABC):
                 return
             finally:
                 self._prompt_active = False
+                self._close_overlays()
                 self._cancel_model_catalog_request()
                 pause_waiter = self._prompt_pause_waiter
                 self._prompt_pause_waiter = None

@@ -9,9 +9,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import shutil
-import subprocess
-import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import cast
@@ -30,35 +27,15 @@ from klaude_code.tui.input.completers import AT_TOKEN_PATTERN, _is_at_effective_
 from klaude_code.tui.input.drag_drop import convert_dropped_text
 from klaude_code.tui.input.images import IMAGE_MARKER_RE
 from klaude_code.tui.input.paste import PASTE_MARKER_RE, store_paste
+from klaude_code.tui.terminal import clipboard
 from klaude_code.tui.workspace import active_work_dir
 
 _QUEUED_MESSAGE_SEPARATOR_RE = re.compile(r"(?im)^\s*---(?:\s+split)?\s*---\s*$|^\s*---\s*$")
 _EXPLICIT_QUEUED_MESSAGE_SEPARATOR_RE = re.compile(r"(?im)^\s*---\s+split\s*---\s*$")
 
 
-def copy_to_clipboard(text: str) -> None:
-    """Copy text to system clipboard using platform-specific commands."""
-    try:
-        if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
-        elif sys.platform == "win32":
-            subprocess.run(["clip"], input=text.encode("utf-16"), check=True)
-        else:
-            # Linux: try xclip first, then xsel
-            if shutil.which("xclip"):
-                subprocess.run(
-                    ["xclip", "-selection", "clipboard"],
-                    input=text.encode("utf-8"),
-                    check=True,
-                )
-            elif shutil.which("xsel"):
-                subprocess.run(
-                    ["xsel", "--clipboard", "--input"],
-                    input=text.encode("utf-8"),
-                    check=True,
-                )
-    except (OSError, subprocess.SubprocessError):
-        pass
+def copy_to_clipboard(text: str) -> bool:
+    return clipboard.copy_text(text)
 
 
 def _selected_completion(buf: Buffer) -> Completion | None:
@@ -87,6 +64,9 @@ def create_key_bindings(
     *,
     input_enabled: Filter | None = None,
     open_model_picker: Callable[[], None] | None = None,
+    open_external_editor: Callable[[], None] | None = None,
+    open_history_picker: Callable[[], None] | None = None,
+    open_shortcut_help: Callable[[], None] | None = None,
     get_prompt_suggestion: Callable[[], str | None] | None = None,
     dequeue_pending_messages: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
     mark_dequeued_messages_for_edit: Callable[[str], None] | None = None,
@@ -101,6 +81,8 @@ def create_key_bindings(
     set_follow_up_submission: Callable[[bool], None] | None = None,
     show_toast: Callable[[str], None] | None = None,
     confirm_idle_exit: Callable[[KeyPressEvent], None] | None = None,
+    confirm_idle_rewind: Callable[[], None] | None = None,
+    completion_panel_visible: Callable[[], bool] | None = None,
 ) -> KeyBindings:
     """Create REPL key bindings with injected dependencies.
 
@@ -128,6 +110,9 @@ def create_key_bindings(
     has_no_text = Condition(lambda: not bool(get_app().current_buffer.text))
     can_interrupt = Condition(
         lambda: request_interrupt is not None and (is_interrupt_available is None or is_interrupt_available())
+    )
+    no_completion_panel = ~has_completions & Condition(
+        lambda: completion_panel_visible is None or not completion_panel_visible()
     )
 
     term_program = os.environ.get("TERM_PROGRAM", "").lower()
@@ -884,6 +869,33 @@ def create_key_bindings(
         del event
         if request_interrupt is not None:
             request_interrupt()
+
+    if confirm_idle_rewind is not None:
+
+        @kb.add(
+            "escape",
+            filter=enabled & no_completion_panel & ~is_searching & has_no_text & ~agent_running & ~can_interrupt,
+        )
+        def _rewind(_event: KeyPressEvent) -> None:
+            confirm_idle_rewind()
+
+    if open_external_editor is not None:
+
+        @kb.add("c-g", filter=enabled & ~is_searching, eager=True)
+        def _editor(_event: KeyPressEvent) -> None:
+            open_external_editor()
+
+    if open_history_picker is not None:
+
+        @kb.add("c-r", filter=enabled & ~is_searching, eager=True)
+        def _history(_event: KeyPressEvent) -> None:
+            open_history_picker()
+
+    if open_shortcut_help is not None:
+
+        @kb.add("?", filter=enabled & no_completion_panel & has_no_text & ~is_searching, eager=True)
+        def _shortcut_help(_event: KeyPressEvent) -> None:
+            open_shortcut_help()
 
     return kb
 

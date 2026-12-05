@@ -49,6 +49,18 @@ dynamic UI in both busy and idle states:
   footer, completion panel and picker before fitting status and queue previews.
   Show omission counts when previews are clipped. Keep spare space above the
   whole layout; do not accumulate per-window height reservations.
+- `/copy`, `/rewind`, `/fork-session`, and `/tasks` use mutually exclusive inline
+  overlays. Keep the editor and its draft in the same application. Rewind and
+  fork highlight the selected boundary and dim the tail.
+- `ctrl-r` searches full input history and restores the selected entry with undo.
+  On empty input, `?` opens shortcut help and the next key only dismisses it.
+  Two idle presses of `esc` within 0.8 s on an empty editor open rewind.
+  During a turn, `esc` keeps its interrupt binding.
+- `ctrl-g` hands the terminal to the external editor and resumes with an undoable
+  draft. Save unsent drafts per session after edits and before leaving the
+  prompt. Restore them on session switch or startup and clear them on submit.
+- Transient feedback such as clipboard success uses the existing footer row.
+  Copy uses the system clipboard with OSC 52 fallback.
 - Interactive sessions default to compact transcript rendering: thinking is kept
   out of the scrollback entirely (the status line reports that the model is
   reasoning plus its char count, and the last few lines of the reasoning scroll
@@ -208,9 +220,9 @@ also preserve sub-agent coloring/truncation semantics and metadata formatting.
   successful send receipts stay hidden.
 - Interaction request/resolved/cancelled events join by child session and
   request ID. Pending requests are questions only; there is no approval surface.
-  It cancels the task panel before `pause_for_external_input()` yields stdin;
-  embedded overlays never save/restore editor drafts. External modal pause
-  restores both the current draft and its cursor exactly once.
+  `pause_for_external_input()` dismisses open overlays before yielding stdin.
+  Embedded overlays keep the editor in place. External modal pause restores
+  both the current draft and its cursor exactly once.
 - Task-panel messages require explicit confirmation and a running owned child.
   `send_task_message()` rechecks the task and sends external peer data with
   `expected_operation_id`; the local scheduler checks that operation immediately

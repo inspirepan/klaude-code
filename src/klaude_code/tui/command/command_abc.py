@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel
 
@@ -9,6 +11,9 @@ from klaude_code.protocol import llm_param, message, op
 from klaude_code.session.session import Session
 
 from .types import CommandName
+
+if TYPE_CHECKING:
+    from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem
 
 
 class AgentProfile(Protocol):
@@ -33,6 +38,20 @@ class Agent(Protocol):
     def profile(self) -> AgentProfile | None: ...
 
 
+class InlineSelector(Protocol):
+    async def __call__[T](
+        self,
+        message: str,
+        items: list[SelectItem[T]],
+        *,
+        initial_value: T | None = None,
+        pointer: str = "→",
+        use_search_filter: bool = True,
+        highlight_pointed_item: bool = True,
+        item_style_transform: ItemStyleTransform | None = None,
+    ) -> T | None: ...
+
+
 class CommandResult(BaseModel):
     """Result of a command execution."""
 
@@ -54,6 +73,7 @@ class CommandResult(BaseModel):
     ) = None  # List of UI events to display immediately
     operations: list[op.Operation] | None = None
     open_task_panel: bool = False
+    toast: str | None = None
 
 
 class CommandABC(ABC):
@@ -74,6 +94,10 @@ class CommandABC(ABC):
     @property
     def is_interactive(self) -> bool:
         """Whether this command is interactive."""
+        return False
+
+    @property
+    def supports_inline_selection(self) -> bool:
         return False
 
     @property

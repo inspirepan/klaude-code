@@ -9,6 +9,7 @@ from klaude_code.tui.input.key_bindings import copy_to_clipboard
 from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
 
 from .command_abc import Agent, CommandABC, CommandResult
+from .registry import inline_selector
 from .types import CommandName
 
 COPY_RESPONSE_LENGTH_THRESHOLD = 200
@@ -30,6 +31,10 @@ class CopyCommand(CommandABC):
         return True
 
     @property
+    def supports_inline_selection(self) -> bool:
+        return True
+
+    @property
     def support_addition_params(self) -> bool:
         return True
 
@@ -39,6 +44,7 @@ class CopyCommand(CommandABC):
 
     async def run(self, agent: Agent, user_input: message.UserInputPayload) -> CommandResult:
         arg = user_input.text.strip()
+        select = inline_selector.get()
         if not arg:
             items = _build_copy_items(agent.session.conversation_history)
             if not items:
@@ -47,13 +53,15 @@ class CopyCommand(CommandABC):
                     f"(no response longer than {COPY_RESPONSE_LENGTH_THRESHOLD} characters to copy)",
                     is_error=True,
                 )
-            selected = await asyncio.to_thread(_select_copy_entry_sync, items)
+            if select is None:
+                selected = await asyncio.to_thread(_select_copy_entry_sync, items)
+            else:
+                selected = await select(_copy_picker_heading(items), items, initial_value=items[0].value)
             if selected is None:
                 return _command_output(agent, "(copy cancelled)")
             entry = agent.session.conversation_history[selected]
-            copy_to_clipboard(_format_copyable_entry(entry))
             label = "btw answer" if isinstance(entry, message.SideQuestionEntry) else "assistant message"
-            return _command_output(agent, f"Copied selected {label} to clipboard.")
+            return await _copy_response(agent, _format_copyable_entry(entry), f"selected {label}")
 
         try:
             n = int(arg)
@@ -69,9 +77,16 @@ class CopyCommand(CommandABC):
             suffix = f" (only {_count_assistant(agent.session.conversation_history)} available)"
             return _command_output(agent, f"(no assistant message to copy{suffix})", is_error=True)
 
-        copy_to_clipboard(text)
         label = "last assistant message" if n == 1 else f"assistant message #{n} from the end"
-        return _command_output(agent, f"Copied {label} to clipboard.")
+        return await _copy_response(agent, text, label)
+
+
+async def _copy_response(agent: Agent, text: str, label: str) -> CommandResult:
+    if not await asyncio.to_thread(copy_to_clipboard, text):
+        return _command_output(agent, "Could not copy to clipboard.", is_error=True)
+    if inline_selector.get() is not None:
+        return CommandResult(toast=f"Copied {label} ({len(text):,} chars)")
+    return _command_output(agent, f"Copied {label} to clipboard.")
 
 
 def _build_copy_items(history: Sequence[message.HistoryEvent]) -> list[SelectItem[int]]:
@@ -109,10 +124,14 @@ def _build_copy_items(history: Sequence[message.HistoryEvent]) -> list[SelectIte
     return items
 
 
+def _copy_picker_heading(items: list[SelectItem[int]]) -> str:
+    return f"Select a response to copy ({len(items)}):"
+
+
 def _select_copy_entry_sync(items: list[SelectItem[int]]) -> int | None:
     try:
         return select_one(
-            message=f"Select a response to copy ({len(items)}):",
+            message=_copy_picker_heading(items),
             items=items,
             pointer="→",
             style=DEFAULT_PICKER_STYLE(),
