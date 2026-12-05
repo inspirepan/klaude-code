@@ -69,7 +69,7 @@ Type `/` to browse commands and installed skills. These commands cover common ta
 | `/sub-agent-model` | Configure sub-agent models |
 | `/manage-providers` | Manage model and WebSearch providers |
 | `/tasks` | Browse background tasks and their output |
-| `/stop` | Stop child agents |
+| `/stop` | Stop session tasks and clear queued messages |
 | `/context` | Inspect context usage |
 | `/compact` | Summarize older context |
 | `/status` | Show session usage and cost |

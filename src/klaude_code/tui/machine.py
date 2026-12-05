@@ -1339,7 +1339,7 @@ class DisplayStateMachine:
 
     @staticmethod
     def _side_question_status_text(question: str) -> Text:
-        """`Asking aside <question>` on one line, truncated to fit the terminal."""
+        """Show the side question on one line, truncated to fit the terminal."""
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append(STATUS_SIDE_QUESTION_TEXT, style=ThemeKey.STATUS_TEXT)
         one_line = " ".join(question.split())
@@ -1727,13 +1727,13 @@ class DisplayStateMachine:
         success = e.status == "completed"
         if e.operation_type == "stop_all_tasks":
             content = (
-                "Session tasks stopped, including owned agents, Bash, side questions, and queued follow-ups. Peers are unchanged."
+                "Session tasks stopped. Queued messages cleared."
                 if success
                 else f"Stopping session tasks {e.status}: {e.error_message or 'operation did not complete'}"
             )
         else:
             content = (
-                "Child agents stopped (including queued runs). Root, independent Bash tasks, and peers are unchanged."
+                "Child agents stopped."
                 if success
                 else f"Stopping child agents {e.status}: {e.error_message or 'operation did not complete'}"
             )
@@ -2024,12 +2024,13 @@ class DisplayStateMachine:
     def _handle_SideQuestionFailedEvent(
         self, e: events.SideQuestionFailedEvent, *, s: _SessionState
     ) -> list[RenderCommand]:
+        cancelled = e.error == "Cancelled by /stop"
         cmds: list[RenderCommand] = [
             RenderNotice(
                 events.NoticeEvent(
                     session_id=e.session_id,
-                    content=f"btw failed: {e.error}",
-                    is_error=True,
+                    content="Side question cancelled." if cancelled else f"Side question failed: {e.error}",
+                    is_error=not cancelled,
                 )
             )
         ]

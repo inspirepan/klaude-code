@@ -10,7 +10,7 @@ class StopCommand(CommandABC):
 
     @property
     def summary(self) -> str:
-        return "Stop all tasks in this session, including owned agents and Bash (not peers)"
+        return "Stop session tasks (including agents) and clear queued messages"
 
     @property
     def runs_in_background(self) -> bool:

@@ -158,7 +158,7 @@ class TaskPanel:
             if task.status in ACTIVE_TASK_STATUSES:
                 items.append(_item("Stop this task", "stop"))
             if task.ref.kind == "agent" and task.ref.session_id and task.status == "running":
-                items.append(_item("Message this agent (external peer data)", "message"))
+                items.append(_item("Message agent", "message"))
             items.extend(
                 [_item(f"Task ID: {task.ref.task_id}", "id"), _item(f"Owner: {task.ref.owner_session_id}", "id")]
             )
@@ -216,15 +216,16 @@ class TaskPanel:
                 offsets.pop()
 
     async def _message(self, task: BackgroundTaskSnapshot) -> str:
+        label = task_label(task)
         body = await self.prompt.choose_task_action(
-            f"Message → {task_label(task)} (not main)", [_item("Review message", "review")], text_entry=True
+            f"Message {label}", [_item("Review message", "review")], text_entry=True
         )
         if body is None or not body.strip():
             return "Message not sent"
         confirmation = await self.prompt.choose_task_action(
-            f"Send peer data → {task.ref.session_id}?", [_item("Cancel", "cancel"), _item(f"Send: {body}", "send")]
+            f"Send to {label} ({task.ref.session_id})?", [_item("Cancel", "cancel"), _item(f"Send: {body}", "send")]
         )
         if confirmation != "send":
             return "Message not sent"
         receipt = await self.client.send_task_message(task.ref.task_id, body)
-        return f"{'Queued' if receipt.accepted else 'Not accepted'} → {receipt.target} (transport receipt, not read)"
+        return "Message queued." if receipt.accepted else "Message not queued."

@@ -478,13 +478,19 @@ def test_stop_receipt_reports_actual_operation_outcome(status: str, operation_ty
     )
     notice = next(cmd for cmd in machine.transition(event) if isinstance(cmd, RenderNotice)).event
     assert notice.is_error == (status != "completed")
-    success_text = "Child agents stopped" if operation_type == "stop_sub_agents" else "Session tasks stopped"
-    assert (success_text in notice.content) == (status == "completed")
+    if status == "completed":
+        assert notice.content == (
+            "Child agents stopped."
+            if operation_type == "stop_sub_agents"
+            else "Session tasks stopped. Queued messages cleared."
+        )
+    else:
+        assert "cannot stop" in notice.content
 
 
 def test_stop_is_registered_for_immediate_completion() -> None:
     assert has_background_command("/stop")
-    assert "all tasks" in next(info.summary for info in get_command_info_list() if info.name == "stop")
+    assert "clear queued messages" in next(info.summary for info in get_command_info_list() if info.name == "stop")
 
 
 @pytest.mark.parametrize("detail", list(Detail))

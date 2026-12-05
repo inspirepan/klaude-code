@@ -314,7 +314,7 @@ def test_status_bar_thinking_tail_queue_and_prompt_align_globally() -> None:
     bar.set_pending_messages(("steer first",))
     bar.set_pending_follow_ups(("follow second",))
     queue_lines = _fragments_to_text(bar._get_pending_message_fragments()).splitlines()
-    assert _cell_column(queue_lines[0], "Queued 2") == L0_CONTENT_INDENT
+    assert _cell_column(queue_lines[0], "Next step:") == L0_CONTENT_INDENT
     assert _cell_column(queue_lines[1], "1.") == L1_CONTENT_INDENT
     assert _cell_column(queue_lines[2], "── task end ──") == L1_CONTENT_INDENT
     assert _cell_column(queue_lines[3], "2.") == L1_CONTENT_INDENT

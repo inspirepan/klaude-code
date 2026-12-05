@@ -111,19 +111,24 @@ def test_answer_renders_the_panel_and_stops_the_spinner_when_idle() -> None:
     assert panel.event.answer == "because X"
 
 
-def test_failure_reports_a_notice_and_clears_the_row() -> None:
+@pytest.mark.parametrize(
+    ("reason", "content", "is_error"),
+    [
+        ("529 overloaded", "Side question failed: 529 overloaded", True),
+        ("Cancelled by /stop", "Side question cancelled.", False),
+    ],
+)
+def test_failure_reports_a_notice_and_clears_the_row(reason: str, content: str, is_error: bool) -> None:
     m = DisplayStateMachine()
     _start_side_question(m)
 
-    cmds = m.transition(
-        events.SideQuestionFailedEvent(session_id="s1", request_id="r1", question="why?", error="529 overloaded")
-    )
+    cmds = m.transition(events.SideQuestionFailedEvent(session_id="s1", request_id="r1", question="why?", error=reason))
 
     assert _types(cmds) == ["RenderNotice", "SpinnerStop"]
     notice = cmds[0]
     assert isinstance(notice, c.RenderNotice)
-    assert notice.event.is_error is True
-    assert "529 overloaded" in notice.event.content
+    assert notice.event.is_error is is_error
+    assert notice.event.content == content
 
 
 def test_task_finish_keeps_the_spinner_while_a_side_question_is_pending() -> None:

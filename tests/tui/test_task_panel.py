@@ -199,12 +199,11 @@ def test_panel_pages_stops_owned_task_and_confirms_exact_peer_target_with_failur
             ("agent-1", 0),
         ]
         assert client.messages == [("agent-1", "/stop is peer data")]
+        assert "Send to inspect shared tasks (child)?" in prompt.headings
         assert any("stop failed: owner rejected stop" in heading for heading in prompt.headings)
-        assert any(
-            ("message failed: peer queue rejected" if send_fails else "Queued → child") in heading
-            for heading in prompt.headings
-        )
-        assert any("Queued → child" in heading for heading in prompt.headings) is not send_fails
+        expected_notice = "message failed: peer queue rejected" if send_fails else "Message queued."
+        assert expected_notice in prompt.headings
+        assert ("Message queued." in prompt.headings) is not send_fails
 
     asyncio.run(run())
 

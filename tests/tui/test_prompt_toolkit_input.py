@@ -998,7 +998,7 @@ def test_alt_up_prepends_queued_messages_to_existing_draft(monkeypatch: pytest.M
             pending = asyncio.create_task(anext(inputs))
             try:
                 await _wait_until(lambda: prompt._session.app.is_running)
-                hint = "↑ to move messages to input"
+                hint = "↑ to edit"
                 assert prompt._bottom_bar._pending_header(0).endswith(f" · {hint}")
                 pipe.send_text("draft")
                 await _wait_until(lambda: prompt._session.default_buffer.text == "draft")
@@ -1317,7 +1317,7 @@ def test_startup_loading_survives_agent_status_clear_without_marking_agent_runni
         assert prompt_input._build_placeholder() == []
         fragments = bar._get_status_fragments()
         _assert_status_spinner(fragments)
-        assert fragments[1:] == [("class:meta", "Preparing session…")]
+        assert fragments[1:] == [("class:meta", "Loading session…")]
         assert bar._status_spinner_interval == 0.07
 
         prompt_input.set_status_lines((_status("Replaying…"),))
@@ -2639,7 +2639,7 @@ def test_pending_messages_render_above_prompt() -> None:
     # no trailing blank between the queue and the input rule.
     assert bar.reserved_layout_rows() == 6
     assert bar._get_pending_message_fragments() == [
-        ("class:meta", "  Steering (2 pending) · next safe step · ↑ to move messages to input"),
+        ("class:meta", "  Next step: 2 · ↑ to edit"),
         ("", "\n"),
         ("class:meta", "    1. "),
         ("class:user.input", "first queued"),
@@ -2655,8 +2655,8 @@ def test_follow_up_and_steering_share_queue_budget(budget: int, visible: int) ->
     bar.set_pending_messages(("steer now",))
     bar.set_pending_follow_ups(("follow later", "another follow-up"))
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
-    assert "Queued 3 · 1 steering · 2 follow-up" in rendered
-    assert "↑ to move messages to input" in rendered
+    assert "Next step: 1 · Task end: 2" in rendered
+    assert "↑ to edit" in rendered
     assert bar.reserved_layout_rows() <= budget
     assert len(rendered.splitlines()) <= bar._layout().queue
     omitted = 3 - visible
@@ -2671,8 +2671,8 @@ def test_follow_up_and_steering_share_queue_budget(budget: int, visible: int) ->
     bar.set_pending_messages(())
     assert bar.has_pending_messages
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
-    assert "Follow-up (2 pending) · at task end" in rendered
-    assert "↑ to move messages to input" in rendered
+    assert "Task end: 2" in rendered
+    assert "↑ to edit" in rendered
     assert "── task end ──" not in rendered
     bar.set_pending_follow_ups(())
     assert not bar.has_pending_messages
@@ -2685,7 +2685,7 @@ def test_queue_places_task_end_divider_between_steering_and_follow_up() -> None:
 
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
 
-    assert "Queued 2 · 1 steering · 1 follow-up" in rendered
+    assert "Next step: 1 · Task end: 1" in rendered
     assert rendered.index("    1. ") < rendered.index("    ── task end ──") < rendered.index("    2. ")
     assert rendered.index("first steer msg") < rendered.index("second follow msg")
 
@@ -2706,7 +2706,7 @@ def test_pending_message_preview_truncates_to_one_row() -> None:
 def test_narrow_queue_header_keeps_hidden_count(monkeypatch: pytest.MonkeyPatch) -> None:
     import klaude_code.tui.input.prompt_status_bar as module
 
-    monkeypatch.setattr(module, "_available_columns", lambda: 47)
+    monkeypatch.setattr(module, "_available_columns", lambda: 40)
     bar = PromptBottomBar(invalidate=lambda: None, available_rows=lambda: 4)
     bar.set_pending_messages(("first", "second"))
     bar.set_pending_follow_ups(("third",))
@@ -2715,7 +2715,7 @@ def test_narrow_queue_header_keeps_hidden_count(monkeypatch: pytest.MonkeyPatch)
 
     # The hint is the part a narrow terminal may drop; the count must survive.
     assert "· 3 more" in rendered
-    assert "recall" not in rendered
+    assert "to edit" not in rendered
 
 
 def test_merge_dequeued_messages_keeps_queue_before_current_editor_text() -> None:
@@ -2914,7 +2914,7 @@ def test_24_row_renderer_keeps_editor_with_large_status_and_queue(monkeypatch: p
         text = "\n".join(rendered)
         assert "Window too small" not in text
         assert "agent 0" in text
-        assert "Queued 21 · 20 steering · 1 follow-up" in text
+        assert "Next step: 20 · Task end: 1" in text
         assert "more" in text
         assert "draft" in text if draft else USER_MESSAGE_MARK in text
     finally:
@@ -2961,7 +2961,7 @@ def test_picker_keeps_choice_visible_with_large_queue(monkeypatch: pytest.Monkey
         assert "Select a model:" in rendered
         assert "model one" in rendered
         assert "agent 0" in rendered
-        assert "Steering (20 pending)" in rendered
+        assert "Next step: 20" in rendered
     finally:
         picker.close()
         prompt._bottom_bar.stop()
@@ -3001,7 +3001,7 @@ def test_completion_panel_shrinks_before_editor_and_status(
             )
         assert "Window too small" not in rendered
         assert "Loading…" in rendered
-        assert "Steering (20 pending)" in rendered
+        assert "Next step: 20" in rendered
         assert USER_MESSAGE_MARK in rendered
         assert ("model 0" in rendered) == (panel_height > 0)
     finally:

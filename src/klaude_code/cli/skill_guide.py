@@ -144,8 +144,9 @@ def build_agent_guide(config: Any) -> str:
     lines.append("")
     lines.append(
         "`interrupt` is Esc-equivalent: background children and independent Bash tasks continue. "
-        "`stop TARGET` (also `--children`) and TUI `/stop` stop only that session's child agents, "
-        "not its root, peers, or independent Bash tasks. `interrupt --all` explicitly selects all active "
+        "`stop TARGET` (also `--children`) stops only that session's child agents. "
+        "TUI `/stop` stops session tasks and clears queued messages. Peers are unaffected. "
+        "`interrupt --all` explicitly selects all active "
         "sessions, including children; it is not implicit cascading. "
         "TUI `/tasks` exposes the same owned-task actions."
     )

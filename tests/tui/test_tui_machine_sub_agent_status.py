@@ -657,7 +657,7 @@ def test_finished_sub_agent_batch_wake_finishes_independently(remaining_activity
             if remaining_activity == "subagent":
                 assert any(line.session_id == "sub-b" for line in _agent_rows(update))
             elif remaining_activity == "side_question":
-                assert [_line_plain(line) for line in _agent_rows(update)] == ["Asking aside why?"]
+                assert [_line_plain(line) for line in _agent_rows(update)] == ["Side question: why?"]
 
     assert starts[0].sub_agent_state is not None
     assert starts[0].sub_agent_state.parent_tool_batch_id == "original-batch"

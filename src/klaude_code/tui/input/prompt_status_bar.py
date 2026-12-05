@@ -38,7 +38,7 @@ from klaude_code.tui.layout import (
 from klaude_code.tui.terminal.tty_state import stdout_writable
 
 _STATUS_SPINNER_INTERVAL_SECONDS = 0.07
-_STARTUP_LOADING_TEXT = "Preparing session…"
+_STARTUP_LOADING_TEXT = "Loading session…"
 _QUEUE_DIVIDER = "── task end ──"
 
 # Refresh the renderer-side status snapshot every N spinner ticks instead of
@@ -329,7 +329,7 @@ class PromptBottomBar:
         if omitted and limit == 1:
             return [(CLASS_META, _truncate_line(f"… {omitted} earlier · {visible[-1]}", max(1, columns)))]
         if omitted:
-            fragments.append((CLASS_META, f"… {omitted + 1} earlier live lines"))
+            fragments.append((CLASS_META, f"… {omitted + 1} earlier lines"))
             visible = visible[1:]
         for index, line in enumerate(visible):
             if index or (omitted and fragments):
@@ -373,7 +373,7 @@ class PromptBottomBar:
             if self._startup_loading:
                 loading_text = _STARTUP_LOADING_TEXT
                 if self._startup_loading_title:
-                    loading_text = f"Preparing session · {_truncate_line(self._startup_loading_title, 48)}…"
+                    loading_text = f"Loading · {_truncate_line(self._startup_loading_title, 48)}…"
                 fragments.extend([self._spinner_fragment(), (CLASS_META, loading_text)])
                 return fragments
             # A task has been submitted but no status snapshot has arrived yet
@@ -386,7 +386,7 @@ class PromptBottomBar:
         if len(head_lines) > limit and limit > 1:
             fragments = self._append_status_line_fragments(fragments, visible_lines[:-1])
             fragments.append(("", "\n"))
-            fragments.append((CLASS_META, f"… {len(head_lines) - limit + 1} more active statuses"))
+            fragments.append((CLASS_META, f"… {len(head_lines) - limit + 1} more"))
             return fragments
         return self._append_status_line_fragments(fragments, visible_lines)
 
@@ -401,7 +401,7 @@ class PromptBottomBar:
             fragments = self._append_status_line_fragments([], kept)
             if fragments:
                 fragments.append(("", "\n"))
-            fragments.append((CLASS_META, f"… {len(lines) - len(kept) - 1} more status lines"))
+            fragments.append((CLASS_META, f"… {len(lines) - len(kept) - 1} more"))
             fragments.append(("", "\n"))
             fragments = self._append_status_line_fragments(fragments, (lines[-1],))
             return fragments
@@ -456,19 +456,17 @@ class PromptBottomBar:
         steering_count = len(self._pending_messages)
         follow_up_count = len(self._pending_follow_ups)
         if steering_count and follow_up_count:
-            header = (
-                f"Queued {steering_count + follow_up_count} · {steering_count} steering · {follow_up_count} follow-up"
-            )
+            header = f"Next step: {steering_count} · Task end: {follow_up_count}"
         elif steering_count:
-            header = f"Steering ({steering_count} pending) · next safe step"
+            header = f"Next step: {steering_count}"
         else:
-            header = f"Follow-up ({follow_up_count} pending) · at task end"
+            header = f"Task end: {follow_up_count}"
         # Keep the omission count ahead of the hint so a narrow terminal
         # truncates the hint instead of the count.
         if hidden_count:
             header += f" · {hidden_count} more"
         recall_key = "alt-↑" if self._has_draft is not None and self._has_draft() else "↑"
-        return f"{header} · {recall_key} to move messages to input"
+        return f"{header} · {recall_key} to edit"
 
     def _pending_entry_fragments(self, index: int, message: str, columns: int) -> StyleAndTextTuples:
         prefix = f"{L1_CONTENT_PAD}{index}. "
