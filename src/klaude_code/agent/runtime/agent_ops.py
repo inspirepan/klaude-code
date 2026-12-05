@@ -51,7 +51,7 @@ from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.llm.client import LLMClientABC
 from klaude_code.log import DebugType, log_debug
-from klaude_code.protocol import events, message, op, user_interaction
+from klaude_code.protocol import events, llm_param, message, op, user_interaction
 from klaude_code.protocol.models import SubAgentState
 from klaude_code.protocol.models.session_status import SessionControl, SessionError
 from klaude_code.protocol.sub_agent import SubAgentResult, get_sub_agent_profile
@@ -380,6 +380,13 @@ class AgentOperationHandler:
 
         if session.model_thinking is not None:
             clients.main.get_llm_config().thinking = session.model_thinking.model_copy(deep=True)
+        if session.model_effort is not None and clients.main.get_llm_config().effective_effort != session.model_effort:
+            if isinstance(clients.main, FallbackLLMClient):
+                clients.main.apply_effort(session.model_effort)
+            else:
+                clients.main.set_llm_config(
+                    llm_param.apply_effort_to_config(clients.main.get_llm_config(), session.model_effort)
+                )
 
         runtime.set_llm_clients(clients)
         return SessionLLMClients(clients=clients, model_fallback_warn=model_fallback_warn)

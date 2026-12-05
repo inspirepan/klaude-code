@@ -15,7 +15,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from klaude_code.protocol.background_task import TaskRequest
-from klaude_code.protocol.llm_param import Thinking
+from klaude_code.protocol.llm_param import EffortLevel, Thinking
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.user_interaction import UserInteractionResponse
 
@@ -38,6 +38,7 @@ class OperationType(Enum):
     CHANGE_COMPACT_MODEL = "change_compact_model"
     CHANGE_SUB_AGENT_MODEL = "change_sub_agent_model"
     CHANGE_THINKING = "change_thinking"
+    CHANGE_EFFORT = "change_effort"
     REQUEST_MODEL = "request_model"
     REQUEST_SUB_AGENT_MODEL = "request_sub_agent_model"
     GET_SESSION_STATS = "get_session_stats"
@@ -205,6 +206,19 @@ class ChangeThinkingOperation(Operation):
 
     async def execute(self, handler: OperationHandler) -> None:
         await handler.handle_change_thinking(self)
+
+
+class ChangeEffortOperation(Operation):
+    """Operation for changing the reasoning effort level for the active session."""
+
+    type: OperationType = OperationType.CHANGE_EFFORT
+    session_id: str
+    effort: EffortLevel
+    emit_welcome_event: bool = False
+    emit_switch_message: bool = False
+
+    async def execute(self, handler: OperationHandler) -> None:
+        await handler.handle_change_effort(self)
 
 
 class ChangeSubAgentModelOperation(Operation):

@@ -62,6 +62,9 @@ class LLMClientABC(ABC):
     def get_llm_config(self) -> llm_param.LLMConfigParameter:
         return self._config
 
+    def set_llm_config(self, config: llm_param.LLMConfigParameter) -> None:
+        self._config = config
+
     @property
     def model_name(self) -> str:
         return self._config.model_id or ""

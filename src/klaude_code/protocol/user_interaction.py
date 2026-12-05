@@ -53,6 +53,10 @@ class OperationSelectRequestPayload(BaseModel):
     options: list[OperationSelectOption]
     input_placeholder: str | None = None
     initial_search_text: str | None = None
+    initial_value: str | None = None
+    initial_effort: str | None = None
+    initial_speed: str | None = None
+    allow_save_default: bool = False
 
 
 type UserInteractionRequestPayload = AskUserQuestionRequestPayload | OperationSelectRequestPayload
@@ -77,6 +81,7 @@ class AskUserQuestionResponsePayload(BaseModel):
 class OperationSelectResponsePayload(BaseModel):
     kind: Literal["operation_select"] = "operation_select"
     selected_option_id: str
+    save_as_default: bool | None = None
 
 
 type UserInteractionResponsePayload = AskUserQuestionResponsePayload | OperationSelectResponsePayload

@@ -91,6 +91,8 @@ class ModelConfigCandidate:
     model_name: str
     provider: str
     llm_config: llm_param.LLMConfigParameter
+    base_model_name: str | None = None
+    default_effort: str | None = None
 
 
 def parse_env_var_syntax(value: str | None) -> tuple[str | None, str | None]:
@@ -388,6 +390,70 @@ def _find_model(provider: ProviderConfig, requested_model: str) -> ModelConfig |
     return None
 
 
+def _model_accepts_effort(model: ModelConfig, effort: llm_param.EffortLevel) -> bool:
+    if model.supported_efforts:
+        return True
+    return model.effective_effort == effort
+
+
+def _resolve_model_in_provider(
+    provider: ProviderConfig,
+    requested_model: str,
+) -> tuple[ModelConfig, llm_param.EffortLevel | None, str | None] | None:
+    """Resolve ``requested_model`` in ``provider``, supporting ``:effort`` and ``:speed`` suffixes.
+
+    Exact matches against ``model_name`` / ``model_alias`` always win before
+    stripping trailing modifiers, so custom or legacy entries containing colons
+    keep resolving untouched.
+    """
+    exact = _find_model(provider, requested_model)
+    if exact is not None:
+        return exact, None, None
+
+    if ":" not in requested_model:
+        return None
+
+    base1, mod1 = requested_model.rsplit(":", 1)
+    if base1 and mod1:
+        m1 = _find_model(provider, base1)
+        if m1 is not None:
+            if llm_param.is_valid_effort(mod1) and _model_accepts_effort(m1, mod1):
+                return m1, mod1, None
+            if mod1 in m1.speeds:
+                return m1, None, mod1
+
+        if ":" in base1:
+            base2, mod2 = base1.rsplit(":", 1)
+            if base2 and mod2:
+                m2 = _find_model(provider, base2)
+                if m2 is not None:
+                    if llm_param.is_valid_effort(mod2) and _model_accepts_effort(m2, mod2) and mod1 in m2.speeds:
+                        return m2, mod2, mod1
+                    if llm_param.is_valid_effort(mod1) and _model_accepts_effort(m2, mod1) and mod2 in m2.speeds:
+                        return m2, mod1, mod2
+
+    return None
+
+
+def _canonical_resolved_model_name(
+    model: ModelConfig,
+    *,
+    effort: llm_param.EffortLevel | None,
+    speed: str | None,
+) -> str:
+    effective_effort: str | None = None
+    if effort is not None:
+        effective_effort = (
+            llm_param.clamp_effort(model.supported_efforts, effort) if model.supported_efforts else effort
+        )
+    return llm_param.format_model_selector(
+        model.model_name,
+        effort=effective_effort,
+        default_effort=model.effective_effort,
+        speed=speed,
+    )
+
+
 def _model_similarity_names(model: ModelEntry) -> list[str]:
     return [model.model_name, *model.model_alias]
 
@@ -578,7 +644,8 @@ class Config(BaseModel):
             if provider.disabled:
                 reason = f"provider '{provider.provider_name}' is disabled"
                 continue
-            model = _find_model(provider, model_name)
+            resolved = _resolve_model_in_provider(provider, model_name)
+            model = resolved[0] if resolved is not None else None
             if model is not None and model.disabled:
                 reason = f"model '{model_name}' is disabled in provider '{provider.provider_name}'"
                 continue
@@ -671,7 +738,8 @@ class Config(BaseModel):
 
         for provider in self._providers_for(requested_provider):
             provider_matched = True
-            model = _find_model(provider, requested_model)
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            model = resolved[0] if resolved is not None else None
             model_present = model is not None
 
             if provider.disabled:
@@ -770,28 +838,26 @@ class Config(BaseModel):
         return results
 
     def resolve_model_location(self, model_selector: str) -> tuple[str, str] | None:
-        """Resolve a selector to (model_name, provider_name), without auth checks.
+        """Resolve a selector to (canonical_model_name, provider_name), without auth checks.
 
         - If the selector is provider-qualified, returns that provider.
         - If unqualified, returns the first provider that defines the model.
         """
 
         model_name, provider_name = self._split_model_selector(model_selector)
-        if provider_name is not None:
-            for provider in self._providers_for(provider_name):
-                model = _find_model(provider, model_name)
-                if model is not None:
-                    return model.model_name, provider.provider_name
-            return None
-
-        for provider in self.provider_list:
-            model = _find_model(provider, model_name)
-            if model is not None:
-                return model.model_name, provider.provider_name
+        providers = self._providers_for(provider_name) if provider_name is not None else self.provider_list
+        for provider in providers:
+            resolved = _resolve_model_in_provider(provider, model_name)
+            if resolved is not None:
+                model, effort, speed = resolved
+                return (
+                    _canonical_resolved_model_name(model, effort=effort, speed=speed),
+                    provider.provider_name,
+                )
         return None
 
     def resolve_model_location_prefer_available(self, model_selector: str) -> tuple[str, str] | None:
-        """Resolve a selector to (model_name, provider_name), preferring usable providers.
+        """Resolve a selector to (canonical_model_name, provider_name), preferring usable providers.
 
         This uses the same availability logic as :meth:`get_model_config`.
         """
@@ -802,12 +868,80 @@ class Config(BaseModel):
             if provider.disabled or provider.is_api_key_missing():
                 continue
 
-            model = _find_model(provider, requested_model)
-            if model is None or model.disabled:
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            if resolved is None or resolved[0].disabled:
                 continue
-            return model.model_name, provider.provider_name
+            model, effort, speed = resolved
+            return (
+                _canonical_resolved_model_name(model, effort=effort, speed=speed),
+                provider.provider_name,
+            )
 
         return None
+
+    def parse_model_selector_modifiers(
+        self,
+        model_selector: str,
+        *,
+        prefer_available: bool = True,
+    ) -> tuple[str, str | None, str | None] | None:
+        """Decompose a selector into ``(base_selector, effective_effort, effective_speed)``."""
+        try:
+            requested_model, requested_provider = self._split_model_selector(model_selector)
+        except ValueError:
+            return None
+
+        providers = self._providers_for(requested_provider)
+        search_order = (
+            [p for p in providers if not p.disabled and not p.is_api_key_missing()] + providers
+            if prefer_available
+            else providers
+        )
+        seen_providers: set[str] = set()
+        for provider in search_order:
+            if provider.provider_name in seen_providers:
+                continue
+            seen_providers.add(provider.provider_name)
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            if resolved is None:
+                continue
+            model, effort, speed = resolved
+            llm_cfg = self._build_llm_config(provider, model, effort=effort, speed=speed)
+            return f"{model.model_name}@{provider.provider_name}", llm_cfg.effective_effort, llm_cfg.effective_speed
+        return None
+
+    def split_search_query_modifiers(self, query: str) -> tuple[str, str | None, str | None]:
+        """Split modifier suffixes from a user model search query if it resolves to a known model.
+
+        For example ``gpt-6.2-sol:high:fast@openai`` -> ``("gpt-6.2-sol@openai", "high", "fast")``,
+        and ``opus:max`` -> ``("opus", "max", None)``. Queries without valid modifiers are
+        returned unchanged with ``(None, None)``.
+        """
+        trimmed = query.strip()
+        if ":" not in trimmed:
+            return trimmed, None, None
+        try:
+            requested_model, requested_provider = self._split_model_selector(trimmed)
+        except ValueError:
+            return trimmed, None, None
+
+        for provider in self._providers_for(requested_provider):
+            if provider.disabled or provider.is_api_key_missing():
+                continue
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            if resolved is None or resolved[0].disabled:
+                continue
+            model, effort, speed = resolved
+            if effort is None and speed is None:
+                return trimmed, None, None
+            clean_query = f"{model.model_name}@{requested_provider}" if requested_provider else model.model_name
+            effective_effort = (
+                llm_param.clamp_effort(model.supported_efforts, effort)
+                if effort is not None and model.supported_efforts
+                else effort
+            )
+            return clean_query, effective_effort, speed
+        return trimmed, None, None
 
     def get_model_config(self, model_name: str) -> llm_param.LLMConfigParameter:
         candidates = self.iter_model_config_candidates(model_name)
@@ -827,7 +961,8 @@ class Config(BaseModel):
                         f"Provider '{provider.provider_name}' is not available (missing credentials) for: {model_name}"
                     )
                 continue
-            model = _find_model(provider, requested_model)
+            resolved = _resolve_model_in_provider(provider, requested_model)
+            model = resolved[0] if resolved is not None else None
             if model is not None and model.disabled:
                 if requested_provider is not None:
                     raise ValueError(
@@ -838,7 +973,13 @@ class Config(BaseModel):
         raise ValueError(f"Unknown model: {model_name}")
 
     @staticmethod
-    def _build_llm_config(provider: ProviderConfig, model: ModelConfig) -> llm_param.LLMConfigParameter:
+    def _build_llm_config(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        *,
+        effort: llm_param.EffortLevel | None = None,
+        speed: str | None = None,
+    ) -> llm_param.LLMConfigParameter:
         provider_dump = provider.model_dump(exclude={"model_list", "disabled"})
         provider_dump["api_key"] = provider.get_resolved_api_key()
         for field in (
@@ -849,10 +990,15 @@ class Config(BaseModel):
             "aws_profile",
         ):
             _, provider_dump[field] = parse_env_var_syntax(provider_dump.get(field))
-        return llm_param.LLMConfigParameter(
+        config = llm_param.LLMConfigParameter(
             **provider_dump,
             **model.model_dump(exclude={"model_name", "model_alias"}),
         )
+        if effort is not None:
+            config = llm_param.apply_effort_to_config(config, effort)
+        if speed is not None:
+            config = llm_param.apply_speed_to_config(config, speed)
+        return config
 
     def iter_model_config_candidates(self, model_preference: ModelPreference) -> list[ModelConfigCandidate]:
         """Expand a model preference into concrete provider-qualified candidates.
@@ -875,19 +1021,23 @@ class Config(BaseModel):
                 if provider.disabled or provider.is_api_key_missing():
                     continue
 
-                model = _find_model(provider, requested_model)
-                if model is None or model.disabled:
+                resolved = _resolve_model_in_provider(provider, requested_model)
+                if resolved is None or resolved[0].disabled:
                     continue
-                selector = f"{model.model_name}@{provider.provider_name}"
+                model, effort, speed = resolved
+                canonical_name = _canonical_resolved_model_name(model, effort=effort, speed=speed)
+                selector = f"{canonical_name}@{provider.provider_name}"
                 if selector in seen:
                     continue
                 seen.add(selector)
                 candidates.append(
                     ModelConfigCandidate(
                         selector=selector,
-                        model_name=model.model_name,
+                        model_name=canonical_name,
                         provider=provider.provider_name,
-                        llm_config=self._build_llm_config(provider, model),
+                        llm_config=self._build_llm_config(provider, model, effort=effort, speed=speed),
+                        base_model_name=model.model_name,
+                        default_effort=model.effective_effort,
                     )
                 )
 

@@ -89,47 +89,56 @@ def select_model_interactive(
         return ModelSelectResult(status=ModelSelectStatus.NON_TTY)
 
     # Interactive selection
-    from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, build_model_select_items, select_one
+    from klaude_code.tui.terminal.model_selector import select_model_modal
+    from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE
 
     names = [m.selector for m in result.filtered_models]
     highlighted_set = {s for s in (highlighted_selectors or []) if s in names}
 
     try:
-        items = build_model_select_items(result.filtered_models, highlighted_selectors=highlighted_set)
-
         total_count = len(result.filtered_models)
         if result.filter_hint:
-            message = f"Select a model ({total_count}, filtered by '{result.filter_hint}'):"
+            message = f"Switch Model ({total_count}, filtered by '{result.filter_hint}')"
         else:
-            message = f"Select a model ({total_count}):"
+            message = f"Switch Model ({total_count})"
 
-        initial_value = initial_selector
-        if initial_value is None:
+        initial_raw = initial_selector
+        if initial_raw is None:
             main_candidates = config.iter_model_config_candidates(config.main_model)
-            initial_value = main_candidates[0].selector if main_candidates else None
-        if isinstance(initial_value, str) and initial_value and "@" not in initial_value:
-            try:
-                resolved = config.resolve_model_location_prefer_available(
-                    initial_value
-                ) or config.resolve_model_location(initial_value)
-            except ValueError:
-                resolved = None
-            if resolved is not None:
-                initial_value = f"{resolved[0]}@{resolved[1]}"
+            initial_raw = main_candidates[0].selector if main_candidates else None
+        initial_value = initial_raw
+        initial_effort: str | None = None
+        initial_speed: str | None = None
+        if isinstance(initial_raw, str) and initial_raw:
+            parsed = config.parse_model_selector_modifiers(initial_raw)
+            if parsed is not None:
+                initial_value, initial_effort, initial_speed = parsed
 
-        selected = select_one(
+        picker_search_text = initial_search_text
+        if picker_search_text:
+            clean_query, query_effort, query_speed = config.split_search_query_modifiers(picker_search_text)
+            picker_search_text = clean_query
+            if query_effort is not None:
+                initial_effort = query_effort
+            if query_speed is not None:
+                initial_speed = query_speed
+
+        choice = select_model_modal(
+            models=result.filtered_models,
             message=message,
-            items=items,
             pointer="→",
-            use_search_filter=True,
-            initial_value=initial_value,
-            initial_search_text=initial_search_text,
+            initial_selector=initial_value,
+            initial_effort=initial_effort,
+            initial_speed=initial_speed,
+            initial_search_text=picker_search_text,
+            highlighted_selectors=highlighted_set,
+            allow_save_default=False,
             style=DEFAULT_PICKER_STYLE(),
         )
-        if selected is None:
+        if choice is None:
             return ModelSelectResult(status=ModelSelectStatus.CANCELLED)
-        if isinstance(selected, str) and selected in names:
-            return ModelSelectResult(status=ModelSelectStatus.SELECTED, model=selected)
+        if config.resolve_model_location_prefer_available(choice.selector) is not None:
+            return ModelSelectResult(status=ModelSelectStatus.SELECTED, model=choice.selector)
     except KeyboardInterrupt:
         return ModelSelectResult(status=ModelSelectStatus.CANCELLED)
     except Exception as e:

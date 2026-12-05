@@ -99,6 +99,43 @@ class FallbackLLMClient(LLMClientABC):
         )
         return ModelFallback(from_candidate=from_candidate, to_candidate=to_candidate)
 
+    def apply_effort(self, effort: str) -> llm_param.LLMConfigParameter:
+        """Apply a logical effort level across candidates that support switching effort.
+
+        Fixed-effort fallback candidates (``supported_efforts == []``, e.g. ``gpt-6.2-sol-pro``)
+        keep their configured parameters unchanged.
+        """
+        with self._client_lock:
+            updated_candidates: list[ModelConfigCandidate] = []
+            for idx, candidate in enumerate(self._candidates):
+                if not candidate.llm_config.supported_efforts:
+                    updated_candidates.append(candidate)
+                    continue
+                new_cfg = llm_param.apply_effort_to_config(candidate.llm_config, effort)
+                base_name = candidate.base_model_name or candidate.model_name
+                canonical_name = llm_param.format_model_selector(
+                    base_name,
+                    effort=new_cfg.effective_effort,
+                    default_effort=candidate.default_effort,
+                    speed=new_cfg.effective_speed,
+                )
+                updated_candidates.append(
+                    ModelConfigCandidate(
+                        selector=f"{canonical_name}@{candidate.provider}",
+                        model_name=canonical_name,
+                        provider=candidate.provider,
+                        llm_config=new_cfg,
+                        base_model_name=base_name,
+                        default_effort=candidate.default_effort,
+                    )
+                )
+                client = self._clients.get(idx)
+                if client is not None:
+                    client.set_llm_config(new_cfg)
+            self._candidates = updated_candidates
+            self._config = self.active_candidate.llm_config
+            return self._config
+
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         disabled_reason = await asyncio.to_thread(self._disabled_by_current_config)

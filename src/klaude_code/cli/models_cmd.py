@@ -29,8 +29,11 @@ def build_model_inventory(config: Config, *, show_all: bool = False) -> list[dic
                 include={
                     "thinking",
                     "effort",
+                    "supported_efforts",
                     "verbosity",
                     "fast_mode",
+                    "service_tier",
+                    "speeds",
                     "cache_retention",
                     "supports_vision",
                     "provider_routing",

@@ -548,18 +548,24 @@ class TestConfig:
 
         assert merged.sub_agent_model_decision_tree == "- User decision tree."
 
-    def test_legacy_opus_xhigh_override_merges_into_opus_max(self) -> None:
+    def test_user_speed_override_merges_with_builtin_speeds(self) -> None:
         builtin_config = Config(
             provider_list=[
                 ProviderConfig(
-                    provider_name="anthropic",
-                    protocol=llm_param.LLMClientProtocol.ANTHROPIC,
+                    provider_name="openai",
+                    protocol=llm_param.LLMClientProtocol.RESPONSES,
+                    api_key="test-key",
                     model_list=[
                         ModelConfig(
-                            model_name="opus:max",
-                            model_alias=["opus:xhigh"],
-                            model_id="claude-opus-5",
-                            effort="max",
+                            model_name="gpt-6.2-astra",
+                            model_id="gpt-6.2-astra",
+                            supported_efforts=["low", "medium", "high", "xhigh", "max"],
+                            speeds={
+                                "fast": llm_param.ModelSpeedOverride(
+                                    fast_mode=True,
+                                    service_tier="priority",
+                                )
+                            },
                         )
                     ],
                 )
@@ -568,8 +574,18 @@ class TestConfig:
         user_config = UserConfig(
             provider_list=[
                 UserProviderConfig(
-                    provider_name="anthropic",
-                    model_list=[ModelConfig(model_name="opus:xhigh", disabled=True)],
+                    provider_name="openai",
+                    model_list=[
+                        ModelConfig(
+                            model_name="gpt-6.2-astra",
+                            speeds={
+                                "ultra": llm_param.ModelSpeedOverride(
+                                    fast_mode=True,
+                                    service_tier="ultra",
+                                )
+                            },
+                        )
+                    ],
                 )
             ]
         )
@@ -578,10 +594,11 @@ class TestConfig:
 
         models = merged.provider_list[0].model_list
         assert len(models) == 1
-        assert models[0].model_name == "opus:max"
-        assert models[0].model_id == "claude-opus-5"
-        assert models[0].effort == "max"
-        assert models[0].disabled is True
+        assert set(models[0].speeds) == {"fast", "ultra"}
+        ultra_cfg = merged.get_model_config("gpt-6.2-astra:high:ultra@openai")
+        assert ultra_cfg.effective_effort == "high"
+        assert ultra_cfg.service_tier == "ultra"
+        assert ultra_cfg.effective_speed == "ultra"
 
     def test_unknown_provider_without_protocol_is_skipped_with_warning(
         self, capsys: pytest.CaptureFixture[str]
@@ -624,12 +641,22 @@ class TestConfig:
     def test_builtin_opus_max_preserves_xhigh_aliases(self, provider_name: str) -> None:
         config = get_builtin_config()
         provider = next(provider for provider in config.provider_list if provider.provider_name == provider_name)
-        model = next(model for model in provider.model_list if model.model_name == "opus:max")
+        model = next(model for model in provider.model_list if model.model_name == "opus")
 
-        assert model.effort == "max"
-        assert {"opus-5-5:max", "opus:xhigh"}.issubset(model.model_alias)
+        assert model.effort == "high"
+        assert model.supported_efforts == ["low", "medium", "high", "max"]
+        assert {"opus-5-5", "opus55", "claude-opus-5-5"}.issubset(model.model_alias)
+        # Legacy :xhigh and :max selectors both resolve to effort="max" via clamping.
+        for selector in (
+            f"opus:max@{provider_name}",
+            f"opus:xhigh@{provider_name}",
+            f"opus-5-5:max@{provider_name}",
+            f"opus-5-5:xhigh@{provider_name}",
+        ):
+            resolved = config.resolve_model_location(selector)
+            assert resolved == ("opus:max", provider_name)
         # Aliases name the current model only; the previous version is not kept.
-        assert not {"opus-5:max", "opus-5:xhigh", "claude-opus-5:max"}.intersection(model.model_alias)
+        assert not {"opus-5", "claude-opus-5"}.intersection(model.model_alias)
 
 
 class TestDiagnoseModel:

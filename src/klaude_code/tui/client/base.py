@@ -28,6 +28,8 @@ class SessionInfoSnapshot:
     active_model_name: str | None = None
     provider_name: str | None = None
     effort: str | None = None
+    supported_efforts: tuple[str, ...] = field(default_factory=tuple)
+    speed: str | None = None
     work_dir: str | None = None
     title: str | None = None
     steering: tuple[str, ...] = field(default_factory=tuple)

@@ -1,3 +1,5 @@
+import pytest
+
 from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.config.config import ModelConfig
 from klaude_code.config.merge import _merge_model
@@ -19,10 +21,13 @@ def test_supports_vision_defaults_to_true() -> None:
     assert model.supports_vision is True
 
 
-def test_builtin_deepseek_variants_accept_images() -> None:
+def test_builtin_deepseek_variants_accept_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-opencode")
+    config = get_builtin_config()
     for provider in ("deepseek", "opencode-go"):
         for model_name in ("deepseek-flash", "deepseek-flash:high", "deepseek-flash:max"):
-            assert _find_model(provider, model_name).supports_vision is True
+            assert config.get_model_config(f"{model_name}@{provider}").supports_vision is True
 
 
 def test_builtin_keeps_other_models_vision_capable() -> None:

@@ -135,9 +135,8 @@ def test_startup_picker_cancellation(monkeypatch: pytest.MonkeyPatch, interactiv
             "match_model_from_config",
             lambda _: ModelMatchResult(matched_model=None, filtered_models=[], filter_hint=None),
         )
-        monkeypatch.setattr("klaude_code.tui.terminal.selector.build_model_select_items", lambda *_a, **_k: [Mock()])
         select = Mock(return_value=None)
-        monkeypatch.setattr("klaude_code.tui.terminal.selector.select_one", select)
+        monkeypatch.setattr("klaude_code.tui.terminal.model_selector.select_model_modal", select)
         args = ["-m"] if picker == "model" else []
 
     result = CliRunner().invoke(cli_main.app, args, env={"OSC7577_TOKEN": _TOKEN})

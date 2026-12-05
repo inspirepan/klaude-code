@@ -128,7 +128,7 @@ def test_overlay_renders_on_the_grid_and_yields_rows_to_the_prompt() -> None:
         assert L0_CONTENT_PAD + "Navigation & Modes" in lines
         assert L0_CONTENT_PAD + "Prefixes & Commands" in lines
         key_rows = [line for line in lines if "│" in line]
-        assert len(key_rows) == 16
+        assert len(key_rows) == 17
         assert all(line.startswith(L0_CONTENT_PAD) for line in key_rows)
         assert len({line.index("│") for line in key_rows}) == 1
         assert key_rows[0].index("│") % 2 == 0

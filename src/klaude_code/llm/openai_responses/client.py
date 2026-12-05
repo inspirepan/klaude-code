@@ -100,7 +100,9 @@ def build_payload(
         # Our verbosity literal ("max") is wider than the SDK's TypedDict declaration.
         payload["text"] = {"verbosity": cast(Literal["low", "medium", "high"], param.verbosity)}
 
-    if param.fast_mode:
+    if param.service_tier:
+        cast(dict[str, Any], payload)["service_tier"] = param.service_tier
+    elif param.fast_mode:
         payload["service_tier"] = "priority"  # type: ignore[typeddict-item]
 
     return payload

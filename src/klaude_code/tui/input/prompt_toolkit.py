@@ -95,8 +95,9 @@ from klaude_code.tui.input.resize_watcher import ResizeWatcher
 from klaude_code.tui.input.shortcut_overlay import ShortcutHelpOverlay
 from klaude_code.tui.layout import L0_CONTENT_INDENT, L0_CONTENT_PAD
 from klaude_code.tui.task_browser import TaskBrowser
+from klaude_code.tui.terminal.model_selector import ModelSelectionResult, ModelSelectOverlay
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
-from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay, build_model_select_items
+from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay
 from klaude_code.tui.workspace import active_work_dir
 
 # Style class tokens used by the REPL prompt. The concrete colors live in
@@ -309,11 +310,13 @@ class PromptToolkitInput(InputProviderABC):
         on_prompt_start: Callable[[], None] | None = None,
         on_prompt_end: Callable[[], None] | None = None,
         on_user_activity: Callable[[], None] | None = None,
-        on_change_model: Callable[[str], Awaitable[None]] | None = None,
+        on_change_model: Callable[[str, bool], Awaitable[None]] | None = None,
+        on_cycle_effort: Callable[[], Awaitable[None]] | None = None,
         get_current_model_config_name: Callable[[], str | None] | None = None,
         get_active_model_name: Callable[[], str | None] | None = None,
         get_current_model_provider_name: Callable[[], str | None] | None = None,
         get_current_model_effort: Callable[[], str | None] | None = None,
+        get_current_model_speed: Callable[[], str | None] | None = None,
         command_info_provider: Callable[[], list[CommandInfo]] | None = None,
         dequeue_pending_messages: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
         request_interrupt: Callable[[], None] | None = None,
@@ -335,12 +338,14 @@ class PromptToolkitInput(InputProviderABC):
         self._on_prompt_end = on_prompt_end
         self._on_user_activity = on_user_activity
         self._on_change_model = on_change_model
+        self._on_cycle_effort = on_cycle_effort
         self._get_model_catalog = get_model_catalog
         self._model_catalog_task: asyncio.Task[None] | None = None
         self._get_current_model_config_name = get_current_model_config_name
         self._get_active_model_name = get_active_model_name
         self._get_current_model_provider_name = get_current_model_provider_name
         self._get_current_model_effort = get_current_model_effort
+        self._get_current_model_speed = get_current_model_speed
         self._command_info_provider = command_info_provider
         self._dequeue_pending_messages = dequeue_pending_messages
         self._request_interrupt = request_interrupt
@@ -758,7 +763,7 @@ class PromptToolkitInput(InputProviderABC):
         history_path.parent.mkdir(parents=True, exist_ok=True)
         history_path.touch(exist_ok=True)
 
-        self._model_picker: SelectOverlay[str] | None = None
+        self._model_picker: ModelSelectOverlay | None = None
         self._task_picker: TaskBrowser | None = None
         self._history_picker: SelectOverlay[str] | None = None
         self._inline_picker: SelectOverlay[Any] | None = None
@@ -771,6 +776,7 @@ class PromptToolkitInput(InputProviderABC):
             capture_clipboard_tag=capture_clipboard_tag,
             input_enabled=input_enabled,
             open_model_picker=self._open_model_picker,
+            cycle_effort=self._request_cycle_effort if self._on_cycle_effort is not None else None,
             open_external_editor=self._request_external_editor,
             open_history_picker=self._open_history_picker,
             open_shortcut_help=self._open_shortcut_help,
@@ -900,6 +906,11 @@ class PromptToolkitInput(InputProviderABC):
         if self._get_current_model_effort is not None:
             with contextlib.suppress(Exception):
                 effort = self._get_current_model_effort()
+        speed: str | None = None
+        get_speed = getattr(self, "_get_current_model_speed", None)
+        if get_speed is not None:
+            with contextlib.suppress(Exception):
+                speed = get_speed()
 
         parts = [dir_name]
         # Show the workspace dir in brackets when it differs from the repo name
@@ -921,6 +932,8 @@ class PromptToolkitInput(InputProviderABC):
         fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_name)])
         if effort and format_model_with_effort(model_name, effort) != model_name:
             fragments.append((CLASS_PROMPT_CONTEXT, f" {effort}"))
+        if speed and speed not in model_name.split(":")[1:]:
+            fragments.extend([(CLASS_META, " "), ("class:accent.yellow", speed)])
         if provider_name:
             fragments.append((CLASS_PROMPT_CONTEXT, f" via {provider_name}"))
         return fragments
@@ -978,11 +991,10 @@ class PromptToolkitInput(InputProviderABC):
         return FormattedText([(INPUT_PROMPT_BASH_STYLE, "(bash mode)")])
 
     def _setup_overlays(self) -> None:
-        self._model_picker = SelectOverlay[str](
+        self._model_picker = ModelSelectOverlay(
             pointer="→",
-            use_search_filter=True,
-            search_placeholder="type to search",
-            list_height=20,
+            list_height=16,
+            allow_save_default=True,
             on_select=self._handle_model_selected,
             get_reserved_rows=self._get_picker_reserved_rows,
         )
@@ -1012,7 +1024,7 @@ class PromptToolkitInput(InputProviderABC):
                 [existing_kb, *(overlay.key_bindings for overlay in self._overlays() if overlay is not None)]
             )
 
-    def _overlays(self) -> tuple[SelectOverlay[Any] | ShortcutHelpOverlay | None, ...]:
+    def _overlays(self) -> tuple[SelectOverlay[Any] | ModelSelectOverlay | ShortcutHelpOverlay | None, ...]:
         return (
             self._model_picker,
             self._task_picker,
@@ -1823,6 +1835,16 @@ class PromptToolkitInput(InputProviderABC):
             return
         self._model_catalog_task = self._session.app.create_background_task(self._load_model_picker())
 
+    def _request_cycle_effort(self) -> None:
+        if self._on_cycle_effort is None or not self._can_show_overlay() or self._is_picker_open():
+            return
+        callback = self._on_cycle_effort
+
+        async def _run() -> None:
+            await callback()
+
+        self._session.app.create_background_task(_run())
+
     async def _load_model_picker(self) -> None:
         try:
             if self._get_model_catalog is None:
@@ -1830,29 +1852,69 @@ class PromptToolkitInput(InputProviderABC):
             catalog = await self._get_model_catalog()
             if catalog is None or not self._can_open_model_picker():
                 return
-            items = build_model_select_items(catalog.models)
-            if not items or self._model_picker is None:
+            if not catalog.models or self._model_picker is None:
                 return
-            initial = None
+            initial_raw: str | None = None
             if self._get_current_model_config_name is not None:
                 with contextlib.suppress(Exception):
-                    initial = self._get_current_model_config_name()
-            self._model_picker.set_content(message="Select a model:", items=items, initial_value=initial)
+                    initial_raw = self._get_current_model_config_name()
+            initial_effort: str | None = None
+            if self._get_current_model_effort is not None:
+                with contextlib.suppress(Exception):
+                    initial_effort = self._get_current_model_effort()
+            initial_speed: str | None = None
+            get_speed = getattr(self, "_get_current_model_speed", None)
+            if get_speed is not None:
+                with contextlib.suppress(Exception):
+                    initial_speed = get_speed()
+
+            initial_selector = initial_raw
+            available_by_selector = {m.selector: m for m in catalog.models}
+            if initial_raw and initial_raw not in available_by_selector:
+                # Strip modifier tokens (e.g. model:high:fast@provider -> model@provider)
+                # purely from catalog metadata without touching local config files.
+                base_part, sep, provider_part = initial_raw.rpartition("@")
+                if not sep:
+                    base_part, provider_part = initial_raw, ""
+                tokens = base_part.split(":")
+                matched_entry = None
+                for cut in range(len(tokens) - 1, 0, -1):
+                    candidate_base = ":".join(tokens[:cut])
+                    candidate_selector = f"{candidate_base}@{provider_part}" if provider_part else candidate_base
+                    if candidate_selector in available_by_selector:
+                        matched_entry = available_by_selector[candidate_selector]
+                        break
+                    if not provider_part:
+                        matches = [m for m in catalog.models if m.model_name == candidate_base]
+                        if len(matches) == 1:
+                            matched_entry = matches[0]
+                            break
+                if matched_entry is not None:
+                    initial_selector = matched_entry.selector
+                    mods = tokens[len(matched_entry.model_name.split(":")) :]
+                    for mod in mods:
+                        if initial_effort is None and mod in matched_entry.supported_efforts:
+                            initial_effort = mod
+                        elif initial_speed is None and mod in matched_entry.supported_speeds:
+                            initial_speed = mod
+
+            self._model_picker.set_content(
+                models=catalog.models,
+                message="Switch Model",
+                initial_selector=initial_selector,
+                initial_effort=initial_effort,
+                initial_speed=initial_speed,
+                allow_save_default=True,
+            )
             if not self._model_picker.open():
                 self.show_toast("Terminal too small for picker")
         finally:
             self._model_catalog_task = None
 
-    async def _handle_model_selected(self, model_name: str) -> None:
-        current = None
-        if self._get_current_model_config_name is not None:
-            with contextlib.suppress(Exception):
-                current = self._get_current_model_config_name()
-        if current is not None and model_name == current:
-            return
+    async def _handle_model_selected(self, result: ModelSelectionResult) -> None:
         if self._on_change_model is None:
             return
-        await self._on_change_model(model_name)
+        await self._on_change_model(result.selector, result.save_as_default)
 
     # -------------------------------------------------------------------------
     # InputProviderABC implementation

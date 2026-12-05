@@ -172,6 +172,9 @@ def test_model_picker_rejects_model_disabled_before_submission(target: str, isol
                     "model_id": "upstream",
                     "model_alias": ["alias"],
                     "params": [],
+                    "supported_efforts": [],
+                    "default_effort": None,
+                    "supported_speeds": [],
                 }
                 if target not in {"main", "same-main"}:
                     assert payload.options[0].id == "__default__"

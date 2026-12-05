@@ -116,7 +116,16 @@ class LocalRuntimeClient(DisplayABC):
         else:
             updates: dict[str, Any] = {"unattended": self._unattended}
             if self._model is not None:
-                updates.update({"model_config_name": self._model, "model_from_role": False})
+                # Clear prior session effort/thinking so explicit `--resume -m` wins.
+                updates.update(
+                    {
+                        "model_config_name": self._model,
+                        "model_from_role": False,
+                        "model_thinking": None,
+                        "model_effort": None,
+                        "model_effort_recorded": False,
+                    }
+                )
             await asyncio.to_thread(
                 get_store_for_path(self._work_dir).update_meta,
                 self.session_id,
@@ -282,9 +291,12 @@ class LocalRuntimeClient(DisplayABC):
         info.model_config_name = session.model_config_name
         info.active_model_name = llm.model_id
         if isinstance(agent.profile.llm_client, FallbackLLMClient):
-            info.active_model_name = agent.profile.llm_client.active_candidate.selector.split("@", 1)[0]
+            active = agent.profile.llm_client.active_candidate
+            info.active_model_name = active.base_model_name or active.selector.split("@", 1)[0]
         info.provider_name = llm.provider_name
         info.effort = llm.effective_effort
+        info.supported_efforts = tuple(llm.supported_efforts)
+        info.speed = llm.effective_speed
         info.work_dir = str(session.work_dir)
         info.title = session.title
         info.steering = tuple(item.text for item in agent.steering_snapshot())

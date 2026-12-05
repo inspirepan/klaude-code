@@ -65,6 +65,7 @@ def create_key_bindings(
     *,
     input_enabled: Filter | None = None,
     open_model_picker: Callable[[], None] | None = None,
+    cycle_effort: Callable[[], None] | None = None,
     open_external_editor: Callable[[], None] | None = None,
     open_history_picker: Callable[[], None] | None = None,
     open_shortcut_help: Callable[[], None] | None = None,
@@ -844,6 +845,14 @@ def create_key_bindings(
         if open_model_picker is not None:
             with contextlib.suppress(Exception):
                 open_model_picker()
+
+    if cycle_effort is not None:
+
+        @kb.add("s-tab", filter=enabled & ~has_completions & ~is_searching, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            del event
+            with contextlib.suppress(Exception):
+                cycle_effort()
 
     @kb.add("c-o", filter=enabled, eager=True)
     def _(event: KeyPressEvent) -> None:

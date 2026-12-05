@@ -1690,14 +1690,29 @@ def _build_model_picker_input(get_catalog: Callable[[], Awaitable[ModelCatalog |
     return prompt_input
 
 
-@pytest.mark.parametrize("selector", ["test-model:xhigh@test-provider", "test-model", None])
-def test_model_picker_prefill_keeps_the_configured_selector(selector: str | None) -> None:
+@pytest.mark.parametrize(
+    ("selector", "expected_base", "expected_effort"),
+    [
+        ("test-model:xhigh@test-provider", "test-model@test-provider", "xhigh"),
+        ("test-model", "test-model", None),
+        (None, None, None),
+    ],
+)
+def test_model_picker_prefill_keeps_the_configured_selector(
+    selector: str | None,
+    expected_base: str | None,
+    expected_effort: str | None,
+) -> None:
     async def _run() -> None:
         async def get_catalog() -> ModelCatalog:
             return ModelCatalog(
                 models=[
                     ModelCatalogEntry(
-                        selector="test-model@test-provider", model_name="test-model", provider="test-provider"
+                        selector="test-model@test-provider",
+                        model_name="test-model",
+                        provider="test-provider",
+                        supported_efforts=["low", "medium", "high", "xhigh"],
+                        default_effort="medium",
                     )
                 ],
                 revision=1,
@@ -1711,8 +1726,9 @@ def test_model_picker_prefill_keeps_the_configured_selector(selector: str | None
         await prompt_input._model_catalog_task
 
         content = prompt_input._model_picker.set_content.call_args.kwargs
-        assert content["items"]
-        assert content["initial_value"] == selector
+        assert content["models"]
+        assert content["initial_selector"] == expected_base
+        assert content["initial_effort"] == expected_effort
         prompt_input._model_picker.open.assert_called_once()
 
     asyncio.run(_run())
@@ -1744,12 +1760,8 @@ def test_model_picker_fetches_fresh_catalog_groups(monkeypatch: pytest.MonkeyPat
         for index in (1, 2):
             prompt_input._open_model_picker()
             await prompt_input._model_catalog_task
-            items = picker.set_content.call_args.kwargs["items"]
-            assert [item.value for item in items if item.selectable] == [f"model-{index}@remote", "other@catalog"]
-            headers = ["".join(text for _, text in item.title) for item in items if not item.selectable]
-            assert len(headers) == 2
-            assert headers[0].startswith("remote (1)")
-            assert headers[1].startswith("catalog (1)")
+            models = picker.set_content.call_args.kwargs["models"]
+            assert [m.selector for m in models] == [f"model-{index}@remote", "other@catalog"]
             prompt_input._open_model_picker()
             assert requests == index
             picker.is_open = False
@@ -2875,7 +2887,6 @@ def test_picker_keeps_choice_visible_with_large_queue(monkeypatch: pytest.Monkey
     from prompt_toolkit.output import DummyOutput
 
     import klaude_code.tui.input.prompt_toolkit as module
-    from klaude_code.tui.terminal.selector import SelectItem
 
     output = DummyOutput()
     monkeypatch.setattr(output, "get_size", lambda: Size(rows=rows, columns=80))
@@ -2889,7 +2900,8 @@ def test_picker_keeps_choice_visible_with_large_queue(monkeypatch: pytest.Monkey
     picker = prompt._model_picker
     assert picker is not None
     picker.set_content(
-        message="Select a model:", items=[SelectItem(title=[("", "model one")], value="one", search_text="one")]
+        message="Select a model:",
+        models=[ModelCatalogEntry(selector="one@p", model_name="model one", provider="p", model_id="one")],
     )
     if picker._search_buffer is not None:
         monkeypatch.setattr(picker._search_buffer, "load_history_if_not_yet_loaded", lambda: None)

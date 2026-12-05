@@ -603,6 +603,7 @@ def _is_control_operation(operation: op.Operation) -> bool:
         | op.StopSubAgentsOperation
         | op.StopAllTasksOperation
         | op.UserInteractionRespondOperation
+        | op.ChangeEffortOperation
         | op.CloseSessionOperation,
     )
 

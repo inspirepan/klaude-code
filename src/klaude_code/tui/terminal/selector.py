@@ -109,6 +109,7 @@ def build_model_select_items(
     models: list[Any],
     *,
     highlighted_selectors: set[str] | None = None,
+    current_selector: str | None = None,
 ) -> list[SelectItem[str]]:
     """Build SelectItem list from local config or model catalog entries.
 
@@ -183,6 +184,9 @@ def build_model_select_items(
             if meta_str:
                 title.append(("class:msg", " · "))
                 title.append(("class:meta", meta_str))
+
+            if current_selector and m.selector == current_selector:
+                title.append(("class:meta", "  (current)"))
 
             title.append(("class:meta", "\n"))
 

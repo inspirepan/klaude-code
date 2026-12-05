@@ -555,6 +555,10 @@ def apply_config_defaults(param: "LLMCallParameter", config: "LLMConfigParameter
         param.provider_routing = config.provider_routing
     if not param.fast_mode:
         param.fast_mode = config.fast_mode
+    if param.service_tier is None:
+        param.service_tier = config.service_tier
+    if param.speed is None:
+        param.speed = config.speed
     if param.cache_retention is None:
         param.cache_retention = config.cache_retention
     if param.supports_vision:

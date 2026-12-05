@@ -29,7 +29,16 @@ from klaude_code.session.session import Session
 # Not model knobs: the wire payload, the routing identity, and `disabled`
 # (a config-availability flag that says nothing about the request). `input` in
 # particular is the whole conversation, which the ledger already holds.
-_NON_OPTION_FIELDS: set[str] = {"input", "system", "tools", "session_id", "prompt_cache_key", "disabled"}
+_NON_OPTION_FIELDS: set[str] = {
+    "input",
+    "system",
+    "tools",
+    "session_id",
+    "prompt_cache_key",
+    "disabled",
+    "supported_efforts",
+    "speeds",
+}
 
 
 def safe_call_options(param: llm_param.LLMCallParameter) -> dict[str, Any]:

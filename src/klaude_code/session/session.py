@@ -505,6 +505,21 @@ class Session(BaseModel):
         self._store.update_meta(self.id, {"title": normalized})
         return True
 
+    def persist_model_state(self) -> None:
+        """Persist current model, effort, and thinking settings to session metadata."""
+        updates: dict[str, Any] = {
+            "model_name": self.model_name,
+            "model_config_name": self.model_config_name,
+            "model_from_role": self.model_from_role,
+            "model_thinking": self.model_thinking.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
+            if self.model_thinking
+            else None,
+            "model_effort": self.model_effort,
+            "model_effort_recorded": True,
+        }
+        if not self._store.update_meta(self.id, updates):
+            self.ensure_meta_exists()
+
     def ensure_meta_exists(self) -> None:
         meta = build_meta_snapshot(
             session_id=self.id,

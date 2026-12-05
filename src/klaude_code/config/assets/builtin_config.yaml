@@ -17,16 +17,7 @@ provider_list:
     max_tokens: 128000
     context_limit: 1000000
     effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
-
-  - model_name: fable:xhigh
-    model_alias: [ claude-fable-5-1:xhigh ]
-    model_id: claude-fable-5-1
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: xhigh
+    supported_efforts: [ low, medium, high, xhigh ]
     thinking:
       type: adaptive
     cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
@@ -36,15 +27,7 @@ provider_list:
     model_id: claude-sonnet-5-5
     context_limit: 1000000
     effort: medium
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
-
-  - model_name: sonnet:low
-    model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
-    model_id: claude-sonnet-5-5
-    context_limit: 1000000
-    effort: low
+    supported_efforts: [ low, medium, high ]
     thinking:
       type: adaptive
     cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
@@ -55,16 +38,7 @@ provider_list:
     max_tokens: 128000
     context_limit: 1000000
     effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - model_name: opus:max
-    model_alias: [ opus-5-5:max, opus55:max, claude-opus-5-5:max, opus-5-5:xhigh, opus55:xhigh, claude-opus-5-5:xhigh, opus:xhigh ]
-    model_id: claude-opus-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: max
+    supported_efforts: [ low, medium, high, max ]
     thinking:
       type: adaptive
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
@@ -74,6 +48,7 @@ provider_list:
     model_id: claude-opus-4-6
     context_limit: 1000000
     effort: high
+    supported_efforts: [ low, medium, high, max ]
     thinking:
       type: adaptive
     cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 }
@@ -102,14 +77,10 @@ provider_list:
     max_tokens: 128000
     context_limit: 1000000
     effort: high
+    supported_efforts: [ low, medium, high, xhigh ]
     thinking:
       type: adaptive
     cost: { input: 8, output: 40, cache_read: 0.2, cache_write: 10 }
-
-  - &fable_xhigh
-    <<: *fable
-    model_name: fable:xhigh
-    effort: xhigh
 
   - &sonnet
     model_name: sonnet
@@ -117,52 +88,26 @@ provider_list:
     model_id: claude-sonnet-5-5
     context_limit: 1000000
     effort: medium
+    supported_efforts: [ low, medium, high ]
     thinking:
       type: adaptive
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - &sonnet_low
-    model_name: sonnet:low
-    model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
-    model_id: claude-sonnet-5-5
-    context_limit: 1000000
-    effort: low
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
-
-  - &opus
+  - &opus_base
     model_name: opus
     model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
     model_id: claude-opus-5-5
     max_tokens: 128000
     context_limit: 1000000
     effort: high
+    supported_efforts: [ low, medium, high, max ]
     thinking:
       type: adaptive
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - &opus_max
-    model_name: opus:max
-    model_alias: [ opus-5-5:max, opus55:max, claude-opus-5-5:max, opus-5-5:xhigh, opus55:xhigh, claude-opus-5-5:xhigh, opus:xhigh ]
-    model_id: claude-opus-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: max
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - model_name: opus:fast
-    model_alias: [ opus-5-5:fast, opus55:fast, claude-opus-5-5:fast ]
-    model_id: claude-opus-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: high
-    fast_mode: true
-    thinking:
-      type: adaptive
-    cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
+    speeds:
+      fast:
+        fast_mode: true
+        cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
 
   - &haiku
     model_name: haiku
@@ -174,6 +119,7 @@ provider_list:
     thinking:
       type: adaptive
     cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
+
 # ######################################## aws-bedrock ########################################
 - provider_name: aws-bedrock
   protocol: bedrock
@@ -185,56 +131,15 @@ provider_list:
   - <<: *fable
     model_id: global.anthropic.claude-fable-5-2
 
-  - <<: *fable_xhigh
-    model_id: global.anthropic.claude-fable-5-2
-
-  - model_name: sonnet
-    model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
+  - <<: *sonnet
     model_id: global.anthropic.claude-sonnet-5-5
-    context_limit: 1000000
-    effort: medium
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - model_name: sonnet:low
-    model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
-    model_id: global.anthropic.claude-sonnet-5-5
-    context_limit: 1000000
-    effort: low
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
-
-  - model_name: opus
-    model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
+  - <<: *opus_base
     model_id: global.anthropic.claude-opus-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
+    speeds: {}
 
-  - model_name: opus:max
-    model_alias: [ opus-5-5:max, opus55:max, claude-opus-5-5:max, opus-5-5:xhigh, opus55:xhigh, claude-opus-5-5:xhigh, opus:xhigh ]
-    model_id: global.anthropic.claude-opus-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: max
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - model_name: haiku
-    model_alias: [ claude-haiku-5-5 ]
+  - <<: *haiku
     model_id: global.anthropic.claude-haiku-5-5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: low
-    thinking:
-      type: adaptive
-    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
 # ######################################## openai ########################################
 - provider_name: openai
@@ -245,109 +150,60 @@ provider_list:
   # Use short-context pricing and compact before 272K input tokens.
   - &gpt62astra
     model_name: gpt-6.2-astra
-    model_alias: [ gpt-6, astra, gpt-6.2-astra:medium, gpt-6:medium, astra:medium ]
+    model_alias: [ gpt-6, astra ]
     model_id: gpt-6.2-astra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
+    supported_efforts: [ low, medium, high, xhigh, max ]
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
     cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 }
-
-  - &gpt62astra_fast
-    <<: *gpt62astra
-    model_name: gpt-6.2-astra:fast
-    model_alias: [ gpt-6:fast, astra:fast ]
-    fast_mode: true
-    cost: { input: 16, output: 80, cache_read: 0.8, cache_write: 20 }
-
-  - &gpt62astra_high
-    <<: *gpt62astra
-    model_name: gpt-6.2-astra:high
-    model_alias: [ gpt-6:high, astra:high ]
-    thinking: { reasoning_effort: high, reasoning_summary: concise }
-
-  - &gpt62astra_xhigh
-    <<: *gpt62astra
-    model_name: gpt-6.2-astra:xhigh
-    model_alias: [ gpt-6:xhigh, astra:xhigh ]
-    thinking: { reasoning_effort: xhigh, reasoning_summary: concise }
-
-  - &gpt62astra_max
-    <<: *gpt62astra
-    model_name: gpt-6.2-astra:max
-    model_alias: [ gpt-6:max, astra:max ]
-    thinking: { reasoning_effort: max, reasoning_summary: concise }
+    speeds:
+      fast:
+        fast_mode: true
+        service_tier: priority
+        cost: { input: 16, output: 80, cache_read: 0.8, cache_write: 20 }
 
   - &gpt55
     model_name: gpt-5.5
-    model_alias: [ gpt-5.5:medium ]
     model_id: gpt-5.5
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
+    # GPT-5.5 tops out at xhigh.
+    supported_efforts: [ low, medium, high, xhigh ]
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
     cost: { input: 5, output: 30, cache_read: 0.5 }
-
-  - <<: *gpt55
-    model_name: gpt-5.5:fast
-    model_alias: []
-    fast_mode: true
-    cost: { input: 12.5, output: 75, cache_read: 1.25 }
-
-  - <<: *gpt55
-    model_name: gpt-5.5:high
-    model_alias: []
-    thinking: { reasoning_effort: high, reasoning_summary: concise }
-
-  - <<: *gpt55
-    model_name: gpt-5.5:xhigh
-    # GPT-5.5 tops out at xhigh.
-    model_alias: [ gpt-5.5:max ]
-    thinking: { reasoning_effort: xhigh, reasoning_summary: concise }
+    speeds:
+      fast:
+        fast_mode: true
+        service_tier: priority
+        cost: { input: 12.5, output: 75, cache_read: 1.25 }
 
   - &gpt62sol
     model_name: gpt-6.2-sol
-    model_alias: [ gpt-6.2-sol:medium ]
     model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
+    supported_efforts: [ low, medium, high, xhigh, max ]
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
     cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
+    speeds:
+      fast:
+        fast_mode: true
+        service_tier: priority
+        cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
-  - &gpt62sol_fast
-    <<: *gpt62sol
-    model_name: gpt-6.2-sol:fast
-    model_alias: []
-    fast_mode: true
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - &gpt62sol_high
-    <<: *gpt62sol
-    model_name: gpt-6.2-sol:high
-    model_alias: []
-    thinking: { reasoning_effort: high, reasoning_summary: concise }
-
-  - &gpt62sol_xhigh
-    <<: *gpt62sol
-    model_name: gpt-6.2-sol:xhigh
-    model_alias: []
-    thinking: { reasoning_effort: xhigh, reasoning_summary: concise }
-
-  - &gpt62sol_max
-    <<: *gpt62sol
-    model_name: gpt-6.2-sol:max
-    model_alias: []
-    thinking: { reasoning_effort: max, reasoning_summary: concise }
-
-  - &gpt62sol_pro_max
-    model_name: gpt-6.2-sol:pro:max
+  - &gpt62sol_pro
+    model_name: gpt-6.2-sol-pro
+    model_alias: [ gpt-6.2-sol:pro, gpt-6.2-sol:pro:max ]
     model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
@@ -360,40 +216,20 @@ provider_list:
 
   - &gpt61terra
     model_name: gpt-6.1-terra
-    model_alias: [ gpt-6.1-terra:medium ]
     model_id: gpt-6.1-terra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
+    supported_efforts: [ low, medium, high, xhigh, max ]
     thinking:
       reasoning_effort: medium
       reasoning_summary: concise
     cost: { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25 }
-
-  - &gpt61terra_fast
-    <<: *gpt61terra
-    model_name: gpt-6.1-terra:fast
-    model_alias: []
-    fast_mode: true
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
-
-  - &gpt61terra_high
-    <<: *gpt61terra
-    model_name: gpt-6.1-terra:high
-    model_alias: []
-    thinking: { reasoning_effort: high, reasoning_summary: concise }
-
-  - &gpt61terra_xhigh
-    <<: *gpt61terra
-    model_name: gpt-6.1-terra:xhigh
-    model_alias: []
-    thinking: { reasoning_effort: xhigh, reasoning_summary: concise }
-
-  - &gpt61terra_max
-    <<: *gpt61terra
-    model_name: gpt-6.1-terra:max
-    model_alias: []
-    thinking: { reasoning_effort: max, reasoning_summary: concise }
+    speeds:
+      fast:
+        fast_mode: true
+        service_tier: priority
+        cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - &gpt6luna
     model_name: gpt-6-luna
@@ -418,23 +254,10 @@ provider_list:
     model_id: gemini-4-carbon
     context_limit: 1048576
     max_tokens: 65536
+    supported_efforts: [ low, medium, high ]
     thinking:
       reasoning_effort: medium
     cost: { input: 4, output: 20, cache_read: 0.2 }
-
-  - &gemini4_carbon_low
-    <<: *gemini4_carbon
-    model_name: gemini-4-carbon:low
-    model_alias: [ carbon:low ]
-    thinking:
-      reasoning_effort: low
-
-  - &gemini4_carbon_high
-    <<: *gemini4_carbon
-    model_name: gemini-4-carbon:high
-    model_alias: [ carbon:high ]
-    thinking:
-      reasoning_effort: high
 
   - &gemini4_neon
     model_name: gemini-4-neon
@@ -442,30 +265,10 @@ provider_list:
     model_id: gemini-4-neon
     context_limit: 1048576
     max_tokens: 65536
+    supported_efforts: [ low, medium, high, xhigh ]
     thinking:
       reasoning_effort: medium
     cost: { input: 3, output: 15, cache_read: 0.15 }
-
-  - &gemini4_neon_low
-    <<: *gemini4_neon
-    model_name: gemini-4-neon:low
-    model_alias: [ neon:low ]
-    thinking:
-      reasoning_effort: low
-
-  - &gemini4_neon_high
-    <<: *gemini4_neon
-    model_name: gemini-4-neon:high
-    model_alias: [ neon:high ]
-    thinking:
-      reasoning_effort: high
-
-  - &gemini4_neon_xhigh
-    <<: *gemini4_neon
-    model_name: gemini-4-neon:xhigh
-    model_alias: [ neon:xhigh ]
-    thinking:
-      reasoning_effort: xhigh
 
   - &gemini4_hydrogen
     model_name: gemini-4-hydrogen
@@ -473,30 +276,10 @@ provider_list:
     model_id: gemini-4-hydrogen
     context_limit: 1048576
     max_tokens: 65536
+    supported_efforts: [ low, medium, high, xhigh ]
     thinking:
       reasoning_effort: medium
     cost: { input: 1.5, output: 7.5, cache_read: 0.075 }
-
-  - &gemini4_hydrogen_low
-    <<: *gemini4_hydrogen
-    model_name: gemini-4-hydrogen:low
-    model_alias: [ hydrogen:low ]
-    thinking:
-      reasoning_effort: low
-
-  - &gemini4_hydrogen_high
-    <<: *gemini4_hydrogen
-    model_name: gemini-4-hydrogen:high
-    model_alias: [ hydrogen:high ]
-    thinking:
-      reasoning_effort: high
-
-  - &gemini4_hydrogen_xhigh
-    <<: *gemini4_hydrogen
-    model_name: gemini-4-hydrogen:xhigh
-    model_alias: [ hydrogen:xhigh ]
-    thinking:
-      reasoning_effort: xhigh
 
   - &gemini_flash_lite
     model_name: gemini-flash-lite
@@ -519,9 +302,10 @@ provider_list:
     model_alias: [ dsf, v4-flash, v4-flash:no-thinking, deepseek-flash:no-thinking ]
     model_id: deepseek-flash
     context_limit: 1000000
+    supported_efforts: [ "off", high, max ]
     thinking:
       type: disabled
-    cost: &deepseek_flash_cost
+    cost:
       input: 1
       output: 4
       cache_read: 0.02
@@ -533,24 +317,6 @@ provider_list:
         output: 8
         cache_read: 0.04
 
-  - model_name: deepseek-flash:high
-    model_alias: [ dsfh, v4-flash:high ]
-    model_id: deepseek-flash
-    context_limit: 1000000
-    effort: high
-    thinking:
-      type: enabled
-    cost: *deepseek_flash_cost
-
-  - model_name: deepseek-flash:max
-    model_alias: [ dsfmax, v4-flash:max ]
-    model_id: deepseek-flash
-    context_limit: 1000000
-    effort: max
-    thinking:
-      type: enabled
-    cost: *deepseek_flash_cost
-
 # ######################################## moonshot-cn ########################################
 - provider_name: moonshot-cn
   protocol: anthropic
@@ -558,30 +324,18 @@ provider_list:
   base_url: https://api.moonshot.cn/anthropic
   model_list:
 
-  - &kimi_k31_pro_cn
-    model_name: kimi
+  - model_name: kimi
     model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
     model_id: kimi-k3.1-pro
     max_tokens: 131072
     context_limit: 1048576
     effort: max
+    supported_efforts: [ low, high, max ]
     cost: { input: 13, output: 68, cache_read: 1.3, cache_write: 13, currency: CNY }
-
-  - <<: *kimi_k31_pro_cn
-    model_name: kimi:low
-    model_alias: [ k3.1-pro:low, kimi-k3.1-pro:low ]
-    effort: low
-
-  - <<: *kimi_k31_pro_cn
-    model_name: kimi:high
-    model_alias: [ k3.1-pro:high, kimi-k3.1-pro:high ]
-    effort: high
-
-  - <<: *kimi_k31_pro_cn
-    model_name: kimi:fast
-    model_alias: [ k3.1-pro-highspeed, kimi-k3.1-pro-highspeed ]
-    model_id: kimi-k3.1-pro-highspeed
-    cost: { input: 26, output: 136, cache_read: 1.3, cache_write: 26, currency: CNY }
+    speeds:
+      fast:
+        model_id: kimi-k3.1-pro-highspeed
+        cost: { input: 26, output: 136, cache_read: 1.3, cache_write: 26, currency: CNY }
 
 # ######################################## moonshot-ai ########################################
 - provider_name: moonshot-ai
@@ -590,35 +344,19 @@ provider_list:
   base_url: https://api.moonshot.ai/v1
   model_list:
 
-  - &kimi_k31_pro
-    model_name: kimi
+  - model_name: kimi
     model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
     model_id: kimi-k3.1-pro
     max_tokens: 131072
     context_limit: 1048576
+    supported_efforts: [ low, high, max ]
     thinking:
       reasoning_effort: max
     cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2 }
-
-  - &kimi_k31_pro_low
-    <<: *kimi_k31_pro
-    model_name: kimi:low
-    model_alias: [ k3.1-pro:low, kimi-k3.1-pro:low ]
-    thinking:
-      reasoning_effort: low
-
-  - &kimi_k31_pro_high
-    <<: *kimi_k31_pro
-    model_name: kimi:high
-    model_alias: [ k3.1-pro:high, kimi-k3.1-pro:high ]
-    thinking:
-      reasoning_effort: high
-
-  - <<: *kimi_k31_pro
-    model_name: kimi:fast
-    model_alias: [ k3.1-pro-highspeed, kimi-k3.1-pro-highspeed ]
-    model_id: kimi-k3.1-pro-highspeed
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 4 }
+    speeds:
+      fast:
+        model_id: kimi-k3.1-pro-highspeed
+        cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 4 }
 
 # ######################################## opencode-go ########################################
 # Subscription quota is metered in USD at the published Go token rates.
@@ -633,29 +371,12 @@ provider_list:
     model_id: deepseek-v4.1-flash
     max_tokens: 384000
     context_limit: 1000000
+    supported_efforts: [ low, high, max ]
     thinking:
       reasoning_effort: low
     # Off-peak rates; weekday-only peak pricing is not supported by the schema.
     # Mon-Fri 01:00-04:00 and 06:00-10:00 UTC bill at 2x these rates.
-    cost: &opencode_go_flash_cost { input: 0.15, output: 0.6, cache_read: 0.003 }
-
-  - model_name: deepseek-flash:high
-    model_alias: [ dsfh, v4.1-flash:high, deepseek-v4.1-flash:high ]
-    model_id: deepseek-v4.1-flash
-    max_tokens: 384000
-    context_limit: 1000000
-    thinking:
-      reasoning_effort: high
-    cost: *opencode_go_flash_cost
-
-  - model_name: deepseek-flash:max
-    model_alias: [ dsfmax, v4.1-flash:max, deepseek-v4.1-flash:max ]
-    model_id: deepseek-v4.1-flash
-    max_tokens: 384000
-    context_limit: 1000000
-    thinking:
-      reasoning_effort: max
-    cost: *opencode_go_flash_cost
+    cost: { input: 0.15, output: 0.6, cache_read: 0.003 }
 
 # ######################################## chatgpt ########################################
 - provider_name: chatgpt
@@ -663,21 +384,9 @@ provider_list:
   model_list:
 
   - *gpt62astra
-  - *gpt62astra_fast
-  - *gpt62astra_high
-  - *gpt62astra_xhigh
-  - *gpt62astra_max
   - *gpt62sol
-  - *gpt62sol_fast
-  - *gpt62sol_high
-  - *gpt62sol_xhigh
-  - *gpt62sol_max
-  - *gpt62sol_pro_max
+  - *gpt62sol_pro
   - *gpt61terra
-  - *gpt61terra_fast
-  - *gpt61terra_high
-  - *gpt61terra_xhigh
-  - *gpt61terra_max
   - *gpt6luna
 
 # ######################################## openrouter ########################################
@@ -688,38 +397,22 @@ provider_list:
 
   - <<: *gpt62astra
     model_id: openai/gpt-6.2-astra
-
-  # Select the priority endpoint via OpenRouter routing.
-  - <<: *gpt62astra_fast
-    model_id: openai/gpt-6.2-astra
-    provider_routing: { only: [ openai/fast ] }
-
-  - <<: *gpt62astra_high
-    model_id: openai/gpt-6.2-astra
-
-  - <<: *gpt62astra_xhigh
-    model_id: openai/gpt-6.2-astra
-
-  - <<: *gpt62astra_max
-    model_id: openai/gpt-6.2-astra
+    speeds:
+      fast:
+        fast_mode: true
+        provider_routing: { only: [ openai/fast ] }
+        cost: { input: 16, output: 80, cache_read: 0.8, cache_write: 20 }
 
   - <<: *gpt62sol
     model_id: openai/gpt-6.2-sol
+    speeds:
+      fast:
+        fast_mode: true
+        provider_routing: { only: [ openai/fast ] }
+        cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
-  - <<: *gpt62sol_fast
-    model_id: openai/gpt-6.2-sol
-    provider_routing: { only: [ openai/fast ] }
-
-  - <<: *gpt62sol_high
-    model_id: openai/gpt-6.2-sol
-
-  - <<: *gpt62sol_xhigh
-    model_id: openai/gpt-6.2-sol
-
-  - <<: *gpt62sol_max
-    model_id: openai/gpt-6.2-sol
-
-  - model_name: gpt-6.2-sol:pro:max
+  - model_name: gpt-6.2-sol-pro
+    model_alias: [ gpt-6.2-sol:pro, gpt-6.2-sol:pro:max ]
     model_id: openai/gpt-6.2-sol-pro
     max_tokens: 128000
     context_limit: 400000
@@ -731,20 +424,12 @@ provider_list:
 
   - <<: *gpt61terra
     model_id: openai/gpt-6.1-terra
-    model_alias: [ gpt-6.1-terra:medium, openai/gpt-6.1-terra ]
-
-  - <<: *gpt61terra_fast
-    model_id: openai/gpt-6.1-terra
-    provider_routing: { only: [ openai/fast ] }
-
-  - <<: *gpt61terra_high
-    model_id: openai/gpt-6.1-terra
-
-  - <<: *gpt61terra_xhigh
-    model_id: openai/gpt-6.1-terra
-
-  - <<: *gpt61terra_max
-    model_id: openai/gpt-6.1-terra
+    model_alias: [ openai/gpt-6.1-terra ]
+    speeds:
+      fast:
+        fast_mode: true
+        provider_routing: { only: [ openai/fast ] }
+        cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
   - <<: *gpt6luna
     model_id: openai/gpt-6-luna
@@ -752,92 +437,25 @@ provider_list:
   - <<: *fable
     model_id: anthropic/claude-fable-5.2
 
-  - <<: *fable_xhigh
-    model_id: anthropic/claude-fable-5.2
-
-  - model_name: haiku
-    model_alias: [ claude-haiku-5-5 ]
+  - <<: *haiku
     model_id: anthropic/claude-haiku-5.5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: low
-    thinking:
-      type: adaptive
-    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
 
-  - model_name: sonnet
-    model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
+  - <<: *sonnet
     model_id: anthropic/claude-sonnet-5.5
-    context_limit: 1000000
-    effort: medium
     provider_routing:
       sort: throughput
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
 
-  - model_name: sonnet:low
-    model_alias: [ sonnet-5-5:low, sonnet55:low, claude-sonnet-5-5:low ]
-    model_id: anthropic/claude-sonnet-5.5
-    context_limit: 1000000
-    effort: low
-    provider_routing:
-      sort: throughput
-    thinking:
-      type: adaptive
-    cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 }
-
-  - model_name: opus
-    model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
+  - <<: *opus_base
     model_id: anthropic/claude-opus-5.5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: high
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
-
-  - model_name: opus:max
-    model_alias: [ opus-5-5:max, opus55:max, claude-opus-5-5:max, opus-5-5:xhigh, opus55:xhigh, claude-opus-5-5:xhigh, opus:xhigh ]
-    model_id: anthropic/claude-opus-5.5
-    max_tokens: 128000
-    context_limit: 1000000
-    effort: max
-    thinking:
-      type: adaptive
-    cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
+    speeds: {}
 
   - <<: *gemini4_carbon
-    model_id: google/gemini-4-carbon
-
-  - <<: *gemini4_carbon_low
-    model_id: google/gemini-4-carbon
-
-  - <<: *gemini4_carbon_high
     model_id: google/gemini-4-carbon
 
   - <<: *gemini4_neon
     model_id: google/gemini-4-neon
 
-  - <<: *gemini4_neon_low
-    model_id: google/gemini-4-neon
-
-  - <<: *gemini4_neon_high
-    model_id: google/gemini-4-neon
-
-  - <<: *gemini4_neon_xhigh
-    model_id: google/gemini-4-neon
-
   - <<: *gemini4_hydrogen
-    model_id: google/gemini-4-hydrogen
-
-  - <<: *gemini4_hydrogen_low
-    model_id: google/gemini-4-hydrogen
-
-  - <<: *gemini4_hydrogen_high
-    model_id: google/gemini-4-hydrogen
-
-  - <<: *gemini4_hydrogen_xhigh
     model_id: google/gemini-4-hydrogen
 
   - <<: *gemini_flash_lite
@@ -851,13 +469,7 @@ provider_list:
   model_list:
 
   - *gemini4_neon
-  - *gemini4_neon_low
-  - *gemini4_neon_high
-  - *gemini4_neon_xhigh
   - *gemini4_hydrogen
-  - *gemini4_hydrogen_low
-  - *gemini4_hydrogen_high
-  - *gemini4_hydrogen_xhigh
 
 # ######################################## web search ########################################
 # WebSearch tool provider chain. Providers are tried in list order; a provider

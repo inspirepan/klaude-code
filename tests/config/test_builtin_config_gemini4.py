@@ -63,41 +63,19 @@ def test_builtin_config_pruned_providers_and_models() -> None:
 
     assert by_provider["chatgpt"] == [
         "gpt-6.2-astra",
-        "gpt-6.2-astra:fast",
-        "gpt-6.2-astra:high",
-        "gpt-6.2-astra:xhigh",
-        "gpt-6.2-astra:max",
         "gpt-6.2-sol",
-        "gpt-6.2-sol:fast",
-        "gpt-6.2-sol:high",
-        "gpt-6.2-sol:xhigh",
-        "gpt-6.2-sol:max",
-        "gpt-6.2-sol:pro:max",
+        "gpt-6.2-sol-pro",
         "gpt-6.1-terra",
-        "gpt-6.1-terra:fast",
-        "gpt-6.1-terra:high",
-        "gpt-6.1-terra:xhigh",
-        "gpt-6.1-terra:max",
         "gpt-6-luna",
     ]
     assert by_provider["google"] == [
         "gemini-4-carbon",
-        "gemini-4-carbon:low",
-        "gemini-4-carbon:high",
         "gemini-4-neon",
-        "gemini-4-neon:low",
-        "gemini-4-neon:high",
-        "gemini-4-neon:xhigh",
         "gemini-4-hydrogen",
-        "gemini-4-hydrogen:low",
-        "gemini-4-hydrogen:high",
-        "gemini-4-hydrogen:xhigh",
         "gemini-flash-lite",
     ]
     assert by_provider["opencode-go"] == [
         "deepseek-flash",
-        "deepseek-flash:high",
-        "deepseek-flash:max",
     ]
     openrouter_models = set(by_provider["openrouter"])
     for removed in (

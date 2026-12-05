@@ -347,6 +347,9 @@ class OperationDispatcher:
     async def handle_change_thinking(self, operation: op.ChangeThinkingOperation) -> None:
         await self._config_handler.handle_change_thinking(operation)
 
+    async def handle_change_effort(self, operation: op.ChangeEffortOperation) -> None:
+        await self._config_handler.handle_change_effort(operation)
+
     async def handle_change_sub_agent_model(self, operation: op.ChangeSubAgentModelOperation) -> None:
         await self._config_handler.handle_change_sub_agent_model(operation)
 

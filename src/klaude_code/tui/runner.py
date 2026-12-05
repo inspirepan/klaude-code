@@ -21,6 +21,7 @@ from klaude_code.app.process_lifecycle import cancel_on_termination
 from klaude_code.config import load_config
 from klaude_code.log import DebugType, log, log_console, log_debug
 from klaude_code.protocol import events, op, user_interaction
+from klaude_code.protocol.llm_param import next_effort
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
 from klaude_code.session.session import Session
@@ -50,13 +51,13 @@ from klaude_code.tui.input.pt_theme import CLASS_TOOL_RESULT, configure_pt_theme
 from klaude_code.tui.terminal.color import is_light_terminal_background
 from klaude_code.tui.terminal.control import install_sigint_interrupt
 from klaude_code.tui.terminal.modal import collect_modal
+from klaude_code.tui.terminal.model_selector import ModelSelectionResult, select_model_modal
 from klaude_code.tui.terminal.program_resume import ProgramResumeReporter, ResumeToken
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
 from klaude_code.tui.terminal.selector import (
     DEFAULT_PICKER_STYLE,
     QuestionPrompt,
     SelectItem,
-    build_model_select_items,
     select_one,
     select_questions,
 )
@@ -262,38 +263,39 @@ async def _run_local_ui(
 
     def _pick_model_with_model_picker_style(
         payload: user_interaction.OperationSelectRequestPayload, closed: Event
-    ) -> str | None:
+    ) -> ModelSelectionResult | None:
         if not payload.options:
             return None
 
         entries = [option.model for option in payload.options if option.model is not None]
-        items = build_model_select_items(entries)
-
         special_opts = [opt for opt in payload.options if opt.model is None]
-        for opt in reversed(special_opts):
+        leading_items: list[SelectItem[str]] = []
+        for opt in special_opts:
             title: list[tuple[str, str]] = [("class:msg", opt.label)]
             if opt.description:
                 title.append(("class:meta", f"  {opt.description}"))
             title.append(("class:meta", "\n"))
-            items.insert(
-                0,
+            leading_items.append(
                 SelectItem(
                     title=title,
                     value=opt.id,
                     search_text=f"{opt.label} {opt.description}",
-                ),
+                )
             )
 
-        selected = select_one(
+        return select_model_modal(
+            models=entries,
             message=payload.question,
-            items=items,
             pointer="→",
-            use_search_filter=True,
+            initial_selector=payload.initial_value,
+            initial_effort=payload.initial_effort,
+            initial_speed=payload.initial_speed,
             initial_search_text=payload.initial_search_text,
+            leading_items=leading_items or None,
+            allow_save_default=payload.allow_save_default,
             style=DEFAULT_PICKER_STYLE(),
             closed=closed,
         )
-        return selected if isinstance(selected, str) else None
 
     def _pick_option_with_selector_style(
         payload: user_interaction.OperationSelectRequestPayload, closed: Event
@@ -312,11 +314,13 @@ async def _run_local_ui(
     def _submitted_single_choice_response(
         *,
         selected_option_id: str,
+        save_as_default: bool | None = None,
     ) -> user_interaction.UserInteractionResponse:
         return user_interaction.UserInteractionResponse(
             status="submitted",
             payload=user_interaction.OperationSelectResponsePayload(
                 selected_option_id=selected_option_id,
+                save_as_default=save_as_default,
             ),
         )
 
@@ -337,21 +341,24 @@ async def _run_local_ui(
 
             try:
                 if request_event.source == "operation_model":
-                    selected = await collect_modal(
+                    model_choice = await collect_modal(
                         lambda: _pick_model_with_model_picker_style(payload, closed), closed, return_to_prompt=True
                     )
+                    selected_id = model_choice.selector if model_choice is not None else None
+                    save_default = model_choice.save_as_default if model_choice is not None else None
                 else:
-                    selected = await collect_modal(
+                    selected_id = await collect_modal(
                         lambda: _pick_option_with_selector_style(payload, closed), closed, return_to_prompt=True
                     )
+                    save_default = None
             finally:
                 resume_repl()
                 if restore_progress_ui:
                     tui_display.show_progress_ui()
 
-            if selected is None:
+            if selected_id is None:
                 return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
-            return _submitted_single_choice_response(selected_option_id=selected)
+            return _submitted_single_choice_response(selected_option_id=selected_id, save_as_default=save_default)
 
         if not isinstance(payload, user_interaction.AskUserQuestionRequestPayload):
             return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
@@ -574,16 +581,57 @@ async def _run_local_ui(
         with contextlib.suppress(Exception):
             loop.call_soon_threadsafe(lambda: _spawn(_refresh_transcript()))
 
-    async def _change_model_from_prompt(model_name: str) -> None:
+    effort_cycle_lock = asyncio.Lock()
+    pending_effort_for_session: tuple[str, str | None] | None = None
+
+    async def _change_model_from_prompt(model_name: str, save_as_default: bool = False) -> None:
+        nonlocal pending_effort_for_session
+        pending_effort_for_session = None
         await client.submit_and_wait(
             op.ChangeModelOperation(
                 session_id=client.session_id,
                 model_name=model_name,
-                save_as_default=False,
+                save_as_default=save_as_default,
                 emit_welcome_event=True,
                 emit_switch_message=False,
             )
         )
+        if save_as_default and input_provider is not None:
+            input_provider.show_toast(f"Saved default: {model_name}")
+
+    async def _cycle_effort_from_prompt() -> None:
+        nonlocal pending_effort_for_session
+        info = client.session_info()
+        session_id = client.session_id
+        # Advance from optimistic pending effort when Shift+Tab is pressed rapidly
+        # before the previous ChangeEffortOperation finishes refreshing session_info.
+        base_effort = (
+            pending_effort_for_session[1]
+            if pending_effort_for_session is not None and pending_effort_for_session[0] == session_id
+            else info.effort
+        )
+        target = next_effort(info.supported_efforts, base_effort)
+        if target is None:
+            if input_provider is not None:
+                label = info.active_model_name or info.model_config_name or "Current model"
+                input_provider.show_toast(f"{label} does not support switching effort")
+            return
+        pending_effort_for_session = (session_id, target)
+        if input_provider is not None:
+            input_provider.show_toast(f"Effort: {target}")
+        async with effort_cycle_lock:
+            try:
+                await client.submit_and_wait(
+                    op.ChangeEffortOperation(
+                        session_id=session_id,
+                        effort=target,
+                        emit_welcome_event=False,
+                        emit_switch_message=False,
+                    )
+                )
+            finally:
+                if pending_effort_for_session == (session_id, target):
+                    pending_effort_for_session = None
 
     async def _get_model_catalog() -> ModelCatalog | None:
         try:
@@ -654,7 +702,9 @@ async def _run_local_ui(
         get_active_model_name=lambda: client.session_info().active_model_name,
         get_current_model_provider_name=lambda: client.session_info().provider_name,
         get_current_model_effort=lambda: client.session_info().effort,
+        get_current_model_speed=lambda: client.session_info().speed,
         on_change_model=_change_model_from_prompt,
+        on_cycle_effort=_cycle_effort_from_prompt,
         get_model_catalog=_get_model_catalog,
         command_info_provider=get_command_info_list,
         request_toggle_transcript=_request_toggle_transcript,

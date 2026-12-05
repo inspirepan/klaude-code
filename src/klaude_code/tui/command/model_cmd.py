@@ -13,7 +13,7 @@ class ModelCommand(CommandABC):
 
     @property
     def summary(self) -> str:
-        return "Change model (preserves fallback)"
+        return "Switch model & effort"
 
     @property
     def is_interactive(self) -> bool:

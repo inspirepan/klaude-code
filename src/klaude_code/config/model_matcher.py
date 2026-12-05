@@ -121,6 +121,32 @@ def match_model_from_config(preferred: str | None = None) -> ModelMatchResult:
                 filter_hint=None,
             )
 
+        # Direct selector resolution supports modifier suffixes (e.g. opus:max, gpt-6.2-sol:high:fast@openai).
+        if ":" in preferred:
+            try:
+                modifier_candidates = config.iter_model_config_candidates(preferred)
+            except ValueError:
+                modifier_candidates = []
+            if len(modifier_candidates) == 1:
+                return ModelMatchResult(
+                    matched_model=modifier_candidates[0].selector,
+                    filtered_models=models,
+                    filter_hint=None,
+                )
+            if len(modifier_candidates) > 1:
+                matched_base_selectors = {
+                    parsed[0]
+                    for cand in modifier_candidates
+                    if (parsed := config.parse_model_selector_modifiers(cand.selector)) is not None
+                }
+                filtered = [m for m in models if m.selector in matched_base_selectors]
+                if filtered:
+                    return ModelMatchResult(
+                        matched_model=None,
+                        filtered_models=filtered,
+                        filter_hint=filter_hint,
+                    )
+
         # Exact match on canonical base model name (e.g. sonnet) also wins over aliases.
         exact_base_matches = [m for m in models if preferred == m.model_name]
         if len(exact_base_matches) == 1:

@@ -30,7 +30,8 @@ _SECTIONS = (
         "Navigation & Modes",
         (
             ("tab", "toggle side question while busy"),
-            ("ctrl-l", "change model"),
+            ("shift-tab", "cycle reasoning effort"),
+            ("ctrl-l", "switch model & effort"),
             ("ctrl-o", "toggle transcript detail"),
             ("ctrl-t", "fold or expand diffs"),
             ("esc / esc×2", "interrupt / rewind"),

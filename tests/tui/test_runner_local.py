@@ -435,7 +435,6 @@ async def _settle() -> None:
 
 
 def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[Any] = []
     catalog_model = ModelCatalogEntry(
         selector="catalog-model@catalog-provider",
         model_name="catalog-model",
@@ -445,11 +444,23 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
         params=["effort high"],
     )
 
-    def select_one(*, items: list[Any], **kwargs: Any) -> str:
-        captured.extend(items)
-        return catalog_model.selector
+    captured_models: list[Any] = []
+    captured_leading: list[Any] = []
 
-    monkeypatch.setattr(runner_module, "select_one", select_one)
+    def fake_select_model_modal(
+        *,
+        models: list[Any],
+        leading_items: list[Any] | None = None,
+        **_kwargs: Any,
+    ) -> Any:
+        from klaude_code.tui.terminal.model_selector import ModelSelectionResult
+
+        captured_models.extend(models)
+        if leading_items:
+            captured_leading.extend(leading_items)
+        return ModelSelectionResult(selector=catalog_model.selector, save_as_default=False)
+
+    monkeypatch.setattr(runner_module, "select_model_modal", fake_select_model_modal)
 
     async def script(client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
         client._interaction_queue.put_nowait(
@@ -479,15 +490,12 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
 
     # The harness supplies only a local theme, with no local model configuration.
     client = run_scenario(monkeypatch, script)
-    assert [item.value for item in captured] == ["__default__", None, catalog_model.selector]
-    assert captured[1].selectable is False
-    title = "".join(text for _style, text in captured[2].title)
-    assert "upstream-model" in title
-    assert "effort high" in title
-    assert "catalog-alias" in captured[2].search_text
+    assert [item.value for item in captured_leading] == ["__default__"]
+    assert captured_models == [catalog_model]
     response = client.ops_of(op.UserInteractionRespondOperation)[0].response
     assert isinstance(response.payload, user_interaction.OperationSelectResponsePayload)
     assert response.payload.selected_option_id == catalog_model.selector
+    assert response.payload.save_as_default is False
 
 
 @pytest.mark.parametrize("result", ["models", "empty", "error"])

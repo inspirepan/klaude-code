@@ -134,6 +134,11 @@ def _build_model_rows(
     def _resolve_selector(value: str, *, available_only: bool) -> str | None:
         if not value:
             return None
+        parsed = config.parse_model_selector_modifiers(value, prefer_available=available_only)
+        if parsed is not None:
+            if available_only and config.resolve_model_location_prefer_available(value) is None:
+                return None
+            return parsed[0]
         try:
             resolved = (
                 config.resolve_model_location_prefer_available(value)

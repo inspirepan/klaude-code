@@ -11,4 +11,7 @@ def build_model_catalog_entry(entry: ModelEntry) -> ModelCatalogEntry:
         model_id=entry.model_id,
         model_alias=entry.model_alias,
         params=format_model_params(entry),
+        supported_efforts=list(entry.supported_efforts),
+        default_effort=entry.effective_effort,
+        supported_speeds=list(entry.speeds.keys()),
     )

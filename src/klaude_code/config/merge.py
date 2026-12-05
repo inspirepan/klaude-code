@@ -19,8 +19,6 @@ from klaude_code.log import log
 if TYPE_CHECKING:
     from klaude_code.config.config import UserConfig
 
-_LEGACY_BUILTIN_MODEL_NAMES = {"opus:xhigh": "opus:max"}
-
 
 def _merge_model(builtin: ModelConfig, user: ModelConfig) -> ModelConfig:
     """Merge user model config with builtin model config.
@@ -28,11 +26,17 @@ def _merge_model(builtin: ModelConfig, user: ModelConfig) -> ModelConfig:
     Strategy: user values take precedence if explicitly set (not unset).
     This allows users to override specific fields (e.g., disabled=true/false)
     without losing other builtin settings (e.g., model_id, max_tokens).
+    ``speeds`` maps are merged per speed name so adding a new speed tier
+    (e.g. ``ultra``) keeps existing builtin speeds (e.g. ``fast``).
     """
     merged_data = builtin.model_dump()
     user_data = user.model_dump(exclude_unset=True, exclude={"model_name"})
     for key, value in user_data.items():
-        if value is not None:
+        if value is None:
+            continue
+        if key == "speeds" and isinstance(value, dict) and isinstance(merged_data.get("speeds"), dict):
+            merged_data["speeds"] = {**merged_data["speeds"], **value}
+        else:
             merged_data[key] = value
     return ModelConfig.model_validate(merged_data)
 
@@ -49,10 +53,9 @@ def _merge_provider(builtin: ProviderConfig, user: UserProviderConfig) -> Provid
     for m in builtin.model_list:
         merged_models[m.model_name] = m
     for m in user.model_list:
-        model_name = _LEGACY_BUILTIN_MODEL_NAMES.get(m.model_name, m.model_name)
-        if model_name in merged_models:
+        if m.model_name in merged_models:
             # Merge with builtin model
-            merged_models[model_name] = _merge_model(merged_models[model_name], m)
+            merged_models[m.model_name] = _merge_model(merged_models[m.model_name], m)
         elif not m.model_id:
             log(
                 (

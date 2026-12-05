@@ -66,7 +66,9 @@ def build_payload(param: llm_param.LLMCallParameter) -> ResponseCreateParamsBase
     verbosity = "high" if param.verbosity == "max" else (param.verbosity or "low")
     payload["text"] = {"verbosity": verbosity}  # type: ignore[typeddict-item]
 
-    if param.fast_mode:
+    if param.service_tier:
+        cast(dict[str, Any], payload)["service_tier"] = param.service_tier
+    elif param.fast_mode:
         payload["service_tier"] = "priority"
 
     if tools:

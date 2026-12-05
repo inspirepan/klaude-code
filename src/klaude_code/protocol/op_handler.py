@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from klaude_code.protocol.op import (
         AskSideQuestionOperation,
         ChangeCompactModelOperation,
+        ChangeEffortOperation,
         ChangeModelOperation,
         ChangeSubAgentModelOperation,
         ChangeThinkingOperation,
@@ -85,6 +86,10 @@ class OperationHandler(Protocol):
 
     async def handle_change_thinking(self, operation: ChangeThinkingOperation) -> None:
         """Handle a change thinking operation."""
+        ...
+
+    async def handle_change_effort(self, operation: ChangeEffortOperation) -> None:
+        """Handle a change effort operation."""
         ...
 
     async def handle_change_sub_agent_model(self, operation: ChangeSubAgentModelOperation) -> None:
