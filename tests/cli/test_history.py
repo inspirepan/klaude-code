@@ -16,6 +16,7 @@ from klaude_code.protocol import message
 from klaude_code.session import Session
 from klaude_code.session.codec import encode_jsonl_line
 from klaude_code.session.store_registry import close_default_store, get_store_for_path
+from klaude_code.tui.input.draft_store import SessionDraftStore
 
 
 def saved(
@@ -82,13 +83,63 @@ def test_preview_uses_bounded_tail_skips_partial_and_tool_only_messages(tmp_path
         b"x" * (history._PREVIEW_BYTES + 50) + b"\n" + complete + tool_only + b'{"type":"AssistantMessage", "data":'
     )
     stamp = path.stat()
-    assert history._assistant_preview(path, stamp.st_size) == "last complete reply"
+    assert history._history_preview(path, stamp.st_size) == "last complete reply"
     path.write_bytes(
         complete
         + encode_jsonl_line(message.AssistantMessage(parts=message.text_parts_from_str("fresh reply"))).encode()
     )
     stamp = path.stat()
-    assert history._assistant_preview(path, stamp.st_size) == "fresh reply"
+    assert history._history_preview(path, stamp.st_size) == "fresh reply"
+
+
+def test_picker_hides_only_empty_sessions_and_previews_bash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    empty, bash, draft, fork, queued = [Session.create(work_dir=tmp_path) for _ in range(5)]
+    for session in (empty, bash, draft, fork, queued):
+        session.ensure_meta_exists()
+    store = get_store_for_path(tmp_path)
+    SessionDraftStore(project=store.paths).save(draft.id, "unsent draft")
+    queued_input = message.QueuedUserInput(input=message.UserInputPayload(text="queued input"), enqueued_at=1)
+    assert store.update_meta(queued.id, {"headless_queued_turn": queued_input.model_dump(mode="json")})
+
+    async def append() -> None:
+        bash.append_history(
+            [
+                message.UserMessage(
+                    source="bash_mode",
+                    parts=message.text_parts_from_str(
+                        "<bash-input>cat &lt; input &amp;&amp; echo ok</bash-input>\n"
+                        "<bash-stdout>do not show" + "&amp;" * 27_000 + "</bash-stdout>"
+                    ),
+                )
+            ]
+        )
+        fork.append_history(
+            [
+                message.ForkSummaryEntry(
+                    summary="fork", source_session_id="original", source_pivot_index=-1, source_message_count=1
+                )
+            ]
+        )
+        await bash.wait_for_flush()
+        await fork.wait_for_flush()
+        await close_default_store()
+
+    asyncio.run(append())
+
+    def choose(**kwargs: Any) -> str:
+        rows = {item.value: item for item in kwargs["items"] if not item.is_header}
+        assert rows.keys() == {bash.id, draft.id, fork.id, queued.id}
+        assert "!cat < input && echo ok" in "".join(text for _, text in rows[bash.id].title)
+        assert "do not show" not in rows[bash.id].search_text
+        return bash.id
+
+    monkeypatch.setattr(history, "select_one", choose)
+    result = history.select_history()
+    assert result is not None and result.id == bash.id
+    assert store.paths.meta_file(empty.id).exists()
+    explicit = history.select_history(empty.id)
+    assert explicit is not None and explicit.id == empty.id
 
 
 def test_history_picker_shows_active_and_enables_after_owner_exits(
@@ -171,14 +222,14 @@ def test_picker_caches_one_preview_per_file_and_refreshes_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     summary = saved(tmp_path, reply="first reply")
-    original = history._assistant_preview
+    original = history._history_preview
     reads: list[Path] = []
 
-    def read(path: Path, size: int) -> str:
+    def read(path: Path, size: int, *, include_bash: bool = False) -> str:
         reads.append(path)
-        return original(path, size)
+        return original(path, size, include_bash=include_bash)
 
-    monkeypatch.setattr(history, "_assistant_preview", read)
+    monkeypatch.setattr(history, "_history_preview", read)
     cache: dict[Path, history._PreviewEntry] = {}
     assert history._preview(summary, cache) == "first reply"
     assert history._preview(summary, cache) == "first reply"

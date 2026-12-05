@@ -31,7 +31,7 @@ from klaude_code.session.codec import (
 )
 from klaude_code.session.history import ScanResult, scan_history
 from klaude_code.session.ledger import TurnOrdinals, scan_turn_ordinals
-from klaude_code.session.meta import read_json_dict
+from klaude_code.session.meta import has_queued_input, read_json_dict
 from klaude_code.session.search import SearchScan, scan_search
 
 # Meta keys owned by direct update_meta writes: a queued history batch carries
@@ -73,6 +73,34 @@ def count_file_lines(path: Path) -> int:
     except OSError:
         return 0
     return total if last == b"\n" else total + 1
+
+
+def is_unused_session_directory(paths: ProjectPaths, session_id: str) -> bool:
+    """Check whether a newly created session still contains only startup metadata."""
+    meta = read_json_dict(paths.meta_file(session_id))
+    if meta is None or meta.get("messages_count") != 0 or has_queued_input(meta):
+        return False
+    if any(
+        meta.get(key)
+        for key in (
+            "user_messages",
+            "background_task_ids",
+            "title",
+            "name",
+            "todos",
+            "file_tracker",
+            "file_change_summary",
+            "archived",
+            "spawn_kind",
+            "parent_session_id",
+            "sub_agent_state",
+        )
+    ):
+        return False
+    return all(
+        path.name == "meta.json" or (path.name == "events.jsonl" and path.stat().st_size == 0)
+        for path in paths.session_dir(session_id).iterdir()
+    )
 
 
 def _decode_history_envelope(line: bytes, events_path: Path, line_index: int) -> dict[str, Any] | None:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
+from typing import Any
 
 from prompt_toolkit.application.current import get_app
 from pydantic import BaseModel
@@ -16,6 +18,9 @@ from rich.text import Text
 from klaude_code.app.session_index import SessionIndex, SessionSummary, SessionTargetError, resolve_session_target
 from klaude_code.app.session_lease import SessionLease
 from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.session.history import extract_xml_tag
+from klaude_code.session.meta import has_queued_input, read_json_dict
+from klaude_code.tui.input.draft_store import SessionDraftStore
 from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
 
 _PREVIEW_BYTES = 128 * 1024
@@ -37,7 +42,50 @@ def _fit(text: str, width: int) -> str:
     return text if cell_len(text) <= width else set_cell_size(text, width - 1).rstrip() + "…"
 
 
-def _assistant_preview(path: Path, size: int) -> str:
+def _entry_text(data: dict[str, Any]) -> str:
+    parts = data.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    return " ".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+    )
+
+
+def _bash_command(data: dict[str, Any]) -> str:
+    if data.get("source") != "bash_mode":
+        return ""
+    command = _plain(unescape(extract_xml_tag(_entry_text(data), "bash-input")))
+    return f"!{command}"[:2048] if command else ""
+
+
+def _scan_bash_preview(path: Path) -> str:
+    # A long stdout can push the start of its JSONL record out of the tail window.
+    preview = ""
+    try:
+        with path.open("rb") as file:
+            for line in file:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    entry = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") == "RewindEntry":
+                    preview = ""
+                elif entry.get("type") == "UserMessage":
+                    data = entry.get("data")
+                    if isinstance(data, dict):
+                        preview = _bash_command(data) or preview
+    except OSError:
+        pass
+    return preview
+
+
+def _history_preview(path: Path, size: int, *, include_bash: bool = False) -> str:
     try:
         with path.open("rb") as file:
             offset = max(0, size - _PREVIEW_BYTES)
@@ -50,6 +98,8 @@ def _assistant_preview(path: Path, size: int) -> str:
         lines = lines[1:]
     if tail and not tail.endswith(b"\n"):
         lines = lines[:-1]
+    rewind_seen = False
+    bash_preview = ""
     for line in reversed(lines):
         try:
             entry = json.loads(line)
@@ -57,21 +107,22 @@ def _assistant_preview(path: Path, size: int) -> str:
             continue
         if not isinstance(entry, dict):
             continue
-        if entry.get("type") == "RewindEntry":
-            return ""
-        if entry.get("type") != "AssistantMessage" or not isinstance(entry.get("data"), dict):
+        kind = entry.get("type")
+        if kind == "RewindEntry":
+            rewind_seen = True
+            break
+        data = entry.get("data")
+        if not isinstance(data, dict):
             continue
-        parts = entry["data"].get("parts")
-        if not isinstance(parts, list):
-            continue
-        text = " ".join(
-            part["text"]
-            for part in parts
-            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-        )
-        if text := _plain(text):
-            return text[:2048]
-    return ""
+        if kind == "UserMessage" and include_bash and not bash_preview:
+            bash_preview = _bash_command(data)
+        elif kind == "AssistantMessage":
+            text = _plain(_entry_text(data))
+            if text:
+                return text[:2048]
+    if include_bash and not bash_preview and offset and not rewind_seen:
+        return _scan_bash_preview(path)
+    return bash_preview
 
 
 def _preview(session: SessionSummary, cache: dict[Path, _PreviewEntry] | None = None) -> str:
@@ -81,14 +132,18 @@ def _preview(session: SessionSummary, cache: dict[Path, _PreviewEntry] | None = 
         entry = cache.get(path) if cache is not None else None
         if entry is None or entry.mtime_ns != stamp.st_mtime_ns or entry.size != stamp.st_size:
             entry = _PreviewEntry(
-                mtime_ns=stamp.st_mtime_ns, size=stamp.st_size, text=_assistant_preview(path, stamp.st_size)
+                mtime_ns=stamp.st_mtime_ns,
+                size=stamp.st_size,
+                text=_history_preview(path, stamp.st_size, include_bash=not session.user_messages),
             )
             if cache is not None:
                 cache[path] = entry
         text = entry.text
     except OSError:
         text = ""
-    return text or next((_plain(text) for text in reversed(session.user_messages) if _plain(text)), "No messages yet")
+    return text or next(
+        (plain for text in reversed(session.user_messages) if (plain := _plain(text))), "No messages yet"
+    )
 
 
 def _date_group(updated: datetime, today: datetime) -> str:
@@ -171,6 +226,25 @@ def _reject_active(session: SessionSummary) -> None:
         raise ValueError(f"Session {session.id} is already open in another Klaude process; return to its terminal")
 
 
+def _has_history_content(session: SessionSummary, project: ProjectPaths, drafts: SessionDraftStore) -> bool:
+    if session.messages_count > 0 or session.user_messages:
+        return True
+    try:
+        if project.events_file(session.id).stat().st_size > 0:
+            return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        if drafts.has_draft(session.id):
+            return True
+        meta = read_json_dict(project.meta_file(session.id))
+    except (OSError, UnicodeError):
+        return True
+    return meta is not None and has_queued_input(meta)
+
+
 def select_history(target: str | None = None) -> SessionSummary | None:
     index = SessionIndex(home=Path.home())
     sessions = [item for item in index.list_all() if not item.archived and item.parent_session_id is None]
@@ -183,8 +257,15 @@ def select_history(target: str | None = None) -> SessionSummary | None:
             raise
         _reject_active(selected)
         return selected
+    work_dir = Path.cwd().resolve()
+    project = ProjectPaths(project_key=project_key_from_path(work_dir))
+    drafts = SessionDraftStore(project=project)
     sessions = sorted(
-        (item for item in sessions if Path(item.work_dir).resolve() == Path.cwd().resolve()),
+        (
+            item
+            for item in sessions
+            if Path(item.work_dir).resolve() == work_dir and _has_history_content(item, project, drafts)
+        ),
         key=lambda item: item.updated_at,
         reverse=True,
     )

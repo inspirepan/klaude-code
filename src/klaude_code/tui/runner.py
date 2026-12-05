@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import shutil
 import signal
+import subprocess
 import sys
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from pathlib import Path
@@ -18,13 +19,16 @@ from uuid import uuid4
 
 from klaude_code.agent.runtime.away_summary import AwaySummaryCoordinator
 from klaude_code.app.process_lifecycle import cancel_on_termination
+from klaude_code.app.session_lease import SessionInUseError, SessionLease
 from klaude_code.config import load_config
+from klaude_code.const import ProjectPaths, project_key_from_path
 from klaude_code.log import DebugType, log, log_console, log_debug
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.protocol.llm_param import next_effort
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
 from klaude_code.session.session import Session
+from klaude_code.session.store import is_unused_session_directory
 from klaude_code.tui.client import SessionInfoSnapshot
 from klaude_code.tui.client.local import LocalRuntimeClient
 from klaude_code.tui.command import (
@@ -44,6 +48,7 @@ from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 from klaude_code.tui.diagnostics import diagnostic_phase
 from klaude_code.tui.display import TUIDisplay
+from klaude_code.tui.input.draft_store import SessionDraftStore
 from klaude_code.tui.input.flicker_safe_stdout import settle_flicker_safe_stdout
 from klaude_code.tui.input.key_bindings import has_explicit_queued_message_separator, split_queued_message_edit_text
 from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
@@ -98,6 +103,38 @@ def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPa
     return tuple(UserInputPayload(text=text, delivery=user_input.delivery) for text in parts)
 
 
+def _trash_unused_sessions(session_ids: set[str], work_dir: Path) -> None:
+    project = ProjectPaths(project_key_from_path(work_dir))
+    drafts = SessionDraftStore(project=project)
+    if trash := shutil.which("trash"):
+        command = [trash]
+    elif gio := shutil.which("gio"):
+        command = [gio, "trash"]
+    else:
+        log_debug("Unused sessions kept: no system trash command found")
+        return
+
+    for session_id in session_ids:
+        try:
+            lease = SessionLease(session_id)
+        except (OSError, SessionInUseError):
+            continue
+        try:
+            if drafts.has_draft(session_id) or not is_unused_session_directory(project, session_id):
+                continue
+            subprocess.run(
+                [*command, str(project.session_dir(session_id))],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+            log_debug(f"Could not trash unused session {session_id}: {exc}")
+        finally:
+            lease.close()
+
+
 async def run_local(
     session_id: str | None = None,
     *,
@@ -134,6 +171,7 @@ async def run_local(
                         previous_sigcont = signal.SIG_DFL if previous is None else previous
             user_initiated_exit = await _run_local_ui(
                 session_id or uuid4().hex,
+                new_session=session_id is None,
                 model=model,
                 debug=debug,
                 vanilla=vanilla,
@@ -152,6 +190,7 @@ async def run_local(
 async def _run_local_ui(
     session_id: str,
     *,
+    new_session: bool = False,
     model: str | None = None,
     debug: bool = False,
     vanilla: bool = False,
@@ -160,6 +199,7 @@ async def _run_local_ui(
 ) -> bool:
     """Run the conversation and return whether the user deliberately exited."""
 
+    new_session_ids = {session_id} if new_session else set()
     update_terminal_title()
 
     cfg = load_config()
@@ -1006,7 +1046,9 @@ async def _run_local_ui(
             await client.emit_local_event(evt)
         for operation in result.operations or []:
             if isinstance(operation, op.ClearSessionOperation):
-                await _switch_session(await client.create_session())
+                new_id = await client.create_session()
+                new_session_ids.add(new_id)
+                await _switch_session(new_id)
                 continue
             if isinstance(operation, op.ForkAndSwitchSessionOperation):
                 await _switch_to_forked(operation)
@@ -1207,12 +1249,17 @@ async def _run_local_ui(
         if program_status is not None:
             with contextlib.suppress(Exception):
                 await program_status.close()
+        input_stopped = False
         with contextlib.suppress(Exception):
             await input_provider.stop()
+            input_stopped = True
         try:
             await client.close()
         except Exception as exc:
             log((f"Session cleanup failed: {exc}", "red"))
+        else:
+            if new_session_ids and input_stopped and user_initiated_exit and not input_provider.ended_by_tty_eof:
+                await asyncio.to_thread(_trash_unused_sessions, new_session_ids, work_dir or _session_work_dir())
         with contextlib.suppress(Exception):
             await tui_display.stop()
         with contextlib.suppress(Exception):

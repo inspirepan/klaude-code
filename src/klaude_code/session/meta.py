@@ -74,6 +74,13 @@ def read_json_dict(path: Path) -> dict[str, Any] | None:
     return cast(dict[str, Any], raw)
 
 
+def has_queued_input(meta: dict[str, Any]) -> bool:
+    return any(
+        meta.get(key)
+        for key in ("follow_up_queue", "pending_follow_ups", "headless_queued_turn", "headless_queued_prompt")
+    )
+
+
 def parse_session_timestamp(raw: object, *, fallback: float) -> float:
     if isinstance(raw, int | float | str):
         try:

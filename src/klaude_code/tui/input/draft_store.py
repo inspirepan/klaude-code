@@ -19,10 +19,11 @@ _SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 class SessionDraftStore:
     """Store at most 256 KiB of UTF-8 per session in the active project's draft directory."""
 
-    def __init__(self, base_dir: Path | None = None) -> None:
+    def __init__(self, base_dir: Path | None = None, *, project: ProjectPaths | None = None) -> None:
         if base_dir is None:
             with suppress(OSError, RuntimeError, ValueError):
-                project = ProjectPaths(project_key_from_path(active_work_dir()))
+                if project is None:
+                    project = ProjectPaths(project_key_from_path(active_work_dir()))
                 base_dir = project.base_dir / "input" / "drafts"
         self._base_dir = base_dir
 
@@ -47,6 +48,15 @@ class SessionDraftStore:
         except (OSError, ValueError):
             pass
         return None
+
+    def has_draft(self, session_id: str) -> bool:
+        path = self._path(session_id)
+        if path is None:
+            return False
+        try:
+            return path.stat().st_size > 0
+        except FileNotFoundError:
+            return False
 
     def save(self, session_id: str, text: str) -> None:
         if not text or text.isspace():

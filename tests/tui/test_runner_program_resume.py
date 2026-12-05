@@ -6,6 +6,7 @@ import signal
 import sys
 from collections.abc import Callable
 from io import StringIO
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
@@ -17,9 +18,13 @@ from prompt_toolkit.application.current import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from klaude_code.app.session_lease import SessionLease
 from klaude_code.protocol import op
+from klaude_code.session import Session
+from klaude_code.session.store_registry import get_store_for_path
 from klaude_code.tui import runner
 from klaude_code.tui.client import SessionInfoSnapshot
+from klaude_code.tui.input.draft_store import SessionDraftStore
 from klaude_code.tui.terminal import program_resume, selector
 from tests.tui.test_runner_local import FakeDisplay, FakeRuntimeClient
 
@@ -110,6 +115,71 @@ def test_user_exit_clears_program_resume(resume_tui: tuple[_ResumeRuntime, _Term
     assert terminal.commands() == [["klaude"]]
     assert base64.b64decode(terminal.records()[0]["cwd"]).decode() == "/nonexistent-work-dir"
     assert terminal.records()[-1]["clear"] == "1"
+
+
+@pytest.mark.parametrize(("exit_normally", "fresh_start"), [(False, True), (True, False), (True, True)])
+def test_runner_only_trashes_its_new_unused_sessions_after_normal_exit(
+    resume_tui: tuple[_ResumeRuntime, _Terminal],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_normally: bool,
+    fresh_start: bool,
+) -> None:
+    client, terminal = resume_tui
+    paths = get_store_for_path(tmp_path).paths
+    for session_id in ("sess-1", "with-draft", "with-events", "empty", "busy"):
+        Session.create(id=session_id, work_dir=tmp_path).ensure_meta_exists()
+    SessionDraftStore(project=paths).save("with-draft", "unsent")
+    paths.events_file("with-events").write_text("saved history\n")
+    busy = SessionLease("busy")
+    candidates = iter(("with-draft", "with-events", "empty", "busy"))
+    trashed: list[str] = []
+
+    async def create_session() -> str:
+        return next(candidates)
+
+    def trash(argv: list[str], **_kwargs: Any) -> None:
+        assert client.closed
+        directory = Path(argv[-1])
+        assert SessionLease.is_active(directory.name)
+        trashed.append(directory.name)
+        directory.rename(tmp_path / f"trashed-{directory.name}")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "uuid4", lambda: SimpleNamespace(hex="sess-1"))
+    monkeypatch.setattr(client, "create_session", create_session)
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(runner.subprocess, "run", trash)
+
+    async def run() -> None:
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            task = asyncio.create_task(
+                runner.run_local(
+                    None if fresh_start else "sess-1",
+                    work_dir=tmp_path,
+                    resume_token=_TOKEN,
+                    resume_executable="klaude",
+                )
+            )
+            await _wait_until(lambda: bool(terminal.records()))
+            for session_id in ("with-draft", "with-events", "empty", "busy"):
+                pipe.send_text("/new\r")
+                await _wait_until(lambda session_id=session_id: client.session_id == session_id)
+            if exit_normally:
+                pipe.send_text("/exit\r")
+            else:
+                pipe.close()
+            await asyncio.wait_for(task, 3)
+
+    try:
+        asyncio.run(run())
+    finally:
+        busy.close()
+    expected = {"empty"} if exit_normally else set()
+    if exit_normally and fresh_start:
+        expected.add("sess-1")
+    assert set(trashed) == expected
+    assert paths.meta_file("sess-1").exists() == ("sess-1" not in expected)
 
 
 @pytest.mark.parametrize("reset", ["new", "retract"])
