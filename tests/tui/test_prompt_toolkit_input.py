@@ -1637,7 +1637,7 @@ def test_input_footer_context_renders_model_effort() -> None:
 
     assert prompt_input._build_prompt_context_fragments()[-3:] == [
         ("class:accent.blue", "test-model"),
-        ("class:prompt-context", " high"),
+        ("class:accent.blue", " high"),
         ("class:prompt-context", " via test-provider"),
     ]
 

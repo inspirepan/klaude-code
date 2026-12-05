@@ -390,8 +390,18 @@ def render_welcome(e: events.WelcomeEvent, *, detail: Detail = Detail.FULL) -> R
     param_strings = format_model_params(e.llm_config)
     if param_strings:
         model_tree = _RoundedTree(model_label, guide_style=ThemeKey.LINES)
+        thinking = e.llm_config.thinking
         for param_str in param_strings:
-            model_tree.add(Text(param_str, style=ThemeKey.WELCOME_INFO))
+            effort = None
+            if param_str.startswith("reasoning ") and thinking:
+                effort = thinking.reasoning_effort
+            elif param_str.startswith("effort "):
+                effort = e.llm_config.effort
+
+            label = Text(param_str, style=ThemeKey.WELCOME_INFO)
+            if effort and param_str.endswith(f" {effort}"):
+                label.stylize(ThemeKey.WELCOME_HIGHLIGHT, len(param_str) - len(effort))
+            model_tree.add(label)
         renderables.append(model_tree)
     else:
         renderables.append(model_label)

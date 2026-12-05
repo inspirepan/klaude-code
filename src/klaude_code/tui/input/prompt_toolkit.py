@@ -931,7 +931,7 @@ class PromptToolkitInput(InputProviderABC):
             return fragments
         fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_name)])
         if effort and format_model_with_effort(model_name, effort) != model_name:
-            fragments.append((CLASS_PROMPT_CONTEXT, f" {effort}"))
+            fragments.append(("class:accent.blue", f" {effort}"))
         if speed and speed not in model_name.split(":")[1:]:
             fragments.extend([(CLASS_META, " "), ("class:accent.yellow", speed)])
         if provider_name:
