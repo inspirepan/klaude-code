@@ -401,6 +401,7 @@ class ThinkingSignaturePart(BaseModel):
     signature: str
     model_id: str | None = None
     format: str | None = None
+    standalone: bool | None = None  # Gemini signature carried by a separate empty text part
 
 
 class ToolCallPart(BaseModel):

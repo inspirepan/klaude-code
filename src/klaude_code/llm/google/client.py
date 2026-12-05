@@ -269,13 +269,13 @@ class GoogleStreamStateManager:
         """Append text, merging with previous TextPart if possible."""
         append_text_part(self.assistant_parts, text)
 
-    def append_thinking_signature(self, signature: str) -> None:
-        """Append a ThinkingSignaturePart after the current part."""
+    def append_thinking_signature(self, signature: str, *, standalone: bool | None = None) -> None:
         self.assistant_parts.append(
             message.ThinkingSignaturePart(
                 signature=signature,
                 model_id=self.param_model,
                 format=GOOGLE_THOUGHT_SIGNATURE_FORMAT,
+                standalone=standalone,
             )
         )
 
@@ -315,6 +315,7 @@ async def parse_google_stream(
     continuing_paths_by_call: dict[str, set[str]] = {}
     completed_tool_items: set[str] = set()
     continuing_calls: set[str] = set()
+    pending_tail_signatures: list[str] = []
     anonymous_call_id: str | None = None
 
     def complete_call(call_id: str) -> None:
@@ -369,10 +370,8 @@ async def parse_google_stream(
 
             for part in content_parts:
                 # Handle text parts (both thought and regular text)
-                if part.text is not None:
+                if part.text:
                     text = part.text
-                    if not text:
-                        continue
                     progress.mark()
                     metadata_tracker.record_token()
 
@@ -394,6 +393,13 @@ async def parse_google_stream(
                             if encoded_sig:
                                 state.append_thinking_signature(encoded_sig)
                         yield message.AssistantTextDelta(content=text, response_id=state.response_id)
+                elif part.text == "" and part.function_call is None:
+                    encoded_sig = _encode_thought_signature(part.thought_signature)
+                    if encoded_sig:
+                        if started_tool_calls.keys() - completed_tool_items:
+                            pending_tail_signatures.append(encoded_sig)
+                        else:
+                            state.append_thinking_signature(encoded_sig, standalone=True)
 
                 # Handle function calls
                 function_call = part.function_call
@@ -450,6 +456,8 @@ async def parse_google_stream(
         for call_id in started_tool_calls:
             if call_id not in completed_tool_items:
                 complete_call(call_id)
+        for signature in pending_tail_signatures:
+            state.append_thinking_signature(signature, standalone=True)
 
     usage = _usage_from_metadata(last_usage_metadata, context_limit=param.context_limit, max_tokens=param.max_tokens)
     if usage is not None:

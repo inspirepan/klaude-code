@@ -139,7 +139,9 @@ def _decode_thought_signature(sig: str | None) -> bytes | None:
 
 def _assistant_message_to_content(msg: message.AssistantMessage, model_name: str | None) -> types.Content | None:
     parts: list[types.Part] = []
-    native_thinking_parts, degraded_thinking_texts = split_thinking_parts(msg, model_name)
+    native_thinking_parts, degraded_thinking_texts = split_thinking_parts(
+        msg, model_name, include_standalone_signatures=True
+    )
     native_thinking_ids = {id(part) for part in native_thinking_parts}
 
     for part in msg.parts:
@@ -151,21 +153,23 @@ def _assistant_message_to_content(msg: message.AssistantMessage, model_name: str
         elif isinstance(part, message.ThinkingSignaturePart):
             if id(part) not in native_thinking_ids:
                 continue
-            if not part.signature or part.format != "google":
+            if part.format != "google":
                 continue
-            # Attach signature to the previous part
-            if parts:
-                sig_bytes = _decode_thought_signature(part.signature)
-                if sig_bytes:
-                    last_part = parts[-1]
-                    parts[-1] = types.Part(
-                        text=last_part.text,
-                        thought=last_part.thought,
-                        function_call=last_part.function_call,
-                        inline_data=last_part.inline_data,
-                        file_data=last_part.file_data,
-                        thought_signature=sig_bytes,
-                    )
+            sig_bytes = _decode_thought_signature(part.signature)
+            if not sig_bytes:
+                continue
+            if part.standalone:
+                parts.append(types.Part(text="", thought_signature=sig_bytes))
+            elif parts:
+                last_part = parts[-1]
+                parts[-1] = types.Part(
+                    text=last_part.text,
+                    thought=last_part.thought,
+                    function_call=last_part.function_call,
+                    inline_data=last_part.inline_data,
+                    file_data=last_part.file_data,
+                    thought_signature=sig_bytes,
+                )
 
         elif isinstance(part, message.TextPart):
             parts.append(types.Part(text=part.text))

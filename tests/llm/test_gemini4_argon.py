@@ -6,6 +6,7 @@ import pytest
 
 from klaude_code.llm.google.client import GoogleClient
 from klaude_code.llm.openrouter.client import build_payload
+from klaude_code.llm.openrouter.input import convert_history_to_input
 from klaude_code.protocol import llm_param, message
 
 
@@ -77,6 +78,78 @@ def test_gemini4_google_wire_payload(
     assert "cachedContent" not in body
     assert request.headers["x-session-id"] == "test-session"
     assert request.extensions["timeout"]["read"] == 1200.0
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_google_replays_signature_from_empty_text_frame(monkeypatch: pytest.MonkeyPatch, with_tool: bool) -> None:
+    requests: list[httpx.Request] = []
+    signed_part = {"text": "", "thoughtSignature": "dGhvdWdodA=="}
+    first_part = (
+        {"functionCall": {"id": "call-1", "name": "check"}, "thoughtSignature": "dG9vbA=="}
+        if with_tool
+        else {"text": "first reply"}
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        frames = (
+            [([first_part], False), ([signed_part], True)]
+            if len(requests) == 1
+            else [([{"text": "second reply"}], True)]
+        )
+        events: list[str] = []
+        for parts, done in frames:
+            candidate: dict[str, object] = {"content": {"role": "model", "parts": parts}}
+            if done:
+                candidate["finishReason"] = "STOP"
+            events.append(f"data: {json.dumps({'candidates': [candidate]})}\n\n")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(events))
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http_client:
+            monkeypatch.setattr("klaude_code.llm.google.client.create_async_http_client", lambda: http_client)
+            client = GoogleClient(
+                llm_param.LLMConfigParameter(
+                    protocol=llm_param.LLMClientProtocol.GOOGLE,
+                    model_id="gemini-4-hydrogen",
+                    api_key="test-key",
+                )
+            )
+            first_user = message.UserMessage(parts=[message.TextPart(text="first question")])
+            first_stream = await client.call(llm_param.LLMCallParameter(input=[first_user]))
+            items = [item async for item in first_stream]
+            reply = items[-1]
+            assert isinstance(reply, message.AssistantMessage)
+            assert [item.content for item in items if isinstance(item, message.AssistantTextDelta)] == (
+                [] if with_tool else ["first reply"]
+            )
+            saved_reply = message.AssistantMessage.model_validate_json(reply.model_dump_json())
+            if with_tool:
+                follow_up: message.Message = message.ToolResultMessage(
+                    call_id="call-1", tool_name="check", output_text="ok", status="success"
+                )
+            else:
+                assert convert_history_to_input([saved_reply], model_name="gemini-4-hydrogen") == [
+                    {"role": "assistant", "content": "first reply"}
+                ]
+                follow_up = message.UserMessage(parts=[message.TextPart(text="second question")])
+            second_stream = await client.call(llm_param.LLMCallParameter(input=[first_user, saved_reply, follow_up]))
+            async for _ in second_stream:
+                pass
+            await client.client.aio.aclose()
+
+    asyncio.run(run())
+
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["contents"][1] == {
+        "role": "model",
+        "parts": [
+            {"functionCall": {"name": "check", "args": {}}, "thoughtSignature": "dG9vbA=="}
+            if with_tool
+            else {"text": "first reply"},
+            signed_part,
+        ],
+    }
 
 
 @pytest.mark.parametrize(

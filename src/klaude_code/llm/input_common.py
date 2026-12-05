@@ -513,6 +513,8 @@ def build_assistant_common_fields(msg: message.AssistantMessage) -> dict[str, ob
 def split_thinking_parts(
     msg: message.AssistantMessage,
     model_name: str | None,
+    *,
+    include_standalone_signatures: bool = False,
 ) -> tuple[list[message.ThinkingTextPart | message.ThinkingSignaturePart], list[str]]:
     native_parts: list[message.ThinkingTextPart | message.ThinkingSignaturePart] = []
     degraded_texts: list[str] = []
@@ -523,6 +525,8 @@ def split_thinking_parts(
                 continue
             native_parts.append(part)
         elif isinstance(part, message.ThinkingSignaturePart):
+            if part.standalone and not include_standalone_signatures:
+                continue
             if part.model_id and model_name and part.model_id != model_name:
                 continue
             native_parts.append(part)
