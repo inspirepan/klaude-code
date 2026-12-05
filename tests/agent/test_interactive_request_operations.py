@@ -11,7 +11,8 @@ from typing import Any, TypeVar, cast
 import pytest
 
 from klaude_code.agent.runtime import config_ops as runtime_mod
-from klaude_code.config.config import ModelEntry
+from klaude_code.agent.runtime.llm import FallbackLLMClient, clone_llm_client
+from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_matcher import ModelMatchResult
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.session.session import Session
@@ -87,8 +88,9 @@ def _build_handler(
     )
 
 
+@pytest.mark.parametrize("save_as_default", [True, False])
 def test_request_model_operation_single_match_dispatches_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, save_as_default: bool
 ) -> None:
     async def _test() -> None:
         session = Session(work_dir=tmp_path)
@@ -116,10 +118,18 @@ def test_request_model_operation_single_match_dispatches_change(
 
         monkeypatch.setattr(handler, "handle_change_model", _capture_change)
 
-        await handler.handle_request_model(op.RequestModelOperation(session_id=session.id))
+        await handler.handle_request_model(
+            op.RequestModelOperation(session_id=session.id, save_as_default=save_as_default)
+        )
         assert len(captured) == 1
         assert captured[0].model_name == "new-model"
-        assert emitted == []
+        assert captured[0].save_as_default == save_as_default
+        if save_as_default:
+            assert len(emitted) == 1
+            assert isinstance(emitted[0], events.NoticeEvent)
+            assert emitted[0].content == "Saved default: new-model"
+        else:
+            assert emitted == []
 
     arun(_test())
 
@@ -168,7 +178,9 @@ def test_model_picker_rejects_model_disabled_before_submission(target: str, isol
                 assert choice.model.model_dump() == {
                     "selector": "choice@catalog-test",
                     "model_name": "choice",
+                    "model_label": None,
                     "provider": "catalog-test",
+                    "provider_label": None,
                     "model_id": "upstream",
                     "model_alias": ["alias"],
                     "params": [],
@@ -367,6 +379,7 @@ def test_request_model_operation_same_runtime_model_still_saves_default(
         class _FakeConfig:
             def __init__(self) -> None:
                 self.main_model = "opus@anthropic"
+                self.model_efforts: dict[str, str] = {}
                 self.saved = False
 
             def get_model_config(self, model_name: str) -> None:
@@ -391,6 +404,205 @@ def test_request_model_operation_same_runtime_model_still_saves_default(
         assert len(emitted) == 1
         assert isinstance(emitted[0], events.NoticeEvent)
         assert emitted[0].content == "Main model: gpt@openai > opus@anthropic (saved in ~/.klaude/klaude-config.yaml)"
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("save_as_default", [True, False])
+def test_request_model_persists_effort_edits_when_selecting_current_model(
+    save_as_default: bool, isolated_home: Path
+) -> None:
+    from klaude_code.config.loader import load_user_config_from_disk
+
+    config_path = isolated_home / ".klaude" / "klaude-config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    primary = "primary@effort-test"
+    other = "other@effort-test"
+    config = {
+        "main_model": other,
+        "model_efforts": {primary: "medium", "untouched@effort-test": "high"},
+        "provider_list": [
+            {
+                "provider_name": "effort-test",
+                "protocol": "openai",
+                "api_key": "test-only-key",
+                "model_list": [
+                    {"model_id": model, "effort": "medium", "supported_efforts": ["medium", "high"]}
+                    for model in ("primary", "other", "untouched")
+                ],
+            }
+        ],
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    async def _test() -> None:
+        session = Session(work_dir=isolated_home, model_config_name=primary, model_effort="medium")
+        emitted: list[events.Event] = []
+
+        async def _emit(event: events.Event) -> None:
+            emitted.append(event)
+
+        async def _request(
+            _session_id: str,
+            _request_id: str,
+            _source: user_interaction.UserInteractionSource,
+            payload: user_interaction.UserInteractionRequestPayload,
+        ) -> user_interaction.UserInteractionResponse:
+            assert isinstance(payload, user_interaction.OperationSelectRequestPayload)
+            assert payload.initial_value == primary
+            assert payload.initial_effort == "medium"
+            assert payload.initial_search_text == other
+            assert payload.query_effort == "high"
+            assert payload.model_efforts == config["model_efforts"]
+            return user_interaction.UserInteractionResponse(
+                status="submitted",
+                payload=user_interaction.OperationSelectResponsePayload(
+                    selected_option_id=primary,
+                    save_as_default=save_as_default,
+                    model_efforts={primary: "medium", other: "high"},
+                ),
+            )
+
+        handler = runtime_mod.ConfigHandler(
+            agent_operation_handler=cast(Any, _FakeAgentOperationHandler(session)),
+            model_switcher=cast(Any, object()),
+            emit_event=_emit,
+            request_user_interaction=_request,
+            current_session_id=lambda: session.id,
+            on_model_change=None,
+        )
+        await handler.handle_request_model(
+            op.RequestModelOperation(session_id=session.id, initial_search_text="other:high@effort-test")
+        )
+        if save_as_default:
+            (notice,) = emitted
+            assert isinstance(notice, events.NoticeEvent)
+            assert "saved" in notice.content
+        else:
+            assert emitted == []
+        user_config = load_user_config_from_disk()
+        assert user_config is not None
+        assert user_config.main_model == ([primary, other] if save_as_default else other)
+        assert user_config.model_efforts == {primary: "medium", other: "high", "untouched@effort-test": "high"}
+        runtime_mod.load_config.cache_clear()
+        reloaded_config = runtime_mod.load_config()
+        assert reloaded_config.model_efforts == user_config.model_efforts
+        assert reloaded_config.get_model_config(other).effective_effort == "medium"
+
+    arun(_test())
+
+
+def test_save_model_preferences_retries_after_write_failure(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    from klaude_code.config.loader import load_user_config_from_disk
+
+    primary = "primary@effort-test"
+    backup = "backup@effort-test"
+    config_path = isolated_home / ".klaude" / "klaude-config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps({"main_model": primary, "model_efforts": {primary: "medium"}}), encoding="utf-8")
+    config = runtime_mod.load_config()
+
+    def deny_replace(_path: Path, target: Path) -> Path:
+        assert target == config_path
+        raise PermissionError("config directory is not writable")
+
+    async def _test() -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", deny_replace)
+            with pytest.raises(PermissionError, match="config directory is not writable"):
+                await runtime_mod._save_model_preferences_if_needed(
+                    config, default_model=backup, model_efforts={primary: "high", backup: "low"}
+                )
+
+        assert config.main_model == primary
+        assert config.model_efforts == {primary: "medium"}
+        assert await runtime_mod._save_model_preferences_if_needed(
+            config, default_model=backup, model_efforts={primary: "high", backup: "low"}
+        )
+        saved = load_user_config_from_disk()
+        assert saved is not None
+        assert saved.main_model == [backup, primary]
+        assert saved.model_efforts == {primary: "high", backup: "low"}
+
+    arun(_test())
+
+
+@pytest.mark.parametrize("selector", [None, "primary:fast@speed-test"])
+def test_request_model_prefills_standard_speed_from_active_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str | None
+) -> None:
+    primary = "primary:fast@speed-test"
+    config = Config.model_validate(
+        {
+            "main_model": [primary, "backup:high@speed-test"],
+            "provider_list": [
+                {
+                    "provider_name": "speed-test",
+                    "api_key": "test-only-key",
+                    "protocol": "openai",
+                    "model_list": [
+                        {
+                            "model_name": model,
+                            "model_id": f"upstream-{model}",
+                            "effort": "medium",
+                            "supported_efforts": ["medium", "high"],
+                            "speeds": {"fast": {"fast_mode": True}},
+                        }
+                        for model in ("primary", "backup")
+                    ],
+                }
+            ],
+        }
+    )
+    candidates = config.iter_model_config_candidates(config.main_model)
+    client = clone_llm_client(FallbackLLMClient(candidates))
+    assert isinstance(client, FallbackLLMClient)
+    assert client.get_llm_config().effective_speed == "fast"
+    assert client.fallback_to_next() is not None
+    assert client.active_candidate.default_effort == "medium"
+    assert client.active_candidate.llm_config is not candidates[1].llm_config
+    monkeypatch.setattr(runtime_mod, "load_config", lambda: config)
+    monkeypatch.setattr(
+        runtime_mod,
+        "match_model_from_config",
+        lambda _: ModelMatchResult(matched_model=None, filtered_models=config.iter_model_entries(), filter_hint=None),
+    )
+
+    async def _test() -> None:
+        session = Session(work_dir=tmp_path, model_config_name=selector, model_effort="medium")
+        runner = _FakeAgentOperationHandler(session)
+        runner.get_session_llm_clients(session.id).main = client
+        emitted: list[events.Event] = []
+
+        async def _emit(event: events.Event) -> None:
+            emitted.append(event)
+
+        async def _request(
+            _session_id: str,
+            _request_id: str,
+            _source: user_interaction.UserInteractionSource,
+            payload: user_interaction.UserInteractionRequestPayload,
+        ) -> user_interaction.UserInteractionResponse:
+            assert isinstance(payload, user_interaction.OperationSelectRequestPayload)
+            assert payload.initial_value == "backup@speed-test"
+            assert payload.initial_effort == "high"
+            assert payload.initial_speed is None
+            return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
+
+        handler = runtime_mod.ConfigHandler(
+            agent_operation_handler=cast(Any, runner),
+            model_switcher=runtime_mod.ModelSwitcher(cast(Any, object())),
+            emit_event=_emit,
+            request_user_interaction=_request,
+            current_session_id=lambda: session.id,
+            on_model_change=None,
+        )
+        await handler.handle_request_model(op.RequestModelOperation(session_id=session.id))
+        (notice,) = emitted
+        assert isinstance(notice, events.NoticeEvent)
+        assert notice.content == "(no change)"
 
     arun(_test())
 

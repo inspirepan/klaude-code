@@ -2,10 +2,10 @@
 
 Used by both the embedded Ctrl+L overlay and the standalone /model / CLI modal
 so both entry points share identical layout, key bindings, and save semantics:
-- ↑/↓: navigate models (preserves desired effort via pi-style clamping)
+- ↑/↓: navigate models (each row remembers its own effort)
 - ←/→: adjust reasoning effort on the slider
 - tab: cycle speed tier (standard / fast / ultra) when the model supports speeds
-- enter: select for current session
+- enter: select for current session and remember explicit effort edits
 - ctrl-s: select and save as default
 - esc: clear search filter or close
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 import contextlib
 import shutil
 import sys
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from threading import Event
 from typing import Any, cast
@@ -37,7 +37,7 @@ from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.styles import merge_styles
 from prompt_toolkit.styles.base import BaseStyle
 
-from klaude_code.protocol.llm_param import clamp_effort, format_model_selector
+from klaude_code.protocol.llm_param import EffortLevel, clamp_effort, format_model_selector, is_valid_effort
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
@@ -67,6 +67,7 @@ class ModelSelectionResult:
 
     selector: str
     save_as_default: bool = False
+    model_efforts: dict[str, EffortLevel] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,17 +110,22 @@ def build_model_option_infos(models: Sequence[Any]) -> dict[str, ModelOptionInfo
 
 
 class ModelPickerState:
-    """Pure state machine for effort clamping and speed toggling across models."""
+    """Keep effort per model and share speed across models."""
 
     def __init__(
         self,
         options_by_selector: dict[str, ModelOptionInfo],
         *,
-        initial_effort: str | None = None,
+        initial_efforts: Mapping[str, str] | None = None,
+        query_efforts: Mapping[str, str] | None = None,
         initial_speed: str | None = None,
+        model_efforts: Mapping[str, EffortLevel] | None = None,
     ) -> None:
         self._options = options_by_selector
-        self.desired_effort: str | None = initial_effort
+        self._initial_efforts = dict(initial_efforts or {})
+        self._query_efforts = dict(query_efforts or {})
+        self._model_efforts = dict(model_efforts or {})
+        self._edited_efforts: dict[str, EffortLevel] = {}
         self.desired_speed: str | None = initial_speed
         self.has_any_effort_slider: bool = any(len(o.supported_efforts) > 1 for o in options_by_selector.values())
         self.has_any_effort: bool = any(
@@ -138,10 +144,17 @@ class ModelPickerState:
             return None
         if not info.supported_efforts:
             return info.default_effort
-        if self.desired_effort is not None:
-            clamped = clamp_effort(info.supported_efforts, self.desired_effort)
+        edited = self._edited_efforts.get(info.selector)
+        if edited is not None:
+            return edited
+        initial = self._query_efforts.get(info.selector) or self._initial_efforts.get(info.selector)
+        if initial is not None:
+            clamped = clamp_effort(info.supported_efforts, initial)
             if clamped is not None:
                 return clamped
+        saved = self._model_efforts.get(info.selector)
+        if saved in info.supported_efforts:
+            return saved
         if info.default_effort and info.default_effort in info.supported_efforts:
             return info.default_effort
         return info.supported_efforts[0]
@@ -166,7 +179,10 @@ class ModelPickerState:
         next_idx = max(0, min(len(info.supported_efforts) - 1, idx + delta))
         if next_idx == idx:
             return False
-        self.desired_effort = info.supported_efforts[next_idx]
+        effort = info.supported_efforts[next_idx]
+        if not is_valid_effort(effort):
+            return False
+        self._edited_efforts[info.selector] = effort
         return True
 
     def cycle_speed(self, selector: str | None) -> bool:
@@ -192,6 +208,26 @@ class ModelPickerState:
             effort=self.active_effort(selector),
             default_effort=info.default_effort,
             speed=self.active_speed(selector),
+        )
+
+    def selection(self, selector: str, *, save_as_default: bool, remember_efforts: bool = True) -> ModelSelectionResult:
+        model_efforts = None
+        if remember_efforts:
+            model_efforts = self._edited_efforts.copy()
+            if save_as_default or selector in self._query_efforts:
+                info = self.info_for(selector)
+                effort = self.active_effort(selector)
+                if (
+                    info is not None
+                    and len(info.supported_efforts) > 1
+                    and effort is not None
+                    and is_valid_effort(effort)
+                ):
+                    model_efforts[selector] = effort
+        return ModelSelectionResult(
+            selector=self.resolve_selector(selector),
+            save_as_default=save_as_default,
+            model_efforts=model_efforts or None,
         )
 
 
@@ -495,11 +531,13 @@ class ModelSelectOverlay:
         selector = self._pointed_selector()
         if selector is None:
             return
-        resolved = self._state.resolve_selector(selector)
+        selection = self._state.selection(
+            selector, save_as_default=save_as_default, remember_efforts=self._allow_save_default
+        )
         self.close()
         if self._on_select is None:
             return
-        result = self._on_select(ModelSelectionResult(selector=resolved, save_as_default=save_as_default))
+        result = self._on_select(selection)
         if hasattr(result, "__await__"):
             event.app.create_background_task(result)
 
@@ -715,6 +753,7 @@ class ModelSelectOverlay:
         initial_effort: str | None = None,
         initial_speed: str | None = None,
         initial_search_text: str | None = None,
+        model_efforts: Mapping[str, EffortLevel] | None = None,
         allow_save_default: bool = True,
     ) -> None:
         self._message = message
@@ -723,8 +762,9 @@ class ModelSelectOverlay:
         self._current_selector = initial_selector
         self._state = ModelPickerState(
             build_model_option_infos(models),
-            initial_effort=initial_effort,
+            initial_efforts={initial_selector: initial_effort} if initial_selector and initial_effort else None,
             initial_speed=initial_speed,
+            model_efforts=model_efforts,
         )
         self._rebuild_items()
         search = initial_search_text or ""
@@ -787,6 +827,8 @@ def select_model_modal(
     initial_effort: str | None = None,
     initial_speed: str | None = None,
     initial_search_text: str | None = None,
+    query_effort: str | None = None,
+    model_efforts: Mapping[str, EffortLevel] | None = None,
     highlighted_selectors: set[str] | None = None,
     leading_items: list[SelectItem[str]] | None = None,
     allow_save_default: bool = True,
@@ -797,10 +839,20 @@ def select_model_modal(
         return None
 
     model_list = list(models)
+    options = build_model_option_infos(model_list)
+    initial_efforts = {initial_selector: initial_effort} if initial_selector and initial_effort else {}
+    query = (initial_search_text or "").casefold()
+    query_efforts = {
+        o.selector: query_effort
+        for o in options.values()
+        if query_effort is not None and query in (o.selector.casefold(), o.model_name.casefold())
+    }
     state = ModelPickerState(
-        build_model_option_infos(model_list),
-        initial_effort=initial_effort,
+        options,
+        initial_efforts=initial_efforts,
+        query_efforts=query_efforts,
         initial_speed=initial_speed,
+        model_efforts=model_efforts,
     )
 
     def build_items() -> list[SelectItem[str]]:
@@ -936,7 +988,7 @@ def select_model_modal(
         selector = pointed_selector()
         if selector is None:
             return
-        event.app.exit(result=ModelSelectionResult(selector=state.resolve_selector(selector), save_as_default=False))
+        event.app.exit(result=state.selection(selector, save_as_default=False, remember_efforts=allow_save_default))
 
     @kb.add(Keys.ControlS, eager=True)
     def _(event: KeyPressEvent) -> None:
@@ -945,7 +997,7 @@ def select_model_modal(
         selector = pointed_selector()
         if selector is None:
             return
-        event.app.exit(result=ModelSelectionResult(selector=state.resolve_selector(selector), save_as_default=True))
+        event.app.exit(result=state.selection(selector, save_as_default=True))
 
     @kb.add(Keys.Escape, eager=True)
     def _(event: KeyPressEvent) -> None:

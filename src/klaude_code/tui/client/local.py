@@ -287,13 +287,16 @@ class LocalRuntimeClient(DisplayABC):
 
         info = replace(self._info, is_replay_snapshot=not self._replay_complete.is_set())
         session = agent.session
-        llm = agent.profile.llm_client.get_llm_config()
+        llm_client = agent.profile.llm_client
+        llm = llm_client.get_llm_config()
+        active = llm_client.active_candidate if isinstance(llm_client, FallbackLLMClient) else None
         info.model_config_name = session.model_config_name
         info.active_model_name = llm.model_id
-        if isinstance(agent.profile.llm_client, FallbackLLMClient):
-            active = agent.profile.llm_client.active_candidate
+        if active is not None:
             info.active_model_name = active.base_model_name or active.selector.split("@", 1)[0]
         info.provider_name = llm.provider_name
+        info.model_label = active.model_label if active else None
+        info.provider_label = active.provider_label if active else None
         info.effort = llm.effective_effort
         info.supported_efforts = tuple(llm.supported_efforts)
         info.speed = llm.effective_speed
@@ -336,6 +339,18 @@ class LocalRuntimeClient(DisplayABC):
         status = await self.components.runtime.wait_for(operation.id)
         if status != "completed":
             raise RuntimeError(f"{operation.type.value} {status or 'did not finish'}")
+        if (
+            isinstance(
+                operation,
+                op.ChangeModelOperation
+                | op.RequestModelOperation
+                | op.ChangeEffortOperation
+                | op.ChangeThinkingOperation,
+            )
+            and operation.session_id == self.session_id
+        ):
+            # The completion waiter can resume before the display subscriber updates the snapshot.
+            self._refresh_info()
 
     async def emit_user_message(self, event: events.UserMessageEvent) -> None:
         await self.components.event_bus.publish(event)
@@ -371,6 +386,7 @@ class LocalRuntimeClient(DisplayABC):
                 for entry in config.iter_model_entries(only_available=True, include_disabled=False)
             ],
             revision=config_revision(),
+            model_efforts=config.model_efforts,
         )
 
     async def manage_tasks(self, request: TaskRequest) -> TaskResponse:

@@ -93,6 +93,8 @@ class ModelConfigCandidate:
     llm_config: llm_param.LLMConfigParameter
     base_model_name: str | None = None
     default_effort: str | None = None
+    model_label: str | None = None
+    provider_label: str | None = None
 
 
 def parse_env_var_syntax(value: str | None) -> tuple[str | None, str | None]:
@@ -220,6 +222,7 @@ class ModelConfig(llm_param.LLMConfigModelParameter):
     """Model configuration that flattens LLMConfigModelParameter fields."""
 
     model_name: str = Field(default="", validate_default=True)
+    model_label: str | None = None
     model_alias: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -249,6 +252,7 @@ class ModelConfig(llm_param.LLMConfigModelParameter):
 class ProviderConfig(llm_param.LLMConfigProviderParameter):
     """Full provider configuration (used in merged config)."""
 
+    provider_label: str | None = None
     disabled: bool = False
     model_list: list[ModelConfig] = Field(default_factory=lambda: [])
 
@@ -345,6 +349,7 @@ class UserProviderConfig(BaseModel):
     """
 
     provider_name: str
+    provider_label: str | None = None
     protocol: llm_param.LLMClientProtocol | None = None
     disabled: bool = False
     base_url: str | None = None
@@ -366,8 +371,10 @@ class ModelEntry(llm_param.LLMConfigModelParameter):
     """Model entry with provider info, flattens LLMConfigModelParameter fields."""
 
     model_name: str
+    model_label: str | None = None
     model_alias: list[str] = Field(default_factory=list)
     provider: str
+    provider_label: str | None = None
 
     @property
     def selector(self) -> str:
@@ -472,6 +479,7 @@ class UserConfig(BaseModel):
     """User configuration (what gets saved to disk)."""
 
     main_model: ModelPreference = None
+    model_efforts: dict[str, llm_param.EffortLevel] = Field(default_factory=dict)
     fast_model: ModelPreference = None
     compact_model: ModelPreference = None
     sub_agent_models: dict[str, ModelPreference] = Field(default_factory=dict)
@@ -537,6 +545,13 @@ def _apply_user_config_changes(target: UserConfig, *, baseline: UserConfig, curr
         if value != getattr(baseline, name) or (value is not None and getattr(target, name) is None):
             setattr(target, name, value)
 
+    for key, effort in current.model_efforts.items():
+        if effort != baseline.model_efforts.get(key):
+            target.model_efforts[key] = effort
+    for key in baseline.model_efforts.keys() - current.model_efforts.keys():
+        if target.model_efforts.get(key) == baseline.model_efforts[key]:
+            del target.model_efforts[key]
+
     for key in set(current.sub_agent_models) | set(baseline.sub_agent_models):
         value = current.sub_agent_models.get(key)
         previous = baseline.sub_agent_models.get(key)
@@ -573,6 +588,8 @@ class Config(BaseModel):
     """Merged configuration (builtin + user) for runtime use."""
 
     main_model: ModelPreference = None
+    # Picker presets keyed by base selector; they do not change model resolution.
+    model_efforts: dict[str, llm_param.EffortLevel] = Field(default_factory=dict)
     fast_model: ModelPreference = None
     compact_model: ModelPreference = None
     sub_agent_models: dict[str, ModelPreference] = Field(default_factory=dict)
@@ -915,7 +932,7 @@ class Config(BaseModel):
 
         For example ``gpt-6.2-sol:high:fast@openai`` -> ``("gpt-6.2-sol@openai", "high", "fast")``,
         and ``opus:max`` -> ``("opus", "max", None)``. Queries without valid modifiers are
-        returned unchanged with ``(None, None)``.
+        returned unchanged with ``(None, None)``. The picker clamps effort for each matching row.
         """
         trimmed = query.strip()
         if ":" not in trimmed:
@@ -935,12 +952,7 @@ class Config(BaseModel):
             if effort is None and speed is None:
                 return trimmed, None, None
             clean_query = f"{model.model_name}@{requested_provider}" if requested_provider else model.model_name
-            effective_effort = (
-                llm_param.clamp_effort(model.supported_efforts, effort)
-                if effort is not None and model.supported_efforts
-                else effort
-            )
-            return clean_query, effective_effort, speed
+            return clean_query, effort, speed
         return trimmed, None, None
 
     def get_model_config(self, model_name: str) -> llm_param.LLMConfigParameter:
@@ -980,7 +992,7 @@ class Config(BaseModel):
         effort: llm_param.EffortLevel | None = None,
         speed: str | None = None,
     ) -> llm_param.LLMConfigParameter:
-        provider_dump = provider.model_dump(exclude={"model_list", "disabled"})
+        provider_dump = provider.model_dump(exclude={"model_list", "provider_label", "disabled"})
         provider_dump["api_key"] = provider.get_resolved_api_key()
         for field in (
             "aws_access_key",
@@ -992,7 +1004,7 @@ class Config(BaseModel):
             _, provider_dump[field] = parse_env_var_syntax(provider_dump.get(field))
         config = llm_param.LLMConfigParameter(
             **provider_dump,
-            **model.model_dump(exclude={"model_name", "model_alias"}),
+            **model.model_dump(exclude={"model_name", "model_label", "model_alias"}),
         )
         if effort is not None:
             config = llm_param.apply_effort_to_config(config, effort)
@@ -1038,6 +1050,8 @@ class Config(BaseModel):
                         llm_config=self._build_llm_config(provider, model, effort=effort, speed=speed),
                         base_model_name=model.model_name,
                         default_effort=model.effective_effort,
+                        model_label=model.model_label,
+                        provider_label=provider.provider_label,
                     )
                 )
 
@@ -1081,6 +1095,7 @@ class Config(BaseModel):
             ModelEntry(
                 model_name=model.model_name,
                 provider=provider.provider_name,
+                provider_label=provider.provider_label,
                 **model.model_dump(exclude={"model_name"}),
             )
             for provider in self.provider_list
@@ -1099,6 +1114,7 @@ class Config(BaseModel):
         builtin = get_builtin_config()
 
         user_config.main_model = self.main_model if self.main_model != builtin.main_model else None
+        user_config.model_efforts = self.model_efforts.copy()
         user_config.fast_model = self.fast_model if self.fast_model != builtin.fast_model else None
         user_config.compact_model = self.compact_model if self.compact_model != builtin.compact_model else None
         user_config.sub_agent_model_decision_tree = (

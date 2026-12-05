@@ -69,14 +69,19 @@ def _format_aws_credentials_display(provider: ProviderConfig) -> list[Text]:
     return parts
 
 
-def _build_provider_header(provider: ProviderConfig, *, show_credentials: bool = True) -> Text:
+def _build_provider_header(
+    provider: ProviderConfig, *, show_credentials: bool = True, show_provider_id: bool = False
+) -> Text:
     """Build single-line provider summary shown above the model tree."""
     provider_available = (not provider.disabled) and (not provider.is_api_key_missing())
 
     header = Text()
-    header.append(provider.provider_name, style=ThemeKey.CONFIG_PROVIDER)
+    provider_label = provider.provider_label or provider.provider_name
+    header.append(provider_label, style=ThemeKey.CONFIG_PROVIDER)
 
     details: list[Text] = []
+    if show_provider_id and provider_label != provider.provider_name:
+        details.append(Text(provider.provider_name, style="dim"))
     if not show_credentials:
         details.append(Text(provider.protocol.value, style="dim"))
     elif provider.protocol == LLMClientProtocol.CHATGPT_OAUTH:
@@ -169,6 +174,7 @@ class _ModelDisplayRow:
     alias: Text
     model_id: Text
     segments: list[Text]
+    selector: Text | None
 
 
 def _wrap_segments(segments: list[Text], max_width: int) -> list[Text]:
@@ -280,26 +286,27 @@ def _build_model_display_rows(
         if model.disabled and not include_disabled:
             continue
         roles: list[str] = []
-        show_model_id = bool(model.model_id) and model.model_id != model.model_name
+        display_name = model.model_label or model.model_name
+        selector = f"{model.model_name}@{provider.provider_name}"
+        show_model_id = not model.model_label and bool(model.model_id) and model.model_id != model.model_name
 
         if provider_disabled:
-            name = Text(model.model_name, style="dim strike")
+            name = Text(display_name, style="dim strike")
             model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
             param_parts = _get_model_params_display(model, dim=True)
         elif not provider_available:
-            name = Text(model.model_name, style="dim")
+            name = Text(display_name, style="dim")
             model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
             param_parts = _get_model_params_display(model, dim=True)
         elif model.disabled:
             name = Text.assemble(
-                (model.model_name, "dim strike"),
+                (display_name, "dim strike"),
                 (" (disabled)", "dim"),
             )
             model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
             param_parts = _get_model_params_display(model, dim=True)
         else:
             # Build role tags for this model
-            selector = f"{model.model_name}@{provider.provider_name}"
             if selector == default_selector:
                 roles.append("main")
                 roles.extend(f"{role} (fallback)" for role in fallback_roles)
@@ -309,17 +316,16 @@ def _build_model_display_rows(
                 roles = list(dict.fromkeys(roles))
 
             name = Text(
-                model.model_name,
+                display_name,
                 style=ThemeKey.CONFIG_STATUS_PRIMARY if roles else ThemeKey.CONFIG_ITEM_NAME,
             )
             model_id = Text(model.model_id or "", style=ThemeKey.CONFIG_MODEL_ID) if show_model_id else Text()
             param_parts = _get_model_params_display(model)
 
-        # Annotation segments: role bindings first, then model capabilities.
         segments: list[Text] = [Text(role, style="yellow") for role in roles]
         segments.extend(part for part in param_parts if part.plain)
-
-        model_rows.append(_ModelDisplayRow(alias=name, model_id=model_id, segments=segments))
+        selector_text = Text(selector, style="dim") if model.model_label else None
+        model_rows.append(_ModelDisplayRow(alias=name, model_id=model_id, segments=segments, selector=selector_text))
 
     return model_rows
 
@@ -332,7 +338,11 @@ def _build_model_rows(
 ) -> list[tuple[Text, Text, Text]]:
     """Build (alias, model id, annotations) cells per model under a provider."""
     return [
-        (row.alias, row.model_id, Text(" · ", style="dim").join(row.segments))
+        (
+            row.alias,
+            row.model_id,
+            Text(" · ", style="dim").join([*row.segments, row.selector] if row.selector is not None else row.segments),
+        )
         for row in _build_model_display_rows(provider, config, include_disabled=include_disabled)
     ]
 
@@ -371,9 +381,12 @@ def display_models_and_providers(
             console.print()
         printed_any_provider = True
 
-        console.print(_build_provider_header(provider, show_credentials=show_credentials))
-
         rows = rows_by_provider[provider.provider_name]
+        console.print(
+            _build_provider_header(
+                provider, show_credentials=show_credentials, show_provider_id=any(row.selector is None for row in rows)
+            )
+        )
         if not rows:
             return
 
@@ -384,14 +397,18 @@ def display_models_and_providers(
         inline_indent = 2 + identity_width + 2
         inline_avail = console.width - inline_indent
         use_inline = inline_avail >= _MIN_INLINE_ANNOTATION_WIDTH
+        annotation_width = inline_avail if use_inline else console.width - _STACKED_CONTINUATION_INDENT
+        stacked_prefix = " " * _STACKED_CONTINUATION_INDENT
 
         for row, ident in zip(rows, identities, strict=True):
-            if not row.segments:
-                console.print(Text.assemble("  ", ident))
-                continue
+            selector = row.selector
+            if selector is not None and selector.cell_len <= annotation_width:
+                wrapped = _wrap_segments([*row.segments, selector], annotation_width)
+                selector = None
+            else:
+                wrapped = _wrap_segments(row.segments, max(20, annotation_width))
 
-            if use_inline:
-                wrapped = _wrap_segments(row.segments, inline_avail)
+            if use_inline and wrapped:
                 first = Text("  ")
                 first.append_text(_pad_text_right(ident, identity_width))
                 first.append("  ")
@@ -402,10 +419,11 @@ def display_models_and_providers(
                     console.print(Text.assemble(cont_prefix, extra))
             else:
                 console.print(Text.assemble("  ", ident))
-                stacked_avail = max(20, console.width - _STACKED_CONTINUATION_INDENT)
-                cont_prefix = " " * _STACKED_CONTINUATION_INDENT
-                for extra in _wrap_segments(row.segments, stacked_avail):
-                    console.print(Text.assemble(cont_prefix, extra))
+                for extra in wrapped:
+                    console.print(Text.assemble(stacked_prefix, extra))
+
+            if selector is not None:
+                console.print(Text.assemble(stacked_prefix, selector), soft_wrap=True)
 
     for provider in sorted_providers:
         _print_provider(provider)

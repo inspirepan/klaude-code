@@ -1613,7 +1613,9 @@ class TUICommandRenderer:
 
     def display_welcome(self, event: events.WelcomeEvent) -> None:
         self._task_directory.name_main(event.session_id)
-        self.print(c_welcome.render_welcome(event, detail=self._detail.current))
+        welcome = c_welcome.render_welcome(event, detail=self._detail.current)
+        if welcome is not None:
+            self.print(welcome)
 
     def display_welcome_context(self, event: events.WelcomeContextEvent) -> None:
         context = c_welcome.render_welcome_context(event, detail=self._detail.current)

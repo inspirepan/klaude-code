@@ -68,9 +68,102 @@ def test_models_human_output_shows_roles_without_credentials(model_config: Confi
     result = CliRunner().invoke(app, ["models", *(["--all"] if show_all else [])])
     assert result.exit_code == 0, result.output
     assert "live" in result.output and "main" in result.output and "finder" in result.output
+    assert "live → upstream" in " ".join(result.output.split())
     assert "tinysecret" not in result.output
     assert ("disabled" in result.output) == show_all
     assert ("keyless" in result.output) == show_all
+
+
+def test_models_human_output_shows_labels_and_copyable_selectors(model_config: Config) -> None:
+    available, unavailable = model_config.provider_list
+    available.provider_label = "Active Provider"
+    available.model_list[0].model_label = "Active Model"
+    available.model_list[1].model_label = "Paused Model"
+    unavailable.provider_label = "Offline Provider"
+    unavailable.model_list[0].model_label = "Offline Model"
+    model_config.provider_list.append(
+        ProviderConfig(
+            provider_name="retired",
+            provider_label="Retired Provider",
+            protocol=LLMClientProtocol.OPENAI,
+            disabled=True,
+            model_list=[ModelConfig(model_name="old", model_label="Retired Model", model_id="old-upstream")],
+        )
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["models", "--all"])
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert [line.split(" · ", 1)[0] for line in lines if line and not line.startswith(" ")] == [
+        "Active Provider",
+        "Offline Provider",
+        "Retired Provider",
+    ]
+    for label, selector in (
+        ("Active Model", "live@available"),
+        ("Paused Model (disabled)", "disabled@available"),
+        ("Offline Model", "keyless@unavailable"),
+        ("Retired Model", "old@retired"),
+    ):
+        assert any(line.startswith(f"  {label}") for line in lines), result.output
+        assert selector in result.output
+    assert "→" not in result.output
+    assert "upstream" not in result.output
+
+    result = runner.invoke(app, ["models", "--json"])
+    assert result.exit_code == 0, result.output
+    (entry,) = json.loads(result.output)["models"]
+    assert entry["model_name"] == "live"
+    assert entry["provider"] == "available"
+    assert entry["model_id"] == "upstream"
+    assert entry["selector"] == "live@available"
+
+
+@pytest.mark.parametrize(
+    ("width", "model_name", "provider_name"),
+    [
+        (80, "deepseek-v4.1-flash", "openai-compatible-gateway"),
+        (32, "gemini-4-hydrogen", "youtu-gemini"),
+    ],
+)
+def test_models_human_output_keeps_long_selectors_on_one_line(
+    model_config: Config, monkeypatch: pytest.MonkeyPatch, width: int, model_name: str, provider_name: str
+) -> None:
+    provider = model_config.provider_list[0]
+    provider.provider_name = provider_name
+    provider.model_list = [
+        ModelConfig(model_name=model_name, model_label="Flash", effort="high"),
+        ModelConfig(model_name="long-context", model_id="vendor/context-research-model"),
+    ]
+    monkeypatch.setenv("COLUMNS", str(width))
+
+    result = CliRunner().invoke(app, ["models"])
+
+    assert result.exit_code == 0, result.output
+    assert f"    {model_name}@{provider_name}" in result.output.splitlines(), result.output
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_models_human_output_shows_provider_id_for_visible_unlabeled_models(
+    model_config: Config, monkeypatch: pytest.MonkeyPatch, show_all: bool
+) -> None:
+    available, unavailable = model_config.provider_list
+    available.provider_label = unavailable.provider_label = "Shared Provider"
+    available.model_list[0].model_label = "Active Model"
+    unavailable.api_key = "test-key"
+    unavailable.model_list = [ModelConfig(model_name="live", model_id="second-upstream")]
+    monkeypatch.setenv("COLUMNS", "80")
+
+    result = CliRunner().invoke(app, ["models", *(["--all"] if show_all else [])])
+
+    assert result.exit_code == 0, result.output
+    assert "Shared Provider · unavailable · openai" in result.output
+    assert "live → second-upstream" in " ".join(result.output.split())
+    first_heading = "Shared Provider · available · openai" if show_all else "Shared Provider · openai"
+    lines = result.output.splitlines()
+    assert lines[0] == first_heading
+    assert lines[1].startswith("  Active Model") and lines[1].endswith("live@available")
 
 
 def test_models_with_no_available_models_explains_all_flag(model_config: Config) -> None:

@@ -14,7 +14,9 @@ from klaude_code.tui.transcript_detail import Detail
 def _print_welcome(event: events.WelcomeEvent) -> str:
     out = io.StringIO()
     console = Console(file=out, force_terminal=False, width=200, theme=get_theme().app_theme)
-    console.print(render_welcome(event))
+    renderable = render_welcome(event)
+    if renderable is not None:
+        console.print(renderable)
     return out.getvalue()
 
 
@@ -169,8 +171,9 @@ def test_render_welcome_keeps_per_group_multi_column_layout() -> None:
 def test_render_welcome_shows_startup_update_and_shortcuts() -> None:
     llm_config = LLMConfigParameter(
         protocol=LLMClientProtocol.OPENAI,
-        provider_name="demo",
+        provider_name="demo-provider",
         model_id="gpt-demo",
+        effort="high",
     )
     event = events.WelcomeEvent(
         session_id="s1",
@@ -185,6 +188,10 @@ def test_render_welcome_shows_startup_update_and_shortcuts() -> None:
 
     output = _print_welcome(event)
 
+    assert "Klaude Code v" in output
+    assert "gpt-demo" not in output
+    assert "demo-provider" not in output
+    assert "effort high" not in output
     assert "update" in output
     assert "PyPI 9.9.9 available." in output
     assert "shortcuts" in output
@@ -193,6 +200,17 @@ def test_render_welcome_shows_startup_update_and_shortcuts() -> None:
     assert "(this chat)" not in output
     assert "paste image" in output
     assert "├──" in output
+
+
+def test_render_welcome_skips_legacy_model_only_event() -> None:
+    event = events.WelcomeEvent(
+        session_id="s1",
+        work_dir="/tmp",
+        llm_config=LLMConfigParameter(protocol=LLMClientProtocol.OPENAI, provider_name="demo", model_id="gpt-demo"),
+        show_klaude_code_info=False,
+    )
+
+    assert render_welcome(event) is None
 
 
 def test_render_welcome_hides_startup_shortcuts_without_startup_info() -> None:

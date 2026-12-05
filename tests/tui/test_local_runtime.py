@@ -2,15 +2,23 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from prompt_toolkit.application.current import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 
-from klaude_code.agent.runtime.llm import LLMClients
-from klaude_code.protocol import events, message, op
+from klaude_code.agent.runtime.llm import FallbackLLMClient, LLMClients
+from klaude_code.config import Config
+from klaude_code.config.loader import load_user_config_from_disk
+from klaude_code.config.model_matcher import ModelMatchResult
+from klaude_code.protocol import events, message, op, user_interaction
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.session import Session
 from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.client.local import LocalRuntimeClient
+from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
 from tests.fake_llm import FakeLLMClient
 
 
@@ -22,6 +30,79 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> FakeLLMClient:
     monkeypatch.setattr("klaude_code.agent.runtime.agent_ops.build_llm_clients", lambda *_args, **_kwargs: clients)
     monkeypatch.setattr("klaude_code.agent.runtime.llm.clone_llm_client", lambda value: value)
     return client
+
+
+def test_input_footer_tracks_active_fallback_labels_and_effort(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config = Config.model_validate(
+        {
+            "provider_list": [
+                {
+                    "provider_name": "primary",
+                    "api_key": "test-key",
+                    "protocol": "openai",
+                    "model_list": [{"model_id": "original-model"}],
+                },
+                {
+                    "provider_name": "backup",
+                    "provider_label": "ChatGPT",
+                    "api_key": "test-key",
+                    "protocol": "openai",
+                    "model_list": [
+                        {
+                            "model_id": "gpt-6.2-sol",
+                            "model_label": "GPT 6.2 Sol",
+                            "supported_efforts": ["low", "high"],
+                            "speeds": {"fast": {"fast_mode": True}},
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    primary = "original-model@primary"
+    llm_client = FallbackLLMClient(config.iter_model_config_candidates([primary, "gpt-6.2-sol:high:fast@backup"]))
+
+    async def consume(_envelope: events.EventEnvelope) -> None:
+        pass
+
+    client = LocalRuntimeClient(None, on_envelope=consume, work_dir=tmp_path)
+    session = SimpleNamespace(
+        model_config_name=primary, work_dir=tmp_path, title=None, user_messages=[], conversation_history=[]
+    )
+    agent = SimpleNamespace(
+        session=session,
+        profile=SimpleNamespace(llm_client=llm_client),
+        steering_snapshot=tuple,
+        follow_up_snapshot=tuple,
+    )
+    actor = SimpleNamespace(get_agent=lambda: agent)
+    registry = SimpleNamespace(get_session_actor=lambda _session_id: actor)
+    monkeypatch.setattr(client, "_components", SimpleNamespace(runtime=SimpleNamespace(session_registry=registry)))
+
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        prompt = PromptToolkitInput(
+            get_current_model_config_name=lambda: client.session_info().model_config_name,
+            get_active_model_name=lambda: client.session_info().active_model_name,
+            get_current_model_provider_name=lambda: client.session_info().provider_name,
+            get_current_model_effort=lambda: client.session_info().effort,
+            get_current_model_speed=lambda: client.session_info().speed,
+            get_model_label=lambda: client.session_info().model_label,
+            get_provider_label=lambda: client.session_info().provider_label,
+        )
+
+    def footer_model() -> str:
+        client._refresh_info()
+        return "".join(fragment[1] for fragment in prompt._build_prompt_context_fragments()).split(" > ", 1)[1]
+
+    assert footer_model() == "original-model via primary"
+    assert llm_client.fallback_to_next() is not None
+    assert footer_model() == "GPT 6.2 Sol high fast via ChatGPT"
+    assert client.session_info().model_config_name == primary
+    assert client.session_info().active_model_name == "gpt-6.2-sol"
+    assert client.session_info().provider_name == "backup"
+
+    llm_client.apply_effort("low")
+    assert footer_model() == "GPT 6.2 Sol low fast via ChatGPT"
 
 
 def test_local_turn_replay_and_shutdown(fake_llm: FakeLLMClient, tmp_path: Path) -> None:
@@ -63,6 +144,125 @@ def test_local_turn_replay_and_shutdown(fake_llm: FakeLLMClient, tmp_path: Path)
         before = fake_llm.call_count
         await resumed.close()
         assert fake_llm.call_count == before
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("use_picker", [False, True], ids=["ctrl-l", "slash-model"])
+def test_model_switch_remembers_effort_and_refreshes_snapshot_without_a_transcript_event(
+    fake_llm: FakeLLMClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_picker: bool
+) -> None:
+    base_selector = "next-model@switch-test"
+    selector = "next-model:high@switch-test"
+    prior_default = "default-model@switch-test"
+    config = Config.model_validate(
+        {
+            "main_model": prior_default,
+            "provider_list": [
+                {
+                    "provider_name": "switch-test",
+                    "provider_label": "Test Provider",
+                    "protocol": "openai",
+                    "api_key": "test-only-key",
+                    "model_list": [
+                        {"model_id": "default-model"},
+                        {
+                            "model_id": "next-model",
+                            "model_label": "Next Model",
+                            "effort": "medium",
+                            "supported_efforts": ["medium", "high"],
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr("klaude_code.agent.runtime.config_ops.load_config", lambda: config)
+    monkeypatch.setattr("klaude_code.tui.client.local.load_config", lambda: config)
+    monkeypatch.setattr(
+        "klaude_code.agent.runtime.config_ops.match_model_from_config",
+        lambda _: ModelMatchResult(matched_model=None, filtered_models=config.iter_model_entries(), filter_hint=None),
+    )
+
+    async def run() -> None:
+        received: list[events.Event] = []
+        snapshots: list[SessionInfoSnapshot] = []
+        resume_display = asyncio.Event()
+
+        async def consume(envelope: events.EventEnvelope) -> None:
+            received.append(envelope.event)
+
+        client = LocalRuntimeClient(
+            None, on_envelope=consume, on_session_info=snapshots.append, work_dir=tmp_path, vanilla=True
+        )
+        await client.start()
+        client.start_display()
+        try:
+            await client.wait_for_display_idle()
+            assert any(isinstance(event, events.WelcomeEvent) for event in received)
+            assert client.session_info().active_model_name == fake_llm.get_llm_config().model_id
+            received.clear()
+            consume_envelope = client.consume_envelope
+
+            async def stalled_display(envelope: events.EventEnvelope) -> None:
+                await resume_display.wait()
+                await consume_envelope(envelope)
+
+            if use_picker:
+
+                async def select_in_modal() -> None:
+                    request = await client.interaction_requests().get()
+                    monkeypatch.setattr(client, "consume_envelope", stalled_display)
+                    await client.submit(
+                        op.UserInteractionRespondOperation(
+                            session_id=client.session_id,
+                            request_id=request.request_id,
+                            response=user_interaction.UserInteractionResponse(
+                                status="submitted",
+                                payload=user_interaction.OperationSelectResponsePayload(
+                                    selected_option_id=selector,
+                                    save_as_default=False,
+                                    model_efforts={base_selector: "high"},
+                                ),
+                            ),
+                        )
+                    )
+
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        client.submit_and_wait(op.RequestModelOperation(session_id=client.session_id)),
+                        select_in_modal(),
+                    ),
+                    timeout=3,
+                )
+            else:
+                monkeypatch.setattr(client, "consume_envelope", stalled_display)
+                await asyncio.wait_for(
+                    client.submit_and_wait(
+                        op.ChangeModelOperation(
+                            session_id=client.session_id, model_name=selector, model_efforts={base_selector: "high"}
+                        )
+                    ),
+                    timeout=3,
+                )
+            assert client.session_info() == snapshots[-1]
+            assert snapshots[-1].model_config_name == selector
+            assert snapshots[-1].model_label == "Next Model"
+            assert snapshots[-1].provider_label == "Test Provider"
+            assert snapshots[-1].effort == "high"
+            saved = load_user_config_from_disk()
+            assert saved is not None
+            assert saved.main_model == prior_default
+            assert saved.model_efforts == {base_selector: "high"}
+            assert (await client.get_model_catalog()).model_efforts == saved.model_efforts
+
+            resume_display.set()
+            await client.wait_for_display_idle()
+            assert any(isinstance(event, events.OperationFinishedEvent) for event in received)
+            assert not any(isinstance(event, events.WelcomeEvent | events.ModelChangedEvent) for event in received)
+        finally:
+            resume_display.set()
+            await client.close()
 
     asyncio.run(run())
 

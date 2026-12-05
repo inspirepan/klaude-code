@@ -9,7 +9,6 @@ from rich.console import Group, RenderableType
 from rich.text import Text
 from rich.tree import Tree
 
-from klaude_code.config.formatters import format_model_params
 from klaude_code.log import is_debug_enabled
 from klaude_code.protocol import events
 from klaude_code.tui.components.rich.quote import Quote
@@ -371,8 +370,8 @@ def _build_context_renderables(
     return renderables
 
 
-def render_welcome(e: events.WelcomeEvent, *, detail: Detail = Detail.FULL) -> RenderableType:
-    """Render the welcome panel with model info and settings."""
+def render_welcome(e: events.WelcomeEvent, *, detail: Detail = Detail.FULL) -> RenderableType | None:
+    """Render startup information and session context."""
     debug_mode = is_debug_enabled()
     renderables: list[RenderableType] = []
 
@@ -382,35 +381,13 @@ def render_welcome(e: events.WelcomeEvent, *, detail: Detail = Detail.FULL) -> R
             Text.assemble(("Klaude Code", klaude_code_style), (f" v{get_display_version()}", ThemeKey.WELCOME_INFO))
         )
 
-    model_label = Text.assemble(
-        (str(e.llm_config.model_id), ThemeKey.WELCOME_INFO_BOLD),
-        (" via ", ThemeKey.WELCOME_INFO),
-        (e.llm_config.provider_name, ThemeKey.WELCOME_INFO),
-    )
-    param_strings = format_model_params(e.llm_config)
-    if param_strings:
-        model_tree = _RoundedTree(model_label, guide_style=ThemeKey.LINES)
-        thinking = e.llm_config.thinking
-        for param_str in param_strings:
-            effort = None
-            if param_str.startswith("reasoning ") and thinking:
-                effort = thinking.reasoning_effort
-            elif param_str.startswith("effort "):
-                effort = e.llm_config.effort
-
-            label = Text(param_str, style=ThemeKey.WELCOME_INFO)
-            if effort and param_str.endswith(f" {effort}"):
-                label.stylize(ThemeKey.WELCOME_HIGHLIGHT, len(param_str) - len(effort))
-            model_tree.add(label)
-        renderables.append(model_tree)
-    else:
-        renderables.append(model_label)
-
     if e.startup_info is not None:
         if e.startup_info.update_info is not None:
-            renderables.append(Text())
+            if renderables:
+                renderables.append(Text())
             renderables.append(_build_update_tree(e.startup_info.update_info))
-        renderables.append(Text())
+        if renderables:
+            renderables.append(Text())
         renderables.append(_build_shortcuts_tree())
 
     renderables.extend(
@@ -419,11 +396,13 @@ def render_welcome(e: events.WelcomeEvent, *, detail: Detail = Detail.FULL) -> R
             loaded_memories=e.loaded_memories,
             loaded_skills=e.loaded_skills,
             loaded_skill_warnings=e.loaded_skill_warnings,
-            leading_spacing=True,
+            leading_spacing=bool(renderables),
             detail=detail,
         )
     )
 
+    if not renderables:
+        return None
     border_style = ThemeKey.WELCOME_DEBUG_BORDER if debug_mode else ThemeKey.LINES
     panel_content = Quote(Group(*renderables), style=border_style, prefix="▌ ")
 

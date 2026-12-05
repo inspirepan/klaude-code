@@ -63,7 +63,6 @@ class CommandResult(BaseModel):
             | protocol_events.ReplayHistoryEvent
             | protocol_events.SessionStatsEvent
             | protocol_events.ContextUsageEvent
-            | protocol_events.ModelChangedEvent
             | protocol_events.ThinkingChangedEvent
             | protocol_events.SubAgentModelChangedEvent
             | protocol_events.CompactModelChangedEvent

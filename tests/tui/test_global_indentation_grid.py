@@ -102,20 +102,20 @@ def test_layout_grid_constants_and_glyph_widths() -> None:
 
 
 def test_scrollback_l0_components_align_mark_at_col_0_and_body_at_col_2() -> None:
-    welcome_lines = _render_plain_lines(
-        render_welcome(
-            events.WelcomeEvent(
-                session_id="main",
-                work_dir="/tmp",
-                llm_config=LLMConfigParameter(
-                    protocol=LLMClientProtocol.OPENAI,
-                    model_id="test-model",
-                    provider_name="test-provider",
-                ),
+    welcome = render_welcome(
+        events.WelcomeEvent(
+            session_id="main",
+            work_dir="/tmp",
+            llm_config=LLMConfigParameter(
+                protocol=LLMClientProtocol.OPENAI,
+                model_id="test-model",
+                provider_name="test-provider",
             ),
-            detail=Detail.COMPACT,
-        )
+        ),
+        detail=Detail.COMPACT,
     )
+    assert welcome is not None
+    welcome_lines = _render_plain_lines(welcome)
     assert _cell_column(welcome_lines[0], "▌") == 0
     assert _cell_column(welcome_lines[0], "Klaude Code") == L0_CONTENT_INDENT
 

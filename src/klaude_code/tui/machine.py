@@ -941,10 +941,6 @@ class _NoticeSpec:
 
 # Each builder takes its own concrete event type rather than a lambda over `Any`, so renaming or
 # removing a field on one of these events is a type error here instead of a silent format failure.
-def _model_changed_text(e: events.ModelChangedEvent) -> str:
-    return f"Switched to: {e.model_id}{' (saved as default)' if e.saved_as_default else ''}"
-
-
 def _thinking_changed_text(e: events.ThinkingChangedEvent) -> str:
     return f"Thinking changed: {e.previous} -> {e.current}"
 
@@ -974,7 +970,6 @@ def _fallback_model_config_warn_text(e: events.FallbackModelConfigWarnEvent) -> 
 
 # Config-change events that render as one notice line: event type -> notice text (+ style).
 _NOTICE_EVENT_SPECS: dict[type[events.Event], _NoticeSpec] = {
-    events.ModelChangedEvent: _NoticeSpec(_model_changed_text),
     events.ThinkingChangedEvent: _NoticeSpec(_thinking_changed_text),
     events.SubAgentModelChangedEvent: _NoticeSpec(_sub_agent_model_changed_text),
     events.CompactModelChangedEvent: _NoticeSpec(_compact_model_changed_text),

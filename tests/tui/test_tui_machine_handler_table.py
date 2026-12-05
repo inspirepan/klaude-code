@@ -40,7 +40,6 @@ EXPECTED_HANDLED_EVENT_NAMES = {
     "ForkSummaryEvent",
     "SessionStatsEvent",
     "ContextUsageEvent",
-    "ModelChangedEvent",
     "ThinkingChangedEvent",
     "SubAgentModelChangedEvent",
     "CompactModelChangedEvent",
@@ -99,7 +98,7 @@ def test_handler_without_matching_event_class_raises(monkeypatch: pytest.MonkeyP
 
 
 def test_handler_shadowing_a_notice_event_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(DisplayStateMachine, "_handle_ModelChangedEvent", lambda self, e, **kw: [], raising=False)
+    monkeypatch.setattr(DisplayStateMachine, "_handle_ThinkingChangedEvent", lambda self, e, **kw: [], raising=False)
     with pytest.raises(RuntimeError, match="duplicate"):
         _build_event_handlers()
 
@@ -122,12 +121,6 @@ def _notice(event: events.Event) -> events.NoticeEvent:
 @pytest.mark.parametrize(
     ("event", "expected_content", "expected_style"),
     [
-        (events.ModelChangedEvent(session_id="main", model_id="opus"), "Switched to: opus", None),
-        (
-            events.ModelChangedEvent(session_id="main", model_id="opus", saved_as_default=True),
-            "Switched to: opus (saved as default)",
-            None,
-        ),
         (
             events.ThinkingChangedEvent(session_id="main", previous="off", current="high"),
             "Thinking changed: off -> high",

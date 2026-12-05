@@ -310,7 +310,7 @@ class PromptToolkitInput(InputProviderABC):
         on_prompt_start: Callable[[], None] | None = None,
         on_prompt_end: Callable[[], None] | None = None,
         on_user_activity: Callable[[], None] | None = None,
-        on_change_model: Callable[[str, bool], Awaitable[None]] | None = None,
+        on_change_model: Callable[[ModelSelectionResult], Awaitable[None]] | None = None,
         on_cycle_effort: Callable[[], Awaitable[None]] | None = None,
         get_current_model_config_name: Callable[[], str | None] | None = None,
         get_active_model_name: Callable[[], str | None] | None = None,
@@ -329,6 +329,8 @@ class PromptToolkitInput(InputProviderABC):
         program_status: ProgramStatusReporter | None = None,
         exit_as_input: bool = False,
         draft_store: SessionDraftStore | None = None,
+        get_model_label: Callable[[], str | None] | None = None,
+        get_provider_label: Callable[[], str | None] | None = None,
     ):
         self._exit_as_input = exit_as_input
         self._prompt_text = prompt
@@ -346,6 +348,8 @@ class PromptToolkitInput(InputProviderABC):
         self._get_current_model_provider_name = get_current_model_provider_name
         self._get_current_model_effort = get_current_model_effort
         self._get_current_model_speed = get_current_model_speed
+        self._get_model_label = get_model_label
+        self._get_provider_label = get_provider_label
         self._command_info_provider = command_info_provider
         self._dequeue_pending_messages = dequeue_pending_messages
         self._request_interrupt = request_interrupt
@@ -644,6 +648,9 @@ class PromptToolkitInput(InputProviderABC):
     def set_startup_loading_title(self, title: str | None) -> None:
         self._bottom_bar.set_startup_loading_title(title)
 
+    def refresh_model_footer(self) -> None:
+        self._invalidate_app()
+
     def _invalidate_app(self) -> None:
         with contextlib.suppress(Exception):
             self._session.app.invalidate()
@@ -929,7 +936,14 @@ class PromptToolkitInput(InputProviderABC):
         ]
         if not model_name:
             return fragments
-        fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_name)])
+        model_label: str | None = None
+        if self._get_model_label is not None:
+            with contextlib.suppress(Exception):
+                model_label = self._get_model_label()
+        if self._get_provider_label is not None:
+            with contextlib.suppress(Exception):
+                provider_name = self._get_provider_label() or provider_name
+        fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_label or model_name)])
         if effort and format_model_with_effort(model_name, effort) != model_name:
             fragments.append(("class:accent.blue", f" {effort}"))
         if speed and speed not in model_name.split(":")[1:]:
@@ -1854,10 +1868,6 @@ class PromptToolkitInput(InputProviderABC):
                 return
             if not catalog.models or self._model_picker is None:
                 return
-            initial_raw: str | None = None
-            if self._get_current_model_config_name is not None:
-                with contextlib.suppress(Exception):
-                    initial_raw = self._get_current_model_config_name()
             initial_effort: str | None = None
             if self._get_current_model_effort is not None:
                 with contextlib.suppress(Exception):
@@ -1868,7 +1878,18 @@ class PromptToolkitInput(InputProviderABC):
                 with contextlib.suppress(Exception):
                     initial_speed = get_speed()
 
-            initial_selector = initial_raw
+            active_selector: str | None = None
+            if self._get_active_model_name is not None and self._get_current_model_provider_name is not None:
+                with contextlib.suppress(Exception):
+                    active_name = self._get_active_model_name()
+                    active_provider = self._get_current_model_provider_name()
+                    if active_name and active_provider:
+                        active_selector = f"{active_name}@{active_provider}"
+            initial_raw: str | None = None
+            if active_selector is None and self._get_current_model_config_name is not None:
+                with contextlib.suppress(Exception):
+                    initial_raw = self._get_current_model_config_name()
+            initial_selector = active_selector or initial_raw
             available_by_selector = {m.selector: m for m in catalog.models}
             if initial_raw and initial_raw not in available_by_selector:
                 # Strip modifier tokens (e.g. model:high:fast@provider -> model@provider)
@@ -1878,7 +1899,7 @@ class PromptToolkitInput(InputProviderABC):
                     base_part, provider_part = initial_raw, ""
                 tokens = base_part.split(":")
                 matched_entry = None
-                for cut in range(len(tokens) - 1, 0, -1):
+                for cut in range(len(tokens), 0, -1):
                     candidate_base = ":".join(tokens[:cut])
                     candidate_selector = f"{candidate_base}@{provider_part}" if provider_part else candidate_base
                     if candidate_selector in available_by_selector:
@@ -1904,6 +1925,7 @@ class PromptToolkitInput(InputProviderABC):
                 initial_selector=initial_selector,
                 initial_effort=initial_effort,
                 initial_speed=initial_speed,
+                model_efforts=catalog.model_efforts,
                 allow_save_default=True,
             )
             if not self._model_picker.open():
@@ -1914,7 +1936,7 @@ class PromptToolkitInput(InputProviderABC):
     async def _handle_model_selected(self, result: ModelSelectionResult) -> None:
         if self._on_change_model is None:
             return
-        await self._on_change_model(result.selector, result.save_as_default)
+        await self._on_change_model(result)
 
     # -------------------------------------------------------------------------
     # InputProviderABC implementation

@@ -548,6 +548,37 @@ class TestConfig:
 
         assert merged.sub_agent_model_decision_tree == "- User decision tree."
 
+    @pytest.mark.parametrize(
+        ("overrides", "expected_id", "expected_label"),
+        [
+            ({}, "claude-opus-5-5", "Claude Opus 5.5"),
+            ({"model_id": "claude-opus-5-5"}, "claude-opus-5-5", "Claude Opus 5.5"),
+            ({"model_id": "claude-opus-4-6"}, "claude-opus-4-6", None),
+            (
+                {"model_id": "claude-opus-4-6", "model_label": "Claude Opus 4.6"},
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+            ),
+        ],
+    )
+    def test_builtin_model_label_follows_model_id_override(
+        self, overrides: dict[str, str], expected_id: str, expected_label: str | None
+    ) -> None:
+        user_config = UserConfig(
+            provider_list=[
+                UserProviderConfig(
+                    provider_name="anthropic",
+                    model_list=[ModelConfig.model_validate({"model_name": "opus", **overrides})],
+                )
+            ]
+        )
+
+        merged = merge_configs(user_config, get_builtin_config())
+
+        opus = next(entry for entry in merged.iter_model_entries() if entry.selector == "opus@anthropic")
+        assert opus.model_id == expected_id
+        assert opus.model_label == expected_label
+
     def test_user_speed_override_merges_with_builtin_speeds(self) -> None:
         builtin_config = Config(
             provider_list=[

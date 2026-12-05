@@ -233,12 +233,11 @@ def test_notice_event_passthrough() -> None:
     assert cmds[0].event.content == "hi"
 
 
-def test_model_changed_renders_notice_with_default_note() -> None:
+def test_legacy_model_change_is_parseable_without_rendering_a_notice() -> None:
     m = DisplayStateMachine()
-    cmds = m.transition(events.ModelChangedEvent(session_id="s1", model_id="gpt-x", saved_as_default=True))
-    assert _types(cmds) == ["RenderNotice"]
-    assert isinstance(cmds[0], c.RenderNotice)
-    assert cmds[0].event.content == "Switched to: gpt-x (saved as default)"
+    event = events.parse_event("model.changed", {"session_id": "s1", "model_id": "gpt-x", "saved_as_default": True})
+    assert isinstance(event, events.ModelChangedEvent)
+    assert m.transition(event) == []
 
 
 def test_thinking_changed_renders_notice() -> None:

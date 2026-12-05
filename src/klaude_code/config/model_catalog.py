@@ -7,7 +7,9 @@ def build_model_catalog_entry(entry: ModelEntry) -> ModelCatalogEntry:
     return ModelCatalogEntry(
         selector=entry.selector,
         model_name=entry.model_name,
+        model_label=entry.model_label,
         provider=entry.provider,
+        provider_label=entry.provider_label,
         model_id=entry.model_id,
         model_alias=entry.model_alias,
         params=format_model_params(entry),

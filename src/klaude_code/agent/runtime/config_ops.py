@@ -12,7 +12,7 @@ from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.agent.runtime.llm import FallbackLLMClient, create_llm_client_for_candidates
 from klaude_code.agent.session_stats import build_session_stats_ui_extra
 from klaude_code.config import format_model_preference, load_config, prioritize_model_preference
-from klaude_code.config.config import ModelEntry
+from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_catalog import build_model_catalog_entry
 from klaude_code.config.model_matcher import match_model_from_config
 from klaude_code.config.sub_agent_model import SubAgentModelResolver
@@ -31,6 +31,30 @@ def _model_option(entry: ModelEntry) -> user_interaction.OperationSelectOption:
     )
 
 
+async def _save_model_preferences_if_needed(
+    config: Config, *, default_model: str | None, model_efforts: dict[str, EffortLevel] | None
+) -> bool:
+    previous_preference = config.main_model
+    previous_efforts = config.model_efforts
+    updated_preference = previous_preference
+    if default_model is not None:
+        updated_preference = prioritize_model_preference(previous_preference, default_model)
+    efforts_changed = model_efforts and any(previous_efforts.get(k) != v for k, v in model_efforts.items())
+    if previous_preference == updated_preference and not efforts_changed:
+        return False
+
+    config.main_model = updated_preference
+    if model_efforts:
+        config.model_efforts = previous_efforts | model_efforts
+    try:
+        await config.save()
+    except Exception:
+        config.main_model = previous_preference
+        config.model_efforts = previous_efforts
+        raise
+    return True
+
+
 class ModelSwitcher:
     """Apply model changes to an agent session."""
 
@@ -43,6 +67,7 @@ class ModelSwitcher:
         *,
         model_name: str,
         save_as_default: bool,
+        model_efforts: dict[str, EffortLevel] | None = None,
     ) -> tuple[LLMConfigParameter, str]:
         config = load_config()
         candidates = config.iter_model_config_candidates_with_preference_fallback(model_name, config.main_model)
@@ -51,24 +76,23 @@ class ModelSwitcher:
             raise ValueError(f"Unknown model: {model_name}")
         llm_client = create_llm_client_for_candidates(candidates)
         llm_config = llm_client.get_llm_config()
-        agent.set_model_profile(
-            self._model_profile_provider.build_profile(
-                llm_client,
-                work_dir=agent.session.work_dir,
-                allow_user_interaction=not agent.session.unattended,
-            )
+        profile = self._model_profile_provider.build_profile(
+            llm_client,
+            work_dir=agent.session.work_dir,
+            allow_user_interaction=not agent.session.unattended,
         )
+        if save_as_default or model_efforts:
+            await _save_model_preferences_if_needed(
+                config, default_model=model_name if save_as_default else None, model_efforts=model_efforts
+            )
 
+        agent.set_model_profile(profile)
         agent.session.model_config_name = model_name
         agent.session.model_from_role = False
         agent.session.model_effort = llm_config.effective_effort
         agent.session.model_thinking = llm_config.thinking
         if hasattr(agent.session, "persist_model_state"):
             agent.session.persist_model_state()
-
-        if save_as_default:
-            config.main_model = prioritize_model_preference(config.main_model, model_name)
-            await config.save()
 
         return llm_config, model_name
 
@@ -147,10 +171,11 @@ class ConfigHandler:
     async def handle_change_model(self, operation: op.ChangeModelOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)
         agent = await self._agent_operation_handler.ensure_agent(operation.session_id)
-        llm_config, llm_client_name = await self._model_switcher.change_model(
+        _, llm_client_name = await self._model_switcher.change_model(
             agent,
             model_name=operation.model_name,
             save_as_default=operation.save_as_default,
+            model_efforts=operation.model_efforts,
         )
         self._agent_operation_handler.set_session_main_client(
             session_id=agent.session.id,
@@ -158,28 +183,8 @@ class ConfigHandler:
             model_alias=llm_client_name,
         )
 
-        if operation.emit_switch_message:
-            await self._emit_event(
-                events.ModelChangedEvent(
-                    session_id=agent.session.id,
-                    model_id=llm_config.model_id or llm_client_name,
-                    saved_as_default=operation.save_as_default,
-                )
-            )
-
         if self._on_model_change is not None and self._current_session_id() == agent.session.id:
             self._on_model_change(llm_client_name)
-
-        if operation.emit_welcome_event:
-            await self._emit_event(
-                events.WelcomeEvent(
-                    session_id=agent.session.id,
-                    llm_config=llm_config,
-                    work_dir=str(agent.session.work_dir),
-                    title=agent.session.title,
-                    show_klaude_code_info=False,
-                )
-            )
 
     async def handle_change_thinking(self, operation: op.ChangeThinkingOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)
@@ -198,21 +203,10 @@ class ConfigHandler:
                 )
             )
 
-        if operation.emit_welcome_event:
-            await self._emit_event(
-                events.WelcomeEvent(
-                    session_id=agent.session.id,
-                    work_dir=str(agent.session.work_dir),
-                    llm_config=agent.profile.llm_client.get_llm_config(),
-                    title=agent.session.title,
-                    show_klaude_code_info=False,
-                )
-            )
-
     async def handle_change_effort(self, operation: op.ChangeEffortOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)
         agent = await self._agent_operation_handler.ensure_agent(operation.session_id)
-        previous, current, llm_config = self._model_switcher.change_effort(agent, effort=operation.effort)
+        previous, current, _ = self._model_switcher.change_effort(agent, effort=operation.effort)
 
         if agent.session.model_config_name:
             self._agent_operation_handler.set_session_main_client(
@@ -227,17 +221,6 @@ class ConfigHandler:
                     session_id=agent.session.id,
                     previous=previous or "not set",
                     current=current or "not set",
-                )
-            )
-
-        if operation.emit_welcome_event:
-            await self._emit_event(
-                events.WelcomeEvent(
-                    session_id=agent.session.id,
-                    work_dir=str(agent.session.work_dir),
-                    llm_config=llm_config,
-                    title=agent.session.title,
-                    show_klaude_code_info=False,
                 )
             )
 
@@ -328,6 +311,8 @@ class ConfigHandler:
         initial_value: str | None = None,
         initial_effort: str | None = None,
         initial_speed: str | None = None,
+        query_effort: str | None = None,
+        model_efforts: dict[str, EffortLevel] | None = None,
         allow_save_default: bool = False,
     ) -> user_interaction.OperationSelectResponsePayload | None:
         payload = user_interaction.OperationSelectRequestPayload(
@@ -339,6 +324,8 @@ class ConfigHandler:
             initial_value=initial_value,
             initial_effort=initial_effort,
             initial_speed=initial_speed,
+            query_effort=query_effort,
+            model_efforts=model_efforts or {},
             allow_save_default=allow_save_default,
         )
         response = await self._request_user_interaction(session_id, uuid4().hex, source, payload)
@@ -370,27 +357,6 @@ class ConfigHandler:
         )
         return response.selected_option_id if response is not None else None
 
-    async def _save_main_model_default_if_needed(self, *, session_id: str, model_name: str) -> bool:
-        config = load_config()
-        config.get_model_config(model_name)
-        updated_preference = prioritize_model_preference(config.main_model, model_name)
-        if config.main_model == updated_preference:
-            return False
-
-        config.main_model = updated_preference
-        await config.save()
-        await self._emit_event(
-            events.NoticeEvent(
-                session_id=session_id,
-                content=(
-                    "Main model: "
-                    f"{format_model_preference(config.main_model) or model_name} "
-                    "(saved in ~/.klaude/klaude-config.yaml)"
-                ),
-            )
-        )
-        return True
-
     async def handle_request_model(self, operation: op.RequestModelOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)
 
@@ -412,6 +378,7 @@ class ConfigHandler:
 
             selected_model = match.matched_model
             save_as_default = operation.save_as_default
+            model_efforts: dict[str, EffortLevel] | None = None
             if selected_model is None:
                 if not match.filtered_models:
                     await self._emit_event(
@@ -429,22 +396,28 @@ class ConfigHandler:
                 initial_effort: str | None = None
                 initial_speed: str | None = None
                 current_selector = agent_for_initial.session.model_config_name
-                if current_selector:
-                    parsed = config_for_initial.parse_model_selector_modifiers(current_selector)
-                    if parsed is not None:
-                        initial_value, initial_effort, initial_speed = parsed
-                # Prefer live session effort (e.g. changed via Shift+Tab) over selector defaults.
-                if agent_for_initial.session.model_effort is not None:
-                    initial_effort = agent_for_initial.session.model_effort
+                main_client = self._agent_operation_handler.get_session_llm_clients(operation.session_id).main
+                if isinstance(main_client, FallbackLLMClient):
+                    active = main_client.active_candidate
+                    initial_value = f"{active.base_model_name or active.model_name}@{active.provider}"
+                    active_config = main_client.get_llm_config()
+                    initial_effort = active_config.effective_effort
+                    initial_speed = active_config.effective_speed
+                else:
+                    if current_selector:
+                        parsed = config_for_initial.parse_model_selector_modifiers(current_selector)
+                        if parsed is not None:
+                            initial_value, initial_effort, initial_speed = parsed
+                    if agent_for_initial.session.model_effort is not None:
+                        initial_effort = agent_for_initial.session.model_effort
 
                 picker_search_text = initial_search_text
+                query_effort: str | None = None
                 if picker_search_text:
                     clean_query, query_effort, query_speed = config_for_initial.split_search_query_modifiers(
                         picker_search_text
                     )
                     picker_search_text = clean_query
-                    if query_effort is not None:
-                        initial_effort = query_effort
                     if query_speed is not None:
                         initial_speed = query_speed
 
@@ -460,10 +433,13 @@ class ConfigHandler:
                     initial_value=initial_value,
                     initial_effort=initial_effort,
                     initial_speed=initial_speed,
+                    query_effort=query_effort,
+                    model_efforts=config_for_initial.model_efforts,
                     allow_save_default=True,
                 )
                 if choice is not None:
                     selected_model = choice.selected_option_id
+                    model_efforts = choice.model_efforts
                     if choice.save_as_default is not None:
                         save_as_default = choice.save_as_default
 
@@ -478,12 +454,26 @@ class ConfigHandler:
                 if parsed_selected is not None and parsed_selected[1] != agent.session.model_effort:
                     same_as_current = False
             if same_as_current:
-                if save_as_default:
-                    saved = await self._save_main_model_default_if_needed(
-                        session_id=operation.session_id,
-                        model_name=selected_model,
+                if save_as_default or model_efforts:
+                    config = load_config()
+                    config.get_model_config(selected_model)
+                    saved = await _save_model_preferences_if_needed(
+                        config,
+                        default_model=selected_model if save_as_default else None,
+                        model_efforts=model_efforts,
                     )
                     if saved:
+                        if save_as_default:
+                            await self._emit_event(
+                                events.NoticeEvent(
+                                    session_id=operation.session_id,
+                                    content=(
+                                        "Main model: "
+                                        f"{format_model_preference(config.main_model) or selected_model} "
+                                        "(saved in ~/.klaude/klaude-config.yaml)"
+                                    ),
+                                )
+                            )
                         return
                 await self._emit_event(events.NoticeEvent(session_id=operation.session_id, content="(no change)"))
                 return
@@ -493,10 +483,13 @@ class ConfigHandler:
                     session_id=operation.session_id,
                     model_name=selected_model,
                     save_as_default=save_as_default,
-                    emit_welcome_event=operation.emit_welcome_event,
-                    emit_switch_message=operation.emit_switch_message,
+                    model_efforts=model_efforts,
                 )
             )
+            if save_as_default:
+                await self._emit_event(
+                    events.NoticeEvent(session_id=operation.session_id, content=f"Saved default: {selected_model}")
+                )
 
         await self._agent_operation_handler.run_background_operation(
             operation_id=operation.id,

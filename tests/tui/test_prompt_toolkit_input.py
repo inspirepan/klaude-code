@@ -70,6 +70,8 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._get_active_model_name = None
     prompt_input._get_current_model_provider_name = lambda: "test-provider"
     prompt_input._get_current_model_effort = None
+    prompt_input._get_model_label = None
+    prompt_input._get_provider_label = None
     prompt_input._next_prefill_text = None
     prompt_input._resumed_buffer_text = None
     prompt_input._prompt_suggestion = None
@@ -1696,15 +1698,18 @@ def _build_model_picker_input(get_catalog: Callable[[], Awaitable[ModelCatalog |
 
 
 @pytest.mark.parametrize(
-    ("selector", "expected_base", "expected_effort"),
+    ("selector", "active_selector", "live_effort", "expected_base", "expected_effort"),
     [
-        ("test-model:xhigh@test-provider", "test-model@test-provider", "xhigh"),
-        ("test-model", "test-model", None),
-        (None, None, None),
+        ("test-model:xhigh@test-provider", None, None, "test-model@test-provider", "xhigh"),
+        ("test-model", None, None, "test-model@test-provider", None),
+        ("test-model@test-provider", "another-model@test-provider", "low", "another-model@test-provider", "low"),
+        (None, "another-model@test-provider", "low", "another-model@test-provider", "low"),
     ],
 )
-def test_model_picker_prefill_keeps_the_configured_selector(
+def test_model_picker_prefill_targets_the_current_row(
     selector: str | None,
+    active_selector: str | None,
+    live_effort: str | None,
     expected_base: str | None,
     expected_effort: str | None,
 ) -> None:
@@ -1718,14 +1723,21 @@ def test_model_picker_prefill_keeps_the_configured_selector(
                         provider="test-provider",
                         supported_efforts=["low", "medium", "high", "xhigh"],
                         default_effort="medium",
-                    )
+                    ),
+                    ModelCatalogEntry(
+                        selector="another-model@test-provider", model_name="another-model", provider="test-provider"
+                    ),
                 ],
                 revision=1,
+                model_efforts={"another-model@test-provider": "high"},
             )
 
         prompt_input = _build_model_picker_input(get_catalog)
         prompt_input._get_current_model_config_name = lambda: selector
-        prompt_input._get_active_model_name = lambda: "sonnet"
+        active_name, _, active_provider = (active_selector or "").partition("@")
+        prompt_input._get_active_model_name = lambda: active_name or None
+        prompt_input._get_current_model_provider_name = lambda: active_provider or None
+        prompt_input._get_current_model_effort = lambda: live_effort
 
         prompt_input._open_model_picker()
         await prompt_input._model_catalog_task
@@ -1734,7 +1746,41 @@ def test_model_picker_prefill_keeps_the_configured_selector(
         assert content["models"]
         assert content["initial_selector"] == expected_base
         assert content["initial_effort"] == expected_effort
+        assert content["model_efforts"] == {"another-model@test-provider": "high"}
         prompt_input._model_picker.open.assert_called_once()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("speed", [None, "ultra"])
+@pytest.mark.parametrize("selector", [None, "primary:fast@test-provider"])
+def test_model_picker_prefills_speed_from_active_fallback(speed: str | None, selector: str | None) -> None:
+    async def _run() -> None:
+        async def get_catalog() -> ModelCatalog:
+            return ModelCatalog(
+                models=[
+                    ModelCatalogEntry(
+                        selector=f"{model}@test-provider",
+                        model_name=model,
+                        provider="test-provider",
+                        supported_speeds=["fast", "ultra"],
+                    )
+                    for model in ("primary", "backup")
+                ],
+                revision=1,
+            )
+
+        prompt_input = _build_model_picker_input(get_catalog)
+        prompt_input._get_current_model_config_name = lambda: selector
+        prompt_input._get_active_model_name = lambda: "backup"
+        prompt_input._get_current_model_provider_name = lambda: "test-provider"
+        prompt_input._get_current_model_speed = lambda: speed
+        prompt_input._open_model_picker()
+        await prompt_input._model_catalog_task
+
+        content = prompt_input._model_picker.set_content.call_args.kwargs
+        assert content["initial_selector"] == "backup@test-provider"
+        assert content["initial_speed"] == speed
 
     asyncio.run(_run())
 

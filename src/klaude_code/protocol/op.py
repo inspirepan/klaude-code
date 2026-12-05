@@ -171,13 +171,7 @@ class ChangeModelOperation(Operation):
     session_id: str
     model_name: str
     save_as_default: bool = False
-    # When False, do not emit WelcomeEvent (which renders a banner/panel).
-    # This is useful for in-prompt model switching where extra output is noisy.
-    emit_welcome_event: bool = True
-
-    # When False, do not emit the "Switched to: …" developer message.
-    # This is useful for in-prompt model switching where extra output is noisy.
-    emit_switch_message: bool = True
+    model_efforts: dict[str, EffortLevel] | None = None
 
     async def execute(self, handler: OperationHandler) -> None:
         await handler.handle_change_model(self)
@@ -201,7 +195,6 @@ class ChangeThinkingOperation(Operation):
     type: OperationType = OperationType.CHANGE_THINKING
     session_id: str
     thinking: Thinking
-    emit_welcome_event: bool = True
     emit_switch_message: bool = True
 
     async def execute(self, handler: OperationHandler) -> None:
@@ -214,7 +207,6 @@ class ChangeEffortOperation(Operation):
     type: OperationType = OperationType.CHANGE_EFFORT
     session_id: str
     effort: EffortLevel
-    emit_welcome_event: bool = False
     emit_switch_message: bool = False
 
     async def execute(self, handler: OperationHandler) -> None:
@@ -246,8 +238,6 @@ class RequestModelOperation(Operation):
     session_id: str
     initial_search_text: str | None = None
     save_as_default: bool = True
-    emit_welcome_event: bool = True
-    emit_switch_message: bool = True
 
     async def execute(self, handler: OperationHandler) -> None:
         await handler.handle_request_model(self)

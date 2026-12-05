@@ -5,6 +5,7 @@ provider_list:
 
 # ######################################## youtu-anthropic ########################################
 - provider_name: youtu-anthropic
+  provider_label: Youtu Anthropic
   disabled: true
   protocol: anthropic
   api_key: ${YOUTU_API_KEY}
@@ -12,6 +13,7 @@ provider_list:
   model_list:
 
   - model_name: fable
+    model_label: Claude Fable 5.1
     model_alias: [ claude-fable-5-1 ]
     model_id: claude-fable-5-1
     max_tokens: 128000
@@ -23,6 +25,7 @@ provider_list:
     cost: { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 }
 
   - model_name: sonnet
+    model_label: Claude Sonnet 5.5
     model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
     model_id: claude-sonnet-5-5
     context_limit: 1000000
@@ -33,6 +36,7 @@ provider_list:
     cost: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
 
   - model_name: opus
+    model_label: Claude Opus 5.5
     model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
     model_id: claude-opus-5-5
     max_tokens: 128000
@@ -44,6 +48,7 @@ provider_list:
     cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
   - model_name: opus-4-6
+    model_label: Claude Opus 4.6
     model_alias: [ claude-opus-4-6 ]
     model_id: claude-opus-4-6
     context_limit: 1000000
@@ -54,6 +59,7 @@ provider_list:
     cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 }
 
   - model_name: haiku
+    model_label: Claude Haiku 5.5
     model_alias: [ claude-haiku-5-5 ]
     model_id: claude-haiku-5-5
     max_tokens: 128000
@@ -67,12 +73,14 @@ provider_list:
 
 # ######################################## anthropic ########################################
 - provider_name: anthropic
+  provider_label: Anthropic
   protocol: anthropic
   api_key: ${ANTHROPIC_API_KEY}
   model_list:
 
   - &fable
     model_name: fable
+    model_label: Claude Fable 5.2
     model_id: claude-fable-5-2
     max_tokens: 128000
     context_limit: 1000000
@@ -84,6 +92,7 @@ provider_list:
 
   - &sonnet
     model_name: sonnet
+    model_label: Claude Sonnet 5.5
     model_alias: [ sonnet-5-5, sonnet55, claude-sonnet-5-5 ]
     model_id: claude-sonnet-5-5
     context_limit: 1000000
@@ -95,6 +104,7 @@ provider_list:
 
   - &opus_base
     model_name: opus
+    model_label: Claude Opus 5.5
     model_alias: [ opus-5-5, opus55, claude-opus-5-5 ]
     model_id: claude-opus-5-5
     max_tokens: 128000
@@ -111,6 +121,7 @@ provider_list:
 
   - &haiku
     model_name: haiku
+    model_label: Claude Haiku 5.5
     model_alias: [ claude-haiku-5-5 ]
     model_id: claude-haiku-5-5
     max_tokens: 128000
@@ -122,6 +133,7 @@ provider_list:
 
 # ######################################## aws-bedrock ########################################
 - provider_name: aws-bedrock
+  provider_label: AWS Bedrock
   protocol: bedrock
   aws_access_key: ${AWS_BEDROCK_ACCESS_KEY_ID|AWS_ACCESS_KEY_ID}
   aws_secret_key: ${AWS_BEDROCK_SECRET_ACCESS_KEY|AWS_SECRET_ACCESS_KEY}
@@ -143,6 +155,7 @@ provider_list:
 
 # ######################################## openai ########################################
 - provider_name: openai
+  provider_label: OpenAI
   protocol: responses
   api_key: ${OPENAI_API_KEY}
   model_list:
@@ -150,6 +163,7 @@ provider_list:
   # Use short-context pricing and compact before 272K input tokens.
   - &gpt62astra
     model_name: gpt-6.2-astra
+    model_label: GPT 6.2 Astra
     model_alias: [ gpt-6, astra ]
     model_id: gpt-6.2-astra
     max_tokens: 128000
@@ -168,6 +182,7 @@ provider_list:
 
   - &gpt55
     model_name: gpt-5.5
+    model_label: GPT 5.5
     model_id: gpt-5.5
     max_tokens: 128000
     context_limit: 400000
@@ -186,6 +201,7 @@ provider_list:
 
   - &gpt62sol
     model_name: gpt-6.2-sol
+    model_label: GPT 6.2 Sol
     model_id: gpt-6.2-sol
     max_tokens: 128000
     context_limit: 400000
@@ -203,6 +219,7 @@ provider_list:
 
   - &gpt62sol_pro
     model_name: gpt-6.2-sol-pro
+    model_label: GPT 6.2 Sol Pro
     model_alias: [ gpt-6.2-sol:pro, gpt-6.2-sol:pro:max ]
     model_id: gpt-6.2-sol
     max_tokens: 128000
@@ -216,6 +233,7 @@ provider_list:
 
   - &gpt61terra
     model_name: gpt-6.1-terra
+    model_label: GPT 6.1 Terra
     model_id: gpt-6.1-terra
     max_tokens: 128000
     context_limit: 400000
@@ -233,6 +251,7 @@ provider_list:
 
   - &gpt6luna
     model_name: gpt-6-luna
+    model_label: GPT 6 Luna
     model_id: gpt-6-luna
     max_tokens: 128000
     context_limit: 400000
@@ -244,12 +263,14 @@ provider_list:
 
 # ######################################## google ########################################
 - provider_name: google
+  provider_label: Google
   protocol: google
   api_key: ${GEMINI_API_KEY}
   model_list:
 
   - &gemini4_carbon
     model_name: gemini-4-carbon
+    model_label: Gemini 4 Carbon
     model_alias: [ carbon ]
     model_id: gemini-4-carbon
     context_limit: 1048576
@@ -261,6 +282,7 @@ provider_list:
 
   - &gemini4_neon
     model_name: gemini-4-neon
+    model_label: Gemini 4 Neon
     model_alias: [ neon ]
     model_id: gemini-4-neon
     context_limit: 1048576
@@ -272,6 +294,7 @@ provider_list:
 
   - &gemini4_hydrogen
     model_name: gemini-4-hydrogen
+    model_label: Gemini 4 Hydrogen
     model_alias: [ hydrogen ]
     model_id: gemini-4-hydrogen
     context_limit: 1048576
@@ -283,6 +306,7 @@ provider_list:
 
   - &gemini_flash_lite
     model_name: gemini-flash-lite
+    model_label: Gemini 3.5 Flash Lite
     model_id: gemini-3.5-flash-lite
     context_limit: 1048576
     thinking:
@@ -293,12 +317,14 @@ provider_list:
 # DeepSeek V4.1 Flash pricing (CNY / million tokens, effective 2026-09-10):
 # peak hours are Beijing time 09:00-12:00 and 14:00-18:00 at 2x the off-peak price.
 - provider_name: deepseek
+  provider_label: DeepSeek
   protocol: anthropic
   api_key: ${DEEPSEEK_API_KEY}
   base_url: https://api.deepseek.com/anthropic
   model_list:
 
   - model_name: deepseek-flash
+    model_label: DeepSeek V4.1 Flash
     model_alias: [ dsf, v4-flash, v4-flash:no-thinking, deepseek-flash:no-thinking ]
     model_id: deepseek-flash
     context_limit: 1000000
@@ -319,12 +345,14 @@ provider_list:
 
 # ######################################## moonshot-cn ########################################
 - provider_name: moonshot-cn
+  provider_label: Moonshot China
   protocol: anthropic
   api_key: ${MOONSHOT_API_KEY}
   base_url: https://api.moonshot.cn/anthropic
   model_list:
 
   - model_name: kimi
+    model_label: Kimi K3.1 Pro
     model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
     model_id: kimi-k3.1-pro
     max_tokens: 131072
@@ -339,12 +367,14 @@ provider_list:
 
 # ######################################## moonshot-ai ########################################
 - provider_name: moonshot-ai
+  provider_label: Moonshot Global
   protocol: openai
   api_key: ${MOONSHOT_API_KEY}
   base_url: https://api.moonshot.ai/v1
   model_list:
 
   - model_name: kimi
+    model_label: Kimi K3.1 Pro
     model_alias: [ k3.1-pro, kimi-k3.1-pro, kimi:code ]
     model_id: kimi-k3.1-pro
     max_tokens: 131072
@@ -361,12 +391,14 @@ provider_list:
 # ######################################## opencode-go ########################################
 # Subscription quota is metered in USD at the published Go token rates.
 - provider_name: opencode-go
+  provider_label: OpenCode Go
   protocol: openai
   api_key: ${OPENCODE_GO_API_KEY|OPENCODE_API_KEY}
   base_url: https://opencode.ai/inference/go/openai/v1
   model_list:
 
   - model_name: deepseek-flash
+    model_label: DeepSeek V4.1 Flash
     model_alias: [ dsf, v4.1-flash, deepseek-v4.1-flash ]
     model_id: deepseek-v4.1-flash
     max_tokens: 384000
@@ -380,6 +412,7 @@ provider_list:
 
 # ######################################## chatgpt ########################################
 - provider_name: chatgpt
+  provider_label: ChatGPT
   protocol: chatgpt_oauth
   model_list:
 
@@ -391,6 +424,7 @@ provider_list:
 
 # ######################################## openrouter ########################################
 - provider_name: openrouter
+  provider_label: OpenRouter
   protocol: openrouter
   api_key: ${OPENROUTER_API_KEY}
   model_list:
@@ -412,6 +446,7 @@ provider_list:
         cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }
 
   - model_name: gpt-6.2-sol-pro
+    model_label: GPT 6.2 Sol Pro
     model_alias: [ gpt-6.2-sol:pro, gpt-6.2-sol:pro:max ]
     model_id: openai/gpt-6.2-sol-pro
     max_tokens: 128000
@@ -463,6 +498,7 @@ provider_list:
 
 # ######################################## youtu-gemini ########################################
 - provider_name: youtu-gemini
+  provider_label: Youtu Gemini
   protocol: google
   api_key: ${YOUTU_API_KEY}
   base_url: https://api.youtu.uk/gemini

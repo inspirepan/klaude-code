@@ -27,6 +27,8 @@ class SessionInfoSnapshot:
     #: prompt bar falls back to ``model_config_name`` when it is absent.
     active_model_name: str | None = None
     provider_name: str | None = None
+    model_label: str | None = None
+    provider_label: str | None = None
     effort: str | None = None
     supported_efforts: tuple[str, ...] = field(default_factory=tuple)
     speed: str | None = None

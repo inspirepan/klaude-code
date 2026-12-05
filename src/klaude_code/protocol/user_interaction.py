@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from klaude_code.protocol.llm_param import EffortLevel
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
 
 
@@ -56,6 +57,8 @@ class OperationSelectRequestPayload(BaseModel):
     initial_value: str | None = None
     initial_effort: str | None = None
     initial_speed: str | None = None
+    query_effort: str | None = None
+    model_efforts: dict[str, EffortLevel] = Field(default_factory=dict)
     allow_save_default: bool = False
 
 
@@ -82,6 +85,7 @@ class OperationSelectResponsePayload(BaseModel):
     kind: Literal["operation_select"] = "operation_select"
     selected_option_id: str
     save_as_default: bool | None = None
+    model_efforts: dict[str, EffortLevel] | None = None
 
 
 type UserInteractionResponsePayload = AskUserQuestionResponsePayload | OperationSelectResponsePayload

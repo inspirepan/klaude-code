@@ -127,7 +127,7 @@ def test_startup_picker_cancellation(monkeypatch: pytest.MonkeyPatch, interactiv
         monkeypatch.setattr("klaude_code.cli.history.select_history", select)
         args = ["-r"]
     else:
-        config = SimpleNamespace(main_model=None, iter_model_config_candidates=lambda _: [])
+        config = SimpleNamespace(main_model=None, model_efforts={}, iter_model_config_candidates=lambda _: [])
         monkeypatch.setattr("klaude_code.config.load_config", lambda: config)
         monkeypatch.setattr(model_picker, "load_config", lambda: config)
         monkeypatch.setattr(

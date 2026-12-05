@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ class FakeRuntimeClient:
         self.dequeue_calls = 0
         self.task_requests: list[TaskRequest] = []
         self.model_catalog = ModelCatalog(models=[], revision=0)
+        self.on_session_info: Callable[[SessionInfoSnapshot], None] | None = None
         self.hold_run_ops = False
         self.owned_tasks_running = False
 
@@ -282,6 +284,9 @@ class FakeInputProvider:
     def set_startup_loading_title(self, title: str | None) -> None:
         del title
 
+    def refresh_model_footer(self) -> None:
+        self.call_log.append(("model_footer", self.kwargs["get_model_label"]()))
+
     def request_exit(self) -> None:
         self.exit_requests += 1
 
@@ -366,7 +371,11 @@ def run_scenario(
     if runner_module.select_one is _DEFAULT_SELECTOR:
         monkeypatch.setattr(runner_module, "select_one", lambda **_kwargs: True)
 
-    monkeypatch.setattr(runner_module, "LocalRuntimeClient", lambda *a, **k: fake_client)
+    def build_client(*_args: Any, **kwargs: Any) -> FakeRuntimeClient:
+        fake_client.on_session_info = kwargs["on_session_info"]
+        return fake_client
+
+    monkeypatch.setattr(runner_module, "LocalRuntimeClient", build_client)
     monkeypatch.setattr(runner_module, "PromptToolkitInput", FakeInputProvider)
     monkeypatch.setattr(runner_module, "TUIDisplay", FakeDisplay)
     monkeypatch.setattr(runner_module, "update_terminal_title", lambda *a, **k: None)
@@ -434,7 +443,25 @@ async def _settle() -> None:
 # -- tests ------------------------------------------------------------------
 
 
-def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_model_snapshot_change_invalidates_footer_without_a_display_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
+        provider = FakeInputProvider.instance
+        assert provider is not None
+        assert client.on_session_info is not None
+        for changes in ({"model_label": "Old Model"}, {"model_label": "New Model"}, {"title": "New title"}):
+            client._info = replace(client.session_info(), **changes)
+            client.on_session_info(client.session_info())
+        assert [call for call in provider.call_log if call[0] == "model_footer"] == [
+            ("model_footer", "Old Model"),
+            ("model_footer", "New Model"),
+        ]
+        yield UserInputPayload(text="/exit")
+
+    run_scenario(monkeypatch, script)
+
+
+@pytest.mark.parametrize("save_as_default", [False, True])
+def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.MonkeyPatch, save_as_default: bool) -> None:
     catalog_model = ModelCatalogEntry(
         selector="catalog-model@catalog-provider",
         model_name="catalog-model",
@@ -451,14 +478,20 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
         *,
         models: list[Any],
         leading_items: list[Any] | None = None,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> Any:
         from klaude_code.tui.terminal.model_selector import ModelSelectionResult
 
         captured_models.extend(models)
         if leading_items:
             captured_leading.extend(leading_items)
-        return ModelSelectionResult(selector=catalog_model.selector, save_as_default=False)
+        assert kwargs["model_efforts"] == {catalog_model.selector: "medium"}
+        assert kwargs["query_effort"] == "high"
+        return ModelSelectionResult(
+            selector=catalog_model.selector,
+            save_as_default=save_as_default,
+            model_efforts={catalog_model.selector: "high"},
+        )
 
     monkeypatch.setattr(runner_module, "select_model_modal", fake_select_model_modal)
 
@@ -471,6 +504,9 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
                 payload=user_interaction.OperationSelectRequestPayload(
                     header="Model",
                     question="Select a model:",
+                    allow_save_default=True,
+                    query_effort="high",
+                    model_efforts={catalog_model.selector: "medium"},
                     options=[
                         user_interaction.OperationSelectOption(
                             id="__default__", label="Use default behavior", description="Inherit main model"
@@ -495,7 +531,33 @@ def test_model_interaction_uses_typed_catalog_metadata(monkeypatch: pytest.Monke
     response = client.ops_of(op.UserInteractionRespondOperation)[0].response
     assert isinstance(response.payload, user_interaction.OperationSelectResponsePayload)
     assert response.payload.selected_option_id == catalog_model.selector
-    assert response.payload.save_as_default is False
+    assert response.payload.save_as_default is save_as_default
+    assert response.payload.model_efforts == {catalog_model.selector: "high"}
+
+
+@pytest.mark.parametrize("save_as_default", [False, True])
+def test_prompt_picker_submits_all_saved_efforts(monkeypatch: pytest.MonkeyPatch, save_as_default: bool) -> None:
+    from klaude_code.tui.terminal.model_selector import ModelSelectionResult
+
+    selection = ModelSelectionResult(
+        selector="one:high@provider",
+        save_as_default=save_as_default,
+        model_efforts={"one@provider": "high", "two@provider": "low"},
+    )
+
+    async def script(_client: FakeRuntimeClient) -> AsyncGenerator[UserInputPayload]:
+        assert FakeInputProvider.instance is not None
+        await FakeInputProvider.instance.kwargs["on_change_model"](selection)
+        yield UserInputPayload(text="exit")
+
+    client = run_scenario(monkeypatch, script)
+    (operation,) = client.ops_of(op.ChangeModelOperation)
+    assert operation.model_name == selection.selector
+    assert operation.save_as_default is save_as_default
+    assert operation.model_efforts == selection.model_efforts
+    provider = FakeInputProvider.instance
+    assert provider is not None
+    assert (("toast", f"Saved default: {selection.selector}") in provider.call_log) is save_as_default
 
 
 @pytest.mark.parametrize("result", ["models", "empty", "error"])

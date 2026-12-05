@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import override
 
@@ -120,13 +120,12 @@ class FallbackLLMClient(LLMClientABC):
                     speed=new_cfg.effective_speed,
                 )
                 updated_candidates.append(
-                    ModelConfigCandidate(
+                    replace(
+                        candidate,
                         selector=f"{canonical_name}@{candidate.provider}",
                         model_name=canonical_name,
-                        provider=candidate.provider,
                         llm_config=new_cfg,
                         base_model_name=base_name,
-                        default_effort=candidate.default_effort,
                     )
                 )
                 client = self._clients.get(idx)
@@ -416,12 +415,7 @@ def clone_llm_client(client: LLMClientABC) -> LLMClientABC:
     if isinstance(client, FallbackLLMClient):
         return FallbackLLMClient(
             [
-                ModelConfigCandidate(
-                    selector=candidate.selector,
-                    model_name=candidate.model_name,
-                    provider=candidate.provider,
-                    llm_config=candidate.llm_config.model_copy(deep=True),
-                )
+                replace(candidate, llm_config=candidate.llm_config.model_copy(deep=True))
                 for candidate in client.candidates
             ]
         )

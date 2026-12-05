@@ -28,6 +28,7 @@ def _merge_model(builtin: ModelConfig, user: ModelConfig) -> ModelConfig:
     without losing other builtin settings (e.g., model_id, max_tokens).
     ``speeds`` maps are merged per speed name so adding a new speed tier
     (e.g. ``ultra``) keeps existing builtin speeds (e.g. ``fast``).
+    The builtin label describes its original model ID.
     """
     merged_data = builtin.model_dump()
     user_data = user.model_dump(exclude_unset=True, exclude={"model_name"})
@@ -38,6 +39,8 @@ def _merge_model(builtin: ModelConfig, user: ModelConfig) -> ModelConfig:
             merged_data["speeds"] = {**merged_data["speeds"], **value}
         else:
             merged_data[key] = value
+    if merged_data["model_id"] != builtin.model_id and user_data.get("model_label") is None:
+        merged_data["model_label"] = None
     return ModelConfig.model_validate(merged_data)
 
 
@@ -182,6 +185,7 @@ def merge_configs(user_config: UserConfig | None, builtin_config: Config) -> Con
     revalidated_providers = [ProviderConfig.model_validate(p.model_dump()) for p in merged_providers.values()]
     merged = Config(
         main_model=user_config.main_model or builtin_config.main_model,
+        model_efforts=user_config.model_efforts,
         fast_model=user_config.fast_model or builtin_config.fast_model,
         compact_model=user_config.compact_model or builtin_config.compact_model,
         sub_agent_models=merged_sub_agent_models,

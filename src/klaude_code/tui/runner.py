@@ -291,6 +291,8 @@ async def _run_local_ui(
             initial_effort=payload.initial_effort,
             initial_speed=payload.initial_speed,
             initial_search_text=payload.initial_search_text,
+            query_effort=payload.query_effort,
+            model_efforts=payload.model_efforts,
             leading_items=leading_items or None,
             allow_save_default=payload.allow_save_default,
             style=DEFAULT_PICKER_STYLE(),
@@ -312,15 +314,15 @@ async def _run_local_ui(
         return selected if isinstance(selected, str) else None
 
     def _submitted_single_choice_response(
-        *,
         selected_option_id: str,
-        save_as_default: bool | None = None,
+        model_choice: ModelSelectionResult | None = None,
     ) -> user_interaction.UserInteractionResponse:
         return user_interaction.UserInteractionResponse(
             status="submitted",
             payload=user_interaction.OperationSelectResponsePayload(
                 selected_option_id=selected_option_id,
-                save_as_default=save_as_default,
+                save_as_default=model_choice.save_as_default if model_choice is not None else None,
+                model_efforts=model_choice.model_efforts if model_choice is not None else None,
             ),
         )
 
@@ -339,18 +341,17 @@ async def _run_local_ui(
             restore_progress_ui = _agent_busy()
             tui_display.hide_progress_ui()
 
+            model_choice = None
             try:
                 if request_event.source == "operation_model":
                     model_choice = await collect_modal(
                         lambda: _pick_model_with_model_picker_style(payload, closed), closed, return_to_prompt=True
                     )
                     selected_id = model_choice.selector if model_choice is not None else None
-                    save_default = model_choice.save_as_default if model_choice is not None else None
                 else:
                     selected_id = await collect_modal(
                         lambda: _pick_option_with_selector_style(payload, closed), closed, return_to_prompt=True
                     )
-                    save_default = None
             finally:
                 resume_repl()
                 if restore_progress_ui:
@@ -358,7 +359,7 @@ async def _run_local_ui(
 
             if selected_id is None:
                 return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
-            return _submitted_single_choice_response(selected_option_id=selected_id, save_as_default=save_default)
+            return _submitted_single_choice_response(selected_id, model_choice)
 
         if not isinstance(payload, user_interaction.AskUserQuestionRequestPayload):
             return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
@@ -445,7 +446,10 @@ async def _run_local_ui(
 
     # -- client wiring --
 
+    model_footer: tuple[str | None, ...] | None = None
+
     def _on_session_info(info: SessionInfoSnapshot) -> None:
+        nonlocal model_footer
         if program_status is not None and info.is_replay_snapshot:
             program_status.report_session_state(info.session_id, info.status, snapshot=True)
         if program_resume is not None and info.work_dir:
@@ -468,6 +472,10 @@ async def _run_local_ui(
             input_provider.set_pending_messages(info.steering)
             input_provider.set_pending_follow_ups(info.follow_ups)
             input_provider.set_startup_loading_title(info.title)
+            footer = (model_name, info.model_label, info.provider_name, info.provider_label, info.effort, info.speed)
+            if footer != model_footer:
+                model_footer = footer
+                input_provider.refresh_model_footer()
 
     def _report_program_status(envelope: events.EventEnvelope) -> None:
         if program_status is None:
@@ -584,20 +592,19 @@ async def _run_local_ui(
     effort_cycle_lock = asyncio.Lock()
     pending_effort_for_session: tuple[str, str | None] | None = None
 
-    async def _change_model_from_prompt(model_name: str, save_as_default: bool = False) -> None:
+    async def _change_model_from_prompt(result: ModelSelectionResult) -> None:
         nonlocal pending_effort_for_session
         pending_effort_for_session = None
         await client.submit_and_wait(
             op.ChangeModelOperation(
                 session_id=client.session_id,
-                model_name=model_name,
-                save_as_default=save_as_default,
-                emit_welcome_event=True,
-                emit_switch_message=False,
+                model_name=result.selector,
+                save_as_default=result.save_as_default,
+                model_efforts=result.model_efforts,
             )
         )
-        if save_as_default and input_provider is not None:
-            input_provider.show_toast(f"Saved default: {model_name}")
+        if result.save_as_default and input_provider is not None:
+            input_provider.show_toast(f"Saved default: {result.selector}")
 
     async def _cycle_effort_from_prompt() -> None:
         nonlocal pending_effort_for_session
@@ -625,8 +632,6 @@ async def _run_local_ui(
                     op.ChangeEffortOperation(
                         session_id=session_id,
                         effort=target,
-                        emit_welcome_event=False,
-                        emit_switch_message=False,
                     )
                 )
             finally:
@@ -703,6 +708,8 @@ async def _run_local_ui(
         get_current_model_provider_name=lambda: client.session_info().provider_name,
         get_current_model_effort=lambda: client.session_info().effort,
         get_current_model_speed=lambda: client.session_info().speed,
+        get_model_label=lambda: client.session_info().model_label,
+        get_provider_label=lambda: client.session_info().provider_label,
         on_change_model=_change_model_from_prompt,
         on_cycle_effort=_cycle_effort_from_prompt,
         get_model_catalog=_get_model_catalog,

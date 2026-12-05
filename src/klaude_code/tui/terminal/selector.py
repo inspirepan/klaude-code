@@ -98,6 +98,8 @@ class SelectItem[T]:
     summary: str | None = None
     selectable: bool = True
     markdown: str | None = None
+    model_label: str | None = None
+    provider_label: str | None = None
 
     @property
     def is_header(self) -> bool:
@@ -127,6 +129,7 @@ class QuestionPrompt[T]:
 
 def _format_picker_meta_parts(
     model: Any,
+    display_name: str,
     *,
     effort_override: str | None = None,
     speed_override: str | None = None,
@@ -142,26 +145,20 @@ def _format_picker_meta_parts(
     if isinstance(model, ModelCatalogEntry):
         raw_params = model.params
         effort = effort_override if effort_override is not None else model.default_effort
-        supported_speeds = model.supported_speeds
         active_speed = speed_override
     else:
         raw_params = format_model_params(model)
         effort = effort_override if effort_override is not None else getattr(model, "effective_effort", None)
-        raw_speeds = getattr(model, "speeds", None)
-        supported_speeds = list(raw_speeds.keys()) if isinstance(raw_speeds, dict) else []
         active_speed = speed_override if speed_override is not None else getattr(model, "effective_speed", None)
 
-    # Preserve reasoning mode label (e.g. "pro max") when present.
+    # Keep reasoning mode visible unless the name already says Pro.
     pro_label = next((p.removeprefix("reasoning ") for p in raw_params if p.startswith("reasoning pro")), None)
-    if pro_label:
-        parts.append(("class:meta", pro_label))
-    elif effort:
-        parts.append(("class:meta", effort))
+    effort_label = pro_label if pro_label and not display_name.casefold().endswith(" pro") else effort
+    if effort_label:
+        parts.append(("class:meta", effort_label))
 
     if active_speed:
         parts.append(("class:accent.yellow", active_speed))
-    elif supported_speeds:
-        parts.append(("class:meta", "standard"))
 
     for param in raw_params:
         if param.startswith("thinking budget ") or param == "no vision":
@@ -190,12 +187,7 @@ def build_model_select_items(
     Returns:
         List of SelectItem[str] with model selector as the value.
     """
-    if not models:
-        return []
-
     highlighted = highlighted_selectors or set()
-    max_model_name_length = max(len(m.model_name) for m in models)
-    num_width = len(str(len(models)))
 
     # Group models by provider in stable insertion order.
     provider_grouped: dict[str, list[Any]] = {}
@@ -203,31 +195,12 @@ def build_model_select_items(
         provider = str(getattr(m, "provider", ""))
         provider_grouped.setdefault(provider, []).append(m)
 
-    all_groups: list[tuple[str, list[Any]]] = list(provider_grouped.items())
-
-    # Calculate max header width for alignment across all groups.
-    max_header_len = max(len(f"{name.upper()} ({len(ms)})") for name, ms in all_groups)
-
     items: list[SelectItem[str]] = []
-    model_idx = 0
-    separator_base_len = 80
-    for group_name, group_models in all_groups:
-        group_text = group_name.lower()
-        count_text = f"({len(group_models)})"
-        header_len = len(group_text) + 1 + len(count_text)
-        separator_len = separator_base_len + max_header_len - header_len
-        separator = "-" * separator_len
+    for group_name, group_models in provider_grouped.items():
+        provider_label = getattr(group_models[0], "provider_label", None)
         items.append(
             SelectItem(
-                title=[
-                    ("class:meta class:accent.yellow", group_text + " "),
-                    ("class:meta", count_text + " "),
-                    # Dashes use the faintest grey3 (``class:lines``) so the
-                    # provider header reads as: bright group name, dim count,
-                    # faintest divider -- matching rich's ``ThemeKey.LINES``.
-                    ("class:lines", separator),
-                    ("class:meta", "\n"),
-                ],
+                title=[("class:meta class:accent.yellow", (provider_label or group_name) + "\n")],
                 value=None,
                 search_text=group_name,
                 selectable=False,
@@ -235,36 +208,21 @@ def build_model_select_items(
         )
 
         for m in group_models:
-            model_idx += 1
-            model_id_str = m.model_id or "N/A"
-            display_name = m.model_name
-            first_line_prefix = f"{display_name:<{max_model_name_length}}"
+            display_name = m.model_label or m.model_name
             effort_override = effort_for_selector(m.selector) if effort_for_selector is not None else None
             speed_override = speed_for_selector(m.selector) if speed_for_selector is not None else None
             meta_tokens = _format_picker_meta_parts(
                 m,
+                display_name,
                 effort_override=effort_override,
                 speed_override=speed_override,
             )
-            title: list[tuple[str, str]] = [
-                ("class:meta", f"{model_idx:>{num_width}}. "),
-                ("class:msg", first_line_prefix),
-            ]
-            if model_id_str != display_name:
-                title.append(("class:msg", " → "))
-                title.append(("class:msg class:accent.blue", model_id_str))
+            if m.selector == current_selector:
+                meta_tokens.append(("class:meta", "(current)"))
 
-            if meta_tokens:
-                sep = " · " if model_id_str != display_name else "  "
-                title.append(("class:meta", sep))
-                for idx_tok, (tok_style, tok_text) in enumerate(meta_tokens):
-                    if idx_tok > 0:
-                        title.append(("class:meta", " · "))
-                    title.append((tok_style, tok_text))
-
-            if current_selector and m.selector == current_selector:
-                title.append(("class:meta", "  (current)"))
-
+            title: list[tuple[str, str]] = [("class:msg", display_name)]
+            for meta_token in meta_tokens:
+                title.extend([("class:meta", " · "), meta_token])
             title.append(("class:meta", "\n"))
 
             if m.selector in highlighted:
@@ -276,16 +234,21 @@ def build_model_select_items(
                 title = [("class:picker.suggested class:picker.suggested.badge", "★ ")] + [
                     (f"{style} class:picker.suggested", text) for style, text in title
                 ]
-            elif highlighted:
-                # When other rows carry a star badge, pad non-highlighted rows
-                # with the same-width gutter so numbering stays vertically
-                # aligned.
-                title = [("class:meta", "  "), *title]
+            else:
+                title.insert(0, ("class:msg", "  "))
 
-            provider = str(getattr(m, "provider", ""))
+            model_id_str = m.model_id or "N/A"
             aliases = " ".join(getattr(m, "model_alias", []))
-            search_text = f"{m.selector} {m.model_name} {aliases} {model_id_str} {provider}"
-            items.append(SelectItem(title=title, value=m.selector, search_text=search_text))
+            search_text = f"{m.selector} {m.model_name} {aliases} {model_id_str} {group_name}"
+            items.append(
+                SelectItem(
+                    title=title,
+                    value=m.selector,
+                    search_text=search_text,
+                    model_label=m.model_label,
+                    provider_label=provider_label,
+                )
+            )
 
     return items
 
@@ -454,10 +417,34 @@ def _filter_items[T](
     if not tokens:
         return list(range(len(items))), True
 
-    def _is_match(it: SelectItem[T]) -> bool:
-        return all(match_token(it.search_text, token) for token in tokens)
+    label_query = filter_text.casefold().split() if "@" not in filter_text else None
 
-    matched_items = [i for i, it in enumerate(items) if not it.is_header and _is_match(it)]
+    # A full model label can overlap a raw ID; include every exact label match.
+    matched_items = [
+        i
+        for i, it in enumerate(items)
+        if not it.is_header
+        and (
+            all(match_token(it.search_text, token) for token in tokens)
+            or (it.model_label is not None and it.model_label.casefold().split() == label_query)
+        )
+    ]
+    if not matched_items:
+        # Only try loose label matches when there are no primary matches.
+        matched_items = [
+            i
+            for i, it in enumerate(items)
+            if not it.is_header
+            and (it.model_label or it.provider_label)
+            and all(
+                match_token(it.search_text, token)
+                or (
+                    "@" not in token
+                    and any(label and match_token(label, token) for label in (it.model_label, it.provider_label))
+                )
+                for token in tokens
+            )
+        ]
     if not matched_items:
         return [], False
 

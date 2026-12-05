@@ -115,11 +115,10 @@ def select_model_interactive(
                 initial_value, initial_effort, initial_speed = parsed
 
         picker_search_text = initial_search_text
+        query_effort: str | None = None
         if picker_search_text:
             clean_query, query_effort, query_speed = config.split_search_query_modifiers(picker_search_text)
             picker_search_text = clean_query
-            if query_effort is not None:
-                initial_effort = query_effort
             if query_speed is not None:
                 initial_speed = query_speed
 
@@ -131,6 +130,8 @@ def select_model_interactive(
             initial_effort=initial_effort,
             initial_speed=initial_speed,
             initial_search_text=picker_search_text,
+            query_effort=query_effort,
+            model_efforts=config.model_efforts,
             highlighted_selectors=highlighted_set,
             allow_save_default=False,
             style=DEFAULT_PICKER_STYLE(),

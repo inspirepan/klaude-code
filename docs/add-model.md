@@ -1,7 +1,7 @@
 # 接入新模型
 
 执行清单：给内置配置加一个模型或一个 provider 时按顺序过一遍。
-落点几乎只有一个文件：`src/klaude_code/config/assets/builtin_config.yaml`。字段语义的权威定义在 `src/klaude_code/protocol/llm_param.py`，本文只管**顺序、落点和坑**。
+落点几乎只有一个文件：`src/klaude_code/config/assets/builtin_config.yaml`。模型配置字段定义在 `src/klaude_code/config/config.py` 和 `src/klaude_code/protocol/llm_param.py`。
 
 用户侧 `~/.klaude/klaude-config.yaml` 用同一套 schema（`UserProviderConfig`），按字段与内置配置合并，所以本文的字段说明对用户配置同样成立。
 
@@ -22,10 +22,11 @@
 
 ## 1. 升级：`model_name` 跟上游走，不留旧名别名
 
-`model_id` 是发给上游的真实 ID，`model_name` 是选择器。上游换名（新代际把版本号写进名字就是换名）就**连 `model_name` 一起换**，`model_id` 与之一致：
+`model_id` 是发给上游的真实 ID，`model_name` 是选择器。上游换名（新代际把版本号写进名字就是换名）就**连 `model_name` 一起换**，并更新 `model_label` 里的版本：
 
 ```yaml
 - model_name: gpt-6-sol # 上一次叫 gpt-5.6-sol
+  model_label: GPT 6 Sol
   model_id: gpt-6-sol
 ```
 
@@ -38,7 +39,7 @@
 | 官方 `-latest`（`gemini-flash-latest`） | 同一条目的历史档位变体（`gemini-3.7-flash:low`）  |
 | 同义档位名（`gemini-flash:minimal` → `:low`） |                                            |
 
-名字里不含版本的角色名（`opus` / `sonnet` / `haiku` / `gemini-flash` / `kimi`）不换名，升级只动 `model_id`；但别名表要一起收干净，换版本时删掉上一版的写法。
+名字里不含版本的角色名（`opus` / `sonnet` / `haiku` / `gemini-flash` / `kimi`）不换名，升级时更新 `model_id` 和 `model_label`，并从别名表删掉上一版的写法。
 
 真正需要**新增条目**的只有两种：模型定位不同（如 flash 与 flash-lite），或需要与旧版本长期并存对比。并存意味着两条目、两份价格、两处后续维护，默认不要选它。
 
@@ -64,6 +65,7 @@ Gemini 同样使用单代际判定（`is_gemini4_model`）和聚合判定（`is_
 | 字段              | 说明                                                                       |
 | ----------------- | -------------------------------------------------------------------------- |
 | `model_name`      | 稳定选择名。同名可在多个 provider 下重复，解析规则见第 4 步                |
+| `model_label`     | 可选。终端模型列表的显示名和搜索词，如 `Gemini 4 Hydrogen`；缺省显示 `model_name`，不参与选择器解析 |
 | `model_alias`     | 别名列表：上游全称、习惯简写、官方 `-latest`；不写旧版本名（见第 1 步）    |
 | `model_id`        | 发给上游的真实 ID（OpenRouter 要带 `google/` 这类前缀）                    |
 | `context_limit`   | 上下文窗口，驱动 compact 时机                                              |
@@ -79,6 +81,8 @@ Gemini 同样使用单代际判定（`is_gemini4_model`）和聚合判定（`is_
 | `disabled`        | 临时下线单个模型，保留条目                                                 |
 
 没读到官方依据的字段就别填。填错 `context_limit` 会让 compact 在错误的时机触发，填错 `supports_vision` 会把图片发给不认识图片的模型。
+
+用户配置覆盖内置 `model_id` 时，若未设置 `model_label`，终端显示 `model_name`。
 
 ---
 
