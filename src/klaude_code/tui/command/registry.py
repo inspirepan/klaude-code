@@ -234,6 +234,11 @@ def is_exit_command(raw: str) -> bool:
     return command is not None and command.name == CommandName.EXIT
 
 
+def is_exit_input(text: str) -> bool:
+    stripped = text.strip()
+    return stripped.lower() in {"exit", ":q", "quit"} or is_exit_command(stripped)
+
+
 def is_registered_command(raw: str) -> bool:
     """Whether `raw` resolves to a slash command the client has to dispatch.
 
@@ -242,3 +247,9 @@ def is_registered_command(raw: str) -> bool:
     concerned.
     """
     return _resolve_command(raw) is not None
+
+
+def requires_client_dispatch(text: str) -> bool:
+    """Bash and registered commands run in the TUI rather than the text queue."""
+    stripped = text.lstrip()
+    return stripped.startswith(("!", "！")) or is_registered_command(stripped)

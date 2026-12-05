@@ -30,12 +30,15 @@ from klaude_code.tui.command import (
     dispatch_command,
     get_command_info_list,
     has_background_command,
-    is_exit_command,
-    is_registered_command,
 )
 from klaude_code.tui.command.command_abc import Agent as CommandAgent
 from klaude_code.tui.command.command_abc import CommandResult
-from klaude_code.tui.command.registry import command_switches_session, has_standalone_command
+from klaude_code.tui.command.registry import (
+    command_switches_session,
+    has_standalone_command,
+    is_exit_input,
+    requires_client_dispatch,
+)
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 from klaude_code.tui.diagnostics import diagnostic_phase
@@ -92,26 +95,6 @@ def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPa
     if len(parts) == 1:
         return (user_input,)
     return tuple(UserInputPayload(text=text, delivery=user_input.delivery) for text in parts)
-
-
-def _is_exit_input(text: str) -> bool:
-    stripped = text.strip()
-    return stripped.lower() in {"exit", ":q", "quit"} or is_exit_command(stripped)
-
-
-def _requires_client_dispatch(text: str) -> bool:
-    """Whether this input has to run on the client instead of queueing as text.
-
-    Bash (`!cmd`) and registered slash commands are executed by the TUI, so
-    they cannot sit in the runtime's text queue. Everything else that merely
-    starts with `/` is plain text for the model — notably `/skill:name`, which
-    the Runtime expands from the message body when the turn runs — and queues
-    like any other message.
-    """
-    stripped = text.lstrip()
-    if stripped.startswith(("!", "！")):
-        return True
-    return is_registered_command(stripped)
 
 
 async def run_local(
@@ -1074,7 +1057,7 @@ async def _run_local_ui(
         inputs_iter = cast("AsyncGenerator[UserInputPayload]", input_provider.iter_inputs())
         async with contextlib.aclosing(inputs_iter) as inputs:
             async for user_input in inputs:
-                if _is_exit_input(user_input.text):
+                if is_exit_input(user_input.text):
                     if client.has_running_tasks():
                         closed = Event()
                         try:
@@ -1128,7 +1111,7 @@ async def _run_local_ui(
                             state_changed.clear()
 
                     if _agent_busy():
-                        if _requires_client_dispatch(user_input.text):
+                        if requires_client_dispatch(user_input.text):
                             await _emit_local_notice("This command cannot be queued; press esc to interrupt first.")
                             continue
                         _queue_input(list(_split_queue_edit_payload(user_input)))

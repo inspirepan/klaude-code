@@ -23,6 +23,12 @@ class Palette:
     purple: str
     lavender: str
     black: str
+    prompt_context: str
+    peer_message_incoming: str
+    tool_result: str
+    warning: str
+    bash_word: str
+    bash_operator: str
     # Dim variants: pre-computed dimmed colors to avoid relying on terminal "dim" attribute
     dim_red: str
     dim_blue: str
@@ -67,6 +73,12 @@ LIGHT_PALETTE = Palette(
     purple="#5f5fb7",
     lavender="#7878b0",
     black="#101827",
+    prompt_context="#556879",
+    peer_message_incoming="#556879",
+    tool_result="#56695b",
+    warning="#8c610b",
+    bash_word="#00734f",
+    bash_operator="#586a77",
     dim_red="#d88888",
     dim_blue="#7ba3c9",
     dim_grey1="#8fa2b0",
@@ -110,13 +122,19 @@ DARK_PALETTE = Palette(
     purple="#9090cc",
     lavender="#9898b8",
     black="white",
+    prompt_context="#8091a3",
+    peer_message_incoming="#99aabb",
+    tool_result="#9eafa2",
+    warning="#e8b040",
+    bash_word="#4fb06c",
+    bash_operator="#8799aa",
     dim_red="#9a4545",
     dim_blue="#417299",
     dim_grey1="#6e7b89",
     dim_grey2="#576574",
     dim_grey3="#3e444f",
     diff_add="#c8e6c9 on #2b4938",
-    diff_add_char="#c8e6c9 on #3d7b52",
+    diff_add_char="#ebfae9 on #3d7b52",
     diff_remove="#ffcdd2 on #4d2f33",
     diff_remove_char="#ffcdd2 on #8a4a52",
     code_theme="ansi_dark",
@@ -138,8 +156,8 @@ DARK_PALETTE = Palette(
 
 class ThemeKey(str, Enum):
     LINES = "lines"
-    # Muted body text for messages between agents.
     PEER_MESSAGE_BODY = "peer_message.body"
+    PEER_MESSAGE_INCOMING_BODY = "peer_message.incoming_body"
     PEER_MESSAGE_HEADING = "peer_message.heading"
     PEER_MESSAGE_BACKGROUND = "peer_message.background"
     LINES_DIM = "lines.dim"
@@ -315,6 +333,7 @@ def get_theme(theme: str | None = None) -> Themes:
             styles={
                 ThemeKey.LINES.value: palette.grey3,
                 ThemeKey.PEER_MESSAGE_BODY.value: palette.grey2,
+                ThemeKey.PEER_MESSAGE_INCOMING_BODY.value: palette.peer_message_incoming,
                 ThemeKey.PEER_MESSAGE_HEADING.value: "bold " + palette.blue,
                 ThemeKey.PEER_MESSAGE_BACKGROUND.value: f"on {palette.blue_sub_background}",
                 ThemeKey.LINES_DIM.value: palette.dim_grey3,
@@ -336,9 +355,9 @@ def get_theme(theme: str | None = None) -> Themes:
                 ThemeKey.ERROR.value: palette.red,
                 ThemeKey.ERROR_BOLD.value: "bold " + palette.red,
                 ThemeKey.ERROR_DIM.value: palette.dim_red,
-                ThemeKey.WARN.value: palette.yellow,
-                ThemeKey.WARN_BOLD.value: "bold " + palette.yellow,
-                ThemeKey.INTERRUPT.value: palette.yellow,
+                ThemeKey.WARN.value: palette.warning,
+                ThemeKey.WARN_BOLD.value: "bold " + palette.warning,
+                ThemeKey.INTERRUPT.value: palette.warning,
                 # USER_INPUT
                 ThemeKey.USER_INPUT.value: f"{palette.magenta} on {palette.user_message_background}",
                 ThemeKey.USER_INPUT_AT_PATTERN.value: f"italic {palette.purple} on {palette.user_message_background}",
@@ -368,7 +387,7 @@ def get_theme(theme: str | None = None) -> Themes:
                 ThemeKey.STATUS_TEXT.value: palette.grey1,
                 ThemeKey.STATUS_TEXT_BOLD.value: "bold " + palette.grey1,
                 ThemeKey.STATUS_TEXT_BOLD_ITALIC.value: "bold italic " + palette.grey1,
-                ThemeKey.STATUS_TOAST.value: "bold " + palette.yellow,
+                ThemeKey.STATUS_TOAST.value: "bold " + palette.warning,
                 ThemeKey.STATUS_HINT.value: palette.grey2,
                 # ATTACHMENT
                 ThemeKey.ATTACHMENT.value: palette.grey1,
@@ -377,7 +396,7 @@ def get_theme(theme: str | None = None) -> Themes:
                 ThemeKey.RECAP_LABEL.value: "bold " + palette.yellow,
                 ThemeKey.RECAP_TEXT.value: palette.grey1,
                 # TOOL
-                ThemeKey.INVALID_TOOL_CALL_ARGS.value: palette.yellow,
+                ThemeKey.INVALID_TOOL_CALL_ARGS.value: palette.warning,
                 ThemeKey.TOOL_NAME.value: "bold " + palette.grey1,
                 ThemeKey.TOOL_PARAM_FILE_PATH.value: palette.green,
                 ThemeKey.TOOL_PARAM_FILE_PATH_SKILL_NAME.value: "bold "
@@ -389,12 +408,12 @@ def get_theme(theme: str | None = None) -> Themes:
                 ThemeKey.TOOL_PARAM_BOLD.value: "bold " + palette.green,
                 # The question is the model's own gloss: keep it quiet, the path carries the colour.
                 ThemeKey.TOOL_PARAM_QUESTION.value: palette.grey1,
-                ThemeKey.TOOL_RESULT.value: palette.grey_green,
+                ThemeKey.TOOL_RESULT.value: palette.tool_result,
                 ThemeKey.TOOL_RESULT_LINK.value: "underline " + palette.blue,
                 ThemeKey.TOOL_RESULT_QUESTION.value: palette.cyan,
                 ThemeKey.TOOL_RESULT_QUESTION_PROMPT.value: palette.black,
                 ThemeKey.TOOL_RESULT_TREE_PREFIX.value: palette.grey3,
-                ThemeKey.TOOL_RESULT_BOLD.value: "bold " + palette.grey_green,
+                ThemeKey.TOOL_RESULT_BOLD.value: "bold " + palette.tool_result,
                 ThemeKey.TOOL_RESULT_TRUNCATED.value: palette.dim_grey1,
                 ThemeKey.COMMAND_OUTPUT.value: palette.grey1,
                 ThemeKey.FORK_NOTICE.value: "bold " + palette.blue,
@@ -415,11 +434,11 @@ def get_theme(theme: str | None = None) -> Themes:
                 # The description is the model's own gloss: keep it quiet. The command
                 # is the fact, so it carries the colour.
                 ThemeKey.BASH_TOOL_DESCRIPTION.value: palette.grey1,
-                ThemeKey.BASH_COMMAND.value: "bold " + palette.green,
-                ThemeKey.BASH_ARGUMENT.value: palette.green,
-                ThemeKey.BASH_OPERATOR.value: palette.grey2,
+                ThemeKey.BASH_COMMAND.value: "bold " + palette.bash_word,
+                ThemeKey.BASH_ARGUMENT.value: palette.bash_word,
+                ThemeKey.BASH_OPERATOR.value: palette.bash_operator,
                 ThemeKey.BASH_STRING.value: palette.purple,
-                ThemeKey.BASH_HEREDOC_DELIMITER.value: "bold " + palette.grey1,
+                ThemeKey.BASH_HEREDOC_DELIMITER.value: "bold " + palette.bash_operator,
                 # THINKING
                 ThemeKey.THINKING.value: "italic " + palette.grey2,
                 ThemeKey.THINKING_BOLD.value: "italic " + palette.grey1,
@@ -454,7 +473,7 @@ def get_theme(theme: str | None = None) -> Themes:
                 ThemeKey.WELCOME_INFO_BOLD.value: "bold " + palette.blue,
                 ThemeKey.WELCOME_SHORTCUT.value: palette.green,
                 ThemeKey.WELCOME_SCOPE.value: palette.green,
-                ThemeKey.WARN_SCOPE.value: palette.yellow + " on " + palette.code_background,
+                ThemeKey.WARN_SCOPE.value: palette.warning + " on " + palette.code_background,
                 # WELCOME DEBUG
                 ThemeKey.WELCOME_DEBUG_TITLE.value: "bold " + palette.purple,
                 ThemeKey.WELCOME_DEBUG_BORDER.value: palette.purple,

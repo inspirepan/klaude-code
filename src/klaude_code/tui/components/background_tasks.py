@@ -376,7 +376,8 @@ _COMPACT_MESSAGE_MAX_LINES = 2
 
 def render_message(direction: Literal["to", "from"], peer: str, body: str, *, detail: Detail) -> RenderableType:
     """Distinguish outgoing notes from incoming message blocks."""
-    text: RenderableType = Text(body.strip(), style=ThemeKey.PEER_MESSAGE_BODY, overflow="fold")
+    body_style = ThemeKey.PEER_MESSAGE_BODY if direction == "to" else ThemeKey.PEER_MESSAGE_INCOMING_BODY
+    text: RenderableType = Text(body.strip(), style=body_style, overflow="fold")
     if detail.is_compact:
         # Long lines wrap too; the cap counts rows on screen, not source lines.
         text = MaxLines(text, _COMPACT_MESSAGE_MAX_LINES, ellipsis_style=ThemeKey.TOOL_RESULT_TRUNCATED)

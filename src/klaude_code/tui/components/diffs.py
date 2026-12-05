@@ -103,7 +103,8 @@ def _render_structured_diff_grid(
             prefix = _make_structured_prefix(line, prefix_width)
             text = _render_structured_line(line)
             row_style = _line_style(line)
-            grid.add_row(Text(prefix, row_style or ThemeKey.TOOL_RESULT), text, style=row_style)
+            prefix_style = ThemeKey.LINES if line.kind == "gap" else row_style or ThemeKey.TOOL_RESULT
+            grid.add_row(Text(prefix, prefix_style), text, style=row_style)
 
         if hidden_lines:
             hint = Text(f"{len(hidden_lines)} more lines", style=ThemeKey.TOOL_RESULT_TRUNCATED)

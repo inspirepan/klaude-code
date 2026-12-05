@@ -31,7 +31,7 @@ _DEFAULT_SELECTOR = runner_module.select_one
 
 
 def test_removed_detach_command_does_not_exit_local_runtime() -> None:
-    assert not runner_module._is_exit_input("/detach")
+    assert not runner_module.is_exit_input("/detach")
 
 
 class FakeRuntimeClient:

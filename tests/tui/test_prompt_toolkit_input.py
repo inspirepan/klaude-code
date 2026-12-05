@@ -283,7 +283,7 @@ def test_running_placeholder_prompts_for_steering() -> None:
 
     placeholder = prompt_input._build_placeholder()
 
-    assert placeholder == [("class:placeholder", "Steer the main agent")]
+    assert placeholder == []
 
 
 async def _wait_until(predicate: Callable[[], bool]) -> None:
@@ -997,7 +997,7 @@ def test_alt_up_prepends_queued_messages_to_existing_draft(monkeypatch: pytest.M
             pending = asyncio.create_task(anext(inputs))
             try:
                 await _wait_until(lambda: prompt._session.app.is_running)
-                hint = "↑ to recall queued messages"
+                hint = "↑ to move messages to input"
                 assert prompt._bottom_bar._pending_header(0).endswith(f" · {hint}")
                 pipe.send_text("draft")
                 await _wait_until(lambda: prompt._session.default_buffer.text == "draft")
@@ -1547,32 +1547,81 @@ def test_input_footer_renders_interrupt_hint_after_context() -> None:
     assert prompt_input._get_input_footer_fragments()[-4:] == [
         ("class:meta", " · "),
         ("class:meta", "1m51s · esc to interrupt"),
-        ("class:meta", " · tab to ask /btw"),
-        ("class:meta", " · alt-enter to queue"),
+        ("", "\n"),
+        ("class:prompt-context", "  enter to send at next step · alt-enter for task end · tab for a side question"),
     ]
 
     prompt_input._agent_running = True
     prompt_input._session.default_buffer.text = "/btw ask this"
 
-    assert prompt_input._get_input_footer_fragments()[-1] == ("class:meta", " · tab to steer the agent")
+    assert prompt_input._get_input_footer_fragments()[-1] == (
+        "class:prompt-context",
+        "  enter to ask · tab back to task input",
+    )
 
 
-def test_input_footer_context_name_uses_blue_not_placeholder() -> None:
+@pytest.mark.parametrize(
+    ("columns", "rows", "expected_hints"),
+    [
+        (34, 24, ["enter to send at next step", "alt-enter for task end", "tab for a side question"]),
+        (24, 24, ["enter: next step", "alt-enter: task end", "tab: side question"]),
+        (34, 7, []),
+    ],
+)
+def test_running_footer_fits_terminal(columns: int, rows: int, expected_hints: list[str]) -> None:
+    prompt_input = _build_input("draft")
+    prompt_input._agent_running = True
+    prompt_input.set_status_lines((_metadata("in 10 · out 2"),))
+    output = SimpleNamespace(get_size=lambda: Size(rows=rows, columns=columns))
+    with patch("klaude_code.tui.input.prompt_toolkit.get_app", return_value=SimpleNamespace(output=output)):
+        lines = "".join(text for _style, text, *_ in prompt_input._get_input_footer_fragments()).splitlines()
+        assert prompt_input._get_input_footer_height() == len(lines)
+
+    assert lines[1:] == [*(f"  {hint}" for hint in expected_hints), "  in 10 · out 2"]
+
+
+def test_running_side_question_footer_keeps_completion_ahead_of_submit() -> None:
+    prompt_input: Any = _build_input("/btw @AGE")
+    prompt_input._agent_running = True
+    buffer = prompt_input._session.default_buffer
+    buffer.complete_state = CompletionState(buffer.document, completions=[Completion("@AGENTS.md")])
+    fragments = prompt_input._get_input_footer_fragments()
+
+    assert fragments[-1] == ("class:meta", " · enter to accept")
+    assert prompt_input._get_input_footer_height() == 2
+
+
+def test_input_footer_context_name_uses_context_color() -> None:
     prompt_input: Any = _build_input("")
 
     fragments = prompt_input._build_prompt_context_fragments(prefix="  ")
 
     assert fragments[0] == ("class:placeholder", "  ")
-    assert fragments[1][0] == "class:accent.blue"
+    assert fragments[1][0] == "class:prompt-context"
+
+
+def test_input_footer_model_separator_uses_upright_metadata_style() -> None:
+    prompt_input = _build_input("")
+    with (
+        patch("klaude_code.tui.input.prompt_toolkit._get_git_info_cached", return_value=("repo", "main")),
+        patch("klaude_code.tui.input.prompt_toolkit.active_work_dir", return_value=Path("repo")),
+    ):
+        fragments = prompt_input._build_prompt_context_fragments()
+
+    assert fragments[1:5] == [
+        ("class:prompt-context", "repo"),
+        ("class:prompt-context italic", " (main)"),
+        ("class:meta", " > "),
+        ("class:accent.blue", "test-model"),
+    ]
 
 
 def test_input_footer_context_renders_model_provider() -> None:
     prompt_input: Any = _build_input("")
 
-    assert prompt_input._build_prompt_context_fragments()[-3:] == [
+    assert prompt_input._build_prompt_context_fragments()[-2:] == [
         ("class:accent.blue", "test-model"),
-        ("class:meta", " via "),
-        ("class:meta", "test-provider"),
+        ("class:prompt-context", " via test-provider"),
     ]
 
 
@@ -1580,12 +1629,10 @@ def test_input_footer_context_renders_model_effort() -> None:
     prompt_input: Any = _build_input("")
     prompt_input._get_current_model_effort = lambda: "high"
 
-    assert prompt_input._build_prompt_context_fragments()[-5:] == [
+    assert prompt_input._build_prompt_context_fragments()[-3:] == [
         ("class:accent.blue", "test-model"),
-        ("class:meta", " "),
-        ("class:accent.blue", "high"),
-        ("class:meta", " via "),
-        ("class:meta", "test-provider"),
+        ("class:prompt-context", " high"),
+        ("class:prompt-context", " via test-provider"),
     ]
 
 
@@ -2293,12 +2340,12 @@ def test_input_footer_renders_metadata_below_context_line() -> None:
         separator_text="11s · esc to interrupt",
     )
 
-    assert prompt_input._get_input_footer_height() == 2
+    assert prompt_input._get_input_footer_height() == 3
     assert prompt_input._get_input_footer_fragments()[-6:] == [
         ("class:meta", " · "),
         ("class:meta", "11s · esc to interrupt"),
-        ("class:meta", " · tab to ask /btw"),
-        ("class:meta", " · alt-enter to queue"),
+        ("", "\n"),
+        ("class:prompt-context", "  enter to send at next step · alt-enter for task end · tab for a side question"),
         ("", "\n"),
         ("class:metadata.footer", "  in 15.3k · cache 28.2k"),
     ]
@@ -2538,7 +2585,7 @@ def test_pending_messages_render_above_prompt() -> None:
     # no trailing blank between the queue and the input rule.
     assert bar.reserved_layout_rows() == 6
     assert bar._get_pending_message_fragments() == [
-        ("class:meta", "  Steering (2 pending) · next safe step · ↑ to recall queued messages"),
+        ("class:meta", "  Steering (2 pending) · next safe step · ↑ to move messages to input"),
         ("", "\n"),
         ("class:meta", "    1. "),
         ("class:user.input", "first queued"),
@@ -2555,7 +2602,7 @@ def test_follow_up_and_steering_share_queue_budget(budget: int, visible: int) ->
     bar.set_pending_follow_ups(("follow later", "another follow-up"))
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
     assert "Queued 3 · 1 steering · 2 follow-up" in rendered
-    assert "↑ to recall queued messages" in rendered
+    assert "↑ to move messages to input" in rendered
     assert bar.reserved_layout_rows() <= budget
     assert len(rendered.splitlines()) <= bar._layout().queue
     omitted = 3 - visible
@@ -2571,7 +2618,7 @@ def test_follow_up_and_steering_share_queue_budget(budget: int, visible: int) ->
     assert bar.has_pending_messages
     rendered = "".join(text for _style, text, *_ in bar._get_pending_message_fragments())
     assert "Follow-up (2 pending) · at task end" in rendered
-    assert "↑ to recall queued messages" in rendered
+    assert "↑ to move messages to input" in rendered
     assert "── task end ──" not in rendered
     bar.set_pending_follow_ups(())
     assert not bar.has_pending_messages

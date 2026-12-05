@@ -40,8 +40,7 @@ from klaude_code.config import load_config
 from klaude_code.const import project_key_from_path
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
-from klaude_code.tui.command import is_exit_command
-from klaude_code.tui.command.registry import has_standalone_command
+from klaude_code.tui.command.registry import has_standalone_command, is_exit_input, requires_client_dispatch
 from klaude_code.tui.command.types import CommandInfo
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.components.common import format_model_with_effort
@@ -88,6 +87,7 @@ from klaude_code.tui.input.pt_theme import (
     CLASS_LINES,
     CLASS_META,
     CLASS_METADATA_FOOTER,
+    CLASS_PROMPT_CONTEXT,
     CLASS_TOOL_RESULT,
     get_base_style,
 )
@@ -116,6 +116,13 @@ _REMOTE_URL_RE = re.compile(r"(?:.*[:/])([^/]+)/([^/]+?)(?:\.git)?$")
 # wasted event-loop time; branch switches are rare, so cache with a short TTL.
 _GIT_INFO_CACHE_TTL_S = 5.0
 _git_info_cache: tuple[float, Path, tuple[str | None, str | None]] | None = None
+
+
+def _side_question_hint(text: str) -> str | None:
+    parts = text.split(maxsplit=1)
+    if parts and parts[0].lower() == "/btw":
+        return "enter to ask" if len(parts) == 2 and parts[1].strip() else ""
+    return None
 
 
 class _PromptPaused(Exception):
@@ -840,13 +847,9 @@ class PromptToolkitInput(InputProviderABC):
         self._invalidate_app()
 
     def _build_placeholder(self) -> FormattedText:
-        """Build placeholder showing repo/directory name, Git branch, and model.
-
-        When a prompt suggestion is pending, show it with an accept hint.
-        """
+        """Show an idle prompt suggestion with its accept hint."""
         if self._is_agent_running():
-            text = "Steer the main agent"
-            return FormattedText([("class:placeholder", text)])
+            return FormattedText([])
 
         if self._prompt_suggestion:
             hint = "[enter/tab to edit]"
@@ -908,18 +911,18 @@ class PromptToolkitInput(InputProviderABC):
         suffix = ""
         if len(parts) > 1:
             suffix = " " + " ".join(parts[1:])
-        if not model_name:
-            return [("class:placeholder", prefix), ("class:accent.blue", dir_name), ("class:placeholder", suffix)]
         fragments: StyleAndTextTuples = [
             ("class:placeholder", prefix),
-            ("class:accent.blue", dir_name),
-            ("class:placeholder", f"{suffix} > "),
-            ("class:accent.blue", model_name),
+            (CLASS_PROMPT_CONTEXT, dir_name),
+            (f"{CLASS_PROMPT_CONTEXT} italic", suffix),
         ]
+        if not model_name:
+            return fragments
+        fragments.extend([(CLASS_META, " > "), ("class:accent.blue", model_name)])
         if effort and format_model_with_effort(model_name, effort) != model_name:
-            fragments.extend([(CLASS_META, " "), ("class:accent.blue", effort)])
+            fragments.append((CLASS_PROMPT_CONTEXT, f" {effort}"))
         if provider_name:
-            fragments.extend([(CLASS_META, " via "), (CLASS_META, provider_name)])
+            fragments.append((CLASS_PROMPT_CONTEXT, f" via {provider_name}"))
         return fragments
 
     def _is_bash_mode_active(self) -> bool:
@@ -1326,11 +1329,60 @@ class PromptToolkitInput(InputProviderABC):
         style = INPUT_RULE_BTW_STYLE if self._is_btw_mode_active() else CLASS_LINES
         return [(style, "─" * max(1, columns))]
 
+    def _enter_accepts_completion(self) -> bool:
+        buffer = self._session.default_buffer
+        state = buffer.complete_state
+        return (
+            state is not None
+            and bool(state.completions)
+            and not self._is_bash_mode_active()
+            and not completion_submits_on_enter(buffer)
+        )
+
+    def _running_input_hint_lines(self, columns: int, rows: int) -> list[str]:
+        if not self._agent_running or self._toast is not None:
+            return []
+
+        # Leave space for the editor, its rules, the context and status rows.
+        hint_rows = rows - 6 - _INPUT_HEIGHT_SAFETY_ROWS - len(self._bottom_bar.metadata_footer_lines)
+        if hint_rows <= 0:
+            return []
+        buffer = self._session.default_buffer
+        state = buffer.complete_state
+        if state is not None and state.completions:
+            return []
+        btw = self._is_btw_mode_active()
+        draft = buffer.text.strip()
+        question_hint = _side_question_hint(draft)
+        narrow = columns < len("enter to send at next step")
+        hints: list[str] = []
+        if question_hint is not None:
+            if question_hint:
+                hints.append(question_hint)
+        elif not (requires_client_dispatch(draft) or is_exit_input(draft)):
+            if narrow:
+                hints.extend(("enter: next step", "alt-enter: task end"))
+            else:
+                hints.extend(("enter to send at next step", "alt-enter for task end"))
+        if btw:
+            hints.append("tab: task input" if narrow else "tab back to task input")
+        elif question_hint is None:
+            hints.append("tab: side question" if narrow else "tab for a side question")
+
+        lines: list[str] = []
+        for hint in hints:
+            if lines and get_cwidth(f"{lines[-1]} · {hint}") <= columns:
+                lines[-1] += f" · {hint}"
+            else:
+                lines.append(hint)
+        return lines[:hint_rows]
+
     def _get_input_footer_fragments(self) -> StyleAndTextTuples:
         if self._is_picker_open():
             return []
         fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
-        width = get_app().output.get_size().columns
+        size = get_app().output.get_size()
+        width = size.columns
         if self._toast is not None and self._toast_deadline is not None:
             remaining = self._toast_deadline - time.monotonic()
             if remaining <= 0:
@@ -1338,6 +1390,7 @@ class PromptToolkitInput(InputProviderABC):
             elif self._toast_timer is None:
                 with contextlib.suppress(RuntimeError):
                     self._toast_timer = asyncio.get_running_loop().call_later(remaining, self.clear_toast)
+        columns = max(1, width - L0_CONTENT_INDENT)
         if self._toast is not None:
             style, message = self._toast
             if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
@@ -1347,21 +1400,16 @@ class PromptToolkitInput(InputProviderABC):
         else:
             status_hint = self._bottom_bar.running_separator_label
             if status_hint:
-                mode_hint = "tab to steer the agent" if self._is_btw_mode_active() else "tab to ask /btw"
-                fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint), (CLASS_META, f" · {mode_hint}")])
-            buffer = self._session.default_buffer
-            state = buffer.complete_state
-            if (
-                self._current_completion_context() is not None
-                and state is not None
-                and state.current_completion is not None
-                and not completion_submits_on_enter(buffer)
-            ):
+                fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint)])
+            if self._enter_accepts_completion():
                 fragments.append((CLASS_META, " · enter to accept"))
-            elif not self._is_btw_mode_active():
-                submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
-                fragments.append((CLASS_META, f" · {submit_hint}"))
-        columns = max(1, width - L0_CONTENT_INDENT)
+            elif self._agent_running:
+                for hint in self._running_input_hint_lines(columns, size.rows):
+                    fragments.extend([("", "\n"), (CLASS_PROMPT_CONTEXT, f"{L0_CONTENT_PAD}{hint}")])
+            else:
+                hint = _side_question_hint(self._session.default_buffer.text)
+                if hint != "":
+                    fragments.append((CLASS_META, f" · {hint or 'enter to send'}"))
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")
@@ -1373,7 +1421,13 @@ class PromptToolkitInput(InputProviderABC):
             return 0
         if self._is_picker_open():
             return 1
-        return 1 + max(1, len(self._bottom_bar.metadata_footer_lines))
+        metadata_rows = len(self._bottom_bar.metadata_footer_lines)
+        if not self._agent_running or self._toast is not None:
+            return 1 + max(1, metadata_rows)
+        size = get_app().output.get_size()
+        columns = max(1, size.columns - L0_CONTENT_INDENT)
+        hint_rows = len(self._running_input_hint_lines(columns, size.rows))
+        return 1 + max(1, hint_rows + metadata_rows)
 
     def _get_input_rule_height(self) -> int:
         return 0 if self._compact_picker_layout() else 1
@@ -1901,7 +1955,7 @@ class PromptToolkitInput(InputProviderABC):
         self._cancel_draft_timer()
         if self._session_id is not None and self._draft_store is not None:
             self._draft_store.clear(self._session_id)
-        if stripped.lower() in {"exit", ":q", "quit"} or is_exit_command(stripped) or has_standalone_command(stripped):
+        if is_exit_input(stripped) or has_standalone_command(stripped):
             # Standalone commands and exit confirmation need exclusive stdin.
             self._prompt_result_follow_up = self._follow_up_submission
             self._session.app.exit(result=buffer.text)

@@ -252,7 +252,8 @@ also preserve sub-agent coloring/truncation semantics and metadata formatting.
   titles put the blue bold sender first and a neutral suffix after it. A blue
   `│ ` prefix spans the incoming title and body on `blue_sub_background`, filled
   by message-local expanding Padding. Keep the shared Quote unpadded.
-  Both bodies use `PEER_MESSAGE_BODY` (`grey2`); both layouts keep `TOOL_GROUP_INDENT`.
+  Outgoing bodies use `PEER_MESSAGE_BODY`; incoming bodies use `PEER_MESSAGE_INCOMING_BODY`
+  for contrast on the tinted background. Both layouts keep `TOOL_GROUP_INDENT`.
   Do not add a Panel border or horizontal rules. Compact shows only the main agent's sends and receives,
   with at most two screen rows of body and an ellipsis on the last row when
   clipped. Expanded keeps all sends/receives, the whole body and incoming metadata.
@@ -290,7 +291,7 @@ also preserve sub-agent coloring/truncation semantics and metadata formatting.
   at once. Steering comes first, then follow-ups, joined with blank lines
   before any existing editor text. Enter or Alt+Enter selects the new delivery.
   Explicit `--- split ---` and standalone `---` queue-edit separators remain
-  supported. The hint says `↑ to recall queued messages`. Plain `Up` remains
+  supported. The hint says `↑ to move messages to input`. Plain `Up` remains
   history navigation when both queues are empty. Escape still interrupts.
 
 ### `/btw` side question flow

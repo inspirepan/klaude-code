@@ -17,8 +17,8 @@ _SECTIONS = (
     (
         "Input & Editing",
         (
-            ("enter", "submit · steer while running"),
-            ("alt-enter", "queue a follow-up while running"),
+            ("enter", "send · next step while running"),
+            ("alt-enter", "queue for task end while running"),
             ("shift-enter / ctrl-j", "insert a newline"),
             ("ctrl-g", "open external editor"),
             ("ctrl-r", "search input history"),
@@ -29,12 +29,12 @@ _SECTIONS = (
     (
         "Navigation & Modes",
         (
-            ("tab", "toggle /btw while running"),
+            ("tab", "toggle side question while busy"),
             ("ctrl-l", "change model"),
             ("ctrl-o", "toggle transcript detail"),
             ("ctrl-t", "fold or expand diffs"),
             ("esc / esc×2", "interrupt / rewind"),
-            ("↑ / alt-↑", "recall queued messages"),
+            ("↑ (empty) / alt-↑", "move queued messages to input"),
         ),
     ),
     (

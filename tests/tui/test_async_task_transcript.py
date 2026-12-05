@@ -1003,7 +1003,7 @@ def test_peer_message_styles_heading_body_and_incoming_background(direction: str
         assert {segment.style for segment in lines[0] if " · Received" in segment.text} == {
             background + console.get_style(ThemeKey.METADATA)
         }
-        assert body == {background + console.get_style(ThemeKey.PEER_MESSAGE_BODY)}
+        assert body == {background + console.get_style(ThemeKey.PEER_MESSAGE_INCOMING_BODY)}
         for line in lines[:2]:
             assert sum(len(segment.text) for segment in line) == 80
             assert all(

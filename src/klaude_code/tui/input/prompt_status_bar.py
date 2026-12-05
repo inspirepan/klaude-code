@@ -469,7 +469,7 @@ class PromptBottomBar:
         if hidden_count:
             header += f" · {hidden_count} more"
         recall_key = "alt-↑" if self._has_draft is not None and self._has_draft() else "↑"
-        return f"{header} · {recall_key} to recall queued messages"
+        return f"{header} · {recall_key} to move messages to input"
 
     def _pending_entry_fragments(self, index: int, message: str, columns: int) -> StyleAndTextTuples:
         prefix = f"{L1_CONTENT_PAD}{index}. "

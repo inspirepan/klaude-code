@@ -22,7 +22,7 @@ def render_edit_tool_call(arguments: str) -> RenderableType:
             new_string = json_dict.get("new_string", "")
             replace_info = Text("Replacing all ", ThemeKey.TOOL_RESULT_TRUNCATED)
             replace_info.append(old_string, ThemeKey.BASH_STRING)
-            replace_info.append(" \u2192 ", ThemeKey.BASH_OPERATOR)
+            replace_info.append(" \u2192 ", ThemeKey.TOOL_MARK)
             replace_info.append(new_string, ThemeKey.BASH_STRING)
             details: RenderableType = Group(path_text, replace_info)
         else:

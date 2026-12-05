@@ -319,18 +319,17 @@ def test_status_bar_thinking_tail_queue_and_prompt_align_globally() -> None:
     assert _cell_column(queue_lines[2], "── task end ──") == L1_CONTENT_INDENT
     assert _cell_column(queue_lines[3], "2.") == L1_CONTENT_INDENT
 
-    # Prompt running placeholder, footer, and completion menu align to Col 2.
+    # Running footer and completion menu align to Col 2.
     prompt_input = PromptToolkitInput()
     prompt_input.set_agent_running(True)
-    placeholder_text = _fragments_to_text(list(prompt_input._build_placeholder()))
-    assert _cell_column(f"{USER_MESSAGE_MARK}{placeholder_text}", "Steer the main agent") == L0_CONTENT_INDENT
 
     prompt_input.set_status_lines((PromptStatusLine("in 10 · out 5", kind="metadata"),))
     fake_output = SimpleNamespace(get_size=lambda: SimpleNamespace(columns=120, rows=40))
     with patch("klaude_code.tui.input.prompt_toolkit.get_app", return_value=SimpleNamespace(output=fake_output)):
         footer_lines = _fragments_to_text(prompt_input._get_input_footer_fragments()).splitlines()
     assert len(footer_lines[0]) - len(footer_lines[0].lstrip(" ")) == L0_CONTENT_INDENT
-    assert _cell_column(footer_lines[1], "in 10 · out 5") == L0_CONTENT_INDENT
+    assert _cell_column(footer_lines[1], "enter to send at next step") == L0_CONTENT_INDENT
+    assert _cell_column(footer_lines[2], "in 10 · out 5") == L0_CONTENT_INDENT
 
     completion_lines = _fragments_to_text(
         build_completion_panel_fragments(

@@ -20,6 +20,7 @@ from klaude_code.tui.components.rich.theme import DARK_PALETTE, LIGHT_PALETTE, P
 # them as constants keeps those call sites self-documenting and prevents typos.
 # Class names only referenced from runtime strings live in ``_build_style_rules``.
 CLASS_META = "class:meta"
+CLASS_PROMPT_CONTEXT = "class:prompt-context"
 CLASS_TOOL_RESULT = "class:tool.result"
 CLASS_THINKING = "class:thinking"
 CLASS_METADATA_FOOTER = "class:metadata.footer"
@@ -90,7 +91,7 @@ def _build_style_rules(palette: Palette) -> list[tuple[str, str]]:
         ("highlighted", f"fg:{palette.green}"),
         ("msg", ""),
         ("meta", f"fg:{palette.grey1}"),
-        ("tool.result", f"fg:{palette.grey_green}"),
+        ("tool.result", f"fg:{palette.tool_result}"),
         # Mirrors rich's ``ThemeKey.THINKING`` so the compact-mode reasoning
         # preview below the prompt reads like thinking, not tool output.
         ("thinking", f"italic fg:{palette.grey2}"),
@@ -98,7 +99,7 @@ def _build_style_rules(palette: Palette) -> list[tuple[str, str]]:
         ("text", f"fg:{palette.grey2}"),
         ("question", "bold"),
         ("submit_option", "bold"),
-        ("warning", f"fg:{palette.yellow}"),
+        ("warning", f"fg:{palette.warning}"),
         # --- Frame / preview ---------------------------------------------
         # Frame borders use grey3 so the chrome matches rich's
         # ``ThemeKey.LINES`` (welcome panel, trees) for a consistent
@@ -126,6 +127,7 @@ def _build_style_rules(palette: Palette) -> list[tuple[str, str]]:
         ("prompt-suggestion", f"fg:{palette.grey1}"),
         ("placeholder-hint", f"fg:{palette.grey2}"),
         ("prompt", f"bold fg:{palette.magenta}"),
+        ("prompt-context", f"fg:{palette.prompt_context}"),
         ("prompt.running", f"bold fg:{palette.cyan}"),
         ("prompt.bash", f"fg:{palette.green}"),
         ("input.slash", f"bold fg:{palette.purple}"),
