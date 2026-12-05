@@ -572,14 +572,14 @@ def test_status_bar_keeps_main_row_above_live_tail_and_children_below(monkeypatc
             bar._status_spinner_frame = 0
             main_fragments = bar._get_status_fragments()
             initial_tail = bar._get_status_tail_fragments()
-            bar._status_spinner_frame = 10
-            peak_tail = bar._get_status_tail_fragments()
+            bar._status_spinner_frame = 1
+            next_tail = bar._get_status_tail_fragments()
             assert main_fragments[0] == ("class:meta", "↳ ")
             assert "".join(fragment[1] for fragment in main_fragments) == f"↳ {texts[0]}"
             assert bar._get_status_fragments() == main_fragments
-            assert initial_tail[0][1] == peak_tail[0][1] == "  ● "
-            assert initial_tail[0][0] != peak_tail[0][0]
-            assert initial_tail[1:] == peak_tail[1:]
+            assert initial_tail[0] == ("class:meta", "  ⣾ ")
+            assert next_tail[0] == ("class:meta", "  ⣽ ")
+            assert initial_tail[1:] == next_tail[1:]
         finally:
             await display.stop()
         assert "Waiting for Find the panel" in texts[0]
@@ -612,15 +612,15 @@ def test_wait_status_animates_only_when_other_work_is_running(
             assert bar._status_head_lines()[0].waiting is waiting
             bar._status_spinner_frame = 0
             initial = bar._get_status_fragments()
-            bar._status_spinner_frame = 10
-            peak = bar._get_status_fragments()
+            bar._status_spinner_frame = 1
+            next_frame = bar._get_status_fragments()
             if waiting:
                 assert initial[0] == ("class:meta", "↳ ")
-                assert peak == initial
+                assert next_frame == initial
             else:
-                assert initial[0][1] == peak[0][1] == "● "
-                assert initial[0][0] != peak[0][0]
-                assert initial[1:] == peak[1:]
+                assert initial[0] == ("class:meta", "⣾ ")
+                assert next_frame[0] == ("class:meta", "⣽ ")
+                assert initial[1:] == next_frame[1:]
 
         try:
             await emit(_welcome())

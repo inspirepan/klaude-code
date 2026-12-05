@@ -78,12 +78,6 @@ def _palette() -> Palette:
     return LIGHT_PALETTE if _theme_name == "light" else DARK_PALETTE
 
 
-def status_spinner_style(intensity: float) -> str:
-    dim, bright = (239, 129) if _palette() is LIGHT_PALETTE else (32, 134)
-    gray = f"{round(dim + (bright - dim) * intensity):02x}"
-    return f"fg:#{gray * 3}" + (" hidden" if intensity == 0.0 else "")
-
-
 def _build_style_rules(palette: Palette) -> list[tuple[str, str]]:
     """Build prompt_toolkit style rules keyed by class name.
 

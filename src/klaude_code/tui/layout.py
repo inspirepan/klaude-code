@@ -38,8 +38,9 @@ L2_MARK_INDENT = L1_CONTENT_INDENT
 L2_MARK_PAD = " " * L2_MARK_INDENT
 
 # Prefix tokens on the shared grid.
-STATUS_SPINNER_MARK = "●"
+# Seven dots per frame; the unlit dot travels around the cell's perimeter.
+STATUS_SPINNER_FRAMES = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
 STATUS_WAITING_PREFIX = "↳ "
 STATUS_TASK_FOOTER_MARK = "◈"
-STATUS_SUB_AGENT_PREFIX = f"{L1_MARK_PAD}{STATUS_SPINNER_MARK} "
+STATUS_SUB_AGENT_PREFIX = f"{L1_MARK_PAD}● "
 STATUS_SUB_AGENT_PREFIX_WIDTH = len(STATUS_SUB_AGENT_PREFIX)
