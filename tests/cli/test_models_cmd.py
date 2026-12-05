@@ -79,3 +79,154 @@ def test_models_with_no_available_models_explains_all_flag(model_config: Config)
     assert result.exit_code == 0
     assert "no models available" in result.output
     assert "klaude models --all" in result.output
+
+
+def test_models_human_output_shows_supported_efforts_speeds_and_omits_noise(monkeypatch: pytest.MonkeyPatch) -> None:
+    from klaude_code.protocol.llm_param import ModelSpeedOverride, OpenRouterProviderRouting, Thinking
+
+    config = Config(
+        provider_list=[
+            ProviderConfig(
+                provider_name="openai",
+                protocol=LLMClientProtocol.RESPONSES,
+                api_key="test-key",
+                model_list=[
+                    ModelConfig(
+                        model_name="gpt-6.2-astra",
+                        model_id="gpt-6.2-astra",
+                        verbosity="low",
+                        supported_efforts=["low", "medium", "high", "xhigh", "max"],
+                        thinking=Thinking(reasoning_effort="medium", reasoning_summary="concise"),
+                        speeds={"fast": ModelSpeedOverride(fast_mode=True)},
+                        provider_routing=OpenRouterProviderRouting(sort="throughput"),
+                    ),
+                    ModelConfig(
+                        model_name="gpt-6.2-sol-pro",
+                        model_id="gpt-6.2-sol",
+                        verbosity="low",
+                        thinking=Thinking(reasoning_effort="max", reasoning_mode="pro", reasoning_summary="concise"),
+                    ),
+                    ModelConfig(
+                        model_name="gpt-6-luna",
+                        model_id="gpt-6-luna",
+                        verbosity="low",
+                        thinking=Thinking(reasoning_effort="low", reasoning_summary="concise"),
+                    ),
+                ],
+            ),
+            ProviderConfig(
+                provider_name="google",
+                protocol=LLMClientProtocol.GOOGLE,
+                model_list=[
+                    ModelConfig(
+                        model_name="gemini-4-neon",
+                        model_id="gemini-4-neon",
+                        supported_efforts=["low", "medium", "high", "xhigh"],
+                        thinking=Thinking(reasoning_effort="medium"),
+                    ),
+                ],
+            ),
+        ],
+        main_model="gpt-6.2-astra",
+        theme="dark",
+    )
+    monkeypatch.setattr("klaude_code.config.load_config", lambda: config)
+
+    result = CliRunner().invoke(app, ["models", "--all"])
+    assert result.exit_code == 0, result.output
+    normalized = " ".join(result.output.split())
+    assert "effort low/medium/high/xhigh/max" in normalized
+    assert "speed fast" in normalized
+    assert "pro max" in normalized
+    assert "gemini-4-neon effort low/medium/high/xhigh" in normalized
+    for noise in ("summary", "concise", "verbosity", "provider routing", "adaptive thinking"):
+        assert noise not in normalized
+
+
+def test_models_display_indents_wrapped_lines_at_inline_and_narrow_widths() -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from klaude_code.cli.list_model import display_models_and_providers
+    from klaude_code.protocol.llm_param import ModelSpeedOverride, Thinking
+
+    config = Config(
+        provider_list=[
+            ProviderConfig(
+                provider_name="chatgpt",
+                protocol=LLMClientProtocol.RESPONSES,
+                api_key="test-key",
+                model_list=[
+                    ModelConfig(
+                        model_name="gpt-6.2-sol",
+                        model_id="gpt-6.2-sol",
+                        supported_efforts=["low", "medium", "high", "xhigh", "max"],
+                        thinking=Thinking(reasoning_effort="medium"),
+                        speeds={"fast": ModelSpeedOverride(fast_mode=True)},
+                    ),
+                    ModelConfig(
+                        model_name="gpt-6.2-sol-pro",
+                        model_id="gpt-6.2-sol",
+                        thinking=Thinking(reasoning_effort="max", reasoning_mode="pro"),
+                    ),
+                ],
+            )
+        ],
+        main_model="gpt-6.2-sol",
+        sub_agent_models={
+            "finder": "gpt-6.2-sol",
+            "code-reviewer": "gpt-6.2-sol",
+            "code-maintenance-reviewer": "gpt-6.2-sol",
+        },
+        theme="dark",
+    )
+
+    # Medium width (80 cols): side-by-side with aligned hanging indent, never col-0 wrapped.
+    buf_inline = StringIO()
+    display_models_and_providers(
+        config,
+        show_credentials=False,
+        console=Console(file=buf_inline, width=80, force_terminal=False, color_system=None),
+    )
+    inline_lines = [line for line in buf_inline.getvalue().splitlines() if line.strip()]
+    # Every model/continuation line starts with spaces (only the provider header starts at col 0).
+    assert inline_lines[0].startswith("chatgpt")
+    for line in inline_lines[1:]:
+        assert line.startswith("  "), repr(line)
+    # Continuation lines align with the annotation column ("main ...").
+    first_sol = next(line for line in inline_lines if "gpt-6.2-sol" in line and "pro" not in line)
+    effort_line = next(line for line in inline_lines if "effort low/medium/high/xhigh/max" in line)
+    assert first_sol.index("main") == effort_line.index("effort")
+
+    # Narrow width (56 cols): stacked with 4-space nested indent under the 2-space model line.
+    buf_narrow = StringIO()
+    display_models_and_providers(
+        config,
+        show_credentials=False,
+        console=Console(file=buf_narrow, width=56, force_terminal=False, color_system=None),
+    )
+    narrow_lines = [line for line in buf_narrow.getvalue().splitlines() if line.strip()]
+    effort_narrow = next(line for line in narrow_lines if "effort low/medium/high/xhigh/max" in line)
+    assert effort_narrow.startswith("    effort "), repr(effort_narrow)
+
+
+def test_builtin_claude5_efforts_complete_and_fast_models_locked() -> None:
+    from klaude_code.config.builtin_config import get_builtin_config
+
+    builtin = get_builtin_config()
+    by_provider = {p.provider_name: {m.model_name: m for m in p.model_list} for p in builtin.provider_list}
+
+    for provider_name in ("anthropic", "aws-bedrock", "openrouter", "youtu-anthropic"):
+        for model_name in ("fable", "sonnet", "opus"):
+            assert by_provider[provider_name][model_name].supported_efforts == [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ], f"{model_name}@{provider_name}"
+
+    assert by_provider["anthropic"]["haiku"].supported_efforts == []
+    assert by_provider["openai"]["gpt-6-luna"].supported_efforts == []
+    assert by_provider["google"]["gemini-flash-lite"].supported_efforts == []

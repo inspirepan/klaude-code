@@ -287,7 +287,7 @@ def _build_shortcuts_tree() -> Tree:
         prefix_row.append(f" {desc}", style=ThemeKey.WELCOME_INFO)
     tree.add(prefix_row)
     key_items = [
-        ("ctrl-l", "change model (this chat)"),
+        ("ctrl-l", "change model"),
         ("ctrl-o", "toggle transcript detail"),
         ("ctrl-v", "paste image"),
     ]

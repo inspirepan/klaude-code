@@ -30,7 +30,7 @@ from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bin
 from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, HSplit, Layout, VSplit, Window
-from prompt_toolkit.layout.containers import Container, ScrollOffsets
+from prompt_toolkit.layout.containers import Container
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
@@ -42,6 +42,7 @@ from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 from klaude_code.tui.terminal.selector import (
+    _CENTERED_SCROLL_OFFSETS,
     SelectItem,
     _build_choices_tokens,
     _build_rounded_frame,
@@ -50,6 +51,7 @@ from klaude_code.tui.terminal.selector import (
     _matches_search_token,
     _move_pointed_at,
     _overlay_list_cap,
+    _trim_trailing_newline,
     build_model_select_items,
 )
 
@@ -577,12 +579,14 @@ class ModelSelectOverlay:
             indices, matched = self._get_visible_indices()
             if indices:
                 self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            return _build_choices_tokens(
-                self._items,
-                indices,
-                self._pointed_at,
-                self._pointer,
-                empty_message="(no match)" if filter_text and not matched else "(no items)",
+            return _trim_trailing_newline(
+                _build_choices_tokens(
+                    self._items,
+                    indices,
+                    self._pointed_at,
+                    self._pointer,
+                    empty_message="(no match)" if filter_text and not matched else "(no items)",
+                )
             )
 
         def get_footer_height() -> int:
@@ -627,7 +631,7 @@ class ModelSelectOverlay:
         list_window = Window(
             FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
             height=get_list_height,
-            scroll_offsets=ScrollOffsets(top=1, bottom=0),
+            scroll_offsets=_CENTERED_SCROLL_OFFSETS,
             allow_scroll_beyond_bottom=False,
             dont_extend_height=Always(),
             always_hide_cursor=Always(),
@@ -813,12 +817,14 @@ def select_model_modal(
         indices, matched = get_visible_indices()
         if indices:
             pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        return _build_choices_tokens(
-            items,
-            indices,
-            pointed_at,
-            pointer,
-            empty_message="(no match)" if filter_text and not matched else "(no items)",
+        return _trim_trailing_newline(
+            _build_choices_tokens(
+                items,
+                indices,
+                pointed_at,
+                pointer,
+                empty_message="(no match)" if filter_text and not matched else "(no items)",
+            )
         )
 
     def list_max_height() -> Dimension:
@@ -914,8 +920,8 @@ def select_model_modal(
     search_input_window, search_container = _build_compact_search_container(search_buffer)
     list_window = Window(
         FormattedTextControl(get_choices_tokens),
-        scroll_offsets=ScrollOffsets(top=1, bottom=2),
-        allow_scroll_beyond_bottom=True,
+        scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+        allow_scroll_beyond_bottom=False,
         dont_extend_height=Always(),
         always_hide_cursor=Always(),
         height=list_max_height,

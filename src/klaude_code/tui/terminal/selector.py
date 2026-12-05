@@ -51,6 +51,26 @@ def _default_picker_style_factory() -> Style:
 _LIST_RESERVED_ROWS = 10
 _LIST_MIN_ROWS = 8
 
+# Large symmetric scroll offsets keep the pointed row vertically centered in
+# the list viewport across the middle of long lists while naturally settling at
+# the top/bottom edges when paired with ``allow_scroll_beyond_bottom=False``.
+_CENTERED_SCROLL_OFFSETS = ScrollOffsets(top=999, bottom=999)
+
+
+def _trim_trailing_newline(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Drop one trailing newline so FormattedTextControl does not add a phantom blank row."""
+    for idx in range(len(tokens) - 1, -1, -1):
+        style, text = tokens[idx]
+        if not text:
+            continue
+        if not text.endswith("\n"):
+            return tokens
+        trimmed = text[:-1]
+        if trimmed:
+            return [*tokens[:idx], (style, trimmed), *tokens[idx + 1 :]]
+        return [*tokens[:idx], *tokens[idx + 1 :]]
+    return tokens
+
 
 def _list_max_height() -> Dimension:
     """Compute the list window's max height based on current terminal size."""
@@ -698,14 +718,16 @@ def select_one[T](
         indices, matched = _filter_items(items, filter_text)
         if indices:
             pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        return _build_choices_tokens(
-            items,
-            indices,
-            pointed_at,
-            pointer,
-            empty_message="(no match)" if filter_text and not matched else "(no items)",
-            highlight_pointed_item=highlight_pointed_item,
-            item_style_transform=item_style_transform,
+        return _trim_trailing_newline(
+            _build_choices_tokens(
+                items,
+                indices,
+                pointed_at,
+                pointer,
+                empty_message="(no match)" if filter_text and not matched else "(no items)",
+                highlight_pointed_item=highlight_pointed_item,
+                item_style_transform=item_style_transform,
+            )
         )
 
     def move_pointed_at(delta: int) -> None:
@@ -803,11 +825,8 @@ def select_one[T](
     )
     list_window = Window(
         FormattedTextControl(get_choices_tokens),
-        # Keep 1 line of context above the cursor so non-selectable header rows
-        # (e.g. provider group labels) remain visible when wrapping back to the
-        # first selectable item in a scrolled list.
-        scroll_offsets=ScrollOffsets(top=1, bottom=2),
-        allow_scroll_beyond_bottom=True,
+        scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+        allow_scroll_beyond_bottom=False,
         dont_extend_height=Always(),
         always_hide_cursor=Always(),
         # Cap the list height so the picker does not consume the whole terminal
@@ -1068,14 +1087,16 @@ class SelectOverlay[T]:
             indices, matched = self._get_visible_indices()
             if indices:
                 self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            return _build_choices_tokens(
-                self._items,
-                indices,
-                self._pointed_at,
-                self._pointer,
-                empty_message="(no match)" if filter_text and not matched else "(no items)",
-                highlight_pointed_item=self._highlight_pointed_item,
-                item_style_transform=self._item_style_transform,
+            return _trim_trailing_newline(
+                _build_choices_tokens(
+                    self._items,
+                    indices,
+                    self._pointed_at,
+                    self._pointer,
+                    empty_message="(no match)" if filter_text and not matched else "(no items)",
+                    highlight_pointed_item=self._highlight_pointed_item,
+                    item_style_transform=self._item_style_transform,
+                )
             )
 
         header_window = Window(
@@ -1125,10 +1146,7 @@ class SelectOverlay[T]:
         list_window = Window(
             FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
             height=get_list_height,
-            # See select_one(): keep header rows visible when wrapping.
-            # For embedded overlays, avoid reserving extra blank lines near the
-            # bottom when the list height is tight (e.g. short pickers).
-            scroll_offsets=ScrollOffsets(top=1, bottom=0),
+            scroll_offsets=_CENTERED_SCROLL_OFFSETS,
             allow_scroll_beyond_bottom=False,
             dont_extend_height=Always(),
             always_hide_cursor=Always(),

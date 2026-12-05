@@ -638,23 +638,22 @@ class TestConfig:
         assert "skipped model 'gpt-6-luna:max@openrouter'" in capsys.readouterr().out
 
     @pytest.mark.parametrize("provider_name", ["youtu-anthropic", "anthropic", "aws-bedrock", "openrouter"])
-    def test_builtin_opus_max_preserves_xhigh_aliases(self, provider_name: str) -> None:
+    def test_builtin_opus_supports_xhigh_and_max(self, provider_name: str) -> None:
         config = get_builtin_config()
         provider = next(provider for provider in config.provider_list if provider.provider_name == provider_name)
         model = next(model for model in provider.model_list if model.model_name == "opus")
 
         assert model.effort == "high"
-        assert model.supported_efforts == ["low", "medium", "high", "max"]
+        assert model.supported_efforts == ["low", "medium", "high", "xhigh", "max"]
         assert {"opus-5-5", "opus55", "claude-opus-5-5"}.issubset(model.model_alias)
-        # Legacy :xhigh and :max selectors both resolve to effort="max" via clamping.
-        for selector in (
-            f"opus:max@{provider_name}",
-            f"opus:xhigh@{provider_name}",
-            f"opus-5-5:max@{provider_name}",
-            f"opus-5-5:xhigh@{provider_name}",
+        for selector, expected in (
+            (f"opus:max@{provider_name}", "opus:max"),
+            (f"opus:xhigh@{provider_name}", "opus:xhigh"),
+            (f"opus-5-5:max@{provider_name}", "opus:max"),
+            (f"opus-5-5:xhigh@{provider_name}", "opus:xhigh"),
         ):
             resolved = config.resolve_model_location(selector)
-            assert resolved == ("opus:max", provider_name)
+            assert resolved == (expected, provider_name)
         # Aliases name the current model only; the previous version is not kept.
         assert not {"opus-5", "claude-opus-5"}.intersection(model.model_alias)
 

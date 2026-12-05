@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass
 
 from rich.console import Console
 from rich.text import Text
@@ -6,7 +7,6 @@ from rich.text import Text
 from klaude_code.auth.env import get_auth_env
 from klaude_code.config import Config
 from klaude_code.config.config import ModelConfig, ModelPreference, ProviderConfig, parse_env_var_syntax
-from klaude_code.config.formatters import format_model_params
 from klaude_code.config.sub_agent_model import SubAgentModelResolver
 from klaude_code.protocol.llm_param import LLMClientProtocol
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
@@ -100,12 +100,55 @@ def _build_provider_header(provider: ProviderConfig, *, show_credentials: bool =
     return header
 
 
-def _get_model_params_display(model: ModelConfig) -> list[Text]:
-    """Get display elements for model parameters."""
-    param_strings = format_model_params(model)
-    if param_strings:
-        return [Text(s, style=ThemeKey.CONFIG_PARAM_LABEL) for s in param_strings]
-    return [Text("", style=ThemeKey.CONFIG_PARAM_LABEL)]
+def _get_model_params_display(model: ModelConfig, *, dim: bool = False) -> list[Text]:
+    """Get concise capability display elements for a model row.
+
+    Highlights the default effort within ``supported_efforts``, lists supported
+    speed tiers (``speed fast``), and omits verbose protocol noise
+    (``summary``, ``verbosity``, ``adaptive thinking``, ``provider routing``).
+    """
+    label_style = "dim" if dim else ThemeKey.CONFIG_PARAM_LABEL
+    value_style = "dim" if dim else ThemeKey.CONFIG_PARAM_VALUE
+    parts: list[Text] = []
+
+    reasoning_mode = model.thinking.reasoning_mode if model.thinking else None
+    default_effort = model.effective_effort
+
+    if reasoning_mode:
+        label = f"{reasoning_mode} {default_effort}" if default_effort else reasoning_mode
+        parts.append(Text(label, style=label_style))
+    elif len(model.supported_efforts) > 1:
+        effort_text = Text("effort ", style=label_style)
+        for idx, level in enumerate(model.supported_efforts):
+            if idx > 0:
+                effort_text.append("/", style="dim")
+            effort_text.append(level, style=value_style if level == default_effort else label_style)
+        parts.append(effort_text)
+    elif default_effort:
+        parts.append(Text(default_effort, style=label_style))
+
+    if model.thinking and model.thinking.budget_tokens:
+        parts.append(Text(f"thinking budget {model.thinking.budget_tokens}", style=label_style))
+
+    if model.speeds:
+        speed_text = Text("speed ", style=label_style)
+        for idx, tier in enumerate(model.speeds):
+            if idx > 0:
+                speed_text.append("/", style="dim")
+            speed_text.append(tier, style=label_style)
+        parts.append(speed_text)
+    elif model.speed:
+        parts.append(Text(f"{model.speed} mode", style=label_style))
+    elif model.fast_mode:
+        parts.append(Text("fast mode", style=label_style))
+
+    if model.cache_retention:
+        parts.append(Text(f"cache retention {model.cache_retention}", style=label_style))
+
+    if not model.supports_vision:
+        parts.append(Text("no vision", style=label_style))
+
+    return parts
 
 
 def _pad_text_right(text: Text, width: int) -> Text:
@@ -117,17 +160,61 @@ def _pad_text_right(text: Text, width: int) -> Text:
     return out
 
 
-def _build_model_rows(
+_MIN_INLINE_ANNOTATION_WIDTH = 32
+_STACKED_CONTINUATION_INDENT = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelDisplayRow:
+    alias: Text
+    model_id: Text
+    segments: list[Text]
+
+
+def _wrap_segments(segments: list[Text], max_width: int) -> list[Text]:
+    """Pack ``·``-separated segments onto lines without breaking mid-segment."""
+    if not segments:
+        return []
+    limit = max(1, max_width)
+    sep = Text(" · ", style="dim")
+    sep_len = sep.cell_len
+
+    lines: list[Text] = []
+    current = Text()
+    for seg in segments:
+        if not seg.plain:
+            continue
+        if not current.plain:
+            current.append_text(seg)
+            continue
+        if current.cell_len + sep_len + seg.cell_len <= limit:
+            current.append_text(sep)
+            current.append_text(seg)
+        else:
+            lines.append(current)
+            current = seg.copy()
+    if current.plain:
+        lines.append(current)
+    return lines
+
+
+def _format_row_identity(row: _ModelDisplayRow, arrow_alias_width: int) -> Text:
+    """Format model alias and optional ``→ model_id`` when they differ."""
+    if not row.model_id.plain:
+        return row.alias.copy()
+    ident = _pad_text_right(row.alias, arrow_alias_width)
+    ident.append(" → ", style="dim")
+    ident.append_text(row.model_id)
+    return ident
+
+
+def _build_model_display_rows(
     provider: ProviderConfig,
     config: Config,
     *,
     include_disabled: bool = True,
-) -> list[tuple[Text, Text, Text]]:
-    """Build (alias, model id, annotations) cells per model under a provider.
-
-    Cells are returned unpadded; the caller aligns them into global columns
-    so annotations line up across every provider section.
-    """
+) -> list[_ModelDisplayRow]:
+    """Build structured display rows per model under a provider."""
     provider_disabled = provider.disabled
     provider_available = (not provider_disabled) and (not provider.is_api_key_missing())
 
@@ -187,40 +274,29 @@ def _build_model_rows(
         if info.falls_back_to_main
     ]
 
-    model_rows: list[tuple[Text, Text, Text]] = []
+    model_rows: list[_ModelDisplayRow] = []
 
     for model in provider.model_list:
         if model.disabled and not include_disabled:
             continue
-        params: Text | None = None
         roles: list[str] = []
+        show_model_id = bool(model.model_id) and model.model_id != model.model_name
 
         if provider_disabled:
-            name = Text.assemble(
-                (model.model_name, "dim strike"),
-                (" (provider disabled)", "dim"),
-            )
-            model_id = Text()
-            model_id.append(model.model_id or "", style="dim")
-            status = Text()
-            status.append("status: disabled", style="dim")
+            name = Text(model.model_name, style="dim strike")
+            model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
+            param_parts = _get_model_params_display(model, dim=True)
         elif not provider_available:
-            name = Text()
-            name.append(model.model_name, style="dim")
-            model_id = Text()
-            model_id.append(model.model_id or "", style="dim")
-            status = Text()
-            status.append("status: unavailable", style="dim")
+            name = Text(model.model_name, style="dim")
+            model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
+            param_parts = _get_model_params_display(model, dim=True)
         elif model.disabled:
             name = Text.assemble(
                 (model.model_name, "dim strike"),
                 (" (disabled)", "dim"),
             )
-            model_id = Text()
-            model_id.append(model.model_id or "", style="dim")
-            status = Text()
-            status.append("status: disabled", style="dim")
-            params = Text(" · ", style="dim").join(_get_model_params_display(model))
+            model_id = Text(model.model_id or "", style="dim") if show_model_id else Text()
+            param_parts = _get_model_params_display(model, dim=True)
         else:
             # Build role tags for this model
             selector = f"{model.model_name}@{provider.provider_name}"
@@ -232,33 +308,33 @@ def _build_model_rows(
             if roles:
                 roles = list(dict.fromkeys(roles))
 
-            name = Text()
-            name.append(
+            name = Text(
                 model.model_name,
                 style=ThemeKey.CONFIG_STATUS_PRIMARY if roles else ThemeKey.CONFIG_ITEM_NAME,
             )
-            model_id = Text()
-            model_id.append(model.model_id or "", style=ThemeKey.CONFIG_MODEL_ID)
-            params = Text(" · ", style="dim").join(_get_model_params_display(model))
-            status = None
+            model_id = Text(model.model_id or "", style=ThemeKey.CONFIG_MODEL_ID) if show_model_id else Text()
+            param_parts = _get_model_params_display(model)
 
-        # Annotation column: role bindings first (they answer "which alias do
-        # the agent types use"), then model parameters, then status.
-        trailing = Text()
-        if roles:
-            trailing.append_text(Text(" · ", style="dim").join(Text(role, style="yellow") for role in roles))
-        if provider_available and (not provider_disabled) and params is not None and params.plain:
-            if trailing.plain:
-                trailing.append(" · ", style="dim")
-            trailing.append_text(params)
-        if status is not None:
-            if trailing.plain:
-                trailing.append(" · ", style="dim")
-            trailing.append_text(status)
+        # Annotation segments: role bindings first, then model capabilities.
+        segments: list[Text] = [Text(role, style="yellow") for role in roles]
+        segments.extend(part for part in param_parts if part.plain)
 
-        model_rows.append((name, model_id, trailing))
+        model_rows.append(_ModelDisplayRow(alias=name, model_id=model_id, segments=segments))
 
     return model_rows
+
+
+def _build_model_rows(
+    provider: ProviderConfig,
+    config: Config,
+    *,
+    include_disabled: bool = True,
+) -> list[tuple[Text, Text, Text]]:
+    """Build (alias, model id, annotations) cells per model under a provider."""
+    return [
+        (row.alias, row.model_id, Text(" · ", style="dim").join(row.segments))
+        for row in _build_model_display_rows(provider, config, include_disabled=include_disabled)
+    ]
 
 
 def display_models_and_providers(
@@ -266,10 +342,12 @@ def display_models_and_providers(
     *,
     show_all: bool = False,
     show_credentials: bool = True,
+    console: Console | None = None,
 ) -> None:
-    """Display providers and models using a compact tree style."""
-    themes = get_theme(config.theme)
-    console = Console(theme=themes.app_theme)
+    """Display providers and models using a compact, responsive tree style."""
+    if console is None:
+        themes = get_theme(config.theme)
+        console = Console(theme=themes.app_theme)
 
     # Sort providers: enabled+available first, disabled/unavailable last
     sorted_providers = sorted(
@@ -282,17 +360,10 @@ def display_models_and_providers(
         sorted_providers = [p for p in sorted_providers if (not p.disabled) and (not p.is_api_key_missing())]
 
     printed_any_provider = False
-
-    # Cells are config-only, so rows for every provider are known upfront;
-    # compute global column widths once so alias, model id, and annotations
-    # align across all provider sections.
     rows_by_provider = {
-        provider.provider_name: _build_model_rows(provider, config, include_disabled=show_all)
+        provider.provider_name: _build_model_display_rows(provider, config, include_disabled=show_all)
         for provider in sorted_providers
     }
-    all_rows = [row for rows in rows_by_provider.values() for row in rows]
-    alias_width = max((alias.cell_len for alias, _, _ in all_rows), default=0)
-    model_width = max((model_id.cell_len for _, model_id, _ in all_rows), default=0)
 
     def _print_provider(provider: ProviderConfig) -> None:
         nonlocal printed_any_provider
@@ -302,19 +373,39 @@ def display_models_and_providers(
 
         console.print(_build_provider_header(provider, show_credentials=show_credentials))
 
-        for alias, model_id, trailing in rows_by_provider[provider.provider_name]:
-            line = Text("  ")
-            line.append_text(_pad_text_right(alias, alias_width))
-            if model_id.plain:
-                line.append(" → ", style="dim")
-                if trailing.plain:
-                    line.append_text(_pad_text_right(model_id, model_width))
-                else:
-                    line.append_text(model_id)
-            if trailing.plain:
-                line.append("  ")
-                line.append_text(trailing)
-            console.print(line)
+        rows = rows_by_provider[provider.provider_name]
+        if not rows:
+            return
+
+        arrow_alias_width = max((row.alias.cell_len for row in rows if row.model_id.plain), default=0)
+        identities = [_format_row_identity(row, arrow_alias_width) for row in rows]
+        identity_width = max((ident.cell_len for ident in identities), default=0)
+
+        inline_indent = 2 + identity_width + 2
+        inline_avail = console.width - inline_indent
+        use_inline = inline_avail >= _MIN_INLINE_ANNOTATION_WIDTH
+
+        for row, ident in zip(rows, identities, strict=True):
+            if not row.segments:
+                console.print(Text.assemble("  ", ident))
+                continue
+
+            if use_inline:
+                wrapped = _wrap_segments(row.segments, inline_avail)
+                first = Text("  ")
+                first.append_text(_pad_text_right(ident, identity_width))
+                first.append("  ")
+                first.append_text(wrapped[0])
+                console.print(first)
+                cont_prefix = " " * inline_indent
+                for extra in wrapped[1:]:
+                    console.print(Text.assemble(cont_prefix, extra))
+            else:
+                console.print(Text.assemble("  ", ident))
+                stacked_avail = max(20, console.width - _STACKED_CONTINUATION_INDENT)
+                cont_prefix = " " * _STACKED_CONTINUATION_INDENT
+                for extra in _wrap_segments(row.segments, stacked_avail):
+                    console.print(Text.assemble(cont_prefix, extra))
 
     for provider in sorted_providers:
         _print_provider(provider)
