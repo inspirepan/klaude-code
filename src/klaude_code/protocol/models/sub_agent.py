@@ -19,4 +19,12 @@ class SubAgentState(BaseModel):
     parent_tool_batch_size: int | None = None
 
 
-__all__ = ["SubAgentState"]
+class SubAgentExecutionModel(BaseModel):
+    """The candidate a child task runs on after switching its execution client."""
+
+    model_id: str | None
+    effort: str | None = None
+    model_label: str | None = None
+
+
+__all__ = ["SubAgentExecutionModel", "SubAgentState"]

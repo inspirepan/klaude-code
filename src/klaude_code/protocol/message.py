@@ -27,6 +27,7 @@ from klaude_code.protocol.models import (
     ToolStatus,
     Usage,
 )
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.protocol.peer import PeerMessage
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
 
@@ -325,6 +326,7 @@ class FallbackModelConfigWarnEntry(BaseModel):
     to_model: str
     to_provider: str | None = None
     reason: str
+    execution_model: SubAgentExecutionModel | None = None
     created_at: datetime = Field(default_factory=datetime.now)
 
 

@@ -39,7 +39,14 @@ from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, Op
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker, error_stream_items
 from klaude_code.protocol import events, llm_param, message
-from klaude_code.protocol.models import AtFileOpsUIItem, ExternalFileChangesUIItem, TaskMetadataItem, Usage
+from klaude_code.protocol.models import (
+    AtFileOpsUIItem,
+    ExternalFileChangesUIItem,
+    SubAgentState,
+    TaskMetadataItem,
+    Usage,
+)
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.session import store as session_store
 from klaude_code.session.codec import encode_jsonl_line
 from klaude_code.session.session import Session
@@ -1534,14 +1541,14 @@ def test_stream_error_retry_includes_previous_tool_step_history(
 
 
 @pytest.mark.parametrize(
-    ("error_text", "status_code"),
+    ("error_text", "status_code", "is_sub_agent"),
     [
-        ("RateLimitError insufficient_quota: credits exhausted", 429),
-        ("PermissionDeniedError: does not have access to model", 403),
+        ("RateLimitError insufficient_quota: credits exhausted", 429, False),
+        ("PermissionDeniedError: does not have access to model", 403, True),
     ],
 )
 def test_fallback_model_rebuilds_profile_and_replays_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_text: str, status_code: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_text: str, status_code: int, is_sub_agent: bool
 ) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
@@ -1560,7 +1567,8 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
         second_config = llm_param.LLMConfigParameter(
             provider_name="openrouter",
             protocol=llm_param.LLMClientProtocol.OPENAI,
-            model_id="gpt-5.4",
+            model_id="upstream-gpt-5.4",
+            effort="medium",
         )
         first_client = ConfiguredScriptedClient(
             first_config,
@@ -1598,6 +1606,11 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
         )
 
         session = Session.create(work_dir=project_dir)
+        if is_sub_agent:
+            session.parent_session_id = "parent"
+            session.sub_agent_state = SubAgentState(
+                sub_agent_type="finder", sub_agent_desc="find", sub_agent_prompt="find"
+            )
         session.append_history([message.UserMessage(parts=message.text_parts_from_str("try fallback"))])
         session_ctx = SessionContext(
             session_id=session.id,
@@ -1631,7 +1644,7 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
                 session_ctx=session_ctx,
                 profile=profile,
                 tool_registry={},
-                sub_agent_state=None,
+                sub_agent_state=session.sub_agent_state,
                 apply_llm_client_change=_apply_llm_client_change,
             )
         )
@@ -1648,10 +1661,18 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
         fallback_events = [e for e in collected if isinstance(e, events.FallbackModelConfigWarnEvent)]
         assert len(fallback_events) == 1
         fallback = fallback_events[0]
+        start = next(e for e in collected if isinstance(e, events.TaskStartEvent))
+        assert start.model_id == "gpt-5.5"
+        assert start.model_label == ("GPT 5.5" if is_sub_agent else None)
         assert (fallback.from_model, fallback.from_provider) == ("gpt-5.5", "openai")
         assert (fallback.to_model, fallback.to_provider) == ("gpt-5.4", "openrouter")
+        assert fallback.execution_model == (
+            SubAgentExecutionModel(model_id="upstream-gpt-5.4", effort="medium", model_label="GPT 5.4")
+            if is_sub_agent
+            else None
+        )
         assert first_client.calls[0].system == "prompt gpt-5.5"
-        assert second_client.calls[0].system == "prompt gpt-5.4"
+        assert second_client.calls[0].system == "prompt upstream-gpt-5.4"
         assert any(isinstance(item, message.FallbackModelConfigWarnEntry) for item in session.conversation_history)
         assert "recovered" in [e.task_result for e in collected if isinstance(e, events.TaskFinishEvent)]
         usage_events = [e for e in collected if isinstance(e, events.UsageEvent)]
@@ -1669,7 +1690,8 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
 
         await session.wait_for_flush()
         replayed = list(Session.load(session.id, work_dir=project_dir).get_history_item())
-        assert any(isinstance(event, events.FallbackModelConfigWarnEvent) for event in replayed)
+        replayed_fallback = next(event for event in replayed if isinstance(event, events.FallbackModelConfigWarnEvent))
+        assert replayed_fallback.execution_model == fallback.execution_model
         assert [event.metadata.main_agent for event in replayed if isinstance(event, events.TaskMetadataEvent)] == [
             metadata
         ]
@@ -1677,15 +1699,16 @@ def test_fallback_model_rebuilds_profile_and_replays_warning(
     arun(_test())
 
 
-def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("reason", "separate_compact_client"), [("threshold", True), ("overflow", True), ("overflow", False)]
+)
+def test_compaction_fallback_only_updates_the_client_that_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, separate_compact_client: bool
+) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
-    def _always_compact(**_: Any) -> bool:
-        return True
-
-    monkeypatch.setattr(task_module, "should_compact_threshold", _always_compact)
-
+    monkeypatch.setattr(task_module, "should_compact_threshold", lambda **_: reason == "threshold")
     compaction_model_ids: list[str] = []
 
     async def _run_compaction(**kwargs: Any) -> CompactionResult:
@@ -1720,10 +1743,16 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
             protocol=llm_param.LLMClientProtocol.OPENAI,
             model_id="compact-second",
         )
-        main_client = ConfiguredScriptedClient(
-            main_config,
-            [[message.AssistantTextDelta(content="done"), _text_assistant_message("done")]],
-        )
+        overflow: list[message.LLMStreamItem] = [message.StreamErrorItem(error="maximum context length exceeded")]
+        done: list[message.LLMStreamItem] = [
+            message.AssistantTextDelta(content="done"),
+            _text_assistant_message("done"),
+        ]
+        main_client = ConfiguredScriptedClient(main_config, [overflow, done] if reason == "overflow" else [done])
+        first_client = ConfiguredScriptedClient(first_compact_config, [overflow])
+        second_client = ConfiguredScriptedClient(second_compact_config, [done])
+        clients = {"openai": first_client, "openrouter": second_client}
+        monkeypatch.setattr(runtime_llm, "create_llm_client", lambda config: clients[config.provider_name])
         compact_client = FallbackLLMClient(
             [
                 ModelConfigCandidate(
@@ -1737,11 +1766,16 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
                     model_name="compact",
                     provider="openrouter",
                     llm_config=second_compact_config,
+                    model_label="Second Model",
                 ),
             ]
         )
 
         session = Session.create(work_dir=project_dir)
+        if reason == "overflow":
+            session.sub_agent_state = SubAgentState(
+                sub_agent_type="finder", sub_agent_desc="find", sub_agent_prompt="find"
+            )
         session.append_history([message.UserMessage(parts=message.text_parts_from_str("needs compaction"))])
         session_ctx = SessionContext(
             session_id=session.id,
@@ -1755,7 +1789,7 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
             request_user_interaction=None,
         )
         profile = AgentProfile(
-            llm_client=main_client,
+            llm_client=main_client if separate_compact_client else compact_client,
             system_prompt="main prompt",
             tools=[],
             attachments=[],
@@ -1766,8 +1800,8 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
                 session_ctx=session_ctx,
                 profile=profile,
                 tool_registry={},
-                sub_agent_state=None,
-                compact_llm_client=compact_client,
+                sub_agent_state=session.sub_agent_state,
+                compact_llm_client=compact_client if separate_compact_client else None,
             )
         )
 
@@ -1780,6 +1814,11 @@ def test_threshold_compaction_uses_compact_model_fallback(tmp_path: Path, monkey
         assert len(fallback_events) == 1
         assert fallback_events[0].from_provider == "openai"
         assert fallback_events[0].to_provider == "openrouter"
+        assert fallback_events[0].execution_model == (
+            None
+            if separate_compact_client
+            else SubAgentExecutionModel(model_id="compact-second", model_label="Second Model")
+        )
         assert any(isinstance(item, message.CompactionEntry) for item in session.conversation_history)
         assert any(isinstance(item, message.FallbackModelConfigWarnEntry) for item in session.conversation_history)
         assert "done" in [e.task_result for e in collected if isinstance(e, events.TaskFinishEvent)]

@@ -173,6 +173,7 @@ class SubAgentSummary:
     token_count: int | None
     result_summary: str
     effort: str | None = None
+    model_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

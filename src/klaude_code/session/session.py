@@ -1260,6 +1260,7 @@ class Session(BaseModel):
                         to_model=fw.to_model,
                         to_provider=fw.to_provider,
                         reason=fw.reason,
+                        execution_model=fw.execution_model,
                         timestamp=msg_ts,
                     )
                 case message.AwaySummaryEntry() as aw:

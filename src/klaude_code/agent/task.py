@@ -36,7 +36,7 @@ from klaude_code.agent.model_fallback import (
     fallback_llm_client,
     is_fallbackable_llm_error,
 )
-from klaude_code.agent.runtime.llm import FallbackLLMClient
+from klaude_code.agent.runtime.llm import FallbackLLMClient, ModelFallback
 from klaude_code.agent.step import StepError, StepExecutionContext, StepExecutor
 from klaude_code.const import (
     DEFAULT_MAX_TOKENS,
@@ -58,6 +58,7 @@ from klaude_code.protocol.models import (
     Usage,
     build_file_changes_since,
 )
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.session.session import Session
 from klaude_code.tool import FileTracker, TodoContext, ToolABC, get_registry
 from klaude_code.tool.core.context import PeerControlPort, RunSubtask, TaskControlPort
@@ -462,6 +463,27 @@ class TaskExecutor:
         task_duration_s = time.perf_counter() - self._started_at
         return self._metadata_accumulator.get_partial(task_duration_s)
 
+    def _record_model_fallback(
+        self, fallback: ModelFallback, error_message: str, *, execution_model_changed: bool
+    ) -> events.FallbackModelConfigWarnEvent:
+        ctx = self._context
+        state = ctx.sub_agent_state
+        entry, event = build_fallback_model_config_warn(
+            session_id=ctx.session_ctx.session_id,
+            sub_agent_type=state.sub_agent_type if state is not None else None,
+            fallback=fallback,
+            error_message=error_message,
+        )
+        if state is not None and execution_model_changed:
+            candidate = fallback.to_candidate
+            entry.execution_model = event.execution_model = SubAgentExecutionModel(
+                model_id=candidate.llm_config.model_id,
+                effort=candidate.llm_config.effective_effort,
+                model_label=candidate.model_label,
+            )
+        ctx.session_ctx.append_history([entry])
+        return event
+
     def _fallback_model(self, error_message: str) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
         ctx = self._context
         client = ctx.profile.llm_client
@@ -481,15 +503,7 @@ class TaskExecutor:
         ctx.profile = new_profile
         ctx.tool_registry = _build_tool_registry(new_profile.tools)
 
-        sub_agent_type = ctx.sub_agent_state.sub_agent_type if ctx.sub_agent_state is not None else None
-        entry, event = build_fallback_model_config_warn(
-            session_id=ctx.session_ctx.session_id,
-            sub_agent_type=sub_agent_type,
-            fallback=fallback,
-            error_message=error_message,
-        )
-        ctx.session_ctx.append_history([entry])
-        return new_profile, event
+        return new_profile, self._record_model_fallback(fallback, error_message, execution_model_changed=True)
 
     def _fallback_compact_model(
         self, error_message: str
@@ -500,7 +514,8 @@ class TaskExecutor:
         if fallback is None:
             return None
 
-        if ctx.compact_llm_client is None and client is ctx.profile.llm_client:
+        execution_model_changed = client is ctx.profile.llm_client
+        if execution_model_changed:
             if ctx.apply_llm_client_change is not None:
                 new_profile = ctx.apply_llm_client_change(client)
             else:
@@ -515,15 +530,9 @@ class TaskExecutor:
         else:
             new_profile = ctx.profile
 
-        sub_agent_type = ctx.sub_agent_state.sub_agent_type if ctx.sub_agent_state is not None else None
-        entry, event = build_fallback_model_config_warn(
-            session_id=ctx.session_ctx.session_id,
-            sub_agent_type=sub_agent_type,
-            fallback=fallback,
-            error_message=error_message,
+        return new_profile, self._record_model_fallback(
+            fallback, error_message, execution_model_changed=execution_model_changed
         )
-        ctx.session_ctx.append_history([entry])
-        return new_profile, event
 
     def on_interrupt(self) -> list[events.Event]:
         """Handle an interrupt by finalizing the current step and persisting partial metadata.
@@ -791,13 +800,17 @@ class TaskExecutor:
         if ctx.sub_agent_state is None:
             self._handoff_manager = HandoffManager()
 
-        llm_config = ctx.profile.llm_client.get_llm_config()
+        client = ctx.profile.llm_client
+        llm_config = client.get_llm_config()
         effort = llm_config.effective_effort
         ctx.session.model_effort = effort
         yield events.TaskStartEvent(
             session_id=session_ctx.session_id,
             sub_agent_state=ctx.sub_agent_state,
             model_id=llm_config.model_id,
+            model_label=client.active_candidate.model_label
+            if ctx.sub_agent_state is not None and isinstance(client, FallbackLLMClient)
+            else None,
             effort=effort,
             parent_session_id=ctx.session.parent_session_id,
         )

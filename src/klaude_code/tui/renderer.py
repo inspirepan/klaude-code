@@ -1667,6 +1667,7 @@ class TUICommandRenderer:
                     if task.status == "stopped"
                     else "error",
                     model_id=metadata.model_name if metadata is not None else None,
+                    model_label=metadata.model_label if metadata is not None else None,
                     duration_s=task.ended_at - task.started_at if task.ended_at is not None else None,
                     tool_count=0,
                     token_count=c_sub_agent.sub_agent_token_count(metadata),
@@ -1859,7 +1860,7 @@ class TUICommandRenderer:
                 title=summary.title,
                 description=summary.description,
                 status=summary.status,
-                model_id=summary.model_id,
+                model_id=summary.model_label or summary.model_id,
                 effort=summary.effort,
                 duration_s=summary.duration_s,
                 tool_count=summary.tool_count,

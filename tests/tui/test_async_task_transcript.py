@@ -13,8 +13,9 @@ from klaude_code.protocol.background_task import (
     TaskResponse,
     format_task_response,
 )
-from klaude_code.protocol.models import SessionIdUIExtra, SubAgentState
+from klaude_code.protocol.models import SessionIdUIExtra, SubAgentState, TaskMetadata
 from klaude_code.protocol.models.session_status import SessionStatus
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.protocol.models.tool_ui import ControlUIExtra
 from klaude_code.protocol.peer import PeerMessage, PeerReceipt
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
@@ -121,6 +122,125 @@ def _wait(call_id: str, task_id: str) -> list[events.Event]:
             ui_extra=ControlUIExtra(data=response.model_dump(mode="json")),
         ),
     ]
+
+
+@pytest.mark.parametrize("fallback_label", ["Fallback Model", None])
+def test_sub_agent_model_label_updates_status_and_completion_after_toggle(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fallback_label: str | None
+) -> None:
+    async def run() -> None:
+        writes = patch_scrollback_writes(monkeypatch)
+        updates: list[tuple[PromptStatusLine, ...]] = []
+        display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
+        display.set_progress_ui_suspended(True)
+
+        async def emit(event: events.Event) -> None:
+            await display.consume_envelope(make_envelope(event))
+            display.refresh_prompt_status()
+
+        def status() -> str:
+            return next(line.text for line in updates[-1] if "Find the panel" in line.text)
+
+        try:
+            await emit(_welcome())
+            await emit(events.TaskStartEvent(session_id="main"))
+            await emit(
+                events.TaskStartEvent(
+                    session_id="child-a",
+                    parent_session_id="main",
+                    sub_agent_state=SubAgentState(
+                        sub_agent_type="finder", sub_agent_desc="Find the panel", sub_agent_prompt="Inspect the UI."
+                    ),
+                    model_id="initial-raw",
+                    model_label="Initial Model",
+                    effort="low",
+                )
+            )
+            assert "Initial Model low" in status() and "initial-raw" not in status()
+
+            compact_warning = events.parse_event(
+                "fallback.model.config.warn",
+                {
+                    "session_id": "child-a",
+                    "sub_agent_type": "finder",
+                    "from_model": "compact-one",
+                    "to_model": "compact-two",
+                    "reason": "quota exceeded",
+                },
+            )
+            await emit(compact_warning)
+            assert "Initial Model low" in status()
+
+            fallback = events.FallbackModelConfigWarnEvent(
+                session_id="child-a",
+                sub_agent_type="finder",
+                from_model="initial-selector",
+                from_provider="p1",
+                to_model="fallback-selector",
+                to_provider="p2",
+                reason="quota exceeded",
+                execution_model=SubAgentExecutionModel(
+                    model_id="fallback-raw", model_label=fallback_label, effort="high"
+                ),
+            )
+            await emit(fallback)
+            model = f"{fallback_label or 'fallback-raw'} high"
+            assert model in status() and "Initial Model" not in status()
+            toggle = events.ToggleTranscriptDetailEvent(session_id="main")
+            await emit(toggle)
+            assert display._detail.current is Detail.FULL
+            assert model in status()
+            assert "finder model fallback: initial-selector@p1 -> fallback-selector@p2" in writes[-1][0]
+            await emit(toggle)
+            assert display._detail.current is Detail.COMPACT
+            assert model in status()
+
+            await emit(events.TaskFinishEvent(session_id="child-a", task_result="Found the panel."))
+            card = next(line for line in capsys.readouterr().out.splitlines() if "Finder Find the panel" in line)
+            assert model in card
+            if fallback_label is not None:
+                assert "fallback-raw" not in card
+            await emit(events.RefreshDisplayEvent(session_id="main"))
+            assert card.rstrip() in writes[-1][0]
+        finally:
+            await display.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["snapshot", "report"])
+@pytest.mark.parametrize("label", ["Snapshot Model", None])
+def test_completed_sub_agent_card_uses_result_model_label_without_live_start(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], source: str, label: str | None
+) -> None:
+    async def run() -> None:
+        patch_scrollback_writes(monkeypatch)
+        display = TUIDisplay()
+        done = _agent("task-a", "child-a", "Find the panel", "completed").model_copy(
+            update={
+                "result": BackgroundTaskResult(
+                    text=REPORT, metadata=TaskMetadata(model_name="snapshot-raw", model_label=label)
+                )
+            }
+        )
+        event: events.Event
+        if source == "snapshot":
+            event = events.BackgroundTasksUpdatedEvent(session_id="main", tasks=[done])
+        else:
+            event = events.UserMessageEvent(
+                session_id="main", source="task_completion", content="", task_response=TaskResponse(tasks=[done])
+            )
+        try:
+            await display.consume_envelope(make_envelope(_welcome()))
+            await display.consume_envelope(make_envelope(event))
+            card = next(line for line in capsys.readouterr().out.splitlines() if "Finder Find the panel" in line)
+            assert (label or "snapshot-raw") in card
+            if label is not None:
+                assert "snapshot-raw" not in card
+        finally:
+            await display.stop()
+
+    asyncio.run(run())
 
 
 def test_compact_transcript_reports_each_background_fact_once(

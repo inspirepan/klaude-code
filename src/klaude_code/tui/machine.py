@@ -743,7 +743,9 @@ class _SessionState:
     sub_agent_state: SubAgentState | None = None
     parent_session_id: str | None = None
     model_id: str | None = None
+    model_label: str | None = None
     effort: str | None = None
+    has_execution_model: bool = False
     assistant_stream_active: bool = False
     thinking_stream_active: bool = False
     assistant_char_count: int = 0
@@ -1217,7 +1219,7 @@ class DisplayStateMachine:
             line.append(description, style=ThemeKey.STATUS_TEXT)
             line.stylize("italic", description_start, len(line))
 
-        if model := format_model_with_effort(session.model_id, session.effort):
+        if model := format_model_with_effort(session.model_label or session.model_id, session.effort):
             line.append(f" · {model}", style=ThemeKey.STATUS_HINT)
 
         tool_count = len(session.tool_call_ids)
@@ -1259,7 +1261,7 @@ class DisplayStateMachine:
             description_start = len(line)
             line.append(description, style=ThemeKey.STATUS_TEXT)
             line.stylize("italic", description_start, len(line))
-        if model := format_model_with_effort(session.model_id, session.effort):
+        if model := format_model_with_effort(session.model_label or session.model_id, session.effort):
             line.append(f" · {model}", style=ThemeKey.STATUS_HINT)
         if session.pending_interactions:
             line.append(f" · {next(iter(session.pending_interactions.values()))}", style=ThemeKey.STATUS_HINT)
@@ -1303,6 +1305,9 @@ class DisplayStateMachine:
             item_state = item.sub_agent_state
             if item_state is None or item.terminal_status is None:
                 continue
+            model_label = item.model_label
+            if not item.has_execution_model and item.task_metadata is not None:
+                model_label = item.task_metadata.model_label
             summaries.append(
                 SubAgentSummary(
                     session_id=item.session_id,
@@ -1310,6 +1315,7 @@ class DisplayStateMachine:
                     description=item.status_description(),
                     status=item.terminal_status,
                     model_id=item.model_id,
+                    model_label=model_label,
                     effort=item.effort,
                     duration_s=item.elapsed_s(),
                     tool_count=len(item.tool_call_ids),
@@ -1456,11 +1462,19 @@ class DisplayStateMachine:
         if isinstance(e, events.ConfigReloadedEvent) and e.summary == "no model changes":
             return []
         spec = _NOTICE_EVENT_SPECS[type(e)]
-        return [
+        cmds: list[RenderCommand] = [
             RenderNotice(
                 events.NoticeEvent(session_id=e.session_id, content=spec.build_text(e), style=spec.style),
             )
         ]
+        if isinstance(e, events.FallbackModelConfigWarnEvent) and s.is_sub_agent and e.execution_model is not None:
+            model = e.execution_model
+            s.model_id = model.model_id
+            s.model_label = model.model_label
+            s.effort = model.effort
+            s.has_execution_model = True
+            cmds.extend(self._spinner_update_commands())
+        return cmds
 
     def show_sigint_exit_toast(self) -> list[RenderCommand]:
         self._spinner.set_toast_status(SIGINT_DOUBLE_PRESS_EXIT_TEXT)
@@ -1830,7 +1844,10 @@ class DisplayStateMachine:
             )
         s.parent_session_id = e.parent_session_id
         s.model_id = e.model_id
+        s.model_label = e.model_label
         s.effort = e.effort
+        # Replayed starts can carry a session model ID without candidate info.
+        s.has_execution_model = "model_label" in e.model_fields_set
         s.task_active = True
         s.pending_interactions.clear()
         s.waiting_task_tools.clear()

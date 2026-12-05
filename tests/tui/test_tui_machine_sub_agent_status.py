@@ -18,6 +18,7 @@ from klaude_code.protocol.models import (
     TodoUIExtra,
     Usage,
 )
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.tui import machine as machine_module
 from klaude_code.tui.commands import (
     AppendBashCommandOutput,
@@ -605,6 +606,50 @@ def test_sub_agent_batch_stays_fixed_until_all_children_finish(monkeypatch: pyte
     assert batch.summaries[0].tool_count == 1
     assert batch.summaries[0].token_count == 120
     assert all(line.session_id not in {"sub-a", "sub-b"} for line in _agent_rows(_last_spinner_update(second_finished)))
+
+
+def test_stopped_sub_agent_summary_uses_unlabeled_fallback_without_usage() -> None:
+    machine = DisplayStateMachine()
+    machine.transition(events.TaskStartEvent(session_id="main"))
+    machine.transition(
+        events.TaskStartEvent(
+            session_id="child",
+            parent_session_id="main",
+            sub_agent_state=SubAgentState(
+                sub_agent_type="finder", sub_agent_desc="Find the panel", sub_agent_prompt=""
+            ),
+            model_id="model-a",
+            model_label="Model A",
+            effort="low",
+        )
+    )
+    machine.transition(
+        events.FallbackModelConfigWarnEvent(
+            session_id="child",
+            from_model="model-a",
+            to_model="model-b",
+            reason="quota exceeded",
+            execution_model=SubAgentExecutionModel(model_id="model-b", effort="high"),
+        )
+    )
+    machine.transition(
+        events.TaskMetadataEvent(
+            session_id="child",
+            is_partial=True,
+            metadata=TaskMetadataItem(
+                main_agent=TaskMetadata(model_name="model-a", model_label="Model A", usage=Usage(input_tokens=120)),
+            ),
+        )
+    )
+    finished = machine.transition(events.TaskFinishEvent(session_id="child", task_result="task cancelled"))
+
+    batch = next(command for command in finished if isinstance(command, RenderSubAgentBatchSummary))
+    (summary,) = batch.summaries
+    assert summary.status == "aborted"
+    assert summary.model_id == "model-b"
+    assert summary.model_label is None
+    assert summary.effort == "high"
+    assert summary.token_count == 120
 
 
 @pytest.mark.parametrize("remaining_activity", ["none", "main", "subagent", "side_question"])

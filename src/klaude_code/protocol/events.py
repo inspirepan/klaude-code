@@ -21,6 +21,7 @@ from klaude_code.protocol.models import (
     Usage,
 )
 from klaude_code.protocol.models.session_status import SessionStatus
+from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
 from klaude_code.protocol.peer import PeerMessage
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
 
@@ -350,6 +351,7 @@ class FallbackModelConfigWarnEvent(Event):
     to_model: str
     to_provider: str | None = None
     reason: str
+    execution_model: SubAgentExecutionModel | None = None
 
 
 class SessionStatsEvent(Event):
@@ -399,6 +401,7 @@ class BashCommandEndEvent(Event):
 class TaskStartEvent(Event):
     sub_agent_state: SubAgentState | None = None
     model_id: str | None = None
+    model_label: str | None = None
     effort: str | None = None
     parent_session_id: str | None = None
 
