@@ -18,14 +18,18 @@ from typing import cast
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.completion import Completion
+from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Always, Condition, Filter
 from prompt_toolkit.filters.app import has_completions, is_searching
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.keys import Keys
 
+from klaude_code.tui.input.completers import AT_TOKEN_PATTERN, _is_at_effective_line_start, _SearchableCompletion
 from klaude_code.tui.input.drag_drop import convert_dropped_text
-from klaude_code.tui.input.paste import store_paste
+from klaude_code.tui.input.images import IMAGE_MARKER_RE
+from klaude_code.tui.input.paste import PASTE_MARKER_RE, store_paste
 from klaude_code.tui.workspace import active_work_dir
 
 _QUEUED_MESSAGE_SEPARATOR_RE = re.compile(r"(?im)^\s*---(?:\s+split)?\s*---\s*$|^\s*---\s*$")
@@ -57,46 +61,25 @@ def copy_to_clipboard(text: str) -> None:
         pass
 
 
-def should_submit_instead_of_accepting_completion(buf: Buffer) -> bool:
-    """Return True when Enter should submit even if completions are visible.
-
-    We show completions proactively for contexts like `/`.
-    If the user already typed an exact candidate (e.g. `/new`), accepting
-    a completion often only adds a trailing space and makes Enter require
-    two presses. In that case, prefer submitting.
-    """
+def _selected_completion(buf: Buffer) -> Completion | None:
     state = buf.complete_state
-    if state is None or not state.completions:
+    if state is not None and state.completions:
+        return state.current_completion or state.completions[0]
+    return None
+
+
+def completion_submits_on_enter(buf: Buffer) -> bool:
+    completion = _selected_completion(buf)
+    if not isinstance(completion, _SearchableCompletion) or not completion.submit_on_enter:
         return False
-
-    try:
-        doc = buf.document  # type: ignore[reportUnknownMemberType]
-        text = doc.text
-        cursor_pos = doc.cursor_position
-    except Exception:
-        return False
-
-    # Only apply this heuristic when the caret is at the end of the buffer.
-    if cursor_pos != len(text):
-        return False
-
-    for completion in state.completions:
-        try:
-            start = cursor_pos + completion.start_position
-            if start < 0 or start > cursor_pos:
-                continue
-
-            replaced = text[start:cursor_pos]
-            inserted = completion.text
-
-            # If the user already typed an exact candidate, don't force
-            # accepting a completion (which often just adds a space).
-            if replaced == inserted or replaced == inserted.rstrip():
-                return True
-        except Exception:
-            continue
-
-    return False
+    doc = buf.document
+    before = doc.current_line_before_cursor
+    return (
+        not doc.text_after_cursor
+        and before.lstrip().startswith("/")
+        and completion.start_position == -len(before)
+        and _is_at_effective_line_start(doc)
+    )
 
 
 def create_key_bindings(
@@ -116,6 +99,8 @@ def create_key_bindings(
     on_color_scheme_change: Callable[[str], None] | None = None,
     paste_dir: Path | None = None,
     set_follow_up_submission: Callable[[bool], None] | None = None,
+    show_toast: Callable[[str], None] | None = None,
+    confirm_idle_exit: Callable[[KeyPressEvent], None] | None = None,
 ) -> KeyBindings:
     """Create REPL key bindings with injected dependencies.
 
@@ -141,6 +126,9 @@ def create_key_bindings(
 
     has_text = Condition(lambda: bool(get_app().current_buffer.text))
     has_no_text = Condition(lambda: not bool(get_app().current_buffer.text))
+    can_interrupt = Condition(
+        lambda: request_interrupt is not None and (is_interrupt_available is None or is_interrupt_available())
+    )
 
     term_program = os.environ.get("TERM_PROGRAM", "").lower()
     swallow_next_control_j = False
@@ -421,17 +409,25 @@ def create_key_bindings(
         state.complete_index = (idx + delta) % len(state.completions)
 
     def _accept_current_completion(buf: Buffer) -> bool:
-        """Apply the currently selected completion, if any.
-
-        Returns True when a completion was applied.
-        """
-        state = buf.complete_state
-        if state is None or not state.completions:
+        completion = _selected_completion(buf)
+        if completion is None:
             return False
-
-        _select_first_completion_if_needed(buf)
-        completion = state.current_completion or state.completions[0]
-        buf.apply_completion(completion)
+        # The prompt refreshes completions on text changes; a directory token
+        # stays active because accepting it inserts no trailing whitespace.
+        state = buf.complete_state
+        if completion.text.startswith('@"') and state is not None:
+            doc = state.original_document
+            before, after = doc.text_before_cursor, doc.text_after_cursor
+            token = AT_TOKEN_PATTERN.search(before)
+            if token and token["frag"].startswith('"') and not token["frag"][1:].endswith('"'):
+                after = after.removeprefix('"')
+            inserted = before[: len(before) + completion.start_position] + completion.text
+            # Keep the caret inside the closing quote for further path edits.
+            cursor = len(inserted) - int(completion.text.endswith('/"'))
+            buf.complete_state = None
+            buf.set_document(Document(inserted + after, cursor_position=cursor))
+        else:
+            buf.apply_completion(completion)
         return True
 
     @kb.add("c-v", filter=enabled)
@@ -441,6 +437,8 @@ def create_key_bindings(
         if marker:
             with contextlib.suppress(Exception):
                 event.current_buffer.insert_text(marker)  # pyright: ignore[reportUnknownMemberType]
+        elif show_toast is not None:
+            show_toast("No image in clipboard")
 
     if on_color_scheme_change is not None:
 
@@ -611,17 +609,12 @@ def create_key_bindings(
             except (AttributeError, TypeError):
                 pass
 
-        # When completions are visible, Enter accepts the current selection.
-        # This aligns with common TUI completion UX: navigation doesn't modify
-        # the buffer, and Enter/Tab inserts the selected option.
-        #
-        # Bash mode disables completions entirely, so always prefer submitting.
-        if (
-            not _is_bash_mode_text(current_text)
-            and not should_submit_instead_of_accepting_completion(buf)
-            and _accept_current_completion(buf)
-        ):
-            return
+        if not _is_bash_mode_text(current_text):
+            submit_completion = not follow_up and completion_submits_on_enter(buf)
+            if _accept_current_completion(buf):
+                if not submit_completion:
+                    return
+                buf.text = buf.text.rstrip()
 
         # Convert any remaining file:// drops that bypassed bracketed paste.
         # Paste markers are NOT expanded here -- iter_inputs() handles expansion
@@ -744,10 +737,16 @@ def create_key_bindings(
         line_before_cursor = event.current_buffer.document.current_line_before_cursor
         event.current_buffer.delete_before_cursor(count=len(line_before_cursor))
 
-    @kb.add("c-x", filter=enabled, eager=True)
+    def _clear_input(buf: Buffer) -> None:
+        if buf.text:
+            buf.save_to_undo_stack()
+            buf.set_document(Document(""))
+            if show_toast is not None:
+                show_toast("Cleared input · ctrl-_ to undo")
+
+    @kb.add("c-x", filter=enabled, eager=True, save_before=lambda _: False)
     def _(event: KeyPressEvent) -> None:
-        """Clear the entire input buffer."""
-        event.current_buffer.reset()
+        _clear_input(event.current_buffer)
 
     # Some IME/terminal combinations occasionally emit spurious forward-delete
     # keypresses (e.g. ctrl-d) while composing/switching input methods.
@@ -771,7 +770,15 @@ def create_key_bindings(
         if buf.selection_state:  # type: ignore[reportUnknownMemberType]
             buf.cut_selection()  # type: ignore[reportUnknownMemberType]
         else:
-            buf.delete_before_cursor()  # type: ignore[reportUnknownMemberType]
+            before = buf.document.text_before_cursor
+            if before.endswith("]"):
+                for pattern in (PASTE_MARKER_RE, IMAGE_MARKER_RE):
+                    for match in pattern.finditer(before):
+                        if match.end() == len(before):
+                            buf.save_to_undo_stack()
+                            buf.delete_before_cursor(len(match[0]))
+                            return
+            buf.delete_before_cursor()
 
     @kb.add("left", filter=enabled)
     def _(event: KeyPressEvent) -> None:
@@ -857,26 +864,21 @@ def create_key_bindings(
         """option-down switches to next history entry."""
         _history_forward_cursor_to_end(event.current_buffer)
 
-    @kb.add(
-        "c-c",
-        filter=enabled
-        & Condition(lambda: request_interrupt is not None)
-        & Condition(lambda: is_interrupt_available is None or is_interrupt_available()),
-        eager=True,
-    )
+    @kb.add("c-c", filter=enabled & can_interrupt, eager=True)
     def _(event: KeyPressEvent) -> None:
         """ctrl-c interrupts the currently running agent task while prompt_toolkit owns stdin."""
         del event
         if request_interrupt is not None:
             request_interrupt()
 
-    @kb.add(
-        "escape",
-        filter=enabled
-        & ~has_completions
-        & Condition(lambda: request_interrupt is not None)
-        & Condition(lambda: is_interrupt_available is None or is_interrupt_available()),
-    )
+    @kb.add("c-c", filter=enabled & ~can_interrupt & ~is_searching, eager=True, save_before=lambda _: False)
+    def _(event: KeyPressEvent) -> None:
+        if event.current_buffer.text:
+            _clear_input(event.current_buffer)
+        elif confirm_idle_exit is not None:
+            confirm_idle_exit(event)
+
+    @kb.add("escape", filter=enabled & ~has_completions & can_interrupt)
     def _(event: KeyPressEvent) -> None:
         """Escape interrupts the currently running agent task."""
         del event

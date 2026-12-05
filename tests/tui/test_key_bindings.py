@@ -10,6 +10,7 @@ from prompt_toolkit.completion import Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.selection import SelectionState
 
 from klaude_code.tui.input.key_bindings import create_key_bindings
 
@@ -133,6 +134,43 @@ def test_ctrl_x_clears_entire_input_buffer() -> None:
 
     assert buffer.text == ""
     assert buffer.cursor_position == 0
+    buffer.undo()
+    assert buffer.text == "first\nsecond"
+    assert buffer.cursor_position == 9
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["[paste #12 +42 lines: /tmp/paste.txt]", "[paste #3]", '[image "/tmp/screen shot.png"]'],
+)
+def test_backspace_deletes_complete_marker_at_cursor_and_undo_restores_it(marker: str) -> None:
+    original = Document(f"前{marker} rest", cursor_position=len(marker) + 1)
+    buffer = Buffer(document=original)
+    bindings = create_key_bindings(capture_clipboard_tag=lambda: None)
+    binding = bindings.get_bindings_for_keys((Keys.ControlH,))[-1]
+
+    binding.handler(cast(KeyPressEvent, SimpleNamespace(current_buffer=buffer)))
+    assert buffer.document == Document("前 rest", cursor_position=1)
+    buffer.undo()
+    assert buffer.document == original
+
+
+@pytest.mark.parametrize(
+    ("document", "expected"),
+    [
+        (Document("plain]", cursor_position=6), "plain"),
+        (Document("[image picture.png]", cursor_position=8), "[image icture.png]"),
+        (Document("[paste #1]", selection=SelectionState(9)), "[paste #1"),
+    ],
+)
+def test_backspace_preserves_normal_delete_and_selection(document: Document, expected: str) -> None:
+    buffer = Buffer(document=document)
+    buffer.selection_state = document.selection
+    bindings = create_key_bindings(capture_clipboard_tag=lambda: None)
+    binding = bindings.get_bindings_for_keys((Keys.ControlH,))[-1]
+
+    binding.handler(cast(KeyPressEvent, SimpleNamespace(current_buffer=buffer)))
+    assert buffer.text == expected
 
 
 def test_large_bracketed_paste_saves_file_and_inserts_marker(tmp_path: Path) -> None:

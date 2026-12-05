@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -189,6 +190,11 @@ def test_warm_rebuild_matches_uncached_ansi_after_changes(monkeypatch: pytest.Mo
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("KLAUDE_HYPERLINKS", raising=False)
+
+    def normalize_link_ids(ansi: str) -> str:
+        # Rich assigns fresh OSC 8 IDs on render. Keep the URL and framing in the comparison.
+        return re.sub(r"\x1b\]8;id=\d+;", "\x1b]8;id=0;", ansi)
 
     async def _test() -> None:
         writes = patch_scrollback_writes(monkeypatch)
@@ -232,7 +238,9 @@ def test_warm_rebuild_matches_uncached_ansi_after_changes(monkeypatch: pytest.Mo
             assert clear
             renderer.clear_replay_cache()
             await display.consume_envelope(refresh)
-            assert writes[-1] == (warm, True)
+            uncached, clear = writes[-1]
+            assert clear
+            assert normalize_link_ids(uncached) == normalize_link_ids(warm)
             assert "\x1b[" in warm
             return warm
 

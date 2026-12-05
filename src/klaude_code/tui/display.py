@@ -78,6 +78,10 @@ class TUIDisplay(DisplayABC):
     def compact_transcript(self) -> bool:
         return self._detail.is_compact
 
+    @property
+    def diffs_expanded(self) -> bool:
+        return self._detail.diffs_expanded
+
     def task_attention(self) -> dict[str, str]:
         return self._machine.task_attention()
 

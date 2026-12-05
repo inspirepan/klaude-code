@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from rich import box
@@ -7,7 +9,7 @@ from rich.constrain import Constrain
 from rich.measure import Measurement
 from rich.padding import Padding
 from rich.panel import Panel
-from rich.style import StyleType
+from rich.style import Style, StyleType
 from rich.text import Text
 
 from klaude_code.const import DIFF_MAX_RENDER_WIDTH, INVALID_TOOL_CALL_MAX_LENGTH
@@ -17,6 +19,7 @@ from klaude_code.tui.components.rich.quote import TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
 from klaude_code.tui.layout import GUTTER_WIDTH, L1_CONTENT_INDENT, L1_MARK_INDENT
 from klaude_code.tui.transcript_detail import Detail
+from klaude_code.tui.workspace import active_work_dir
 
 # Tool markers (Unicode symbols for UI display)
 MARK_GENERIC = "\u2692"
@@ -121,12 +124,26 @@ def get_agent_active_form(arguments: str) -> str:
 
 
 def render_path(path: str, style: str, is_directory: bool = False) -> Text:
-    path = shorten_path(path)
-    if not path.startswith(("/", ".", "~")):
-        path = "./" + path
+    display = shorten_path(path)
+    if not display.startswith(("/", ".", "~")):
+        display = "./" + display
     if is_directory:
-        path = path.rstrip("/") + "/"
-    return Text(path, style=style, overflow="fold")
+        display = display.rstrip("/") + "/"
+    text = Text(display, style=style, overflow="fold")
+    if not path or os.getenv("KLAUDE_HYPERLINKS", "").strip().lower() in {"0", "off", "false"}:
+        return text
+
+    try:
+        target = Path(path).expanduser()
+        if not target.is_absolute():
+            target = active_work_dir() / target
+        uri = target.resolve().as_uri()
+    except (OSError, RuntimeError, ValueError):
+        return text
+
+    # Keep the theme name for Rich to resolve when rendering.
+    text.stylize(Style(link=uri))
+    return text
 
 
 def render_tool_call_tree(

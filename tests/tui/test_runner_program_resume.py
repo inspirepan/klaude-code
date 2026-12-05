@@ -94,7 +94,7 @@ def _start_tui() -> asyncio.Task[None]:
     return asyncio.create_task(runner.run_local("sess-1", resume_token=_TOKEN, resume_executable="klaude"))
 
 
-@pytest.mark.parametrize("exit_key", ["/exit\r", "\x03", "\x04"])
+@pytest.mark.parametrize("exit_key", ["/exit\r", "\x03\x03", "\x04"])
 def test_user_exit_clears_program_resume(resume_tui: tuple[_ResumeRuntime, _Terminal], exit_key: str) -> None:
     client, terminal = resume_tui
 

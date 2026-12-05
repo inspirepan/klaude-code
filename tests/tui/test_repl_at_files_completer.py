@@ -50,7 +50,7 @@ def test_at_files_completer_returns_git_candidates(monkeypatch: pytest.MonkeyPat
 
     assert completions
     inserted = {c.text for c in completions}
-    assert "@src/ " in inserted or "@src/main.py " in inserted
+    assert "@src/" in inserted or "@src/main.py " in inserted
 
 
 def test_at_files_completer_preserves_dotfile_prefix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -125,7 +125,7 @@ def test_at_files_completer_allows_cjk_without_space(
     completions = list(completer.get_completions(doc, cast(Any, None)))
     inserted = {c.text for c in completions}
 
-    assert ("@src/ " in inserted or "@src/main.py " in inserted) is should_match
+    assert ("@src/" in inserted or "@src/main.py " in inserted) is should_match
     assert call_count == (1 if should_match else 0)
 
 
@@ -379,7 +379,7 @@ def test_empty_at_fragment_lists_only_immediate_entries(monkeypatch: pytest.Monk
     completions = list(completer.get_completions(Document(text="@", cursor_position=1), cast(Any, None)))
     inserted = [completion.text for completion in completions]
 
-    assert inserted == ["@src/ ", "@README.md ", "@tests/ ", "@.hidden "]
+    assert inserted == ["@src/", "@README.md ", "@tests/", "@.hidden "]
     assert all("nested" not in completion for completion in inserted)
 
 

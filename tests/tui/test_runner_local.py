@@ -1152,6 +1152,7 @@ def test_ctrl_t_in_full_detail_records_preference_without_clearing(monkeypatch: 
         display = TUIDisplay(theme="dark")
         display._machine.set_transcript_detail(Detail.FULL)
         bulk = AsyncMock()
+        changes: list[bool] = []
         monkeypatch.setattr("klaude_code.tui.display.write_scrollback_bulk", bulk)
 
         async def press_ctrl_t() -> None:
@@ -1167,16 +1168,19 @@ def test_ctrl_t_in_full_detail_records_preference_without_clearing(monkeypatch: 
                     timestamp=event.timestamp,
                     event=event,
                 ),
+                changes.append,
             )
 
         await press_ctrl_t()
         assert display._display_tail is not None
         await display._display_tail
         bulk.assert_not_awaited()
+        assert changes == [True]
         display._machine.set_transcript_detail(Detail.COMPACT)
         assert not display._detail.folds_diffs
         await press_ctrl_t()
         assert display._detail.folds_diffs
+        assert changes == [True, False]
         assert bulk.await_count == 1
         assert bulk.await_args.kwargs["clear_screen"] is True
 

@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -8,12 +9,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application.current import set_app
+from prompt_toolkit.application.current import create_app_session, set_app
 from prompt_toolkit.buffer import Buffer, CompletionState
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion, DummyCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
-from prompt_toolkit.input import DummyInput
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.input import DummyInput, PipeInput, create_pipe_input
 from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.layout.dimension import to_dimension
 from prompt_toolkit.layout.mouse_handlers import MouseHandlers
@@ -24,8 +26,10 @@ from rich.text import Text
 
 from klaude_code.protocol.message import ImageFilePart, UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog, ModelCatalogEntry
+from klaude_code.tui.command import get_command_info_list
 from klaude_code.tui.commands import DynamicSeparatorText, PromptStatusLine, SpinnerStatusLine
 from klaude_code.tui.components.user_input import USER_MESSAGE_MARK
+from klaude_code.tui.input.completers import _SearchableCompletion
 from klaude_code.tui.input.key_bindings import merge_dequeued_messages, split_queued_message_edit_text
 from klaude_code.tui.input.paste import expand_paste_markers, store_paste
 from klaude_code.tui.input.prompt_status_bar import PromptBottomBar
@@ -61,6 +65,10 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._next_prefill_text = None
     prompt_input._resumed_buffer_text = None
     prompt_input._prompt_suggestion = None
+    prompt_input._toast = None
+    prompt_input._toast_timer = None
+    prompt_input._idle_exit_deadline = None
+    prompt_input._idle_exit_just_armed = False
     prompt_input._last_completion_panel_completions = ()
     prompt_input._last_completion_panel_selected_index = None
     prompt_input._last_completion_panel_context_key = None
@@ -265,6 +273,208 @@ async def _wait_until(predicate: Callable[[], bool]) -> None:
     async with asyncio.timeout(3):
         while not predicate():
             await asyncio.sleep(0.01)
+
+
+@asynccontextmanager
+async def _live_input(
+    *, commands: bool = False
+) -> AsyncGenerator[tuple[PipeInput, PromptToolkitInput, asyncio.Task[UserInputPayload]]]:
+    with (
+        pytest.MonkeyPatch.context() as patch_env,
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+    ):
+        patch_env.setenv("TERM", "xterm-256color")
+        prompt = PromptToolkitInput(
+            exit_as_input=True, command_info_provider=get_command_info_list if commands else None
+        )
+        inputs = prompt._iter_inputs_inner()
+        pending = asyncio.create_task(anext(inputs))
+        try:
+            await _wait_until(lambda: prompt._session.app.is_running)
+            yield pipe, prompt, pending
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await inputs.aclose()
+            await prompt.stop()
+
+
+@pytest.mark.parametrize("clear_key", ["\x18", "\x03"])
+def test_clear_then_undo_restores_the_live_draft(clear_key: str) -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            buffer = prompt._session.default_buffer
+            original = Document("草稿 draft\nnext", cursor_position=4)
+            buffer.set_document(original)
+            pipe.send_text(clear_key)
+            await _wait_until(lambda: buffer.text == "")
+            assert prompt._toast == ("class:meta", "Cleared input · ctrl-_ to undo")
+            pipe.send_text("\x1f")
+            await _wait_until(lambda: buffer.document == original)
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+def test_idle_ctrl_c_arms_expires_and_cancels_on_other_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = 100.0
+    monkeypatch.setattr("klaude_code.tui.input.prompt_toolkit.time", SimpleNamespace(monotonic=lambda: clock))
+
+    async def run() -> None:
+        nonlocal clock
+        async with _live_input() as (pipe, prompt, pending):
+            pipe.send_text("\x03")
+            await _wait_until(lambda: prompt._toast == ("class:meta", "ctrl-c again to exit"))
+            assert prompt._idle_exit_deadline == 102.0
+            assert not pending.done()
+
+            clock = 102.0
+            pipe.send_text("\x03")
+            await _wait_until(lambda: prompt._idle_exit_deadline == 104.0)
+            assert not pending.done()
+
+            pipe.send_text("\x1b[D")
+            await _wait_until(lambda: prompt._toast is None)
+            assert prompt._idle_exit_deadline is None
+            pipe.send_text("\x03")
+            await _wait_until(lambda: prompt._idle_exit_deadline == 104.0)
+            clock = 103.99
+            pipe.send_text("\x03")
+            assert (await asyncio.wait_for(pending, 3)).text == "exit"
+
+    asyncio.run(run())
+
+
+def test_running_ctrl_c_interrupts_and_keeps_the_live_draft() -> None:
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            interrupt = Mock()
+            prompt.set_agent_running(True)
+            prompt.set_interrupt_handler(interrupt)
+            buffer = prompt._session.default_buffer
+            original = Document("draft", cursor_position=1)
+            buffer.set_document(original)
+            pipe.send_text("\x03")
+            await _wait_until(lambda: interrupt.call_count == 1)
+            assert buffer.document == original
+            assert prompt._toast is None
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("directory", ["src", "docs with spaces"])
+def test_directory_completion_drills_down_without_typing(
+    directory: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / directory / "nested").mkdir(parents=True)
+    (tmp_path / directory / "nested" / "file.txt").touch()
+    monkeypatch.setattr("klaude_code.tui.input.completers.active_work_dir", lambda: tmp_path)
+
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            buffer = prompt._session.default_buffer
+
+            def selected(label: str) -> bool:
+                state = buffer.complete_state
+                return (
+                    state is not None
+                    and state.current_completion is not None
+                    and state.current_completion.display_text == label
+                )
+
+            pipe.send_text("@")
+            await _wait_until(lambda: selected(f"{directory}/"))
+            pipe.send_text("\t")
+            await _wait_until(lambda: selected(f"{directory}/nested/"))
+            expected = f'@"{directory}/"' if " " in directory else f"@{directory}/"
+            assert buffer.text == expected
+            assert buffer.document.text_before_cursor.endswith("/")
+            pipe.send_text("\r")
+            await _wait_until(lambda: selected(f"{directory}/nested/file.txt"))
+            pipe.send_text("file")
+            await _wait_until(lambda: buffer.document.text_before_cursor.endswith("/file"))
+            await _wait_until(lambda: selected(f"{directory}/nested/file.txt"))
+            pipe.send_text("\t")
+            filename = f"{directory}/nested/file.txt"
+            expected = f'@"{filename}" ' if " " in directory else f"@{filename} "
+            await _wait_until(lambda: buffer.text == expected)
+            assert not pending.done()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("prefix", "key", "name", "submit"),
+    [("/sta", "\r", "status", True), ("/sta", "\t", "status", False), ("/model", "\r", "model", False)],
+)
+def test_slash_completion_submits_only_zero_arg_commands_with_enter(
+    prefix: str, key: str, name: str, submit: bool
+) -> None:
+    async def run() -> None:
+        async with _live_input(commands=True) as (pipe, prompt, pending):
+            buffer = prompt._session.default_buffer
+
+            def has_selection() -> bool:
+                state = buffer.complete_state
+                return state is not None and state.current_completion is not None
+
+            pipe.send_text(prefix)
+            await _wait_until(has_selection)
+            pipe.send_text(key)
+            if submit:
+                assert (await asyncio.wait_for(pending, 3)).text == f"/{name}"
+            else:
+                await _wait_until(lambda: buffer.text == f"/{name} ")
+                assert not pending.done()
+
+    asyncio.run(run())
+
+
+def test_footer_toast_replaces_and_expires_without_adding_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("klaude_code.tui.input.prompt_toolkit.capture_clipboard_tag", lambda: None)
+
+    async def run() -> None:
+        async with _live_input() as (pipe, prompt, pending):
+            prompt.set_status_lines((_metadata("in 10 · out 2"),))
+            footer = prompt._get_input_footer_fragments()
+            rows = prompt._get_reserved_non_input_rows()
+
+            def footer_text() -> str:
+                return "".join(fragment[1] for fragment in prompt._get_input_footer_fragments())
+
+            pipe.send_text("\x16")
+            await _wait_until(lambda: "No image in clipboard" in footer_text())
+            previous_timer = prompt._toast_timer
+            assert previous_timer is not None
+            prompt.show_toast("Diffs folded", duration_s=0.05, style="class:warning")
+            assert previous_timer.cancelled()
+            assert "Diffs folded" in footer_text().splitlines()[0]
+            assert prompt._get_input_footer_fragments()[-2:] == footer[-2:]
+            assert prompt._get_reserved_non_input_rows() == rows
+            await _wait_until(lambda: "Diffs folded" not in footer_text())
+            assert prompt._get_input_footer_fragments() == footer
+            assert prompt._get_reserved_non_input_rows() == rows
+            assert not pending.done()
+            prompt.show_toast("next")
+            stop_timer = prompt._toast_timer
+            assert stop_timer is not None
+            await prompt.stop()
+            assert stop_timer.cancelled()
+            assert prompt._get_input_footer_fragments() == footer
+
+    asyncio.run(run())
+
+
+def test_show_toast_is_safe_without_running_loop() -> None:
+    prompt = _build_input("")
+    before = prompt._get_input_footer_height()
+    prompt.show_toast("feedback")
+    assert any("feedback" in fragment[1] for fragment in prompt._get_input_footer_fragments())
+    assert prompt._get_input_footer_height() == before
+    prompt.clear_toast()
+    assert not any("feedback" in fragment[1] for fragment in prompt._get_input_footer_fragments())
 
 
 @pytest.mark.parametrize("key", ["\x1b\r", "\x1b[13;3u", "\x1b[13;3:1u", "\r"])
@@ -581,7 +791,7 @@ def test_pause_after_submission_restores_draft_once_and_host_exit_finishes(
         "quit\r",
         ":q\r",
         "/exit\r",
-        "\x03",
+        "\x03\x03",
         "\x04",
         "/model\r",
         "/login\r",
@@ -613,12 +823,12 @@ def test_exit_releases_stdin_and_can_restart_after_cancelled_confirmation(
                 await asyncio.wait_for(pending, 3)
                 pipe.send_text(key)
                 await _wait_until(lambda: not app.is_running)
-                if not exit_as_input and key in {"\x03", "\x04"}:
-                    with pytest.raises(KeyboardInterrupt if key == "\x03" else EOFError):
+                if not exit_as_input and key in {"\x03\x03", "\x04"}:
+                    with pytest.raises(KeyboardInterrupt if key.startswith("\x03") else EOFError):
                         await anext(inputs)
                 else:
                     payload = await asyncio.wait_for(anext(inputs), 3)
-                    assert payload.text == (key.rstrip("\r") if len(key) > 1 else "exit")
+                    assert payload.text == (key.rstrip("\r") if key.endswith("\r") else "exit")
                     assert not app.is_running
                     pending = asyncio.create_task(anext(inputs))
                     await _wait_until(lambda: app.is_running)
@@ -1208,10 +1418,12 @@ def test_input_footer_reserves_idle_metadata_row() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "completion", "hint"),
-    [("@use", "@user.py", "accept"), ("/ne", "/new ", "accept"), ("/new", "/new ", "send")],
+    ("text", "completion", "submit_on_enter", "hint"),
+    [("@use", "@user.py", False, "accept"), ("/mod", "/model ", False, "accept"), ("/ne", "/new ", True, "send")],
 )
-def test_input_footer_matches_enter_action_across_completion_states(text: str, completion: str, hint: str) -> None:
+def test_input_footer_matches_enter_action_across_completion_states(
+    text: str, completion: str, submit_on_enter: bool, hint: str
+) -> None:
     prompt_input: Any = _build_input(text)
     buffer: Any = prompt_input._session.default_buffer
     prompt_input.set_status_lines((_metadata("in 10 · out 2"),))
@@ -1222,7 +1434,7 @@ def test_input_footer_matches_enter_action_across_completion_states(text: str, c
 
     buffer.complete_state = CompletionState(
         buffer.document,
-        completions=[Completion(completion, start_position=-len(text))],
+        completions=[_SearchableCompletion(completion, -len(text), FormattedText(), submit_on_enter=submit_on_enter)],
         complete_index=0,
     )
     fragments = prompt_input._get_input_footer_fragments()

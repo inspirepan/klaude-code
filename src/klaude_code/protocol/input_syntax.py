@@ -33,7 +33,7 @@ AT_TOKEN_STOP_CHARS = (
 
 # Pattern to match @token for completion refresh. Supports both plain tokens
 # like `@src/file.py` and quoted tokens like `@"path with spaces/file.py"`.
-AT_COMPLETION_PATTERN = re.compile(rf'{INLINE_TOKEN_BOUNDARY}@(?P<frag>"[^"]*"|[^\s{AT_TOKEN_STOP_CHARS}]*)$')
+AT_COMPLETION_PATTERN = re.compile(rf'{INLINE_TOKEN_BOUNDARY}@(?P<frag>"[^"\r\n]*"?|(?!")[^\s{AT_TOKEN_STOP_CHARS}]*)$')
 
 # Pattern to match inline /skill token for skill completion.
 SKILL_COMPLETION_PATTERN = re.compile(rf"{INLINE_TOKEN_BOUNDARY}(?P<prefix>//|/)(?P<frag>[^\s/]*)$")

@@ -1,7 +1,11 @@
 import json
+from pathlib import Path
 
+import pytest
 from rich.console import Console
+from rich.style import Style
 
+from klaude_code.tui import workspace
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 from klaude_code.tui.components.tools import render_read_tool_call
 
@@ -41,28 +45,31 @@ def test_render_read_tool_call_with_list_offset_does_not_crash() -> None:
     assert "offset=[335]" in output
 
 
-def test_render_read_skill_path_segment_styles() -> None:
+def test_render_read_skill_path_segment_styles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KLAUDE_HYPERLINKS", raising=False)
+    monkeypatch.setattr(workspace, "_active_work_dir", tmp_path)
     console = Console(width=120, record=False, force_terminal=False, theme=get_theme().app_theme)
-    arguments = json.dumps({"file_path": "/Users/x/.claude/skills/commit/SKILL.md"})
+    file_path = tmp_path / ".claude/skills/commit/SKILL.md"
+    arguments = json.dumps({"file_path": str(file_path)})
     line = console.render_lines(render_read_tool_call(arguments), console.options, pad=False)[0]
 
-    parts: list[tuple[str, object]] = [(segment.text, segment.style) for segment in line]
-    full_text = "".join(text for text, _ in parts)
+    full_text = "".join(segment.text for segment in line)
     suffix = "commit/SKILL.md"
     suffix_start = full_text.index(suffix)
 
-    def style_at(index: int) -> object:
+    def style_at(index: int) -> Style | None:
         offset = 0
-        for text, style in parts:
-            end = offset + len(text)
+        for segment in line:
+            end = offset + len(segment.text)
             if offset <= index < end:
-                return style
+                return segment.style
             offset = end
         raise AssertionError(f"No style found at index {index}")
 
-    skill_name_style = console.get_style(ThemeKey.TOOL_PARAM_FILE_PATH_SKILL_NAME)
-    slash_style = console.get_style(ThemeKey.TOOL_PARAM)
-    skill_file_style = console.get_style(ThemeKey.TOOL_PARAM_FILE_PATH_SKILL_FILE)
+    uri = file_path.resolve().as_uri()
+    skill_name_style = console.get_style(ThemeKey.TOOL_PARAM_FILE_PATH_SKILL_NAME).update_link(uri)
+    slash_style = console.get_style(ThemeKey.TOOL_PARAM).update_link(uri)
+    skill_file_style = console.get_style(ThemeKey.TOOL_PARAM_FILE_PATH_SKILL_FILE).update_link(uri)
 
     assert style_at(suffix_start) == skill_name_style
     assert style_at(suffix_start + len("commit")) == slash_style

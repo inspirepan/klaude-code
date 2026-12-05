@@ -67,10 +67,19 @@ def _command_display(name: str, hint: str) -> FormattedText:
 
 
 class _SearchableCompletion(Completion):
-    def __init__(self, text: str, start_position: int, display: FormattedText, display_meta: str | None = None) -> None:
+    def __init__(
+        self,
+        text: str,
+        start_position: int,
+        display: FormattedText,
+        display_meta: str | None = None,
+        *,
+        submit_on_enter: bool = False,
+    ) -> None:
         super().__init__(text, start_position=start_position, display=display, display_meta=display_meta)
         self._display_text = super().display_text
         self.search_text = f"{text} {self._display_text} {display_meta or ''}".lower()
+        self.submit_on_enter = submit_on_enter
 
     @property
     def display_text(self) -> str:
@@ -80,6 +89,10 @@ class _SearchableCompletion(Completion):
 def cached_completion_matches(completion: Completion, context_key: str, query: str) -> bool:
     """Filter a previously computed completion while the next results are pending."""
     if context_key == "at":
+        if query.endswith("/"):
+            path = completion.display_text.lower()
+            child = path[len(query) :].rstrip("/")
+            return path.startswith(query) and bool(child) and "/" not in child
         return path_matches_query(completion.display_text, query)
     if isinstance(completion, _SearchableCompletion):
         return query in completion.search_text
@@ -352,6 +365,7 @@ class _SlashCommandCompleter(Completer):
                     start_position=start_position,
                     display=_command_display(cmd_info.name, hint),
                     display_meta=cmd_info.summary,
+                    submit_on_enter=not cmd_info.support_addition_params,
                 )
 
         for name, desc, location in matched_skills:
@@ -498,7 +512,7 @@ class _AtFilesCompleter(Completer):
     - Completes paths relative to the session workspace directory.
     - Uses the Git index inside repositories and an in-process scan elsewhere.
     - Caches Git indexes and query results to avoid excessive spawning.
-    - Inserts a trailing space after completion to stop further triggering.
+    - Keeps directory tokens open for drilling down; files end with a space.
     """
 
     _AT_TOKEN_RE = AT_TOKEN_PATTERN
@@ -559,24 +573,12 @@ class _AtFilesCompleter(Completer):
 
         cwd = active_work_dir()
 
-        # If no fragment yet, show lightweight suggestions from current directory
         if search_frag.strip() == "":
             suggestions = self._suggest_for_empty_fragment(cwd)
-            if not suggestions:
-                return []  # type: ignore[reportUnknownVariableType]
-            start_position = token_start_in_input - len(text_before)
-            for s in suggestions[: self._max_results]:
-                yield _SearchableCompletion(
-                    text=self._format_completion_text(s, is_quoted=is_quoted),
-                    start_position=start_position,
-                    display=self._format_display_label(s),
-                )
-            return []  # type: ignore[reportUnknownVariableType]
-
-        # Gather suggestions with debounce/caching based on search keyword
-        suggestions = self._complete_paths(cwd, search_frag)
-        if not suggestions:
-            return []  # type: ignore[reportUnknownVariableType]
+        elif search_frag.endswith("/") and (cwd / search_frag).is_dir():
+            suggestions = [search_frag + child for child in self._suggest_for_empty_fragment(cwd / search_frag)]
+        else:
+            suggestions = self._complete_paths(cwd, search_frag)
 
         # Prepare Completion objects. Replace from the '@' character.
         start_position = token_start_in_input - len(text_before)  # negative
@@ -665,9 +667,10 @@ class _AtFilesCompleter(Completer):
         suggested path itself does not contain spaces.
         """
         needs_quotes = any(ch.isspace() for ch in suggestion)
+        suffix = "" if suggestion.endswith("/") else " "
         if needs_quotes or is_quoted:
-            return f'@"{suggestion}" '
-        return f"@{suggestion} "
+            return f'@"{suggestion}"{suffix}'
+        return f"@{suggestion}{suffix}"
 
     def _format_display_label(self, suggestion: str) -> FormattedText:
         """Format visible label showing the full path.
@@ -922,7 +925,7 @@ class _AtFilesCompleter(Completer):
         return shutil.which(name) is not None
 
     def _suggest_for_empty_fragment(self, cwd: Path) -> list[str]:
-        """Lightweight suggestions when user typed only '@': list cwd's children.
+        """List the immediate children of the current completion directory.
 
         Avoids running external tools; shows immediate directories first, then files.
         Filters out .git, .venv, and node_modules to reduce noise.

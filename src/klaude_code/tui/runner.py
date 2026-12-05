@@ -62,16 +62,25 @@ from klaude_code.tui.terminal.title import update_terminal_title
 from klaude_code.tui.workspace import set_active_work_dir
 
 
-async def _consume_transcript_envelope(display: TUIDisplay, envelope: events.EventEnvelope) -> None:
-    if isinstance(envelope.event, events.ToggleDiffDetailEvent) and not display.compact_transcript:
+async def _consume_transcript_envelope(
+    display: TUIDisplay,
+    envelope: events.EventEnvelope,
+    on_diffs_toggled: Callable[[bool], None] | None = None,
+) -> None:
+    toggle_diffs = isinstance(envelope.event, events.ToggleDiffDetailEvent)
+    if toggle_diffs and not display.compact_transcript:
         # Full detail always expands diffs. Keep the preference in the same
         # display queue so the next compact render sees it.
         async def toggle_diff_preference() -> None:
             display._machine.toggle_diff_preference()
+            if on_diffs_toggled is not None:
+                on_diffs_toggled(display.diffs_expanded)
 
         display._queue_display_change(toggle_diff_preference)
         return
     await display.consume_envelope(envelope)
+    if toggle_diffs and on_diffs_toggled is not None:
+        on_diffs_toggled(display.diffs_expanded)
 
 
 def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPayload, ...]:
@@ -185,6 +194,10 @@ async def _run_local_ui(
     def _set_prompt_suggestion(text: str | None) -> None:
         if input_provider is not None:
             input_provider.set_prompt_suggestion(text)
+
+    def _show_diff_toast(expanded: bool) -> None:
+        if input_provider is not None:
+            input_provider.show_toast("Diffs expanded" if expanded else "Diffs folded")
 
     def _set_status_lines(
         lines: tuple[PromptStatusLine, ...],
@@ -495,7 +508,7 @@ async def _run_local_ui(
                 _spawn(_switch_to_rewound(event))
             return
         _report_program_status(envelope)
-        await _consume_transcript_envelope(tui_display, envelope)
+        await _consume_transcript_envelope(tui_display, envelope, _show_diff_toast)
 
     client = LocalRuntimeClient(
         session_id,

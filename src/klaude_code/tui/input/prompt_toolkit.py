@@ -17,9 +17,11 @@ from prompt_toolkit.cursor_shapes import CursorShape
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples, to_plain_text
+from prompt_toolkit.formatted_text.utils import fragment_list_width
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import merge_key_bindings
+from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.layout.containers import ConditionalContainer, Container, HSplit, VerticalAlign, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
@@ -67,7 +69,8 @@ from klaude_code.tui.input.images import (
     capture_clipboard_tag,
     extract_images_from_text,
 )
-from klaude_code.tui.input.key_bindings import create_key_bindings, should_submit_instead_of_accepting_completion
+from klaude_code.tui.input.input_highlighter import InputHighlightProcessor, fold_input_markers
+from klaude_code.tui.input.key_bindings import completion_submits_on_enter, create_key_bindings
 from klaude_code.tui.input.paste import (
     expand_paste_markers,
     expand_paste_markers_for_history,
@@ -309,6 +312,10 @@ class PromptToolkitInput(InputProviderABC):
         self._resumed_buffer_text: str | None = None
         self._resumed_cursor_position: int | None = None
         self._prompt_suggestion: str | None = None
+        self._toast: tuple[str, str] | None = None
+        self._toast_timer: asyncio.TimerHandle | None = None
+        self._idle_exit_deadline: float | None = None
+        self._idle_exit_just_armed = False
         self._last_completion_panel_completions: tuple[Completion, ...] = ()
         self._last_completion_panel_selected_index: int | None = None
         self._completion_panel_rows = 0
@@ -356,6 +363,7 @@ class PromptToolkitInput(InputProviderABC):
             )
             self._session.app.before_render += lambda _: program_status.start_detection()
         self._session.app.key_processor.before_key_press += self._handle_user_activity
+        self._session.app.key_processor.after_key_press += self._cancel_idle_exit_after_other_key
         self._setup_model_picker()
         self._apply_layout_customizations()
         app = self._session.app
@@ -370,6 +378,42 @@ class PromptToolkitInput(InputProviderABC):
     def _handle_user_activity(self, _sender: object) -> None:
         if self._on_user_activity is not None:
             self._on_user_activity()
+
+    def show_toast(self, message: str, *, duration_s: float = 2.0, style: str = CLASS_META) -> None:
+        if self._toast_timer is not None:
+            self._toast_timer.cancel()
+            self._toast_timer = None
+        self._idle_exit_deadline = None
+        self._toast = (style, " ".join(message.splitlines()))
+        with contextlib.suppress(RuntimeError):
+            self._toast_timer = asyncio.get_running_loop().call_later(duration_s, self.clear_toast)
+        self._invalidate_app()
+
+    def clear_toast(self) -> None:
+        if self._toast_timer is not None:
+            self._toast_timer.cancel()
+            self._toast_timer = None
+        self._idle_exit_deadline = None
+        if self._toast is not None:
+            self._toast = None
+            self._invalidate_app()
+
+    def _confirm_idle_exit(self, event: KeyPressEvent) -> None:
+        now = time.monotonic()
+        if self._idle_exit_deadline is not None and now < self._idle_exit_deadline:
+            self.clear_toast()
+            event.app.exit(exception=KeyboardInterrupt(), style="class:aborting")
+        else:
+            duration_s = 2.0
+            self.show_toast("ctrl-c again to exit", duration_s=duration_s)
+            self._idle_exit_deadline = now + duration_s
+            self._idle_exit_just_armed = True
+
+    def _cancel_idle_exit_after_other_key(self, _sender: object) -> None:
+        if self._idle_exit_just_armed:
+            self._idle_exit_just_armed = False
+        elif self._idle_exit_deadline is not None:
+            self.clear_toast()
 
     @property
     def ended_by_tty_eof(self) -> bool:
@@ -483,6 +527,8 @@ class PromptToolkitInput(InputProviderABC):
         if request_interrupt is self._request_interrupt:
             return
         self._request_interrupt = request_interrupt
+        if request_interrupt is not None and self._idle_exit_deadline is not None:
+            self.clear_toast()
         self._invalidate_app()
 
     async def pause_for_external_input(self) -> Callable[[], None]:
@@ -597,6 +643,8 @@ class PromptToolkitInput(InputProviderABC):
             request_toggle_transcript=self._request_toggle_transcript,
             request_toggle_diffs=self._request_toggle_diffs,
             on_color_scheme_change=self._handle_color_scheme_change if self._on_color_scheme_change else None,
+            show_toast=self.show_toast,
+            confirm_idle_exit=self._confirm_idle_exit,
         )
 
         @kb.add("escape", filter=input_enabled & Condition(self._is_completion_active))
@@ -926,7 +974,7 @@ class PromptToolkitInput(InputProviderABC):
         if input_window is None or not isinstance(input_window.content, BufferControl):
             raise RuntimeError("Cannot install bottom layout: prompt input window was not found")
         processors = input_window.content.input_processors or []
-        input_window.content.input_processors = [*processors, _BtwPlaceholderProcessor()]
+        input_window.content.input_processors = [*processors, InputHighlightProcessor(), _BtwPlaceholderProcessor()]
         bar_containers = self._bottom_bar.build_containers()
         input_top_rule = Window(
             content=FormattedTextControl(self._get_input_top_rule_fragments),
@@ -982,23 +1030,31 @@ class PromptToolkitInput(InputProviderABC):
         if self._is_picker_open():
             return []
         fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
-        status_hint = self._bottom_bar.running_separator_label
-        if status_hint:
-            mode_hint = "tab to steer the agent" if self._is_btw_mode_active() else "tab to ask /btw"
-            fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint), (CLASS_META, f" · {mode_hint}")])
-        buffer = self._session.default_buffer
-        state = buffer.complete_state
-        if (
-            self._current_completion_context() is not None
-            and state is not None
-            and state.current_completion is not None
-            and not should_submit_instead_of_accepting_completion(buffer)
-        ):
-            fragments.append((CLASS_META, " · enter to accept"))
-        elif not self._is_btw_mode_active():
-            submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
-            fragments.append((CLASS_META, f" · {submit_hint}"))
-        columns = max(1, get_app().output.get_size().columns - L0_CONTENT_INDENT)
+        width = get_app().output.get_size().columns
+        if self._toast is not None:
+            style, message = self._toast
+            if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
+                fragments.append((style, f" · {message}"))
+            else:
+                fragments[:] = [("", L0_CONTENT_PAD), (style, message)]
+        else:
+            status_hint = self._bottom_bar.running_separator_label
+            if status_hint:
+                mode_hint = "tab to steer the agent" if self._is_btw_mode_active() else "tab to ask /btw"
+                fragments.extend([(CLASS_META, " · "), (CLASS_META, status_hint), (CLASS_META, f" · {mode_hint}")])
+            buffer = self._session.default_buffer
+            state = buffer.complete_state
+            if (
+                self._current_completion_context() is not None
+                and state is not None
+                and state.current_completion is not None
+                and not completion_submits_on_enter(buffer)
+            ):
+                fragments.append((CLASS_META, " · enter to accept"))
+            elif not self._is_btw_mode_active():
+                submit_hint = "alt-enter to queue" if self._agent_running else "enter to send"
+                fragments.append((CLASS_META, f" · {submit_hint}"))
+        columns = max(1, width - L0_CONTENT_INDENT)
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")
@@ -1276,8 +1332,10 @@ class PromptToolkitInput(InputProviderABC):
         return self._get_reserved_non_input_rows() + max(1, input_rows)
 
     def _estimate_input_visual_rows(self, columns: int) -> int:
+        document = None
         try:
-            text = self._session.default_buffer.text
+            document = self._session.default_buffer.document
+            text = document.text
         except Exception:
             text = ""
 
@@ -1287,7 +1345,10 @@ class PromptToolkitInput(InputProviderABC):
         prompt_width = max(get_cwidth(self._prompt_text), get_cwidth(L0_CONTENT_PAD))
         available = max(1, columns - prompt_width)
         rows = 0
-        for line in text.split("\n"):
+        for lineno, line in enumerate(text.split("\n")):
+            if document is not None and document.text:
+                cursor = document.cursor_position_col if lineno == document.cursor_position_row else None
+                line = fold_input_markers(line, cursor)
             rows += 1
             column = 0
             for char in line:
@@ -1440,6 +1501,7 @@ class PromptToolkitInput(InputProviderABC):
         pass
 
     async def stop(self) -> None:
+        self.clear_toast()
         self._cancel_model_catalog_request()
         self._bottom_bar.stop()
 
