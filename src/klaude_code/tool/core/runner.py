@@ -325,16 +325,25 @@ class ToolExecutor:
 
     def _tool_call_groups(self, tool_calls: list[ToolCallRequest]) -> Iterator[tuple[int, int]]:
         start = 0
+        group_policy: ToolConcurrencyPolicy | None = None
         for index, tool_call in enumerate(tool_calls):
             tool_cls = self._registry.get(tool_call.tool_name)
-            concurrent = (
-                tool_cls is not None and tool_cls.metadata().concurrency_policy == ToolConcurrencyPolicy.CONCURRENT
+            policy = (
+                tool_cls.metadata().concurrency_policy if tool_cls is not None else ToolConcurrencyPolicy.SEQUENTIAL
             )
-            if not concurrent:
+            if policy == ToolConcurrencyPolicy.SEQUENTIAL:
                 if start < index:
                     yield start, index
                 yield index, index + 1
                 start = index + 1
+                group_policy = None
+            elif group_policy is None:
+                group_policy = policy
+            elif policy != group_policy:
+                if start < index:
+                    yield start, index
+                start = index
+                group_policy = policy
         if start < len(tool_calls):
             yield start, len(tool_calls)
 

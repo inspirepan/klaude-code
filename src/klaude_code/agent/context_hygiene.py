@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Sequence
@@ -48,6 +49,20 @@ class ContextHygieneState:
         self._boundary = boundary
         self._history_length = len(history)
         self._history_tail = history[-1] if history else None
+
+        # Rehydrate persisted append-only hygiene projections after the active compaction boundary.
+        if reset or (not self._folded_writes and not self._pruned_outputs):
+            boundary_idx = next(
+                (i for i in range(len(history) - 1, -1, -1) if history[i] is boundary),
+                -1,
+            )
+            for item in history[boundary_idx + 1 :]:
+                if isinstance(item, message.ContextEditEntry):
+                    if item.folded_writes:
+                        self._folded_writes.update(item.folded_writes)
+                    if item.pruned_outputs:
+                        self._pruned_outputs.update(item.pruned_outputs)
+
         return reset or len(history) != old_length
 
 
@@ -151,6 +166,16 @@ def project_context_history(
     return projected
 
 
+def _persist_context_edit(session: Session, entry: message.ContextEditEntry) -> None:
+    """Append a ContextEditEntry durably when an event loop is active, or in-memory in sync tests."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        session.conversation_history.append(entry)
+        return
+    session.append_history([entry])
+
+
 def apply_context_hygiene(session: Session, *, state: ContextHygieneState) -> list[message.HistoryEvent]:
     """Advance the write-fold watermark only when a batch clears the size floor."""
     changed = state._sync(session.conversation_history)
@@ -159,7 +184,9 @@ def apply_context_hygiene(session: Session, *, state: ContextHygieneState) -> li
         batch = _pending_write_folds(history, state, session.work_dir)
         if batch:
             state._folded_writes.update(batch)
+            _persist_context_edit(session, message.ContextEditEntry(folded_writes=dict(batch)))
             state.folded_up_to_index = len(session.conversation_history)
+            state._sync(session.conversation_history)
     return project_context_history(history, state=state)
 
 
@@ -215,4 +242,6 @@ def prune_old_offloaded_tool_results(session: Session, *, state: ContextHygieneS
     if saved < _MIN_PRUNE_BATCH_CHARS:
         return 0
     state._pruned_outputs.update(pending)
+    _persist_context_edit(session, message.ContextEditEntry(pruned_outputs=dict(pending)))
+    state._sync(session.conversation_history)
     return saved

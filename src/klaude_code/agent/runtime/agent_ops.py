@@ -1798,11 +1798,9 @@ class AgentOperationHandler:
 
             async for event in execute_compaction_with_fallback(
                 session=agent.session,
-                session_id=session_id,
                 reason=CompactionReason(reason),
                 focus=operation.focus,
-                profile=agent.profile,
-                get_compact_client=session_clients.get_compact_client,
+                get_compact_client=lambda _profile: session_clients.get_compact_client(),
                 on_fallback=_on_fallback,
                 outcome=outcome,
                 will_retry=operation.will_retry,

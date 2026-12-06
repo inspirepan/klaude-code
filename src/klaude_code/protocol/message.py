@@ -5,6 +5,7 @@ Streaming-only items are emitted at runtime but never persisted.
 """
 
 import math
+import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -81,29 +82,80 @@ class StreamErrorItem(BaseModel):
         retry_after: str | None = None,
         had_reasoning: bool = False,
     ) -> "StreamErrorItem":
-        match status_code, code.casefold() if code else None:
+        normalized_code = code.casefold() if code else None
+        match status_code, normalized_code:
             case (401 | 403, _) | (_, "authentication_error" | "permission_denied"):
                 kind, retryable = "auth", False
-            case (400 | 422, _) | (_, "invalid_request_error" | "invalid_request" | "previous_response_not_found"):
+            case _, (
+                "insufficient_quota"
+                | "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "usage_not_included"
+                | "budget_reached"
+            ):
+                kind, retryable = "quota", False
+            case _, "flex_unavailable":
+                kind, retryable = "flex_unavailable", False
+            case _, "cyber_policy" | "bio_policy" | "misalignment_policy_violation":
+                kind, retryable = "policy", False
+            case (400 | 422, _) | (
+                _,
+                "invalid_request_error"
+                | "invalid_request"
+                | "invalid_prompt"
+                | "model_not_found"
+                | "previous_response_not_found",
+            ):
                 kind, retryable = "invalid_request", False
-            case (429, _) | (_, "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted"):
+            case (429, _) | (
+                _,
+                "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" | "slow_down",
+            ):
                 kind, retryable = "rate_limit", True
             case (408, _) | (_, "timeout" | "request_timeout"):
                 kind, retryable = "timeout", True
             case (status, _) if status is not None and 500 <= status < 600:
                 kind, retryable = "server", True
-            case _, "server_error" | "api_error" | "overloaded_error":
+            case _, (
+                "server_error"
+                | "api_error"
+                | "overloaded_error"
+                | "server_is_overloaded"
+                | "policy_capacity_unavailable"
+                | "websocket_connection_limit_reached"
+            ):
                 kind, retryable = "server", True
             case _:
                 kind, retryable = None, None
+        parsed_retry_after = _parse_retry_after(retry_after)
+        if parsed_retry_after is None:
+            parsed_retry_after = _parse_retry_after_from_message(error)
         return cls(
             error=error,
             error_kind=kind,
             status_code=status_code,
-            retry_after_s=_parse_retry_after(retry_after),
+            retry_after_s=parsed_retry_after,
             retryable=retryable,
             had_reasoning=had_reasoning,
         )
+
+
+_RETRY_AFTER_MSG_RE = re.compile(r"try again in\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)\b", re.IGNORECASE)
+
+
+def _parse_retry_after_from_message(error: str) -> float | None:
+    match = _RETRY_AFTER_MSG_RE.search(error)
+    if not match:
+        return None
+    try:
+        amount = float(match.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    unit = match.group(2).lower()
+    seconds = amount / 1000.0 if unit.startswith("m") else amount
+    return min(seconds, MAX_RETRY_AFTER_S)
 
 
 def _parse_retry_after(value: str | None) -> float | None:
@@ -183,6 +235,18 @@ class RetractEntry(BaseModel):
     # Zero-based events.jsonl line of the withdrawn UserMessage. Optional:
     # older entries only carry ``retracted_text`` and are resolved by text.
     retracted_line: int | None = None
+    created_at: datetime = Field(default_factory=datetime.now)
+
+
+class ContextEditEntry(BaseModel):
+    """Append-only persistence of context hygiene projections (write folds & pruned outputs).
+
+    Sidecar event: never sent directly to the LLM, preserved across restarts so
+    resumed sessions reconstruct the exact same request prefix without cache breaks.
+    """
+
+    folded_writes: dict[str, str] = Field(default_factory=dict)
+    pruned_outputs: dict[str, str] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=datetime.now)
 
 
@@ -366,6 +430,7 @@ class TaskFileChangeSummaryEntry(BaseModel):
 class TextPart(BaseModel):
     type: Literal["text"] = "text"
     text: str
+    phase: AssistantPhase | None = None
 
 
 class ImageURLPart(BaseModel):
@@ -468,6 +533,7 @@ class AssistantMessage(MessageBase):
     role: Literal["assistant"] = "assistant"
     parts: list[Part]
     phase: AssistantPhase | None = None
+    end_turn: bool | None = None
     usage: Usage | None = None
     stop_reason: StopReason | None = None
 
@@ -507,6 +573,7 @@ HistoryEvent = (
     | CompactionEntry
     | RewindEntry
     | RetractEntry
+    | ContextEditEntry
     | CacheHitRateEntry
     | FallbackModelConfigWarnEntry
     | SpawnSubAgentEntry

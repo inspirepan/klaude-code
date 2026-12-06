@@ -153,7 +153,7 @@ def _iter_chunks(item: message.HistoryEvent) -> Iterator[str]:
         case message.TaskFileChangeSummaryEntry():
             for change in item.files:
                 yield change.path
-        case TaskMetadataItem() | message.CacheHitRateEntry() | message.InterruptEntry():
+        case TaskMetadataItem() | message.CacheHitRateEntry() | message.ContextEditEntry() | message.InterruptEntry():
             # Numbers and flags only: nothing beyond the type name to match on.
             pass
 

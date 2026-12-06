@@ -448,8 +448,8 @@ class OpenAILLMStream(ManagedLLMStream):
         )
         super().__init__(self._state)
 
-    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
-        async for item in parse_chat_completions_stream(
+    def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
+        return parse_chat_completions_stream(
             self._stream,
             state=self._state,
             param=self._param,
@@ -458,8 +458,7 @@ class OpenAILLMStream(ManagedLLMStream):
             on_event=self._on_event,
             provider_prefix=self._provider_prefix,
             read_timeout=self._read_timeout,
-        ):
-            yield item
+        )
 
 
 async def request_chat_completions(

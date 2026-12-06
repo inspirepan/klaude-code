@@ -23,8 +23,16 @@ from klaude_code.const import (
     WEB_FETCH_USER_AGENT,
 )
 from klaude_code.protocol import llm_param, message, tools
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc, register
+from klaude_code.tool.core.abc import (
+    ToolABC,
+    ToolConcurrencyPolicy,
+    ToolMetadata,
+    format_validation_error,
+    load_desc,
+    register,
+)
 from klaude_code.tool.core.context import ToolContext
+from klaude_code.tool.core.offload import ToolResultWithOutputPath
 from klaude_code.tool.web._common import (
     NoRedirectHandler,
     SSRFBlockedError,
@@ -376,7 +384,7 @@ class WebFetchTool(ToolABC):
         except ValueError as e:
             return message.ToolResultMessage(
                 status="error",
-                output_text=f"Invalid arguments: {e}",
+                output_text=format_validation_error(e),
             )
         return await cls.call_with_args(args, context)
 
@@ -422,6 +430,12 @@ class WebFetchTool(ToolABC):
             output = f"[Full content saved to {saved_path}]\n\n{wrapped}" if saved_path else wrapped
 
             set_cached(cache_key, output)
+            if saved_path:
+                return ToolResultWithOutputPath(
+                    status="success",
+                    output_text=output,
+                    output_path=Path(saved_path),
+                )
             return message.ToolResultMessage(status="success", output_text=output)
 
         except SSRFBlockedError as e:

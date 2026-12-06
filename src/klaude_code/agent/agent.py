@@ -5,9 +5,11 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import aclosing
 
 from klaude_code.agent.agent_profile import AgentProfile, ModelProfileProvider
+from klaude_code.agent.attachments.env_delta import session_baseline_date
 from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.task_manager import TaskManager
+from klaude_code.agent.system_prompt import with_baseline_date
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.config import load_config
 from klaude_code.llm import LLMClientABC
@@ -492,11 +494,12 @@ class Agent:
                 sub_agent_type = self.session.sub_agent_state.sub_agent_type
             elif self.session.agent_type is not None and self.session.agent_type != "main":
                 sub_agent_type = self.session.agent_type
-            profile = self._model_profile_provider.build_profile(
-                llm_client,
-                sub_agent_type,
-                work_dir=self.session.work_dir,
-                allow_user_interaction=not self.session.unattended,
-            )
+            with with_baseline_date(session_baseline_date(self.session.created_at)):
+                profile = self._model_profile_provider.build_profile(
+                    llm_client,
+                    sub_agent_type,
+                    work_dir=self.session.work_dir,
+                    allow_user_interaction=not self.session.unattended,
+                )
         self.set_model_profile(profile)
         return profile

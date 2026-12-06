@@ -16,7 +16,7 @@ from klaude_code.protocol.models import (
     ToolResultUIExtra,
     ToolStatus,
 )
-from klaude_code.tool.core.abc import ToolABC, load_desc, register
+from klaude_code.tool.core.abc import ToolABC, format_validation_error, load_desc, register
 from klaude_code.tool.core.context import FileTracker, ToolContext
 from klaude_code.tool.file import apply_patch as apply_patch_module
 from klaude_code.tool.file.diff_builder import build_structured_file_diff, build_unified_diff_text
@@ -52,7 +52,7 @@ class ApplyPatchTool(ToolABC):
         try:
             args = cls.ApplyPatchArguments.model_validate_json(arguments)
         except ValueError as exc:
-            return message.ToolResultMessage(status="error", output_text=f"Invalid arguments: {exc}")
+            return message.ToolResultMessage(status="error", output_text=format_validation_error(exc))
         return await cls.call_with_args(args, context)
 
     @classmethod

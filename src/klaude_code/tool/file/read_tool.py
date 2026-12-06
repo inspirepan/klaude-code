@@ -14,10 +14,17 @@ from klaude_code.const import (
 from klaude_code.log import log_debug
 from klaude_code.prompts.messages import FILE_UNCHANGED_STUB
 from klaude_code.protocol import llm_param, message, tools
-from klaude_code.tool.core.abc import ToolABC, load_desc, register
+from klaude_code.tool.core.abc import (
+    ToolABC,
+    ToolConcurrencyPolicy,
+    ToolMetadata,
+    format_validation_error,
+    load_desc,
+    register,
+)
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.file import read_handlers
-from klaude_code.tool.file.fs import is_blocked_device_path, is_supported_image_file
+from klaude_code.tool.file.fs import is_blocked_device_path, is_supported_image_file, resolve_existing_read_path
 from klaude_code.workspace import resolve_workspace_path
 
 
@@ -90,10 +97,32 @@ def _directory_file_preview(
     return preview, remaining
 
 
+def _nearest_existing_parent(file_path: str) -> str | None:
+    parent = os.path.dirname(file_path)
+    while parent and parent != os.path.dirname(parent):
+        if os.path.isdir(parent):
+            return parent
+        parent = os.path.dirname(parent)
+    return None
+
+
 def _missing_file_error(file_path: str) -> str:
     directory_candidate = _missing_file_directory_candidate(file_path)
 
     if directory_candidate is None:
+        nearest = _nearest_existing_parent(file_path)
+        if nearest is not None:
+            preview_files, remaining_count = _directory_file_preview(nearest, file_path)
+            if preview_files:
+                lines = [
+                    "File does not exist.",
+                    f"Nearest existing directory: {nearest}",
+                    "Did you mean one of these?",
+                    *(f"- {path}" for path in preview_files),
+                ]
+                if remaining_count > 0:
+                    lines.append(f"(+{remaining_count} more files in {nearest})")
+                return f"<tool_use_error>{'\n'.join(lines)}</tool_use_error>"
         return "<tool_use_error>File does not exist.</tool_use_error>"
 
     message_lines = [
@@ -118,6 +147,10 @@ class ReadTool(ToolABC):
         file_path: str
         offset: int | None = Field(default=None)
         limit: int | None = Field(default=None)
+
+    @classmethod
+    def metadata(cls) -> ToolMetadata:
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:
@@ -160,7 +193,7 @@ class ReadTool(ToolABC):
         except (ValidationError, ValueError) as e:
             # Pydantic raises ValidationError; malformed JSON surfaces as ValueError
             log_debug(f"ReadTool: invalid arguments: {e}")
-            return message.ToolResultMessage(status="error", output_text=f"Invalid arguments: {e}")
+            return message.ToolResultMessage(status="error", output_text=format_validation_error(e))
         return await cls.call_with_args(args, context)
 
     @classmethod
@@ -173,7 +206,8 @@ class ReadTool(ToolABC):
 
     @classmethod
     async def call_with_args(cls, args: ReadTool.ReadArguments, context: ToolContext) -> message.ToolResultMessage:
-        file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
+        raw_file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
+        file_path = resolve_existing_read_path(raw_file_path)
         char_per_line, line_cap, max_chars = cls._effective_limits()
 
         if os.path.isdir(file_path):

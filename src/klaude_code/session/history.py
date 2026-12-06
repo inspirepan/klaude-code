@@ -16,6 +16,7 @@ _XML_TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
 # ``Session.conversation_history``) but are tagged so ledger views can tell
 # them apart from payload lines.
 _SIDECAR_ENTRY_TYPES = (
+    message.ContextEditEntry,
     message.CacheHitRateEntry,
     TaskMetadataItem,
     message.SideQuestionEntry,

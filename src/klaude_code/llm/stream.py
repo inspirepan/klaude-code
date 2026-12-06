@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, MutableSequence
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Protocol
 
 from klaude_code.const import LLM_HTTP_TIMEOUT_READ
@@ -28,17 +28,22 @@ def map_stop_reason(raw: str, overrides: dict[str, StopReason] | None = None) ->
     return mapping.get(raw)
 
 
-def append_text_part(parts: MutableSequence[message.Part], text: str) -> int | None:
+def append_text_part(
+    parts: MutableSequence[message.Part],
+    text: str,
+    *,
+    phase: message.AssistantPhase | None = None,
+) -> int | None:
     if not text:
         return None
 
     if parts:
         last = parts[-1]
-        if isinstance(last, message.TextPart):
-            parts[-1] = message.TextPart(text=last.text + text)
+        if isinstance(last, message.TextPart) and last.phase == phase:
+            parts[-1] = message.TextPart(text=last.text + text, phase=phase)
             return len(parts) - 1
 
-    parts.append(message.TextPart(text=text))
+    parts.append(message.TextPart(text=text, phase=phase))
     return len(parts) - 1
 
 
@@ -121,7 +126,8 @@ class StreamProgress[T]:
         iterator = aiter(stream)
         self.mark()
         try:
-            yield self._read(iterator)
+            async with aclosing(self._read(iterator)) as reader:
+                yield reader
         finally:
             close = getattr(stream, "close", None) or getattr(iterator, "aclose", None)
             if close is not None:
@@ -151,8 +157,13 @@ def provider_exception_item(exc: Exception, parts: list[message.Part] | None = N
         details = nested if isinstance(nested, dict) else body
         code = details.get("code") or details.get("type")
     headers = getattr(response, "headers", None)
+    error_text = f"{type(exc).__name__} {exc!s}"
+    if headers is not None:
+        req_id = headers.get("x-request-id") or headers.get("x-oai-request-id")
+        if req_id and req_id not in error_text:
+            error_text = f"{error_text} [request_id={req_id}]"
     error = message.StreamErrorItem.from_provider_error(
-        f"{type(exc).__name__} {exc!s}",
+        error_text,
         status_code=status if isinstance(status, int) else None,
         code=code if isinstance(code, str) else None,
         retry_after=headers.get("retry-after") if headers is not None else None,
@@ -232,10 +243,11 @@ class ManagedLLMStream(LLMStreamABC):
     def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]: ...
 
     async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
-        async for item in self._iter_items():
-            if isinstance(item, message.AssistantMessage):
-                self._completed = True
-            yield item
+        async with aclosing(self._iter_items()) as items:
+            async for item in items:
+                if isinstance(item, message.AssistantMessage):
+                    self._completed = True
+                yield item
 
     def get_partial_message(self) -> message.AssistantMessage | None:
         if self._completed:

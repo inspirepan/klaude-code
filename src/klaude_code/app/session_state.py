@@ -99,10 +99,11 @@ def live_descendant_session_ids(registry: SessionRegistry, session_id: str) -> s
 
 
 def pending_requests_in_tree(registry: SessionRegistry, session_id: str) -> list[PendingUserInteractionRequest]:
-    """Pending interaction requests across a session and its live descendants."""
+    """Pending interaction requests across a session and its live descendants in actor registration order."""
+    ids = {session_id, *live_descendant_session_ids(registry, session_id)}
     return [
         request
-        for target in (session_id, *sorted(live_descendant_session_ids(registry, session_id)))
-        if (target_actor := registry.get_session_actor(target)) is not None
-        for request in target_actor.pending_requests_snapshot()
+        for actor in registry.list_session_actors()
+        if actor.session_id in ids
+        for request in actor.pending_requests_snapshot()
     ]

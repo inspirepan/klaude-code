@@ -7,10 +7,12 @@ from uuid import uuid4
 
 from klaude_code.agent.agent import Agent
 from klaude_code.agent.agent_profile import ModelProfileProvider
+from klaude_code.agent.attachments.env_delta import session_baseline_date
 from klaude_code.agent.context_usage import analyze_context_usage
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.agent.runtime.llm import apply_client_effort, client_display_info, create_llm_client_for_candidates
 from klaude_code.agent.session_stats import build_session_stats_ui_extra
+from klaude_code.agent.system_prompt import with_baseline_date
 from klaude_code.config import build_model_catalog_entry, load_config, prioritize_model_preference
 from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_matcher import match_model_from_config
@@ -75,11 +77,12 @@ class ModelSwitcher:
             raise ValueError(f"Unknown model: {model_name}")
         llm_client = create_llm_client_for_candidates(candidates)
         llm_config = llm_client.get_llm_config()
-        profile = self._model_profile_provider.build_profile(
-            llm_client,
-            work_dir=agent.session.work_dir,
-            allow_user_interaction=not agent.session.unattended,
-        )
+        with with_baseline_date(session_baseline_date(agent.session.created_at)):
+            profile = self._model_profile_provider.build_profile(
+                llm_client,
+                work_dir=agent.session.work_dir,
+                allow_user_interaction=not agent.session.unattended,
+            )
         if save_as_default or model_efforts:
             await _save_model_preferences_if_needed(
                 config, default_model=model_name if save_as_default else None, model_efforts=model_efforts

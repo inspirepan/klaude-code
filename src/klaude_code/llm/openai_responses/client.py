@@ -35,6 +35,15 @@ from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 _OPENAI_USER_AGENT = "klaude-code/2"
 
 
+_VALID_ASSISTANT_PHASES: frozenset[str] = frozenset({"commentary", "partial_answer", "final_answer"})
+
+
+def _normalize_assistant_phase(raw: object) -> AssistantPhase | None:
+    if isinstance(raw, str) and raw in _VALID_ASSISTANT_PHASES:
+        return cast(AssistantPhase, raw)
+    return None
+
+
 def _merge_assistant_phase(
     current: AssistantPhase | None,
     candidate: AssistantPhase | None,
@@ -43,7 +52,23 @@ def _merge_assistant_phase(
         return current
     if candidate == "final_answer":
         return "final_answer"
+    if candidate == "partial_answer" and current != "final_answer":
+        return "partial_answer"
     return current or candidate
+
+
+def _log_response_diagnostic_headers(stream: object) -> None:
+    response = getattr(stream, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return
+    diag: dict[str, str] = {}
+    for key in ("openai-model", "x-openai-model", "x-reasoning-included", "x-request-id", "x-oai-request-id", "cf-ray"):
+        val = headers.get(key)
+        if val:
+            diag[key] = str(val)
+    if diag:
+        log_debug("[response.headers]", json.dumps(diag, sort_keys=True), debug_type=DebugType.LLM_STREAM)
 
 
 def build_payload(
@@ -126,12 +151,25 @@ class ResponsesStreamStateManager:
         self.response_id: str | None = None
         self.assistant_parts: list[message.Part] = []
         self.assistant_phase: AssistantPhase | None = None
+        self.end_turn: bool | None = None
         self.stop_reason: StopReason | None = None
         self._new_thinking_part: bool = True  # Start fresh for first thinking part
         self._summary_count: int = 0  # Track number of summary parts seen
+        self._output_part_indices: dict[int, list[int]] = {}
 
-    def set_assistant_phase(self, phase: AssistantPhase | None) -> None:
-        self.assistant_phase = _merge_assistant_phase(self.assistant_phase, phase)
+    def set_assistant_phase(self, phase: object) -> AssistantPhase | None:
+        normalized = _normalize_assistant_phase(phase)
+        self.assistant_phase = _merge_assistant_phase(self.assistant_phase, normalized)
+        return normalized
+
+    def tag_output_phase(self, output_index: int, phase: AssistantPhase | None) -> None:
+        if phase is None:
+            return
+        for idx in self._output_part_indices.get(output_index, ()):
+            if 0 <= idx < len(self.assistant_parts):
+                part = self.assistant_parts[idx]
+                if isinstance(part, message.TextPart) and part.phase is None:
+                    self.assistant_parts[idx] = message.TextPart(text=part.text, phase=phase)
 
     def start_new_thinking_part(self) -> bool:
         """Mark that the next thinking text should create a new ThinkingTextPart.
@@ -156,9 +194,19 @@ class ResponsesStreamStateManager:
         ):
             self._new_thinking_part = False
 
-    def append_text(self, text: str) -> None:
-        """Append text, merging with previous TextPart if possible."""
-        append_text_part(self.assistant_parts, text)
+    def append_text(
+        self,
+        text: str,
+        *,
+        phase: AssistantPhase | None = None,
+        output_index: int | None = None,
+    ) -> None:
+        """Append text, merging with previous TextPart if phase matches."""
+        idx = append_text_part(self.assistant_parts, text, phase=phase)
+        if idx is not None and output_index is not None:
+            indices = self._output_part_indices.setdefault(output_index, [])
+            if not indices or indices[-1] != idx:
+                indices.append(idx)
 
     def append_thinking_signature(self, signature: str) -> None:
         """Append a ThinkingSignaturePart after the current part."""
@@ -239,6 +287,9 @@ async def parse_responses_stream(
                     max_tokens=param.max_tokens,
                 )
             )
+        raw_end_turn = getattr(response, "end_turn", None)
+        if isinstance(raw_end_turn, bool):
+            state.end_turn = raw_end_turn
         metadata_tracker.set_model_name(str(param.model_id))
         metadata_tracker.set_response_id(state.response_id)
         state.stop_reason = map_stop_reason(response.status, error_reason)
@@ -257,11 +308,17 @@ async def parse_responses_stream(
             arguments_json=item.arguments.strip(),
         )
 
+    _log_response_diagnostic_headers(stream)
     progress = StreamProgress[responses.ResponseStreamEvent]()
     seen_text_blocks: set[tuple[int, int]] = set()
+    output_phases: dict[int, AssistantPhase] = {}
 
     def record_output_text(item: responses.ResponseOutputMessage, output_index: int) -> str:
-        state.set_assistant_phase(item.phase)
+        item_phase = state.set_assistant_phase(getattr(item, "phase", None))
+        if item_phase is not None:
+            output_phases[output_index] = item_phase
+            state.tag_output_phase(output_index, item_phase)
+        effective_phase = item_phase or output_phases.get(output_index)
         missing_text: list[str] = []
         for content_index, part in enumerate(item.content):
             key = (output_index, content_index)
@@ -272,7 +329,7 @@ async def parse_responses_stream(
         if text:
             progress.mark()
             metadata_tracker.record_token()
-            state.append_text(text)
+            state.append_text(text, phase=effective_phase, output_index=output_index)
         return text
 
     pending_tool_calls: dict[str, responses.ResponseFunctionToolCall] = {}
@@ -338,16 +395,22 @@ async def parse_responses_stream(
                                 state.append_thinking_text(event.text)
                     case responses.ResponseTextDeltaEvent() as event:
                         if event.delta:
-                            seen_text_blocks.add(
-                                (getattr(event, "output_index", 0), getattr(event, "content_index", 0))
-                            )
+                            out_idx = getattr(event, "output_index", 0)
+                            seen_text_blocks.add((out_idx, getattr(event, "content_index", 0)))
                             progress.mark()
                             metadata_tracker.record_token()
-                            state.append_text(event.delta)
+                            state.append_text(
+                                event.delta,
+                                phase=output_phases.get(out_idx),
+                                output_index=out_idx,
+                            )
                             yield message.AssistantTextDelta(content=event.delta, response_id=state.response_id)
                     case responses.ResponseOutputItemAddedEvent() as event:
                         if isinstance(event.item, responses.ResponseOutputMessage):
-                            state.set_assistant_phase(event.item.phase)
+                            added_phase = state.set_assistant_phase(getattr(event.item, "phase", None))
+                            if added_phase is not None:
+                                output_phases[event.output_index] = added_phase
+                                state.tag_output_phase(event.output_index, added_phase)
                         if isinstance(event.item, responses.ResponseFunctionToolCall):
                             pending_tool_calls[event.item.call_id] = event.item
                             progress.mark()
@@ -442,6 +505,7 @@ async def parse_responses_stream(
         parts=parts,
         response_id=state.response_id,
         phase=state.assistant_phase,
+        end_turn=state.end_turn,
         usage=metadata,
         stop_reason=state.stop_reason,
     )
@@ -463,14 +527,13 @@ class ResponsesLLMStream(ManagedLLMStream):
         self._state = ResponsesStreamStateManager(str(param.model_id))
         super().__init__(self._state)
 
-    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
-        async for item in parse_responses_stream(
+    def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
+        return parse_responses_stream(
             self._stream,
             state=self._state,
             param=self._param,
             metadata_tracker=self._metadata_tracker,
-        ):
-            yield item
+        )
 
 
 @register(llm_param.LLMClientProtocol.RESPONSES)

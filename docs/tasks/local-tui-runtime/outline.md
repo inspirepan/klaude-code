@@ -200,7 +200,7 @@ klaude web：独立只读 Web server，持续刷新持久化历史
 4. 未完成与下一步
    - 人工视觉验收和第二位独立审查；本轮代码审查为本会话自查。
    - 全部模型验收使用假模型，未调用真实供应商；真实 AskUserQuestion 已覆盖，未把协议级 permission 自动批准当成真实工具审批验收。
-   - 源码剩余 server 命中为只读 Web、peer Unix listener、OAuth、供应商或线程术语；CLI 的 `/api/headless/...` 仅为进程内分发，不是 HTTP 执行服务。
+   - 源码剩余 server 命中为只读 Web、peer Unix listener、OAuth、供应商或线程术语；CLI 已改为通过 `cli/process_client.py` 直接调用进程内/peer 端点函数，不再保留假 HTTP 路径分发。
    - 旧 `src/klaude_code/skill/assets/` checkout 与 Git 元数据已移入废纸篓，本地子模块注册已撤销；不再存在内置 skill 指南或待发布子模块。
    - 用户已授权提交并发布 2.44.0；发布按仓库 publish 流程执行。后续仍需独立审查和人工检查历史列表、终端回放、焦点与弹窗。
 

@@ -22,7 +22,7 @@ from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
 from klaude_code.session.codec import decode_jsonl_line
 
 ASCII_HORIZONAL = Box(" -- \n    \n -- \n    \n -- \n -- \n    \n -- \n")
-COST_CACHE_VERSION = 3
+COST_CACHE_VERSION = 4
 COST_CACHE_PATH = Path.home() / ".klaude" / "cache" / "cost_cache.json"
 
 
@@ -54,7 +54,7 @@ class ModelUsageStats:
         return max(0, self.input_tokens - self.cached_tokens - self.cache_write_tokens)
 
     def add_usage(self, usage: Usage) -> None:
-        self.input_tokens += usage.net_input_tokens + usage.cached_tokens + usage.cache_write_tokens
+        self.input_tokens += usage.normalized_input_tokens
         self.output_tokens += usage.output_tokens
         self.cached_tokens += usage.cached_tokens
         self.cache_write_tokens += usage.cache_write_tokens

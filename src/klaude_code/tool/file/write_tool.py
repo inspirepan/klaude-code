@@ -8,7 +8,14 @@ from pydantic import BaseModel
 
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import MarkdownDocUIExtra, ToolResultUIExtra
-from klaude_code.tool.core.abc import ToolABC, load_desc, register
+from klaude_code.tool.core.abc import (
+    ToolABC,
+    ToolConcurrencyPolicy,
+    ToolMetadata,
+    format_validation_error,
+    load_desc,
+    register,
+)
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.file.diff_builder import build_structured_diff, build_structured_file_diff
 from klaude_code.tool.file.fs import (
@@ -16,6 +23,7 @@ from klaude_code.tool.file.fs import (
     load_and_verify_tracked_file,
     normalize_newlines,
     track_file_access,
+    with_file_mutation_lock,
 )
 from klaude_code.workspace import resolve_workspace_path
 
@@ -27,6 +35,10 @@ class WriteArguments(BaseModel):
 
 @register(tools.WRITE)
 class WriteTool(ToolABC):
+    @classmethod
+    def metadata(cls) -> ToolMetadata:
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT_WRITE)
+
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:
         return llm_param.ToolSchema(
@@ -55,10 +67,17 @@ class WriteTool(ToolABC):
         try:
             args = WriteArguments.model_validate_json(arguments)
         except ValueError as e:  # pragma: no cover - defensive
-            return message.ToolResultMessage(status="error", output_text=f"Invalid arguments: {e}")
+            return message.ToolResultMessage(status="error", output_text=format_validation_error(e))
 
         file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
 
+        async with with_file_mutation_lock(file_path):
+            return await cls._call_locked(args, file_path, context)
+
+    @classmethod
+    async def _call_locked(
+        cls, args: WriteArguments, file_path: str, context: ToolContext
+    ) -> message.ToolResultMessage:
         if os.path.isdir(file_path):
             return message.ToolResultMessage(
                 status="error",

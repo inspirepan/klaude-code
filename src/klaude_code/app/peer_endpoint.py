@@ -33,6 +33,7 @@ class HeadlessRespondRequest(BaseModel):
     action: Literal["deny", "option", "text"]
     option: int | None = None
     text: str | None = None
+    request_id: str | None = None
 
 
 def _build_interaction_response(
@@ -310,13 +311,18 @@ class PeerEndpoint:
             pending = self._pending_requests(session_id)
             if not pending:
                 raise ValueError("Session has no pending interaction request")
-            response = _build_interaction_response(
-                pending[0], HeadlessRespondRequest.model_validate(request["response"])
-            )
+            payload = HeadlessRespondRequest.model_validate(request["response"])
+            if payload.request_id is not None:
+                target_request = next((item for item in pending if item.request_id == payload.request_id), None)
+                if target_request is None:
+                    raise ValueError(f"Pending interaction request not found: {payload.request_id}")
+            else:
+                target_request = pending[0]
+            response = _build_interaction_response(target_request, payload)
             await self._execute_control(
                 op.UserInteractionRespondOperation(
-                    session_id=pending[0].session_id,
-                    request_id=pending[0].request_id,
+                    session_id=target_request.session_id,
+                    request_id=target_request.request_id,
                     response=response,
                 )
             )

@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from functools import partial
 from importlib.util import find_spec
 from types import ModuleType
@@ -580,13 +581,16 @@ class BedrockLLMStream(ManagedLLMStream):
 
     async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
-            async for item in parse_bedrock_stream(
-                self._response,
-                self._param,
-                self._metadata_tracker,
-                self._state,
-            ):
-                yield item
+            async with aclosing(
+                parse_bedrock_stream(
+                    self._response,
+                    self._param,
+                    self._metadata_tracker,
+                    self._state,
+                )
+            ) as items:
+                async for item in items:
+                    yield item
         except (
             BedrockStreamError,
             _BotocoreBotoCoreErrorType,

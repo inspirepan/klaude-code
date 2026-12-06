@@ -150,7 +150,6 @@ _TIME_MARKER_TRIGGER_COMMANDS: tuple[type[RenderCommand], ...] = (
     RenderBashCommandStart,
     RenderToolCall,
     StartThinkingStream,
-    RenderSubAgentResponse,
     RenderSubAgentThinking,
     RenderSubAgentResponse,
     StartAssistantStream,

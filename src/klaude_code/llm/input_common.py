@@ -17,7 +17,8 @@ from klaude_code.prompts.messages import EMPTY_TOOL_OUTPUT_MESSAGE
 from klaude_code.protocol import message
 
 ImagePart = message.ImageURLPart | message.ImageFilePart
-INLINE_IMAGE_PAYLOAD_BUDGET_BYTES = 8 * 1024 * 1024
+INLINE_IMAGE_PAYLOAD_BUDGET_BYTES = 25 * 1024 * 1024
+INLINE_IMAGE_PAYLOAD_TARGET_BYTES = 15 * 1024 * 1024
 _REQUEST_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
@@ -169,12 +170,14 @@ def _kept_image_occurrences(
     *,
     max_dimension: int,
     inline_payload_budget_bytes: int,
+    inline_payload_target_bytes: int | None = None,
 ) -> set[tuple[int, str, int]]:
     if not occurrences:
         return set()
     from PIL.Image import DecompressionBombError
 
     kept: set[tuple[int, str, int]] = set()
+    kept_inline: list[tuple[tuple[int, str, int], int]] = []
     inline_bytes = 0
     inline_cutoff_reached = False
     for occurrence in reversed(occurrences):
@@ -200,8 +203,22 @@ def _kept_image_occurrences(
         if inline_bytes + size <= inline_payload_budget_bytes:
             inline_bytes += size
             kept.add(key)
+            kept_inline.append((key, size))
         else:
             inline_cutoff_reached = True
+
+    # Dual-threshold hysteresis: once total inline images exceed the high-water
+    # budget, trim oldest kept images down to the target so subsequent images
+    # have a static buffer before the next eviction breaks the prompt cache.
+    if inline_cutoff_reached:
+        target = (
+            INLINE_IMAGE_PAYLOAD_TARGET_BYTES if inline_payload_target_bytes is None else inline_payload_target_bytes
+        )
+        if 0 < target < inline_payload_budget_bytes:
+            while len(kept_inline) > 1 and inline_bytes > target:
+                oldest_key, oldest_size = kept_inline.pop()
+                kept.discard(oldest_key)
+                inline_bytes -= oldest_size
     return kept
 
 
@@ -210,6 +227,7 @@ def apply_inline_image_budget(
     *,
     max_dimension: int,
     inline_payload_budget_bytes: int | None = None,
+    inline_payload_target_bytes: int | None = None,
     inline_images: dict[int, InlineRequestImage] | None = None,
 ) -> list[tuple[message.Message, DeveloperAttachment]]:
     if count_images(attached) == 0:
@@ -225,6 +243,7 @@ def apply_inline_image_budget(
         inline_payload_budget_bytes=(
             INLINE_IMAGE_PAYLOAD_BUDGET_BYTES if inline_payload_budget_bytes is None else inline_payload_budget_bytes
         ),
+        inline_payload_target_bytes=inline_payload_target_bytes,
     )
 
     result: list[tuple[message.Message, DeveloperAttachment]] = []

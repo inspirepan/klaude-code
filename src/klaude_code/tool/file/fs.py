@@ -6,10 +6,13 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import unicodedata
 from codecs import BOM_UTF8, BOM_UTF16_LE
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO
+from weakref import WeakKeyDictionary
 
 from klaude_code.const import (
     BLOCKED_DEVICE_PATHS,
@@ -158,6 +161,101 @@ def track_file_access(
             is_directory=is_dir,
             read_complete=read_complete,
         )
+
+
+_FILE_MUTATION_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+
+
+def _get_file_mutation_lock(file_path: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _FILE_MUTATION_LOCKS.setdefault(loop, {})
+    try:
+        key = os.path.realpath(file_path)
+    except OSError:
+        key = str(Path(file_path))
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
+
+
+@contextlib.asynccontextmanager
+async def with_file_mutation_lock(file_path: str) -> AsyncIterator[None]:
+    """Serialize mutations targeting the same physical file while allowing cross-file parallelism."""
+    lock = _get_file_mutation_lock(file_path)
+    async with lock:
+        yield
+
+
+_UNICODE_PUNCT_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u00a0": " ",
+        "\u2002": " ",
+        "\u2003": " ",
+        "\u2004": " ",
+        "\u2005": " ",
+        "\u2006": " ",
+        "\u2007": " ",
+        "\u2008": " ",
+        "\u2009": " ",
+        "\u200a": " ",
+        "\u202f": " ",
+        "\u205f": " ",
+        "\u3000": " ",
+    }
+)
+
+
+def normalize_unicode_punctuation(text: str) -> str:
+    """Normalize curly quotes, typographic dashes, and special Unicode spaces to ASCII."""
+    return text.translate(_UNICODE_PUNCT_MAP)
+
+
+def resolve_existing_read_path(file_path: str) -> str:
+    """Recover common macOS/Unicode path variants when the exact path does not exist."""
+    if os.path.exists(file_path):
+        return file_path
+
+    candidates: list[str] = []
+    base = file_path
+    if base.startswith("@") and len(base) > 1:
+        candidates.append(base[1:])
+
+    forms = [base, *candidates]
+    for candidate in list(forms):
+        nfc = unicodedata.normalize("NFC", candidate)
+        nfd = unicodedata.normalize("NFD", candidate)
+        for variant in (
+            nfc,
+            nfd,
+            candidate.replace(" AM", "\u202fAM").replace(" PM", "\u202fPM"),
+            candidate.replace("'", "\u2019"),
+            nfc.replace(" AM", "\u202fAM").replace(" PM", "\u202fPM"),
+            nfd.replace(" AM", "\u202fAM").replace(" PM", "\u202fPM"),
+        ):
+            if variant != candidate and variant not in candidates:
+                candidates.append(variant)
+
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return file_path
 
 
 def is_blocked_device_path(file_path: str) -> bool:

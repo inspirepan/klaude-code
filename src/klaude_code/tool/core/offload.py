@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +62,106 @@ def _session_output_dir(context: ToolContext) -> Path | None:
     return None
 
 
+_OFFLOAD_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_LAST_PRUNE_AT: float = 0.0
+_PRUNE_INTERVAL_SECONDS = 60 * 60
+
+
+class HeadTailBuffer:
+    """Streaming byte buffer bounded to max_bytes, keeping 50% head and 50% tail."""
+
+    def __init__(self, max_bytes: int = 1024 * 1024) -> None:
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
+        self._max_bytes = max_bytes
+        self._head_budget = max_bytes // 2
+        self._tail_budget = max_bytes - self._head_budget
+        self._head = bytearray()
+        self._tail: deque[bytes] = deque()
+        self._tail_bytes = 0
+        self._omitted_bytes = 0
+
+    @property
+    def omitted_bytes(self) -> int:
+        return self._omitted_bytes
+
+    def push(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._max_bytes == 0:
+            self._omitted_bytes += len(chunk)
+            return
+
+        if len(self._head) < self._head_budget:
+            take = min(len(chunk), self._head_budget - len(self._head))
+            self._head.extend(chunk[:take])
+            chunk = chunk[take:]
+            if not chunk:
+                return
+
+        if self._tail_budget == 0:
+            self._omitted_bytes += len(chunk)
+            return
+
+        if len(chunk) >= self._tail_budget:
+            self._omitted_bytes += self._tail_bytes + (len(chunk) - self._tail_budget)
+            self._tail.clear()
+            self._tail.append(chunk[-self._tail_budget :])
+            self._tail_bytes = self._tail_budget
+            return
+
+        self._tail.append(chunk)
+        self._tail_bytes += len(chunk)
+        while self._tail_bytes > self._tail_budget and self._tail:
+            excess = self._tail_bytes - self._tail_budget
+            oldest = self._tail[0]
+            if len(oldest) <= excess:
+                self._tail.popleft()
+                self._tail_bytes -= len(oldest)
+                self._omitted_bytes += len(oldest)
+            else:
+                self._tail[0] = oldest[excess:]
+                self._tail_bytes -= excess
+                self._omitted_bytes += excess
+
+    def to_bytes(self) -> bytes:
+        tail_bytes = b"".join(self._tail)
+        if self._omitted_bytes <= 0:
+            return bytes(self._head) + tail_bytes
+        marker = f"\n... {self._omitted_bytes} bytes omitted ...\n".encode("ascii")
+        return bytes(self._head) + marker + tail_bytes
+
+
+def prune_stale_offload_files(directory: Path, *, max_age_s: float = _OFFLOAD_RETENTION_SECONDS) -> int:
+    """Best-effort removal of expired temporary offload logs based on mtime."""
+    removed = 0
+    try:
+        if not directory.is_dir():
+            return 0
+        cutoff = time.time() - max_age_s
+        for entry in directory.iterdir():
+            if not entry.name.startswith("klaude-") or entry.suffix != ".log":
+                continue
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return removed
+    return removed
+
+
+def _maybe_prune_fallback_dir(directory: Path) -> None:
+    global _LAST_PRUNE_AT
+    now = time.monotonic()
+    if now - _LAST_PRUNE_AT < _PRUNE_INTERVAL_SECONDS:
+        return
+    _LAST_PRUNE_AT = now
+    prune_stale_offload_files(directory)
+
+
 def _save_to_file(
     output: str,
     tool_name: str | None,
@@ -67,6 +169,7 @@ def _save_to_file(
     fallback_dir: Path,
 ) -> str | None:
     """Save full output to file. Returns path or None on failure."""
+    _maybe_prune_fallback_dir(fallback_dir)
     directories = [fallback_dir]
     session_dir = _session_output_dir(context) if context is not None else None
     if session_dir is not None:
@@ -110,6 +213,7 @@ def _format_truncation_header(unit: str, head: int, tail: int, total: int, offlo
         return (
             f"<system-reminder>Output truncated due to length. "
             f"Showing first {head} and last {tail} {unit} of {total} {unit}. "
+            f"Use Read (with offset/limit) or rg to inspect specific sections. "
             f"Full output saved to: {offloaded_path} </system-reminder>\n\n"
         )
     return (

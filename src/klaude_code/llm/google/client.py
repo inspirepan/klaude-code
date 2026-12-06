@@ -6,6 +6,7 @@ import asyncio
 import warnings
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Any, cast, override
 from uuid import uuid4
 
@@ -496,14 +497,17 @@ class GoogleLLMStream(ManagedLLMStream):
 
     async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
-            async for item in parse_google_stream(
-                self._stream,
-                param=self._param,
-                metadata_tracker=self._metadata_tracker,
-                state=self._state,
-                read_timeout=self._read_timeout,
-            ):
-                yield item
+            async with aclosing(
+                parse_google_stream(
+                    self._stream,
+                    param=self._param,
+                    metadata_tracker=self._metadata_tracker,
+                    state=self._state,
+                    read_timeout=self._read_timeout,
+                )
+            ) as items:
+                async for item in items:
+                    yield item
         except (APIError, httpx.HTTPError, OSError) as e:
             yield provider_exception_item(e, self._state.assistant_parts)
             # Use accumulated parts for potential prefill on retry

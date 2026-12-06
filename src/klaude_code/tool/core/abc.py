@@ -6,6 +6,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TypeVar
 
+from pydantic import ValidationError
+
 from klaude_code.protocol import llm_param, message
 from klaude_code.tool.core.context import ToolContext
 
@@ -34,9 +36,27 @@ class ToolABC(ABC):
         raise NotImplementedError
 
 
+def format_validation_error(exc: Exception, *, max_issues: int = 5) -> str:
+    """Format Pydantic / JSON argument validation failures compactly for the model."""
+    if isinstance(exc, ValidationError):
+        errors = exc.errors()
+        lines: list[str] = []
+        for err in errors[:max_issues]:
+            loc = ".".join(str(part) for part in err.get("loc", ())) or "arguments"
+            msg = str(err.get("msg", "invalid value"))
+            lines.append(f"- {loc}: {msg}")
+        remaining = len(errors) - len(lines)
+        if remaining > 0:
+            lines.append(f"- (+{remaining} more validation errors)")
+        body = "\n".join(lines)
+        return f"Invalid arguments:\n{body}\nPlease fix the arguments and retry."
+    return f"Invalid arguments: {exc}"
+
+
 class ToolConcurrencyPolicy(str, Enum):
     SEQUENTIAL = "sequential"
     CONCURRENT = "concurrent"
+    CONCURRENT_WRITE = "concurrent_write"
 
 
 @dataclass(frozen=True)

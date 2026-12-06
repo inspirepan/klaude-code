@@ -29,8 +29,8 @@ wire higher-level behavior at the owning layer:
    TUI command classes as thin delegates.
 6. **Provider selector**: add the provider and its status rendering to
    `tui/command/auth_selector.py`.
-7. **Model display**: update `cli/list_model.py` when the provider needs auth or usage details that
-   generic API-key rendering cannot show.
+7. **Model display**: update `cli/models_cmd.py` when the provider needs display details that
+   generic model rendering cannot show.
 8. **Built-in config**: add the provider and models to `config/assets/builtin_config.yaml`.
 
 Do not add a new OAuth protocol merely to support another OpenAI- or Anthropic-compatible API-key

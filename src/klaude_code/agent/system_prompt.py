@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import datetime
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
@@ -177,10 +180,23 @@ def build_sub_agent_env_info(work_dir: Path) -> str:
     return "\n".join(env_lines)
 
 
-def _build_env_info(model_name: str, work_dir: Path) -> str:
-    """Build environment info section with dynamic runtime values."""
+_baseline_date_ctx: ContextVar[str | None] = ContextVar("system_prompt_baseline_date", default=None)
 
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
+
+@contextmanager
+def with_baseline_date(date: str | None) -> Iterator[None]:
+    """Bind a frozen session baseline date for system prompt construction."""
+    token = _baseline_date_ctx.set(date)
+    try:
+        yield
+    finally:
+        _baseline_date_ctx.reset(token)
+
+
+def _build_env_info(model_name: str, work_dir: Path, *, baseline_date: str | None = None) -> str:
+    """Build environment info section with frozen session baseline values."""
+
+    today = baseline_date or _baseline_date_ctx.get() or datetime.datetime.now().strftime("%Y-%m-%d")
     jj_root = find_jj_workspace_root(work_dir=work_dir)
     git_root = find_git_repo_root(work_dir=work_dir) if jj_root is None else None
     is_missing_dir = not work_dir.exists()
@@ -230,6 +246,7 @@ def load_system_prompt(
     available_tools: list[llm_param.ToolSchema] | None = None,
     *,
     work_dir: Path,
+    baseline_date: str | None = None,
 ) -> str:
     """Get system prompt content for the given model and sub-agent type."""
 
@@ -245,7 +262,7 @@ def load_system_prompt(
     git_hygiene_prompt = "\n\n" + load_prompt_by_path("prompts/system/git-workspace-hygiene-prompt.md")
     conventions_prompt = "\n\n" + load_prompt_by_path("prompts/system/following-conventions-prompt.md")
     visual_prompt = "\n\n" + load_prompt_by_path("prompts/system/visual-explanation-prompt.md")
-    dynamic_prompt = _build_env_info(model_name, work_dir)
+    dynamic_prompt = _build_env_info(model_name, work_dir, baseline_date=baseline_date)
 
     return (
         base_prompt

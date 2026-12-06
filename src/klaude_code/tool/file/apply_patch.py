@@ -232,23 +232,66 @@ class Parser(BaseModel):
         )
 
 
+_PATCH_UNICODE_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u00a0": " ",
+        "\u2002": " ",
+        "\u2003": " ",
+        "\u2004": " ",
+        "\u2005": " ",
+        "\u2006": " ",
+        "\u2007": " ",
+        "\u2008": " ",
+        "\u2009": " ",
+        "\u200a": " ",
+        "\u202f": " ",
+        "\u205f": " ",
+        "\u3000": " ",
+    }
+)
+
+
+def _normalize_patch_line(s: str) -> str:
+    return s.strip().translate(_PATCH_UNICODE_MAP)
+
+
 def find_context_core(lines: list[str], context: list[str], start: int) -> tuple[int, int]:
     if not context:
         # print("context is empty")
         return start, 0
 
-    # Prefer identical
+    # Level 1: identical
     for i in range(start, len(lines)):
         if lines[i : i + len(context)] == context:
             return i, 0
-    # RStrip is ok
+    # Level 2: ignore trailing whitespace
     for i in range(start, len(lines)):
         if [s.rstrip() for s in lines[i : i + len(context)]] == [s.rstrip() for s in context]:
             return i, 1
-    # Fine, Strip is ok too.
+    # Level 3: ignore leading and trailing whitespace
     for i in range(start, len(lines)):
         if [s.strip() for s in lines[i : i + len(context)]] == [s.strip() for s in context]:
             return i, 100
+    # Level 4: normalize Unicode quotes, dashes, and special spaces
+    norm_ctx = [_normalize_patch_line(s) for s in context]
+    for i in range(start, len(lines)):
+        if [_normalize_patch_line(s) for s in lines[i : i + len(context)]] == norm_ctx:
+            return i, 200
     return -1, 0
 
 

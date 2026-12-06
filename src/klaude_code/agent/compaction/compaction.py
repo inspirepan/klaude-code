@@ -237,7 +237,11 @@ async def run_compaction(
     first_request_index = len(log.entries)
 
     actual_model = llm_client.get_llm_config()
-    sizing_config = main_profile.llm_client.get_llm_config() if main_profile is not None else actual_model
+    sizing_config = (
+        main_profile.llm_client.get_llm_config()
+        if main_profile is not None and reason != CompactionReason.MANUAL
+        else actual_model
+    )
     compaction_config = _resolve_compaction_config(sizing_config, reason=reason)
     history = session.conversation_history
     if not history:
@@ -1198,11 +1202,9 @@ class CompactionRunOutcome:
 async def execute_compaction_with_fallback(
     *,
     session: Session,
-    session_id: str,
     reason: CompactionReason,
     focus: str | None,
-    profile: AgentProfile,
-    get_compact_client: Callable[[], LLMClientABC],
+    get_compact_client: Callable[[AgentProfile], LLMClientABC],
     on_fallback: Callable[[str], tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None],
     outcome: CompactionRunOutcome,
     will_retry: bool,
@@ -1214,13 +1216,14 @@ async def execute_compaction_with_fallback(
     compact_fn: Callable[..., Awaitable[CompactionResult]] = run_compaction,
 ) -> AsyncGenerator[events.Event]:
     """Run compaction with model-fallback retries, persisting entries and yielding lifecycle events."""
-    outcome.profile = profile
+    session_id = session.id
+    profile = outcome.profile
     request_log = LLMRequestLog()
     append = append_history if append_history is not None else session.append_history
     while True:
         try:
             log_debug(f"[Compact:{reason.value}] start", debug_type=DebugType.RESPONSE)
-            compact_client = get_compact_client()
+            compact_client = get_compact_client(profile)
             compaction = await compact_fn(
                 session=session,
                 reason=reason,

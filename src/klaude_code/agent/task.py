@@ -282,21 +282,6 @@ class _HandoffAborted(Exception):
     """Internal signal: handoff failed and the task should return."""
 
 
-@dataclass
-class _CompactionRunResult:
-    """Mutable holder for the outcome of a threshold/overflow compaction run.
-
-    Communicates control-flow signals back to the caller of the shared
-    ``TaskExecutor._run_compaction_with_fallback`` generator, since async
-    generators cannot return a value.
-    """
-
-    succeeded: bool = False
-    error: Exception | None = None
-    nothing_to_compact: bool = False
-    profile: AgentProfile | None = None
-
-
 @dataclass(frozen=True)
 class _StepPreflight:
     history: list[message.HistoryEvent]
@@ -574,18 +559,15 @@ class TaskExecutor:
         self,
         *,
         reason: CompactionReason,
-        profile: AgentProfile,
         metadata_accumulator: MetadataAccumulator,
         will_retry: bool,
-        result: _CompactionRunResult,
+        outcome: CompactionRunOutcome,
     ) -> AsyncGenerator[events.Event]:
         """Run a single threshold/overflow compaction with model-fallback retries."""
         ctx = self._context
         session_ctx = ctx.session_ctx
         if ctx.cache_warmer is not None:
             ctx.cache_warmer.cancel("conversation context changed")
-
-        outcome = CompactionRunOutcome(profile=profile)
 
         def _on_applied() -> None:
             self._refresh_attachment_inputs = True
@@ -599,11 +581,9 @@ class TaskExecutor:
 
         async for event in execute_compaction_with_fallback(
             session=ctx.session,
-            session_id=session_ctx.session_id,
             reason=reason,
             focus=None,
-            profile=profile,
-            get_compact_client=lambda: ctx.compact_llm_client or outcome.profile.llm_client,
+            get_compact_client=lambda current_profile: ctx.compact_llm_client or current_profile.llm_client,
             on_fallback=_on_fallback,
             outcome=outcome,
             will_retry=will_retry,
@@ -614,11 +594,6 @@ class TaskExecutor:
             compact_fn=run_compaction,
         ):
             yield event
-
-        result.profile = outcome.profile
-        result.succeeded = outcome.succeeded
-        result.error = outcome.error
-        result.nothing_to_compact = outcome.nothing_to_compact
 
     async def _run_handoff(
         self,
@@ -788,16 +763,14 @@ class TaskExecutor:
                             session_id=session_ctx.session_id,
                             reason=CompactionReason.THRESHOLD.value,
                         )
-                        threshold_result = _CompactionRunResult()
+                        threshold_result = CompactionRunOutcome(profile=profile)
                         async for event in self._run_compaction_with_fallback(
                             reason=CompactionReason.THRESHOLD,
-                            profile=profile,
                             metadata_accumulator=metadata_accumulator,
                             will_retry=False,
-                            result=threshold_result,
+                            outcome=threshold_result,
                         ):
                             yield event
-                        assert threshold_result.profile is not None
                         profile = threshold_result.profile
                         if not threshold_result.succeeded and not threshold_result.nothing_to_compact:
                             skip_threshold_compaction = True
@@ -921,16 +894,14 @@ class TaskExecutor:
                             session_id=session_ctx.session_id,
                             reason=CompactionReason.OVERFLOW.value,
                         )
-                        overflow_result = _CompactionRunResult()
+                        overflow_result = CompactionRunOutcome(profile=profile)
                         async for event in self._run_compaction_with_fallback(
                             reason=CompactionReason.OVERFLOW,
-                            profile=profile,
                             metadata_accumulator=metadata_accumulator,
                             will_retry=True,
-                            result=overflow_result,
+                            outcome=overflow_result,
                         ):
                             yield event
-                        assert overflow_result.profile is not None
                         profile = overflow_result.profile
                         if not overflow_result.succeeded:
                             error_message = f"{last_error_message}\nCompaction failed while recovering from context overflow: {overflow_result.error}"

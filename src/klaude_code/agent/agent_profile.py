@@ -6,6 +6,7 @@ from typing import Protocol
 
 from klaude_code.agent.attachments.autonomy import autonomy_attachment
 from klaude_code.agent.attachments.collection import Attachment
+from klaude_code.agent.attachments.env_delta import env_delta_attachment
 from klaude_code.agent.attachments.files import at_file_reader_attachment, image_attachment
 from klaude_code.agent.attachments.memory import last_path_memory_attachment, memory_attachment
 from klaude_code.agent.attachments.skills import (
@@ -151,6 +152,7 @@ def load_agent_attachments() -> list[Attachment]:
     """Return the default attachment pipeline for an agent."""
     return [
         autonomy_attachment,
+        env_delta_attachment,
         memory_attachment,
         available_skills_attachment,
         at_file_reader_attachment,
@@ -193,7 +195,10 @@ class DefaultModelProfileProvider(ModelProfileProvider):
             allow_user_interaction=allow_user_interaction,
         )
         agent_system_prompt = load_system_prompt(
-            model_name, sub_agent_type, available_tools=agent_tools, work_dir=work_dir
+            model_name,
+            sub_agent_type,
+            available_tools=agent_tools,
+            work_dir=work_dir,
         )
         agent_attachments = load_agent_attachments()
 

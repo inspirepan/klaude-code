@@ -174,12 +174,41 @@ async def read_image(
     )
     size_kb = size_bytes / 1024.0 if size_bytes else 0.0
     output_text = f"[image] {Path(file_path).name} ({size_kb:.1f}KB)"
+    scale_hint = _format_image_scale_hint(image_bytes, image_part.file_path)
+    if scale_hint:
+        output_text = f"{output_text}\n{scale_hint}"
     return message.ToolResultMessage(
         status="success",
         output_text=output_text,
         parts=[image_part],
         ui_extra=ImageUIExtra(file_path=image_part.file_path),
     )
+
+
+def _format_image_scale_hint(original_bytes: bytes, snapshot_path: str) -> str | None:
+    """Return a coordinate scaling note when the snapshot was downscaled from the original image."""
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        with Image.open(BytesIO(original_bytes)) as orig_img:
+            orig_w, orig_h = orig_img.size
+        with Image.open(snapshot_path) as disp_img:
+            disp_w, disp_h = disp_img.size
+    except Exception:
+        return None
+    if disp_w <= 0 or disp_h <= 0:
+        return None
+    if orig_w > disp_w or orig_h > disp_h:
+        scale_x = orig_w / disp_w
+        scale_y = orig_h / disp_h
+        scale = max(scale_x, scale_y)
+        return (
+            f"[Image: original {orig_w}x{orig_h}, displayed at {disp_w}x{disp_h}. "
+            f"Multiply coordinates by {scale:.2f} to map to original image.]"
+        )
+    return None
 
 
 async def read_pdf(

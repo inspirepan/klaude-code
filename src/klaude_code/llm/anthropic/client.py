@@ -1,6 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any, Literal, cast, override
 from urllib.parse import urlparse
 
@@ -534,13 +535,16 @@ class AnthropicLLMStream(ManagedLLMStream):
 
     async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
-            async for item in parse_anthropic_stream(
-                self._stream,
-                self._param,
-                self._metadata_tracker,
-                self._state,
-            ):
-                yield item
+            async with aclosing(
+                parse_anthropic_stream(
+                    self._stream,
+                    self._param,
+                    self._metadata_tracker,
+                    self._state,
+                )
+            ) as items:
+                async for item in items:
+                    yield item
         except (anthropic.AnthropicError, httpx2.HTTPError, OSError) as e:
             yield provider_exception_item(e, self._state.assistant_parts)
             self._metadata_tracker.set_model_name(str(self._param.model_id))

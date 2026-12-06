@@ -64,12 +64,15 @@ class Usage(BaseModel):
 
     @property
     def normalized_input_tokens(self) -> int:
-        """Total prompt tokens across providers (handles legacy Bedrock records)."""
-        return max(self.input_tokens, self.cached_tokens + self.cache_write_tokens)
+        """Total prompt tokens across providers (handles legacy Bedrock non-inclusive records)."""
+        cache_tokens = self.cached_tokens + self.cache_write_tokens
+        if self.input_tokens < cache_tokens:
+            return self.input_tokens + cache_tokens
+        return self.input_tokens
 
     @property
     def net_input_tokens(self) -> int:
-        """Non-cached input tokens (handles legacy Bedrock records that excluded cache counts)."""
+        """Non-cached input tokens; satisfies normalized_input_tokens == net_input_tokens + cache tokens."""
         cache_tokens = self.cached_tokens + self.cache_write_tokens
         if self.input_tokens < cache_tokens:
             return self.input_tokens

@@ -392,3 +392,85 @@ class CacheTracker:
             prev_snapshot=prev_snapshot,
             curr_snapshot=snapshot,
         )
+
+
+# --- Session-level cache waste accounting (Pi cache-stats inspired) ---
+_WASTE_NOISE_FLOOR_TOKENS = 1_024
+
+
+@dataclass(frozen=True)
+class CacheWasteStats:
+    """Cumulative session cache-miss tokens and estimated dollar waste."""
+
+    missed_tokens: int = 0
+    missed_cost: float = 0.0
+    miss_count: int = 0
+    currency: str = "USD"
+
+
+def _estimate_missed_cost(usage: Usage, missed_tokens: int) -> float:
+    """Estimate extra cost paid for ``missed_tokens`` over the cached read rate."""
+    if missed_tokens <= 0:
+        return 0.0
+    non_cached_tokens = max(0, usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens)
+    paid_non_cached_tokens = non_cached_tokens + usage.cache_write_tokens
+    if paid_non_cached_tokens <= 0:
+        return 0.0
+    paid_cost = (usage.input_cost or 0.0) + (usage.cache_write_cost or 0.0)
+    if paid_cost <= 0.0:
+        return 0.0
+    effective_miss_rate = paid_cost / paid_non_cached_tokens
+    cached_rate = (
+        (usage.cache_read_cost / usage.cached_tokens) if (usage.cache_read_cost and usage.cached_tokens) else 0.0
+    )
+    delta_rate = max(0.0, effective_miss_rate - cached_rate)
+    return missed_tokens * delta_rate
+
+
+def compute_cache_waste(history: list[message.HistoryEvent]) -> CacheWasteStats:
+    """Compute cumulative cache-miss tokens and cost across a session history.
+
+    Resets baseline at compaction boundaries and refreshes baseline timestamp
+    when standalone cache-warm requests occur.
+    """
+    prev_prompt_tokens = 0
+    total_missed_tokens = 0
+    total_missed_cost = 0.0
+    miss_count = 0
+    currencies: set[str] = set()
+
+    for event in history:
+        if isinstance(event, message.CompactionEntry):
+            prev_prompt_tokens = 0
+            continue
+        if isinstance(event, message.LLMRequestEntry) and event.kind == "cache_warm" and event.usage is not None:
+            prompt_tokens = event.usage.normalized_input_tokens
+            if prompt_tokens > 0:
+                prev_prompt_tokens = prompt_tokens
+            continue
+        if not isinstance(event, message.AssistantMessage) or event.usage is None:
+            continue
+
+        usage = event.usage
+        prompt_tokens = usage.normalized_input_tokens
+        if prompt_tokens <= 0:
+            continue
+
+        if prev_prompt_tokens > 0:
+            expected_cacheable = min(prev_prompt_tokens, prompt_tokens)
+            missed = expected_cacheable - usage.cached_tokens
+            if missed >= _WASTE_NOISE_FLOOR_TOKENS:
+                total_missed_tokens += missed
+                total_missed_cost += _estimate_missed_cost(usage, missed)
+                miss_count += 1
+                currencies.add(usage.currency)
+
+        prev_prompt_tokens = prompt_tokens
+
+    currency = next(iter(currencies)) if len(currencies) == 1 else "USD"
+    return CacheWasteStats(
+        missed_tokens=total_missed_tokens,
+        missed_cost=total_missed_cost if len(currencies) <= 1 else 0.0,
+        miss_count=miss_count,
+        currency=currency,
+    )

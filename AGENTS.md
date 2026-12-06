@@ -16,10 +16,10 @@ there is no index to maintain here — put area-specific rules next to the code 
 
 Internal `Usage` model (`protocol/models/usage.py`) uses **inclusive counts** — consumers must subtract when they want net values:
 
-- `input_tokens` is the **total prompt** and includes `cached_tokens + cache_write_tokens` (for most providers: Anthropic, OpenAI responses, OpenAI chat, Google). The **exception** is Anthropic-Bedrock, whose upstream `inputTokens` is "non-cached only"; consumers that need the true total across providers use `max(input_tokens, cached_tokens + cache_write_tokens)` as a robust normalization (see `agent/cache_break_detection.py`, `agent/cache_safe.py`, `agent/prompt_suggestion/`).
-- `output_tokens` is the **total output** and includes `reasoning_tokens` (thinking / Google thoughts / OpenAI reasoning). Net text output = `output_tokens - reasoning_tokens`.
+- `input_tokens` is the **total prompt** and includes `cached_tokens + cache_write_tokens` across all providers (including Bedrock ConverseStream, which adds cache counts on ingress). Legacy persisted Bedrock records written before that change may have `input_tokens < cached_tokens + cache_write_tokens`; use `Usage.normalized_input_tokens` and `Usage.net_input_tokens` so totals and net values stay consistent.
+- `output_tokens` is the **total output** and includes `reasoning_tokens` (thinking / Google thoughts / OpenAI reasoning). Net text output = `Usage.net_output_tokens` (`max(output_tokens - reasoning_tokens, 0)`).
 
-TUI display (`tui/components/metadata.py`) subtracts to show net values: `input = input_tokens - cached_tokens - cache_write_tokens`, `output = output_tokens - reasoning_tokens`. New display or aggregation code must apply the same subtraction (or the `max(...)` normalization for cross-provider totals) — never treat `input_tokens` as "just the non-cached portion".
+TUI display (`tui/components/metadata.py`) and aggregation (`cli/cost_cmd.py`) read `Usage.normalized_input_tokens`, `Usage.net_input_tokens`, and `Usage.net_output_tokens` — never treat `input_tokens` as "just the non-cached portion".
 
 ## Architecture Constraints
 
@@ -34,7 +34,7 @@ cli > tui > server > app > agent > tool/control > skill > session > config > llm
   `agent/system_prompt.py`.
 - Tools must not import from `agent`, `app`, `tui`, or `server`; they receive everything through
   `ToolContext`.
-- Sub-agent profiles are declared in `protocol/sub_agent/` (bottom-up registration) while their
+- Sub-agent profiles are declared in `protocol/sub_agent.py` (bottom-up registration) while their
   runtime lives in `agent/` — adding a sub-agent means touching both.
 
 ## Model-Facing Text

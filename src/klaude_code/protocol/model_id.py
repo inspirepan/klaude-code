@@ -243,6 +243,23 @@ def build_prompt_cache_payload(
     return {}
 
 
+def supports_image_detail_original(model_name: str | None) -> bool:
+    """Check if the OpenAI model supports lossless `detail="original"` image inputs."""
+    model_lower = _bare_model_id(model_name)
+    if not model_lower:
+        return False
+    return model_lower.startswith(("gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6"))
+
+
+def resolve_openai_image_detail(model_name: str | None) -> str:
+    """Choose the highest-fidelity OpenAI Responses image detail level for a model."""
+    if supports_image_detail_original(model_name):
+        return "original"
+    if is_gpt5_plus_model(model_name):
+        return "high"
+    return "auto"
+
+
 # -- Google --------------------------------------------------------------------
 
 

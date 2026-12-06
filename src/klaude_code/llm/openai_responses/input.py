@@ -17,6 +17,7 @@ from klaude_code.llm.input_common import (
 from klaude_code.llm.json_stable import canonicalize_json
 from klaude_code.prompts.messages import EMPTY_TOOL_OUTPUT_MESSAGE
 from klaude_code.protocol import llm_param, message
+from klaude_code.protocol.model_id import resolve_openai_image_detail
 
 
 def _image_to_url(image: message.ImageURLPart | message.ImageFilePart) -> str | None:
@@ -28,6 +29,8 @@ def _image_to_url(image: message.ImageURLPart | message.ImageFilePart) -> str | 
 def _build_user_content_parts(
     user: message.UserMessage,
     attachment: DeveloperAttachment,
+    *,
+    image_detail: str = "auto",
 ) -> list[responses.ResponseInputContentParam]:
     parts: list[responses.ResponseInputContentParam] = []
     if attachment.prefix_text:
@@ -41,7 +44,7 @@ def _build_user_content_parts(
                 parts.append(
                     cast(
                         responses.ResponseInputContentParam,
-                        {"type": "input_image", "detail": "auto", "image_url": url},
+                        {"type": "input_image", "detail": image_detail, "image_url": url},
                     )
                 )
     if attachment.text:
@@ -51,7 +54,7 @@ def _build_user_content_parts(
             parts.append(
                 cast(
                     responses.ResponseInputContentParam,
-                    {"type": "input_image", "detail": "auto", "image_url": url},
+                    {"type": "input_image", "detail": image_detail, "image_url": url},
                 )
             )
     if not parts:
@@ -65,6 +68,7 @@ def _build_tool_result_item(
     *,
     function_call_output_string: bool = False,
     include_input_status: bool = False,
+    image_detail: str = "auto",
 ) -> responses.ResponseInputItemParam:
     text_output = merge_attachment_text(
         tool.output_text or EMPTY_TOOL_OUTPUT_MESSAGE,
@@ -91,7 +95,7 @@ def _build_tool_result_item(
             content_parts.append(
                 cast(
                     responses.ResponseInputContentParam,
-                    {"type": "input_image", "detail": "auto", "image_url": url},
+                    {"type": "input_image", "detail": image_detail, "image_url": url},
                 )
             )
     item["output"] = content_parts
@@ -114,6 +118,7 @@ def convert_history_to_input(
     items that support it.
     """
     items: list[responses.ResponseInputItemParam] = []
+    image_detail = resolve_openai_image_detail(model_name)
 
     attached = apply_inline_image_budget(attach_developer_messages(history), max_dimension=MAX_IMAGE_DIMENSION)
     for msg, attachment in attached:
@@ -127,7 +132,7 @@ def convert_history_to_input(
                         {
                             "type": "message",
                             "role": "user",
-                            "content": _build_user_content_parts(msg, attachment),
+                            "content": _build_user_content_parts(msg, attachment, image_detail=image_detail),
                         },
                     )
                 )
@@ -138,10 +143,12 @@ def convert_history_to_input(
                         attachment,
                         function_call_output_string=function_call_output_string,
                         include_input_status=include_input_status,
+                        image_detail=image_detail,
                     )
                 )
             case message.AssistantMessage():
                 assistant_text_parts: list[responses.ResponseOutputTextParam] = []
+                current_text_phase: message.AssistantPhase | None = None
                 pending_thinking_text: str | None = None
                 pending_signature: str | None = None
                 assistant_phase = msg.phase
@@ -155,9 +162,10 @@ def convert_history_to_input(
                             {"type": "output_text", "text": degraded_text},
                         )
                     )
+                    current_text_phase = assistant_phase
 
                 def flush_text(bound_phase: message.AssistantPhase | None = assistant_phase) -> None:
-                    nonlocal assistant_text_parts
+                    nonlocal assistant_text_parts, current_text_phase
                     if not assistant_text_parts:
                         return
                     assistant_item: dict[str, Any] = {
@@ -165,8 +173,9 @@ def convert_history_to_input(
                         "role": "assistant",
                         "content": assistant_text_parts,
                     }
-                    if bound_phase is not None:
-                        assistant_item["phase"] = bound_phase
+                    effective_phase = current_text_phase if current_text_phase is not None else bound_phase
+                    if effective_phase is not None:
+                        assistant_item["phase"] = effective_phase
                     if include_input_status:
                         assistant_item["status"] = "completed"
                     items.append(
@@ -176,6 +185,7 @@ def convert_history_to_input(
                         )
                     )
                     assistant_text_parts = []
+                    current_text_phase = None
 
                 def emit_reasoning() -> None:
                     nonlocal pending_thinking_text, pending_signature
@@ -206,6 +216,11 @@ def convert_history_to_input(
 
                     emit_reasoning()
                     if isinstance(part, message.TextPart):
+                        part_phase = part.phase if part.phase is not None else assistant_phase
+                        if assistant_text_parts and current_text_phase != part_phase:
+                            flush_text()
+                        if not assistant_text_parts:
+                            current_text_phase = part_phase
                         assistant_text_parts.append(
                             cast(
                                 responses.ResponseOutputTextParam,
