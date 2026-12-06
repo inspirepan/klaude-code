@@ -13,6 +13,7 @@ from klaude_code.protocol.models import SessionIdUIExtra, TodoItem, TodoListUIEx
 from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy
 from klaude_code.tool.core.context import GetInterruptResultFn, ToolContext
 from klaude_code.tool.core.offload import ToolResultWithOutputPath, offload_tool_output
+from klaude_code.tool.file.fs import resolve_existing_read_path
 from klaude_code.workspace import resolve_workspace_path
 
 LONG_RUNNING_TOOL_THRESHOLD_SECONDS = 5 * 60
@@ -32,7 +33,8 @@ class _ReadKey:
         if self.file_path is None:
             return None
         try:
-            info = resolve_workspace_path(self.file_path, work_dir).stat()
+            raw = str(resolve_workspace_path(self.file_path, work_dir))
+            info = Path(resolve_existing_read_path(raw)).stat()
         except (OSError, RuntimeError, ValueError):
             return None
         return info.st_mtime_ns, info.st_ctime_ns, info.st_size

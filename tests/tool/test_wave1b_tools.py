@@ -72,7 +72,8 @@ def test_edit_trailing_ws_unicode_fuzzy_and_miss_hint(tmp_path: Path) -> None:
         )
     )
     assert res.status == "success"
-    assert target.read_text(encoding="utf-8") == "def greet():\n    return \u201chi\u201d\n"
+    # Unchanged context line (`def greet():   `) keeps its original trailing spaces verbatim.
+    assert target.read_text(encoding="utf-8") == "def greet():   \n    return \u201chi\u201d\n"
 
     # Already-applied hint when new_string already exists
     res_dup = asyncio.run(
@@ -182,3 +183,94 @@ def test_image_scale_hint_and_compact_validation_error(tmp_path: Path) -> None:
     formatted = format_validation_error(exc_info.value)
     assert "file_path:" in formatted
     assert "Please fix the arguments and retry." in formatted
+
+
+def test_edit_blocker_empty_fuzzy_match_never_overwrites_file(tmp_path: Path) -> None:
+    target = tmp_path / "keep.py"
+    original = "\nkeep = 1\n"
+    target.write_text(original, encoding="utf-8")
+    ctx = _make_context(tmp_path)
+    track_file_access(ctx.file_tracker, str(target), read_complete=True)
+
+    res = asyncio.run(
+        EditTool.call(
+            EditTool.EditArguments(
+                file_path=str(target),
+                old_string="\t",
+                new_string="X",
+                replace_all=True,
+            ).model_dump_json(),
+            ctx,
+        )
+    )
+    assert res.status == "error"
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_edit_and_apply_patch_ambiguity_and_replace_all(tmp_path: Path) -> None:
+    target = tmp_path / "dashes.txt"
+    target.write_text("a\u2014b\na\u2013b\n", encoding="utf-8")
+    ctx = _make_context(tmp_path)
+    track_file_access(ctx.file_tracker, str(target), read_complete=True)
+
+    # Single edit rejects ambiguous fuzzy candidates instead of silently editing the first.
+    res_single = asyncio.run(
+        EditTool.call(
+            EditTool.EditArguments(
+                file_path=str(target),
+                old_string="a-b",
+                new_string="c-d",
+                replace_all=False,
+            ).model_dump_json(),
+            ctx,
+        )
+    )
+    assert res_single.status == "error"
+    assert "Found 2 matches" in res_single.output_text
+
+    # replace_all replaces both spans.
+    res_all = asyncio.run(
+        EditTool.call(
+            EditTool.EditArguments(
+                file_path=str(target),
+                old_string="a-b",
+                new_string="c-d",
+                replace_all=True,
+            ).model_dump_json(),
+            ctx,
+        )
+    )
+    assert res_all.status == "success"
+    assert target.read_text(encoding="utf-8") == "c-d\nc-d\n"
+
+    # ApplyPatch rejects ambiguous Level 4 Unicode context.
+    with pytest.raises(ap.DiffError, match="Ambiguous context"):
+        ap.find_context_core(["a\u2014b", "a\u2013b"], ["a-b"], 0)
+
+
+def test_head_tail_buffer_utf8_codepoint_safety() -> None:
+    buf = HeadTailBuffer(max_bytes=4)
+    buf.push("中文测试".encode())
+    raw = buf.to_bytes()
+    # Must decode strictly as valid UTF-8 without raising UnicodeDecodeError.
+    decoded = raw.decode("utf-8", errors="strict")
+    assert "bytes omitted" in decoded
+
+
+def test_mutation_lock_registry_cleans_up_and_resolves_ambiguous_read_recovery(tmp_path: Path) -> None:
+    from klaude_code.tool.file import fs as fs_mod
+
+    p = str(tmp_path / "clean.txt")
+
+    async def _use() -> None:
+        async with with_file_mutation_lock(p):
+            assert fs_mod._FILE_MUTATION_LOCKS
+
+    asyncio.run(_use())
+    assert not fs_mod._FILE_MUTATION_LOCKS
+
+    # Two distinct fuzzy candidates must NOT silently pick one.
+    (tmp_path / "shot 10\u202fAM's.png").write_bytes(b"1")
+    (tmp_path / "shot 10 AM\u2019s.png").write_bytes(b"2")
+    req = str(tmp_path / "shot 10 AM's.png")
+    assert resolve_existing_read_path(req) == req

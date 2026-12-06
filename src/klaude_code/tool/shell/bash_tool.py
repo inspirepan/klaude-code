@@ -14,7 +14,7 @@ from klaude_code.protocol.models import BashUIExtra
 from klaude_code.tool.core.abc import ToolABC, load_desc, register
 from klaude_code.tool.core.ansi import strip_ansi
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.offload import ToolResultWithOutputPath, preserve_bash_output
+from klaude_code.tool.core.offload import HeadTailBuffer, ToolResultWithOutputPath, preserve_bash_output
 from klaude_code.tool.shell.command_safety import is_safe_command
 from klaude_code.tool.shell.file_tracking import ShellFileTracker
 from klaude_code.tool.shell.task_manager import ShellTaskManager
@@ -117,13 +117,12 @@ class BashTool(ToolABC):
         task_id: str | None = None
         detached = False
         started = time.monotonic()
-        stdout = ""
-        stderr = ""
+        stdout_buf = HeadTailBuffer(max_bytes=1024 * 1024)
+        stderr_buf = HeadTailBuffer(max_bytes=1024 * 1024)
         offsets = {"stdout": 0, "stderr": 0}
         decoders = {name: codecs.getincrementaldecoder("utf-8")("replace") for name in offsets}
 
         def collect(*, final: bool = False) -> list[str]:
-            nonlocal stdout, stderr
             chunks: list[str] = []
             if task_id is None:
                 return chunks
@@ -131,11 +130,12 @@ class BashTool(ToolABC):
                 data = manager.read_stream(context.session_id, task_id, name, offsets[name])
                 offsets[name] += len(data)
                 text = strip_ansi(decoders[name].decode(data, final=final))
-                if name == "stdout":
-                    stdout += text
-                else:
-                    stderr += text
                 if text:
+                    encoded = text.encode("utf-8")
+                    if name == "stdout":
+                        stdout_buf.push(encoded)
+                    else:
+                        stderr_buf.push(encoded)
                     chunks.append(text)
             return chunks
 
@@ -143,7 +143,9 @@ class BashTool(ToolABC):
             collect()
             return message.ToolResultMessage(
                 status="aborted",
-                output_text=_build_interrupted_output(args.command, time.monotonic() - started, stdout, stderr),
+                output_text=_build_interrupted_output(
+                    args.command, time.monotonic() - started, stdout_buf.to_text(), stderr_buf.to_text()
+                ),
             )
 
         async def background_result() -> message.ToolResultMessage:
@@ -210,6 +212,8 @@ class BashTool(ToolABC):
             for chunk in collect(final=True):
                 if context.emit_tool_output_delta is not None:
                     await context.emit_tool_output_delta(chunk)
+            stdout = stdout_buf.to_text()
+            stderr = stderr_buf.to_text()
             output_path = Path(snapshot.output_path) if context.shell_task_manager is not None else None
             if snapshot.status in {"timed_out", "stopped"} or snapshot.reason is not None:
                 parts = [snapshot.reason or snapshot.status]

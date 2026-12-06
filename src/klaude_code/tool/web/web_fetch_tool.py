@@ -1,5 +1,6 @@
 import asyncio
 import gzip as gzip_module
+import hashlib
 import http.cookiejar
 import json
 import re
@@ -11,6 +12,7 @@ from http.client import HTTPResponse
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote, urljoin, urlparse, urlunparse
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -207,13 +209,15 @@ def _format_json(text: str) -> str:
 
 
 def _extract_url_filename(url: str) -> str:
-    """Extract a safe filename from a URL."""
+    """Extract a safe, collision-resistant filename stem from a full URL (including query string)."""
     parsed = urlparse(url)
     host = parsed.netloc.replace(".", "_").replace(":", "_")
     path = parsed.path.strip("/").replace("/", "_")
     name = f"{host}_{path}" if path else host
     name = re.sub(r"[^a-zA-Z0-9_\-]", "_", name)
-    return name[:URL_FILENAME_MAX_LENGTH]
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
+    prefix_budget = max(8, URL_FILENAME_MAX_LENGTH - len(url_hash) - 10)
+    return f"{name[:prefix_budget]}_{url_hash}_{uuid4().hex[:8]}"
 
 
 def _save_binary_content(url: str, data: bytes, extension: str = ".bin") -> str | None:
@@ -403,7 +407,17 @@ class WebFetchTool(ToolABC):
         cache_key = make_cache_key("fetch", url)
         cached = get_cached(cache_key)
         if cached is not None:
-            return message.ToolResultMessage(status="success", output_text=cached)
+            cached_path: Path | None = None
+            cached_text = cached
+            if cached.startswith("[Full content saved to "):
+                first_nl = cached.find("]\n")
+                if first_nl != -1:
+                    candidate = Path(cached[len("[Full content saved to ") : first_nl])
+                    if candidate.is_file():
+                        cached_path = candidate
+            if cached_path is not None:
+                return ToolResultWithOutputPath(status="success", output_text=cached_text, output_path=cached_path)
+            return message.ToolResultMessage(status="success", output_text=cached_text)
 
         try:
             content_type, data, charset = await asyncio.to_thread(_fetch_url_with_retry, url)
@@ -422,11 +436,11 @@ class WebFetchTool(ToolABC):
                     output_text=f"Failed to save PDF file (url={url})",
                 )
 
-            # Handle text content - save to file and return with path hint
+            # Handle text content - save wrapped content (preserving untrusted-content markers) once
             text = _decode_content(data, charset)
             processed = _process_content(content_type, text)
             wrapped = wrap_web_content(processed, source="Web Fetch", include_warning=True)
-            saved_path = _save_text_content(url, processed)
+            saved_path = _save_text_content(url, wrapped)
             output = f"[Full content saved to {saved_path}]\n\n{wrapped}" if saved_path else wrapped
 
             set_cached(cache_key, output)

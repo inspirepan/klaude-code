@@ -22,6 +22,7 @@ from klaude_code.tool.file.fs import (
     TextFileFormat,
     load_and_verify_tracked_file,
     normalize_newlines,
+    run_shielded_in_thread,
     track_file_access,
     with_file_mutation_lock,
 )
@@ -98,12 +99,14 @@ class WriteTool(ToolABC):
 
         content = normalize_newlines(args.content) if file_format.newline != "\n" else args.content
         try:
-            await asyncio.to_thread(file_format.write, file_path, content)
+            _, cancelled = await run_shielded_in_thread(lambda: file_format.write(file_path, content))
         except (OSError, UnicodeError) as e:  # pragma: no cover
             return message.ToolResultMessage(status="error", output_text=f"<tool_use_error>{e}</tool_use_error>")
 
         normalized_after = normalize_newlines(content)
         track_file_access(file_tracker, file_path, content_sha256=file_format.hash_content(normalized_after))
+        if cancelled:
+            raise asyncio.CancelledError
 
         # For new markdown files, render content as markdown; otherwise build a single structured diff.
         ui_extra: ToolResultUIExtra | None

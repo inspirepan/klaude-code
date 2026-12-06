@@ -20,7 +20,14 @@ from klaude_code.tool.core.abc import ToolABC, format_validation_error, load_des
 from klaude_code.tool.core.context import FileTracker, ToolContext
 from klaude_code.tool.file import apply_patch as apply_patch_module
 from klaude_code.tool.file.diff_builder import build_structured_file_diff, build_unified_diff_text
-from klaude_code.tool.file.fs import TextFileFormat, normalize_newlines, read_editable_text, track_file_access
+from klaude_code.tool.file.fs import (
+    TextFileFormat,
+    normalize_newlines,
+    read_editable_text,
+    run_shielded_in_thread,
+    track_file_access,
+    with_file_mutation_locks,
+)
 from klaude_code.workspace import WorkspaceEscapeError, resolve_workspace_path
 
 # Official Codex Lark grammar constraining OpenAI Responses freeform `apply_patch` calls.
@@ -80,20 +87,40 @@ class ApplyPatchTool(ToolABC):
             return message.ToolResultMessage(status="error", output_text=format_validation_error(exc))
         return await cls.call_with_args(args, context)
 
+    @staticmethod
+    def _extract_patch_target_paths(patch_text: str, work_dir: Path) -> list[str]:
+        """Extract all workspace-resolved paths referenced by patch headers for deterministic locking."""
+        prefixes = ("*** Update File: ", "*** Delete File: ", "*** Add File: ", "*** Move to: ")
+        paths: list[str] = []
+        for raw_line in patch_text.splitlines():
+            for prefix in prefixes:
+                if raw_line.startswith(prefix):
+                    rel = raw_line[len(prefix) :].strip()
+                    if rel:
+                        with contextlib.suppress(WorkspaceEscapeError, ValueError):
+                            paths.append(str(resolve_workspace_path(rel, work_dir, strict=True)))
+                    break
+        return paths
+
     @classmethod
     async def call_with_args(cls, args: ApplyPatchArguments, context: ToolContext) -> message.ToolResultMessage:
-        try:
-            status, output, ui_extra = await asyncio.to_thread(
-                cls._apply_patch_in_thread,
-                args.patch,
-                context.file_tracker,
-                context.file_change_summary,
-                context.work_dir,
-            )
-        except apply_patch_module.DiffError as error:
-            return message.ToolResultMessage(status="error", output_text=str(error))
-        except Exception as error:  # pragma: no cover  # unexpected errors bubbled to tool result
-            return message.ToolResultMessage(status="error", output_text=f"Execution error: {error}")
+        lock_paths = cls._extract_patch_target_paths(args.patch, context.work_dir)
+        async with with_file_mutation_locks(lock_paths):
+            try:
+                (status, output, ui_extra), cancelled = await run_shielded_in_thread(
+                    lambda: cls._apply_patch_in_thread(
+                        args.patch,
+                        context.file_tracker,
+                        context.file_change_summary,
+                        context.work_dir,
+                    )
+                )
+            except apply_patch_module.DiffError as error:
+                return message.ToolResultMessage(status="error", output_text=str(error))
+            except Exception as error:  # pragma: no cover  # unexpected errors bubbled to tool result
+                return message.ToolResultMessage(status="error", output_text=f"Execution error: {error}")
+            if cancelled:
+                raise asyncio.CancelledError
         return message.ToolResultMessage(
             status=status,
             output_text=output,

@@ -204,10 +204,11 @@ class Parser(BaseModel):
             next_chunk_text = "\n".join(next_chunk_context)
             new_index, fuzz = find_context(lines, next_chunk_context, index, eof)
             if new_index == -1:
+                hint = _build_patch_miss_hint(lines, next_chunk_context)
                 if eof:
-                    raise DiffError(f"Invalid EOF Context {index}:\n{next_chunk_text}")
+                    raise DiffError(f"Invalid EOF Context {index}:\n{next_chunk_text}{hint}")
                 else:
-                    raise DiffError(f"Invalid Context {index}:\n{next_chunk_text}")
+                    raise DiffError(f"Invalid Context {index}:\n{next_chunk_text}{hint}")
             self.fuzz += fuzz
             # print(f"Jump ahead: {index} -> {new_index}")
             for ch in chunks:
@@ -270,28 +271,88 @@ def _normalize_patch_line(s: str) -> str:
     return s.strip().translate(_PATCH_UNICODE_MAP)
 
 
+def _build_patch_miss_hint(lines: list[str], context: list[str], *, max_lines: int = 8) -> str:
+    """Return a bounded closest-lines hint when patch context cannot be found."""
+    queries = [line.strip() for line in context if line.strip()][:12]
+    if not queries or not lines:
+        return ""
+    best_score = 0
+    best_idx: int | None = None
+    for idx, raw in enumerate(lines[:4000]):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        score = 0
+        for q in queries:
+            if stripped == q:
+                score = 3
+                break
+            if q in stripped or stripped in q:
+                score = max(score, 2)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+            if score == 3:
+                break
+    if best_idx is None:
+        return ""
+    half = max_lines // 2
+    start = max(0, best_idx - half)
+    end = min(len(lines), start + max_lines)
+    start = max(0, end - max_lines)
+    snippet = "\n".join(f"{n:>6}→{lines[n - 1]}" for n in range(start + 1, end + 1))
+    return f"\nClosest lines in file:\n{snippet}"
+
+
 def find_context_core(lines: list[str], context: list[str], start: int) -> tuple[int, int]:
     if not context:
         # print("context is empty")
         return start, 0
 
+    ctx_len = len(context)
+    end_limit = len(lines) - ctx_len + 1
+    if end_limit <= start:
+        return -1, 0
+
     # Level 1: identical
-    for i in range(start, len(lines)):
-        if lines[i : i + len(context)] == context:
+    for i in range(start, end_limit):
+        if lines[i : i + ctx_len] == context:
             return i, 0
-    # Level 2: ignore trailing whitespace
-    for i in range(start, len(lines)):
-        if [s.rstrip() for s in lines[i : i + len(context)]] == [s.rstrip() for s in context]:
-            return i, 1
+
+    # Level 2: ignore trailing whitespace (reject ambiguous fuzzy matches)
+    rstripped_ctx = [s.rstrip() for s in context]
+    l2_matches = [i for i in range(start, end_limit) if [s.rstrip() for s in lines[i : i + ctx_len]] == rstripped_ctx]
+    if len(l2_matches) == 1:
+        return l2_matches[0], 1
+    if len(l2_matches) > 1:
+        raise DiffError(
+            f"Ambiguous context ({len(l2_matches)} matches at trailing-whitespace level); "
+            f"provide more surrounding lines:\n" + "\n".join(context)
+        )
+
     # Level 3: ignore leading and trailing whitespace
-    for i in range(start, len(lines)):
-        if [s.strip() for s in lines[i : i + len(context)]] == [s.strip() for s in context]:
-            return i, 100
+    stripped_ctx = [s.strip() for s in context]
+    l3_matches = [i for i in range(start, end_limit) if [s.strip() for s in lines[i : i + ctx_len]] == stripped_ctx]
+    if len(l3_matches) == 1:
+        return l3_matches[0], 100
+    if len(l3_matches) > 1:
+        raise DiffError(
+            f"Ambiguous context ({len(l3_matches)} matches at whitespace-trimmed level); "
+            f"provide more surrounding lines:\n" + "\n".join(context)
+        )
+
     # Level 4: normalize Unicode quotes, dashes, and special spaces
     norm_ctx = [_normalize_patch_line(s) for s in context]
-    for i in range(start, len(lines)):
-        if [_normalize_patch_line(s) for s in lines[i : i + len(context)]] == norm_ctx:
-            return i, 200
+    l4_matches = [
+        i for i in range(start, end_limit) if [_normalize_patch_line(s) for s in lines[i : i + ctx_len]] == norm_ctx
+    ]
+    if len(l4_matches) == 1:
+        return l4_matches[0], 200
+    if len(l4_matches) > 1:
+        raise DiffError(
+            f"Ambiguous context ({len(l4_matches)} matches at Unicode-normalized level); "
+            f"provide more surrounding lines:\n" + "\n".join(context)
+        )
     return -1, 0
 
 

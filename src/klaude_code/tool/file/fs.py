@@ -8,11 +8,10 @@ import hashlib
 import os
 import unicodedata
 from codecs import BOM_UTF8, BOM_UTF16_LE
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO
-from weakref import WeakKeyDictionary
 
 from klaude_code.const import (
     BLOCKED_DEVICE_PATHS,
@@ -163,29 +162,124 @@ def track_file_access(
         )
 
 
-_FILE_MUTATION_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+_FILE_MUTATION_LOCKS: dict[tuple[int, str], tuple[asyncio.Lock, int]] = {}
+_DIR_CASE_INSENSITIVE_CACHE: dict[str, bool] = {}
 
 
-def _get_file_mutation_lock(file_path: str) -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    locks = _FILE_MUTATION_LOCKS.setdefault(loop, {})
+def _is_dir_case_insensitive(directory: str) -> bool:
+    cached = _DIR_CASE_INSENSITIVE_CACHE.get(directory)
+    if cached is not None:
+        return cached
+    result = os.name == "nt"
+    if not result:
+        name = os.path.basename(directory)
+        parent = os.path.dirname(directory)
+        swapped = name.swapcase()
+        if swapped and swapped != name:
+            alt = os.path.join(parent, swapped)
+            try:
+                result = os.path.exists(alt) and os.path.samefile(directory, alt)
+            except OSError:
+                result = False
+    if len(_DIR_CASE_INSENSITIVE_CACHE) >= 256:
+        _DIR_CASE_INSENSITIVE_CACHE.clear()
+    _DIR_CASE_INSENSITIVE_CACHE[directory] = result
+    return result
+
+
+def _canonical_lock_key(file_path: str) -> str:
+    """Compute a stable lock key consistent across symlinks, case-insensitive volumes, and pre/post creation."""
     try:
-        key = os.path.realpath(file_path)
+        resolved = os.path.realpath(file_path)
     except OSError:
-        key = str(Path(file_path))
-    lock = locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        locks[key] = lock
-    return lock
+        resolved = str(Path(file_path))
+
+    # Walk up to nearest existing directory to probe volume case-sensitivity once.
+    probe = resolved if os.path.isdir(resolved) else os.path.dirname(resolved)
+    while probe and probe != os.path.dirname(probe) and not os.path.isdir(probe):
+        probe = os.path.dirname(probe)
+    if probe and os.path.isdir(probe) and _is_dir_case_insensitive(probe):
+        return resolved.casefold()
+    return os.path.normcase(resolved)
 
 
 @contextlib.asynccontextmanager
 async def with_file_mutation_lock(file_path: str) -> AsyncIterator[None]:
     """Serialize mutations targeting the same physical file while allowing cross-file parallelism."""
-    lock = _get_file_mutation_lock(file_path)
-    async with lock:
+    loop_id = id(asyncio.get_running_loop())
+    map_key = (loop_id, _canonical_lock_key(file_path))
+    entry = _FILE_MUTATION_LOCKS.get(map_key)
+    if entry is None:
+        lock = asyncio.Lock()
+        _FILE_MUTATION_LOCKS[map_key] = (lock, 1)
+    else:
+        lock, refcount = entry
+        _FILE_MUTATION_LOCKS[map_key] = (lock, refcount + 1)
+
+    try:
+        async with lock:
+            yield
+    finally:
+        current = _FILE_MUTATION_LOCKS.get(map_key)
+        if current is not None:
+            cur_lock, cur_count = current
+            if cur_count <= 1:
+                _FILE_MUTATION_LOCKS.pop(map_key, None)
+            else:
+                _FILE_MUTATION_LOCKS[map_key] = (cur_lock, cur_count - 1)
+
+
+@contextlib.asynccontextmanager
+async def with_file_mutation_locks(file_paths: Sequence[str]) -> AsyncIterator[None]:
+    """Acquire file mutation locks for multiple paths in deterministic sorted order."""
+    loop_id = id(asyncio.get_running_loop())
+    unique_keys = sorted({_canonical_lock_key(p) for p in file_paths})
+    acquired: list[tuple[tuple[int, str], asyncio.Lock]] = []
+    try:
+        for key in unique_keys:
+            map_key = (loop_id, key)
+            entry = _FILE_MUTATION_LOCKS.get(map_key)
+            if entry is None:
+                lock = asyncio.Lock()
+                _FILE_MUTATION_LOCKS[map_key] = (lock, 1)
+            else:
+                lock, refcount = entry
+                _FILE_MUTATION_LOCKS[map_key] = (lock, refcount + 1)
+            try:
+                await lock.acquire()
+            except BaseException:
+                cur = _FILE_MUTATION_LOCKS.get(map_key)
+                if cur is not None:
+                    c_lock, c_count = cur
+                    if c_count <= 1:
+                        _FILE_MUTATION_LOCKS.pop(map_key, None)
+                    else:
+                        _FILE_MUTATION_LOCKS[map_key] = (c_lock, c_count - 1)
+                raise
+            acquired.append((map_key, lock))
         yield
+    finally:
+        for map_key, lock in reversed(acquired):
+            lock.release()
+            cur = _FILE_MUTATION_LOCKS.get(map_key)
+            if cur is not None:
+                c_lock, c_count = cur
+                if c_count <= 1:
+                    _FILE_MUTATION_LOCKS.pop(map_key, None)
+                else:
+                    _FILE_MUTATION_LOCKS[map_key] = (c_lock, c_count - 1)
+
+
+async def run_shielded_in_thread[T](fn: Callable[[], T]) -> tuple[T, bool]:
+    """Run a disk write in a worker thread, finishing it cleanly before propagating cancellation."""
+    task = asyncio.create_task(asyncio.to_thread(fn))
+    cancelled = False
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled = True
+        result = await task
+    return result, cancelled
 
 
 _UNICODE_PUNCT_MAP = str.maketrans(
@@ -228,7 +322,11 @@ def normalize_unicode_punctuation(text: str) -> str:
 
 
 def resolve_existing_read_path(file_path: str) -> str:
-    """Recover common macOS/Unicode path variants when the exact path does not exist."""
+    """Recover common macOS/Unicode path variants when the exact path does not exist.
+
+    Only recovers when the variants resolve to a single unambiguous physical target,
+    and returns the realpath of the recovered target so symlink checks remain sound.
+    """
     if os.path.exists(file_path):
         return file_path
 
@@ -252,9 +350,23 @@ def resolve_existing_read_path(file_path: str) -> str:
             if variant != candidate and variant not in candidates:
                 candidates.append(variant)
 
+    unique_targets: dict[tuple[int, int] | str, str] = {}
     for candidate in candidates:
-        if os.path.exists(candidate):
-            return candidate
+        if not os.path.exists(candidate):
+            continue
+        try:
+            st = os.stat(candidate)
+            identity: tuple[int, int] | str = (st.st_dev, st.st_ino)
+        except OSError:
+            identity = os.path.realpath(candidate)
+        if identity not in unique_targets:
+            try:
+                unique_targets[identity] = os.path.realpath(candidate)
+            except OSError:
+                unique_targets[identity] = candidate
+
+    if len(unique_targets) == 1:
+        return next(iter(unique_targets.values()))
     return file_path
 
 

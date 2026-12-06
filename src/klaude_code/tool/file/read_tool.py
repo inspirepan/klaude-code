@@ -218,8 +218,9 @@ class ReadTool(ToolABC):
                 output_text="<tool_use_error>Illegal operation on a directory: read</tool_use_error>",
             )
 
-        # Block dangerous device paths that would hang the process
-        if is_blocked_device_path(file_path):
+        # Block dangerous device paths that would hang the process (re-check resolved target after recovery)
+        resolved_real = os.path.realpath(file_path)
+        if is_blocked_device_path(file_path) or is_blocked_device_path(resolved_real):
             return message.ToolResultMessage(
                 status="error",
                 output_text=f"<tool_use_error>Cannot read '{file_path}': this device file would block or produce infinite output.</tool_use_error>",

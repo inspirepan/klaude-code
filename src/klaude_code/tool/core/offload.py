@@ -124,23 +124,61 @@ class HeadTailBuffer:
                 self._tail_bytes -= excess
                 self._omitted_bytes += excess
 
+    @staticmethod
+    def _trim_incomplete_utf8_tail(data: bytes) -> tuple[bytes, int]:
+        """Trim trailing bytes of an incomplete UTF-8 sequence so head ends on a codepoint boundary."""
+        if not data:
+            return data, 0
+        # Inspect at most the last 3 bytes for an incomplete leading byte.
+        n = len(data)
+        start = max(0, n - 4)
+        for idx in range(n - 1, start - 1, -1):
+            b = data[idx]
+            if b < 0x80:
+                return data, 0
+            if (b & 0xC0) != 0x80:
+                # Found leading byte; determine expected sequence length.
+                expected = 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4 if (b & 0xF8) == 0xF0 else 1
+                actual = n - idx
+                if actual < expected:
+                    return data[:idx], actual
+                return data, 0
+        return data, 0
+
+    @staticmethod
+    def _trim_incomplete_utf8_head(data: bytes) -> tuple[bytes, int]:
+        """Trim leading UTF-8 continuation bytes so tail begins on a codepoint boundary."""
+        trimmed = 0
+        while trimmed < len(data) and (data[trimmed] & 0xC0) == 0x80:
+            trimmed += 1
+        return data[trimmed:], trimmed
+
     def to_bytes(self) -> bytes:
         tail_bytes = b"".join(self._tail)
         if self._omitted_bytes <= 0:
             return bytes(self._head) + tail_bytes
-        marker = f"\n... {self._omitted_bytes} bytes omitted ...\n".encode("ascii")
-        return bytes(self._head) + marker + tail_bytes
+        head_bytes, head_trim = self._trim_incomplete_utf8_tail(bytes(self._head))
+        tail_bytes, tail_trim = self._trim_incomplete_utf8_head(tail_bytes)
+        total_omitted = self._omitted_bytes + head_trim + tail_trim
+        marker = f"\n... {total_omitted} bytes omitted ...\n".encode("ascii")
+        return head_bytes + marker + tail_bytes
+
+    def to_text(self) -> str:
+        return self.to_bytes().decode("utf-8", errors="replace")
 
 
 def prune_stale_offload_files(directory: Path, *, max_age_s: float = _OFFLOAD_RETENTION_SECONDS) -> int:
-    """Best-effort removal of expired temporary offload logs based on mtime."""
+    """Best-effort removal of expired klaude offload and webfetch artifacts based on mtime."""
     removed = 0
     try:
         if not directory.is_dir():
             return 0
         cutoff = time.time() - max_age_s
         for entry in directory.iterdir():
-            if not entry.name.startswith("klaude-") or entry.suffix != ".log":
+            name = entry.name
+            is_offload_log = name.startswith("klaude-") and entry.suffix == ".log"
+            is_webfetch_file = name.startswith("klaude-webfetch-") and entry.suffix in {".txt", ".pdf", ".bin"}
+            if not (is_offload_log or is_webfetch_file):
                 continue
             try:
                 if entry.is_file() and entry.stat().st_mtime < cutoff:
