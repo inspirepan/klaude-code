@@ -142,6 +142,7 @@ Use the following Markdown structure. If there are no findings, omit the Finding
 
 <output_contract>
 - Every finding must cite a file and line range that overlaps with the diff.
+- When flagging a repository convention or architectural rule violation, cite the governing `AGENTS.md` / `CLAUDE.md` file path and line range as rule attribution.
 - Keep line ranges short (prefer under 10 lines).
 - `Recommendation` should be a concise fix suggestion, not a full patch.
 - Do not add prose before or after the structured output. Start with `## Findings` or state that the patch is correct.

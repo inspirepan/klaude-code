@@ -95,6 +95,7 @@ class Skill:
     license: str | None = None
     allowed_tools: list[str] | None = None
     metadata: dict[str, str] | None = None
+    disable_model_invocation: bool = False
 
     @property
     def short_description(self) -> str:
@@ -126,6 +127,28 @@ def _file_stamp(stat: os.stat_result | None) -> _FileStamp | None:
     return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size) if stat is not None else None
 
 
+_UNQUOTED_COLON_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+:\s+)(.+)$")
+
+
+def _repair_yaml_unquoted_colons(raw_yaml: str) -> str:
+    """Quote plain scalar frontmatter values containing ': ' so dirty YAML parses cleanly."""
+    repaired: list[str] = []
+    for line in raw_yaml.splitlines():
+        match = _UNQUOTED_COLON_LINE_RE.match(line)
+        if match:
+            prefix, value = match.group(1), match.group(2).strip()
+            if (
+                ": " in value
+                and not value.startswith(('"', "'", "[", "{", "|", ">"))
+                and value.lower() not in {"true", "false", "null"}
+            ):
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+                repaired.append(f'{prefix}"{escaped}"')
+                continue
+        repaired.append(line)
+    return "\n".join(repaired)
+
+
 @lru_cache(maxsize=4096)
 def _read_frontmatter(path: Path, dev: int, ino: int, ctime_ns: int, mtime_ns: int, size: int) -> dict[str, object]:
     del dev, ino, ctime_ns, mtime_ns, size
@@ -133,7 +156,11 @@ def _read_frontmatter(path: Path, dev: int, ino: int, ctime_ns: int, mtime_ns: i
     if content.startswith("---"):
         parts = content.split("---", 2)
         if len(parts) >= 3:
-            loaded: object = yaml.load(parts[1], Loader=SAFE_YAML_LOADER)
+            raw_yaml = parts[1]
+            try:
+                loaded: object = yaml.load(raw_yaml, Loader=SAFE_YAML_LOADER)
+            except yaml.YAMLError:
+                loaded = yaml.load(_repair_yaml_unquoted_colons(raw_yaml), Loader=SAFE_YAML_LOADER)
             if isinstance(loaded, dict):
                 return dict(loaded)  # type: ignore[arg-type]
     return {}
@@ -273,6 +300,11 @@ class SkillLoader:
             if isinstance(metadata_val, dict):
                 metadata = {str(k): str(v) for k, v in metadata_val.items()}  # type: ignore[misc]
 
+            disable_raw = frontmatter.get("disable-model-invocation")
+            disable_model_invocation = disable_raw is True or (
+                isinstance(disable_raw, str) and disable_raw.strip().lower() in {"true", "yes", "1"}
+            )
+
             skill = Skill(
                 name=name,
                 description=description,
@@ -282,6 +314,7 @@ class SkillLoader:
                 metadata=metadata,
                 skill_path=resolved,
                 base_dir=skill_path.parent.resolve(),
+                disable_model_invocation=disable_model_invocation,
             )
 
             return skill
@@ -399,26 +432,57 @@ class SkillLoader:
         """Get list of all loaded skill names"""
         return list(self.loaded_skills.keys())
 
-    def get_skills_xml(self) -> str:
+    def get_skills_xml(self, *, context_limit: int | None = None) -> str:
         """Generate skill metadata in XML-like format for system prompt.
 
-        One line per skill. ``base_dir`` is normally the directory holding SKILL.md, so it is
-        emitted only when it differs (SKILL.md reached through a symlink) -- this listing is
-        always in context, and one attribute per skill adds up across dozens of them.
-
-        Returns:
-            XML-like string with all skill metadata entries.
+        Excludes skills marked ``disable-model-invocation: true`` and applies a
+        2% context-window budget (capped at 40k chars / ~10k tokens) with
+        graceful description degradation so large skill catalogs cannot bloat
+        the prompt.
         """
-        xml_parts: list[str] = []
+        max_desc_chars = 1024
+        if context_limit is not None and context_limit > 0:
+            char_budget = min(40_000, max(4_000, int(context_limit * 0.02 * 4)))
+        else:
+            char_budget = 32_000
+
         location_order = {"project": 0, "user": 1}
-        for skill in sorted(self.loaded_skills.values(), key=lambda s: location_order.get(s.location, 3)):
-            name = escape(skill.name)
-            description = escape(skill.description.replace("\n", " ").strip())
-            path = escape(str(skill.skill_path))
-            base_dir_attr = (
-                f' base_dir="{escape(str(skill.base_dir))}"' if skill.base_dir != skill.skill_path.parent else ""
-            )
-            xml_parts.append(f'  <skill name="{name}" path="{path}"{base_dir_attr}>{description}</skill>')
+        visible_skills = [
+            skill
+            for skill in sorted(self.loaded_skills.values(), key=lambda s: location_order.get(s.location, 3))
+            if not skill.disable_model_invocation
+        ]
+
+        def _render_entries(*, include_description: bool) -> list[str]:
+            entries: list[str] = []
+            for skill in visible_skills:
+                name = escape(skill.name)
+                desc_raw = skill.description.replace("\n", " ").strip()
+                if len(desc_raw) > max_desc_chars:
+                    desc_raw = desc_raw[: max_desc_chars - 1].rstrip() + "…"
+                description = escape(desc_raw) if include_description else ""
+                path = escape(str(skill.skill_path))
+                base_dir_attr = (
+                    f' base_dir="{escape(str(skill.base_dir))}"' if skill.base_dir != skill.skill_path.parent else ""
+                )
+                entries.append(f'  <skill name="{name}" path="{path}"{base_dir_attr}>{description}</skill>')
+            return entries
+
+        xml_parts = _render_entries(include_description=True)
+        if sum(len(part) + 1 for part in xml_parts) > char_budget:
+            xml_parts = _render_entries(include_description=False)
+        if sum(len(part) + 1 for part in xml_parts) > char_budget:
+            kept: list[str] = []
+            used = 0
+            for part in xml_parts:
+                if kept and used + len(part) + 1 > char_budget:
+                    break
+                kept.append(part)
+                used += len(part) + 1
+            omitted = len(xml_parts) - len(kept)
+            if omitted > 0:
+                kept.append(f"  <!-- {omitted} additional skills omitted due to context budget -->")
+            xml_parts = kept
         return "\n".join(xml_parts)
 
 

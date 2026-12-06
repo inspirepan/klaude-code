@@ -218,12 +218,42 @@ def _get_loaded_skill_paths_by_name(session: Session, *, dynamic_only: bool) -> 
     return result
 
 
+_MAX_COMPANION_FILES = 10
+
+
+def _sample_companion_files(skill: Skill, *, limit: int = _MAX_COMPANION_FILES) -> list[str]:
+    """List up to ``limit`` non-hidden companion files inside a skill's base directory."""
+    files: list[str] = []
+    try:
+        for path in sorted(skill.base_dir.rglob("*")):
+            if not path.is_file() or path.resolve() == skill.skill_path:
+                continue
+            try:
+                rel = path.relative_to(skill.base_dir)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            files.append(str(rel))
+            if len(files) >= limit:
+                break
+    except OSError:
+        return []
+    return files
+
+
 def _format_skill_block_str(skill: Skill, skill_content: str, *, explicit: bool) -> str:
+    rendered = _render_skill_inline_content(skill_content, skill)
+    if explicit:
+        companions = _sample_companion_files(skill)
+        if companions:
+            listing = "\n".join(f"- {item}" for item in companions)
+            rendered = f"{rendered.rstrip()}\n\n<companion-files>\n{listing}\n</companion-files>"
     return _fmt_skill_block(
         skill_name=skill.name,
         skill_path=skill.skill_path,
         base_dir=skill.base_dir,
-        skill_content=_render_skill_inline_content(skill_content, skill),
+        skill_content=rendered,
         explicit=explicit,
     )
 

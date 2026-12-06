@@ -240,6 +240,19 @@ def _build_env_info(model_name: str, work_dir: Path, *, baseline_date: str | Non
     return "\n".join(env_lines)
 
 
+def _load_optional_append_system(work_dir: Path) -> str:
+    """Load optional user/project APPEND_SYSTEM.md addendum (project overrides user)."""
+    for candidate in (work_dir / ".klaude" / "APPEND_SYSTEM.md", Path.home() / ".klaude" / "APPEND_SYSTEM.md"):
+        try:
+            if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8").strip()
+                if text:
+                    return "\n\n" + text
+        except OSError:
+            continue
+    return ""
+
+
 def load_system_prompt(
     model_name: str,
     sub_agent_type: tools.SubAgentType | None = None,
@@ -262,6 +275,7 @@ def load_system_prompt(
     git_hygiene_prompt = "\n\n" + load_prompt_by_path("prompts/system/git-workspace-hygiene-prompt.md")
     conventions_prompt = "\n\n" + load_prompt_by_path("prompts/system/following-conventions-prompt.md")
     visual_prompt = "\n\n" + load_prompt_by_path("prompts/system/visual-explanation-prompt.md")
+    append_prompt = _load_optional_append_system(work_dir)
     dynamic_prompt = _build_env_info(model_name, work_dir, baseline_date=baseline_date)
 
     return (
@@ -269,6 +283,7 @@ def load_system_prompt(
         + git_hygiene_prompt
         + conventions_prompt
         + visual_prompt
+        + append_prompt
         + ("\n\n" + SUB_AGENT_RESULT_PROMPT if sub_agent_type is not None else "")
         + f"\n\n{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}"
         + dynamic_prompt

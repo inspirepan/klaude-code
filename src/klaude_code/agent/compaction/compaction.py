@@ -45,6 +45,15 @@ _MAX_TOOL_CALL_CHARS = 2000
 _DEFAULT_IMAGE_TOKENS = 1200
 _DEFAULT_SUMMARIZER_CONTEXT_LIMIT = 32_768
 _HIGH_REASONING_EFFORTS = {"high", "xhigh", "max"}
+_OVERFLOW_SHRINK_STEPS: tuple[float, ...] = (0.85, 0.70, 0.50, 0.35)
+_PRECOMPACT_TRIGGER_RATIO = 0.85
+_PRESERVED_USER_MESSAGES_MAX_TOKENS = 4_000
+_TEMPLATE_HEADING_RE = re.compile(r"(?m)^##\s+\S")
+_MISSING_TEMPLATE_NUDGE = (
+    "Reformat your summary using clear Markdown `## ` section headings "
+    "(e.g. `## Goal`, `## Constraints & Preferences`, `## Progress`, `## Next Steps`). "
+    "Preserve all concrete facts, file paths, and decisions."
+)
 _IMAGE_DATA_URL_RE = re.compile(r"data:image/[^\s,\"'<>]*;base64,[a-z0-9+/=_%-]*", re.IGNORECASE)
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 _CONSTRAINTS_SECTION_RE = re.compile(r"(?ms)^(## Constraints & Preferences\s*\n)(.*?)(?=^## |\Z)")
@@ -331,6 +340,13 @@ async def run_compaction(
 
     summary = sanitize_summary_instruction_leaks(summary)
 
+    preserved_user_block = _format_preserved_user_messages(
+        [*messages_to_summarize, *task_prefix_messages],
+        max_tokens=_PRESERVED_USER_MESSAGES_MAX_TOKENS,
+    )
+    if preserved_user_block:
+        summary = f"{summary.rstrip()}\n\n{preserved_user_block}"
+
     file_ops = collect_file_operations(
         session=session,
         summarized_messages=messages_to_summarize,
@@ -476,6 +492,139 @@ def _call_args_probably_modify_file(args: dict[str, object]) -> bool:
     # Batch edits.
     edits = args.get("edits")
     return isinstance(edits, list)
+
+
+def _extract_preserved_user_messages(
+    messages: Sequence[message.Message],
+    *,
+    max_tokens: int = _PRESERVED_USER_MESSAGES_MAX_TOKENS,
+) -> list[str]:
+    """Keep recent real operator messages verbatim (reverse chronological) within token budget."""
+    kept: list[str] = []
+    used = 0
+    for msg in reversed(messages):
+        if not isinstance(msg, message.UserMessage) or msg.source not in {None, "user"}:
+            continue
+        text = _strip_system_reminders(_join_text_parts(msg.parts)).strip()
+        if not text:
+            continue
+        tokens = estimate_text_tokens(text) + 4
+        if kept and used + tokens > max_tokens:
+            break
+        if tokens > max_tokens:
+            text = _trim_summary_text(text, max_tokens - 4)
+            if not text:
+                continue
+            tokens = estimate_text_tokens(text) + 4
+        kept.append(text)
+        used += tokens
+    kept.reverse()
+    return kept
+
+
+def _format_preserved_user_messages(
+    messages: Sequence[message.Message],
+    *,
+    max_tokens: int = _PRESERVED_USER_MESSAGES_MAX_TOKENS,
+) -> str:
+    kept = _extract_preserved_user_messages(messages, max_tokens=max_tokens)
+    if not kept:
+        return ""
+    body = "\n\n".join(f"- {item}" for item in kept)
+    return f"<user-messages>\n{body}\n</user-messages>"
+
+
+def should_precompact_threshold(
+    *,
+    current_tokens: int,
+    context_limit: int | None,
+    max_tokens: int | None = None,
+) -> bool:
+    """Return True when context is in the 85%-100% warm-cache pre-compaction window."""
+    if context_limit is None or context_limit <= 0 or current_tokens <= 0:
+        return False
+    effective_window = context_limit - (max_tokens or DEFAULT_MAX_TOKENS)
+    if effective_window <= 0:
+        effective_window = context_limit
+    reserve = autocompact_reserve_tokens(context_limit=context_limit, max_tokens=max_tokens)
+    threshold = effective_window - reserve
+    if threshold <= 0:
+        return False
+    return int(threshold * _PRECOMPACT_TRIGGER_RATIO) <= current_tokens < threshold
+
+
+class SpeculativeCompactionSlot:
+    """Runs one background pre-compaction while KV cache is still warm and adopts it on threshold."""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[CompactionResult] | None = None
+        self._cancel: asyncio.Event | None = None
+        self._model_name: str | None = None
+        self._started_history_len: int = 0
+        self._prefix_tail_id: int | None = None
+
+    def cancel(self) -> None:
+        if self._cancel is not None:
+            self._cancel.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        self._cancel = None
+        self._model_name = None
+        self._started_history_len = 0
+        self._prefix_tail_id = None
+
+    def maybe_start(
+        self,
+        *,
+        session: Session,
+        llm_client: LLMClientABC,
+        main_profile: AgentProfile,
+        hygiene_state: ContextHygieneState | None = None,
+    ) -> bool:
+        if self._task is not None:
+            return False
+        if not session.conversation_history:
+            return False
+        cancel = asyncio.Event()
+        self._cancel = cancel
+        self._model_name = main_profile.llm_client.model_name
+        self._started_history_len = len(session.conversation_history)
+        self._prefix_tail_id = id(session.conversation_history[-1])
+
+        async def _worker() -> CompactionResult:
+            return await run_compaction(
+                session=session,
+                reason=CompactionReason.THRESHOLD,
+                focus=None,
+                llm_client=llm_client,
+                cancel=cancel,
+                main_profile=main_profile,
+                hygiene_state=hygiene_state,
+            )
+
+        self._task = asyncio.create_task(_worker())
+        return True
+
+    def take_if_ready(self, *, session: Session, model_name: str) -> CompactionResult | None:
+        task = self._task
+        if task is None or not task.done():
+            return None
+        expected_model = self._model_name
+        started_len = self._started_history_len
+        prefix_tail_id = self._prefix_tail_id
+        self.cancel()
+        if task.cancelled() or task.exception() is not None:
+            return None
+        if expected_model != model_name:
+            return None
+        history = session.conversation_history
+        if len(history) < started_len or started_len <= 0 or id(history[started_len - 1]) != prefix_tail_id:
+            return None
+        result = task.result()
+        if result.first_kept_index >= len(history):
+            return None
+        return result
 
 
 def collect_file_operations(
@@ -859,17 +1008,41 @@ async def _call_summarizer(
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
     actual_model = llm_client.get_llm_config()
-    prompt = _fit_summary_prompt(messages, instructions, previous_summary, actual_model.context_limit, max_tokens)
-    call_param = llm_param.LLMCallParameter(
-        input=[message.UserMessage(parts=message.text_parts_from_str(prompt))],
-        system=SUMMARIZATION_SYSTEM_PROMPT,
-        session_id=session_id,
-        max_tokens=max_tokens,
-        effort="low" if actual_model.effort in _HIGH_REASONING_EFFORTS else actual_model.effort,
-        thinking=_standalone_thinking(actual_model, max_tokens),
-    )
-    text, _ = await _request_summary(call_param, llm_client, cancel, request_log, label=label)
-    return text
+    scale_factors: tuple[float, ...] = (1.0, *_OVERFLOW_SHRINK_STEPS)
+    last_exc: Exception | None = None
+    for scale in scale_factors:
+        prompt = _fit_summary_prompt(
+            messages,
+            instructions,
+            previous_summary,
+            actual_model.context_limit,
+            max_tokens,
+            budget_scale=scale,
+        )
+        call_param = llm_param.LLMCallParameter(
+            input=[message.UserMessage(parts=message.text_parts_from_str(prompt))],
+            system=SUMMARIZATION_SYSTEM_PROMPT,
+            session_id=session_id,
+            max_tokens=max_tokens,
+            effort="low" if actual_model.effort in _HIGH_REASONING_EFFORTS else actual_model.effort,
+            thinking=_standalone_thinking(actual_model, max_tokens),
+        )
+        try:
+            text, _ = await _request_summary(
+                call_param,
+                llm_client,
+                cancel,
+                request_log,
+                label=label,
+                allow_template_nudge=(label == "summary"),
+            )
+            return text
+        except Exception as exc:
+            if not is_context_overflow(str(exc)):
+                raise
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def _compaction_max_tokens(target: int, model: llm_param.LLMConfigParameter) -> int:
@@ -914,6 +1087,7 @@ async def _request_summary(
     request_log: LLMRequestLog | None,
     *,
     label: str,
+    allow_template_nudge: bool = False,
 ) -> tuple[str, Usage | None]:
     def validate(final_message: message.AssistantMessage | None, text: str) -> None:
         stop_reason = final_message.stop_reason if final_message is not None else None
@@ -924,16 +1098,43 @@ async def _request_summary(
         if not text:
             raise ValueError("Summarizer returned empty output")
 
+    log = request_log if request_log is not None else LLMRequestLog()
     output = await request_auxiliary_text(
         call_param,
         llm_client,
-        request_log if request_log is not None else LLMRequestLog(),
+        log,
         kind="compaction",
         label=label,
         validate=validate,
         cancel=cancel,
     )
-    return output.text, output.usage
+    text = output.text
+    usage = output.usage
+    if allow_template_nudge and len(text.strip()) >= 200 and not _TEMPLATE_HEADING_RE.search(text):
+        nudge_param = call_param.model_copy(
+            update={
+                "input": [
+                    *call_param.input,
+                    message.AssistantMessage(parts=[message.TextPart(text=text)]),
+                    message.UserMessage(parts=[message.TextPart(text=_MISSING_TEMPLATE_NUDGE)]),
+                ]
+            }
+        )
+        try:
+            nudged = await request_auxiliary_text(
+                nudge_param,
+                llm_client,
+                log,
+                kind="compaction",
+                label=f"{label}_nudge",
+                validate=validate,
+                cancel=cancel,
+            )
+            if _TEMPLATE_HEADING_RE.search(nudged.text):
+                return nudged.text, nudged.usage or usage
+        except Exception:
+            pass
+    return text, usage
 
 
 @dataclass
@@ -967,6 +1168,8 @@ def _fit_summary_prompt(
     previous_summary: str | None,
     context_limit: int | None,
     max_tokens: int,
+    *,
+    budget_scale: float = 1.0,
 ) -> str:
     limit = context_limit or _DEFAULT_SUMMARIZER_CONTEXT_LIMIT
     safety_margin = min(2048, max(128, limit // 20))
@@ -982,6 +1185,8 @@ def _fit_summary_prompt(
     )
     if budget < 0:
         raise ValueError("Compaction model context window cannot fit the summary instructions")
+    if budget_scale < 1.0:
+        budget = max(256, int(budget * budget_scale))
 
     blocks: list[_TranscriptBlock] = []
     calls: dict[str, message.ToolCallPart] = {}

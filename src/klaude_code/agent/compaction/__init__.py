@@ -3,6 +3,7 @@ from .compaction import (
     CompactionReason,
     CompactionResult,
     CompactionRunOutcome,
+    SpeculativeCompactionSlot,
     autocompact_reserve_tokens,
     execute_compaction_with_fallback,
     fixed_thinking_budget,
@@ -10,6 +11,7 @@ from .compaction import (
     is_context_overflow,
     run_compaction,
     should_compact_threshold,
+    should_precompact_threshold,
 )
 
 __all__ = [
@@ -17,6 +19,7 @@ __all__ = [
     "CompactionReason",
     "CompactionResult",
     "CompactionRunOutcome",
+    "SpeculativeCompactionSlot",
     "autocompact_reserve_tokens",
     "execute_compaction_with_fallback",
     "fixed_thinking_budget",
@@ -24,4 +27,5 @@ __all__ = [
     "is_context_overflow",
     "run_compaction",
     "should_compact_threshold",
+    "should_precompact_threshold",
 ]

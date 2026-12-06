@@ -97,15 +97,19 @@ TASK_RESULT_SUMMARY_MAX_CHARS = 600
 
 
 class TaskRequest(BaseModel):
-    action: Literal["list", "output", "wait", "stop"]
+    action: Literal["list", "output", "wait", "stop", "send"]
     task_id: str | None = None
+    message: str | None = Field(
+        default=None,
+        description="For action=send on an Agent task: steer a running agent or send a follow-up task to a completed one.",
+    )
     view: Literal["status", "result"] = Field(default="result", description="For output or wait, status omits output.")
     status: TaskStatus | None = Field(default=None, description="Filter list by task status.")
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=16384, gt=0, le=1048576, description="Output bytes, or maximum number of list entries.")
     wait_ms: int = Field(default=10000, ge=0, le=300000)
 
-    @field_validator("task_id", "status", mode="before")
+    @field_validator("task_id", "status", "message", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():

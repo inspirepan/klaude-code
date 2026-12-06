@@ -60,6 +60,7 @@ from klaude_code.skill.loader import (
     get_skill_names_by_location,
     get_skill_warnings_by_location,
 )
+from klaude_code.skill.prompt_templates import expand_prompt_template
 from klaude_code.tool.core.context import PeerControlPort
 from klaude_code.tool.shell.task_manager import ShellTaskManager
 from klaude_code.update import get_startup_update_summary
@@ -947,9 +948,13 @@ class AgentOperationHandler:
             for item in agent.session.conversation_history
         )
         frozen_input = operation.input
+        if frozen_input.source in (None, "user") and frozen_input.text:
+            expanded = expand_prompt_template(frozen_input.text, work_dir=agent.session.work_dir)
+            if expanded != frozen_input.text:
+                frozen_input = frozen_input.model_copy(update={"text": expanded})
         if not user_message_exists and not operation.queued_input:
             frozen_input = await freeze_user_input_for_history(
-                operation.input,
+                frozen_input,
                 images_dir=Session.paths(agent.session.work_dir).images_dir(agent.session.id),
             )
             agent.session.append_history(

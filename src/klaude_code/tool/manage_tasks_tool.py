@@ -19,7 +19,9 @@ class ManageTasksTool(ToolABC):
             name=tools.MANAGE_TASKS,
             type="function",
             description=(
-                "List, read, wait for, or stop this session's owned background Agent and Bash tasks. "
+                "List, read, wait for, send follow-up/steering messages to, or stop this session's owned background Agent and Bash tasks. "
+                "Use action=send with task_id and message to steer a running Agent or send a follow-up task to a finished Agent "
+                "(reusing its loaded context and cache instead of spawning a fresh sub-agent). "
                 "Filter list with status and limit. Use output with view=status for a single task's status "
                 "without reading its result. Running Agent snapshots include current activity. "
                 "Use wait when a required result has not arrived, not list polling. "

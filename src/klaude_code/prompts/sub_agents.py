@@ -44,7 +44,8 @@ SUB_AGENT_RESULT_PROMPT = (
     "Put your final findings and completion summary in your final assistant response; "
     "it is automatically returned to the parent agent as your task result. "
     "Do not send that final report through MessagePeer or replace it with a note that you messaged the parent. "
-    "Use MessagePeer only for necessary coordination while the task is in progress."
+    "Use MessagePeer only for necessary coordination while the task is in progress. "
+    "When editing in a shared workspace, respect your assigned file scope and never revert unrelated changes made by the user or sibling agents."
 )
 
 # ---------------------------------------------------------------------------

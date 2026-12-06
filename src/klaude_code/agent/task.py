@@ -17,12 +17,15 @@ from klaude_code.agent.cache_break_detection import CacheBreakReport, CacheTrack
 from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.compaction import (
     CompactionReason,
+    CompactionResult,
     CompactionRunOutcome,
+    SpeculativeCompactionSlot,
     execute_compaction_with_fallback,
     fixed_thinking_budget,
     is_context_overflow,
     run_compaction,
     should_compact_threshold,
+    should_precompact_threshold,
 )
 from klaude_code.agent.connectivity import is_connectivity_error
 from klaude_code.agent.context_hygiene import (
@@ -310,6 +313,7 @@ class TaskExecutor:
         self._attachment_user_messages: list[message.UserMessage] = []
         self._admitted_attachment_inputs: list[message.UserMessage] = []
         self._refresh_attachment_inputs = False
+        self._speculative_compaction = SpeculativeCompactionSlot()
 
     def _start_cache_warming(self, client: LLMClientABC, param: llm_param.LLMCallParameter) -> None:
         ctx = self._context
@@ -579,6 +583,24 @@ class TaskExecutor:
                 metadata_accumulator.cache.notify_compaction()
             return fallback_result
 
+        precomputed = (
+            self._speculative_compaction.take_if_ready(
+                session=ctx.session,
+                model_name=outcome.profile.llm_client.model_name,
+            )
+            if reason == CompactionReason.THRESHOLD
+            else None
+        )
+        if precomputed is not None:
+
+            async def _adopt_precomputed(**_kwargs: object) -> CompactionResult:
+                return precomputed
+
+            compact_runner = _adopt_precomputed
+        else:
+            self._speculative_compaction.cancel()
+            compact_runner = run_compaction
+
         async for event in execute_compaction_with_fallback(
             session=ctx.session,
             reason=reason,
@@ -591,7 +613,7 @@ class TaskExecutor:
             hygiene_state=ctx.hygiene_state,
             append_history=session_ctx.append_history,
             on_applied=_on_applied,
-            compact_fn=run_compaction,
+            compact_fn=compact_runner,
         ):
             yield event
 
@@ -681,6 +703,7 @@ class TaskExecutor:
                 warmer.cancel()
             raise
         finally:
+            self._speculative_compaction.cancel()
             if warmer is not None:
                 warmer.on_agent_settled()
 
@@ -753,6 +776,22 @@ class TaskExecutor:
                 for event in await self._collect_and_append_attachments():
                     yield event
                 preflight = self._preflight_step(profile, metadata_accumulator.cache)
+                if (
+                    not preflight.should_compact
+                    and ctx.sub_agent_state is None
+                    and not skip_threshold_compaction
+                    and should_precompact_threshold(
+                        current_tokens=metadata_accumulator.cache.prev_step_input_tokens,
+                        context_limit=profile.llm_client.get_llm_config().context_limit,
+                        max_tokens=preflight.max_tokens,
+                    )
+                ):
+                    self._speculative_compaction.maybe_start(
+                        session=ctx.session,
+                        llm_client=ctx.compact_llm_client or profile.llm_client,
+                        main_profile=profile,
+                        hygiene_state=ctx.hygiene_state,
+                    )
                 if preflight.should_compact:
                     if prune_old_offloaded_tool_results(ctx.session, state=ctx.hygiene_state) > 0:
                         metadata_accumulator.cache.notify_compaction()

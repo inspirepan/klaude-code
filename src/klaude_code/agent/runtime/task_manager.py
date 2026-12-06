@@ -220,12 +220,14 @@ class TaskManager:
         *,
         pin_owner: Callable[[str, str, bool], None] | None = None,
         hold_child_admission: Callable[[str, str], AbstractContextManager[None]] | None = None,
+        send_agent: Callable[[str, str, str], Awaitable[str]] | None = None,
     ) -> None:
         self.shell = shell
         self._stop_agent = stop_agent
         self._emit = emit
         self._pin_owner = pin_owner
         self._hold_child_admission = hold_child_admission
+        self._send_agent = send_agent
         self._records: dict[str, BackgroundTaskSnapshot] = {}
         self._directories: dict[str, Path] = {}
         self._collectors: dict[str, asyncio.Task[None]] = {}
@@ -549,6 +551,19 @@ class TaskManager:
         task = self._get(session_id, request.task_id)
         if request.action == "stop":
             await self.stop_task(session_id, task.ref.task_id)
+        if request.action == "send":
+            if task.ref.kind != "agent":
+                raise ValueError("action=send is only supported for Agent tasks")
+            if not request.message:
+                raise ValueError("message is required for action=send")
+            if self._send_agent is None or not task.ref.session_id:
+                raise ValueError("Agent task cannot accept messages right now")
+            delivery_note = await self._send_agent(task.ref.session_id, task.ref.task_id, request.message)
+            return TaskResponse(
+                tasks=[self._snapshot(task)],
+                output=delivery_note,
+                output_unavailable=task.output_unavailable,
+            )
         interrupted = False
         if request.action == "wait" and not self._done[task.ref.task_id].is_set():
             if task.ref.kind == "shell":

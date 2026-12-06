@@ -207,6 +207,9 @@ class CompactionEntry(BaseModel):
     # Links to the LLMRequestEntry written immediately before this one. None on
     # entries written before request records existed.
     request_id: str | None = None
+    # Optional opaque OpenAI Responses Remote Compaction V2 payload (standard API route only).
+    encrypted_compaction: str | None = None
+    encrypted_compaction_model: str | None = None
     created_at: datetime = Field(default_factory=datetime.now)
 
 

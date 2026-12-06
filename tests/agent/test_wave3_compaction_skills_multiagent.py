@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from klaude_code.agent.attachments.skills import _format_skill_block_str
+from klaude_code.agent.compaction.compaction import (
+    CompactionResult,
+    SpeculativeCompactionSlot,
+    _extract_preserved_user_messages,
+    _format_preserved_user_messages,
+    should_precompact_threshold,
+)
+from klaude_code.agent.runtime.task_manager import TaskManager
+from klaude_code.agent.system_prompt import load_system_prompt
+from klaude_code.protocol import message
+from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference, TaskRequest
+from klaude_code.session import Session
+from klaude_code.skill.loader import Skill, SkillLoader
+from klaude_code.skill.prompt_templates import (
+    discover_prompt_templates,
+    expand_prompt_template,
+    parse_command_args,
+    substitute_template_args,
+)
+
+
+def test_preserved_user_messages_and_precompact_threshold() -> None:
+    msgs: list[message.Message] = [
+        message.UserMessage(parts=[message.TextPart(text="Keep responses in Chinese.")]),
+        message.UserMessage(parts=[message.TextPart(text="task done")], source="task_completion"),
+        message.UserMessage(parts=[message.TextPart(text="Never touch auth.py.")]),
+    ]
+    kept = _extract_preserved_user_messages(msgs)
+    assert kept == ["Keep responses in Chinese.", "Never touch auth.py."]
+    block = _format_preserved_user_messages(msgs)
+    assert "<user-messages>" in block
+    assert "Never touch auth.py." in block
+
+    # For 100k context, 32k max_tokens -> effective=68k, reserve=17k -> threshold=51k, 85%=43350
+    assert should_precompact_threshold(current_tokens=40_000, context_limit=100_000, max_tokens=32_000) is False
+    assert should_precompact_threshold(current_tokens=45_000, context_limit=100_000, max_tokens=32_000) is True
+    assert should_precompact_threshold(current_tokens=55_000, context_limit=100_000, max_tokens=32_000) is False
+
+
+def test_speculative_compaction_slot_adopt_and_invalidate(tmp_path: Path) -> None:
+    session = Session(work_dir=tmp_path)
+    session.conversation_history.extend(
+        [
+            message.UserMessage(parts=[message.TextPart(text="u1")]),
+            message.AssistantMessage(parts=[message.TextPart(text="a1")]),
+        ]
+    )
+
+    slot = SpeculativeCompactionSlot()
+
+    async def _run() -> None:
+        done_result = CompactionResult(
+            summary="## Goal\nok",
+            first_kept_index=1,
+            tokens_before=50_000,
+            details=None,
+            kept_items_brief=[],
+        )
+
+        async def _done() -> CompactionResult:
+            return done_result
+
+        task = asyncio.create_task(_done())
+        await task
+        slot._task = task
+        slot._model_name = "gpt-5.4"
+        slot._started_history_len = len(session.conversation_history)
+        slot._prefix_tail_id = id(session.conversation_history[-1])
+
+        # Appending new turn after precompact started keeps prefix valid -> adopt!
+        session.conversation_history.append(message.UserMessage(parts=[message.TextPart(text="u2")]))
+        adopted = slot.take_if_ready(session=session, model_name="gpt-5.4")
+        assert adopted is done_result
+        assert slot.take_if_ready(session=session, model_name="gpt-5.4") is None
+
+    asyncio.run(_run())
+
+
+def test_skill_disable_model_invocation_dirty_yaml_budget_and_companions(tmp_path: Path) -> None:
+    # Dirty YAML unquoted colon + disable-model-invocation + companion files
+    hidden_dir = tmp_path / "hidden-skill"
+    hidden_dir.mkdir()
+    (hidden_dir / "SKILL.md").write_text(
+        "---\nname: hidden-skill\ndescription: Deploy: production release helper\ndisable-model-invocation: true\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (hidden_dir / "scripts").mkdir()
+    (hidden_dir / "scripts" / "deploy.sh").write_text("echo ok\n", encoding="utf-8")
+
+    loader = SkillLoader()
+    loaded = loader.load_skill(hidden_dir / "SKILL.md", location="project")
+    assert loaded is not None
+    assert loaded.description == "Deploy: production release helper"
+    assert loaded.disable_model_invocation is True
+
+    loader.loaded_skills = {loaded.name: loaded}
+    # Excluded from model-visible XML catalog
+    assert "hidden-skill" not in loader.get_skills_xml()
+
+    # Explicit activation includes sampled companion files
+    block = _format_skill_block_str(loaded, "body", explicit=True)
+    assert "<companion-files>" in block
+    assert "scripts/deploy.sh" in block
+
+    # 2% context-window budget gracefully degrades large catalogs
+    many_loader = SkillLoader()
+    for i in range(60):
+        s = Skill(
+            name=f"skill-{i:02d}",
+            description="x" * 200,
+            location="user",
+            skill_path=tmp_path / f"skill-{i:02d}" / "SKILL.md",
+            base_dir=tmp_path / f"skill-{i:02d}",
+        )
+        many_loader.loaded_skills[s.name] = s
+    # Small context_limit=60_000 -> 2% * 4 = 4800 chars; 60 * 240 = 14400 chars -> drops descriptions
+    xml_out = many_loader.get_skills_xml(context_limit=60_000)
+    assert "xxxx" not in xml_out
+    assert 'name="skill-00"' in xml_out
+
+
+def test_prompt_templates_expansion_and_append_system(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    prompts_dir = tmp_path / ".klaude" / "prompts"
+    prompts_dir.mkdir(parents=True)
+    (prompts_dir / "review.md").write_text(
+        "Review $1 focusing on ${2:-correctness}. Extra: ${@:3}",
+        encoding="utf-8",
+    )
+
+    assert parse_command_args('src/a.py "edge cases" extra1 extra2') == ["src/a.py", "edge cases", "extra1", "extra2"]
+    assert substitute_template_args("A=$1 B=${2:-def} C=$@", ["x"]) == "A=x B=def C=x"
+    assert discover_prompt_templates(work_dir=tmp_path)["review"].location == "project"
+
+    expanded = expand_prompt_template('/review src/app.py "race conditions" p1 p2', work_dir=tmp_path)
+    assert expanded == "Review src/app.py focusing on race conditions. Extra: p1 p2"
+    # Skill syntax is untouched
+    assert expand_prompt_template("/skill:review foo", work_dir=tmp_path) == "/skill:review foo"
+
+    # APPEND_SYSTEM.md support
+    (tmp_path / ".klaude" / "APPEND_SYSTEM.md").write_text("Custom team addendum.", encoding="utf-8")
+    sys_prompt = load_system_prompt("gpt-5.4", work_dir=tmp_path)
+    assert "Custom team addendum." in sys_prompt
+
+
+def test_manage_tasks_send_action_routes_to_child_agent(tmp_path: Path) -> None:
+    sent: list[tuple[str, str, str]] = []
+
+    async def _send_agent(child_session_id: str, task_id: str, text: str) -> str:
+        sent.append((child_session_id, task_id, text))
+        return f"Steered {task_id}"
+
+    async def _noop_stop(_ref: TaskReference) -> None:
+        return None
+
+    async def _noop_emit(_event: object) -> None:
+        return None
+
+    manager = TaskManager(None, _noop_stop, _noop_emit, send_agent=_send_agent)
+    task_id = "0" * 32
+    snap = BackgroundTaskSnapshot(
+        ref=TaskReference(
+            kind="agent",
+            owner_session_id="owner1",
+            task_id=task_id,
+            run_id="r1",
+            session_id="child1",
+        ),
+        status="running",
+        description="worker",
+        started_at=1.0,
+        delivery_id=f"task-result:{task_id}",
+    )
+    manager._records[task_id] = snap
+    manager._loaded.add(("owner1", str(tmp_path.resolve())))
+
+    resp = asyncio.run(
+        manager.manage(
+            "owner1",
+            tmp_path,
+            TaskRequest(action="send", task_id=task_id, message="Also update docs."),
+        )
+    )
+    assert sent == [("child1", task_id, "Also update docs.")]
+    assert "Steered" in resp.output

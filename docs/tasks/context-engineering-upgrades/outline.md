@@ -47,6 +47,6 @@
 - [x] Wave 1B（工具并发、容错与护栏）
 - [x] Wave 1A（前缀缓存保护 + `ContextEditEntry` 持久化）
 - [x] Wave 2（Freeform `apply_patch` + WS v2 + `response.interrupt` + Zstd）+ 本地 ChatGPT 实测（`gpt-6.2-astra@chatgpt` 实测通过：WS v2 建连、同连接 `previous_response_id` 增量续传 recall `7742`、Freeform `apply_patch` `custom_tool_call`、图片 `detail="original"`、HTTP SSE + `Content-Encoding: zstd`；实测确认 `compaction_trigger` 暂不支持 subscription sharing，Wave 3 远端压缩仅对标准 `RESPONSES` API 路由启用）
-- [ ] Wave 3（Compaction + Prompt/Skill/Templates + 多 Agent 复用）
+- [x] Wave 3（Compaction + Prompt/Skill/Templates + 多 Agent 复用）
 - [ ] Wave 4 #9（两阶段后台 Memory 沉淀）
 - [ ] 全量 `make pre-push` 与最终收口

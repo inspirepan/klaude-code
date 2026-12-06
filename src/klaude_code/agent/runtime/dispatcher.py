@@ -20,6 +20,7 @@ from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.runtime.registry import SessionRegistry
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.protocol.background_task import TaskReference
+from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.op_handler import OperationHandler
 from klaude_code.protocol.peer import PeerInfo, PeerReceipt
 from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
@@ -93,6 +94,7 @@ class OperationDispatcher:
             hold_child_admission=lambda session_id, operation_id: session_registry.ensure_session_actor(
                 session_id
             ).reserve_root_admission(operation_id),
+            send_agent=self._send_to_child_agent,
         )
 
         resolved_profile_provider = model_profile_provider or DefaultModelProfileProvider()
@@ -212,6 +214,17 @@ class OperationDispatcher:
     def get_session_llm_clients(self, session_id: str) -> LLMClients:
         """Return the client set owned by an initialized session."""
         return self._agent_operation_handler.get_session_llm_clients(session_id)
+
+    async def _send_to_child_agent(self, child_session_id: str, task_id: str, text: str) -> str:
+        """Steer a running child sub-agent or schedule a follow-up turn on its existing session."""
+        actor = self._session_registry.get_session_actor(child_session_id)
+        agent = actor.get_agent() if actor is not None else None
+        payload = UserInputPayload(text=text)
+        if agent is not None and actor is not None and actor.list_active_tasks():
+            agent.steer(payload)
+            return f"Steered running agent task {task_id}."
+        await self._ports.submit_operation(op.RunAgentOperation(session_id=child_session_id, input=payload))
+        return f"Scheduled follow-up turn on agent task {task_id} (session {child_session_id})."
 
     async def handle_init_agent(self, operation: op.InitAgentOperation) -> None:
         """Initialize an agent for a session and replay history to UI."""
