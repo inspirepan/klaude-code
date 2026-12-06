@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -273,7 +273,7 @@ class _SessionStatus:
     color_index: int | None = None
     sub_agent_state: SubAgentState | None = None
     parent_label: str | None = None
-    last_assistant_reply: str = ""
+    rendered_assistant_replies: list[str] = field(default_factory=list)
 
 
 # Inputs the system fills back in after a background call; they render as report rows.
@@ -1205,24 +1205,48 @@ class TUICommandRenderer:
         if owner is None:
             return
         match cmd:
-            case BackgroundTasksStatus() | AppendBashCommandOutput():
+            case (
+                MainTaskStatus()
+                | StartThinkingStream()
+                | AppendThinking()
+                | EndThinkingStream()
+                | StartAssistantStream()
+                | AppendAssistant()
+                | EndAssistantStream()
+                | BackgroundTasksStatus()
+                | AppendBashCommandOutput()
+                | SpinnerStart()
+                | SpinnerStop()
+                | SpinnerUpdate()
+                | PrintBlankLine()
+                | TaskClockStart()
+                | TaskClockClear()
+                | UpdateTerminalTitlePrefix()
+                | StartTitleBlink()
+                | StopTitleBlink()
+            ):
                 return
             case RenderDeveloperMessage(event=event) if not c_developer.need_render_developer_message(event):
                 return
-            case RenderSubAgentBatchSummary():
+            case RenderToolResult(is_sub_agent_session=True) if self._compact:
+                return
+            case RenderTimeMarker() | RenderSubAgentBatchSummary():
                 pass
             case (
-                RenderSubAgentResponse(session_id=session_id)
-                | RenderSubAgentThinking(session_id=session_id)
-                | RenderInterrupt(session_id=session_id)
-                | RenderCompactionSummary(session_id=session_id)
-                | RenderHandoff(session_id=session_id)
+                RenderSubAgentResponse()
+                | RenderSubAgentThinking()
+                | RenderInterrupt()
+                | RenderCompactionSummary()
+                | RenderHandoff()
+                | RenderForkSummary()
+                | RenderForkCacheHitRate()
+                | RenderRewind()
+                | RenderTurnTiming()
             ):
-                if session_id is None or session_id == owner:
-                    return
+                pass
             case _:
                 event = getattr(cmd, "event", None)
-                if not isinstance(event, events.Event) or event.session_id == owner or not self._visible(event):
+                if isinstance(event, events.Event) and not self._visible(event):
                     return
 
         self._flush_thinking(force=True)
@@ -1796,7 +1820,7 @@ class TUICommandRenderer:
         if event.sub_agent_state is None or not self._visible(event):
             return
         session = self._sessions[event.session_id]
-        session.last_assistant_reply = ""
+        session.rendered_assistant_replies.clear()
         parent = self._sessions.get(event.parent_session_id or "")
         parent_state = parent.sub_agent_state if parent is not None else None
         session.parent_label = (
@@ -1866,19 +1890,46 @@ class TUICommandRenderer:
         self.print(c_task_file_changes.render_task_file_change_summary(event))
         self.print()
 
-    def display_task_finish(self, event: events.TaskFinishEvent) -> None:
+    @staticmethod
+    def _unprinted_sub_agent_result(session: _SessionStatus, task_result: str) -> str:
+        """Return only the part of task_result not already rendered via RenderSubAgentResponse."""
+        normalized = task_result.strip()
+        if not normalized or not session.rendered_assistant_replies:
+            return task_result
+
+        def _compact_ws(text: str) -> str:
+            return " ".join(text.split())
+
+        normalized_ws = _compact_ws(normalized)
+        replies = session.rendered_assistant_replies
+        for start in range(len(replies)):
+            suffix = replies[start:]
+            raw_joined = "".join(suffix)
+            if raw_joined.strip() == normalized or _compact_ws(raw_joined) == normalized_ws:
+                return ""
+            spaced_joined = " ".join(part.strip() for part in suffix if part.strip())
+            if _compact_ws(spaced_joined) == normalized_ws:
+                return ""
+            # Handle length continuation where early segments printed and only a tail remains.
+            stripped_prefix = raw_joined.strip()
+            if stripped_prefix and normalized.startswith(stripped_prefix):
+                return normalized[len(stripped_prefix) :].lstrip()
+            if spaced_joined and normalized.startswith(spaced_joined):
+                return normalized[len(spaced_joined) :].lstrip()
+        return task_result
+
+    def display_task_finish(self, event: events.TaskFinishEvent, *, interrupted: bool = False) -> None:
         if not self._visible(event):
             return
         session = self._sessions[event.session_id]
-        if events.is_cancelled_task_result(event.task_result):
-            self._print_sub_agent_finish(event.session_id, status="interrupted")
+        cancelled = events.is_cancelled_task_result(event.task_result)
+        if interrupted or cancelled:
+            remaining = "" if cancelled else self._unprinted_sub_agent_result(session, event.task_result)
+            self._print_sub_agent_finish(event.session_id, status="interrupted", result=remaining)
             return
-        result = event.task_result
-        normalized = result.strip()
-        self._print_sub_agent_finish(
-            event.session_id, status="done", result="" if normalized == session.last_assistant_reply else result
-        )
-        if normalized:
+        remaining = self._unprinted_sub_agent_result(session, event.task_result)
+        self._print_sub_agent_finish(event.session_id, status="done", result=remaining)
+        if event.task_result.strip():
             self._task_directory.record_quoted_result(event.session_id)
 
     def _print_sub_agent_finish(
@@ -2421,7 +2472,7 @@ class TUICommandRenderer:
                 case RenderSubAgentResponse(session_id=session_id, content=content):
                     with self.session_print_context(session_id):
                         self.print(c_sub_agent.render_sub_agent_response(content, code_theme=self.themes.code_theme))
-                        self._sessions[session_id].last_assistant_reply = content.strip()
+                        self._sessions[session_id].rendered_assistant_replies.append(content)
                     self._print_blank_line(session_id)
                 case StartAssistantStream(session_id=session_id):
                     if not self._assistant_stream.is_active:
@@ -2463,7 +2514,7 @@ class TUICommandRenderer:
                 case RenderSubAgentBatchSummary(summaries=summaries):
                     self.display_sub_agent_batch_summary(summaries)
                 case RenderTaskFinish() as cmd_finish:
-                    self.display_task_finish(cmd_finish.event)
+                    self.display_task_finish(cmd_finish.event, interrupted=cmd_finish.interrupted)
                     if (
                         not self._replay_mode
                         and not self.is_sub_agent_session(cmd_finish.event.session_id)

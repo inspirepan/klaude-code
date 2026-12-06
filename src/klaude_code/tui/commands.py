@@ -159,6 +159,7 @@ class RenderTaskFileChangeSummary(RenderCommand):
 @dataclass(frozen=True, slots=True)
 class RenderTaskFinish(RenderCommand):
     event: events.TaskFinishEvent
+    interrupted: bool = False
 
 
 @dataclass(frozen=True, slots=True)

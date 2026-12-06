@@ -187,6 +187,17 @@ def render_tool_call_tree(
     return Group(row, AdaptiveIndent(details, TOOL_SUBJECT_INDENT))
 
 
+def _format_structured_key(key: object) -> str:
+    text = str(key)
+    needs_quotes = (
+        not text
+        or text != text.strip()
+        or ":" in text
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in "\u2028\u2029" for ch in text)
+    )
+    return json.dumps(text, ensure_ascii=False) if needs_quotes else text
+
+
 def _structured_tool_arguments(payload: dict[str, object] | list[object]) -> Text:
     lines: list[str] = []
 
@@ -198,7 +209,7 @@ def _structured_tool_arguments(payload: dict[str, object] | list[object]) -> Tex
                 indent += INDENT_STEP
             if isinstance(value, dict):
                 for key, item in cast(dict[str, object], value).items():
-                    append(item, indent=indent, label=f"{key}:")
+                    append(item, indent=indent, label=f"{_format_structured_key(key)}:")
             else:
                 for item in cast(list[object], value):
                     append(item, indent=indent, label="-")

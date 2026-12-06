@@ -21,7 +21,7 @@ from prompt_toolkit.cursor_shapes import CursorShape
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples, to_plain_text
-from prompt_toolkit.formatted_text.utils import fragment_list_width
+from prompt_toolkit.formatted_text.utils import fragment_list_to_text, fragment_list_width
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import merge_key_bindings
@@ -893,6 +893,8 @@ class PromptToolkitInput(InputProviderABC):
         width: int | None = None,
         running_hint: str | None = None,
         hints: tuple[StyleAndTextTuples, ...] = (),
+        priority_hint: tuple[StyleAndTextTuples, StyleAndTextTuples] | None = None,
+        toast: tuple[str, str] | None = None,
     ) -> StyleAndTextTuples:
         """Fit the context and inline hints below the input frame."""
 
@@ -935,12 +937,34 @@ class PromptToolkitInput(InputProviderABC):
         fragments: StyleAndTextTuples = [("class:placeholder", prefix)]
         context_style = f"{CLASS_PROMPT_CONTEXT} italic"
         if not model_name and not running_hint:
-            return [
+            base: StyleAndTextTuples = [
                 *fragments,
                 (CLASS_PROMPT_CONTEXT, dir_name),
                 (context_style, workspace + branch_suffix),
                 *(fragment for hint in hints for fragment in hint),
             ]
+            if toast is not None:
+                toast_style, toast_msg = toast
+                if width is None or fragment_list_width(base) + get_cwidth(f" · {toast_msg}") <= width:
+                    base.append((toast_style, f" · {toast_msg}"))
+                else:
+                    cols = max(1, width - get_cwidth(prefix))
+                    t_text = Text(toast_msg)
+                    t_text.truncate(cols, overflow="ellipsis")
+                    return [("", prefix), (toast_style, t_text.plain)]
+            elif priority_hint is not None:
+                full_hint, short_hint = priority_hint
+                if width is None or fragment_list_width(base) + fragment_list_width(full_hint) <= width:
+                    base.extend(full_hint)
+                elif fragment_list_width(base) + fragment_list_width(short_hint) <= width:
+                    base.extend(short_hint)
+                else:
+                    cols = max(1, width - get_cwidth(prefix))
+                    short_plain = fragment_list_to_text(short_hint).removeprefix(" · ")
+                    s_text = Text(short_plain)
+                    s_text.truncate(cols, overflow="ellipsis")
+                    return [("", prefix), (CLASS_META, s_text.plain)]
+            return base
         model_label: str | None = None
         if model_name and self._get_model_label is not None:
             with contextlib.suppress(Exception):
@@ -967,14 +991,21 @@ class PromptToolkitInput(InputProviderABC):
             return fragments
         model_width = get_cwidth(shown_model)
         hint_separator = " · "
+        min_priority_width = 0
+        if toast is not None:
+            min_priority_width = get_cwidth(f"{hint_separator}{toast[1]}")
+        elif priority_hint is not None:
+            min_priority_width = fragment_list_width(priority_hint[1])
         running_info: StyleAndTextTuples = []
         if running_hint:
             if remaining is not None:
                 separator_width = get_cwidth(hint_separator)
                 model_budget = model_width + separator_width if shown_model else 0
                 hint_width = get_cwidth(running_hint)
-                # Drop the action before clipping the model, but reserve the clock and key first.
-                if hint_width + model_budget > remaining and running_hint.endswith(STATUS_HINT_TEXT):
+                # Drop the action before clipping the model or mode/toast, reserving the clock and key first.
+                if hint_width + model_budget + min_priority_width > remaining and running_hint.endswith(
+                    STATUS_HINT_TEXT
+                ):
                     running_hint = running_hint.removesuffix(STATUS_HINT_TEXT) + STATUS_HINT_TEXT.split()[0]
                     hint_width = get_cwidth(running_hint)
                 if hint_width + separator_width >= remaining:
@@ -984,6 +1015,7 @@ class PromptToolkitInput(InputProviderABC):
                 remaining -= hint_width + separator_width
             running_info = [(CLASS_META, hint_separator), (CLASS_META, running_hint)]
 
+        kept_priority_hint: StyleAndTextTuples = []
         if remaining is not None:
             if shown_model and model_width > remaining:
                 short_model = _truncate_line(shown_model, remaining)
@@ -992,6 +1024,47 @@ class PromptToolkitInput(InputProviderABC):
                 return [*fragments, (model_style, short_model), *running_info]
 
             remaining -= model_width
+            # Allocate mode/toast right after model and running hint, before dropping repo/provider.
+            if toast is not None:
+                toast_style, toast_msg = toast
+                full_toast = f" · {toast_msg}"
+                if get_cwidth(full_toast) <= remaining:
+                    kept_priority_hint = [(toast_style, full_toast)]
+                    remaining -= get_cwidth(full_toast)
+                elif not running_hint:
+                    cols = max(1, (width or 0) - get_cwidth(prefix))
+                    t_text = Text(toast_msg)
+                    t_text.truncate(cols, overflow="ellipsis")
+                    return [("", prefix), (toast_style, t_text.plain)]
+                elif remaining >= get_cwidth(hint_separator) + 4:
+                    avail = remaining - get_cwidth(hint_separator)
+                    t_text = Text(toast_msg)
+                    t_text.truncate(avail, overflow="ellipsis")
+                    kept_priority_hint = [(toast_style, f"{hint_separator}{t_text.plain}")]
+                    remaining = 0
+            elif priority_hint is not None:
+                full_hint, short_hint = priority_hint
+                full_w = fragment_list_width(full_hint)
+                short_w = fragment_list_width(short_hint)
+                if full_w <= remaining:
+                    kept_priority_hint = list(full_hint)
+                    remaining -= full_w
+                elif short_w <= remaining:
+                    kept_priority_hint = list(short_hint)
+                    remaining -= short_w
+                elif remaining >= get_cwidth(hint_separator) + 4:
+                    avail = remaining - get_cwidth(hint_separator)
+                    short_plain = fragment_list_to_text(short_hint).removeprefix(hint_separator)
+                    s_text = Text(short_plain)
+                    s_text.truncate(avail, overflow="ellipsis")
+                    kept_priority_hint = [(CLASS_META, f"{hint_separator}{s_text.plain}")]
+                    remaining = 0
+                elif not running_hint:
+                    cols = max(1, (width or 0) - get_cwidth(prefix))
+                    short_plain = fragment_list_to_text(short_hint).removeprefix(hint_separator)
+                    s_text = Text(short_plain)
+                    s_text.truncate(cols, overflow="ellipsis")
+                    return [("", prefix), (CLASS_META, s_text.plain)]
             # Allocate whole fields by priority, then render them in their usual order.
             for index, field in enumerate(inline_fields):
                 field_width = fragment_list_width(field)
@@ -1009,6 +1082,11 @@ class PromptToolkitInput(InputProviderABC):
                 dir_name = _truncate_line(repo_name, dir_budget)
                 if dir_name == "…":
                     dir_name = ""
+        elif toast is not None:
+            toast_style, toast_msg = toast
+            kept_priority_hint = [(toast_style, f" · {toast_msg}")]
+        elif priority_hint is not None:
+            kept_priority_hint = list(priority_hint[0])
 
         if dir_name:
             fragments.extend(
@@ -1020,6 +1098,7 @@ class PromptToolkitInput(InputProviderABC):
         fragments.extend(running_info if dir_name or shown_model else running_info[1:])
         for hint in kept_hints:
             fragments.extend(hint)
+        fragments.extend(kept_priority_hint)
         return fragments
 
     def _is_bash_mode_active(self) -> bool:
@@ -1485,14 +1564,12 @@ class PromptToolkitInput(InputProviderABC):
         columns = max(1, width - L0_CONTENT_INDENT)
         accepts_completion = self._enter_accepts_completion()
         if self._toast is not None:
-            fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD, width=width)
-            style, message = self._toast
-            if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
-                fragments.append((style, f" · {message}"))
-            else:
-                toast = Text(message)
-                toast.truncate(columns, overflow="ellipsis")
-                fragments[:] = [("", L0_CONTENT_PAD), (style, toast.plain)]
+            fragments = self._build_prompt_context_fragments(
+                prefix=L0_CONTENT_PAD,
+                width=width,
+                running_hint=self._bottom_bar.running_separator_label,
+                toast=self._toast,
+            )
         else:
             hints: list[StyleAndTextTuples] = []
             if accepts_completion:
@@ -1501,24 +1578,18 @@ class PromptToolkitInput(InputProviderABC):
                 hint = _side_question_hint(self._session.default_buffer.text)
                 if hint != "":
                     hints.append([(CLASS_META, f" · {hint or 'enter to send'}")])
+            mode_hint = self._transcript_detail.footer_hint if self._transcript_detail is not None else None
+            priority_hint: tuple[StyleAndTextTuples, StyleAndTextTuples] | None = None
+            if mode_hint is not None:
+                full, short = mode_hint
+                priority_hint = ([(CLASS_META, f" · {full}")], [(CLASS_META, f" · {short}")])
             fragments = self._build_prompt_context_fragments(
                 prefix=L0_CONTENT_PAD,
                 width=width,
                 running_hint=self._bottom_bar.running_separator_label,
                 hints=tuple(hints),
+                priority_hint=priority_hint,
             )
-            mode_hint = self._transcript_detail.footer_hint if self._transcript_detail is not None else None
-            if mode_hint is not None:
-                full, short = mode_hint
-                remaining = width - fragment_list_width(fragments)
-                if get_cwidth(f" · {full}") <= remaining:
-                    fragments.append((CLASS_META, f" · {full}"))
-                elif get_cwidth(f" · {short}") <= remaining:
-                    fragments.append((CLASS_META, f" · {short}"))
-                else:
-                    hint_text = Text(short)
-                    hint_text.truncate(columns, overflow="ellipsis")
-                    fragments[:] = [("", L0_CONTENT_PAD), (CLASS_META, hint_text.plain)]
         if self._agent_running and not accepts_completion:
             for line in self._running_input_hint_lines(columns, size.rows):
                 fragments.extend([("", "\n"), ("", L0_CONTENT_PAD), *line])

@@ -2606,13 +2606,14 @@ class DisplayStateMachine:
         s.task_finished_at = e.timestamp
         s.task_result = e.task_result
         s.result_summary = c_sub_agent.extract_result_summary(e.task_result)
-        s.terminal_status = "aborted" if is_cancelled_task_result(e.task_result) else "success"
+        interrupted = s.terminal_status == "aborted" or is_cancelled_task_result(e.task_result)
+        s.terminal_status = "aborted" if interrupted else "success"
         s.clear_status_activity()
         if s.is_sub_agent:
             content = s.finish_thinking()
             if content.strip():
                 cmds.append(RenderSubAgentThinking(e.session_id, content))
-        cmds.append(RenderTaskFinish(e))
+        cmds.append(RenderTaskFinish(e, interrupted=interrupted))
         if s.is_sub_agent:
             if self._compact:
                 cmds.extend(self._maybe_finish_sub_agent_batch(s))
@@ -2666,6 +2667,7 @@ class DisplayStateMachine:
         cmds: list[RenderCommand] = []
         self._spinner.clear_task_state()
         s.task_active = False
+        s.terminal_status = "aborted"
         s.compacting = False
         s.pending_interactions.clear()
         s.clear_status_activity()

@@ -197,7 +197,7 @@ def test_unfolded_patch_links_each_path_in_its_own_panel_header(
             stats_remove=1,
             change_type="delete",
         ),
-        DiffFileDiff(file_path="old.py → new.py", lines=[]),
+        DiffFileDiff(file_path="old.py", move_path="new.py", lines=[]),
     ]
     event = events.ToolResultEvent(
         session_id="s1",

@@ -191,14 +191,12 @@ class ApplyPatchHandler:
                     )
                 )
             elif change.type == apply_patch_module.ActionType.UPDATE:
-                display_path = path
-                to_path = path
-                if change.move_path and change.move_path != path:
-                    display_path = f"{path} → {change.move_path}"
-                    to_path = change.move_path
+                move_path = change.move_path if change.move_path and change.move_path != path else None
+                to_path = move_path or path
                 file_diff = build_structured_file_diff(
-                    change.old_content or "", change.new_content or "", file_path=display_path
+                    change.old_content or "", change.new_content or "", file_path=path
                 )
+                file_diff.move_path = move_path
                 file_diff.change_type = "update"
                 files.append(file_diff)
                 raw = build_unified_diff_text(

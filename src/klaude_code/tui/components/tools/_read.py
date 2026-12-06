@@ -19,7 +19,7 @@ from klaude_code.tui.transcript_detail import Detail
 _NUMBERED_LINE = re.compile(r"^ *([0-9]+)→(.*)$")
 _FILE_WRAPPER = re.compile(r"<(file|file_content)(?:\s[^>]*)?>\r?\n?(.*?)\r?\n?</\1>", re.DOTALL)
 _SYSTEM_REMINDER = re.compile(r"(^|\n)<system-reminder>(.*?)</system-reminder>\s*$", re.DOTALL)
-_PAGE_FOOTER = re.compile(r"… \((.*file has [0-9]+ lines total), next_offset=([0-9]+)\)")
+_PAGE_FOOTER = re.compile(r"… \((.*file has [0-9]+ lines total[^)]*), next_offset=([0-9]+|None)\)")
 _SIZE_FOOTER = "... (content truncated due to size limit)"
 
 
@@ -142,19 +142,27 @@ def render_full_read_result(
     if wrapper := _FILE_WRAPPER.fullmatch(result.strip("\r\n")):
         result = wrapper[2]
 
-    lines = result.splitlines()
+    normalized = result.replace("\r\n", "\n")
+    lines = normalized.split("\n") if normalized else []
     footer = _PAGE_FOOTER.fullmatch(lines[-1]) if lines else None
     if footer:
         lines.pop()
         summary = footer[1].removesuffix(", use offset/limit to read other parts")
-        notes.insert(0, Text(f"Read tool: {summary} · continue with offset {footer[2]}", style=ThemeKey.METADATA_DIM))
+        next_offset = footer[2]
+        if next_offset != "None":
+            note = f"Read tool: {summary} · continue with offset {next_offset}"
+        else:
+            note = f"Read tool: {summary}"
+        notes.insert(0, Text(note, style=ThemeKey.METADATA_DIM))
     elif lines and lines[-1] == _SIZE_FOOTER:
         lines.pop()
         if lines and not lines[-1]:
             lines.pop()
         notes.insert(0, Text("Read tool: content truncated due to size limit", style=ThemeKey.METADATA_DIM))
 
-    if preview is None:
+    # Prefer the captured tool output in full mode so offset>1 reads use the full
+    # expanded line budget; keep ReadPreviewUIExtra as a fallback for legacy records.
+    if lines:
         visible: list[ReadPreviewLine] = []
         for index, line in enumerate(lines[: max(0, max_lines)], start=1):
             source = _NUMBERED_LINE.fullmatch(line)
@@ -164,6 +172,6 @@ def render_full_read_result(
                 else ReadPreviewLine(line_no=index, content=line)
             )
         preview = ReadPreviewUIExtra(lines=visible, remaining_lines=len(lines) - len(visible))
-    if preview.lines or preview.remaining_lines:
+    if preview is not None and (preview.lines or preview.remaining_lines):
         return Group(render_read_preview(preview, detail=Detail.FULL), *notes)
     return Group(*notes) if notes else Text("(empty file)", style=ThemeKey.METADATA_DIM)

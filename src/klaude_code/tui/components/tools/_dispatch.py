@@ -188,11 +188,10 @@ def _render_diff_panels(
 
     sections: list[RenderableType] = []
     for file in diff.files:
-        source, arrow, target = file.file_path.partition(" → ")
-        header = render_path(source, ThemeKey.DIFF_FILE_NAME)
-        if arrow:
-            header.append(arrow)
-            header.append_text(render_path(target, ThemeKey.DIFF_FILE_NAME))
+        header = render_path(file.file_path, ThemeKey.DIFF_FILE_NAME)
+        if file.move_path:
+            header.append(" → ")
+            header.append_text(render_path(file.move_path, ThemeKey.DIFF_FILE_NAME))
         header.append(" (")
         header.append_text(r_diffs.render_diff_stats(file, show_zero=True))
         header.append(")")

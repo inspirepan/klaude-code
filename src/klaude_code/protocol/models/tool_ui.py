@@ -35,6 +35,7 @@ class DiffLine(BaseModel):
 
 class DiffFileDiff(BaseModel):
     file_path: str
+    move_path: str | None = None
     lines: list[DiffLine]
     stats_add: int = 0
     stats_remove: int = 0

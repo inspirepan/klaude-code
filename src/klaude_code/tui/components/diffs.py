@@ -161,7 +161,8 @@ def render_diff_stats(file_diff: DiffFileDiff, *, show_zero: bool = False) -> Te
 
 
 def _render_file_header(file_diff: DiffFileDiff, prefix_width: int) -> tuple[Text, Text]:
-    file_line = Text(file_diff.file_path, style=ThemeKey.DIFF_FILE_NAME)
+    display_path = f"{file_diff.file_path} → {file_diff.move_path}" if file_diff.move_path else file_diff.file_path
+    file_line = Text(display_path, style=ThemeKey.DIFF_FILE_NAME)
     stats_text = render_diff_stats(file_diff)
     if stats_text.plain:
         file_line.append(" (")

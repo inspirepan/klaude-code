@@ -94,12 +94,14 @@ def test_full_plain_read_keeps_source_numbers_and_distinguishes_tool_pagination(
     assert "continue with offset 100003" in " ".join(" ".join(lines[3:]).split())
 
 
-def test_full_read_numbers_unwrapped_document_body_and_keeps_existing_preview() -> None:
+def test_full_read_prefers_captured_body_and_falls_back_to_existing_preview() -> None:
     lines = _full_output(_event('<file path="demo.txt">\nalpha\n  beta\n</file>'))
     assert [line.strip() for line in lines] == ["1 alpha", "2   beta"]
     preview = ReadPreviewUIExtra(lines=[ReadPreviewLine(line_no=20, content="prior UI preview")], remaining_lines=2)
     lines = _full_output(_event("    20→captured result", ui_extra=preview))
-    assert [line.strip() for line in lines] == ["20 prior UI preview", "… (2 more lines)"]
+    assert [line.strip() for line in lines] == ["20 captured result"]
+    fallback_lines = _full_output(_event("", ui_extra=preview))
+    assert [line.strip() for line in fallback_lines] == ["20 prior UI preview", "… (2 more lines)"]
 
 
 def test_full_read_handles_empty_image_and_errors() -> None:
