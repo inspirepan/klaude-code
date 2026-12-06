@@ -231,6 +231,8 @@ def test_expanded_skill_grid_uses_rich_width_and_long_names_get_their_own_space(
     assert "alpha | bravo" in narrow and "charlie | delta" in narrow
     assert "user skills" in wide and "project skills" in wide and "local-one | local-two" in wide
     assert "…" not in wide and "…" not in narrow
+
+
 def test_render_welcome_hides_startup_shortcuts_without_startup_info() -> None:
     llm_config = LLMConfigParameter(
         protocol=LLMClientProtocol.OPENAI,

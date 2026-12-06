@@ -21,7 +21,14 @@ def terminal_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _print(renderable: RenderableType, *, tty: bool) -> tuple[str, str]:
     output = io.StringIO()
-    console = Console(file=output, width=100, force_terminal=tty, record=True, theme=get_theme().app_theme)
+    console = Console(
+        file=output,
+        width=100,
+        force_terminal=tty,
+        color_system="truecolor" if tty else None,
+        record=True,
+        theme=get_theme().app_theme,
+    )
     console.print(renderable, end="")
     return output.getvalue(), console.export_text(styles=False)
 

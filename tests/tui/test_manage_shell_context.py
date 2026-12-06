@@ -100,19 +100,22 @@ def test_waiting_shell_description_stays_out_of_compact_transcript(
                 await display.consume_envelope(make_envelope(event))
             transcript = capsys.readouterr().out
             assert "Wait for draft" not in transcript
+            assert "0262c6ae" not in transcript
             control = events.ToggleTranscriptDetailEvent if rebuild == "toggle" else events.RefreshDisplayEvent
             await display.consume_envelope(make_envelope(control(session_id="main")))
             assert writes[-1][1]
             if rebuild == "toggle":
-                # Expanded mode keeps the call detail, including its wait duration.
+                # Expanded mode keeps the call detail, including its wait duration and full diagnostic ID.
                 assert "Wait for draft" in writes[-1][0]
                 assert "120s" in writes[-1][0] or "2m" in writes[-1][0]
                 assert "wait_ms:" not in writes[-1][0]
-                assert "0262c6ae" not in writes[-1][0]
+                assert "0262c6ae7ded484a85620df888bf836f" in writes[-1][0]
                 await display.consume_envelope(make_envelope(events.ToggleTranscriptDetailEvent(session_id="main")))
                 assert "Wait for draft" not in writes[-1][0]
+                assert "0262c6ae" not in writes[-1][0]
             else:
                 assert "Wait for draft" not in writes[-1][0]
+                assert "0262c6ae" not in writes[-1][0]
         finally:
             await display.stop()
 

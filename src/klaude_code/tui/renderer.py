@@ -1301,8 +1301,12 @@ class TUICommandRenderer:
             )
             return True
         if e.tool_name not in {tools.MANAGE_TASKS, tools.MANAGE_SHELL, tools.LIST_PEERS}:
-            return self._replay_paint("tool-call", lambda: self._print_if_present(c_tools.render_tool_call(e)), e)
-        renderable = c_tools.render_tool_call(e, shell_task=shell_task, task_directory=self._task_directory)
+            return self._replay_paint(
+                "tool-call", lambda: self._print_if_present(c_tools.render_tool_call(e, detail=self._detail.current)), e
+            )
+        renderable = c_tools.render_tool_call(
+            e, shell_task=shell_task, task_directory=self._task_directory, detail=self._detail.current
+        )
         if renderable is not None:
             self.print(renderable)
             if (
