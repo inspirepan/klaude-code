@@ -398,3 +398,133 @@ def test_pending_requests_in_tree_preserves_actor_registration_order() -> None:
         ("b-child", "req-b"),
         ("a-child", "req-a"),
     ]
+
+
+def test_peer_endpoint_respond_matches_explicit_request_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from klaude_code.app.peer_endpoint import PeerEndpoint
+    from klaude_code.protocol import op
+    from klaude_code.protocol.user_interaction import (
+        OperationSelectOption,
+        OperationSelectRequestPayload,
+        PendingUserInteractionRequest,
+    )
+
+    req_b = PendingUserInteractionRequest(
+        request_id="req-b",
+        session_id="b-child",
+        source="operation_model",
+        tool_call_id=None,
+        payload=OperationSelectRequestPayload(
+            header="Choose",
+            question="pick b",
+            options=[OperationSelectOption(id="b-opt", label="B", description="B option")],
+        ),
+    )
+    req_a = PendingUserInteractionRequest(
+        request_id="req-a",
+        session_id="a-child",
+        source="operation_model",
+        tool_call_id=None,
+        payload=OperationSelectRequestPayload(
+            header="Choose",
+            question="pick a",
+            options=[OperationSelectOption(id="a-opt", label="A", description="A option")],
+        ),
+    )
+
+    root_session = SimpleNamespace(
+        id="root",
+        work_dir=tmp_path,
+        parent_session_id=None,
+        title=None,
+        model_name=None,
+        model_config_name=None,
+        created_at=1.0,
+        updated_at=1.0,
+        messages_count=0,
+        conversation_history=[],
+        todos=[],
+        file_change_summary=None,
+        runtime=SimpleNamespace(error=None, last_turn=None, active_turn=None),
+        steering_queue=[],
+        follow_up_queue=[],
+        headless_queued_turn=None,
+        name=None,
+        group=None,
+        agent_type=None,
+        spawn_kind=None,
+    )
+    actors = {
+        "root": SimpleNamespace(
+            session_id="root",
+            get_agent=lambda: SimpleNamespace(session=root_session),
+            pending_requests_snapshot=lambda: [],
+        ),
+        "b-child": SimpleNamespace(
+            session_id="b-child",
+            get_agent=lambda: SimpleNamespace(session=SimpleNamespace(parent_session_id="root")),
+            pending_requests_snapshot=lambda: [req_b],
+        ),
+        "a-child": SimpleNamespace(
+            session_id="a-child",
+            get_agent=lambda: SimpleNamespace(session=SimpleNamespace(parent_session_id="root")),
+            pending_requests_snapshot=lambda: [req_a],
+        ),
+    }
+    submitted: list[op.Operation] = []
+
+    class _FakeRuntime:
+        session_registry = SimpleNamespace(
+            get_session_actor=lambda sid: actors.get(sid),
+            list_session_actors=lambda: list(actors.values()),
+        )
+
+        async def submit(self, operation: op.Operation) -> str:
+            submitted.append(operation)
+            return "op-1"
+
+        async def wait_for(self, _operation_id: str) -> str:
+            return "completed"
+
+    endpoint = PeerEndpoint.__new__(PeerEndpoint)
+    endpoint.runtime = cast(Any, _FakeRuntime())
+    endpoint.scheduler = cast(
+        Any,
+        SimpleNamespace(
+            session_status=lambda _sid: SimpleNamespace(
+                category="idle",
+                model_dump=lambda mode="json": {"category": "idle"},
+            ),
+            has_pending=lambda _sid: False,
+        ),
+    )
+    endpoint._turn_text = {}
+
+    async def _run() -> None:
+        from klaude_code.app import peer_endpoint as pe_mod
+
+        monkeypatch.setattr(pe_mod, "session_snapshot", lambda *_args, **_kwargs: {"id": "root", "state": "idle"})
+        await endpoint._control(
+            {
+                "session_id": "root",
+                "method": "respond",
+                "response": {"action": "option", "option": 1, "request_id": "req-a"},
+            }
+        )
+        with pytest.raises(ValueError, match="Pending interaction request not found: missing"):
+            await endpoint._control(
+                {
+                    "session_id": "root",
+                    "method": "respond",
+                    "response": {"action": "option", "option": 1, "request_id": "missing"},
+                }
+            )
+
+    asyncio.run(_run())
+    assert len(submitted) == 1
+    assert isinstance(submitted[0], op.UserInteractionRespondOperation)
+    assert submitted[0].session_id == "a-child"
+    assert submitted[0].request_id == "req-a"

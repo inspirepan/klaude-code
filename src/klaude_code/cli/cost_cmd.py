@@ -54,7 +54,7 @@ class ModelUsageStats:
         return max(0, self.input_tokens - self.cached_tokens - self.cache_write_tokens)
 
     def add_usage(self, usage: Usage) -> None:
-        self.input_tokens += usage.normalized_input_tokens
+        self.input_tokens += usage.net_input_tokens + usage.cached_tokens + usage.cache_write_tokens
         self.output_tokens += usage.output_tokens
         self.cached_tokens += usage.cached_tokens
         self.cache_write_tokens += usage.cache_write_tokens

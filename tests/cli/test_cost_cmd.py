@@ -16,7 +16,19 @@ from klaude_code.session.codec import encode_jsonl_line
 
 
 def test_cost_cache_version_includes_cache_write_tokens_schema() -> None:
-    assert cost_cmd.COST_CACHE_VERSION >= 2
+    assert cost_cmd.COST_CACHE_VERSION >= 4
+
+
+def test_cost_model_usage_stats_reconciles_legacy_and_inclusive_bedrock() -> None:
+    legacy_stats = cost_cmd.ModelUsageStats(model_name="claude", provider="aws-bedrock")
+    legacy_stats.add_usage(Usage(input_tokens=20, cached_tokens=100, cache_write_tokens=0))
+    assert legacy_stats.input_tokens == 120
+    assert legacy_stats.non_cached_input_tokens == 20
+
+    inclusive_stats = cost_cmd.ModelUsageStats(model_name="claude", provider="aws-bedrock")
+    inclusive_stats.add_usage(Usage(input_tokens=400, cached_tokens=100, cache_write_tokens=50))
+    assert inclusive_stats.input_tokens == 400
+    assert inclusive_stats.non_cached_input_tokens == 250
 
 
 def test_cost_resolves_labels_without_changing_cached_model_keys(
