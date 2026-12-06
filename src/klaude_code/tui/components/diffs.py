@@ -40,7 +40,7 @@ def fold_limit(file_diff: DiffFileDiff) -> int | None:
 
 def render_structured_diff(
     ui_extra: DiffUIExtra,
-    show_file_name: bool = False,
+    show_file_name: bool | None = None,
     *,
     fold: bool = False,
 ) -> RenderableType:
@@ -56,11 +56,11 @@ class _StructuredDiff:
         self,
         files: list[DiffFileDiff],
         *,
-        show_file_name: bool = False,
+        show_file_name: bool | None = None,
         fold: bool = False,
     ):
         self.files = files
-        self.show_headers = show_file_name or len(files) > 1
+        self.show_headers = show_file_name
         self.fold = fold
         self.prefix_width = _prefix_width(files)
 
@@ -79,7 +79,7 @@ class _StructuredDiff:
 def _render_structured_diff_grid(
     files: list[DiffFileDiff],
     prefix_width: int,
-    show_headers: bool,
+    show_headers: bool | None,
     *,
     fold: bool,
 ) -> Table:
@@ -90,7 +90,9 @@ def _render_structured_diff_grid(
             grid.add_row("", "")
 
         limit = fold_limit(file_diff) if fold else None
-        if show_headers or file_diff.change_type in ("add", "delete") or limit is not None:
+        if show_headers or (
+            show_headers is None and (len(files) > 1 or file_diff.change_type in ("add", "delete") or limit is not None)
+        ):
             grid.add_row(*_render_file_header(file_diff, prefix_width))
 
         lines = file_diff.lines
@@ -101,7 +103,7 @@ def _render_structured_diff_grid(
 
         for line in lines:
             prefix = _make_structured_prefix(line, prefix_width)
-            text = _render_structured_line(line)
+            text = _render_structured_line(line, fold=fold)
             row_style = _line_style(line)
             prefix_style = ThemeKey.LINES if line.kind == "gap" else row_style or ThemeKey.TOOL_RESULT
             grid.add_row(Text(prefix, prefix_style), text, style=row_style)
@@ -145,18 +147,22 @@ def _create_diff_grid(prefix_width: int) -> Table:
     return grid
 
 
-def _render_file_header(file_diff: DiffFileDiff, prefix_width: int) -> tuple[Text, Text]:
-    file_text = Text(file_diff.file_path, style=ThemeKey.DIFF_FILE_NAME)
+def render_diff_stats(file_diff: DiffFileDiff, *, show_zero: bool = False) -> Text:
     stats_text = Text()
-    if file_diff.change_type == "add" or file_diff.stats_add > 0:
+    unchanged = show_zero and file_diff.change_type == "update" and file_diff.stats_add == file_diff.stats_remove == 0
+    if unchanged or file_diff.change_type == "add" or file_diff.stats_add > 0:
         stats_text.append(f"+{file_diff.stats_add}", style=ThemeKey.DIFF_STATS_ADD)
-    if file_diff.change_type == "delete" or file_diff.stats_remove > 0:
+    if unchanged or file_diff.change_type == "delete" or file_diff.stats_remove > 0:
         if stats_text.plain:
             stats_text.append(" ")
         stats_text.append(f"-{file_diff.stats_remove}", style=ThemeKey.DIFF_STATS_REMOVE)
 
-    file_line = Text(style=ThemeKey.DIFF_FILE_NAME)
-    file_line.append_text(file_text)
+    return stats_text
+
+
+def _render_file_header(file_diff: DiffFileDiff, prefix_width: int) -> tuple[Text, Text]:
+    file_line = Text(file_diff.file_path, style=ThemeKey.DIFF_FILE_NAME)
+    stats_text = render_diff_stats(file_diff)
     if stats_text.plain:
         file_line.append(" (")
         file_line.append_text(stats_text)
@@ -188,10 +194,10 @@ def _make_structured_prefix(line: DiffLine, width: int) -> str:
     return f"{number} {marker}"
 
 
-def _render_structured_line(line: DiffLine) -> Text:
+def _render_structured_line(line: DiffLine, *, fold: bool) -> Text:
     if line.kind == "gap":
         return Text("")
-    text = Text(overflow="ellipsis", no_wrap=True) if line.kind == "ctx" else Text()
+    text = Text(overflow="ellipsis", no_wrap=True) if fold and line.kind == "ctx" else Text(overflow="fold")
     for span in line.spans:
         content = span.text.expandtabs(TAB_EXPAND_WIDTH)
         text.append(content, style=_span_style(line.kind, span.op))

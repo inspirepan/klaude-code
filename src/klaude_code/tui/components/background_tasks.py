@@ -2,7 +2,8 @@ from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ValidationError
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
+from rich.measure import Measurement
 from rich.padding import Padding
 from rich.style import Style
 from rich.table import Table
@@ -14,7 +15,6 @@ from klaude_code.protocol.models import ToolResultUIExtra
 from klaude_code.protocol.models.tool_ui import ControlUIExtra
 from klaude_code.protocol.peer import PeerInfo, PeerReceipt
 from klaude_code.tui.components.common import format_elapsed_compact, format_pascal_case, truncate_middle_lines
-from klaude_code.tui.components.rich.clip import MaxLines
 from klaude_code.tui.components.rich.quote import Quote
 from klaude_code.tui.components.rich.theme import ThemeKey
 from klaude_code.tui.components.tools._common import (
@@ -314,12 +314,15 @@ def render_task_outcomes(response: TaskResponse, directory: TaskDirectory) -> Re
     return Group(*rows) if rows else None
 
 
-def render_manage_tasks_call(arguments: str, directory: TaskDirectory) -> RenderableType:
+def render_manage_tasks_call(
+    arguments: str, directory: TaskDirectory, *, detail: Detail = Detail.COMPACT
+) -> RenderableType:
     args = parse_tool_arguments(arguments)
     action = one_line(args.get("action", ""))
     task_id = args.get("task_id")
     label = directory.task_label(task_id)
-    subject = Text(overflow="ellipsis", no_wrap=True)
+    overflow = "ellipsis" if detail.is_compact else "fold"
+    subject = Text(overflow=overflow, no_wrap=detail.is_compact)
     if action == "wait":
         subject.append("Waiting for ", style=ThemeKey.TOOL_PARAM)
         subject.append(label, style=ThemeKey.BASH_TOOL_DESCRIPTION)
@@ -328,7 +331,9 @@ def render_manage_tasks_call(arguments: str, directory: TaskDirectory) -> Render
         subject.append(f" {label}", style=ThemeKey.BASH_TOOL_DESCRIPTION)
     else:
         subject.append(action.title() or "List", style=ThemeKey.TOOL_PARAM)
-    return render_tool_call_tree(mark=MARK_PLAN, tool_name="Tasks", details=subject)
+    if detail is Detail.FULL and isinstance(task_id, str) and task_id:
+        subject.append(f" · id: {task_id}", style=ThemeKey.METADATA_DIM)
+    return render_tool_call_tree(mark=MARK_PLAN, tool_name="Tasks", details=subject, overflow=overflow)
 
 
 def render_manage_tasks_result(
@@ -374,13 +379,41 @@ def render_task_control(event: events.TaskControlResultEvent, *, detail: Detail)
 _COMPACT_MESSAGE_MAX_LINES = 2
 
 
-def render_message(direction: Literal["to", "from"], peer: str, body: str, *, detail: Detail) -> RenderableType:
+class _CompactPeerBody:
+    _EXPAND_HINT = "ctrl-o to expand"
+
+    def __init__(self, text: Text) -> None:
+        self.text = text
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        lines = self.text.wrap(console, options.max_width, overflow="fold")
+        visible = list(lines)[:_COMPACT_MESSAGE_MAX_LINES]
+        if len(lines) > len(visible):
+            last = visible[-1]
+            last.truncate(max(0, options.max_width - 1), overflow="crop")
+            last.append("…", style=ThemeKey.TOOL_RESULT_TRUNCATED)
+            hint = Text(self._EXPAND_HINT, style=ThemeKey.TOOL_RESULT_TRUNCATED)
+            if hint.cell_len > options.max_width:
+                hint.plain = "ctrl-o"
+                hint.truncate(options.max_width, overflow="crop")
+            visible.append(hint)
+        yield from console.render(Text("\n").join(visible), options.update(overflow="fold"))
+
+    def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
+        measured = Measurement.get(console, options, self.text)
+        if len(self.text.wrap(console, options.max_width, overflow="fold")) <= _COMPACT_MESSAGE_MAX_LINES:
+            return measured
+        hint_width = min(options.max_width, len(self._EXPAND_HINT))
+        return Measurement(measured.minimum, max(measured.maximum, hint_width))
+
+
+def render_message(
+    direction: Literal["to", "from"], peer: str, body: str, *, detail: Detail, metadata: Text | None = None
+) -> RenderableType:
     """Distinguish outgoing notes from incoming message blocks."""
     body_style = ThemeKey.PEER_MESSAGE_BODY if direction == "to" else ThemeKey.PEER_MESSAGE_INCOMING_BODY
-    text: RenderableType = Text(body.strip(), style=body_style, overflow="fold")
-    if detail.is_compact:
-        # Long lines wrap too; the cap counts rows on screen, not source lines.
-        text = MaxLines(text, _COMPACT_MESSAGE_MAX_LINES, ellipsis_style=ThemeKey.TOOL_RESULT_TRUNCATED)
+    message = Text(body.strip(), style=body_style, overflow="fold")
+    text = _CompactPeerBody(message) if detail.is_compact else message
     if direction == "to":
         header = Text("→ To ", style=ThemeKey.METADATA, overflow="ellipsis", no_wrap=True)
         header.append(peer, style=ThemeKey.METADATA_BOLD)
@@ -390,8 +423,11 @@ def render_message(direction: Literal["to", "from"], peer: str, body: str, *, de
         header = Text(style=ThemeKey.METADATA, overflow="ellipsis", no_wrap=True)
         header.append(peer, style=ThemeKey.PEER_MESSAGE_HEADING)
         header.append(" · Received")
+        rows: list[RenderableType] = [header, text]
+        if metadata is not None and detail is Detail.FULL:
+            rows.append(metadata)
         content = Padding(
-            Quote(Group(header, text, fit=False), prefix="│ ", style=ThemeKey.PEER_MESSAGE_HEADING),
+            Quote(Group(*rows, fit=False), prefix="│ ", style=ThemeKey.PEER_MESSAGE_HEADING),
             0,
             style=ThemeKey.PEER_MESSAGE_BACKGROUND,
             expand=True,
@@ -404,16 +440,13 @@ def render_peer_message(event: events.UserMessageEvent, *, detail: Detail, direc
     if peer is None:
         return Text("Peer message metadata unavailable.", style=ThemeKey.METADATA_DIM)
     sender = directory.message_label(peer.sender_session_id, peer.sender_label, include_type=False)
-    row = render_message("from", sender, peer.body, detail=detail)
-    if detail.is_compact:
-        return row
     meta = Text(
         f"sender: {peer.sender_session_id or peer.sender_label} · recipient: {peer.recipient}\n"
         f"id: {peer.id} · reply_to: {peer.reply_to or '-'}",
         style=ThemeKey.METADATA_DIM,
         overflow="fold",
     )
-    return Group(row, AdaptiveIndent(meta, TOOL_RESULT_INDENT))
+    return render_message("from", sender, peer.body, detail=detail, metadata=meta)
 
 
 def render_sourced_message(
@@ -533,7 +566,7 @@ def render_collaboration_call(
 ) -> RenderableType:
     directory = directory or TaskDirectory()
     if tool_name == tools.MANAGE_TASKS:
-        return render_manage_tasks_call(arguments, directory)
+        return render_manage_tasks_call(arguments, directory, detail=detail)
     if tool_name == tools.MESSAGE_PEER:
         args = parse_tool_arguments(arguments)
         target = directory.message_target_label(str(args.get("target", "")), include_type=False)

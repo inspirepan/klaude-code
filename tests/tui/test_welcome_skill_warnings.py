@@ -20,9 +20,9 @@ def _print_welcome(event: events.WelcomeEvent) -> str:
     return out.getvalue()
 
 
-def _print_welcome_context(event: events.WelcomeContextEvent) -> str:
+def _print_welcome_context(event: events.WelcomeContextEvent, *, width: int = 200) -> str:
     out = io.StringIO()
-    console = Console(file=out, force_terminal=False, width=200, theme=get_theme().app_theme)
+    console = Console(file=out, force_terminal=False, width=width, theme=get_theme().app_theme)
     renderable = render_welcome_context(event)
     if renderable is not None:
         console.print(renderable)
@@ -196,9 +196,10 @@ def test_render_welcome_shows_startup_update_and_shortcuts() -> None:
     assert "PyPI 9.9.9 available." in output
     assert "shortcuts" in output
     assert "├── @ files · / commands · // skills · ! shell" in output
-    assert "ctrl-l change model" in output
+    assert "ctrl-l to change model" in output
+    assert "ctrl-o to toggle transcript detail" in output
+    assert "? to see all shortcuts" in output
     assert "(this chat)" not in output
-    assert "paste image" in output
     assert "├──" in output
 
 
@@ -213,6 +214,23 @@ def test_render_welcome_skips_legacy_model_only_event() -> None:
     assert render_welcome(event) is None
 
 
+def test_expanded_skill_grid_uses_rich_width_and_long_names_get_their_own_space() -> None:
+    long_name = "one-" + "extra-long-" * 6 + "skill"
+    event = events.WelcomeContextEvent(
+        session_id="s1",
+        work_dir="/tmp",
+        loaded_skills={
+            "user": [long_name, "alpha", "bravo", "charlie", "delta"],
+            "project": ["local-one", "local-two"],
+        },
+    )
+    wide = _print_welcome_context(event, width=60)
+    narrow = _print_welcome_context(event, width=28)
+    assert "alpha | bravo | charlie | delta" in wide
+    assert "alpha | bravo | charlie | delta" not in narrow
+    assert "alpha | bravo" in narrow and "charlie | delta" in narrow
+    assert "user skills" in wide and "project skills" in wide and "local-one | local-two" in wide
+    assert "…" not in wide and "…" not in narrow
 def test_render_welcome_hides_startup_shortcuts_without_startup_info() -> None:
     llm_config = LLMConfigParameter(
         protocol=LLMClientProtocol.OPENAI,

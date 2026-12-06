@@ -239,7 +239,8 @@ def test_full_output_preserves_blank_lines_whitespace_and_literal_markup() -> No
     assert lines[markup_index].startswith(" " * 14)
     assert not lines[markup_index + 1].strip()
     assert lines[markup_index + 2].startswith(" " * 16)
-    assert "next_offset 123 · has_more" in rendered
+    assert f"More output: /tasks output {_TASK_ID} 123" in rendered
+    assert "Log: /tmp/shell-output.log" in rendered
     console = _console()
     renderable = render_tool_result(_event(ui_extra), detail=Detail.FULL)
     assert renderable is not None
@@ -309,7 +310,7 @@ def test_list_and_output_limits_preserve_late_failures_and_output_tail() -> None
     assert "failed · exit 9 · bad run" in rendered
     assert "output-0" in rendered
     assert "output-19" in rendered
-    assert f"more {20 - limit} lines" in rendered
+    assert f"{20 - limit} more lines" in rendered
 
 
 def test_empty_task_list_and_expired_output_are_explained() -> None:
@@ -346,7 +347,21 @@ def test_old_persisted_json_uses_structured_rendering(legacy_kind: str, detail: 
     assert "output_path" not in rendered
     if legacy_kind == "output":
         assert ("  old output" in rendered) == (detail == Detail.FULL)
-        assert "next_offset 22 · has_more" in rendered
+        assert f"More output: /tasks output {_TASK_ID} 22" in rendered
+
+
+def test_full_output_distinguishes_interface_limit_and_end_of_read_page() -> None:
+    result = ShellTaskUIExtra(
+        action="output",
+        tasks=[_task()],
+        output="entry 1\nentry 2\nentry 3\nentry 4",
+        next_offset=37,
+    )
+    rendered = _render(render_tool_result(_event(result), detail=Detail.FULL, max_lines=2))
+    assert "entry 1" in rendered and "entry 4" in rendered
+    assert "… (2 more lines)" in rendered
+    assert "Read through offset 37" in rendered
+    assert "/tasks output" not in rendered
 
 
 @pytest.mark.parametrize("result", ["{broken json", '{"unknown": "data"}', "Output saved to /tmp/output.log"])

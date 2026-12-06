@@ -142,11 +142,11 @@ def render_web_search_results(items: list[WebSearchResultItem], *, detail: Detai
     )
 
 
-def render_web_fetch_tool_call(arguments: str) -> RenderableType:
+def render_web_fetch_tool_call(arguments: str, *, detail: Detail = Detail.COMPACT) -> RenderableType:
     tool_name = get_tool_display_name(tools.WEB_FETCH, arguments)
 
     try:
-        payload: dict[str, str] = json.loads(arguments)
+        payload: Any = json.loads(arguments)
     except json.JSONDecodeError:
         summary = Text(
             arguments.strip()[:INVALID_TOOL_CALL_MAX_LENGTH],
@@ -154,17 +154,22 @@ def render_web_fetch_tool_call(arguments: str) -> RenderableType:
         )
         return render_tool_call_tree(mark=MARK_WEB_FETCH, tool_name=tool_name, details=summary)
 
-    url = payload.get("url", "")
-    summary = Text(_truncate_url(url), ThemeKey.TOOL_PARAM_FILE_PATH) if url else Text("(no url)", ThemeKey.TOOL_PARAM)
+    url = payload.get("url") if isinstance(payload, dict) else None
+    if isinstance(url, str) and url:
+        summary = Text(_truncate_url(url) if detail.is_compact else url, ThemeKey.TOOL_PARAM_FILE_PATH)
+    else:
+        summary = Text("(no url)", ThemeKey.TOOL_PARAM)
 
-    return render_tool_call_tree(mark=MARK_WEB_FETCH, tool_name=tool_name, details=summary)
+    return render_tool_call_tree(
+        mark=MARK_WEB_FETCH, tool_name=tool_name, details=summary, overflow="ellipsis" if detail.is_compact else "fold"
+    )
 
 
-def render_web_search_tool_call(arguments: str) -> RenderableType:
+def render_web_search_tool_call(arguments: str, *, detail: Detail = Detail.COMPACT) -> RenderableType:
     tool_name = get_tool_display_name(tools.WEB_SEARCH, arguments)
 
     try:
-        payload: dict[str, Any] = json.loads(arguments)
+        payload: Any = json.loads(arguments)
     except json.JSONDecodeError:
         summary = Text(
             arguments.strip()[:INVALID_TOOL_CALL_MAX_LENGTH],
@@ -172,15 +177,15 @@ def render_web_search_tool_call(arguments: str) -> RenderableType:
         )
         return render_tool_call_tree(mark=MARK_WEB_SEARCH, tool_name=tool_name, details=summary)
 
-    query = payload.get("query", "")
-    max_results = payload.get("max_results")
+    query = payload.get("query") if isinstance(payload, dict) else None
+    max_results = payload.get("max_results") if isinstance(payload, dict) else None
 
     summary = Text("", ThemeKey.TOOL_PARAM)
-    if query:
+    if isinstance(query, str) and query:
         # Truncate long queries
         display_query = (
             query
-            if len(query) <= QUERY_DISPLAY_TRUNCATE_LENGTH
+            if not detail.is_compact or len(query) <= QUERY_DISPLAY_TRUNCATE_LENGTH
             else query[: QUERY_DISPLAY_TRUNCATE_LENGTH - 1] + "\u2026"
         )
         summary.append(display_query, ThemeKey.TOOL_PARAM)
@@ -190,4 +195,6 @@ def render_web_search_tool_call(arguments: str) -> RenderableType:
     if isinstance(max_results, int) and max_results != WEB_SEARCH_DEFAULT_MAX_RESULTS:
         summary.append(f" (max {max_results})", ThemeKey.TOOL_TIMEOUT)
 
-    return render_tool_call_tree(mark=MARK_WEB_SEARCH, tool_name=tool_name, details=summary)
+    return render_tool_call_tree(
+        mark=MARK_WEB_SEARCH, tool_name=tool_name, details=summary, overflow="ellipsis" if detail.is_compact else "fold"
+    )

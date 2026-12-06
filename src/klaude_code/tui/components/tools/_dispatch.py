@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 from rich.console import Group, RenderableType
+from rich.padding import Padding
 from rich.text import Text
 
 from klaude_code.protocol import events, tools
@@ -9,6 +10,7 @@ from klaude_code.protocol.background_task import ACTIVE_TASK_STATUSES
 from klaude_code.protocol.models import (
     AskUserQuestionSummaryUIExtra,
     DiffUIExtra,
+    ImageUIExtra,
     MarkdownDocUIExtra,
     MultiUIExtra,
     ReadPreviewUIExtra,
@@ -49,7 +51,7 @@ from klaude_code.tui.components.tools._question import (
     render_ask_user_question_tool_call,
     render_ask_user_question_tool_result,
 )
-from klaude_code.tui.components.tools._read import render_read_preview, render_read_tool_call
+from klaude_code.tui.components.tools._read import render_full_read_result, render_read_preview, render_read_tool_call
 from klaude_code.tui.components.tools._todo import render_todo, render_todo_message
 from klaude_code.tui.components.tools._web import (
     extract_web_result_for_display,
@@ -69,6 +71,7 @@ def render_tool_call(
     *,
     shell_task: ShellTaskSnapshot | None = None,
     task_directory: "TaskDirectory | None" = None,
+    detail: Detail = Detail.COMPACT,
 ) -> RenderableType | None:
     """Unified entry point for rendering tool calls.
 
@@ -81,7 +84,7 @@ def render_tool_call(
     if e.tool_name in {tools.MANAGE_TASKS, tools.LIST_PEERS, tools.MESSAGE_PEER}:
         from klaude_code.tui.components.background_tasks import render_collaboration_call
 
-        return render_collaboration_call(e.tool_name, e.arguments, task_directory)
+        return render_collaboration_call(e.tool_name, e.arguments, task_directory, detail=detail)
 
     match e.tool_name:
         case tools.READ:
@@ -95,19 +98,19 @@ def render_tool_call(
         case tools.BASH:
             return render_bash_tool_call(e.arguments)
         case tools.MANAGE_SHELL:
-            return render_manage_shell_tool_call(e.arguments, shell_task=shell_task)
+            return render_manage_shell_tool_call(e.arguments, shell_task=shell_task, detail=detail)
         case tools.APPLY_PATCH:
             return render_apply_patch_tool_call(e.arguments)
         case tools.TODO_WRITE:
             return None
         case tools.WEB_FETCH:
-            return render_web_fetch_tool_call(e.arguments)
+            return render_web_fetch_tool_call(e.arguments, detail=detail)
         case tools.WEB_SEARCH:
-            return render_web_search_tool_call(e.arguments)
+            return render_web_search_tool_call(e.arguments, detail=detail)
         case tools.ASK_USER_QUESTION:
             return render_ask_user_question_tool_call(e.arguments)
         case _:
-            return render_generic_tool_call(e.tool_name, e.arguments)
+            return render_generic_tool_call(e.tool_name, e.arguments, detail=detail)
 
 
 def _extract_diff(ui_extra: ToolResultUIExtra | None) -> DiffUIExtra | None:
@@ -170,6 +173,32 @@ def render_markdown_doc(
 def _file_change_count(ui_extra: ToolResultUIExtra | None) -> int:
     items = ui_extra.items if isinstance(ui_extra, MultiUIExtra) else [ui_extra]
     return sum(len(item.files) if isinstance(item, DiffUIExtra) else 1 for item in items if item is not None)
+
+
+def _render_diff_panels(
+    diff: DiffUIExtra,
+    *,
+    fold: bool,
+    show_file_names: bool = False,
+    indent: int = TOOL_RESULT_INDENT,
+) -> RenderableType:
+    if fold or not diff.files:
+        content = r_diffs.render_structured_diff(diff, show_file_name=show_file_names or None, fold=fold)
+        return render_result_panel(content, indent=indent)
+
+    sections: list[RenderableType] = []
+    for file in diff.files:
+        source, arrow, target = file.file_path.partition(" → ")
+        header = render_path(source, ThemeKey.DIFF_FILE_NAME)
+        if arrow:
+            header.append(arrow)
+            header.append_text(render_path(target, ThemeKey.DIFF_FILE_NAME))
+        header.append(" (")
+        header.append_text(r_diffs.render_diff_stats(file, show_zero=True))
+        header.append(")")
+        body = r_diffs.render_structured_diff(DiffUIExtra(files=[file]), show_file_name=False)
+        sections.extend((Padding(header, (0, 0, 0, indent), expand=False), render_result_panel(body, indent=indent)))
+    return Group(*sections)
 
 
 class FileChangeStat(BaseModel):
@@ -252,7 +281,7 @@ def render_tool_result(
         )
 
     # Render multiple ui blocks if present
-    if isinstance(e.ui_extra, MultiUIExtra) and e.ui_extra.items:
+    if e.tool_name != tools.READ and isinstance(e.ui_extra, MultiUIExtra) and e.ui_extra.items:
         rendered: list[RenderableType] = []
         show_patch_file_names = e.tool_name == tools.APPLY_PATCH and _file_change_count(e.ui_extra) > 1
         for item in e.ui_extra.items:
@@ -267,15 +296,7 @@ def render_tool_result(
                     )
                 )
             elif isinstance(item, DiffUIExtra):
-                rendered.append(
-                    render_result_panel(
-                        r_diffs.render_structured_diff(
-                            item,
-                            show_file_name=show_patch_file_names,
-                            fold=fold_diffs,
-                        )
-                    )
-                )
+                rendered.append(_render_diff_panels(item, show_file_names=show_patch_file_names, fold=fold_diffs))
         return Group(*rendered) if rendered else None
 
     diff_ui = _extract_diff(e.ui_extra)
@@ -298,32 +319,29 @@ def render_tool_result(
 
     match e.tool_name:
         case tools.READ:
-            if isinstance(e.ui_extra, ReadPreviewUIExtra):
-                return pad_result(render_read_preview(e.ui_extra))
-            return None
+            items = e.ui_extra.items if isinstance(e.ui_extra, MultiUIExtra) else [e.ui_extra]
+            if e.is_error:
+                return _render_fallback()
+            if any(isinstance(item, ImageUIExtra) for item in items):
+                return None
+            preview = next((item for item in items if isinstance(item, ReadPreviewUIExtra)), None)
+            if detail.is_compact:
+                return pad_result(render_read_preview(preview)) if preview is not None else None
+            content = render_full_read_result(e.result, preview=preview, max_lines=max_lines)
+            return pad_result(content) if content is not None else None
         case tools.EDIT:
-            return render_result_panel(
-                r_diffs.render_structured_diff(diff_ui, fold=fold_diffs) if diff_ui else Text("")
-            )
+            return _render_diff_panels(diff_ui, fold=fold_diffs) if diff_ui else render_result_panel(Text(""))
         case tools.WRITE:
             if md_ui:
                 # Markdown docs already include their own 2-character indent.
                 return render_markdown_doc(md_ui, code_theme=code_theme, fold=fold_diffs)
-            return render_result_panel(
-                r_diffs.render_structured_diff(diff_ui, fold=fold_diffs) if diff_ui else Text("")
-            )
+            return _render_diff_panels(diff_ui, fold=fold_diffs) if diff_ui else render_result_panel(Text(""))
         case tools.APPLY_PATCH:
             if md_ui:
                 # Markdown docs already include their own 2-character indent.
                 return render_markdown_doc(md_ui, code_theme=code_theme, fold=fold_diffs)
             if diff_ui:
-                return render_result_panel(
-                    r_diffs.render_structured_diff(
-                        diff_ui,
-                        show_file_name=len(diff_ui.files) > 1,
-                        fold=fold_diffs,
-                    )
-                )
+                return _render_diff_panels(diff_ui, fold=fold_diffs)
             return _render_fallback()
         case tools.TODO_WRITE:
             if isinstance(e.ui_extra, TodoListUIExtra):
@@ -445,12 +463,7 @@ def render_compact_file_change(
         # Flush with the sub-agent header: the block's gutter and the panel border
         # already mark the nesting, so an extra indent would be a third boundary.
         if isinstance(item, DiffUIExtra):
-            rendered.append(
-                render_result_panel(
-                    r_diffs.render_structured_diff(item, show_file_name=show_file_names),
-                    indent=0,
-                )
-            )
+            rendered.append(_render_diff_panels(item, fold=False, indent=0))
         elif e.tool_name in (tools.WRITE, tools.APPLY_PATCH) and isinstance(item, MarkdownDocUIExtra):
             rendered.append(render_markdown_doc(item, code_theme=code_theme, show_file_path=show_file_names, indent=0))
     if not rendered:

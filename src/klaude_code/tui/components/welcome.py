@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
-from rich.console import Group, RenderableType
+from rich.cells import cell_len
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
+from rich.padding import Padding
 from rich.text import Text
 from rich.tree import Tree
 
@@ -13,6 +14,7 @@ from klaude_code.log import is_debug_enabled
 from klaude_code.protocol import events
 from klaude_code.tui.components.rich.quote import Quote
 from klaude_code.tui.components.rich.theme import ThemeKey
+from klaude_code.tui.layout import INDENT_STEP
 from klaude_code.tui.transcript_detail import Detail
 from klaude_code.update import get_display_version
 
@@ -235,31 +237,36 @@ def _build_multi_column_tree(
 ) -> Tree:
     """Build a Tree with grouped children displayed in multi-column layout."""
     tree = _RoundedTree(Text(title, style=ThemeKey.WELCOME_HIGHLIGHT), guide_style=ThemeKey.LINES)
-    # 12 = quote prefix (3) + tree guide indent (4) + margin (3) + item indent (2)
-    content_width = shutil.get_terminal_size().columns - 12
-    sep = " | "
     for scope, items in grouped_items:
-        max_name_width = max(item.cell_len for item in items)
-        num_cols = min(4, max(1, (content_width + len(sep)) // (max_name_width + len(sep))))
-        # Compute per-column max widths for this group
-        col_widths = [0] * num_cols
-        for i, item in enumerate(items):
-            col_widths[i % num_cols] = max(col_widths[i % num_cols], item.cell_len)
-        scope_text = Text()
-        scope_text.append(scope, style=ThemeKey.WELCOME_SCOPE)
-        for i, item in enumerate(items):
-            col = i % num_cols
-            if col == 0:
-                scope_text.append("\n")
-                scope_text.append("  ", style=ThemeKey.WELCOME_INFO)
-            else:
-                scope_text.append(sep, style=ThemeKey.LINES)
-            is_last_in_row = (col == num_cols - 1) or (i == len(items) - 1)
-            scope_text.append_text(item)
-            if not is_last_in_row:
-                scope_text.append(" " * (col_widths[col] - item.cell_len), style=ThemeKey.WELCOME_INFO)
-        tree.add(scope_text)
+        tree.add(
+            Group(Text(scope, style=ThemeKey.WELCOME_SCOPE), Padding(_ContextItems(items), (0, 0, 0, INDENT_STEP)))
+        )
     return tree
+
+
+class _ContextItems:
+    def __init__(self, items: list[Text]) -> None:
+        self.items = items
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        separator = " | "
+        separator_width = cell_len(separator)
+        row = Text(overflow="fold")
+        width = columns = 0
+        for item in self.items:
+            item_width = item.cell_len
+            if columns and (columns == 4 or width + separator_width + item_width > options.max_width):
+                yield row
+                row = Text(overflow="fold")
+                width = columns = 0
+            if columns:
+                row.append(separator, style=ThemeKey.LINES)
+                width += separator_width
+            row.append_text(item)
+            width += item_width
+            columns += 1
+        if columns:
+            yield row
 
 
 def _build_update_tree(update_info: events.WelcomeUpdateInfo) -> Tree:
@@ -288,12 +295,12 @@ def _build_shortcuts_tree() -> Tree:
     key_items = [
         ("ctrl-l", "change model"),
         ("ctrl-o", "toggle transcript detail"),
-        ("ctrl-v", "paste image"),
+        ("?", "see all shortcuts"),
     ]
     for key, desc in key_items:
         row = Text()
         row.append(key, style=ThemeKey.WELCOME_SHORTCUT)
-        row.append(f" {desc}", style=ThemeKey.WELCOME_INFO)
+        row.append(f" to {desc}", style=ThemeKey.WELCOME_INFO)
         tree.add(row)
     return tree
 

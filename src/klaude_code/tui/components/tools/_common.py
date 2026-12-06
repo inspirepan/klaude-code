@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from rich import box
-from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.constrain import Constrain
 from rich.measure import Measurement
 from rich.padding import Padding
@@ -13,11 +13,18 @@ from rich.style import Style, StyleType
 from rich.text import Text
 
 from klaude_code.const import DIFF_MAX_RENDER_WIDTH, INVALID_TOOL_CALL_MAX_LENGTH
+from klaude_code.protocol import tools
 from klaude_code.protocol.sub_agent import is_sub_agent_tool as _is_sub_agent_tool
-from klaude_code.tui.components.common import create_grid, shorten_path, truncate_middle, truncate_middle_lines
+from klaude_code.tui.components.common import (
+    create_grid,
+    shorten_path,
+    truncate_head_lines,
+    truncate_middle,
+    truncate_middle_lines,
+)
 from klaude_code.tui.components.rich.quote import TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
-from klaude_code.tui.layout import GUTTER_WIDTH, L1_CONTENT_INDENT, L1_MARK_INDENT
+from klaude_code.tui.layout import GUTTER_WIDTH, INDENT_STEP, L1_CONTENT_INDENT, L1_MARK_INDENT
 from klaude_code.tui.transcript_detail import Detail
 from klaude_code.tui.workspace import active_work_dir
 
@@ -45,7 +52,7 @@ SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES = 6
 # bullet occupies column 0 and its prose column 2, so tool marks start at column 2.
 TOOL_GROUP_INDENT = L1_MARK_INDENT
 # Pads short tool names ("Bash", "Read") so the subject column lines up across rows.
-# Longer names ("Update To-Dos") simply push their own subject right.
+# Longer names put their subject on the next line at the same column.
 TOOL_NAME_COLUMN_WIDTH = 6
 # Column where a tool's subject (command, path, query) starts: group indent, the
 # "$ " mark, the name column, and the grid's cell padding. Textual tool output
@@ -77,7 +84,8 @@ class AdaptiveIndent:
     def _effective_indent(self, max_width: int) -> int:
         # A surrounding gutter already occupies part of the original margin.
         available_width = max_width + self.shared_indent
-        return max(0, min(self.indent, available_width - MIN_INDENTED_CONTENT_WIDTH) - self.shared_indent)
+        available_indent = (available_width - MIN_INDENTED_CONTENT_WIDTH) // INDENT_STEP * INDENT_STEP
+        return max(0, min(self.indent, available_indent) - self.shared_indent)
 
     def __rich_console__(self, console: "Console", options: "ConsoleOptions") -> "RenderResult":
         padded = Padding(self.renderable, (0, 0, 0, self._effective_indent(options.max_width)), expand=False)
@@ -154,15 +162,16 @@ def render_tool_call_tree(
     overflow: Literal["fold", "crop", "ellipsis", "ignore"] = "ellipsis",
     mark_style: StyleType = ThemeKey.TOOL_MARK,
 ) -> RenderableType:
-    grid = create_grid(overflow=overflow, label_min_width=TOOL_NAME_COLUMN_WIDTH)
-    grid.add_row(
-        Text(tool_name, style=ThemeKey.TOOL_NAME),
-        details if details is not None else Text(""),
-    )
-
-    return Padding(
+    name = Text(tool_name, style=ThemeKey.TOOL_NAME, overflow=overflow)
+    split = name.cell_len > TOOL_NAME_COLUMN_WIDTH
+    heading: RenderableType = name
+    if details is not None and not split:
+        grid = create_grid(overflow=overflow, label_min_width=TOOL_NAME_COLUMN_WIDTH)
+        grid.add_row(name, details)
+        heading = grid
+    row = Padding(
         TreeQuote.for_tool_call(
-            grid,
+            heading,
             mark=mark,
             style=ThemeKey.TOOL_RESULT_TREE_PREFIX,
             style_first=mark_style,
@@ -170,9 +179,40 @@ def render_tool_call_tree(
         (0, 0, 0, TOOL_GROUP_INDENT),
         expand=False,
     )
+    if not split or details is None or (isinstance(details, Text) and not details):
+        return row
+    if isinstance(details, Text) and details.overflow is None:
+        details = details.copy()
+        details.overflow = overflow
+    return Group(row, AdaptiveIndent(details, TOOL_SUBJECT_INDENT))
 
 
-def render_generic_tool_call(tool_name: str, arguments: str, markup: str = MARK_GENERIC) -> RenderableType:
+def _structured_tool_arguments(payload: dict[str, object] | list[object]) -> Text:
+    lines: list[str] = []
+
+    def append(value: object, *, indent: int, label: str = "") -> None:
+        prefix = " " * indent
+        if isinstance(value, (dict, list)) and value:
+            if label:
+                lines.append(f"{prefix}{label}")
+                indent += INDENT_STEP
+            if isinstance(value, dict):
+                for key, item in cast(dict[str, object], value).items():
+                    append(item, indent=indent, label=f"{key}:")
+            else:
+                for item in cast(list[object], value):
+                    append(item, indent=indent, label="-")
+        else:
+            separator = " " if label else ""
+            lines.append(f"{prefix}{label}{separator}{json.dumps(value, ensure_ascii=False)}")
+
+    append(payload, indent=0)
+    return Text("\n".join(lines), style=ThemeKey.TOOL_PARAM, overflow="fold")
+
+
+def render_generic_tool_call(
+    tool_name: str, arguments: str, markup: str = MARK_GENERIC, *, detail: Detail = Detail.COMPACT
+) -> RenderableType:
     if not arguments:
         return render_tool_call_tree(mark=markup, tool_name=tool_name, details=None)
 
@@ -185,7 +225,9 @@ def render_generic_tool_call(tool_name: str, arguments: str, markup: str = MARK_
             style=ThemeKey.INVALID_TOOL_CALL_ARGS,
         )
     else:
-        if isinstance(payload, dict):
+        if detail is Detail.FULL and isinstance(payload, (dict, list)):
+            details = _structured_tool_arguments(cast(dict[str, object] | list[object], payload))
+        elif isinstance(payload, dict):
             payload_dict = cast(dict[str, Any], payload)
             if len(payload_dict) == 0:
                 details = Text("", ThemeKey.TOOL_PARAM)
@@ -199,7 +241,9 @@ def render_generic_tool_call(tool_name: str, arguments: str, markup: str = MARK_
         else:
             details = Text(str(payload)[:INVALID_TOOL_CALL_MAX_LENGTH], style=ThemeKey.INVALID_TOOL_CALL_ARGS)
 
-    return render_tool_call_tree(mark=markup, tool_name=tool_name, details=details)
+    return render_tool_call_tree(
+        mark=markup, tool_name=tool_name, details=details, overflow="ellipsis" if detail.is_compact else "fold"
+    )
 
 
 def tool_result_style(status: ToolResultStatus, *, success_style: str = ThemeKey.TOOL_RESULT) -> str:
@@ -237,7 +281,8 @@ def render_fallback_tool_result(
     detail: Detail = Detail.COMPACT,
     max_lines: int = FULL_TOOL_RESULT_MAX_LINES,
 ) -> RenderableType:
-    del tool_name
+    if detail is Detail.FULL and status == "success" and tool_name not in {tools.BASH, tools.MANAGE_SHELL}:
+        return truncate_head_lines(result, max_lines=max_lines, base_style=ThemeKey.TOOL_RESULT)
     return render_generic_tool_result(result, status=status, detail=detail, max_lines=max_lines)
 
 

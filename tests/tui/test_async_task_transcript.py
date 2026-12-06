@@ -1044,8 +1044,8 @@ def test_peer_message_caps_actual_body_rows_under_left_aligned_title(
 
     compact = plain(Detail.COMPACT)
     rows = compact.splitlines()
-    body_rows = rows[1:]
-    assert len(rows) == 3 and len(body_rows) == 2
+    body_rows = rows[1:3]
+    assert len(rows) == 4
     assert body_rows[-1].rstrip().endswith("…")
     assert "more lines" not in compact
     if width >= 32:
@@ -1055,6 +1055,7 @@ def test_peer_message_caps_actual_body_rows_under_left_aligned_title(
         assert rows[0].rstrip().endswith("peer" if direction == "to" else "…")
     prefix = "    │ " if direction == "to" else "  │ "
     assert all(row.startswith(prefix) for row in body_rows)
+    assert rows[3].rstrip() == prefix + ("ctrl-o to expand" if width >= 32 else "ctrl-o")
     assert "│" in compact
     assert not any(char in compact for char in "╭╮╰╯─")
     expanded = plain(Detail.FULL)

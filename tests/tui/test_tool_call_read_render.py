@@ -51,7 +51,7 @@ def test_render_read_skill_path_segment_styles(tmp_path: Path, monkeypatch: pyte
     console = Console(width=120, record=False, force_terminal=False, theme=get_theme().app_theme)
     file_path = tmp_path / ".claude/skills/commit/SKILL.md"
     arguments = json.dumps({"file_path": str(file_path)})
-    line = console.render_lines(render_read_tool_call(arguments), console.options, pad=False)[0]
+    line = console.render_lines(render_read_tool_call(arguments), console.options, pad=False)[1]
 
     full_text = "".join(segment.text for segment in line)
     suffix = "commit/SKILL.md"

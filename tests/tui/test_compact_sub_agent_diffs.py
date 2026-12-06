@@ -128,15 +128,21 @@ def test_compact_sub_agent_edits_print_nothing_and_sum_up_in_the_run_block() -> 
 
 
 def test_ctrl_t_shows_each_sub_agent_diff_under_its_run_block() -> None:
-    detail = TranscriptDetail(Detail.COMPACT)
-    detail.toggle_diffs()
-    renderer = _renderer_with_child(detail)
-    _record(renderer, _change(tools.EDIT, "edit-1", _diff()))
+    renderer = _renderer_with_child(_diffs_expanded())
+    other_file = _diff().files[0].model_copy(update={"file_path": "src/other.py", "stats_remove": 2})
+    _record(
+        renderer,
+        _change(tools.EDIT, "edit-1", _diff()),
+        _change(tools.APPLY_PATCH, "patch-1", DiffUIExtra(files=[other_file])),
+    )
 
     block = _finish(renderer)
-    assert any(line.rstrip().endswith("± 1 file  +1") for line in block.splitlines())
-    assert any(line.rstrip().endswith("./src/demo.py  +1") for line in block.splitlines())
-    assert "new_value = 1" in block and "╭" in block
+    lines = [line.rstrip() for line in block.splitlines()]
+    assert any(line.endswith("± 2 files  +2  -2") for line in lines)
+    for path, stats in [("src/demo.py", "+1"), ("src/other.py", "+1 -2")]:
+        header = lines.index(f"▌   ./{path} ({stats})")
+        assert lines[header + 1].startswith("▌   ╭")
+        assert "new_value = 1" in lines[header + 2]
 
 
 def test_sub_agent_changes_keep_per_file_counts_with_long_paths() -> None:

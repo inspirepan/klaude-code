@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -106,11 +107,35 @@ def format_more_lines_indicator(hidden_lines: int, *, indent: int = 0) -> str:
     return f"{' ' * max(0, indent)}… (more {hidden_lines} lines)"
 
 
+def format_preview_omission(hidden_lines: int) -> str:
+    label = "line" if hidden_lines == 1 else "lines"
+    return f"… ({hidden_lines} more {label})"
+
+
+def truncate_head_lines(
+    text: str,
+    *,
+    max_lines: int,
+    base_style: str | Style | None = None,
+) -> Text:
+    """Keep the leading source lines and let Rich wrap them to the current width."""
+    lines = text.splitlines()
+    out = Text(style=base_style or "", overflow="fold")
+    visible = lines[: max(0, max_lines)]
+    out.append("\n".join(visible))
+    if len(lines) > len(visible):
+        if visible:
+            out.append("\n")
+        out.append(format_preview_omission(len(lines) - len(visible)), style=ThemeKey.TOOL_RESULT_TRUNCATED)
+    return out
+
+
 def truncate_middle_lines(
     text: str,
     *,
     max_lines: int,
     base_style: str | Style | None = None,
+    format_omission: Callable[[int], str] = format_more_lines_indicator,
 ) -> Text:
     """Keep source formatting while limiting output to equally split head and tail lines."""
     style = base_style if base_style is not None else ""
@@ -118,14 +143,15 @@ def truncate_middle_lines(
     if len(lines) <= max_lines:
         return Text(text, style=style, overflow="fold")
 
-    head_count = max_lines // 2
-    tail_count = max_lines - head_count
-    hidden_count = len(lines) - max_lines
-    out = Text("\n".join(lines[:head_count]), style=style, overflow="fold")
-    out.append("\n")
-    out.append(format_more_lines_indicator(hidden_count), style=ThemeKey.TOOL_RESULT_TRUNCATED)
-    out.append("\n")
-    out.append("\n".join(lines[-tail_count:]), style=style)
+    limit = max(0, max_lines)
+    head_count = limit // 2
+    tail_count = limit - head_count
+    out = Text(style=style, overflow="fold")
+    if head_count:
+        out.append("\n".join(lines[:head_count]) + "\n")
+    out.append(format_omission(len(lines) - limit), style=ThemeKey.TOOL_RESULT_TRUNCATED)
+    if tail_count:
+        out.append("\n" + "\n".join(lines[-tail_count:]), style=style)
     return out
 
 

@@ -10,7 +10,7 @@ from rich.text import Text
 
 from klaude_code.protocol.models import ShellTaskUIExtra, ToolResultUIExtra
 from klaude_code.protocol.shell_task import ShellTaskOutput, ShellTaskSnapshot
-from klaude_code.tui.components.common import truncate_middle_lines
+from klaude_code.tui.components.common import format_preview_omission, truncate_middle_lines
 from klaude_code.tui.components.rich.theme import ThemeKey
 from klaude_code.tui.components.tools._common import (
     BASH_DESCRIPTION_COLUMN_WIDTH,
@@ -19,7 +19,6 @@ from klaude_code.tui.components.tools._common import (
     MARK_BASH,
     MARK_CALLBACK,
     MIN_INDENTED_CONTENT_WIDTH,
-    TOOL_RESULT_INDENT,
     TOOL_SUBJECT_INDENT,
     AdaptiveIndent,
     render_tool_call_tree,
@@ -32,7 +31,9 @@ _LEGACY_MAX_CHARS = 2 * 1024 * 1024
 _FAILURE_STATUSES = {"failed", "timed_out", "lost"}
 
 
-def render_manage_shell_subject(arguments: str, *, shell_task: ShellTaskSnapshot | None = None) -> Text:
+def render_manage_shell_subject(
+    arguments: str, *, shell_task: ShellTaskSnapshot | None = None, detail: Detail = Detail.COMPACT
+) -> Text:
     args = parse_tool_arguments(arguments)
     action = one_line(args.get("action", "")).title()
     line = Text(overflow="fold")
@@ -46,9 +47,11 @@ def render_manage_shell_subject(arguments: str, *, shell_task: ShellTaskSnapshot
                 line.append(" ")
                 line.append(description, style=ThemeKey.BASH_TOOL_DESCRIPTION)
             task_id = shell_task.task_id
-        # The ID only stands in for a task the reader cannot otherwise name.
-        if not description and isinstance(task_id, str) and task_id:
-            line.append(f" {task_id[:8]}", style=ThemeKey.METADATA_DIM)
+        if isinstance(task_id, str) and task_id:
+            if detail is Detail.FULL:
+                line.append(f" · id: {task_id}", style=ThemeKey.METADATA_DIM)
+            elif not description:
+                line.append(f" {task_id[:8]}", style=ThemeKey.METADATA_DIM)
     wait_ms = args.get("wait_ms")
     if action == "Wait" and isinstance(wait_ms, int) and not isinstance(wait_ms, bool) and wait_ms != 10000:
         line.append(f" · {wait_ms / 1000:g}s", style=ThemeKey.METADATA_DIM)
@@ -58,8 +61,10 @@ def render_manage_shell_subject(arguments: str, *, shell_task: ShellTaskSnapshot
     return line
 
 
-def render_manage_shell_tool_call(arguments: str, *, shell_task: ShellTaskSnapshot | None = None) -> RenderableType:
-    return ManageShellRow(render_manage_shell_subject(arguments, shell_task=shell_task))
+def render_manage_shell_tool_call(
+    arguments: str, *, shell_task: ShellTaskSnapshot | None = None, detail: Detail = Detail.COMPACT
+) -> RenderableType:
+    return ManageShellRow(render_manage_shell_subject(arguments, shell_task=shell_task, detail=detail))
 
 
 class ManageShellRow:
@@ -72,7 +77,7 @@ class ManageShellRow:
         row = render_tool_call_tree(
             mark=self.mark, tool_name="Shell", details=None if narrow else self.subject, overflow="fold"
         )
-        return Group(row, AdaptiveIndent(self.subject, TOOL_RESULT_INDENT)) if narrow else row
+        return Group(row, AdaptiveIndent(self.subject, TOOL_SUBJECT_INDENT)) if narrow else row
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         yield from console.render(self.render_for_width(options.max_width), options)
@@ -230,16 +235,31 @@ def render_manage_shell_result(
         if ui_extra.output == "":
             sections.append(Text("(no output)", style=ThemeKey.METADATA_DIM))
         else:
-            output = truncate_middle_lines(ui_extra.output, max_lines=limit, base_style=ThemeKey.TOOL_RESULT)
+            output = truncate_middle_lines(
+                ui_extra.output,
+                max_lines=limit,
+                base_style=ThemeKey.TOOL_RESULT,
+                format_omission=format_preview_omission,
+            )
             # A final newline belongs to Console, not Text (Rich 14/15 compatibility).
             if output.plain.endswith("\n"):
                 output = output[:-1]
             sections.append(output)
-    if ui_extra.next_offset is not None or ui_extra.truncated:
-        page_hint = f"next_offset {ui_extra.next_offset}" if ui_extra.next_offset is not None else ""
-        if ui_extra.truncated:
-            page_hint += " · has_more" if page_hint else "has_more"
+    if ui_extra.truncated:
+        offset = ui_extra.next_offset
+        if len(tasks) == 1 and offset is not None:
+            page_hint = f"More output: /tasks output {tasks[0].task_id} {offset}"
+        elif offset is not None:
+            page_hint = f"More output is available from offset {offset}"
+        else:
+            page_hint = "More output is available in the task log"
         sections.append(Text(page_hint, style=ThemeKey.METADATA_DIM, overflow="fold"))
+    elif ui_extra.next_offset is not None:
+        page_hint = f"Read through offset {ui_extra.next_offset}"
+        sections.append(Text(page_hint, style=ThemeKey.METADATA_DIM, overflow="fold"))
+    log_path = tasks[0].output_path if len(tasks) == 1 else ""
+    if log_path and not detail.is_compact and (ui_extra.output is not None or ui_extra.truncated):
+        sections.append(Text(f"Log: {log_path}", style=ThemeKey.METADATA_DIM, overflow="fold"))
     return Group(*sections)
 
 
