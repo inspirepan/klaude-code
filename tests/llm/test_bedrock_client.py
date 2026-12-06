@@ -34,7 +34,7 @@ def test_bedrock_client_reports_missing_optional_dependencies(monkeypatch: pytes
     )
 
     with pytest.raises(ModuleNotFoundError, match="Bedrock support requires boto3 and botocore"):
-        BedrockClient.create(config)
+        BedrockClient(config)
 
 
 def test_bedrock_converse_client_appends_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.cache_safe import (
-    CacheSafeParams,
-    build_cache_safe_messages,
     build_fork_cache_event,
+    build_fork_call_param,
     is_cache_sharable,
 )
 from klaude_code.agent.compaction.compaction import (
@@ -20,6 +20,7 @@ from klaude_code.agent.compaction.compaction import (
     get_last_context_tokens,
     serialize_conversation,
 )
+from klaude_code.agent.llm_request import request_auxiliary_text
 from klaude_code.const import (
     INITIAL_RETRY_DELAY_S,
     MAX_FAILED_STEP_RETRIES,
@@ -39,12 +40,34 @@ if TYPE_CHECKING:
     from klaude_code.session.session import Session
 
 
+@dataclass
+class HandoffRequest:
+    goal: str
+
+
+class HandoffManager:
+    """Manage pending handoff requests for a task run."""
+
+    def __init__(self) -> None:
+        self._pending: HandoffRequest | None = None
+
+    def send_handoff(self, goal: str) -> str:
+        if self._pending is not None:
+            raise ValueError("Only one handoff can be pending at a time")
+        self._pending = HandoffRequest(goal=goal)
+        return "Handoff scheduled"
+
+    def fetch_pending(self) -> HandoffRequest | None:
+        pending = self._pending
+        self._pending = None
+        return pending
+
+
 async def run_handoff(
     *,
     session: Session,
     goal: str,
     llm_client: LLMClientABC,
-    llm_config: llm_param.LLMConfigParameter,
     cancel: asyncio.Event | None = None,
     main_profile: AgentProfile | None = None,
 ) -> CompactionResult:
@@ -53,7 +76,6 @@ async def run_handoff(
     Returns a CompactionResult with first_kept_index set to discard all history,
     keeping only the extracted summary.
     """
-    del llm_config
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
 
@@ -150,44 +172,25 @@ async def _build_handoff_fork(
     if cancel is not None and cancel.is_set():
         raise asyncio.CancelledError
 
-    prefix_messages = session.get_llm_history()
-    prompt_text = HANDOFF_FORK_PROMPT.format(goal=goal)
-    extra: list[message.HistoryEvent] = [message.UserMessage(parts=[message.TextPart(text=prompt_text)])]
-    cache_safe = CacheSafeParams(
-        profile=main_profile,
-        prefix_messages=prefix_messages,
-        prompt_cache_key=session.prompt_cache_key,
+    call_param = build_fork_call_param(
+        session=session,
+        main_profile=main_profile,
+        prefix_messages=session.get_llm_history(),
+        extra=[message.UserMessage(parts=[message.TextPart(text=HANDOFF_FORK_PROMPT.format(goal=goal))])],
     )
-    wire_messages = build_cache_safe_messages(cache_safe, extra)
-    input_messages = [m for m in wire_messages if isinstance(m, message.Message)]
 
-    call_param = llm_param.LLMCallParameter(
-        input=input_messages,
-        system=main_profile.system_prompt,
-        session_id=session.id,
-        prompt_cache_key=cache_safe.prompt_cache_key,
+    def _validate(_: message.AssistantMessage | None, text: str) -> None:
+        if not text:
+            raise ValueError("Handoff extractor returned empty output")
+
+    output = await request_auxiliary_text(
+        call_param,
+        main_profile.llm_client,
+        validate=_validate,
+        cancel=cancel,
+        retry=False,
     )
-    call_param.tools = main_profile.tools  # Must match parent; tools=[] would break cache.
-
-    stream = await main_profile.llm_client.call(call_param)
-    accumulated: list[str] = []
-    final_message: message.AssistantMessage | None = None
-    async for item in stream:
-        if isinstance(item, message.AssistantTextDelta):
-            accumulated.append(item.content)
-        elif isinstance(item, message.StreamErrorItem):
-            raise RuntimeError(item.error)
-        elif isinstance(item, message.AssistantMessage):
-            final_message = item
-
-    if cancel is not None and cancel.is_set():
-        raise asyncio.CancelledError
-
-    text = message.join_text_parts(final_message.parts) if final_message else "".join(accumulated)
-    if not text.strip():
-        raise ValueError("Handoff extractor returned empty output")
-    usage = final_message.usage if final_message else None
-    return text.strip(), usage
+    return output.text, output.usage
 
 
 async def _extract_context(
@@ -268,24 +271,18 @@ async def _call_extractor_once(
     )
     call_param.tools = None
 
-    stream = await llm_client.call(call_param)
-    accumulated: list[str] = []
-    final_text: str | None = None
-    async for item in stream:
-        if isinstance(item, message.AssistantTextDelta):
-            accumulated.append(item.content)
-        elif isinstance(item, message.StreamErrorItem):
-            raise RuntimeError(item.error)
-        elif isinstance(item, message.AssistantMessage):
-            final_text = message.join_text_parts(item.parts)
+    def _validate(_: message.AssistantMessage | None, text: str) -> None:
+        if not text:
+            raise ValueError("Context extractor returned empty output")
 
-    if cancel is not None and cancel.is_set():
-        raise asyncio.CancelledError
-
-    text = final_text if final_text is not None else "".join(accumulated)
-    if not text.strip():
-        raise ValueError("Context extractor returned empty output")
-    return text.strip()
+    output = await request_auxiliary_text(
+        call_param,
+        llm_client,
+        validate=_validate,
+        cancel=cancel,
+        retry=False,
+    )
+    return output.text
 
 
 def _retry_delay_seconds(attempt: int) -> float:

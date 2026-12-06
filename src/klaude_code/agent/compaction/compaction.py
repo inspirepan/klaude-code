@@ -3,27 +3,28 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Sequence
+import traceback
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import cast
 
 from klaude_code.agent.agent_profile import AgentProfile
+from klaude_code.agent.attachments.state import reset_attachment_loaded_flags
 from klaude_code.agent.cache_safe import (
-    CacheSafeParams,
-    build_cache_safe_messages,
     build_fork_cache_event,
+    build_fork_call_param,
     is_cache_sharable,
 )
-from klaude_code.agent.compaction.overflow import is_context_overflow
 from klaude_code.agent.context_hygiene import ContextHygieneState, is_dead_length_turn, project_context_history
-from klaude_code.agent.llm_request import LLMRequestLog, request_auxiliary_text
+from klaude_code.agent.llm_request import LLMRequestLog, append_request_records, request_auxiliary_text
 from klaude_code.agent.token_estimate import MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
 from klaude_code.const import (
     DEFAULT_ANTHROPIC_THINKING_BUDGET_TOKENS,
     DEFAULT_MAX_TOKENS,
 )
 from klaude_code.llm import LLMClientABC
+from klaude_code.log import DebugType, log_debug
 from klaude_code.prompts.compaction import (
     COMPACT_FORK_PROMPT,
     COMPACT_FORK_UPDATE_PROMPT,
@@ -164,91 +165,53 @@ def _resolve_compaction_config(
     return CompactionConfig(reserve_tokens=reserve, keep_recent_tokens=keep_recent, max_summary_tokens=max_summary)
 
 
+_OVERFLOW_PATTERNS = [
+    re.compile(r"prompt is too long", re.IGNORECASE),
+    re.compile(r"exceeds the context window", re.IGNORECASE),
+    re.compile(r"input token count.*exceeds the maximum", re.IGNORECASE),
+    re.compile(r"maximum prompt length is \d+", re.IGNORECASE),
+    re.compile(r"reduce the length of the messages", re.IGNORECASE),
+    re.compile(r"maximum context length is \d+ tokens", re.IGNORECASE),
+    re.compile(r"exceeds the limit of \d+", re.IGNORECASE),
+    re.compile(r"exceeds the available context size", re.IGNORECASE),
+    re.compile(r"greater than the context length", re.IGNORECASE),
+    re.compile(r"context length exceeded", re.IGNORECASE),
+    re.compile(r"\bcontext_length_exceeded\b", re.IGNORECASE),
+    re.compile(r"input length.*exceeds.*context", re.IGNORECASE),
+    re.compile(r"request (?:body|entity|payload) too large", re.IGNORECASE),
+    re.compile(r"input is too long", re.IGNORECASE),
+    re.compile(r"too many tokens", re.IGNORECASE),
+    re.compile(r"token limit exceeded", re.IGNORECASE),
+]
+
+_STATUS_CODE_PATTERN = re.compile(r"^4(00|13|29)\s*(status code)?\s*\(no body\)", re.IGNORECASE)
+
+
+def is_context_overflow(error_message: str | None) -> bool:
+    if not error_message:
+        return False
+    if _STATUS_CODE_PATTERN.search(error_message):
+        return True
+    return any(pattern.search(error_message) for pattern in _OVERFLOW_PATTERNS)
+
+
 def should_compact_threshold(
     *,
-    session: Session,
-    config: CompactionConfig | None,
     llm_config: llm_param.LLMConfigParameter,
-    estimated_input_tokens: int | None = None,
+    estimated_input_tokens: int,
+    config: CompactionConfig | None = None,
 ) -> bool:
     compaction_config = config or _resolve_compaction_config(llm_config)
     context_limit = llm_config.context_limit
-    if estimated_input_tokens is None:
-        context_limit = context_limit or _get_last_context_limit(session)
     if context_limit is None:
         return False
 
-    max_tokens = llm_config.max_tokens
-    if max_tokens is None and estimated_input_tokens is None:
-        max_tokens = _get_last_max_tokens(session)
-    if max_tokens is None:
-        max_tokens = DEFAULT_MAX_TOKENS
+    max_tokens = llm_config.max_tokens if llm_config.max_tokens is not None else DEFAULT_MAX_TOKENS
     effective_context_limit = context_limit - max_tokens
     if effective_context_limit <= 0:
         return False
 
-    if estimated_input_tokens is not None:
-        return estimated_input_tokens >= effective_context_limit - compaction_config.reserve_tokens
-
-    tokens_before = get_last_context_tokens(session)
-    if tokens_before is None:
-        tokens_before = estimate_history_tokens(session.get_llm_history())
-    elif _has_compaction_after_last_successful_usage(session):
-        # After compaction, the last successful assistant usage reflects the pre-compaction
-        # context window. For threshold checks we want the *current* LLM-facing view.
-        tokens_before = estimate_history_tokens(session.get_llm_history())
-    else:
-        tokens_before += _estimate_tokens_after_last_successful_usage(session)
-    return tokens_before >= effective_context_limit - compaction_config.reserve_tokens
-
-
-def _has_compaction_after_last_successful_usage(session: Session) -> bool:
-    """Return True if the newest compaction entry is newer than the last usable assistant usage.
-
-    In that case, usage.context_size is stale for threshold decisions.
-    """
-
-    history = session.conversation_history
-
-    last_compaction_idx = -1
-    for idx in range(len(history) - 1, -1, -1):
-        if isinstance(history[idx], message.CompactionEntry):
-            last_compaction_idx = idx
-            break
-
-    if last_compaction_idx < 0:
-        return False
-
-    last_usage_idx = _last_successful_usage_index(history)
-    if last_usage_idx is None:
-        return True
-
-    return last_compaction_idx > last_usage_idx
-
-
-def _estimate_tokens_after_last_successful_usage(session: Session) -> int:
-    history = session.conversation_history
-    last_usage_idx = _last_successful_usage_index(history)
-    if last_usage_idx is None:
-        return 0
-    return sum(
-        _estimate_tokens(item)
-        for item in history[last_usage_idx + 1 :]
-        if isinstance(item, (message.Message, message.ForkSummaryEntry))
-    )
-
-
-def _last_successful_usage_index(history: list[message.HistoryEvent]) -> int | None:
-    for idx in range(len(history) - 1, -1, -1):
-        item = history[idx]
-        if not isinstance(item, message.AssistantMessage):
-            continue
-        if item.usage is None:
-            continue
-        if item.stop_reason in {"aborted", "error"}:
-            continue
-        return idx
-    return None
+    return estimated_input_tokens >= effective_context_limit - compaction_config.reserve_tokens
 
 
 async def run_compaction(
@@ -257,7 +220,6 @@ async def run_compaction(
     reason: CompactionReason,
     focus: str | None,
     llm_client: LLMClientABC,
-    llm_config: llm_param.LLMConfigParameter,
     cancel: asyncio.Event | None = None,
     main_profile: AgentProfile | None = None,
     request_log: LLMRequestLog | None = None,
@@ -274,7 +236,9 @@ async def run_compaction(
     log = request_log if request_log is not None else LLMRequestLog()
     first_request_index = len(log.entries)
 
-    compaction_config = _resolve_compaction_config(llm_config, reason=reason)
+    actual_model = llm_client.get_llm_config()
+    sizing_config = main_profile.llm_client.get_llm_config() if main_profile is not None else actual_model
+    compaction_config = _resolve_compaction_config(sizing_config, reason=reason)
     history = session.conversation_history
     if not history:
         raise ValueError("No conversation history to compact")
@@ -296,7 +260,6 @@ async def run_compaction(
     if tokens_before is None:
         tokens_before = estimate_history_tokens(history)
 
-    actual_model = llm_client.get_llm_config()
     max_summary_tokens = _compaction_max_tokens(compaction_config.max_summary_tokens, actual_model)
     can_use_fork = (
         main_profile is not None
@@ -427,28 +390,15 @@ async def _build_summary_fork(
 
     prefix_messages = project_context_history(session.get_llm_history(until_index=cut_index), state=hygiene_state)
     base_prompt = COMPACT_FORK_UPDATE_PROMPT if has_previous_summary else COMPACT_FORK_PROMPT
-    prompt_text = base_prompt
-    if focus:
-        prompt_text = f"{prompt_text}\n\nAdditional focus: {focus}"
+    prompt_text = f"{base_prompt}\n\nAdditional focus: {focus}" if focus else base_prompt
 
-    extra: list[message.HistoryEvent] = [message.UserMessage(parts=[message.TextPart(text=prompt_text)])]
-    cache_safe = CacheSafeParams(
-        profile=main_profile,
+    call_param = build_fork_call_param(
+        session=session,
+        main_profile=main_profile,
         prefix_messages=prefix_messages,
-        prompt_cache_key=session.prompt_cache_key,
+        extra=[message.UserMessage(parts=[message.TextPart(text=prompt_text)])],
+        max_tokens=max_summary_tokens,
     )
-    wire_messages = build_cache_safe_messages(cache_safe, extra)
-    # Call parameter carries Message-typed input; filter to Messages only.
-    input_messages = [m for m in wire_messages if isinstance(m, message.Message)]
-
-    call_param = llm_param.LLMCallParameter(
-        input=input_messages,
-        system=main_profile.system_prompt,
-        session_id=session.id,
-        prompt_cache_key=cache_safe.prompt_cache_key,
-    )
-    call_param.tools = main_profile.tools  # Must match parent; tools=[] would break cache.
-    call_param.max_tokens = max_summary_tokens
 
     return await _request_summary(call_param, llm_client, cancel, request_log, label="fork")
 
@@ -1235,23 +1185,107 @@ def get_last_context_tokens(session: Session) -> int | None:
     return None
 
 
-def _get_last_context_limit(session: Session) -> int | None:
-    for item in reversed(session.conversation_history):
-        if not isinstance(item, message.AssistantMessage):
-            continue
-        if item.usage is None:
-            continue
-        if item.usage.context_limit is not None:
-            return item.usage.context_limit
-    return None
+@dataclass
+class CompactionRunOutcome:
+    """Outcome populated by :func:`execute_compaction_with_fallback`."""
+
+    profile: AgentProfile
+    succeeded: bool = False
+    error: Exception | None = None
+    nothing_to_compact: bool = False
 
 
-def _get_last_max_tokens(session: Session) -> int | None:
-    for item in reversed(session.conversation_history):
-        if not isinstance(item, message.AssistantMessage):
-            continue
-        if item.usage is None:
-            continue
-        if item.usage.max_tokens is not None:
-            return item.usage.max_tokens
-    return None
+async def execute_compaction_with_fallback(
+    *,
+    session: Session,
+    session_id: str,
+    reason: CompactionReason,
+    focus: str | None,
+    profile: AgentProfile,
+    get_compact_client: Callable[[], LLMClientABC],
+    on_fallback: Callable[[str], tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None],
+    outcome: CompactionRunOutcome,
+    will_retry: bool,
+    will_retry_on_error: bool = False,
+    cancel: asyncio.Event | None = None,
+    hygiene_state: ContextHygieneState | None = None,
+    append_history: Callable[[list[message.HistoryEvent]], None] | None = None,
+    on_applied: Callable[[], None] | None = None,
+    compact_fn: Callable[..., Awaitable[CompactionResult]] = run_compaction,
+) -> AsyncGenerator[events.Event]:
+    """Run compaction with model-fallback retries, persisting entries and yielding lifecycle events."""
+    outcome.profile = profile
+    request_log = LLMRequestLog()
+    append = append_history if append_history is not None else session.append_history
+    while True:
+        try:
+            log_debug(f"[Compact:{reason.value}] start", debug_type=DebugType.RESPONSE)
+            compact_client = get_compact_client()
+            compaction = await compact_fn(
+                session=session,
+                reason=reason,
+                focus=focus,
+                llm_client=compact_client,
+                cancel=cancel,
+                main_profile=profile,
+                request_log=request_log,
+                hygiene_state=hygiene_state,
+            )
+            entry = compaction.to_entry(
+                first_kept_line=session.line_index_of(compaction.first_kept_index),
+            )
+            log_debug(f"[Compact:{reason.value}] result", str(entry), debug_type=DebugType.RESPONSE)
+            reset_attachment_loaded_flags(session.file_tracker)
+            append([*request_log.ordered_entries, entry])
+            if on_applied is not None:
+                on_applied()
+            yield events.CompactionEndEvent(
+                session_id=session_id,
+                reason=reason.value,
+                aborted=False,
+                will_retry=will_retry,
+                tokens_before=compaction.tokens_before,
+                kept_from_index=compaction.first_kept_index,
+                summary=compaction.summary,
+                kept_items_brief=compaction.kept_items_brief,
+            )
+            if compaction.fork_event is not None:
+                yield compaction.fork_event
+            outcome.succeeded = True
+            return
+        except asyncio.CancelledError:
+            if cancel is not None:
+                cancel.set()
+            append_request_records(session, request_log)
+            yield events.CompactionEndEvent(
+                session_id=session_id,
+                reason=reason.value,
+                aborted=True,
+                will_retry=will_retry,
+            )
+            raise
+        except Exception as exc:
+            fallback_result = on_fallback(str(exc))
+            if fallback_result is not None:
+                profile, fallback_event = fallback_result
+                outcome.profile = profile
+                yield fallback_event
+                continue
+
+            outcome.error = exc
+            outcome.nothing_to_compact = isinstance(exc, ValueError) and str(exc).startswith("Nothing to compact")
+            append_request_records(session, request_log)
+            log_debug(
+                f"[Compact:{reason.value}] error",
+                str(exc.__class__.__name__),
+                str(exc),
+                traceback.format_exc(),
+                debug_type=DebugType.RESPONSE,
+            )
+            yield events.CompactionEndEvent(
+                session_id=session_id,
+                reason=reason.value,
+                aborted=True,
+                will_retry=will_retry_on_error,
+            )
+            return

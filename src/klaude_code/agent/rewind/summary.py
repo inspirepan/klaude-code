@@ -18,9 +18,9 @@ import asyncio
 from dataclasses import dataclass
 
 from klaude_code.agent.agent_profile import AgentProfile
-from klaude_code.agent.cache_safe import CacheSafeParams, build_cache_safe_messages, is_cache_sharable
+from klaude_code.agent.cache_safe import build_fork_call_param, is_cache_sharable
 from klaude_code.agent.compaction.compaction import serialize_conversation
-from klaude_code.agent.llm_request import LLMRequestLog
+from klaude_code.agent.llm_request import LLMRequestLog, request_auxiliary_text
 from klaude_code.llm import LLMClientABC
 from klaude_code.prompts.compaction import (
     FORK_SUMMARY_USER_PREFIX,
@@ -121,24 +121,22 @@ async def _collect_text(
     *,
     request_log: LLMRequestLog,
     label: str,
-) -> tuple[str, message.AssistantMessage | None]:
-    accumulated: list[str] = []
-    final_message: message.AssistantMessage | None = None
-    with request_log.record(kind="fork", label=label, client=llm_client) as record:
-        record.start(call_param)
-        stream = await llm_client.call(call_param)
-        async for item in stream:
-            record.observe(item)
-            if isinstance(item, message.AssistantTextDelta):
-                accumulated.append(item.content)
-            elif isinstance(item, message.StreamErrorItem):
-                raise RuntimeError(item.error)
-            elif isinstance(item, message.AssistantMessage):
-                final_message = item
-        text = message.join_text_parts(final_message.parts) if final_message else "".join(accumulated)
-        if not text.strip():
+    cancel: asyncio.Event | None = None,
+) -> tuple[str, Usage | None]:
+    def _validate(_: message.AssistantMessage | None, text: str) -> None:
+        if not text:
             raise ValueError("Rewind summarizer returned empty output")
-    return text.strip(), final_message
+
+    output = await request_auxiliary_text(
+        call_param,
+        llm_client,
+        request_log,
+        kind="fork",
+        label=label,
+        validate=_validate,
+        cancel=cancel,
+    )
+    return output.text, output.usage
 
 
 async def run_rewind_summary(
@@ -174,23 +172,14 @@ async def run_rewind_summary(
         raise ValueError("Nothing to summarize after the selected message")
 
     if is_cache_sharable(main_profile, llm_client):
-        cache_safe = CacheSafeParams(
-            profile=main_profile,
+        call_param = build_fork_call_param(
+            session=session,
+            main_profile=main_profile,
             prefix_messages=session.get_llm_history(),
-            prompt_cache_key=session.prompt_cache_key,
+            extra=[build_rewind_instruction(history, pivot_index)],
+            max_tokens=REWIND_SUMMARY_MAX_TOKENS,
         )
-        wire_messages = build_cache_safe_messages(cache_safe, [build_rewind_instruction(history, pivot_index)])
-        input_messages = [m for m in wire_messages if isinstance(m, message.Message)]
-        call_param = llm_param.LLMCallParameter(
-            input=input_messages,
-            system=main_profile.system_prompt,
-            session_id=session.id,
-            prompt_cache_key=cache_safe.prompt_cache_key,
-        )
-        call_param.tools = main_profile.tools  # Must match parent; tools=[] would break cache.
-        call_param.max_tokens = REWIND_SUMMARY_MAX_TOKENS
-        text, final_message = await _collect_text(llm_client, call_param, request_log=log, label="fork")
-        usage = final_message.usage if final_message else None
+        text, usage = await _collect_text(llm_client, call_param, request_log=log, label="fork", cancel=cancel)
         return RewindSummaryResult(
             text=text,
             message_count=message_count,
@@ -219,13 +208,13 @@ async def run_rewind_summary(
         session_id=session.id,
     )
     call_param.max_tokens = REWIND_SUMMARY_MAX_TOKENS
-    text, fallback_message = await _collect_text(llm_client, call_param, request_log=log, label="fallback")
+    text, fallback_usage = await _collect_text(llm_client, call_param, request_log=log, label="fallback", cancel=cancel)
     return RewindSummaryResult(
         text=text,
         message_count=message_count,
         tokens_before=tokens_before,
         cache_hit_rate=None,
         fallback_used=True,
-        usage=fallback_message.usage if fallback_message else None,
+        usage=fallback_usage,
         request_id=log.primary_request_id,
     )

@@ -3,20 +3,14 @@
 This module provides reusable primitives for OpenAI-compatible providers:
 
 - ``StreamStateManager``: accumulates assistant parts in stream order.
-- ``ReasoningHandlerABC``: provider-specific reasoning extraction.
-- ``OpenAILLMStream``: LLMStream implementation for OpenAI-compatible clients.
-
-OpenRouter uses the same OpenAI Chat Completions API surface but differs in
-how reasoning is represented (``reasoning_details`` vs ``reasoning_content``).
+- ``ChatReasoningParser``: extracts plain-text and structured reasoning deltas.
+- ``OpenAILLMStream`` & ``request_chat_completions``: Chat Completions streaming entry points.
 """
 
 from __future__ import annotations
 
-import asyncio
 import re
-from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -25,91 +19,24 @@ import openai
 import openai.types
 import pydantic
 from openai import AsyncStream
-from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+from openai.types.chat import ChatCompletionChunk
+from openai.types.chat.completion_create_params import CompletionCreateParamsStreaming
 
-from klaude_code.const import LLM_HTTP_TIMEOUT_READ
 from klaude_code.llm.client import LLMStreamABC
-from klaude_code.llm.stream_parts import (
+from klaude_code.llm.stream import (
+    ManagedLLMStream,
+    StreamProgress,
     append_text_part,
     append_thinking_text_part,
     build_partial_message,
     build_partial_parts,
+    error_llm_stream,
+    provider_exception_item,
 )
-from klaude_code.llm.usage import ErrorLLMStream, MetadataTracker, convert_usage
-from klaude_code.log import DebugType, log_debug
+from klaude_code.llm.usage import MetadataTracker, convert_usage
+from klaude_code.log import DebugType, debug_json, log, log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import StopReason
-
-
-class StreamProgress[T]:
-    """Bound the time between meaningful provider events."""
-
-    def __init__(self, read_timeout: float | None = None) -> None:
-        self._read_timeout = LLM_HTTP_TIMEOUT_READ if read_timeout is None else read_timeout
-        self._deadline = 0.0
-
-    def mark(self) -> None:
-        self._deadline = asyncio.get_running_loop().time() + self._read_timeout
-
-    @asynccontextmanager
-    async def events(self, stream: AsyncIterable[T]) -> AsyncIterator[AsyncIterator[T]]:
-        iterator = aiter(stream)
-        self.mark()
-        try:
-            yield self._read(iterator)
-        finally:
-            close = getattr(stream, "close", None) or getattr(iterator, "aclose", None)
-            if close is not None:
-                await close()
-
-    async def _read(self, iterator: AsyncIterator[T]) -> AsyncIterator[T]:
-        while True:
-            try:
-                if asyncio.get_running_loop().time() >= self._deadline:
-                    raise TimeoutError
-                async with asyncio.timeout_at(self._deadline):
-                    event = await anext(iterator)
-            except StopAsyncIteration:
-                return
-            except TimeoutError as exc:
-                raise TimeoutError(f"No stream progress for {self._read_timeout:g}s") from exc
-            yield event
-
-
-def provider_exception_item(exc: Exception, parts: list[message.Part] | None = None) -> message.StreamErrorItem:
-    response = getattr(exc, "response", None)
-    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None) or getattr(exc, "code", None)
-    body = getattr(exc, "body", None)
-    code = getattr(exc, "code", None)
-    if not isinstance(code, str) and isinstance(body, dict):
-        nested = body.get("error")
-        details = nested if isinstance(nested, dict) else body
-        code = details.get("code") or details.get("type")
-    headers = getattr(response, "headers", None)
-    error = message.StreamErrorItem.from_provider_error(
-        f"{type(exc).__name__} {exc!s}",
-        status_code=status if isinstance(status, int) else None,
-        code=code if isinstance(code, str) else None,
-        retry_after=headers.get("retry-after") if headers is not None else None,
-        had_reasoning=any(
-            isinstance(part, message.ThinkingSignaturePart)
-            or (isinstance(part, message.ThinkingTextPart) and bool(part.text))
-            for part in parts or ()
-        ),
-    )
-    if error.error_kind is None:
-        classes = {cls.__name__ for cls in type(exc).__mro__}
-        if classes & {"TimeoutError", "TimeoutException", "APITimeoutError"}:
-            error.error_kind, error.retryable = "timeout", True
-        elif classes & {"ConnectionError", "TransportError", "APIConnectionError", "gaierror"}:
-            error.error_kind, error.retryable = "connection", True
-    return error
-
-
-def provider_error_stream(metadata_tracker: MetadataTracker, error: message.StreamErrorItem) -> ErrorLLMStream:
-    return ErrorLLMStream(
-        [error, message.AssistantMessage(parts=[], usage=metadata_tracker.finalize(), stop_reason="error")]
-    )
 
 
 def normalize_tool_name(name: str) -> str:
@@ -257,51 +184,24 @@ class ReasoningDetail(pydantic.BaseModel):
     signature: str | None = None  # Claude's signature
 
 
-class ReasoningHandlerABC(ABC):
-    """Provider-specific reasoning handler for Chat Completions streaming."""
-
-    @abstractmethod
-    def set_response_id(self, response_id: str | None) -> None:
-        """Update the response identifier used for emitted items."""
-
-    @abstractmethod
-    def on_delta(self, delta: object) -> ReasoningDeltaResult:
-        """Process a single delta and return ordered reasoning outputs."""
-
-    @abstractmethod
-    def flush(self) -> list[message.Part]:
-        """Flush buffered reasoning content (usually at stage transition/finalize)."""
-
-
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
 
 
-class DefaultReasoningHandler(ReasoningHandlerABC):
-    """Handles OpenAI-compatible reasoning fields.
-
-    Supports both plain-text fields (reasoning_content / reasoning / reasoning_text)
-    and structured reasoning_details arrays (MiniMax M2.5).
-    When reasoning_details is present it takes priority over plain-text fields.
-    """
+class ChatReasoningParser:
+    """Extracts structured ``reasoning_details`` and optional plain-text reasoning fields."""
 
     def __init__(
         self,
         *,
         param_model: str,
-        response_id: str | None,
+        allow_plaintext_fallback: bool = True,
     ) -> None:
         self._param_model = param_model
-        self._response_id = response_id
+        self._allow_plaintext_fallback = allow_plaintext_fallback
         self._reasoning_field: str | None = None
         self._has_details: bool = False
 
-    def set_response_id(self, response_id: str | None) -> None:
-        self._response_id = response_id
-
     def on_delta(self, delta: object) -> ReasoningDeltaResult:
-        # Prefer reasoning_details (structured array) when present.
-        # MiniMax returns both reasoning (text) and reasoning_details (array) simultaneously;
-        # we use only reasoning_details to avoid duplication.
         reasoning_details = getattr(delta, "reasoning_details", None)
         if reasoning_details:
             self._has_details = True
@@ -338,20 +238,20 @@ class DefaultReasoningHandler(ReasoningHandlerABC):
                             )
                         )
                 except pydantic.ValidationError as e:
+                    if not self._allow_plaintext_fallback:
+                        log("reasoning_details error", str(e))
                     log_debug("reasoning_details parse error", str(e), debug_type=DebugType.LLM_STREAM)
             return ReasoningDeltaResult(
                 handled=True,
                 outputs=outputs,
-                reasoning_field="reasoning_details",
+                reasoning_field="reasoning_details" if self._allow_plaintext_fallback else None,
                 reasoning_format=fmt,
-                reasoning_id=rid,
+                reasoning_id=rid if self._allow_plaintext_fallback else None,
             )
 
-        # Skip plain-text fields if we already received reasoning_details
-        if self._has_details:
+        if not self._allow_plaintext_fallback or self._has_details:
             return ReasoningDeltaResult(handled=False, outputs=[])
 
-        # Fallback: plain-text reasoning fields
         for field_name in REASONING_FIELDS:
             content = getattr(delta, field_name, None)
             if content:
@@ -363,9 +263,6 @@ class DefaultReasoningHandler(ReasoningHandlerABC):
                     reasoning_field=self._reasoning_field,
                 )
         return ReasoningDeltaResult(handled=False, outputs=[])
-
-    def flush(self) -> list[message.Part]:
-        return []
 
 
 def _map_finish_reason(reason: str) -> StopReason | None:
@@ -386,7 +283,7 @@ async def parse_chat_completions_stream(
     state: StreamStateManager,
     param: llm_param.LLMCallParameter,
     metadata_tracker: MetadataTracker,
-    reasoning_handler: ReasoningHandlerABC,
+    reasoning_handler: ChatReasoningParser,
     on_event: Callable[[object], None] | None = None,
     provider_prefix: str = "",
     read_timeout: float | None = None,
@@ -409,7 +306,6 @@ async def parse_chat_completions_stream(
                 event_id = getattr(event, "id", None)
                 if not state.response_id and event_id:
                     state.set_response_id(str(event_id))
-                    reasoning_handler.set_response_id(str(event_id))
 
                 if (event_usage := getattr(event, "usage", None)) is not None:
                     metadata_tracker.set_usage(convert_usage(event_usage, param.context_limit, param.max_tokens))
@@ -526,7 +422,7 @@ async def parse_chat_completions_stream(
     )
 
 
-class OpenAILLMStream(LLMStreamABC):
+class OpenAILLMStream(ManagedLLMStream):
     """LLMStream implementation for OpenAI-compatible clients."""
 
     def __init__(
@@ -535,7 +431,7 @@ class OpenAILLMStream(LLMStreamABC):
         *,
         param: llm_param.LLMCallParameter,
         metadata_tracker: MetadataTracker,
-        reasoning_handler: ReasoningHandlerABC,
+        reasoning_handler: ChatReasoningParser | None = None,
         on_event: Callable[[object], None] | None = None,
         provider_prefix: str = "",
         read_timeout: float | None = None,
@@ -543,19 +439,16 @@ class OpenAILLMStream(LLMStreamABC):
         self._stream = stream
         self._param = param
         self._metadata_tracker = metadata_tracker
-        self._reasoning_handler = reasoning_handler
+        self._reasoning_handler = reasoning_handler or ChatReasoningParser(param_model=str(param.model_id))
         self._on_event = on_event
         self._provider_prefix = provider_prefix
         self._read_timeout = read_timeout
         self._state = StreamStateManager(
             param_model=str(param.model_id),
         )
-        self._completed = False
+        super().__init__(self._state)
 
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
+    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         async for item in parse_chat_completions_stream(
             self._stream,
             state=self._state,
@@ -566,11 +459,50 @@ class OpenAILLMStream(LLMStreamABC):
             provider_prefix=self._provider_prefix,
             read_timeout=self._read_timeout,
         ):
-            if isinstance(item, message.AssistantMessage):
-                self._completed = True
             yield item
 
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        if self._completed:
-            return None
-        return self._state.get_partial_message()
+
+async def request_chat_completions(
+    client: openai.AsyncOpenAI,
+    *,
+    param: llm_param.LLMCallParameter,
+    payload: CompletionCreateParamsStreaming,
+    extra_body: dict[str, object],
+    extra_headers: dict[str, str],
+    metadata_tracker: MetadataTracker,
+    reasoning_handler: ChatReasoningParser | None = None,
+    timeout: float | httpx.Timeout | openai.NotGiven = openai.NOT_GIVEN,
+    provider_prefix: str = "",
+) -> LLMStreamABC:
+    log_debug(
+        lambda: debug_json({**payload, **extra_body}),
+        debug_type=DebugType.LLM_PAYLOAD,
+    )
+
+    try:
+        stream = await client.chat.completions.create(
+            **payload,
+            extra_body=extra_body,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+    except (openai.OpenAIError, httpx.HTTPError) as e:
+        return error_llm_stream(metadata_tracker, error=provider_exception_item(e))
+
+    def on_event(event: object) -> None:
+        log_debug(
+            cast(ChatCompletionChunk, event).model_dump_json(exclude_none=True),
+            debug_type=DebugType.LLM_STREAM,
+        )
+
+    effective_timeout = client.timeout if isinstance(timeout, openai.NotGiven) else timeout
+    read_timeout = effective_timeout.read if isinstance(effective_timeout, httpx.Timeout) else effective_timeout
+    return OpenAILLMStream(
+        stream,
+        param=param,
+        metadata_tracker=metadata_tracker,
+        reasoning_handler=reasoning_handler,
+        on_event=on_event,
+        provider_prefix=provider_prefix,
+        read_timeout=read_timeout if isinstance(read_timeout, (float, int)) else None,
+    )

@@ -9,14 +9,13 @@ from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
-from klaude_code.agent.user_input import freeze_user_input_for_history
 from klaude_code.config import load_config
 from klaude_code.llm import LLMClientABC
+from klaude_code.llm.image import freeze_user_input_for_history
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events, message, user_interaction
 from klaude_code.protocol.background_task import format_task_response
 from klaude_code.protocol.message import QueuedUserInput, UserInputPayload
-from klaude_code.protocol.models import TaskMetadata
 from klaude_code.protocol.models.cache_warming import CacheWarmingMode
 from klaude_code.protocol.peer import validate_external_message_id
 from klaude_code.session import Session
@@ -415,7 +414,7 @@ class Agent:
             sub_agent_state=self.session.sub_agent_state,
             hygiene_state=self.hygiene_state,
             compact_llm_client=self.compact_llm_client,
-            apply_llm_client_change=self._apply_llm_client_change,
+            apply_llm_client_change=self.apply_llm_client_change,
             inject_pending_inputs=self.inject_pending_inputs,
             inject_follow_up=self.inject_follow_up,
             cache_warmer=self.cache_warmer,
@@ -455,7 +454,7 @@ class Agent:
         self.profile = profile
         self.session.model_name = profile.llm_client.model_name
 
-    def _apply_llm_client_change(self, llm_client: LLMClientABC) -> AgentProfile:
+    def apply_llm_client_change(self, llm_client: LLMClientABC) -> AgentProfile:
         if self._model_profile_provider is None or (
             self.session.sub_agent_state is not None and self.session.sub_agent_state.fork_context
         ):
@@ -469,6 +468,8 @@ class Agent:
             sub_agent_type = None
             if self.session.sub_agent_state is not None and not self.session.sub_agent_state.fork_context:
                 sub_agent_type = self.session.sub_agent_state.sub_agent_type
+            elif self.session.agent_type is not None and self.session.agent_type != "main":
+                sub_agent_type = self.session.agent_type
             profile = self._model_profile_provider.build_profile(
                 llm_client,
                 sub_agent_type,
@@ -477,12 +478,3 @@ class Agent:
             )
         self.set_model_profile(profile)
         return profile
-
-    def get_partial_metadata(self) -> TaskMetadata | None:
-        """Get partial metadata from the currently running task.
-
-        Returns None if no task is running or no usage data has been accumulated.
-        """
-        if self._current_task is None:
-            return None
-        return self._current_task.get_partial_metadata()

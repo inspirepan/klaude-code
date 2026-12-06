@@ -4,10 +4,8 @@ from typing import Any, cast
 
 from openai.types import chat
 
-from klaude_code.llm.input_common import (
-    DeveloperAttachment,
-    build_tool_message_for_chat_completions,
-)
+from klaude_code.llm.input_common import DeveloperAttachment
+from klaude_code.llm.openai_compatible.input import build_tool_message_for_chat_completions
 from klaude_code.llm.openai_compatible.input import (
     convert_history_to_input as openai_convert_history_to_input,
 )

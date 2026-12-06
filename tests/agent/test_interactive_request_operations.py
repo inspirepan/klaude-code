@@ -37,7 +37,13 @@ class _FakeAgentOperationHandler:
     def __init__(self, session: Session) -> None:
         self._agent = SimpleNamespace(session=session)
         self._llm_clients = SimpleNamespace(
-            main=SimpleNamespace(model_name="main-model"),
+            main=SimpleNamespace(
+                model_name="main-model",
+                get_llm_config=lambda: llm_param.LLMConfigParameter(
+                    protocol=llm_param.LLMClientProtocol.OPENAI,
+                    model_id="main-model",
+                ),
+            ),
             fast=None,
             compact=None,
         )

@@ -1,8 +1,8 @@
 """Cache-safe LLM request construction for forked queries.
 
-A forked LLM query (compact, handoff, sub-agent fork_context, etc.) wants to
-piggy-back on the parent session's provider prompt cache. The Anthropic API
-cache key is composed of:
+A forked LLM query (compact, handoff, side question, rewind summary, prompt
+suggestion) piggy-backs on the parent session's provider prompt cache. The
+provider cache key is composed of:
 
 - system prompt
 - tools (schema)
@@ -10,75 +10,54 @@ cache key is composed of:
 - thinking config
 - messages prefix (byte-identical)
 
-:class:`CacheSafeParams` packages these values so any caller producing an LLM
-request whose wire prefix must match the parent's most recent request can pass
-it around explicitly instead of relying on implicit convention.
-
-Traps to avoid when populating / consuming these params:
-
-- Do not pass ``tools=[]`` to deny tool use in the fork; that changes the cache
-  key. Keep the parent's tools intact and deny at the ``can_use_tool`` callback
-  layer instead.
-- Setting ``max_output_tokens`` on the fork request may clamp the thinking
-  ``budget_tokens`` in the LLM layer, changing the cache key. Only set it when
-  cache sharing is not a goal.
-- ``prefix_messages`` must be produced by the same transform the parent used on
-  its last request. Prefer :meth:`Session.get_llm_history` rather than hand
-  assembling from ``conversation_history``.
+:func:`build_fork_call_param` centralizes all of those invariants so callers
+cannot accidentally drop ``tools``, forget ``prompt_cache_key``, or diverge
+from the parent's wire prefix.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 from klaude_code.agent.agent_profile import AgentProfile
+from klaude_code.agent.context_hygiene import ContextHygieneState, project_context_history
 from klaude_code.llm import LLMClientABC
-from klaude_code.protocol import events, message
+from klaude_code.protocol import events, llm_param, message
 from klaude_code.protocol.models import Usage
+from klaude_code.session import Session
 
 
-@dataclass(frozen=True)
-class CacheSafeParams:
-    """Parameters that must match the parent request to share its prompt cache.
-
-    Cache key = (routing key, system, tools, model, thinking, messages prefix).
-
-    The first four come from :attr:`profile`; the fifth is :attr:`prefix_messages`.
-    """
-
-    profile: AgentProfile
-    """Provides system prompt, tools, model id, and thinking config.
-    Must be the same :class:`AgentProfile` the parent's last request used.
-    """
-
-    prefix_messages: list[message.HistoryEvent]
-    """The exact message prefix the parent's last LLM request sent.
-    Typically ``session.get_llm_history()`` from the parent session.
-    """
-
-    prompt_cache_key: str | None = None
-    """Provider routing key inherited from the parent session lineage."""
-
-
-def build_cache_safe_messages(
-    cache_safe: CacheSafeParams,
-    extra: list[message.HistoryEvent],
-) -> list[message.HistoryEvent]:
-    """Append fork-specific messages after the parent's wire prefix.
-
-    The returned list has :attr:`CacheSafeParams.prefix_messages` as its prefix
-    byte-for-byte, so the provider prompt cache built on the parent's last
-    request is reusable. Only ``extra`` adds new bytes that will be cached
-    fresh (or not, if the caller sets a ``skip_cache_write`` flag downstream).
-    """
-    return [*cache_safe.prefix_messages, *extra]
+def build_fork_call_param(
+    *,
+    session: Session,
+    main_profile: AgentProfile,
+    extra: Sequence[message.HistoryEvent],
+    prefix_messages: Sequence[message.HistoryEvent] | None = None,
+    hygiene_state: ContextHygieneState | None = None,
+    max_tokens: int | None = None,
+) -> llm_param.LLMCallParameter:
+    """Build an LLMCallParameter whose prefix matches the parent request's prompt cache key."""
+    prefix = (
+        prefix_messages
+        if prefix_messages is not None
+        else project_context_history(session.get_llm_history(), state=hygiene_state)
+    )
+    input_messages = [m for m in (*prefix, *extra) if isinstance(m, message.Message)]
+    call_param = llm_param.LLMCallParameter(
+        input=input_messages,
+        system=main_profile.system_prompt,
+        session_id=session.id,
+        prompt_cache_key=session.prompt_cache_key,
+    )
+    # Must match the parent request; tools=[] would bust the provider prompt cache.
+    call_param.tools = main_profile.tools
+    if max_tokens is not None:
+        call_param.max_tokens = max_tokens
+    return call_param
 
 
 def is_cache_sharable(main_profile: AgentProfile, secondary_client: LLMClientABC) -> bool:
-    """Return True when ``secondary_client``'s request will hit ``main_profile``'s prompt cache.
-
-    The fork call site supplies the same system prompt, tools, and message prefix.
-    """
+    """Return True when ``secondary_client``'s request will hit ``main_profile``'s prompt cache."""
     main_cfg = main_profile.llm_client.get_llm_config()
     other_cfg = secondary_client.get_llm_config()
     cache_fields = (
@@ -101,12 +80,7 @@ def is_cache_sharable(main_profile: AgentProfile, secondary_client: LLMClientABC
 def build_fork_cache_event(
     *, session_id: str, fork_label: str, usage: Usage | None, fallback_used: bool
 ) -> events.ForkCacheHitRateEvent:
-    """Construct a ForkCacheHitRateEvent for a completed fork request.
-
-    ``usage`` is the final assistant message's Usage from the fork; pass ``None``
-    for fallback paths that don't produce comparable usage, which yields an event
-    with zeroed token counts and ``cache_hit_rate=0.0``.
-    """
+    """Construct a ForkCacheHitRateEvent for a completed fork request."""
     if usage is None:
         return events.ForkCacheHitRateEvent(
             session_id=session_id,

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from klaude_code.agent.compaction import compaction
+from klaude_code.agent.compaction import compaction, is_context_overflow
 from klaude_code.agent.compaction.compaction import (
     CompactionConfig,
     CompactionReason,
@@ -17,7 +17,6 @@ from klaude_code.agent.compaction.compaction import (
     get_last_context_tokens,
     should_compact_threshold,
 )
-from klaude_code.agent.compaction.overflow import is_context_overflow
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import Usage
 from klaude_code.session.session import Session
@@ -91,68 +90,28 @@ def test_resolve_compaction_config_manual_shrinks_keep_recent(context_limit: int
 # ---------------------------------------------------------------------------
 
 
-def test_threshold_false_when_no_context_limit_anywhere(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="no-limit", work_dir=tmp_path)
-    session.conversation_history = [
-        message.AssistantMessage(parts=[message.TextPart(text="hi")], usage=Usage(context_size=999_999)),
-    ]
+def test_threshold_false_when_no_context_limit_anywhere() -> None:
     result = should_compact_threshold(
-        session=session,
         config=CompactionConfig(reserve_tokens=200, keep_recent_tokens=1000, max_summary_tokens=500),
         llm_config=_cfg(context_limit=None, max_tokens=0),
+        estimated_input_tokens=999_999,
     )
     assert result is False
 
 
-def test_threshold_false_when_effective_limit_non_positive(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="effective-zero", work_dir=tmp_path)
-    session.conversation_history = [
-        message.AssistantMessage(
-            parts=[message.TextPart(text="hi")],
-            usage=Usage(context_size=10_000, context_limit=2_000),
-        ),
-    ]
+def test_threshold_false_when_effective_limit_non_positive() -> None:
     # max_tokens >= context_limit => effective_context_limit <= 0 => False.
     result = should_compact_threshold(
-        session=session,
         config=CompactionConfig(reserve_tokens=100, keep_recent_tokens=1000, max_summary_tokens=500),
         llm_config=_cfg(context_limit=2_000, max_tokens=2_000),
+        estimated_input_tokens=10_000,
     )
     assert result is False
 
 
-def test_threshold_resolves_config_from_llm_config_when_none(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="auto-config", work_dir=tmp_path)
-    # context_size just over (effective_limit - reserve). For context_limit=200000,
-    # max_tokens=32000 -> effective=168000; reserve resolved=42000 -> threshold=126000.
-    session.conversation_history = [
-        message.AssistantMessage(
-            parts=[message.TextPart(text="ok")],
-            usage=Usage(context_size=126_000, context_limit=200_000, max_tokens=32_000),
-        ),
-    ]
-    result = should_compact_threshold(session=session, config=None, llm_config=_cfg(context_limit=200_000))
-    assert result is True
-
-
-def test_threshold_uses_session_context_limit_when_llm_config_missing(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="session-limit-fallback", work_dir=tmp_path)
-    session.conversation_history = [
-        message.AssistantMessage(
-            parts=[message.TextPart(text="ok")],
-            usage=Usage(context_size=180_000, context_limit=200_000, max_tokens=32_000),
-        ),
-    ]
-    # llm_config has no context_limit/max_tokens; they are read back from usage.
-    result = should_compact_threshold(
-        session=session,
-        config=CompactionConfig(reserve_tokens=16_384, keep_recent_tokens=20_000, max_summary_tokens=13_107),
-        llm_config=_cfg(context_limit=None, max_tokens=None),
-    )
+def test_threshold_resolves_config_from_llm_config_when_none() -> None:
+    # context_limit=200000, max_tokens=32000 -> effective=168000; reserve=42000 -> threshold=126000.
+    result = should_compact_threshold(llm_config=_cfg(context_limit=200_000), estimated_input_tokens=126_000)
     assert result is True
 
 
@@ -181,74 +140,6 @@ def test_context_tokens_unavailable_without_successful_usage(tmp_path: Path) -> 
         message.AssistantMessage(parts=[message.TextPart(text="x")], usage=None),
     ]
     assert get_last_context_tokens(session) is None
-
-
-def test_has_compaction_after_last_successful_usage_true_when_compaction_newer(
-    isolated_home: Path, tmp_path: Path
-) -> None:
-    del isolated_home
-    session = Session(id="compaction-newer", work_dir=tmp_path)
-    session.conversation_history = [
-        message.AssistantMessage(parts=[message.TextPart(text="a")], usage=Usage(context_size=1)),
-        message.CompactionEntry(summary="<summary>s</summary>", first_kept_index=1),
-    ]
-    assert compaction._has_compaction_after_last_successful_usage(session) is True  # pyright: ignore[reportPrivateUsage]
-
-
-def test_has_compaction_after_last_successful_usage_false_when_usage_newer(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="usage-newer", work_dir=tmp_path)
-    session.conversation_history = [
-        message.CompactionEntry(summary="<summary>s</summary>", first_kept_index=0),
-        message.AssistantMessage(parts=[message.TextPart(text="a")], usage=Usage(context_size=1)),
-    ]
-    assert compaction._has_compaction_after_last_successful_usage(session) is False  # pyright: ignore[reportPrivateUsage]
-
-
-def test_has_compaction_after_last_successful_usage_false_when_no_compaction(
-    isolated_home: Path, tmp_path: Path
-) -> None:
-    del isolated_home
-    session = Session(id="no-compaction", work_dir=tmp_path)
-    session.conversation_history = [
-        message.AssistantMessage(parts=[message.TextPart(text="a")], usage=Usage(context_size=1)),
-    ]
-    assert compaction._has_compaction_after_last_successful_usage(session) is False  # pyright: ignore[reportPrivateUsage]
-
-
-def test_has_compaction_after_last_successful_usage_true_when_compaction_but_no_usage(
-    isolated_home: Path, tmp_path: Path
-) -> None:
-    del isolated_home
-    session = Session(id="compaction-no-usage", work_dir=tmp_path)
-    session.conversation_history = [
-        message.CompactionEntry(summary="<summary>s</summary>", first_kept_index=0),
-        message.UserMessage(parts=[message.TextPart(text="hi")]),
-    ]
-    assert compaction._has_compaction_after_last_successful_usage(session) is True  # pyright: ignore[reportPrivateUsage]
-
-
-def test_estimate_tokens_after_last_successful_usage_counts_only_trailing_messages(
-    isolated_home: Path, tmp_path: Path
-) -> None:
-    del isolated_home
-    session = Session(id="estimate-after", work_dir=tmp_path)
-    session.conversation_history = [
-        message.UserMessage(parts=[message.TextPart(text="x" * 100)]),  # before usage; ignored
-        message.AssistantMessage(parts=[message.TextPart(text="ok")], usage=Usage(context_size=1)),
-        message.ToolResultMessage(call_id="c1", tool_name="Bash", status="success", output_text="y" * 40),
-    ]
-    # Only the trailing ToolResultMessage (40 chars) counts: (40 + 3) // 4 == 10.
-    assert compaction._estimate_tokens_after_last_successful_usage(session) == 10  # pyright: ignore[reportPrivateUsage]
-
-
-def test_estimate_tokens_after_last_successful_usage_zero_when_no_usage(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-    session = Session(id="estimate-no-usage", work_dir=tmp_path)
-    session.conversation_history = [
-        message.UserMessage(parts=[message.TextPart(text="x" * 100)]),
-    ]
-    assert compaction._estimate_tokens_after_last_successful_usage(session) == 0  # pyright: ignore[reportPrivateUsage]
 
 
 # ---------------------------------------------------------------------------

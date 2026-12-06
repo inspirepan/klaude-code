@@ -32,19 +32,22 @@ from klaude_code.llm.google.input import convert_history_to_contents, convert_to
 from klaude_code.llm.http import create_async_http_client
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.json_stable import dumps_canonical_json
-from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.registry import register
-from klaude_code.llm.stop_reason import map_stop_reason
-from klaude_code.llm.stream_parts import (
+from klaude_code.llm.stream import (
+    ManagedLLMStream,
+    StreamProgress,
     append_text_part,
     append_thinking_text_part,
     build_partial_message,
     build_partial_parts,
+    error_llm_stream,
+    map_stop_reason,
+    provider_exception_item,
 )
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
-from klaude_code.protocol.model_id import is_gemini4_model, supports_gemini_xhigh, supports_google_thinking
+from klaude_code.protocol.model_id import is_gemini4_model, normalize_gemini4_effort, supports_google_thinking
 from klaude_code.protocol.models import StopReason, Usage
 from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 
@@ -68,10 +71,6 @@ def build_google_http_options(base_url: str | None, *, api_version: str) -> Http
         # If base_url already contains version path, don't append api_version.
         kwargs["base_url"] = str(base_url)
     return HttpOptions(api_version="" if base_url else api_version, **kwargs)
-
-
-def support_thinking(model_id: str | None) -> bool:
-    return supports_google_thinking(model_id)
 
 
 def convert_gemini_thinking_level(reasoning_effort: str | None) -> ThinkingLevel | None:
@@ -101,20 +100,19 @@ def _build_config(param: llm_param.LLMCallParameter) -> GenerateContentConfig:
         )
 
     thinking_config: ThinkingConfig | None = None
-    if support_thinking(param.model_id):
-        thinking_config: ThinkingConfig | None = ThinkingConfig(
+    if supports_google_thinking(param.model_id):
+        thinking_config = ThinkingConfig(
             include_thoughts=True,
         )
 
         if is_gemini4_model(param.model_id):
-            effort = (param.thinking.reasoning_effort if param.thinking else None) or "medium"
-            if param.thinking and param.thinking.type == "disabled":
-                effort = "low"
-            effort = {"minimal": "low", "none": "low", "max": "high"}.get(effort, effort)
+            effort = normalize_gemini4_effort(
+                param.thinking.reasoning_effort if param.thinking else None,
+                disabled=bool(param.thinking and param.thinking.type == "disabled"),
+                model_id=param.model_id,
+            )
             thinking_config.thinking_level = (
-                ThinkingLevel.XHIGH
-                if effort == "xhigh" and supports_gemini_xhigh(param.model_id)
-                else convert_gemini_thinking_level(effort)
+                ThinkingLevel.XHIGH if effort == "xhigh" else convert_gemini_thinking_level(effort)
             )
         elif param.thinking:
             if param.thinking.budget_tokens:
@@ -477,7 +475,7 @@ async def parse_google_stream(
     )
 
 
-class GoogleLLMStream(LLMStreamABC):
+class GoogleLLMStream(ManagedLLMStream):
     """LLMStream implementation for Google LLM clients."""
 
     def __init__(
@@ -494,12 +492,9 @@ class GoogleLLMStream(LLMStreamABC):
         self._metadata_tracker = metadata_tracker
         self._state = state
         self._read_timeout = read_timeout
-        self._completed = False
+        super().__init__(state)
 
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
+    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
             async for item in parse_google_stream(
                 self._stream,
@@ -508,8 +503,6 @@ class GoogleLLMStream(LLMStreamABC):
                 state=self._state,
                 read_timeout=self._read_timeout,
             ):
-                if isinstance(item, message.AssistantMessage):
-                    self._completed = True
                 yield item
         except (APIError, httpx.HTTPError, OSError) as e:
             yield provider_exception_item(e, self._state.assistant_parts)
@@ -522,11 +515,6 @@ class GoogleLLMStream(LLMStreamABC):
                 stop_reason="error",
             )
 
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        if self._completed:
-            return None
-        return self._state.get_partial_message()
-
 
 @register(llm_param.LLMClientProtocol.GOOGLE)
 class GoogleClient(LLMClientABC):
@@ -538,11 +526,6 @@ class GoogleClient(LLMClientABC):
             api_key=config.api_key,
             http_options=http_options,
         )
-
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
 
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
@@ -576,7 +559,7 @@ class GoogleClient(LLMClientABC):
                 config=config,
             )
         except (APIError, httpx.HTTPError, OSError) as e:
-            return provider_error_stream(metadata_tracker, provider_exception_item(e))
+            return error_llm_stream(metadata_tracker, error=provider_exception_item(e))
 
         state = GoogleStreamStateManager(param_model=str(param.model_id))
         timeout_ms = config.http_options.timeout if config.http_options else None

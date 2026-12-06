@@ -14,11 +14,13 @@ from klaude_code.llm.image import MAX_IMAGE_DIMENSION
 from klaude_code.llm.input_common import (
     apply_inline_image_budget,
     attach_developer_messages,
+    collect_text_content,
+    split_thinking_parts,
+)
+from klaude_code.llm.openai_compatible.input import (
     build_assistant_common_fields,
     build_chat_content_parts,
     build_tool_message_for_chat_completions,
-    collect_text_content,
-    split_thinking_parts,
 )
 from klaude_code.protocol import message
 from klaude_code.protocol.model_id import is_claude_model as is_claude_model
@@ -36,7 +38,7 @@ def _assistant_message_to_openrouter(
     msg: message.AssistantMessage, model_name: str | None
 ) -> chat.ChatCompletionMessageParam:
     assistant_message: dict[str, object] = {"role": "assistant"}
-    assistant_message.update(build_assistant_common_fields(msg))
+    assistant_message.update(build_assistant_common_fields(msg, include_reasoning=False))
     reasoning_details: list[dict[str, object]] = []
     native_thinking_parts, degraded_thinking_texts = split_thinking_parts(msg, model_name)
     for part in native_thinking_parts:

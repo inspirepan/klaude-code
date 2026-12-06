@@ -100,11 +100,6 @@ class Client(LLMClientABC):
         self.warm_started = asyncio.Event()
         self.warm_cancelled = asyncio.Event()
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> Client:
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         if param.before_dispatch is not None:

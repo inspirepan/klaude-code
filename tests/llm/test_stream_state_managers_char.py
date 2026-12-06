@@ -36,10 +36,7 @@ from klaude_code.llm.anthropic.client import (
 from klaude_code.llm.anthropic.input import convert_history_to_input
 from klaude_code.llm.bedrock_anthropic.client import parse_bedrock_stream
 from klaude_code.llm.google.client import GoogleStreamStateManager, parse_google_stream
-from klaude_code.llm.openai_compatible.stream import (
-    DefaultReasoningHandler,
-    OpenAILLMStream,
-)
+from klaude_code.llm.openai_compatible.stream import OpenAILLMStream
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import llm_param, message
@@ -787,12 +784,10 @@ def test_openai_compatible_stream_state_manager_full_sequence() -> None:
         SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(), finish_reason="tool_calls")]),
     ]
 
-    reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
     stream = OpenAILLMStream(
         cast(AsyncStream[ChatCompletionChunk], _ListAsyncIterator(events)),
         param=param,
         metadata_tracker=MetadataTracker(),
-        reasoning_handler=reasoning_handler,
         on_event=None,
     )
     items = _collect(cast(AsyncIterator[message.LLMStreamItem], stream))
@@ -843,7 +838,6 @@ def test_openai_compatible_tool_start_waits_for_provider_call_id() -> None:
         cast(AsyncStream[ChatCompletionChunk], _ListAsyncIterator(events)),
         param=param,
         metadata_tracker=MetadataTracker(),
-        reasoning_handler=DefaultReasoningHandler(param_model=str(param.model_id), response_id=None),
         on_event=None,
     )
     items = _collect(cast(AsyncIterator[message.LLMStreamItem], stream))

@@ -17,6 +17,8 @@ from klaude_code.agent.cache_break_detection import CacheBreakReport, CacheTrack
 from klaude_code.agent.cache_warmer import CacheWarmer
 from klaude_code.agent.compaction import (
     CompactionReason,
+    CompactionRunOutcome,
+    execute_compaction_with_fallback,
     fixed_thinking_budget,
     is_context_overflow,
     run_compaction,
@@ -30,13 +32,12 @@ from klaude_code.agent.context_hygiene import (
 )
 from klaude_code.agent.context_usage import clamp_output_max_tokens, estimate_llm_input_tokens
 from klaude_code.agent.handoff import HandoffManager, run_handoff
-from klaude_code.agent.llm_request import LLMRequestLog, append_request_records
 from klaude_code.agent.model_fallback import (
     build_fallback_model_config_warn,
     fallback_llm_client,
     is_fallbackable_llm_error,
 )
-from klaude_code.agent.runtime.llm import FallbackLLMClient, ModelFallback
+from klaude_code.agent.runtime.llm import ModelFallback, client_display_info
 from klaude_code.agent.step import StepError, StepExecutionContext, StepExecutor
 from klaude_code.const import (
     DEFAULT_MAX_TOKENS,
@@ -100,11 +101,6 @@ class MetadataAccumulator:
         self._first_token_latency_count: int = 0
         self._step_count: int = 0
         self.cache = CacheTracker()
-
-    @property
-    def prev_step_input_tokens(self) -> int:
-        """Input token count from the most recent successful step."""
-        return self.cache.prev_step_input_tokens
 
     # Convenience aliases so callers read through the same path.
     @property
@@ -376,8 +372,6 @@ class TaskExecutor:
         )
         max_tokens = budget.max_tokens if budget.max_tokens < requested else None
         threshold = ctx.sub_agent_state is None and should_compact_threshold(
-            session=ctx.session,
-            config=None,
             llm_config=config,
             estimated_input_tokens=input_tokens,
         )
@@ -484,32 +478,10 @@ class TaskExecutor:
         ctx.session_ctx.append_history([entry])
         return event
 
-    def _fallback_model(self, error_message: str) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
-        ctx = self._context
-        client = ctx.profile.llm_client
-        fallback = fallback_llm_client(client, error_message)
-        if fallback is None:
-            return None
-
-        if ctx.apply_llm_client_change is not None:
-            new_profile = ctx.apply_llm_client_change(client)
-        else:
-            new_profile = AgentProfile(
-                llm_client=client,
-                system_prompt=ctx.profile.system_prompt,
-                tools=ctx.profile.tools,
-                attachments=ctx.profile.attachments,
-            )
-        ctx.profile = new_profile
-        ctx.tool_registry = _build_tool_registry(new_profile.tools)
-
-        return new_profile, self._record_model_fallback(fallback, error_message, execution_model_changed=True)
-
-    def _fallback_compact_model(
-        self, error_message: str
+    def _fallback_client(
+        self, client: LLMClientABC, error_message: str
     ) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
         ctx = self._context
-        client = ctx.compact_llm_client or ctx.profile.llm_client
         fallback = fallback_llm_client(client, error_message)
         if fallback is None:
             return None
@@ -533,6 +505,15 @@ class TaskExecutor:
         return new_profile, self._record_model_fallback(
             fallback, error_message, execution_model_changed=execution_model_changed
         )
+
+    def _fallback_model(self, error_message: str) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
+        return self._fallback_client(self._context.profile.llm_client, error_message)
+
+    def _fallback_compact_model(
+        self, error_message: str
+    ) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
+        ctx = self._context
+        return self._fallback_client(ctx.compact_llm_client or ctx.profile.llm_client, error_message)
 
     def on_interrupt(self) -> list[events.Event]:
         """Handle an interrupt by finalizing the current step and persisting partial metadata.
@@ -598,94 +579,46 @@ class TaskExecutor:
         will_retry: bool,
         result: _CompactionRunResult,
     ) -> AsyncGenerator[events.Event]:
-        """Run a single threshold/overflow compaction with model-fallback retries.
-
-        Shared loop for the THRESHOLD and OVERFLOW paths. On success applies the
-        compaction entry and yields ``CompactionEndEvent``.
-        On a non-fallbackable failure it yields the aborted ``CompactionEndEvent``
-        and records the error in ``result`` so the caller can emit the
-        reason-specific ``ErrorEvent`` and choose its control flow. ``result`` also
-        carries the possibly fallback-updated profile back to the caller.
-        """
+        """Run a single threshold/overflow compaction with model-fallback retries."""
         ctx = self._context
         session_ctx = ctx.session_ctx
-        result.profile = profile
         if ctx.cache_warmer is not None:
             ctx.cache_warmer.cancel("conversation context changed")
-        # One log across the fallback retries; owned here so the records of a
-        # failed attempt still reach history.
-        request_log = LLMRequestLog()
-        while True:
-            try:
-                log_debug(f"[Compact:{reason.value}] start", debug_type=DebugType.RESPONSE)
-                compact_client = ctx.compact_llm_client or profile.llm_client
-                compaction = await run_compaction(
-                    session=ctx.session,
-                    reason=reason,
-                    focus=None,
-                    llm_client=compact_client,
-                    llm_config=compact_client.get_llm_config(),
-                    main_profile=profile,
-                    request_log=request_log,
-                    hygiene_state=ctx.hygiene_state,
-                )
-                entry = compaction.to_entry(
-                    first_kept_line=ctx.session.line_index_of(compaction.first_kept_index),
-                )
-                log_debug(f"[Compact:{reason.value}] result", str(entry), debug_type=DebugType.RESPONSE)
-                reset_attachment_loaded_flags(ctx.session.file_tracker)
-                self._refresh_attachment_inputs = True
-                session_ctx.append_history([*request_log.ordered_entries, entry])
-                metadata_accumulator.cache.notify_compaction()
-                yield events.CompactionEndEvent(
-                    session_id=session_ctx.session_id,
-                    reason=reason.value,
-                    aborted=False,
-                    will_retry=will_retry,
-                    tokens_before=compaction.tokens_before,
-                    kept_from_index=compaction.first_kept_index,
-                    summary=compaction.summary,
-                    kept_items_brief=compaction.kept_items_brief,
-                )
-                if compaction.fork_event is not None:
-                    yield compaction.fork_event
-                result.succeeded = True
-                return
-            except asyncio.CancelledError:
-                append_request_records(ctx.session, request_log)
-                yield events.CompactionEndEvent(
-                    session_id=session_ctx.session_id,
-                    reason=reason.value,
-                    aborted=True,
-                    will_retry=will_retry,
-                )
-                raise
-            except Exception as e:
-                fallback_result = self._fallback_compact_model(str(e))
-                if fallback_result is not None:
-                    profile, fallback_event = fallback_result
-                    result.profile = profile
-                    metadata_accumulator.cache.notify_compaction()
-                    yield fallback_event
-                    continue
 
-                result.error = e
-                result.nothing_to_compact = isinstance(e, ValueError) and str(e).startswith("Nothing to compact")
-                append_request_records(ctx.session, request_log)
-                log_debug(
-                    f"[Compact:{reason.value}] error",
-                    str(e.__class__.__name__),
-                    str(e),
-                    traceback.format_exc(),
-                    debug_type=DebugType.RESPONSE,
-                )
-                yield events.CompactionEndEvent(
-                    session_id=session_ctx.session_id,
-                    reason=reason.value,
-                    aborted=True,
-                    will_retry=False,
-                )
-                return
+        outcome = CompactionRunOutcome(profile=profile)
+
+        def _on_applied() -> None:
+            self._refresh_attachment_inputs = True
+            metadata_accumulator.cache.notify_compaction()
+
+        def _on_fallback(error_message: str) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
+            fallback_result = self._fallback_compact_model(error_message)
+            if fallback_result is not None:
+                metadata_accumulator.cache.notify_compaction()
+            return fallback_result
+
+        async for event in execute_compaction_with_fallback(
+            session=ctx.session,
+            session_id=session_ctx.session_id,
+            reason=reason,
+            focus=None,
+            profile=profile,
+            get_compact_client=lambda: ctx.compact_llm_client or outcome.profile.llm_client,
+            on_fallback=_on_fallback,
+            outcome=outcome,
+            will_retry=will_retry,
+            will_retry_on_error=False,
+            hygiene_state=ctx.hygiene_state,
+            append_history=session_ctx.append_history,
+            on_applied=_on_applied,
+            compact_fn=run_compaction,
+        ):
+            yield event
+
+        result.profile = outcome.profile
+        result.succeeded = outcome.succeeded
+        result.error = outcome.error
+        result.nothing_to_compact = outcome.nothing_to_compact
 
     async def _run_handoff(
         self,
@@ -712,7 +645,6 @@ class TaskExecutor:
                 session=ctx.session,
                 goal=goal,
                 llm_client=compact_client,
-                llm_config=compact_client.get_llm_config(),
                 main_profile=profile,
             )
             entry = result.to_entry(first_kept_line=ctx.session.line_index_of(result.first_kept_index))
@@ -808,9 +740,7 @@ class TaskExecutor:
             session_id=session_ctx.session_id,
             sub_agent_state=ctx.sub_agent_state,
             model_id=llm_config.model_id,
-            model_label=client.active_candidate.model_label
-            if ctx.sub_agent_state is not None and isinstance(client, FallbackLLMClient)
-            else None,
+            model_label=client_display_info(client).model_label if ctx.sub_agent_state is not None else None,
             effort=effort,
             parent_session_id=ctx.session.parent_session_id,
         )
@@ -891,9 +821,7 @@ class TaskExecutor:
                     system_prompt=profile.system_prompt,
                     tools=profile.tools,
                     tool_registry=ctx.tool_registry,
-                    sub_agent_state=ctx.sub_agent_state,
                     handoff_manager=self._handoff_manager,
-                    prev_step_input_tokens=metadata_accumulator.prev_step_input_tokens,
                     cache_tracker=metadata_accumulator.cache,
                     reasoning_effort_override=effort_override,
                     request_history=preflight.history,
@@ -923,12 +851,11 @@ class TaskExecutor:
                             case events.ResponseCompleteEvent() as am:
                                 yield am
                             case events.UsageEvent() as e:
-                                client = step_context.llm_client
-                                candidate = client.active_candidate if isinstance(client, FallbackLLMClient) else None
+                                display = client_display_info(step_context.llm_client)
                                 cache_break = metadata_accumulator.add(
                                     e.usage,
-                                    model_label=candidate.model_label if candidate is not None else None,
-                                    provider_label=candidate.provider_label if candidate is not None else None,
+                                    model_label=display.model_label,
+                                    provider_label=display.provider_label,
                                 )
                                 yield e
                                 if metadata_accumulator.last_step_cache_hit_rate is not None:

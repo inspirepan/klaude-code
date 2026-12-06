@@ -263,7 +263,6 @@ def test_compaction_fork_path_records_the_request_and_links_the_entry(tmp_path: 
             reason=CompactionReason.MANUAL,
             focus=None,
             llm_client=client,
-            llm_config=client.get_llm_config(),
             main_profile=_profile(client),
             request_log=log,
         )
@@ -293,7 +292,6 @@ def test_compaction_summarizer_path_records_the_request(tmp_path: Path) -> None:
             reason=CompactionReason.MANUAL,
             focus=None,
             llm_client=summarizer,
-            llm_config=summarizer.get_llm_config(),
             main_profile=_profile(main_client),
             request_log=log,
         )
@@ -316,7 +314,6 @@ def test_compaction_records_the_request_that_failed(tmp_path: Path) -> None:
                 reason=CompactionReason.MANUAL,
                 focus=None,
                 llm_client=client,
-                llm_config=client.get_llm_config(),
                 main_profile=_profile(client),
                 request_log=log,
             )

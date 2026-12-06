@@ -2,19 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from klaude_code.agent import context_usage as context_usage_module
+from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.compaction import should_compact_threshold
 from klaude_code.agent.context_usage import (
     analyze_context_usage,
     clamp_output_max_tokens,
     estimate_llm_input_tokens,
-    estimate_request_input_tokens,
 )
 from klaude_code.agent.token_estimate import estimate_text_tokens
+from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import (
     ContextCategoryKey,
@@ -60,8 +60,34 @@ def _no_pending_attachments(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(context_usage_module, "available_skills_attachment", _none)
 
 
-def _run(**kwargs: Any) -> ContextUsageUIExtra:
-    return asyncio.run(analyze_context_usage(**kwargs))
+class _StubClient(LLMClientABC):
+    def __init__(self, config: llm_param.LLMConfigParameter, model_name: str) -> None:
+        super().__init__(config)
+        self._model_name = model_name
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
+        raise NotImplementedError
+
+
+def _run(
+    *,
+    session: Session,
+    system_prompt: str | None = "",
+    tools: list[llm_param.ToolSchema] | None = None,
+    llm_config: llm_param.LLMConfigParameter | None = None,
+    model_name: str = "test-model",
+) -> ContextUsageUIExtra:
+    profile = AgentProfile(
+        llm_client=_StubClient(llm_config or _llm_config(), model_name),
+        system_prompt=system_prompt,
+        tools=tools or [],
+        attachments=[],
+    )
+    return asyncio.run(analyze_context_usage(session=session, profile=profile))
 
 
 def _analyze(
@@ -485,12 +511,14 @@ def test_preflight_counts_prompt_tools_and_pending_attachments_after_compaction(
     monkeypatch.setattr(context_usage_module, "memory_attachment", _pending_memory)
     system = "new model prompt " * 300
     tools = [_tool("Read", "Read a local file " * 100)]
-    estimated = asyncio.run(estimate_request_input_tokens(session=session, system_prompt=system, tools=tools))
     expected = estimate_llm_input_tokens([*session.get_llm_history(), pending], system_prompt=system, tools=tools)
-    assert estimated == expected
-    assert 1_500 < estimated < 5_000
+    usage = _run(
+        session=session, system_prompt=system, tools=tools, llm_config=_llm_config(context_limit=2_500, max_tokens=500)
+    )
+    assert usage.used_tokens == expected
+    assert 1_500 < usage.used_tokens < 5_000
     config = _llm_config(context_limit=2_500, max_tokens=500)
-    assert should_compact_threshold(session=session, config=None, llm_config=config, estimated_input_tokens=estimated)
+    assert should_compact_threshold(llm_config=config, estimated_input_tokens=usage.used_tokens)
 
 
 @pytest.mark.parametrize(

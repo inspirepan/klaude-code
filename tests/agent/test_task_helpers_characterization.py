@@ -34,11 +34,6 @@ def _config(provider: str, model_id: str) -> llm_param.LLMConfigParameter:
 class _StubClient(LLMClientABC):
     """Non-fallbackable LLM client (used to verify the None-fallback path)."""
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> LLMClientABC:
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:  # pragma: no cover - never called
         raise NotImplementedError

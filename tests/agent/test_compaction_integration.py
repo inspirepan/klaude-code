@@ -224,7 +224,6 @@ def test_compaction_end_to_end_summary_and_llm_history(tmp_path: Path, monkeypat
             reason=CompactionReason.MANUAL,
             focus="preserve key context",
             llm_client=llm_client,
-            llm_config=llm_config,
         )
 
         # Persist compaction entry (as production does).
@@ -306,7 +305,6 @@ def test_fork_compaction_removes_own_summary_instructions_from_constraints(tmp_p
             reason=CompactionReason.MANUAL,
             focus=None,
             llm_client=llm_client,
-            llm_config=llm_config,
             main_profile=main_profile,
         )
 
@@ -336,7 +334,6 @@ def test_compaction_fails_fast_on_stream_error(tmp_path: Path) -> None:
                 reason=CompactionReason.MANUAL,
                 focus=None,
                 llm_client=client,
-                llm_config=llm_config,
             )
 
     arun(_test())
@@ -387,7 +384,15 @@ def test_standalone_fits_actual_window_and_keeps_operator_context(tmp_path: Path
         thinking=llm_param.Thinking(reasoning_effort="max"),
     )
     client = _CapturingSummarizerClient(actual_config)
-    main_config = actual_config.model_copy(update={"context_limit": 200_000, "max_tokens": 32_000})
+    main_config = actual_config.model_copy(
+        update={"model_id": "large-main", "context_limit": 200_000, "max_tokens": 32_000}
+    )
+    main_profile = AgentProfile(
+        llm_client=_CapturingSummarizerClient(main_config),
+        system_prompt="main prompt",
+        tools=[],
+        attachments=[],
+    )
 
     arun(
         run_compaction(
@@ -395,7 +400,7 @@ def test_standalone_fits_actual_window_and_keeps_operator_context(tmp_path: Path
             reason=CompactionReason.MANUAL,
             focus="Keep exact filenames",
             llm_client=client,
-            llm_config=main_config,
+            main_profile=main_profile,
         )
     )
 
@@ -454,7 +459,6 @@ def test_invalid_fork_summary_falls_back_to_standalone_and_links_its_request(tmp
             reason=CompactionReason.MANUAL,
             focus=None,
             llm_client=client,
-            llm_config=config,
             main_profile=profile,
             request_log=log,
         )
@@ -521,7 +525,6 @@ def test_compaction_waits_for_sibling_summary_to_settle_on_truncation(tmp_path: 
                     reason=CompactionReason.MANUAL,
                     focus=None,
                     llm_client=client,
-                    llm_config=client.get_llm_config(),
                     request_log=log,
                 )
 
@@ -577,7 +580,6 @@ def test_repeated_compaction_uses_checkpoint_even_when_cut_precedes_its_entry(
             reason=CompactionReason.MANUAL,
             focus=None,
             llm_client=client,
-            llm_config=config,
             main_profile=profile,
         )
     )

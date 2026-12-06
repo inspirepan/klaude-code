@@ -13,19 +13,22 @@ from klaude_code.const import CHATGPT_USAGE_LIMIT_CODES, CHATGPT_USAGE_SETTINGS_
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC, session_headers
 from klaude_code.llm.http import create_async_http_client, create_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
-from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.openai_responses.input import convert_history_to_input, convert_tool_schema
-from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
 from klaude_code.llm.registry import register
-from klaude_code.llm.stream_parts import (
+from klaude_code.llm.stream import (
+    ManagedLLMStream,
+    StreamProgress,
     append_text_part,
     append_thinking_text_part,
     build_partial_message,
     build_partial_parts,
+    error_llm_stream,
+    provider_exception_item,
 )
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
+from klaude_code.protocol.model_id import build_prompt_cache_payload
 from klaude_code.protocol.models import AssistantPhase, StopReason, Usage
 from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 
@@ -77,7 +80,9 @@ def build_payload(
         payload["prompt_cache_key"] = param.prompt_cache_key or param.session_id or ""
 
     if not is_volces_base_url:
-        payload.update(build_prompt_cache_payload(param.model_id, param.cache_retention))
+        payload.update(
+            cast(ResponseCreateParamsBase, build_prompt_cache_payload(param.model_id, param.cache_retention))
+        )
 
     if not is_volces_base_url:
         payload["include"] = ["reasoning.encrypted_content"]
@@ -442,7 +447,7 @@ async def parse_responses_stream(
     )
 
 
-class ResponsesLLMStream(LLMStreamABC):
+class ResponsesLLMStream(ManagedLLMStream):
     """LLMStream implementation for Responses API clients."""
 
     def __init__(
@@ -456,26 +461,16 @@ class ResponsesLLMStream(LLMStreamABC):
         self._param = param
         self._metadata_tracker = metadata_tracker
         self._state = ResponsesStreamStateManager(str(param.model_id))
-        self._completed = False
+        super().__init__(self._state)
 
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
+    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         async for item in parse_responses_stream(
             self._stream,
             state=self._state,
             param=self._param,
             metadata_tracker=self._metadata_tracker,
         ):
-            if isinstance(item, message.AssistantMessage):
-                self._completed = True
             yield item
-
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        if self._completed:
-            return None
-        return self._state.get_partial_message()
 
 
 @register(llm_param.LLMClientProtocol.RESPONSES)
@@ -498,11 +493,6 @@ class ResponsesClient(LLMClientABC):
 
     def _build_payload(self, param: llm_param.LLMCallParameter) -> ResponseCreateParamsBase:
         return build_payload(param, is_volces_base_url=self._is_volces_base_url)
-
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
 
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
@@ -530,6 +520,6 @@ class ResponsesClient(LLMClientABC):
                 extra_headers=extra_headers,
             )
         except (openai.OpenAIError, httpx.HTTPError) as e:
-            return provider_error_stream(metadata_tracker, provider_exception_item(e))
+            return error_llm_stream(metadata_tracker, error=provider_exception_item(e))
 
         return ResponsesLLMStream(stream, param=param, metadata_tracker=metadata_tracker)

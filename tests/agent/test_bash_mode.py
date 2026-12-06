@@ -19,13 +19,13 @@ def arun(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def _run_and_collect_output(*, session: Session, session_id: str, command: str) -> str:
+def _run_and_collect_output(*, session: Session, command: str) -> str:
     emitted: list[events.Event] = []
 
     async def _emit(evt: events.Event) -> None:
         emitted.append(evt)
 
-    arun(run_bash_command(emit_event=_emit, session=session, session_id=session_id, command=command))
+    arun(run_bash_command(emit_event=_emit, session=session, command=command))
 
     chunks = [evt.content for evt in emitted if isinstance(evt, events.BashCommandOutputDeltaEvent)]
     return "".join(chunks)
@@ -46,7 +46,7 @@ def test_bash_mode_pwd_uses_session_work_dir_with_interactive_shell(
     work_dir.mkdir()
     session = Session.create(work_dir=work_dir)
 
-    output = _run_and_collect_output(session=session, session_id="s1", command="pwd")
+    output = _run_and_collect_output(session=session, command="pwd")
 
     assert str(work_dir) in output.splitlines()
 
@@ -59,7 +59,7 @@ def test_bash_mode_runs_basic_echo(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHELL", real_bash)
     session = Session.create(work_dir=Path.cwd())
 
-    output = _run_and_collect_output(session=session, session_id="s1", command="echo klaude-bash-smoke")
+    output = _run_and_collect_output(session=session, command="echo klaude-bash-smoke")
 
     assert "klaude-bash-smoke" in output
 
@@ -76,7 +76,6 @@ def test_bash_mode_strips_osc7577_token_from_child_env(tmp_path: Path, monkeypat
 
     output = _run_and_collect_output(
         session=session,
-        session_id=session.id,
         command='printf "%s|%s\\n" "${OSC7577_TOKEN-unset}" "$KLAUDE_TEST_SHELL_ENV"',
     )
 

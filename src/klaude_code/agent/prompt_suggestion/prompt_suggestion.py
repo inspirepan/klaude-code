@@ -17,12 +17,13 @@ import re
 from dataclasses import dataclass
 
 from klaude_code.agent.agent_profile import AgentProfile
-from klaude_code.agent.cache_safe import CacheSafeParams, build_cache_safe_messages
+from klaude_code.agent.cache_safe import build_fork_call_param
 from klaude_code.agent.compaction import fixed_thinking_budget
-from klaude_code.agent.context_hygiene import ContextHygieneState, project_context_history
+from klaude_code.agent.context_hygiene import ContextHygieneState
+from klaude_code.agent.llm_request import request_auxiliary_text
 from klaude_code.log import DebugType, log_debug
 from klaude_code.prompts.prompt_suggestion import PROMPT_SUGGESTION_PROMPT
-from klaude_code.protocol import llm_param, message
+from klaude_code.protocol import message
 from klaude_code.session.session import Session
 
 # Reasoning models (for example gpt-5.4) may spend most of a tiny budget on
@@ -101,54 +102,30 @@ async def run_prompt_suggestion(
     if fixed_thinking_budget(main_profile.llm_client.get_llm_config()) >= _MAX_SUGGESTION_TOKENS:
         return None
 
-    prefix = project_context_history(session.get_llm_history(), state=hygiene_state)
-    extra: list[message.HistoryEvent] = [message.UserMessage(parts=[message.TextPart(text=PROMPT_SUGGESTION_PROMPT)])]
-    cache_safe = CacheSafeParams(
-        profile=main_profile,
-        prefix_messages=prefix,
-        prompt_cache_key=session.prompt_cache_key,
+    call_param = build_fork_call_param(
+        session=session,
+        main_profile=main_profile,
+        extra=[message.UserMessage(parts=[message.TextPart(text=PROMPT_SUGGESTION_PROMPT)])],
+        hygiene_state=hygiene_state,
+        max_tokens=_MAX_SUGGESTION_TOKENS,
     )
-    wire = build_cache_safe_messages(cache_safe, extra)
-    input_messages = [m for m in wire if isinstance(m, message.Message)]
-
-    call_param = llm_param.LLMCallParameter(
-        input=input_messages,
-        system=main_profile.system_prompt,
-        session_id=session.id,
-        prompt_cache_key=cache_safe.prompt_cache_key,
-    )
-    # tools must match parent; tools=[] would bust cache (0% hit).
-    call_param.tools = main_profile.tools
-    call_param.max_tokens = _MAX_SUGGESTION_TOKENS
 
     try:
-        stream = await main_profile.llm_client.call(call_param)
+        output = await request_auxiliary_text(
+            call_param,
+            main_profile.llm_client,
+            cancel=cancel,
+            retry=False,
+            strip=False,
+        )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log_debug(f"[PromptSuggestion] call failed: {exc}", debug_type=DebugType.RESPONSE)
         return None
 
-    accumulated: list[str] = []
-    final_message: message.AssistantMessage | None = None
-    try:
-        async for item in stream:
-            if isinstance(item, message.AssistantTextDelta):
-                accumulated.append(item.content)
-            elif isinstance(item, message.StreamErrorItem):
-                log_debug(f"[PromptSuggestion] stream error: {item.error}", debug_type=DebugType.RESPONSE)
-                return None
-            elif isinstance(item, message.AssistantMessage):
-                final_message = item
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        log_debug(f"[PromptSuggestion] stream failed: {exc}", debug_type=DebugType.RESPONSE)
-        return None
-
-    if cancel is not None and cancel.is_set():
-        raise asyncio.CancelledError
-
-    raw = message.join_text_parts(final_message.parts) if final_message else "".join(accumulated)
-    usage = final_message.usage if final_message else None
+    raw = output.text
+    usage = output.usage
     if usage is not None:
         total = usage.normalized_input_tokens
         hit = (usage.cached_tokens / total) if total > 0 else 0.0

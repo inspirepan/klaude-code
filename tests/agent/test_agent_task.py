@@ -35,9 +35,10 @@ from klaude_code.llm.anthropic.client import AnthropicLLMStream
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.openai_compatible.client import build_payload
-from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, OpenAILLMStream
+from klaude_code.llm.openai_compatible.stream import OpenAILLMStream
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
-from klaude_code.llm.usage import MetadataTracker, error_stream_items
+from klaude_code.llm.stream import error_stream_items
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import events, llm_param, message
 from klaude_code.protocol.models import AtFileOpsUIItem, SubAgentState, TaskMetadataItem, Usage
 from klaude_code.protocol.models.sub_agent import SubAgentExecutionModel
@@ -569,7 +570,7 @@ def test_external_file_edit_does_not_reread_or_notify(tmp_path: Path, monkeypatc
                 llm_client=harness.fake_llm,
                 system_prompt="test",
                 tools=[],
-                attachments=load_agent_attachments(harness.fake_llm.model_name),
+                attachments=load_agent_attachments(),
             ),
         )
         harness.session.append_history([message.UserMessage(parts=message.text_parts_from_str("@state.txt"))])
@@ -924,7 +925,6 @@ def _provider_tool_stream(provider: str, param: llm_param.LLMCallParameter, *, t
         cast(AsyncStream[ChatCompletionChunk], cast(object, _provider_frames(chat_frames))),
         param=param,
         metadata_tracker=metadata,
-        reasoning_handler=DefaultReasoningHandler(param_model="fake-model", response_id=None),
     )
 
 
@@ -1703,7 +1703,7 @@ def test_compaction_fallback_only_updates_the_client_that_changed(
     compaction_model_ids: list[str] = []
 
     async def _run_compaction(**kwargs: Any) -> CompactionResult:
-        llm_config = kwargs["llm_config"]
+        llm_config = kwargs["llm_client"].get_llm_config()
         assert isinstance(llm_config, llm_param.LLMConfigParameter)
         compaction_model_ids.append(llm_config.model_id)
         if len(compaction_model_ids) == 1:

@@ -1464,7 +1464,7 @@ def test_fork_context_llm_fallback_preserves_current_profile(tmp_path: Path, iso
         model_profile_provider=profile_provider,
     )
 
-    profile = agent._apply_llm_client_change(replacement_client)  # pyright: ignore[reportPrivateUsage]
+    profile = agent.apply_llm_client_change(replacement_client)
 
     assert profile.llm_client is replacement_client
     assert profile.system_prompt == "fork prompt"

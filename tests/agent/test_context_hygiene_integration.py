@@ -150,9 +150,7 @@ def test_micro_pruning_rechecks_budget_before_using_compaction_model(tmp_path: P
             ]
         )
         preflight = estimate_llm_input_tokens(session.get_llm_history(), system_prompt=None, tools=[])
-        assert should_compact_threshold(
-            session=session, config=None, llm_config=config, estimated_input_tokens=preflight
-        )
+        assert should_compact_threshold(llm_config=config, estimated_input_tokens=preflight)
 
         def respond(param: llm_param.LLMCallParameter) -> list[message.LLMStreamItem]:
             outputs = {
@@ -225,7 +223,7 @@ def test_preflight_counts_system_tools_and_attachments_then_clamps_after_compact
                 ),
             ):
                 assert not should_compact_threshold(
-                    session=session, config=None, llm_config=config, estimated_input_tokens=tokens_without_one_component
+                    llm_config=config, estimated_input_tokens=tokens_without_one_component
                 )
             return CompactionResult(
                 summary="c" * 21_500,

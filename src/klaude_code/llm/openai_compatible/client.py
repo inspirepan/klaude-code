@@ -1,24 +1,17 @@
 import asyncio
 from typing import Literal, cast, override
 
-import httpx
 import openai
-from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.completion_create_params import CompletionCreateParamsStreaming
 
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC, session_headers
 from klaude_code.llm.http import create_async_http_client, create_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.openai_compatible.input import convert_history_to_input, convert_tool_schema
-from klaude_code.llm.openai_compatible.stream import (
-    DefaultReasoningHandler,
-    OpenAILLMStream,
-    provider_error_stream,
-    provider_exception_item,
-)
+from klaude_code.llm.openai_compatible.stream import request_chat_completions
 from klaude_code.llm.registry import register
+from klaude_code.llm.stream import error_llm_stream
 from klaude_code.llm.usage import MetadataTracker
-from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param, message
 
 _OPENAI_USER_AGENT = "klaude-code/2"
@@ -76,11 +69,6 @@ class OpenAICompatibleClient(LLMClientABC):
             http_client=create_async_http_client(),
         )
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         param = apply_config_defaults(param, self.get_llm_config())
@@ -91,32 +79,19 @@ class OpenAICompatibleClient(LLMClientABC):
             # Payload building re-encodes history images; keep it off the event loop.
             payload, extra_body = await asyncio.to_thread(build_payload, param)
         except (ValueError, OSError) as e:
-            return provider_error_stream(
+            return error_llm_stream(
                 metadata_tracker,
-                message.StreamErrorItem(
+                error=message.StreamErrorItem(
                     error=f"{type(e).__name__} {e!s}", error_kind="invalid_request", retryable=False
                 ),
             )
 
         extra_headers = session_headers(self.get_llm_config().provider_name, param.session_id)
-
-        log_debug(lambda: debug_json({**payload, **extra_body}), debug_type=DebugType.LLM_PAYLOAD)
-        try:
-            stream = await self.client.chat.completions.create(
-                **payload,
-                extra_body=extra_body,
-                extra_headers=extra_headers,
-            )
-        except (openai.OpenAIError, httpx.HTTPError) as e:
-            return provider_error_stream(metadata_tracker, provider_exception_item(e))
-
-        return OpenAILLMStream(
-            stream,
+        return await request_chat_completions(
+            self.client,
             param=param,
+            payload=payload,
+            extra_body=extra_body,
+            extra_headers=extra_headers,
             metadata_tracker=metadata_tracker,
-            reasoning_handler=DefaultReasoningHandler(param_model=str(param.model_id), response_id=None),
-            on_event=lambda event: log_debug(
-                cast(ChatCompletionChunk, event).model_dump_json(exclude_none=True),
-                debug_type=DebugType.LLM_STREAM,
-            ),
         )

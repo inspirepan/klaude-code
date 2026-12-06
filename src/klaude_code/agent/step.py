@@ -14,7 +14,6 @@ from klaude_code.const import (
 )
 from klaude_code.control.event_bus import current_operation_id
 from klaude_code.prompts.messages import build_stream_error_continuation_prompt
-from klaude_code.protocol.models import SubAgentState
 from klaude_code.tool import ToolABC
 from klaude_code.tool.core.context import ToolContext
 
@@ -70,9 +69,7 @@ class StepExecutionContext:
     system_prompt: str | None
     tools: list[llm_param.ToolSchema]
     tool_registry: dict[str, type[ToolABC]]
-    sub_agent_state: SubAgentState | None = None
     handoff_manager: HandoffManager | None = None
-    prev_step_input_tokens: int = 0
     cache_tracker: CacheTracker | None = None
     reasoning_effort_override: Literal["high", "medium"] | None = None
     request_history: list[message.HistoryEvent] | None = None

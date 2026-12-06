@@ -1,7 +1,7 @@
 from klaude_code.llm.chatgpt.client import build_payload as build_chatgpt_payload
 from klaude_code.llm.openai_responses.client import build_payload as build_responses_payload
-from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
 from klaude_code.protocol import llm_param
+from klaude_code.protocol.model_id import build_prompt_cache_payload
 
 
 def test_prompt_cache_payload_uses_ttl_for_gpt56() -> None:

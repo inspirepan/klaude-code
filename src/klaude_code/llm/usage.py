@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from klaude_code.const import THROUGHPUT_MIN_DURATION_SEC
-from klaude_code.llm.client import LLMStreamABC
-from klaude_code.protocol import llm_param, message
+from klaude_code.protocol import llm_param
 from klaude_code.protocol.models import Usage
 
 if TYPE_CHECKING:
@@ -124,48 +122,6 @@ class MetadataTracker:
     @property
     def usage(self) -> Usage:
         return self._usage
-
-
-def error_stream_items(
-    metadata_tracker: MetadataTracker,
-    *,
-    error: str,
-    response_id: str | None = None,
-) -> list[message.LLMStreamItem]:
-    metadata_tracker.set_response_id(response_id)
-    metadata = metadata_tracker.finalize()
-    return [
-        message.StreamErrorItem(error=error),
-        message.AssistantMessage(parts=[], response_id=response_id, usage=metadata, stop_reason="error"),
-    ]
-
-
-class ErrorLLMStream(LLMStreamABC):
-    """LLMStream implementation for error scenarios."""
-
-    def __init__(self, items: list[message.LLMStreamItem]) -> None:
-        self._items = list(items)
-
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
-        for item in self._items:
-            yield item
-
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        return None
-
-
-def error_llm_stream(
-    metadata_tracker: MetadataTracker,
-    *,
-    error: str,
-    response_id: str | None = None,
-) -> ErrorLLMStream:
-    """Create an LLMStream that yields error items."""
-    items = error_stream_items(metadata_tracker, error=error, response_id=response_id)
-    return ErrorLLMStream(items)
 
 
 def convert_usage(

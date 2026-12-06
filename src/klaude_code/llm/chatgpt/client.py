@@ -16,10 +16,10 @@ from klaude_code.const import CHATGPT_API_BASE_URL, CHATGPT_USAGE_LIMIT_CODES, C
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.http import create_async_http_client, create_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
-from klaude_code.llm.openai_compatible.stream import provider_error_stream, provider_exception_item
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.openai_responses.input import convert_history_to_input, convert_tool_schema
 from klaude_code.llm.registry import register
+from klaude_code.llm.stream import error_llm_stream, provider_exception_item
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.protocol import llm_param
@@ -153,11 +153,6 @@ class ChatGPTClient(LLMClientABC):
                 self._oauth.refresh()
                 self.client = self._create_client()
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         await asyncio.to_thread(self._ensure_valid_token)
@@ -187,6 +182,6 @@ class ChatGPTClient(LLMClientABC):
         except (openai.OpenAIError, httpx.HTTPError) as e:
             error = provider_exception_item(e)
             error.error = _usage_limit_message(e)
-            return provider_error_stream(metadata_tracker, error)
+            return error_llm_stream(metadata_tracker, error=error)
 
         return ResponsesLLMStream(stream, param=param, metadata_tracker=metadata_tracker)

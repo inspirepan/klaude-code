@@ -11,7 +11,7 @@ from threading import Event
 from typing import Any
 from uuid import uuid4
 
-from klaude_code.agent.runtime.llm import FallbackLLMClient
+from klaude_code.agent.runtime.llm import client_display_info
 from klaude_code.app.peer_endpoint import PeerEndpoint, locate_session
 from klaude_code.app.ports import DisplayABC
 from klaude_code.app.runtime import AppComponents, AppInitConfig, cleanup_app_components, initialize_app_components
@@ -289,14 +289,12 @@ class LocalRuntimeClient(DisplayABC):
         session = agent.session
         llm_client = agent.profile.llm_client
         llm = llm_client.get_llm_config()
-        active = llm_client.active_candidate if isinstance(llm_client, FallbackLLMClient) else None
+        display = client_display_info(llm_client)
         info.model_config_name = session.model_config_name
-        info.active_model_name = llm.model_id
-        if active is not None:
-            info.active_model_name = active.base_model_name or active.selector.split("@", 1)[0]
+        info.active_model_name = display.active_model_name
         info.provider_name = llm.provider_name
-        info.model_label = active.model_label if active else None
-        info.provider_label = active.provider_label if active else None
+        info.model_label = display.model_label
+        info.provider_label = display.provider_label
         info.effort = llm.effective_effort
         info.supported_efforts = tuple(llm.supported_efforts)
         info.speed = llm.effective_speed

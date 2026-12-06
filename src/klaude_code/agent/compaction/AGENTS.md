@@ -6,9 +6,9 @@ compacted view sent to providers.
 
 ## Ownership
 
-- `compaction.py`: threshold calculation, cut-point selection, summary generation, file-operation
-  carry-over, and `CompactionEntry` construction.
-- `overflow.py`: provider error classification for context-window overflow.
+- `compaction.py`: threshold calculation, provider overflow classification (`is_context_overflow`),
+  cut-point selection, summary generation, file-operation carry-over, `CompactionEntry` construction,
+  and shared fallback orchestration (`execute_compaction_with_fallback`).
 - `prompts/compaction.py`: model-facing summary prompts and the summary prefix. Keep prompt text
   there rather than duplicating it in this package.
 
@@ -25,17 +25,11 @@ The reserve and kept-tail sizes are derived by `_resolve_compaction_config()` an
 context window. Manual `/compact` keeps a smaller recent suffix than automatic compaction. Keep
 numeric expectations in `tests/agent/test_compaction_threshold.py`, not in this document.
 
-Token accounting prefers the last successful `usage.context_size`, adds history written after that
-usage, and falls back to estimating the current LLM-facing history. A compaction newer than the last
-usage invalidates that usage snapshot for threshold decisions.
+There are two automatic entry paths (plus manual `/compact` via `agent/runtime/agent_ops.py`):
 
-There are three entry paths:
-
-1. `tui/runner.py` checks before submitting a new user turn and schedules
-   `CompactSessionOperation` first when needed.
-2. `agent/task.py` checks before every main-agent step, covering multi-tool loops without a new
-   user turn. Sub-agents skip this automatic check.
-3. `agent/task.py` classifies provider errors with `is_context_overflow()`, compacts, then retries
+1. `agent/task.py` checks `should_compact_threshold()` before every main-agent step with the
+   preflight input token estimate. Sub-agents skip this automatic check.
+2. `agent/task.py` classifies provider errors with `is_context_overflow()`, compacts, then retries
    the failed step.
 
 ## Cut and Summary Invariants

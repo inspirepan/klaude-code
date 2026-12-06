@@ -13,12 +13,12 @@ from google.genai.errors import APIError as GoogleAPIError
 from openai._models import construct_type_unchecked
 from openai.types import responses
 
+from klaude_code.llm import stream as llm_stream
 from klaude_code.llm.anthropic.client import AnthropicLLMStream
 from klaude_code.llm.bedrock_anthropic import client as bedrock_client_module
 from klaude_code.llm.bedrock_anthropic.client import BedrockLLMStream
 from klaude_code.llm.google.client import GoogleLLMStream, GoogleStreamStateManager
-from klaude_code.llm.openai_compatible import stream as compatible_stream
-from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, OpenAILLMStream
+from klaude_code.llm.openai_compatible.stream import OpenAILLMStream
 from klaude_code.llm.openai_responses.client import ResponsesLLMStream
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import llm_param, message
@@ -194,12 +194,10 @@ def test_google_stream_classifies_service_unavailable() -> None:
 
 def test_openai_compatible_stream_remote_protocol_error_becomes_stream_error_item() -> None:
     param = _basic_call_param(model_id="gpt-4.1-mini")
-    reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
     stream = OpenAILLMStream(
         cast(Any, _RemoteProtocolErrorAsyncIterator()),
         param=param,
         metadata_tracker=MetadataTracker(),
-        reasoning_handler=reasoning_handler,
         on_event=None,
     )
 
@@ -209,7 +207,7 @@ def test_openai_compatible_stream_remote_protocol_error_becomes_stream_error_ite
 
 
 def test_reasoning_then_keepalives_hits_idle_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(compatible_stream, "LLM_HTTP_TIMEOUT_READ", 0.05)
+    monkeypatch.setattr(llm_stream, "LLM_HTTP_TIMEOUT_READ", 0.05)
     param = _basic_call_param(model_id="gpt-5")
     pings = 0
     closed = False
@@ -232,7 +230,6 @@ def test_reasoning_then_keepalives_hits_idle_timeout(monkeypatch: pytest.MonkeyP
             cast(Any, frames()),
             param=param,
             metadata_tracker=MetadataTracker(),
-            reasoning_handler=DefaultReasoningHandler(param_model=str(param.model_id), response_id=None),
         )
         async with asyncio.timeout(1):
             return [item async for item in stream]

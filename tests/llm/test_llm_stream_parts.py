@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from klaude_code.llm.stream_parts import (
+from klaude_code.llm.stream import (
     append_text_part,
     append_thinking_text_part,
     build_partial_message,

@@ -57,4 +57,4 @@ def create_llm_client(config: llm_param.LLMConfigParameter) -> "LLMClientABC":
     _load_protocol(config.protocol)
     if config.protocol not in _REGISTRY:
         raise ValueError(f"Unknown LLMClient protocol: {config.protocol}")
-    return _REGISTRY[config.protocol].create(config)
+    return _REGISTRY[config.protocol](config)

@@ -10,7 +10,7 @@ from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 
 from klaude_code.llm.anthropic.client import AnthropicStreamStateManager
 from klaude_code.llm.anthropic.input import convert_history_to_input
-from klaude_code.llm.openai_compatible.stream import DefaultReasoningHandler, OpenAILLMStream, StreamStateManager
+from klaude_code.llm.openai_compatible.stream import OpenAILLMStream, StreamStateManager
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.protocol import llm_param, message
 
@@ -60,12 +60,10 @@ def test_openai_compatible_parts_preserve_text_reasoning_text_order() -> None:
         SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")]),
     ]
 
-    reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
     stream = OpenAILLMStream(
         cast(AsyncStream[ChatCompletionChunk], _ListAsyncIterator(events)),
         param=param,
         metadata_tracker=MetadataTracker(),
-        reasoning_handler=reasoning_handler,
         on_event=None,
     )
 
@@ -98,12 +96,10 @@ def test_openai_compatible_tool_call_accumulates_args_in_place() -> None:
         SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")]),
     ]
 
-    reasoning_handler = DefaultReasoningHandler(param_model=str(param.model_id), response_id=None)
     stream = OpenAILLMStream(
         cast(AsyncStream[ChatCompletionChunk], _ListAsyncIterator(events)),
         param=param,
         metadata_tracker=MetadataTracker(),
-        reasoning_handler=reasoning_handler,
         on_event=None,
     )
 

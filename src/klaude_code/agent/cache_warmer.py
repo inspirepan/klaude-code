@@ -90,7 +90,7 @@ def get_prompt_cache_ttl_s(llm_config: llm_param.LLMConfigParameter, param: llm_
     model = (model_id or "").lower().rsplit("/", 1)[-1]
     if not (is_gpt5_plus_model(model) or model.startswith(("gpt-4o", "gpt-4.1", "o1", "o3", "o4"))):
         return None
-    from klaude_code.llm.openai_responses.prompt_cache import build_prompt_cache_payload
+    from klaude_code.protocol.model_id import build_prompt_cache_payload
 
     payload = build_prompt_cache_payload(model_id, retention)
     if payload.get("prompt_cache_retention") == "24h":

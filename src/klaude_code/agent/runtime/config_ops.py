@@ -9,7 +9,7 @@ from klaude_code.agent.agent import Agent
 from klaude_code.agent.agent_profile import ModelProfileProvider
 from klaude_code.agent.context_usage import analyze_context_usage
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
-from klaude_code.agent.runtime.llm import FallbackLLMClient, create_llm_client_for_candidates
+from klaude_code.agent.runtime.llm import apply_client_effort, client_display_info, create_llm_client_for_candidates
 from klaude_code.agent.session_stats import build_session_stats_ui_extra
 from klaude_code.config import load_config, prioritize_model_preference
 from klaude_code.config.config import Config, ModelEntry
@@ -18,7 +18,7 @@ from klaude_code.config.model_matcher import match_model_from_config
 from klaude_code.config.sub_agent_model import SubAgentModelResolver
 from klaude_code.llm.registry import create_llm_client
 from klaude_code.protocol import events, op, user_interaction
-from klaude_code.protocol.llm_param import EffortLevel, LLMConfigParameter, Thinking, apply_effort_to_config
+from klaude_code.protocol.llm_param import EffortLevel, LLMConfigParameter, Thinking
 from klaude_code.protocol.sub_agent import get_sub_agent_profile
 
 
@@ -121,11 +121,7 @@ class ModelSwitcher:
         """
         llm_client = agent.profile.llm_client
         previous = llm_client.get_llm_config().effective_effort
-        if isinstance(llm_client, FallbackLLMClient):
-            new_cfg = llm_client.apply_effort(effort)
-        else:
-            new_cfg = apply_effort_to_config(llm_client.get_llm_config(), effort)
-            llm_client.set_llm_config(new_cfg)
+        new_cfg = apply_client_effort(llm_client, effort)
         agent.session.model_effort = new_cfg.effective_effort
         agent.session.model_thinking = new_cfg.thinking
         if hasattr(agent.session, "persist_model_state"):
@@ -399,9 +395,9 @@ class ConfigHandler:
                 initial_speed: str | None = None
                 current_selector = agent_for_initial.session.model_config_name
                 main_client = self._agent_operation_handler.get_session_llm_clients(operation.session_id).main
-                if isinstance(main_client, FallbackLLMClient):
-                    active = main_client.active_candidate
-                    initial_value = f"{active.base_model_name or active.model_name}@{active.provider}"
+                display = client_display_info(main_client)
+                if display.base_selector is not None:
+                    initial_value = display.base_selector
                     active_config = main_client.get_llm_config()
                     initial_effort = active_config.effective_effort
                     initial_speed = active_config.effective_speed
@@ -491,10 +487,7 @@ class ConfigHandler:
                 )
             )
             if save_as_default:
-                llm_client = agent.profile.llm_client
-                model_label = (
-                    llm_client.active_candidate.model_label if isinstance(llm_client, FallbackLLMClient) else None
-                )
+                model_label = client_display_info(agent.profile.llm_client).model_label
                 await self._emit_event(
                     events.NoticeEvent(
                         session_id=operation.session_id, content=f"Saved default: {model_label or selected_model}"
@@ -516,13 +509,9 @@ class ConfigHandler:
             config = load_config()
             helper = SubAgentModelResolver(config)
             main_client = session_clients.main
+            main_display = client_display_info(main_client)
             main_model_name = main_client.model_name
-            main_model_display = main_model_name
-            if isinstance(main_client, FallbackLLMClient):
-                active = main_client.active_candidate
-                if active.model_label:
-                    suffix = active.model_name.removeprefix(active.base_model_name or active.model_name)
-                    main_model_display = f"{active.model_label}{suffix} ({active.provider_label or active.provider})"
+            main_model_display = main_display.formatted_display
 
             target_options: list[user_interaction.OperationSelectOption] = [
                 user_interaction.OperationSelectOption(
@@ -705,15 +694,5 @@ class ConfigHandler:
     async def handle_get_context_usage(self, operation: op.GetContextUsageOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)
         agent = await self._agent_operation_handler.ensure_agent(operation.session_id)
-        profile = agent.profile
-        llm_client = profile.llm_client
-        model_label = llm_client.active_candidate.model_label if isinstance(llm_client, FallbackLLMClient) else None
-        usage = await analyze_context_usage(
-            session=agent.session,
-            system_prompt=profile.system_prompt,
-            tools=profile.tools,
-            llm_config=llm_client.get_llm_config(),
-            model_name=llm_client.model_name,
-        )
-        usage.model_label = model_label
+        usage = await analyze_context_usage(session=agent.session, profile=agent.profile)
         await self._emit_event(events.ContextUsageEvent(session_id=agent.session.id, usage=usage))

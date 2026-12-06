@@ -14,17 +14,17 @@ from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.http import create_async_http_client, create_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.openai_compatible.input import convert_tool_schema
-from klaude_code.llm.openai_compatible.request import request_chat_completions
+from klaude_code.llm.openai_compatible.stream import ChatReasoningParser, request_chat_completions
 from klaude_code.llm.openrouter.input import convert_history_to_input, is_claude_model, is_glm_model, is_xai_model
-from klaude_code.llm.openrouter.reasoning import ReasoningStreamHandler
 from klaude_code.llm.registry import register
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
-from klaude_code.protocol import llm_param
+from klaude_code.llm.stream import error_llm_stream
+from klaude_code.llm.usage import MetadataTracker
+from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.model_id import (
     is_gemini4_model,
     model_supports_temperature,
+    normalize_gemini4_effort,
     supports_adaptive_thinking,
-    supports_gemini_xhigh,
 )
 
 _OPENROUTER_USER_AGENT = "klaude-code/2"
@@ -50,12 +50,11 @@ def build_payload(
     extra_headers: dict[str, str] = {}
 
     if is_gemini4_model(param.model_id):
-        effort = (param.thinking.reasoning_effort if param.thinking else None) or "medium"
-        if param.thinking and param.thinking.type == "disabled":
-            effort = "low"
-        effort = {"minimal": "low", "none": "low", "max": "high"}.get(effort, effort)
-        if effort == "xhigh" and not supports_gemini_xhigh(param.model_id):
-            effort = "high"
+        effort = normalize_gemini4_effort(
+            param.thinking.reasoning_effort if param.thinking else None,
+            disabled=bool(param.thinking and param.thinking.type == "disabled"),
+            model_id=param.model_id,
+        )
         extra_body["reasoning"] = {"effort": effort}
     elif param.thinking:
         if param.thinking.type == "adaptive":
@@ -136,11 +135,6 @@ class OpenRouterClient(LLMClientABC):
         )
         self.client: openai.AsyncOpenAI = client
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         param = apply_config_defaults(param, self.get_llm_config())
@@ -151,7 +145,12 @@ class OpenRouterClient(LLMClientABC):
             # Payload building re-encodes history images; keep it off the event loop.
             payload, extra_body, extra_headers = await asyncio.to_thread(build_payload, param)
         except (ValueError, OSError) as e:
-            return error_llm_stream(metadata_tracker, error=f"{e.__class__.__name__} {e!s}")
+            return error_llm_stream(
+                metadata_tracker,
+                error=message.StreamErrorItem(
+                    error=f"{e.__class__.__name__} {e!s}", error_kind="invalid_request", retryable=False
+                ),
+            )
 
         if param.session_id:
             extra_headers["x-session-id"] = param.session_id
@@ -163,7 +162,7 @@ class OpenRouterClient(LLMClientABC):
             extra_body=extra_body,
             extra_headers=extra_headers,
             metadata_tracker=metadata_tracker,
-            reasoning_handler=ReasoningStreamHandler(param_model=str(param.model_id), response_id=None),
+            reasoning_handler=ChatReasoningParser(param_model=str(param.model_id), allow_plaintext_fallback=False),
             timeout=GEMINI4_HTTP_READ_TIMEOUT_S if is_gemini4_model(param.model_id) else create_http_timeout(),
             provider_prefix="openrouter/",
         )

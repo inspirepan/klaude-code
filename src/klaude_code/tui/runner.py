@@ -17,7 +17,7 @@ from threading import Event
 from typing import Any, cast
 from uuid import uuid4
 
-from klaude_code.agent.runtime.away_summary import AwaySummaryCoordinator
+from klaude_code.agent.away_summary import AwaySummaryCoordinator
 from klaude_code.app.process_lifecycle import cancel_on_termination
 from klaude_code.app.session_lease import SessionInUseError, SessionLease
 from klaude_code.config import load_config

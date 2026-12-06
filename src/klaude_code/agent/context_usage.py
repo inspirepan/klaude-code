@@ -17,10 +17,11 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.attachments.memory import memory_attachment
 from klaude_code.agent.attachments.skills import available_skills_attachment
 from klaude_code.agent.compaction import autocompact_reserve_tokens
-from klaude_code.agent.context_hygiene import project_context_history
+from klaude_code.agent.runtime.llm import client_display_info
 from klaude_code.agent.token_estimate import IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
 from klaude_code.const import DEFAULT_MAX_TOKENS
 from klaude_code.llm.input_common import strip_images_for_text_only_model
@@ -121,23 +122,6 @@ def estimate_llm_input_tokens(
     )
 
 
-async def estimate_request_input_tokens(
-    *,
-    session: Session,
-    system_prompt: str | None,
-    tools: Sequence[llm_param.ToolSchema],
-    history: Sequence[message.HistoryEvent] | None = None,
-    preview_pending_attachments: bool = True,
-) -> int:
-    """Estimate the next request without carrying forward stale provider usage."""
-    if history is None:
-        history = project_context_history(session.get_llm_history())
-    total = estimate_llm_input_tokens(history, system_prompt=system_prompt, tools=tools)
-    if preview_pending_attachments:
-        total += sum(bucket.tokens for bucket in (await _preview_pending_attachments(session)).values())
-    return total
-
-
 def _classify_developer_message(msg: message.DeveloperMessage) -> ContextCategoryKey:
     """Route a developer message to memory/skills, falling back to plain messages."""
     if msg.ui_extra is None:
@@ -236,6 +220,8 @@ def _last_real_usage(session: Session) -> tuple[int, int] | None:
     history = session.conversation_history
     for index in range(len(history) - 1, -1, -1):
         item = history[index]
+        if isinstance(item, message.CompactionEntry):
+            return None
         if not isinstance(item, message.AssistantMessage):
             continue
         if item.usage is None or item.stop_reason in {"aborted", "error"}:
@@ -333,12 +319,15 @@ async def _preview_pending_attachments(session: Session) -> dict[ContextCategory
 async def analyze_context_usage(
     *,
     session: Session,
-    system_prompt: str | None,
-    tools: list[llm_param.ToolSchema],
-    llm_config: llm_param.LLMConfigParameter,
-    model_name: str,
+    profile: AgentProfile,
 ) -> ContextUsageUIExtra:
     """Estimate how the context window is currently spent."""
+    system_prompt = profile.system_prompt
+    tools = profile.tools
+    llm_client = profile.llm_client
+    llm_config = llm_client.get_llm_config()
+    model_name = llm_client.model_name
+    model_label = client_display_info(llm_client).model_label
 
     history = session.get_llm_history()
     buckets, _ = _split_history_tokens(history)
@@ -429,6 +418,7 @@ async def analyze_context_usage(
 
     return ContextUsageUIExtra(
         model_name=model_name,
+        model_label=model_label,
         model_id=llm_config.model_id or model_name,
         used_tokens=used_tokens,
         context_limit=context_limit,

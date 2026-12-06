@@ -56,8 +56,8 @@ from klaude_code.llm.http import (
 from klaude_code.llm.image import detect_mime_type_from_bytes, parse_data_url
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.registry import register
-from klaude_code.llm.stop_reason import map_stop_reason
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
+from klaude_code.llm.stream import ManagedLLMStream, error_llm_stream, map_stop_reason, provider_exception_item
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.prompts.messages import CLAUDE_CODE_IDENTITY
 from klaude_code.protocol import llm_param, message
@@ -564,7 +564,7 @@ async def parse_bedrock_stream(
     )
 
 
-class BedrockLLMStream(LLMStreamABC):
+class BedrockLLMStream(ManagedLLMStream):
     def __init__(
         self,
         response: dict[str, Any],
@@ -576,12 +576,9 @@ class BedrockLLMStream(LLMStreamABC):
         self._param = param
         self._metadata_tracker = metadata_tracker
         self._state = AnthropicStreamStateManager(model_id=str(param.model_id))
-        self._completed = False
+        super().__init__(self._state)
 
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
+    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
             async for item in parse_bedrock_stream(
                 self._response,
@@ -589,8 +586,6 @@ class BedrockLLMStream(LLMStreamABC):
                 self._metadata_tracker,
                 self._state,
             ):
-                if isinstance(item, message.AssistantMessage):
-                    self._completed = True
                 yield item
         except (
             BedrockStreamError,
@@ -599,7 +594,7 @@ class BedrockLLMStream(LLMStreamABC):
             _Urllib3HTTPErrorType,
             httpx.HTTPError,
         ) as e:
-            yield message.StreamErrorItem(error=f"{e.__class__.__name__} {e!s}")
+            yield provider_exception_item(e, self._state.assistant_parts)
             self._metadata_tracker.set_model_name(str(self._param.model_id))
             self._metadata_tracker.set_response_id(self._state.response_id)
             metadata = self._metadata_tracker.finalize()
@@ -610,11 +605,6 @@ class BedrockLLMStream(LLMStreamABC):
                 usage=metadata,
                 stop_reason="error",
             )
-
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        if self._completed:
-            return None
-        return self._state.get_partial_message()
 
 
 @register(llm_param.LLMClientProtocol.BEDROCK)
@@ -690,11 +680,6 @@ class BedrockClient(LLMClientABC):
         self._messages_client = create_client()
         self._warm_messages_client = create_client(max_retries=0)
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         param = apply_config_defaults(param, self.get_llm_config())
@@ -705,7 +690,10 @@ class BedrockClient(LLMClientABC):
                 return await self._call_messages(param, metadata_tracker)
             request = await asyncio.to_thread(build_bedrock_request, param, region=self.get_llm_config().aws_region)
         except AnthropicRequestTooLargeError as e:
-            return error_llm_stream(metadata_tracker, error=str(e))
+            return error_llm_stream(
+                metadata_tracker,
+                error=message.StreamErrorItem(error=str(e), error_kind="invalid_request", retryable=False),
+            )
 
         log_debug(
             lambda: json.dumps(request, ensure_ascii=False, default=str),
@@ -726,8 +714,7 @@ class BedrockClient(LLMClientABC):
             _Urllib3HTTPErrorType,
             httpx.HTTPError,
         ) as e:
-            error_message = f"{e.__class__.__name__} {e!s}"
-            return error_llm_stream(metadata_tracker, error=error_message)
+            return error_llm_stream(metadata_tracker, error=provider_exception_item(e))
 
     async def _call_messages(
         self,
@@ -759,5 +746,4 @@ class BedrockClient(LLMClientABC):
             llm_stream.request_image_hashes = request_image_hashes(payload["messages"])
             return llm_stream
         except (anthropic.APIError, httpx2.HTTPError) as e:
-            error_message = f"{e.__class__.__name__} {e!s}"
-            return error_llm_stream(metadata_tracker, error=error_message)
+            return error_llm_stream(metadata_tracker, error=provider_exception_item(e))

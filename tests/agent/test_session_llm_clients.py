@@ -612,7 +612,7 @@ def test_main_session_emits_the_fallback_without_a_sub_agent_label(
         session = Session.create(work_dir=tmp_path)
         session.model_config_name = "gone-model"
         session.ensure_meta_exists()
-        await handler.ensure_agent(session.id, work_dir=tmp_path, suppress_welcome=True, defer_replay=True)
+        await handler.ensure_agent(session.id, work_dir=tmp_path)
 
         warns = [event for event in emitted if isinstance(event, events.FallbackModelConfigWarnEvent)]
         assert len(warns) == 1

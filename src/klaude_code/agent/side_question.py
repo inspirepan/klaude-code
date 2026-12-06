@@ -21,12 +21,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from klaude_code.agent.agent_profile import AgentProfile
-from klaude_code.agent.cache_safe import CacheSafeParams, build_cache_safe_messages
-from klaude_code.agent.context_hygiene import ContextHygieneState, project_context_history
+from klaude_code.agent.cache_safe import build_fork_call_param
+from klaude_code.agent.context_hygiene import ContextHygieneState
 from klaude_code.agent.llm_request import LLMRequestLog, request_auxiliary_text
 from klaude_code.log import DebugType, log_debug
 from klaude_code.prompts.side_question import SIDE_QUESTION_PROMPT
-from klaude_code.protocol import llm_param, message
+from klaude_code.protocol import message
 from klaude_code.protocol.models import Usage
 from klaude_code.session.session import Session
 
@@ -62,26 +62,12 @@ async def run_side_question(
     call succeeds or fails, so a failed `/btw` still gets a request dot.
     """
     log = request_log if request_log is not None else LLMRequestLog()
-    prefix = project_context_history(session.get_llm_history(), state=hygiene_state)
-    extra: list[message.HistoryEvent] = [
-        message.UserMessage(parts=[message.TextPart(text=SIDE_QUESTION_PROMPT.format(question=question))])
-    ]
-    cache_safe = CacheSafeParams(
-        profile=main_profile,
-        prefix_messages=prefix,
-        prompt_cache_key=session.prompt_cache_key,
+    call_param = build_fork_call_param(
+        session=session,
+        main_profile=main_profile,
+        extra=[message.UserMessage(parts=[message.TextPart(text=SIDE_QUESTION_PROMPT.format(question=question))])],
+        hygiene_state=hygiene_state,
     )
-    wire = build_cache_safe_messages(cache_safe, extra)
-
-    call_param = llm_param.LLMCallParameter(
-        input=[m for m in wire if isinstance(m, message.Message)],
-        system=main_profile.system_prompt,
-        session_id=session.id,
-        prompt_cache_key=cache_safe.prompt_cache_key,
-    )
-    # Must match the parent request: tools=[] or a max_tokens clamp would change
-    # the cache key (see agent/cache_safe.py).
-    call_param.tools = main_profile.tools
 
     def validate(_: message.AssistantMessage | None, answer: str) -> None:
         if not answer:

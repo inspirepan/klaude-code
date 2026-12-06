@@ -2,10 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
-
-if TYPE_CHECKING:
-    from klaude_code.config.config import Config
+from typing import Protocol
 
 from klaude_code.agent.attachments.autonomy import autonomy_attachment
 from klaude_code.agent.attachments.collection import Attachment
@@ -103,7 +100,6 @@ def _finalize_agent_tools(
 def load_agent_tools(
     model_name: str,
     sub_agent_type: tools.SubAgentType | None = None,
-    config: Config | None = None,
     *,
     supports_vision: bool = True,
     allow_user_interaction: bool = True,
@@ -113,7 +109,6 @@ def load_agent_tools(
     Args:
         model_name: The model name.
         sub_agent_type: If None, returns main agent tools. Otherwise returns sub-agent tools.
-        config: Config for optional tool decisions.
         supports_vision: Whether the model accepts image input; when False, LookAt is added.
         allow_user_interaction: Whether AskUserQuestion may reach a human.
     """
@@ -139,8 +134,6 @@ def load_agent_tools(
         *MAIN_AGENT_COMMON_TOOLS,
     ]
 
-    del config
-
     schemas = get_tool_schemas(tool_names)
     if sub_agent_type is not None:
         # Sub-agents that inherit the main tool set still get the any-GPT
@@ -154,24 +147,9 @@ def load_agent_tools(
     )
 
 
-def load_agent_attachments(
-    model_name: str,
-    sub_agent_type: str | None = None,
-    available_tools: list[llm_param.ToolSchema] | None = None,
-) -> list[Attachment]:
-    """Get attachments for an agent based on model and agent type.
-
-    Args:
-        model_name: The model name.
-        sub_agent_type: If None, returns main agent attachments. Otherwise returns sub-agent attachments.
-        available_tools: Tools available to the active profile.
-    """
-
-    del model_name
-    del sub_agent_type
-    del available_tools
-
-    attachments: list[Attachment] = [
+def load_agent_attachments() -> list[Attachment]:
+    """Return the default attachment pipeline for an agent."""
+    return [
         autonomy_attachment,
         memory_attachment,
         available_skills_attachment,
@@ -181,7 +159,6 @@ def load_agent_attachments(
         image_attachment,
         skill_attachment,
     ]
-    return attachments
 
 
 class ModelProfileProvider(Protocol):
@@ -200,9 +177,6 @@ class ModelProfileProvider(Protocol):
 class DefaultModelProfileProvider(ModelProfileProvider):
     """Default provider backed by global prompts/tool/attachment registries."""
 
-    def __init__(self, config: Config | None = None) -> None:
-        self._config = config
-
     def build_profile(
         self,
         llm_client: LLMClientABC,
@@ -215,14 +189,13 @@ class DefaultModelProfileProvider(ModelProfileProvider):
         agent_tools = load_agent_tools(
             model_name,
             sub_agent_type,
-            config=self._config,
             supports_vision=llm_client.get_llm_config().supports_vision,
             allow_user_interaction=allow_user_interaction,
         )
         agent_system_prompt = load_system_prompt(
             model_name, sub_agent_type, available_tools=agent_tools, work_dir=work_dir
         )
-        agent_attachments = load_agent_attachments(model_name, sub_agent_type, available_tools=agent_tools)
+        agent_attachments = load_agent_attachments()
 
         return AgentProfile(
             llm_client=llm_client,

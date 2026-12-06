@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from klaude_code.agent.compaction.overflow import is_context_overflow
-from klaude_code.agent.runtime.llm import FallbackLLMClient, ModelFallback
+from klaude_code.agent.compaction import is_context_overflow
+from klaude_code.agent.runtime.llm import ModelFallback, fallback_client_to_next
 from klaude_code.llm import LLMClientABC
 from klaude_code.protocol import events, message
 from klaude_code.protocol.tools import SubAgentType
@@ -45,11 +45,9 @@ def is_fallbackable_llm_error(error_message: str) -> bool:
 
 
 def fallback_llm_client(client: LLMClientABC, error_message: str) -> ModelFallback | None:
-    if not isinstance(client, FallbackLLMClient):
-        return None
     if not is_fallbackable_llm_error(error_message):
         return None
-    return client.fallback_to_next()
+    return fallback_client_to_next(client)
 
 
 def build_model_config_warn(

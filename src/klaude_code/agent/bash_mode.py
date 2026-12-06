@@ -100,7 +100,6 @@ async def run_bash_command(
     *,
     emit_event: Callable[[events.Event], Awaitable[None]],
     session: Session,
-    session_id: str,
     command: str,
 ) -> None:
     """Run a non-interactive bash command with streaming output to the UI.
@@ -108,6 +107,7 @@ async def run_bash_command(
     The full (cleaned) output is appended to session history in a single UserMessage
     as: `Ran <command>` plus truncated output via offload strategy.
     """
+    session_id = session.id
 
     await emit_event(events.BashCommandStartEvent(session_id=session_id, command=command))
 

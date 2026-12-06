@@ -11,12 +11,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from klaude_code.agent.agent import Agent
-from klaude_code.agent.agent_profile import ModelProfileProvider
+from klaude_code.agent.agent_profile import AgentProfile, ModelProfileProvider
 from klaude_code.agent.attachments.memory import get_existing_memory_paths_by_location
-from klaude_code.agent.attachments.state import reset_attachment_loaded_flags
 from klaude_code.agent.away_summary import generate_away_summary
 from klaude_code.agent.bash_mode import run_bash_command
-from klaude_code.agent.compaction import CompactionReason, get_last_context_tokens, run_compaction
+from klaude_code.agent.compaction import (
+    CompactionReason,
+    CompactionRunOutcome,
+    execute_compaction_with_fallback,
+    get_last_context_tokens,
+)
 from klaude_code.agent.llm_request import LLMRequestLog, append_request_records
 from klaude_code.agent.model_fallback import (
     build_fallback_model_config_warn,
@@ -26,9 +30,10 @@ from klaude_code.agent.model_fallback import (
 from klaude_code.agent.prompt_suggestion import run_prompt_suggestion, should_suggest
 from klaude_code.agent.rewind.summary import run_rewind_summary
 from klaude_code.agent.runtime.llm import (
-    FallbackLLMClient,
     LLMClients,
+    apply_client_effort,
     build_llm_clients,
+    client_display_info,
     clone_llm_clients,
     create_llm_client_for_candidates,
     model_resolution_error_detail,
@@ -38,16 +43,15 @@ from klaude_code.agent.runtime.sub_agent import SubAgentLauncher
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.session_title import generate_session_title
 from klaude_code.agent.side_question import run_side_question
-from klaude_code.agent.user_input import freeze_user_input_for_history
-from klaude_code.agent.welcome_context import build_welcome_context_event
 from klaude_code.config import format_model_preference, load_config
 from klaude_code.config.config import Config, ModelConfigCandidate, ModelPreference
 from klaude_code.control.event_bus import detached_context, event_publish_context
 from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.llm.client import LLMClientABC
+from klaude_code.llm.image import freeze_user_input_for_history
 from klaude_code.log import DebugType, log_debug
-from klaude_code.protocol import events, llm_param, message, op, user_interaction
+from klaude_code.protocol import events, message, op, user_interaction
 from klaude_code.protocol.models import SubAgentState
 from klaude_code.protocol.models.session_status import SessionControl, SessionError
 from klaude_code.protocol.sub_agent import SubAgentResult, get_sub_agent_profile
@@ -92,10 +96,19 @@ def _selector_parts(model_selector: str) -> tuple[str, str | None]:
 
 def _client_model_identity(client: LLMClientABC) -> tuple[str, str | None]:
     """The model name and provider a client calls, as a notice should name them."""
-    if isinstance(client, FallbackLLMClient):
-        candidate = client.active_candidate
-        return candidate.model_name, candidate.provider
-    return client.model_name, client.get_llm_config().provider_name or None
+    display = client_display_info(client)
+    return display.model_name, display.provider
+
+
+def build_welcome_context_event(*, session_id: str, work_dir: Path) -> events.WelcomeContextEvent:
+    """Build the deferred welcome context after skill discovery completes."""
+    return events.WelcomeContextEvent(
+        session_id=session_id,
+        work_dir=str(work_dir),
+        loaded_skills=get_skill_names_by_location(work_dir),
+        loaded_skill_warnings=get_skill_warnings_by_location(work_dir),
+        loaded_memories=get_existing_memory_paths_by_location(work_dir=work_dir),
+    )
 
 
 def _session_agent_type(session: Session) -> str | None:
@@ -381,12 +394,7 @@ class AgentOperationHandler:
         if session.model_thinking is not None:
             clients.main.get_llm_config().thinking = session.model_thinking.model_copy(deep=True)
         if session.model_effort is not None and clients.main.get_llm_config().effective_effort != session.model_effort:
-            if isinstance(clients.main, FallbackLLMClient):
-                clients.main.apply_effort(session.model_effort)
-            else:
-                clients.main.set_llm_config(
-                    llm_param.apply_effort_to_config(clients.main.get_llm_config(), session.model_effort)
-                )
+            apply_client_effort(clients.main, session.model_effort)
 
         runtime.set_llm_clients(clients)
         return SessionLLMClients(clients=clients, model_fallback_warn=model_fallback_warn)
@@ -549,21 +557,48 @@ class AgentOperationHandler:
             return None
         return runtime.get_agent()
 
+    async def _create_agent(self, session: Session, session_clients: LLMClients) -> Agent:
+        """Build an Agent off the event loop, honoring session vanilla and agent_type flags."""
+        profile_agent_type: str | None = None
+        if session.agent_type is not None and session.agent_type != "main":
+            profile_agent_type = session.agent_type
+        profile_provider: ModelProfileProvider = self._model_profile_provider
+        if session.vanilla:
+            from klaude_code.agent.agent_profile import VanillaModelProfileProvider
+
+            profile_provider = VanillaModelProfileProvider()
+        # System-prompt assembly scans skills and memory files on disk; keep off the loop.
+        build_args = (
+            (session_clients.main,) if profile_agent_type is None else (session_clients.main, profile_agent_type)
+        )
+        profile = await asyncio.to_thread(
+            profile_provider.build_profile,
+            *build_args,
+            work_dir=session.work_dir,
+            allow_user_interaction=not session.unattended,
+        )
+        return Agent(
+            session=session,
+            profile=profile,
+            compact_llm_client=session_clients.compact,
+            request_user_interaction=self._build_request_user_interaction_callback(session_id=session.id),
+            model_profile_provider=profile_provider,
+            shell_task_manager=self._shell_task_manager,
+            task_manager=self._task_manager,
+            peer_control=self._peer_control,
+        )
+
     async def ensure_agent(
         self,
         session_id: str | None = None,
         *,
         work_dir: Path | None = None,
-        defer_welcome_context: bool = False,
-        defer_replay: bool = False,
-        suppress_welcome: bool = False,
     ) -> Agent:
         """Return the agent for a session, creating or loading as needed.
 
         work_dir is required when the session needs to be created or loaded from disk.
         It can be omitted when the agent is already initialized in memory.
         """
-
         if session_id is not None:
             runtime = self._get_session_actor(session_id)
             if runtime is not None:
@@ -593,62 +628,17 @@ class AgentOperationHandler:
         if session_llm.model_fallback_warn is not None:
             await self._emit_event(session_llm.model_fallback_warn)
 
-        # Top-level sessions created via `klaude run --agent TYPE` carry the
-        # agent type in meta; build the matching profile (prompt + tool set).
-        profile_agent_type: str | None = None
-        if session.agent_type is not None and session.agent_type != "main":
-            profile_agent_type = session.agent_type
-        # Vanilla is a per-session flag, including newly created sessions.
-        profile_provider: ModelProfileProvider = self._model_profile_provider
-        if session.vanilla:
-            from klaude_code.agent.agent_profile import VanillaModelProfileProvider
-
-            profile_provider = VanillaModelProfileProvider()
-        # System-prompt assembly scans skills and memory files on disk;
-        # keep it off the Runtime's event loop.
-        profile = await asyncio.to_thread(
-            profile_provider.build_profile,
-            session_clients.main,
-            profile_agent_type,
-            work_dir=session.work_dir,
-            allow_user_interaction=not session.unattended,
-        )
-        agent = Agent(
-            session=session,
-            profile=profile,
-            compact_llm_client=session_clients.compact,
-            request_user_interaction=self._build_request_user_interaction_callback(session_id=session.id),
-            model_profile_provider=profile_provider,
-            shell_task_manager=self._shell_task_manager,
-            task_manager=self._task_manager,
-            peer_control=self._peer_control,
-        )
+        agent = await self._create_agent(session, session_clients)
 
         # Another initializer may have completed while this one built the
-        # profile in a worker thread. Reuse it before emitting setup events.
+        # profile in a worker thread. Reuse it before registering.
         existing = runtime.get_agent()
         if existing is not None:
             return existing
 
-        if not suppress_welcome:
-            await self._emit_session_welcome(agent, defer_welcome_context=defer_welcome_context)
-
-        if defer_replay:
-            existing = runtime.get_agent()
-            if existing is not None:
-                return existing
-            runtime.set_agent(agent)
-            if self._primary_session_id is None:
-                self._primary_session_id = session.id
-        else:
-            async for evt in agent.replay_history():
-                await self._emit_event(evt)
-            existing = runtime.get_agent()
-            if existing is not None:
-                return existing
-            runtime.set_agent(agent)
-            if self._primary_session_id is None:
-                self._primary_session_id = session.id
+        runtime.set_agent(agent)
+        if self._primary_session_id is None:
+            self._primary_session_id = session.id
         log_debug(
             f"Initialized agent for session: {session.id}",
             debug_type=DebugType.EXECUTION,
@@ -656,12 +646,7 @@ class AgentOperationHandler:
         return agent
 
     async def init_sub_agent_session(self, session: Session) -> Agent:
-        """Register a prepared sub-agent session on its own actor.
-
-        Mirrors ``ensure_agent`` without the welcome event, history replay,
-        or primary-session bookkeeping: the child renders inside the parent's
-        transcript, so none of those apply.
-        """
+        """Register a prepared sub-agent session on its own actor."""
         runtime = self._ensure_session_actor(session.id)
         existing = runtime.get_agent()
         if existing is not None:
@@ -673,40 +658,32 @@ class AgentOperationHandler:
             # The parent socket discovers this child through its first TaskStart.
             runtime.set_pending_model_fallback_warn(session_llm.model_fallback_warn)
 
-        profile_agent_type: str | None = None
-        if session.agent_type is not None and session.agent_type != "main":
-            profile_agent_type = session.agent_type
-        profile_provider: ModelProfileProvider = self._model_profile_provider
-        if session.vanilla:
-            from klaude_code.agent.agent_profile import VanillaModelProfileProvider
-
-            profile_provider = VanillaModelProfileProvider()
-        # Every sub-agent spawn rebuilds a profile (skills/memory disk scan);
-        # on the loop it froze all clients for the duration of each spawn.
-        profile = await asyncio.to_thread(
-            profile_provider.build_profile,
-            session_clients.main,
-            profile_agent_type,
-            work_dir=session.work_dir,
-            allow_user_interaction=not session.unattended,
-        )
         session.model_name = session_clients.main.model_name
-        agent = Agent(
-            session=session,
-            profile=profile,
-            compact_llm_client=session_clients.compact,
-            request_user_interaction=self._build_request_user_interaction_callback(session_id=session.id),
-            model_profile_provider=profile_provider,
-            shell_task_manager=self._shell_task_manager,
-            task_manager=self._task_manager,
-            peer_control=self._peer_control,
-        )
+        agent = await self._create_agent(session, session_clients)
         runtime.set_agent(agent)
         return agent
 
-    async def _emit_session_welcome(self, agent: Agent, *, defer_welcome_context: bool) -> None:
+    async def _emit_session_welcome(
+        self,
+        agent: Agent,
+        *,
+        defer_welcome_context: bool,
+        include_startup_info: bool = True,
+    ) -> None:
         session = agent.session
-        startup_update = get_startup_update_summary()
+        startup_info: events.WelcomeStartupInfo | None = None
+        if include_startup_info:
+            startup_update = get_startup_update_summary()
+            startup_info = events.WelcomeStartupInfo(
+                update_info=(
+                    events.WelcomeUpdateInfo(
+                        message=startup_update.message,
+                        level=startup_update.level,
+                    )
+                    if startup_update is not None
+                    else None
+                )
+            )
 
         await self._emit_event(
             events.WelcomeEvent(
@@ -714,16 +691,7 @@ class AgentOperationHandler:
                 work_dir=str(session.work_dir),
                 llm_config=agent.profile.llm_client.get_llm_config(),
                 title=session.title,
-                startup_info=events.WelcomeStartupInfo(
-                    update_info=(
-                        events.WelcomeUpdateInfo(
-                            message=startup_update.message,
-                            level=startup_update.level,
-                        )
-                        if startup_update is not None
-                        else None
-                    )
-                ),
+                startup_info=startup_info,
             )
         )
         if not defer_welcome_context:
@@ -757,12 +725,7 @@ class AgentOperationHandler:
         defer_replay: bool = False,
         suppress_welcome: bool = False,
     ) -> None:
-        agent = await self.ensure_agent(
-            session_id,
-            work_dir=work_dir,
-            suppress_welcome=True,
-            defer_replay=True,
-        )
+        agent = await self.ensure_agent(session_id, work_dir=work_dir)
         # Initialization owns display setup even when another task preloaded the actor.
         if not suppress_welcome:
             await self._emit_session_welcome(agent, defer_welcome_context=defer_welcome_context)
@@ -957,14 +920,6 @@ class AgentOperationHandler:
             events.PromptSuggestionReadyEvent(session_id=session.id, text=suggestion),
         )
 
-    async def _freeze_user_input_for_history(
-        self,
-        user_input: message.UserInputPayload,
-        *,
-        images_dir: Path,
-    ) -> message.UserInputPayload:
-        return await freeze_user_input_for_history(user_input, images_dir=images_dir)
-
     async def run_agent(self, operation: op.RunAgentOperation) -> None:
         agent = await self.ensure_agent(operation.session_id)
         if operation.queued_input and agent.steering_count() == 0 and agent.follow_up_count() == 0:
@@ -982,7 +937,7 @@ class AgentOperationHandler:
         )
         frozen_input = operation.input
         if not user_message_exists and not operation.queued_input:
-            frozen_input = await self._freeze_user_input_for_history(
+            frozen_input = await freeze_user_input_for_history(
                 operation.input,
                 images_dir=Session.paths(agent.session.work_dir).images_dir(agent.session.id),
             )
@@ -1003,34 +958,54 @@ class AgentOperationHandler:
         if self._should_refresh_session_title_during_task(agent.session.id):
             self._schedule_session_title_refresh(agent.session)
 
-        existing_active = self.get_active_task(operation.id)
-        if existing_active is not None and not existing_active.task.done():
-            raise RuntimeError(f"Active task already registered for operation {operation.id}")
+        async def _runner(task_id: str) -> None:
+            if frozen_input.source in (None, "user", "bash_mode"):
+                agent.session.resume()
+            agent.session.begin_turn(operation.id)
+            await self._run_agent_task(agent, frozen_input, task_id, operation.session_id)
 
-        actor = self._get_session_actor(operation.session_id)
-        if actor is not None and actor.run_was_cancelled(operation.id):
-            return
+        self._spawn_session_task(
+            operation_id=operation.id,
+            session_id=operation.session_id,
+            runner=_runner,
+            check_cancelled=True,
+        )
+
+    def _spawn_session_task(
+        self,
+        *,
+        operation_id: str,
+        session_id: str,
+        runner: Callable[[str], Awaitable[None]],
+        check_cancelled: bool = False,
+        auto_remove: bool = False,
+    ) -> None:
+        """Validate conflict/cancellation, wrap ``runner(task_id)`` in event_publish_context, and register it."""
+        existing_active = self.get_active_task(operation_id)
+        if existing_active is not None and not existing_active.task.done():
+            raise RuntimeError(f"Active task already registered for operation {operation_id}")
+
+        if check_cancelled:
+            actor = self._get_session_actor(session_id)
+            if actor is not None and actor.run_was_cancelled(operation_id):
+                return
 
         task_id = uuid4().hex
 
         async def _run_with_event_context() -> None:
             with event_publish_context(task_id=task_id):
-                if frozen_input.source in (None, "user", "bash_mode"):
-                    agent.session.resume()
-                agent.session.begin_turn(operation.id)
-                await self._run_agent_task(
-                    agent,
-                    frozen_input,
-                    task_id,
-                    operation.session_id,
-                )
+                try:
+                    await runner(task_id)
+                finally:
+                    if auto_remove:
+                        self._remove_task(session_id=session_id, task_id=task_id)
 
         task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
         self._register_task(
-            operation_id=operation.id,
+            operation_id=operation_id,
             task_id=task_id,
             task=task,
-            session_id=operation.session_id,
+            session_id=session_id,
         )
 
     async def steer_agent(self, operation: op.SteerAgentOperation) -> None:
@@ -1058,33 +1033,22 @@ class AgentOperationHandler:
     async def run_bash(self, operation: op.RunBashOperation) -> None:
         self._cancel_auto_away_summary(operation.session_id)
         agent = await self.ensure_agent(operation.session_id)
-        actor = self._get_session_actor(operation.session_id)
-        if actor is not None and actor.run_was_cancelled(operation.id):
-            return
 
-        existing_active = self.get_active_task(operation.id)
-        if existing_active is not None and not existing_active.task.done():
-            raise RuntimeError(f"Active task already registered for operation {operation.id}")
+        async def _runner(task_id: str) -> None:
+            agent.session.resume()
+            agent.session.begin_turn(operation.id)
+            await self._run_bash_task(
+                session=agent.session,
+                command=operation.command,
+                task_id=task_id,
+                session_id=operation.session_id,
+            )
 
-        task_id = uuid4().hex
-
-        async def _run_with_event_context() -> None:
-            with event_publish_context(task_id=task_id):
-                agent.session.resume()
-                agent.session.begin_turn(operation.id)
-                await self._run_bash_task(
-                    session=agent.session,
-                    command=operation.command,
-                    task_id=task_id,
-                    session_id=operation.session_id,
-                )
-
-        task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
-        self._register_task(
+        self._spawn_session_task(
             operation_id=operation.id,
-            task_id=task_id,
-            task=task,
             session_id=operation.session_id,
+            runner=_runner,
+            check_cancelled=True,
         )
 
     async def run_background_operation(
@@ -1096,54 +1060,31 @@ class AgentOperationHandler:
     ) -> None:
         await self.ensure_agent(session_id)
 
-        existing_active = self.get_active_task(operation_id)
-        if existing_active is not None and not existing_active.task.done():
-            raise RuntimeError(f"Active task already registered for operation {operation_id}")
+        async def _runner(_task_id: str) -> None:
+            await runner()
 
-        task_id = uuid4().hex
-
-        async def _run_with_event_context() -> None:
-            with event_publish_context(task_id=task_id):
-                try:
-                    await runner()
-                finally:
-                    self._remove_task(session_id=session_id, task_id=task_id)
-
-        task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
-        self._register_task(
+        self._spawn_session_task(
             operation_id=operation_id,
-            task_id=task_id,
-            task=task,
             session_id=session_id,
+            runner=_runner,
+            auto_remove=True,
         )
 
     async def continue_agent(self, operation: op.ContinueAgentOperation) -> None:
         """Continue agent execution without adding a new user message."""
         self._cancel_auto_away_summary(operation.session_id)
         agent = await self.ensure_agent(operation.session_id)
-        actor = self._get_session_actor(operation.session_id)
-        if actor is not None and actor.run_was_cancelled(operation.id):
-            return
-
-        existing_active = self.get_active_task(operation.id)
-        if existing_active is not None and not existing_active.task.done():
-            raise RuntimeError(f"Active task already registered for operation {operation.id}")
-
-        # Use empty input since we're continuing from existing history
         empty_input = message.UserInputPayload(text="")
-        task_id = uuid4().hex
 
-        async def _run_with_event_context() -> None:
-            with event_publish_context(task_id=task_id):
-                agent.session.begin_turn(operation.id)
-                await self._run_agent_task(agent, empty_input, task_id, operation.session_id)
+        async def _runner(task_id: str) -> None:
+            agent.session.begin_turn(operation.id)
+            await self._run_agent_task(agent, empty_input, task_id, operation.session_id)
 
-        task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
-        self._register_task(
+        self._spawn_session_task(
             operation_id=operation.id,
-            task_id=task_id,
-            task=task,
             session_id=operation.session_id,
+            runner=_runner,
+            check_cancelled=True,
         )
 
     async def compact_session(self, operation: op.CompactSessionOperation) -> None:
@@ -1153,22 +1094,13 @@ class AgentOperationHandler:
         if self._cancel_tasks_for_sessions({operation.session_id}):
             await self.interrupt(operation.session_id)
 
-        existing_active = self.get_active_task(operation.id)
-        if existing_active is not None and not existing_active.task.done():
-            raise RuntimeError(f"Active task already registered for operation {operation.id}")
+        async def _runner(task_id: str) -> None:
+            await self._run_compaction_task(agent, operation, task_id, operation.session_id)
 
-        task_id = uuid4().hex
-
-        async def _run_with_event_context() -> None:
-            with event_publish_context(task_id=task_id):
-                await self._run_compaction_task(agent, operation, task_id, operation.session_id)
-
-        task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
-        self._register_task(
+        self._spawn_session_task(
             operation_id=operation.id,
-            task_id=task_id,
-            task=task,
             session_id=operation.session_id,
+            runner=_runner,
         )
 
     async def generate_away_summary(self, operation: op.GenerateAwaySummaryOperation) -> None:
@@ -1407,21 +1339,10 @@ class AgentOperationHandler:
         new_session.model_config_name = agent.session.model_config_name
         new_session.model_thinking = agent.session.model_thinking
         new_session.unattended = agent.session.unattended
+        new_session.vanilla = agent.session.vanilla
+        new_session.agent_type = agent.session.agent_type
 
-        new_agent = Agent(
-            session=new_session,
-            profile=self._model_profile_provider.build_profile(
-                session_clients.main,
-                work_dir=new_session.work_dir,
-                allow_user_interaction=not new_session.unattended,
-            ),
-            compact_llm_client=session_clients.compact,
-            request_user_interaction=self._build_request_user_interaction_callback(session_id=new_session.id),
-            model_profile_provider=self._model_profile_provider,
-            shell_task_manager=self._shell_task_manager,
-            task_manager=self._task_manager,
-            peer_control=self._peer_control,
-        )
+        new_agent = await self._create_agent(new_session, session_clients)
 
         if not old_runtime.has_lifecycle_pins():
             old_runtime.clear_execution_state()
@@ -1437,17 +1358,7 @@ class AgentOperationHandler:
                 content="started new conversation",
             )
         )
-        await self._emit_event(
-            events.WelcomeEvent(
-                session_id=new_agent.session.id,
-                work_dir=str(new_agent.session.work_dir),
-                llm_config=session_clients.main.get_llm_config(),
-                title=new_agent.session.title,
-                loaded_skills=get_skill_names_by_location(new_agent.session.work_dir),
-                loaded_skill_warnings=get_skill_warnings_by_location(new_agent.session.work_dir),
-                loaded_memories=get_existing_memory_paths_by_location(work_dir=new_agent.session.work_dir),
-            )
-        )
+        await self._emit_session_welcome(new_agent, defer_welcome_context=False, include_startup_info=False)
 
     async def fork_and_switch_session(
         self, session_id: str, new_session_id: str, original_session_short_id: str
@@ -1464,21 +1375,7 @@ class AgentOperationHandler:
         session_clients = self.get_session_llm_clients(old_session_id)
 
         new_session = Session.load(new_session_id, work_dir=agent.session.work_dir)
-
-        new_agent = Agent(
-            session=new_session,
-            profile=self._model_profile_provider.build_profile(
-                session_clients.main,
-                work_dir=new_session.work_dir,
-                allow_user_interaction=not new_session.unattended,
-            ),
-            compact_llm_client=session_clients.compact,
-            request_user_interaction=self._build_request_user_interaction_callback(session_id=new_session.id),
-            model_profile_provider=self._model_profile_provider,
-            shell_task_manager=self._shell_task_manager,
-            task_manager=self._task_manager,
-            peer_control=self._peer_control,
-        )
+        new_agent = await self._create_agent(new_session, session_clients)
 
         if not old_runtime.has_lifecycle_pins():
             old_runtime.clear_execution_state()
@@ -1488,17 +1385,7 @@ class AgentOperationHandler:
         if self._primary_session_id == old_session_id:
             self._primary_session_id = new_session.id
 
-        await self._emit_event(
-            events.WelcomeEvent(
-                session_id=new_agent.session.id,
-                work_dir=str(new_agent.session.work_dir),
-                llm_config=session_clients.main.get_llm_config(),
-                title=new_agent.session.title,
-                loaded_skills=get_skill_names_by_location(new_agent.session.work_dir),
-                loaded_skill_warnings=get_skill_warnings_by_location(new_agent.session.work_dir),
-                loaded_memories=get_existing_memory_paths_by_location(work_dir=new_agent.session.work_dir),
-            )
-        )
+        await self._emit_session_welcome(new_agent, defer_welcome_context=False, include_startup_info=False)
 
         async for evt in new_agent.replay_history():
             await self._emit_event(evt)
@@ -1522,21 +1409,14 @@ class AgentOperationHandler:
         """
         agent = await self.ensure_agent(operation.session_id)
 
-        task_id = uuid4().hex
+        async def _runner(task_id: str) -> None:
+            await self._run_rewind_task(agent, operation, task_id)
 
-        async def _run_with_event_context() -> None:
-            with event_publish_context(task_id=task_id):
-                try:
-                    await self._run_rewind_task(agent, operation, task_id)
-                finally:
-                    self._remove_task(session_id=operation.session_id, task_id=task_id)
-
-        task: asyncio.Task[None] = asyncio.create_task(_run_with_event_context())
-        self._register_task(
+        self._spawn_session_task(
             operation_id=operation.id,
-            task_id=task_id,
-            task=task,
             session_id=operation.session_id,
+            runner=_runner,
+            auto_remove=True,
         )
 
     @staticmethod
@@ -1677,7 +1557,7 @@ class AgentOperationHandler:
         # Resolve through the runtime so the entry lands on the SAME Session
         # object the live agent uses — fork()'s in-memory copy goes stale once
         # the TUI switches and ensure_agent loads its own instance.
-        agent = await self.ensure_agent(session_id, work_dir=work_dir, suppress_welcome=True, defer_replay=True)
+        agent = await self.ensure_agent(session_id, work_dir=work_dir)
         session = agent.session
         try:
             result = await run_prompt_suggestion(session=session, main_profile=agent.profile)
@@ -1862,7 +1742,6 @@ class AgentOperationHandler:
             await run_bash_command(
                 emit_event=self._emit_event,
                 session=session,
-                session_id=session_id,
                 command=command,
             )
             session.finish_turn("succeeded")
@@ -1885,105 +1764,50 @@ class AgentOperationHandler:
     ) -> None:
         cancel_event = asyncio.Event()
         reason = operation.reason
-        # One log across the fallback retries: every attempt gets a record, and
-        # the records outlive a failure so the viewer can still show the dot.
-        request_log = LLMRequestLog()
         try:
             await agent.stop_cache_warming("conversation context changed")
             await self._emit_event(events.CompactionStartEvent(session_id=session_id, reason=reason))
-            log_debug(f"[Compact:{reason}] start", debug_type=DebugType.RESPONSE)
             session_clients = self.get_session_llm_clients(session_id)
-            while True:
+            outcome = CompactionRunOutcome(profile=agent.profile)
+
+            def _on_fallback(error_message: str) -> tuple[AgentProfile, events.FallbackModelConfigWarnEvent] | None:
                 compact_client = session_clients.get_compact_client()
-                try:
-                    result = await run_compaction(
-                        session=agent.session,
-                        reason=CompactionReason(reason),
-                        focus=operation.focus,
-                        llm_client=compact_client,
-                        llm_config=compact_client.get_llm_config(),
-                        cancel=cancel_event,
-                        main_profile=agent.profile,
-                        request_log=request_log,
-                        hygiene_state=agent.hygiene_state,
-                    )
-                    break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    fallback = fallback_llm_client(compact_client, str(exc))
-                    if fallback is None:
-                        raise
-                    entry, fallback_event = build_fallback_model_config_warn(
+                fallback = fallback_llm_client(compact_client, error_message)
+                if fallback is None:
+                    return None
+                entry, fallback_event = build_fallback_model_config_warn(
+                    session_id=session_id,
+                    fallback=fallback,
+                    error_message=error_message,
+                )
+                agent.session.append_history([entry])
+                if session_clients.compact is None and compact_client is session_clients.main:
+                    return agent.apply_llm_client_change(compact_client), fallback_event
+                return agent.profile, fallback_event
+
+            async for event in execute_compaction_with_fallback(
+                session=agent.session,
+                session_id=session_id,
+                reason=CompactionReason(reason),
+                focus=operation.focus,
+                profile=agent.profile,
+                get_compact_client=session_clients.get_compact_client,
+                on_fallback=_on_fallback,
+                outcome=outcome,
+                will_retry=operation.will_retry,
+                will_retry_on_error=operation.will_retry,
+                cancel=cancel_event,
+                hygiene_state=agent.hygiene_state,
+            ):
+                await self._emit_event(event)
+
+            if outcome.error is not None:
+                await self._emit_event(
+                    events.ErrorEvent(
+                        error_message=f"Compaction failed: {outcome.error!s}",
+                        can_retry=False,
                         session_id=session_id,
-                        fallback=fallback,
-                        error_message=str(exc),
                     )
-                    agent.session.append_history([entry])
-                    if session_clients.compact is None and compact_client is session_clients.main:
-                        agent.set_model_profile(
-                            self._model_profile_provider.build_profile(
-                                compact_client,
-                                work_dir=agent.session.work_dir,
-                                allow_user_interaction=not agent.session.unattended,
-                            )
-                        )
-                    await self._emit_event(fallback_event)
-            compaction_entry = result.to_entry(
-                first_kept_line=agent.session.line_index_of(result.first_kept_index),
-            )
-            log_debug(f"[Compact:{reason}] result", str(compaction_entry), debug_type=DebugType.RESPONSE)
-            reset_attachment_loaded_flags(agent.session.file_tracker)
-            agent.session.append_history([*request_log.ordered_entries, compaction_entry])
-            await self._emit_event(
-                events.CompactionEndEvent(
-                    session_id=session_id,
-                    reason=reason,
-                    aborted=False,
-                    will_retry=operation.will_retry,
-                    tokens_before=result.tokens_before,
-                    kept_from_index=result.first_kept_index,
-                    summary=result.summary,
-                    kept_items_brief=result.kept_items_brief,
                 )
-            )
-            if result.fork_event is not None:
-                await self._emit_event(result.fork_event)
-        except asyncio.CancelledError:
-            cancel_event.set()
-            append_request_records(agent.session, request_log)
-            await self._emit_event(
-                events.CompactionEndEvent(
-                    session_id=session_id,
-                    reason=reason,
-                    aborted=True,
-                    will_retry=operation.will_retry,
-                )
-            )
-            raise
-        except Exception as exc:
-            log_debug(
-                f"[Compact:{reason}] error",
-                str(exc.__class__.__name__),
-                str(exc),
-                traceback.format_exc(),
-                debug_type=DebugType.RESPONSE,
-            )
-            append_request_records(agent.session, request_log)
-            await self._emit_event(
-                events.CompactionEndEvent(
-                    session_id=session_id,
-                    reason=reason,
-                    aborted=True,
-                    will_retry=operation.will_retry,
-                )
-            )
-            await self._emit_event(
-                events.ErrorEvent(
-                    error_message=f"Compaction failed: {exc!s}",
-                    can_retry=False,
-                    session_id=session_id,
-                )
-            )
         finally:
             self._remove_task(session_id=session_id, task_id=task_id)

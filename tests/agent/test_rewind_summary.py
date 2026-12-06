@@ -215,6 +215,7 @@ def _handler(emit: Any, spawned: list[asyncio.Task[None]]) -> AgentOperationHand
 
     handler._register_task = _register_task  # type: ignore[method-assign]
     handler._remove_task = lambda **_kwargs: None  # type: ignore[method-assign]
+    handler.get_active_task = lambda _op_id: None  # type: ignore[method-assign]
     return handler
 
 

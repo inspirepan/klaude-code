@@ -6,7 +6,7 @@ import asyncio
 import re
 
 from klaude_code.agent.model_fallback import fallback_llm_client
-from klaude_code.agent.runtime.llm import FallbackLLMClient
+from klaude_code.agent.runtime.llm import fork_client
 from klaude_code.llm.client import LLMClientABC
 from klaude_code.log import DebugType, log_debug
 from klaude_code.prompts.session_title import SESSION_TITLE_SYSTEM_PROMPT, SESSION_TITLE_USER_PROMPT
@@ -52,8 +52,7 @@ async def generate_session_title(
 ) -> str | None:
     if not user_messages:
         return None
-    if isinstance(llm_client, FallbackLLMClient):
-        llm_client = llm_client.fork()
+    llm_client = fork_client(llm_client)
     title_input = _build_session_title_input(user_messages, previous_title=previous_title)
     call_param = llm_param.LLMCallParameter(
         input=title_input,

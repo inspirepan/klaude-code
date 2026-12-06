@@ -16,7 +16,7 @@ from klaude_code.app.prevent_sleep import run_prevent_sleep_monitor
 from klaude_code.app.runtime_facade import RuntimeFacade
 from klaude_code.config import Config, ConfigReload, ConfigWatcher, load_config, start_config_watcher
 from klaude_code.control.event_bus import EventBus, EventSubscription
-from klaude_code.llm.proxy_support import configured_socks_proxy_var, is_missing_socks_proxy_support_error
+from klaude_code.llm.http import configured_socks_proxy_var, is_missing_socks_proxy_support_error
 from klaude_code.log import DebugType, log, log_debug, set_debug_logging
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.session.store_registry import close_default_store
@@ -226,10 +226,7 @@ async def initialize_app_components(
     for warning in llm_clients.warnings:
         log((f"Warning: {warning}", "yellow"))
 
-    if init_config.vanilla:
-        model_profile_provider = VanillaModelProfileProvider()
-    else:
-        model_profile_provider = DefaultModelProfileProvider(config=config)
+    model_profile_provider = VanillaModelProfileProvider() if init_config.vanilla else DefaultModelProfileProvider()
 
     event_bus = EventBus()
     event_bus_subscription = SubscriptionHolder(subscription=event_bus.subscribe(None))

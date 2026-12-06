@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from klaude_code.llm.proxy_support import configured_socks_proxy_var, is_missing_socks_proxy_support_error
+from klaude_code.llm.http import configured_socks_proxy_var, is_missing_socks_proxy_support_error
 
 
 def test_configured_socks_proxy_var_detects_socks_proxy_without_returning_value() -> None:

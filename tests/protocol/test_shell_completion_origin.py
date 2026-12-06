@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.llm.openai_responses.input import convert_history_to_input
 from klaude_code.protocol import events, message
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
@@ -95,8 +94,9 @@ def test_image_freezing_preserves_completion_metadata_and_queued_edit(
         shell_tasks=[shell_task],
         queued_edit=True,
     )
-    handler = object.__new__(AgentOperationHandler)
-    frozen = asyncio.run(handler._freeze_user_input_for_history(payload, images_dir=tmp_path / "frozen"))
+    from klaude_code.llm.image import freeze_user_input_for_history
+
+    frozen = asyncio.run(freeze_user_input_for_history(payload, images_dir=tmp_path / "frozen"))
     assert frozen.text == payload.text
     assert frozen.source == payload.source
     assert frozen.shell_tasks == payload.shell_tasks

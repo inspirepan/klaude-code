@@ -132,7 +132,6 @@ class TestRunHandoff:
                 session=session,
                 goal=goal,
                 llm_client=client,
-                llm_config=config,
                 main_profile=main_profile,
             )
 
@@ -173,7 +172,6 @@ class TestRunHandoff:
                     session=session,
                     goal="goal",
                     llm_client=client,
-                    llm_config=config,
                 )
 
         arun(_test())
@@ -206,7 +204,6 @@ class TestRunHandoff:
                 session=session,
                 goal=goal,
                 llm_client=client,
-                llm_config=config,
             )
 
             session.append_history([result.to_entry()])
@@ -253,7 +250,6 @@ class TestRunHandoff:
                 session=session,
                 goal="continue",
                 llm_client=client,
-                llm_config=config,
             )
 
             # The serialized conversation sent to the LLM should not contain the reminder content

@@ -48,25 +48,51 @@ from klaude_code.llm.anthropic.input import (
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.http import create_httpx2_async_http_client, create_httpx2_http_timeout
 from klaude_code.llm.input_common import apply_config_defaults
-from klaude_code.llm.model_workarounds import (
-    insert_empty_thinking_before_first_tool_call,
-    needs_deepseek_empty_thinking_fallback,
-)
-from klaude_code.llm.openai_compatible.stream import StreamProgress, provider_error_stream, provider_exception_item
 from klaude_code.llm.registry import register
-from klaude_code.llm.stop_reason import map_stop_reason
-from klaude_code.llm.stream_parts import (
+from klaude_code.llm.stream import (
+    ManagedLLMStream,
+    StreamProgress,
     append_text_part,
     append_thinking_text_part,
     build_partial_message,
     build_partial_parts,
+    error_llm_stream,
+    map_stop_reason,
+    provider_exception_item,
 )
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
 from klaude_code.prompts.messages import CLAUDE_CODE_IDENTITY
 from klaude_code.protocol import llm_param, message
-from klaude_code.protocol.model_id import model_supports_temperature, supports_adaptive_thinking
+from klaude_code.protocol.model_id import is_deepseek_model, model_supports_temperature, supports_adaptive_thinking
 from klaude_code.protocol.models import StopReason, Usage
+
+
+def needs_deepseek_empty_thinking_fallback(
+    parts: list[message.Part],
+    *,
+    param: llm_param.LLMCallParameter,
+    stop_reason: StopReason | None,
+) -> bool:
+    """Detect DeepSeek emitting a tool call without a preceding thinking block on the Anthropic API."""
+    if stop_reason != "tool_use":
+        return False
+    if not param.thinking or param.thinking.type == "disabled":
+        return False
+    if not is_deepseek_model(str(param.model_id)):
+        return False
+    if any(isinstance(part, message.ThinkingTextPart) for part in parts):
+        return False
+    return any(isinstance(part, message.ToolCallPart) for part in parts)
+
+
+def insert_empty_thinking_before_first_tool_call(parts: list[message.Part], *, model_id: str) -> None:
+    """Insert an empty ThinkingTextPart immediately before the first tool call."""
+    for index, part in enumerate(parts):
+        if isinstance(part, message.ToolCallPart):
+            parts.insert(index, message.ThinkingTextPart(text="", model_id=model_id))
+            return
+
 
 _ANTHROPIC_STOP_REASON_OVERRIDES: dict[str, StopReason] = {
     "stop_sequence": "stop",
@@ -490,7 +516,7 @@ async def parse_anthropic_stream(
     )
 
 
-class AnthropicLLMStream(LLMStreamABC):
+class AnthropicLLMStream(ManagedLLMStream):
     """LLMStream implementation for Anthropic-compatible clients."""
 
     def __init__(
@@ -504,12 +530,9 @@ class AnthropicLLMStream(LLMStreamABC):
         self._param = param
         self._metadata_tracker = metadata_tracker
         self._state = AnthropicStreamStateManager(model_id=str(param.model_id))
-        self._completed = False
+        super().__init__(self._state)
 
-    def __aiter__(self) -> AsyncGenerator[message.LLMStreamItem]:
-        return self._iterate()
-
-    async def _iterate(self) -> AsyncGenerator[message.LLMStreamItem]:
+    async def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         try:
             async for item in parse_anthropic_stream(
                 self._stream,
@@ -517,8 +540,6 @@ class AnthropicLLMStream(LLMStreamABC):
                 self._metadata_tracker,
                 self._state,
             ):
-                if isinstance(item, message.AssistantMessage):
-                    self._completed = True
                 yield item
         except (anthropic.AnthropicError, httpx2.HTTPError, OSError) as e:
             yield provider_exception_item(e, self._state.assistant_parts)
@@ -533,11 +554,6 @@ class AnthropicLLMStream(LLMStreamABC):
                 usage=metadata,
                 stop_reason="error",
             )
-
-    def get_partial_message(self) -> message.AssistantMessage | None:
-        if self._completed:
-            return None
-        return self._state.get_partial_message()
 
 
 @register(llm_param.LLMClientProtocol.ANTHROPIC)
@@ -563,11 +579,6 @@ class AnthropicClient(LLMClientABC):
                 os.environ["ANTHROPIC_AUTH_TOKEN"] = saved_auth_token
         self.client: anthropic.AsyncAnthropic = client
 
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> "LLMClientABC":
-        return cls(config)
-
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         param = apply_config_defaults(param, self.get_llm_config())
@@ -583,9 +594,9 @@ class AnthropicClient(LLMClientABC):
                 allow_thinking_display_updates=supports_thinking_display_updates(self.get_llm_config().base_url),
             )
         except AnthropicRequestTooLargeError as e:
-            return provider_error_stream(
+            return error_llm_stream(
                 metadata_tracker,
-                message.StreamErrorItem(error=str(e), error_kind="invalid_request", retryable=False),
+                error=message.StreamErrorItem(error=str(e), error_kind="invalid_request", retryable=False),
             )
 
         log_debug(
@@ -608,4 +619,4 @@ class AnthropicClient(LLMClientABC):
             llm_stream.request_image_hashes = request_image_hashes(payload["messages"])
             return llm_stream
         except (APIError, httpx2.HTTPError) as e:
-            return provider_error_stream(metadata_tracker, provider_exception_item(e))
+            return error_llm_stream(metadata_tracker, error=provider_exception_item(e))

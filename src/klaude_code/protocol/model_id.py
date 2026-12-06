@@ -173,6 +173,13 @@ def is_gpt5_plus_model(model_name: str | None) -> bool:
     return is_gpt5_model(model_name) or is_gpt6_model(model_name)
 
 
+def _bare_model_id(model_name: str | None) -> str | None:
+    """Normalize provider prefix ('openai/gpt-5.4') and klaude variant suffix (':xhigh')."""
+    if not model_name:
+        return None
+    return model_name.lower().rsplit("/", 1)[-1].split(":", 1)[0]
+
+
 def supports_extended_prompt_cache(model_name: str | None) -> bool:
     """Check if the OpenAI model supports prompt_cache_retention="24h".
 
@@ -180,15 +187,9 @@ def supports_extended_prompt_cache(model_name: str | None) -> bool:
     Pricing is identical to in-memory, so we default to 24h for supported
     models to improve cache hit rates.
     """
-    if not model_name:
+    model_lower = _bare_model_id(model_name)
+    if not model_lower:
         return False
-    model_lower = model_name.lower()
-    # Normalize openrouter-style prefix like "openai/gpt-5.4".
-    if "/" in model_lower:
-        model_lower = model_lower.rsplit("/", 1)[-1]
-    # Strip klaude's variant suffixes (e.g. "gpt-5.4:xhigh" -> "gpt-5.4").
-    if ":" in model_lower:
-        model_lower = model_lower.split(":", 1)[0]
     supported = {
         "gpt-5.5",
         "gpt-5.5-pro",
@@ -208,13 +209,9 @@ def supports_extended_prompt_cache(model_name: str | None) -> bool:
 
 def supports_prompt_cache_options_ttl(model_name: str | None) -> bool:
     """Check if the OpenAI model supports prompt_cache_options.ttl."""
-    if not model_name:
+    model_lower = _bare_model_id(model_name)
+    if not model_lower:
         return False
-    model_lower = model_name.lower()
-    if "/" in model_lower:
-        model_lower = model_lower.rsplit("/", 1)[-1]
-    if ":" in model_lower:
-        model_lower = model_lower.split(":", 1)[0]
     # Official rule: GPT-5.6 and later take prompt_cache_options.ttl; older
     # generations take the legacy prompt_cache_retention instead.
     return model_lower in {
@@ -230,6 +227,20 @@ def supports_prompt_cache_options_ttl(model_name: str | None) -> bool:
         "gpt-6.2-sol",
         "gpt-6-luna",
     }
+
+
+def build_prompt_cache_payload(
+    model_id: str | None,
+    cache_retention: str | None,
+) -> dict[str, object]:
+    """Build OpenAI prompt cache parameters for Responses-compatible requests."""
+    if cache_retention in {"none", "short"}:
+        return {}
+    if supports_prompt_cache_options_ttl(model_id):
+        return {"prompt_cache_options": {"ttl": "30m"}}
+    if cache_retention == "long" or supports_extended_prompt_cache(model_id):
+        return {"prompt_cache_retention": "24h"}
+    return {}
 
 
 # -- Google --------------------------------------------------------------------
@@ -260,10 +271,22 @@ def is_gemini4_model(model_name: str | None) -> bool:
 
 
 def supports_gemini_xhigh(model_name: str | None) -> bool:
-    if model_name is None:
-        return False
-    model_id = model_name.lower().rsplit("/", 1)[-1].split(":", 1)[0]
+    model_id = _bare_model_id(model_name)
     return model_id in {"gemini-4-neon", "gemini-4-hydrogen"}
+
+
+def normalize_gemini4_effort(
+    reasoning_effort: str | None,
+    *,
+    disabled: bool = False,
+    model_id: str | None,
+) -> str:
+    """Normalize a reasoning effort value to what Gemini 4 accepts."""
+    effort = "low" if disabled else (reasoning_effort or "medium")
+    effort = {"minimal": "low", "none": "low", "max": "high"}.get(effort, effort)
+    if effort == "xhigh" and not supports_gemini_xhigh(model_id):
+        return "high"
+    return effort
 
 
 def is_gemini3_plus_model(model_name: str | None) -> bool:

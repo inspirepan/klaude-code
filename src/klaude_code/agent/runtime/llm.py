@@ -14,7 +14,8 @@ from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.config.config import ModelConfigCandidate, ModelPreference, format_model_preference
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.llm.registry import create_llm_client
-from klaude_code.llm.usage import MetadataTracker, error_llm_stream
+from klaude_code.llm.stream import error_llm_stream
+from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import llm_param
 from klaude_code.protocol.sub_agent import iter_sub_agent_profiles
@@ -47,6 +48,65 @@ class ModelFallback:
     to_candidate: ModelConfigCandidate
 
 
+@dataclass(frozen=True)
+class ClientDisplayInfo:
+    """Normalized model/provider display metadata for any LLMClientABC."""
+
+    model_name: str
+    active_model_name: str | None
+    provider: str | None
+    model_label: str | None = None
+    provider_label: str | None = None
+    base_selector: str | None = None
+    formatted_display: str = ""
+
+
+def client_display_info(client: LLMClientABC) -> ClientDisplayInfo:
+    """Extract normalized display and identity fields without leaking FallbackLLMClient."""
+    llm = client.get_llm_config()
+    if isinstance(client, FallbackLLMClient):
+        active = client.active_candidate
+        base_name = active.base_model_name or active.model_name
+        formatted = client.model_name
+        if active.model_label:
+            suffix = active.model_name.removeprefix(base_name)
+            formatted = f"{active.model_label}{suffix} ({active.provider_label or active.provider})"
+        return ClientDisplayInfo(
+            model_name=active.model_name,
+            active_model_name=active.base_model_name or active.selector.split("@", 1)[0],
+            provider=active.provider,
+            model_label=active.model_label,
+            provider_label=active.provider_label,
+            base_selector=f"{base_name}@{active.provider}",
+            formatted_display=formatted,
+        )
+    return ClientDisplayInfo(
+        model_name=client.model_name,
+        active_model_name=llm.model_id,
+        provider=llm.provider_name or None,
+        formatted_display=client.model_name,
+    )
+
+
+def apply_client_effort(client: LLMClientABC, effort: str) -> llm_param.LLMConfigParameter:
+    """Apply a logical effort level to either a FallbackLLMClient or plain LLMClientABC."""
+    if isinstance(client, FallbackLLMClient):
+        return client.apply_effort(effort)
+    new_cfg = llm_param.apply_effort_to_config(client.get_llm_config(), effort)
+    client.set_llm_config(new_cfg)
+    return new_cfg
+
+
+def fork_client(client: LLMClientABC) -> LLMClientABC:
+    """Return an independent candidate-selection fork for fallback clients, or client itself."""
+    return client.fork() if isinstance(client, FallbackLLMClient) else client
+
+
+def fallback_client_to_next(client: LLMClientABC) -> ModelFallback | None:
+    """Advance a fallback client to its next candidate, returning None for non-fallback clients."""
+    return client.fallback_to_next() if isinstance(client, FallbackLLMClient) else None
+
+
 class FallbackLLMClient(LLMClientABC):
     """LLM client wrapper that lazily creates concrete clients and can switch candidates."""
 
@@ -58,13 +118,6 @@ class FallbackLLMClient(LLMClientABC):
         self._clients: dict[int, LLMClientABC] = {}
         self._client_lock = threading.Lock()
         super().__init__(candidates[0].llm_config)
-
-    @classmethod
-    @override
-    def create(cls, config: llm_param.LLMConfigParameter) -> LLMClientABC:
-        del cls
-        del config
-        raise NotImplementedError("FallbackLLMClient must be constructed with candidates")
 
     @property
     def active_candidate(self) -> ModelConfigCandidate:

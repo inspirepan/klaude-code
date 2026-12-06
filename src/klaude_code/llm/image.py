@@ -6,6 +6,7 @@ across different LLM providers and protocols (OpenAI, Anthropic, etc.).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import mimetypes
 import shutil
@@ -907,3 +908,15 @@ def prepare_request_image(
     if image.frozen and _inline_image_within_request_limits(mime_type, payload, decoded, max_dimension=max_dimension):
         return InlineRequestImage(url, mime_type, payload, len(decoded))
     return _normalize_inline_image(url, mime_type, payload, decoded, max_dimension=max_dimension, validate_output=True)
+
+
+async def freeze_user_input_for_history(
+    user_input: message.UserInputPayload, *, images_dir: Path
+) -> message.UserInputPayload:
+    input_images = user_input.images
+    if not input_images:
+        return user_input
+    images = await asyncio.to_thread(
+        lambda: [freeze_image_for_history(image, images_dir=images_dir) for image in input_images]
+    )
+    return user_input.model_copy(update={"images": images})
