@@ -165,6 +165,10 @@ def _collect_image_occurrences(
     return occurrences
 
 
+_IMAGE_HYSTERESIS_WATERMARKS: dict[tuple[int, int, int], tuple[int, int]] = {}
+_MAX_IMAGE_WATERMARK_ENTRIES = 256
+
+
 def _kept_image_occurrences(
     occurrences: list[_ImageOccurrence],
     *,
@@ -174,22 +178,34 @@ def _kept_image_occurrences(
 ) -> set[tuple[int, str, int]]:
     if not occurrences:
         return set()
-    from collections import deque
-
     from PIL.Image import DecompressionBombError
 
     target = INLINE_IMAGE_PAYLOAD_TARGET_BYTES if inline_payload_target_bytes is None else inline_payload_target_bytes
     effective_target = target if 0 < target < inline_payload_budget_bytes else inline_payload_budget_bytes
 
-    kept: set[tuple[int, str, int]] = set()
-    active_inline: deque[tuple[tuple[int, str, int], int]] = deque()
-    inline_bytes = 0
+    # Reuse the last eviction watermark for this conversation prefix so images evicted
+    # on a prior high-water crossing stay evicted, giving a true hysteresis buffer
+    # before the next high-water eviction while still hydrating newest-first.
+    wm_key = (id(occurrences[0].image), inline_payload_budget_bytes, effective_target)
+    watermark_start = 0
+    cached_wm = _IMAGE_HYSTERESIS_WATERMARKS.get(wm_key)
+    if cached_wm is not None:
+        wm_idx, wm_obj_id = cached_wm
+        if 0 < wm_idx < len(occurrences) and id(occurrences[wm_idx].image) == wm_obj_id:
+            watermark_start = wm_idx
 
-    # Simulate chronological forward append so dual-threshold hysteresis (25 MiB -> 15 MiB)
-    # produces a stable eviction frontier across subsequent turns without evicting on every turn.
-    for occurrence in occurrences:
+    kept: set[tuple[int, str, int]] = set()
+    kept_inline: list[tuple[int, tuple[int, str, int], int]] = []
+    inline_bytes = 0
+    inline_cutoff_reached = False
+    for occ_idx in range(len(occurrences) - 1, -1, -1):
+        occurrence = occurrences[occ_idx]
         key = (occurrence.tuple_index, occurrence.source, occurrence.part_index)
         image = occurrence.image
+        is_remote_url = isinstance(image, message.ImageURLPart) and not image.url.startswith("data:")
+        if (inline_cutoff_reached or occ_idx < watermark_start) and not is_remote_url:
+            continue
+
         try:
             prepared = prepare_request_image(image, max_dimension=max_dimension)
         except (OSError, ValueError, SyntaxError, EOFError, DecompressionBombError):
@@ -202,19 +218,28 @@ def _kept_image_occurrences(
         if not prepared.within_size_limits:
             continue
         size = len(prepared.url) if prepared.url.isascii() else len(prepared.url.encode("utf-8"))
-        if size > inline_payload_budget_bytes:
-            continue
+        if inline_bytes + size <= inline_payload_budget_bytes:
+            inline_bytes += size
+            kept.add(key)
+            kept_inline.append((occ_idx, key, size))
+        else:
+            inline_cutoff_reached = True
 
-        active_inline.append((key, size))
-        kept.add(key)
-        inline_bytes += size
-
-        if inline_bytes > inline_payload_budget_bytes:
-            while len(active_inline) > 1 and inline_bytes > effective_target:
-                oldest_key, oldest_size = active_inline.popleft()
+    # Dual-threshold hysteresis: once active inline images exceed the high-water
+    # budget, trim oldest kept images down to effective_target and advance the
+    # watermark so subsequent turns stay stable until the budget is exceeded again.
+    if inline_cutoff_reached:
+        if 0 < effective_target < inline_payload_budget_bytes:
+            while len(kept_inline) > 1 and inline_bytes > effective_target:
+                _old_idx, oldest_key, oldest_size = kept_inline.pop()
                 kept.discard(oldest_key)
                 inline_bytes -= oldest_size
-
+        if kept_inline:
+            oldest_kept_idx = kept_inline[-1][0]
+            if oldest_kept_idx > 0:
+                if len(_IMAGE_HYSTERESIS_WATERMARKS) >= _MAX_IMAGE_WATERMARK_ENTRIES:
+                    _IMAGE_HYSTERESIS_WATERMARKS.clear()
+                _IMAGE_HYSTERESIS_WATERMARKS[wm_key] = (oldest_kept_idx, id(occurrences[oldest_kept_idx].image))
     return kept
 
 
