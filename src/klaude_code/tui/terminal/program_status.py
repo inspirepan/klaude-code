@@ -4,7 +4,10 @@ import asyncio
 import base64
 import contextlib
 import sys
-from typing import TextIO
+from collections.abc import Callable, Generator
+from typing import TextIO, override
+
+from prompt_toolkit.input.vt100_parser import Vt100Parser, _Flush
 
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events
@@ -13,9 +16,57 @@ from klaude_code.protocol.user_interaction import AskUserQuestionRequestPayload
 from klaude_code.tui.terminal.title import set_native_status_supported
 from klaude_code.tui.terminal.tty_state import scrollback_write_in_flight, stdout_writable
 
+_OSC_7501_PREFIX = "\x1b]7501;"
 _RETRY_SECONDS = 0.08
 _CLOSE_TIMEOUT_SECONDS = 0.5
 _STANDARD_STATES = {"idle", "working", "done", "blocked", "error"}
+
+
+class ProgramStatusParser(Vt100Parser):
+    """Consume variable-length OSC 7501 replies inside prompt-toolkit's parser."""
+
+    def __init__(self, parser: Vt100Parser, on_reply: Callable[[str], None]) -> None:
+        self._on_reply = on_reply
+        super().__init__(parser.feed_key_callback)
+
+    @override
+    def _input_parser_generator(self) -> Generator[None, str | _Flush]:
+        normal = super()._input_parser_generator()
+        next(normal)
+        pending = ""
+        while True:
+            char = yield
+            if isinstance(char, _Flush):
+                # Once the OSC header is complete, retain split replies across
+                # prompt-toolkit's escape timeout. Other escapes keep their semantics.
+                if pending.startswith(_OSC_7501_PREFIX) and pending[len(_OSC_7501_PREFIX) :].lstrip(" \t").startswith(
+                    "?"
+                ):
+                    continue
+                for item in pending:
+                    normal.send(item)
+                pending = ""
+                normal.send(char)
+                continue
+            pending += char
+            if _OSC_7501_PREFIX.startswith(pending):
+                continue
+            if pending.startswith(_OSC_7501_PREFIX):
+                body = pending[len(_OSC_7501_PREFIX) :].lstrip(" \t")
+                if body.startswith("?") and pending.endswith(("\x07", "\x1b\\")):
+                    self._on_reply(pending)
+                    pending = ""
+                    continue
+                if (
+                    (not body or body.startswith("?"))
+                    and len(pending) <= 8192
+                    and all(c >= " " or c in "\x1b\t" for c in body)
+                ):
+                    continue
+            # Forward non-replies unchanged, including normal keys and pastes.
+            for item in pending:
+                normal.send(item)
+            pending = ""
 
 
 class ProgramStatusReporter:

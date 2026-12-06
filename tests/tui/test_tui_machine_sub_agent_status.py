@@ -1912,7 +1912,7 @@ def test_sub_agent_status_tool_rows_use_tool_icons_and_keep_grid_alignment(
         "sub-1",
         SubAgentState(sub_agent_type="finder", sub_agent_desc="searching", sub_agent_prompt="prompt"),
     )
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
     renderer.spinner_update(status_lines=update.status_lines)
     assert emitted

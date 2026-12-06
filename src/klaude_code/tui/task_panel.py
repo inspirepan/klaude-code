@@ -30,6 +30,25 @@ def task_label(task: BackgroundTaskSnapshot) -> str:
     return " ".join((task.description or (task.shell.command if task.shell else "") or "Agent task").split())
 
 
+def _sort_tasks(
+    tasks: list[BackgroundTaskSnapshot],
+    attention: dict[str, str],
+) -> list[BackgroundTaskSnapshot]:
+    return sorted(
+        tasks,
+        key=lambda task: (
+            0
+            if task.ref.session_id in attention
+            else 1
+            if task.status in {"failed", "lost", "timed_out"}
+            else 2
+            if task.status in ACTIVE_TASK_STATUSES
+            else 3,
+            -task.started_at,
+        ),
+    )
+
+
 class TaskPanel:
     def __init__(
         self, client: TaskPanelClient, prompt: PromptToolkitInput, attention: Callable[[], dict[str, str]]
@@ -65,19 +84,7 @@ class TaskPanel:
                 await self.prompt.choose_task_action(f"Tasks failed: {exc}", [_item("Close", "close")])
                 return
             attention = self.attention()
-            tasks = sorted(
-                response.tasks,
-                key=lambda task: (
-                    0
-                    if task.ref.session_id in attention
-                    else 1
-                    if task.status in {"failed", "lost", "timed_out"}
-                    else 2
-                    if task.status in ACTIVE_TASK_STATUSES
-                    else 3,
-                    -task.started_at,
-                ),
-            )
+            tasks = _sort_tasks(response.tasks, attention)
             items = [
                 _item(
                     f"{'Agent' if task.ref.kind == 'agent' else 'Bash'} · {attention.get(task.ref.session_id or '', task.status)} · {task_label(task)}",
@@ -111,20 +118,8 @@ class TaskPanel:
             try:
                 response = await self.client.manage_tasks(TaskRequest(action="list"))
                 attention = self.attention()
-                tasks = sorted(
-                    response.tasks,
-                    key=lambda task: (
-                        0
-                        if task.ref.session_id in attention
-                        else 1
-                        if task.status in {"failed", "lost", "timed_out"}
-                        else 2
-                        if task.status in ACTIVE_TASK_STATUSES
-                        else 3,
-                        -task.started_at,
-                    ),
-                )
-                list_view = [
+                tasks = _sort_tasks(response.tasks, attention)
+                list_view: list[tuple[str, str, str | None, str, str]] = [
                     (task.ref.kind, task.ref.task_id, task.ref.session_id, task.status, task_label(task))
                     for task in tasks
                 ]

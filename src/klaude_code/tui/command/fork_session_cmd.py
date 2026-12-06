@@ -4,11 +4,11 @@ import sys
 from dataclasses import dataclass
 from typing import Literal
 
-from prompt_toolkit.styles import BaseStyle, Style, merge_styles
+from prompt_toolkit.styles import BaseStyle, Style
 
 from klaude_code.protocol import events, message, op
 from klaude_code.session import Session
-from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
+from klaude_code.tui.terminal.selector import SelectItem, select_one
 
 from .command_abc import Agent, CommandABC, CommandResult
 from .registry import inline_selector
@@ -16,25 +16,8 @@ from .types import CommandName
 
 
 def _fork_select_style() -> BaseStyle:
-    """Build the fork picker style on demand so the theme palette applies.
-
-    ``DEFAULT_PICKER_STYLE()`` resolves to the active light/dark palette; the
-    extra overrides here opt specific rows out of the default dim color so
-    the fork divider and assistant summary read clearly.
-    """
-
-    return merge_styles(
-        [
-            DEFAULT_PICKER_STYLE(),
-            Style(
-                [
-                    # Keep the fork divider subtle but distinguishable when
-                    # highlighted.
-                    ("msg", "fg:default"),
-                ]
-            ),
-        ]
-    )
+    """Opt fork divider and assistant summary rows out of the default dim color."""
+    return Style([("msg", "fg:default")])
 
 
 def _style_fork_item(

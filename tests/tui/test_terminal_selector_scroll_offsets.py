@@ -5,7 +5,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.terminal.model_selector import ModelSelectOverlay
-from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, _trim_trailing_newline
+from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, trim_trailing_newline
 
 
 def _render_and_scroll(overlay: SelectOverlay[str] | ModelSelectOverlay, *, width: int = 80, height: int = 10) -> int:
@@ -101,8 +101,8 @@ def test_model_select_overlay_centers_and_keeps_header_visible_on_wrap() -> None
     assert row_after_wrap == 1
 
 
-def test_trim_trailing_newline() -> None:
-    assert _trim_trailing_newline([("class:msg", "a\n"), ("class:meta", "\n")]) == [("class:msg", "a\n")]
-    assert _trim_trailing_newline([("class:msg", "a\n")]) == [("class:msg", "a")]
-    assert _trim_trailing_newline([("class:msg", "a")]) == [("class:msg", "a")]
-    assert _trim_trailing_newline([]) == []
+def testtrim_trailing_newline() -> None:
+    assert trim_trailing_newline([("class:msg", "a\n"), ("class:meta", "\n")]) == [("class:msg", "a\n")]
+    assert trim_trailing_newline([("class:msg", "a\n")]) == [("class:msg", "a")]
+    assert trim_trailing_newline([("class:msg", "a")]) == [("class:msg", "a")]
+    assert trim_trailing_newline([]) == []

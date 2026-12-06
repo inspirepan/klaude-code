@@ -1,5 +1,5 @@
 from klaude_code.tui.command.fork_session_cmd import _style_fork_item
-from klaude_code.tui.terminal.selector import SelectItem, _build_choices_tokens
+from klaude_code.tui.terminal.selector import SelectItem, build_choices_tokens
 
 
 def _style_for(tokens: list[tuple[str, str]], text: str) -> str:
@@ -38,7 +38,7 @@ def _items() -> list[SelectItem[int]]:
 
 
 def test_fork_picker_highlights_boundary_and_dims_excluded_content() -> None:
-    tokens = _build_choices_tokens(
+    tokens = build_choices_tokens(
         _items(),
         [0, 1, 2],
         1,
@@ -62,7 +62,7 @@ def test_fork_picker_highlights_boundary_and_dims_excluded_content() -> None:
 
 
 def test_fork_picker_updates_dimmed_range_when_pointer_moves() -> None:
-    tokens = _build_choices_tokens(
+    tokens = build_choices_tokens(
         _items(),
         [0, 1, 2],
         2,

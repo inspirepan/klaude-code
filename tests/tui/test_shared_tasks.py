@@ -225,7 +225,7 @@ def test_background_rows_and_counts_survive_root_end_toggle_refresh_and_authorit
         patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))
@@ -910,7 +910,7 @@ def test_attention_priority_bounded_rows_and_finished_access_survive_replay(
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
         display._renderer.console.width = columns
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))

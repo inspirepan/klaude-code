@@ -164,7 +164,7 @@ def test_sub_agent_status_sink_preserves_identity_color() -> None:
             sub_agent_prompt="prompt",
         ),
     )
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
     status = Text()
     status.append("Finder", style=ThemeKey.STATUS_TEXT_BOLD)
@@ -277,7 +277,7 @@ def test_background_snapshot_and_task_start_keep_launch_and_status_colors(
         machine = DisplayStateMachine(shared_detail)
         renderer = TUICommandRenderer(detail=shared_detail, status_sink=lambda lines, _: status.append(lines))
         console = _renderer_console(renderer)
-        renderer.set_progress_ui_suspended(True)
+        renderer.set_prompt_status_active(True)
         launches: list[RenderableType] = []
         monkeypatch.setattr(renderer, "print", lambda row=None: launches.append(row) if row is not None else None)
         await renderer.execute(machine.transition(events.TaskStartEvent(session_id="main")))
@@ -527,7 +527,7 @@ def test_active_sub_agent_status_preserves_identity_text_in_both_modes(detail: D
         "child",
         SubAgentState(sub_agent_type="finder", sub_agent_desc="inspect status", sub_agent_prompt="prompt"),
     )
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
     tool_status = Text()
     tool_status.append("Bash", style=ThemeKey.TOOL_NAME)
@@ -578,22 +578,6 @@ def test_active_sub_agent_status_preserves_identity_text_in_both_modes(detail: D
     assert "bold" in tool_name_style
     tool_description_style = next(style for style, text in tool_line.fragments if "inspect files" in text)
     assert "bold" not in tool_description_style
-
-
-def test_interactive_status_snapshot_does_not_use_rich_shimmer(monkeypatch) -> None:
-    from klaude_code.tui.commands import SpinnerStatusLine
-    from klaude_code.tui.components.rich import status as status_module
-    from klaude_code.tui.renderer import TUICommandRenderer
-
-    def _unexpected_shimmer(_text: str) -> list[tuple[str, float]]:
-        raise AssertionError("interactive status should use only the prompt-toolkit spinner")
-
-    monkeypatch.setattr(status_module, "_shimmer_profile", _unexpected_shimmer)
-    renderer = TUICommandRenderer(status_sink=lambda lines, separator: None)
-    _renderer_console(renderer)
-    renderer.set_progress_ui_suspended(True)
-    renderer.spinner_start()
-    renderer.spinner_update(status_lines=(SpinnerStatusLine(text=Text("Bashing…")),))
 
 
 def test_display_image_prints_caption_then_image(monkeypatch, tmp_path: Path) -> None:
@@ -834,7 +818,7 @@ def test_spinner_update_dedupes_identical_dynamic_content() -> None:
     status_updates: list[tuple[tuple[object, ...], str | None]] = []
     renderer = TUICommandRenderer(status_sink=lambda lines, separator: status_updates.append((lines, separator)))
     _renderer_console(renderer)
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
 
     emits_after_start = len(status_updates)
@@ -869,7 +853,7 @@ def test_spinner_update_throttles_burst_and_flushes_trailing() -> None:
     status_updates: list[tuple[tuple[PromptStatusLine, ...], str | None]] = []
     renderer = TUICommandRenderer(status_sink=lambda lines, separator: status_updates.append((lines, separator)))
     _renderer_console(renderer)
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
 
     async def _scenario() -> None:
         renderer.spinner_start()
@@ -908,7 +892,7 @@ def test_manual_status_flush_cancels_scheduled_flush() -> None:
     status_updates: list[tuple[tuple[PromptStatusLine, ...], str | None]] = []
     renderer = TUICommandRenderer(status_sink=lambda lines, separator: status_updates.append((lines, separator)))
     _renderer_console(renderer)
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
 
     async def _scenario() -> None:
         renderer.spinner_start()

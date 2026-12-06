@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from klaude_code.protocol import message, op
+from klaude_code.tui.command.builtin_cmds import ModelCommand
 from klaude_code.tui.command.command_abc import Agent
-from klaude_code.tui.command.model_cmd import ModelCommand
 
 
 def arun[T](coro: Coroutine[Any, Any, T]) -> T:

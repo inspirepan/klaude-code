@@ -21,7 +21,7 @@ from klaude_code.const import ProjectPaths, project_key_from_path
 from klaude_code.session.history import extract_xml_tag
 from klaude_code.session.meta import has_queued_input, read_json_dict
 from klaude_code.tui.input.draft_store import SessionDraftStore
-from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
+from klaude_code.tui.terminal.selector import SelectItem, select_one
 
 _PREVIEW_BYTES = 128 * 1024
 _WRAP_CONSOLE = Console()
@@ -294,7 +294,6 @@ def select_history(target: str | None = None) -> SessionSummary | None:
         message="Resume a session",
         items=provide_items(),
         items_provider=provide_items,
-        style=DEFAULT_PICKER_STYLE(),
         use_search_filter=True,
         highlight_pointed_item=False,
         item_style_transform=style_item,

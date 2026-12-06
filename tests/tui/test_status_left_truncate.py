@@ -7,12 +7,7 @@ from rich.console import Console
 from rich.text import Text
 
 from klaude_code.protocol.models import Usage
-from klaude_code.tui.components.rich.status import (
-    StackedStatusText,
-    current_hint_text,
-    truncate_right,
-    truncate_status,
-)
+from klaude_code.tui.components.rich.status import StackedStatusText, truncate_right
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 from klaude_code.tui.machine import SpinnerStatusState
 
@@ -45,31 +40,7 @@ def test_truncate_right_tiny_width_returns_ellipsis_only() -> None:
     assert result.plain == "…"
 
 
-def test_truncate_status_with_pipe_truncates_left_side() -> None:
-    console = Console()
-    text = Text("Find model definitions (Usage, TaskMetadata) to understand existing fields | Finding esc to interrupt")
-    result = truncate_status(text, 50, console=console)
-    # The right part is " | Finding esc to interrupt" which is 27 chars
-    # max width is 50. left_budget is 23. ellipsis takes 1. prefix takes 22.
-    # prefix is "Find model definitions". Result: "Find model definitions… | Finding esc to interrupt"
-    assert result.plain == "Find model definitions… | Finding esc to interrupt"
-
-
-def test_truncate_status_without_pipe_falls_back() -> None:
-    console = Console()
-    text = Text("very long status description")
-    result = truncate_status(text, 15, console=console)
-    assert result.plain == "very long stat…"
-
-
-def test_truncate_status_when_pipe_right_part_too_long() -> None:
-    console = Console()
-    text = Text("todo | super long tool right hand activity")
-    result = truncate_status(text, 20, console=console)
-    assert result.plain == "todo | super long t…"
-
-
-def test_shimmer_status_with_right_text_renders_two_lines() -> None:
+def test_stacked_status_renders_status_and_metadata_lines() -> None:
     console = Console(file=io.StringIO(), force_terminal=True, width=120, theme=get_theme().app_theme)
     status = StackedStatusText(
         metadata_text=Text("95.1%", style=ThemeKey.METADATA_DIM),
@@ -82,52 +53,10 @@ def test_shimmer_status_with_right_text_renders_two_lines() -> None:
     second_line = "".join(segment.text for segment in lines[1] if segment.text)
 
     assert "Loading…" in first_line
-    assert "95.1% · esc to interrupt" in second_line
+    assert second_line == "95.1%"
 
 
-def test_shimmer_status_without_primary_line_renders_status_and_metadata() -> None:
-    console = Console(file=io.StringIO(), force_terminal=True, width=120, theme=get_theme().app_theme)
-    status = StackedStatusText(
-        metadata_text=Text("95.1%", style=ThemeKey.METADATA_DIM),
-        status_lines=(Text("Typing…", style=ThemeKey.STATUS_TEXT),),
-    )
-    lines = console.render_lines(status, console.options.update(no_wrap=True, overflow="ellipsis"), pad=False)
-
-    assert len(lines) == 2
-    first_line = "".join(segment.text for segment in lines[0] if segment.text)
-    second_line = "".join(segment.text for segment in lines[1] if segment.text)
-    assert "Typing…" in first_line
-    assert "95.1% · esc to interrupt" in second_line
-
-
-def test_third_line_drops_hint_before_narrowing_when_full_metadata_fits() -> None:
-    state = SpinnerStatusState()
-    state.set_context_usage(
-        Usage(
-            input_tokens=30_000,
-            cached_tokens=20_000,
-            output_tokens=12_000,
-            reasoning_tokens=2_000,
-        )
-    )
-    right_text = state.get_right_text()
-    assert right_text is not None
-
-    width = cell_len(right_text.plain)
-    console = Console(file=io.StringIO(), force_terminal=True, width=width, theme=get_theme().app_theme)
-    status = StackedStatusText(metadata_text=right_text, status_lines=(Text("Loading…", style=ThemeKey.STATUS_TEXT),))
-    lines = console.render_lines(
-        status,
-        console.options.update(no_wrap=True, overflow="ellipsis", max_width=width),
-        pad=False,
-    )
-
-    third_line = "".join(segment.text for segment in lines[-1] if segment.text)
-    assert third_line == right_text.plain
-    assert "esc to interrupt" not in third_line
-
-
-def test_third_line_narrows_tokens_after_dropping_hint() -> None:
+def test_metadata_line_narrows_tokens_when_full_does_not_fit() -> None:
     state = SpinnerStatusState()
     state.set_context_usage(
         Usage(
@@ -156,49 +85,12 @@ def test_third_line_narrows_tokens_after_dropping_hint() -> None:
         pad=False,
     )
 
-    third_line = "".join(segment.text for segment in lines[-1] if segment.text)
-    assert third_line == narrow_plain
-    assert "esc to interrupt" not in third_line
-    assert "↑" in third_line
+    last_line = "".join(segment.text for segment in lines[-1] if segment.text)
+    assert last_line == narrow_plain
+    assert "↑" in last_line
 
 
-def test_third_line_shows_narrow_with_hint_when_only_that_fits() -> None:
-    state = SpinnerStatusState()
-    state.set_context_usage(
-        Usage(
-            input_tokens=300_000,
-            cached_tokens=200_000,
-            output_tokens=120_000,
-            reasoning_tokens=20_000,
-            context_size=460_000,
-            context_limit=900_000,
-            max_tokens=100_000,
-        )
-    )
-    right_text = state.get_right_text()
-    assert right_text is not None
-
-    narrow_plain = right_text.render(narrow=True).plain
-    full_plain = right_text.plain
-    hint = current_hint_text().strip()
-    separator = " · "
-
-    width = cell_len(narrow_plain + separator + hint)
-    assert cell_len(full_plain) > width
-
-    console = Console(file=io.StringIO(), force_terminal=True, width=width, theme=get_theme().app_theme)
-    status = StackedStatusText(metadata_text=right_text, status_lines=(Text("Loading…", style=ThemeKey.STATUS_TEXT),))
-    lines = console.render_lines(
-        status,
-        console.options.update(no_wrap=True, overflow="ellipsis", max_width=width),
-        pad=False,
-    )
-
-    third_line = "".join(segment.text for segment in lines[-1] if segment.text)
-    assert third_line == narrow_plain + separator + hint
-
-
-def test_third_line_avoids_narrowing_when_full_metadata_still_fits() -> None:
+def test_metadata_line_avoids_narrowing_when_full_still_fits() -> None:
     state = SpinnerStatusState()
     state.set_context_usage(
         Usage(
@@ -216,9 +108,6 @@ def test_third_line_avoids_narrowing_when_full_metadata_still_fits() -> None:
     assert cell_len(narrow_plain) < cell_len(full_plain)
 
     width = cell_len(full_plain) + 1
-    assert cell_len(full_plain) <= width
-    assert cell_len(full_plain) > width - 4
-
     console = Console(file=io.StringIO(), force_terminal=True, width=width, theme=get_theme().app_theme)
     status = StackedStatusText(metadata_text=right_text, status_lines=(Text("Loading…", style=ThemeKey.STATUS_TEXT),))
     lines = console.render_lines(
@@ -227,6 +116,5 @@ def test_third_line_avoids_narrowing_when_full_metadata_still_fits() -> None:
         pad=False,
     )
 
-    third_line = "".join(segment.text for segment in lines[-1] if segment.text)
-    assert third_line == full_plain
-    assert "esc to interrupt" not in third_line
+    last_line = "".join(segment.text for segment in lines[-1] if segment.text)
+    assert last_line == full_plain

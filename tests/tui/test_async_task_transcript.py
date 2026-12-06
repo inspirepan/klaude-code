@@ -132,7 +132,7 @@ def test_sub_agent_model_label_updates_status_and_completion_after_toggle(
         writes = patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))
@@ -574,7 +574,7 @@ def test_sub_agent_message_status_uses_target_labels(
         patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, _: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
         try:
             for event in [
                 _welcome(),
@@ -655,7 +655,7 @@ def test_status_bar_keeps_main_row_above_live_tail_and_children_below(monkeypatc
             bar.set_status_lines(lines, separator_text=separator)
 
         display = TUIDisplay(on_status_update=sink)
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
         try:
             for event in [
                 _welcome(),
@@ -722,7 +722,7 @@ def test_wait_status_animates_only_when_other_work_is_running(
         patch_scrollback_writes(monkeypatch)
         bar = PromptBottomBar(invalidate=lambda: None)
         display = TUIDisplay(on_status_update=lambda lines, _: bar.set_status_lines(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))

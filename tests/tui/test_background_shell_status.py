@@ -45,7 +45,7 @@ def test_background_shell_status_survives_task_finish_rebuild_and_session_switch
             bar.set_status_lines(lines, separator_text=_separator)
 
         display = TUIDisplay(on_status_update=sink)
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))
@@ -153,7 +153,7 @@ def test_snapshot_after_empty_history_displays_background_count(monkeypatch: pyt
             updates.append(lines)
 
         display = TUIDisplay(on_status_update=sink)
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
         for event in [
             _welcome("main"),
             events.ReplayHistoryEvent(session_id="main", updated_at=0.0, events=[]),

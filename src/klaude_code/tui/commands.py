@@ -215,6 +215,12 @@ class RenderSubAgentThinking(RenderCommand):
 
 
 @dataclass(frozen=True, slots=True)
+class RenderSubAgentResponse(RenderCommand):
+    session_id: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class StartAssistantStream(RenderCommand):
     session_id: str
 

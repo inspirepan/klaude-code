@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from klaude_code.cli.debug import prepare_debug_logging
+from klaude_code.cli.main import prepare_debug_logging
 
 
 def test_debug_disabled_does_not_touch_runtime(monkeypatch: pytest.MonkeyPatch) -> None:

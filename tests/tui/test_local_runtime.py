@@ -80,15 +80,7 @@ def test_input_footer_tracks_active_fallback_labels_and_effort(monkeypatch: pyte
     monkeypatch.setattr(client, "_components", SimpleNamespace(runtime=SimpleNamespace(session_registry=registry)))
 
     with create_app_session(input=DummyInput(), output=DummyOutput()):
-        prompt = PromptToolkitInput(
-            get_current_model_config_name=lambda: client.session_info().model_config_name,
-            get_active_model_name=lambda: client.session_info().active_model_name,
-            get_current_model_provider_name=lambda: client.session_info().provider_name,
-            get_current_model_effort=lambda: client.session_info().effort,
-            get_current_model_speed=lambda: client.session_info().speed,
-            get_model_label=lambda: client.session_info().model_label,
-            get_provider_label=lambda: client.session_info().provider_label,
-        )
+        prompt = PromptToolkitInput(get_session_info=client.session_info)
 
     def footer_model() -> str:
         client._refresh_info()

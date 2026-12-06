@@ -138,7 +138,7 @@ def test_dispatch_ambiguous_prefix_falls_back_to_agent(
 def test_exit_uses_registered_prefix_resolution(
     _isolated_registry: dict[CommandName | str, CommandABC],
 ) -> None:
-    from klaude_code.tui.command.exit_cmd import ExitCommand
+    from klaude_code.tui.command.builtin_cmds import ExitCommand
 
     registry.register(ExitCommand())
     assert registry.is_exit_command("/exit")
@@ -152,7 +152,7 @@ def test_exit_uses_registered_prefix_resolution(
 
 
 def test_command_loading_can_retry_without_partial_registration(monkeypatch: pytest.MonkeyPatch) -> None:
-    from klaude_code.tui.command import exit_cmd
+    from klaude_code.tui.command import builtin_cmds
     from klaude_code.tui.command.copy_cmd import CopyCommand
 
     commands_map: dict[CommandName | str, CommandABC] = {}
@@ -165,12 +165,12 @@ def test_command_loading_can_retry_without_partial_registration(monkeypatch: pyt
     assert not command._commands_loaded
     assert commands_map == {}
 
-    class FailingExitCommand(exit_cmd.ExitCommand):
+    class FailingExitCommand(builtin_cmds.ExitCommand):
         def __init__(self) -> None:
             raise RuntimeError("command construction failed")
 
     with monkeypatch.context() as failure:
-        failure.setattr(exit_cmd, "ExitCommand", FailingExitCommand)
+        failure.setattr(builtin_cmds, "ExitCommand", FailingExitCommand)
         with pytest.raises(RuntimeError, match="command construction failed"):
             command.get_commands()
 

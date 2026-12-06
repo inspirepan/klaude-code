@@ -241,7 +241,7 @@ def test_models_display_indents_wrapped_lines_at_inline_and_narrow_widths() -> N
 
     from rich.console import Console
 
-    from klaude_code.cli.list_model import display_models_and_providers
+    from klaude_code.cli.models_cmd import display_models_and_providers
     from klaude_code.protocol.llm_param import ModelSpeedOverride, Thinking
 
     config = Config(
@@ -279,7 +279,6 @@ def test_models_display_indents_wrapped_lines_at_inline_and_narrow_widths() -> N
     buf_inline = StringIO()
     display_models_and_providers(
         config,
-        show_credentials=False,
         console=Console(file=buf_inline, width=80, force_terminal=False, color_system=None),
     )
     inline_lines = [line for line in buf_inline.getvalue().splitlines() if line.strip()]
@@ -296,7 +295,6 @@ def test_models_display_indents_wrapped_lines_at_inline_and_narrow_widths() -> N
     buf_narrow = StringIO()
     display_models_and_providers(
         config,
-        show_credentials=False,
         console=Console(file=buf_narrow, width=56, force_terminal=False, color_system=None),
     )
     narrow_lines = [line for line in buf_narrow.getvalue().splitlines() if line.strip()]

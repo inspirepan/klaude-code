@@ -21,13 +21,13 @@ from klaude_code.tui.terminal.ask_user_question import (
     _has_unconfirmed_edits,  # pyright: ignore[reportPrivateUsage]
     _normalize_question_selection,  # pyright: ignore[reportPrivateUsage]
     _should_imply_pointed_selection,  # pyright: ignore[reportPrivateUsage]
+    select_question,
+    select_questions,
 )
 from klaude_code.tui.terminal.selector import (
     QuestionPrompt,
     QuestionSelectResult,
     SelectItem,
-    select_question,
-    select_questions,
 )
 
 

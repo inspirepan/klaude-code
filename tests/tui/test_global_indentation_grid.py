@@ -245,7 +245,7 @@ def test_status_bar_thinking_tail_queue_and_prompt_align_globally() -> None:
     console = Console(file=output, theme=renderer.themes.app_theme, width=100, force_terminal=False)
     console.push_theme(renderer.themes.markdown_theme)
     renderer.console = console
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
 
     # Compact thinking live tail aligns to Col 2.
     asyncio.run(

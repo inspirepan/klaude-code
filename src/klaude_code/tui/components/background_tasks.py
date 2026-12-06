@@ -17,7 +17,7 @@ from klaude_code.protocol.peer import PeerInfo, PeerReceipt
 from klaude_code.tui.components.common import format_elapsed_compact, format_pascal_case, truncate_middle_lines
 from klaude_code.tui.components.rich.quote import Quote
 from klaude_code.tui.components.rich.theme import ThemeKey
-from klaude_code.tui.components.tools._common import (
+from klaude_code.tui.components.tools import (
     MARK_CALLBACK,
     MARK_PLAN,
     TOOL_GROUP_INDENT,
@@ -25,10 +25,12 @@ from klaude_code.tui.components.tools._common import (
     TOOL_SUBJECT_INDENT,
     AdaptiveIndent,
     ToolResultStatus,
+    get_tool_call_presentation,
+    one_line,
+    parse_tool_arguments,
+    render_shell_callback,
     render_tool_call_tree,
 )
-from klaude_code.tui.components.tools._manage_shell import render_shell_callback
-from klaude_code.tui.components.tools._presentation import get_tool_call_presentation, one_line, parse_tool_arguments
 from klaude_code.tui.transcript_detail import Detail
 
 _FAILURE_STATUSES = frozenset({"failed", "timed_out", "lost"})

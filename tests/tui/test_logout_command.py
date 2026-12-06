@@ -8,7 +8,7 @@ import pytest
 
 from klaude_code.protocol import message
 from klaude_code.session.session import Session
-from klaude_code.tui.command import logout_cmd
+from klaude_code.tui.command import auth_cmd
 
 pytestmark = pytest.mark.usefixtures("isolated_home")
 
@@ -37,10 +37,10 @@ def test_logout_command_uses_selector_when_provider_missing(monkeypatch: pytest.
     def _execute_logout(provider: str) -> None:
         logout_calls.append(provider)
 
-    monkeypatch.setattr(logout_cmd, "select_provider", _select_provider)
-    monkeypatch.setattr(logout_cmd, "execute_logout", _execute_logout)
+    monkeypatch.setattr(auth_cmd, "select_provider", _select_provider)
+    monkeypatch.setattr(auth_cmd, "execute_logout", _execute_logout)
 
-    cmd = logout_cmd.LogoutCommand()
+    cmd = auth_cmd.LogoutCommand()
     result = arun(cmd.run(_DummyAgent(session), message.UserInputPayload(text="")))
 
     assert selector_calls == [(True, True, "Select provider to logout:")]
@@ -62,10 +62,10 @@ def test_logout_command_returns_cancelled_when_selector_returns_none(monkeypatch
     def _execute_logout(provider: str) -> None:
         logout_calls.append(provider)
 
-    monkeypatch.setattr(logout_cmd, "select_provider", _select_provider)
-    monkeypatch.setattr(logout_cmd, "execute_logout", _execute_logout)
+    monkeypatch.setattr(auth_cmd, "select_provider", _select_provider)
+    monkeypatch.setattr(auth_cmd, "execute_logout", _execute_logout)
 
-    cmd = logout_cmd.LogoutCommand()
+    cmd = auth_cmd.LogoutCommand()
     result = arun(cmd.run(_DummyAgent(session), message.UserInputPayload(text="")))
 
     assert logout_calls == []
@@ -80,9 +80,9 @@ def test_logout_command_passes_provider(monkeypatch: pytest.MonkeyPatch) -> None
     def _execute_logout(provider: str) -> None:
         logout_calls.append(provider)
 
-    monkeypatch.setattr(logout_cmd, "execute_logout", _execute_logout)
+    monkeypatch.setattr(auth_cmd, "execute_logout", _execute_logout)
 
-    cmd = logout_cmd.LogoutCommand()
+    cmd = auth_cmd.LogoutCommand()
     result = arun(cmd.run(_DummyAgent(session), message.UserInputPayload(text="chatgpt")))
 
     assert logout_calls == ["chatgpt"]

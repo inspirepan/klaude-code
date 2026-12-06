@@ -5,6 +5,7 @@ from klaude_code.tui.components.tools._common import (
     BASH_TOOL_CALL_DIVIDER_WIDTH,
     FULL_TOOL_RESULT_MAX_LINES,
     MARK_BASH,
+    MARK_CALLBACK,
     MARK_EDIT,
     MARK_GENERIC,
     MARK_LOOK_AT,
@@ -19,12 +20,14 @@ from klaude_code.tui.components.tools._common import (
     TOOL_RESULT_INDENT,
     TOOL_SUBJECT_INDENT,
     AdaptiveIndent,
+    ToolResultStatus,
     get_agent_active_form,
     is_sub_agent_tool,
     render_fallback_tool_result,
     render_generic_tool_call,
     render_generic_tool_result,
     render_path,
+    render_tool_call_tree,
 )
 from klaude_code.tui.components.tools._dispatch import (
     FileChangeStat,
@@ -40,7 +43,19 @@ from klaude_code.tui.components.tools._file import (
     render_write_tool_call,
 )
 from klaude_code.tui.components.tools._look_at import render_look_at_tool_call
-from klaude_code.tui.components.tools._presentation import get_tool_active_form
+from klaude_code.tui.components.tools._manage_shell import (
+    ManageShellRow,
+    extract_shell_task_ui_extra,
+    render_shell_callback,
+    render_shell_completion,
+)
+from klaude_code.tui.components.tools._presentation import (
+    display_path,
+    get_tool_active_form,
+    get_tool_call_presentation,
+    one_line,
+    parse_tool_arguments,
+)
 from klaude_code.tui.components.tools._question import (
     render_ask_user_question_summary,
     render_ask_user_question_tool_call,
@@ -53,7 +68,6 @@ from klaude_code.tui.components.tools._todo import (
     MARK_TODO_PENDING,
     render_todo,
     render_todo_message,
-    render_todo_write_tool_call,
 )
 from klaude_code.tui.components.tools._web import (
     parse_web_search_results,
@@ -74,6 +88,7 @@ __all__ = [
     "BASH_TOOL_CALL_DIVIDER_WIDTH",
     "FULL_TOOL_RESULT_MAX_LINES",
     "MARK_BASH",
+    "MARK_CALLBACK",
     "MARK_EDIT",
     "MARK_GENERIC",
     "MARK_LOOK_AT",
@@ -93,12 +108,19 @@ __all__ = [
     # Common
     "AdaptiveIndent",
     "FileChangeStat",
+    "ManageShellRow",
+    "ToolResultStatus",
+    "display_path",
+    "extract_shell_task_ui_extra",
     "file_change_stats",
     "get_agent_active_form",
     "get_tool_active_form",
+    "get_tool_call_presentation",
     "get_tool_mark",
     "indent_bash_output",
     "is_sub_agent_tool",
+    "one_line",
+    "parse_tool_arguments",
     "parse_web_search_results",
     "render_apply_patch_tool_call",
     "render_ask_user_question_summary",
@@ -117,10 +139,12 @@ __all__ = [
     "render_path",
     "render_read_preview",
     "render_read_tool_call",
+    "render_shell_callback",
+    "render_shell_completion",
     "render_todo",
     "render_todo_message",
-    "render_todo_write_tool_call",
     "render_tool_call",
+    "render_tool_call_tree",
     "render_tool_result",
     "render_web_fetch_tool_call",
     "render_web_search_results",

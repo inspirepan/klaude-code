@@ -1173,7 +1173,7 @@ def test_sub_agent_launch_snapshot_preserves_identity_and_model_override(
             status: list[tuple[PromptStatusLine, ...]] = []
             renderer = TUICommandRenderer(status_sink=lambda lines, _: status.append(lines))
             renderer.console = Console(file=io.StringIO(), theme=renderer.themes.app_theme, width=120)
-            renderer.set_progress_ui_suspended(True)
+            renderer.set_prompt_status_active(True)
             machine = DisplayStateMachine()
             await renderer.execute(machine.transition(events.TaskStartEvent(session_id=parent_session.id)))
             await renderer.execute(

@@ -8,7 +8,7 @@ import pytest
 
 from klaude_code.protocol import message
 from klaude_code.session.session import Session
-from klaude_code.tui.command import login_cmd
+from klaude_code.tui.command import auth_cmd
 
 pytestmark = pytest.mark.usefixtures("isolated_home")
 
@@ -31,9 +31,9 @@ def test_login_command_passes_provider(monkeypatch: pytest.MonkeyPatch) -> None:
         login_calls.append(provider)
         return True
 
-    monkeypatch.setattr(login_cmd, "execute_login", _execute_login)
+    monkeypatch.setattr(auth_cmd, "execute_login", _execute_login)
 
-    cmd = login_cmd.LoginCommand()
+    cmd = auth_cmd.LoginCommand()
     result = arun(cmd.run(_DummyAgent(session), message.UserInputPayload(text="chatgpt")))
 
     assert login_calls == ["chatgpt"]
@@ -47,9 +47,9 @@ def test_login_command_reports_cancelled_when_flow_declined(monkeypatch: pytest.
     def _execute_login(provider: str) -> bool:
         return False
 
-    monkeypatch.setattr(login_cmd, "execute_login", _execute_login)
+    monkeypatch.setattr(auth_cmd, "execute_login", _execute_login)
 
-    cmd = login_cmd.LoginCommand()
+    cmd = auth_cmd.LoginCommand()
     result = arun(cmd.run(_DummyAgent(session), message.UserInputPayload(text="chatgpt")))
 
     assert result.events is not None

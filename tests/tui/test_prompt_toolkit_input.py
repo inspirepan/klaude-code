@@ -32,6 +32,7 @@ from klaude_code.protocol import message, op
 from klaude_code.protocol.message import ImageFilePart, UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog, ModelCatalogEntry
 from klaude_code.session.session import Session
+from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.command import dispatch_command, get_command_info_list
 from klaude_code.tui.commands import DynamicSeparatorText, PromptStatusLine, SpinnerStatusLine
 from klaude_code.tui.components.user_input import USER_MESSAGE_MARK
@@ -68,12 +69,10 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     )
     prompt_input._refresh_status = None
     prompt_input._request_interrupt = None
-    prompt_input._get_current_model_config_name = lambda: "test-model"
-    prompt_input._get_active_model_name = None
-    prompt_input._get_current_model_provider_name = lambda: "test-provider"
-    prompt_input._get_current_model_effort = None
-    prompt_input._get_model_label = None
-    prompt_input._get_provider_label = None
+    prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+        model_config_name="test-model",
+        provider_name="test-provider",
+    )
     prompt_input._next_prefill_text = None
     prompt_input._resumed_buffer_text = None
     prompt_input._prompt_suggestion = None
@@ -1684,7 +1683,11 @@ def test_input_footer_context_renders_model_provider() -> None:
 
 def test_input_footer_context_renders_model_effort() -> None:
     prompt_input: Any = _build_input("")
-    prompt_input._get_current_model_effort = lambda: "high"
+    prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+        model_config_name="test-model",
+        provider_name="test-provider",
+        effort="high",
+    )
 
     assert prompt_input._build_prompt_context_fragments()[-3:] == [
         ("class:accent.blue", "test-model"),
@@ -1695,8 +1698,11 @@ def test_input_footer_context_renders_model_effort() -> None:
 
 def test_input_footer_context_does_not_repeat_effort_from_model_suffix() -> None:
     prompt_input: Any = _build_input("")
-    prompt_input._get_current_model_config_name = lambda: "test-model:xhigh@test-provider"
-    prompt_input._get_current_model_effort = lambda: "xhigh"
+    prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+        model_config_name="test-model:xhigh@test-provider",
+        provider_name="test-provider",
+        effort="xhigh",
+    )
 
     rendered = "".join(text for _style, text, *_ in prompt_input._build_prompt_context_fragments())
 
@@ -1707,8 +1713,11 @@ def test_input_footer_context_does_not_repeat_effort_from_model_suffix() -> None
 def test_input_footer_context_prefers_the_active_model() -> None:
     """The stored selector can be one that fell back; the bar names what runs."""
     prompt_input: Any = _build_input("")
-    prompt_input._get_active_model_name = lambda: "sonnet"
-    prompt_input._get_current_model_config_name = lambda: "opus@anthropic"
+    prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+        active_model_name="sonnet",
+        model_config_name="opus@anthropic",
+        provider_name="test-provider",
+    )
 
     rendered = "".join(text for _style, text, *_ in prompt_input._build_prompt_context_fragments())
 
@@ -1719,8 +1728,11 @@ def test_input_footer_context_prefers_the_active_model() -> None:
 def test_input_footer_context_falls_back_to_the_configured_model() -> None:
     """No active model reported (initialization, or no agent yet): use the selector."""
     prompt_input: Any = _build_input("")
-    prompt_input._get_active_model_name = lambda: None
-    prompt_input._get_current_model_config_name = lambda: "opus@anthropic"
+    prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+        active_model_name=None,
+        model_config_name="opus@anthropic",
+        provider_name="test-provider",
+    )
 
     rendered = "".join(text for _style, text, *_ in prompt_input._build_prompt_context_fragments())
 
@@ -1783,11 +1795,13 @@ def test_model_picker_prefill_targets_the_current_row(
             )
 
         prompt_input = _build_model_picker_input(get_catalog)
-        prompt_input._get_current_model_config_name = lambda: selector
         active_name, _, active_provider = (active_selector or "").partition("@")
-        prompt_input._get_active_model_name = lambda: active_name or None
-        prompt_input._get_current_model_provider_name = lambda: active_provider or None
-        prompt_input._get_current_model_effort = lambda: live_effort
+        prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+            model_config_name=selector,
+            active_model_name=active_name or None,
+            provider_name=active_provider or None,
+            effort=live_effort,
+        )
 
         prompt_input._open_model_picker()
         await prompt_input._model_catalog_task
@@ -1821,10 +1835,12 @@ def test_model_picker_prefills_speed_from_active_fallback(speed: str | None, sel
             )
 
         prompt_input = _build_model_picker_input(get_catalog)
-        prompt_input._get_current_model_config_name = lambda: selector
-        prompt_input._get_active_model_name = lambda: "backup"
-        prompt_input._get_current_model_provider_name = lambda: "test-provider"
-        prompt_input._get_current_model_speed = lambda: speed
+        prompt_input._get_session_info = lambda: SessionInfoSnapshot(
+            model_config_name=selector,
+            active_model_name="backup",
+            provider_name="test-provider",
+            speed=speed,
+        )
         prompt_input._open_model_picker()
         await prompt_input._model_catalog_task
 
@@ -2464,7 +2480,7 @@ def test_renderer_status_sink_separates_interrupt_hint() -> None:
     renderer = TUICommandRenderer(status_sink=lambda lines, separator_text: updates.append((lines, separator_text)))
     elapsed = SimpleNamespace(text="1m51s")
 
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
     renderer.spinner_update(
         Text("in 12 · cache 3k"),
@@ -2983,13 +2999,15 @@ def test_real_prompt_renderer_prioritizes_model_footer_on_resize(monkeypatch: py
     )
     with create_app_session(input=DummyInput(), output=output):
         prompt = PromptToolkitInput(
-            get_active_model_name=lambda: "active-model",
-            get_current_model_config_name=lambda: "stored-model",
-            get_current_model_provider_name=lambda: "raw-provider",
-            get_model_label=lambda: "模型-Pro",
-            get_provider_label=lambda: "网关",
-            get_current_model_effort=lambda: "high",
-            get_current_model_speed=lambda: "fast",
+            get_session_info=lambda: SessionInfoSnapshot(
+                active_model_name="active-model",
+                model_config_name="stored-model",
+                provider_name="raw-provider",
+                model_label="模型-Pro",
+                provider_label="网关",
+                effort="high",
+                speed="fast",
+            ),
         )
     app = prompt._session.app
     monkeypatch.setattr(prompt._session.default_buffer, "load_history_if_not_yet_loaded", lambda: None)
@@ -3038,10 +3056,12 @@ def test_real_prompt_renderer_keeps_running_hint_as_elapsed_grows(monkeypatch: p
     model_info = f"{model} high via Anthropic"
     with create_app_session(input=DummyInput(), output=output):
         prompt = PromptToolkitInput(
-            get_active_model_name=lambda: "claude-sonnet-5-5",
-            get_model_label=lambda: model,
-            get_provider_label=lambda: "Anthropic",
-            get_current_model_effort=lambda: "high",
+            get_session_info=lambda: SessionInfoSnapshot(
+                active_model_name="claude-sonnet-5-5",
+                model_label=model,
+                provider_label="Anthropic",
+                effort="high",
+            ),
         )
     app = prompt._session.app
     monkeypatch.setattr(prompt._session.default_buffer, "load_history_if_not_yet_loaded", lambda: None)
@@ -3282,7 +3302,7 @@ def test_narrow_metadata_keeps_same_footer_height_after_turn() -> None:
         theme="dark", status_sink=lambda lines, separator: prompt.set_status_lines(lines, separator_text=separator)
     )
     renderer.console.width = 33
-    renderer.set_progress_ui_suspended(True)
+    renderer.set_prompt_status_active(True)
     renderer.spinner_start()
     renderer.spinner_update(
         metadata_text=_StatusMetadataText(

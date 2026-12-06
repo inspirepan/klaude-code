@@ -3,7 +3,7 @@ from prompt_toolkit.input.vt100_parser import Vt100Parser
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
 
-from klaude_code.tui.input.program_status import ProgramStatusParser
+from klaude_code.tui.terminal.program_status import ProgramStatusParser
 
 
 @pytest.mark.parametrize("ending", ["\x1b\\", "\x07"])

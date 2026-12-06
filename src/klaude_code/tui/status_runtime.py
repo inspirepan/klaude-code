@@ -12,18 +12,7 @@ import time
 
 from klaude_code.tui.components.common import format_elapsed_compact
 
-_process_start: float | None = None
 _task_start: float | None = None
-
-
-def elapsed_since_process_start() -> float:
-    """Return seconds elapsed since first use in this process."""
-
-    global _process_start
-    now = time.time()
-    if _process_start is None:
-        _process_start = now
-    return now - _process_start
 
 
 def set_task_start(start: float | None = None) -> None:

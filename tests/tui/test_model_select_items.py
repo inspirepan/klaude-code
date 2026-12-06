@@ -7,7 +7,8 @@ from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.config.config import ModelEntry
 from klaude_code.protocol import llm_param
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
-from klaude_code.tui.terminal.selector import SelectItem, _filter_items, build_model_select_items
+from klaude_code.tui.terminal.model_selector import build_model_select_items
+from klaude_code.tui.terminal.selector import SelectItem, filter_items
 
 
 def _title_text(item: SelectItem[str]) -> str:
@@ -32,7 +33,7 @@ def test_build_model_select_items_uses_label_and_keeps_existing_search_terms() -
         ),
     ]
 
-    items = build_model_select_items(models)
+    items = build_model_select_items([build_model_catalog_entry(m) for m in models])
 
     assert _title_text(items[0]) == "opencode-zen\n"
     assert _title_text(items[1]) == "  Kimi Free Edition\n"
@@ -46,8 +47,8 @@ def test_build_model_select_items_uses_label_and_keeps_existing_search_terms() -
         "moonshot-k2",
         "kimi@opencode-zen",
     ):
-        assert _filter_items(items, query) == ([0, 1], True)
-    assert _filter_items(items, "edition@opencode-zen") == ([], False)
+        assert filter_items(items, query) == ([0, 1], True)
+    assert filter_items(items, "edition@opencode-zen") == ([], False)
 
 
 @pytest.mark.parametrize(
@@ -61,12 +62,11 @@ def test_legacy_model_search_keeps_its_provider_match(query: str, expected_selec
     local_entries = get_builtin_config().iter_model_entries()
     catalog_entries = [build_model_catalog_entry(entry) for entry in local_entries]
 
-    for entries in (local_entries, catalog_entries):
-        items = build_model_select_items(entries)
-        indices, matched = _filter_items(items, query)
+    items = build_model_select_items(catalog_entries)
+    indices, matched = filter_items(items, query)
 
-        assert matched
-        assert [items[i].value for i in indices if items[i].selectable] == [expected_selector]
+    assert matched
+    assert [items[i].value for i in indices if items[i].selectable] == [expected_selector]
 
 
 @pytest.mark.parametrize(
@@ -91,12 +91,11 @@ def test_model_label_search_includes_all_exact_matches_despite_raw_id_overlap(
     )
     catalog_entries = [build_model_catalog_entry(entry) for entry in local_entries]
 
-    for entries in (local_entries, catalog_entries):
-        items = build_model_select_items(entries)
-        indices, matched = _filter_items(items, query)
+    items = build_model_select_items(catalog_entries)
+    indices, matched = filter_items(items, query)
 
-        assert matched
-        assert [items[i].value for i in indices if items[i].selectable] == expected_selectors
+    assert matched
+    assert [items[i].value for i in indices if items[i].selectable] == expected_selectors
 
 
 def test_provider_label_is_displayed_and_searchable_without_changing_selector() -> None:
@@ -107,13 +106,12 @@ def test_provider_label_is_displayed_and_searchable_without_changing_selector() 
     ]
     catalog_entries = [build_model_catalog_entry(entry) for entry in local_entries]
 
-    for entries in (local_entries, catalog_entries):
-        items = build_model_select_items(entries)
-        assert _title_text(items[0]) == "Moonshot Global\n"
-        assert items[1].value == "kimi@moonshot-ai"
-        for query in ("moonshot global", "kimi global", "moonshot-ai", "kimi@moonshot-ai"):
-            assert _filter_items(items, query) == ([0, 1], True)
-        assert _filter_items(items, "kimi@global") == ([], False)
+    items = build_model_select_items(catalog_entries)
+    assert _title_text(items[0]) == "Moonshot Global\n"
+    assert items[1].value == "kimi@moonshot-ai"
+    for query in ("moonshot global", "kimi global", "moonshot-ai", "kimi@moonshot-ai"):
+        assert filter_items(items, query) == ([0, 1], True)
+    assert filter_items(items, "kimi@global") == ([], False)
 
 
 def test_build_model_select_items_omits_verbose_params_and_shows_clean_effort_speed() -> None:
@@ -184,6 +182,5 @@ def test_builtin_model_labels_reach_both_selector_sources() -> None:
         selector: label for selector, (label, _) in expected.items()
     }
 
-    for entries in (local_entries, catalog_entries):
-        rows = {item.value: _title_text(item) for item in build_model_select_items(entries) if item.selectable}
-        assert rows == {selector: f"  {label} · {effort}\n" for selector, (label, effort) in expected.items()}
+    rows = {item.value: _title_text(item) for item in build_model_select_items(catalog_entries) if item.selectable}
+    assert rows == {selector: f"  {label} · {effort}\n" for selector, (label, effort) in expected.items()}

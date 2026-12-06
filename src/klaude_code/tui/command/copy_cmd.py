@@ -6,7 +6,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from klaude_code.protocol import events, message
 from klaude_code.tui.input.key_bindings import copy_to_clipboard
-from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
+from klaude_code.tui.terminal.selector import SelectItem, select_one
 
 from .command_abc import Agent, CommandABC, CommandResult
 from .registry import inline_selector
@@ -134,7 +134,6 @@ def _select_copy_entry_sync(items: list[SelectItem[int]]) -> int | None:
             message=_copy_picker_heading(items),
             items=items,
             pointer="→",
-            style=DEFAULT_PICKER_STYLE(),
             initial_value=items[0].value,
         )
     except KeyboardInterrupt:

@@ -3,7 +3,7 @@ from typing import cast
 
 from klaude_code.protocol import message, op
 from klaude_code.tui.command import has_background_command
-from klaude_code.tui.command.btw_cmd import BtwCommand
+from klaude_code.tui.command.builtin_cmds import BtwCommand
 from klaude_code.tui.command.command_abc import Agent
 from klaude_code.tui.command.types import CommandName
 

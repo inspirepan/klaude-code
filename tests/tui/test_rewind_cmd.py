@@ -1,6 +1,6 @@
 from klaude_code.tui.command.fork_session_cmd import ForkPoint, _style_fork_item
 from klaude_code.tui.command.rewind_cmd import _build_rewind_select_items
-from klaude_code.tui.terminal.selector import SelectItem, _build_choices_tokens
+from klaude_code.tui.terminal.selector import SelectItem, build_choices_tokens
 
 
 def _style_for(tokens: list[tuple[str, str]], text: str) -> str:
@@ -45,7 +45,7 @@ def test_rewind_picker_puts_entire_conversation_on_top() -> None:
 def test_rewind_picker_highlights_boundary_and_dims_summarized_content() -> None:
     # Pointing at the second user point: everything from it onward greys out —
     # including the pointed row itself (the pivot is summarized, not kept).
-    tokens = _build_choices_tokens(_items(), [0, 1, 2, 3], 2, "→", item_style_transform=_style_fork_item)
+    tokens = build_choices_tokens(_items(), [0, 1, 2, 3], 2, "→", item_style_transform=_style_fork_item)
 
     assert "class:fork.selected-separator" in _separator_style(_items()[2], 2, 2)
     assert "class:fork.excluded" not in _style_for(tokens, "user:   before\n")
@@ -54,7 +54,7 @@ def test_rewind_picker_highlights_boundary_and_dims_summarized_content() -> None
 
 
 def test_rewind_picker_pointing_at_entire_conversation_dims_everything() -> None:
-    tokens = _build_choices_tokens(_items(), [0, 1, 2, 3], 0, "→", item_style_transform=_style_fork_item)
+    tokens = build_choices_tokens(_items(), [0, 1, 2, 3], 0, "→", item_style_transform=_style_fork_item)
 
     assert "class:fork.selected-separator" in _separator_style(_items()[0], 0, 0)
     for text in ("user:   before\n", "user:   selected\n", "user:   after\n"):
@@ -62,7 +62,7 @@ def test_rewind_picker_pointing_at_entire_conversation_dims_everything() -> None
 
 
 def test_rewind_picker_updates_dimmed_range_when_pointer_moves() -> None:
-    tokens = _build_choices_tokens(_items(), [0, 1, 2, 3], 3, "→", item_style_transform=_style_fork_item)
+    tokens = build_choices_tokens(_items(), [0, 1, 2, 3], 3, "→", item_style_transform=_style_fork_item)
 
     assert "class:fork.excluded" not in _style_for(tokens, "user:   selected\n")
     assert "class:fork.excluded" in _style_for(tokens, "user:   after\n")

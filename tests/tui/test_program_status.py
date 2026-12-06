@@ -20,8 +20,7 @@ from klaude_code.protocol.user_interaction import (
     AskUserQuestionRequestPayload,
     OperationSelectRequestPayload,
 )
-from klaude_code.tui.input.program_status import ProgramStatusParser
-from klaude_code.tui.terminal.program_status import ProgramStatusReporter
+from klaude_code.tui.terminal.program_status import ProgramStatusParser, ProgramStatusReporter
 
 
 class FakeTTY(io.StringIO):

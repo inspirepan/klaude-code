@@ -1874,7 +1874,7 @@ class TestTerminalSelectorFilter:
             selector_module.SelectItem(title=[("", "")], value="gpt-4", search_text="gpt-4"),
         ]
 
-        filter_items = selector_module._filter_items  # pyright: ignore[reportPrivateUsage]
+        filter_items = selector_module.filter_items  # pyright: ignore[reportPrivateUsage]
         visible_indices, matched = filter_items(items, "gpt52")
         assert visible_indices == [0]
         assert matched is True
@@ -1905,7 +1905,7 @@ class TestTerminalSelectorFilter:
             ),
         ]
 
-        filter_items = selector_module._filter_items  # pyright: ignore[reportPrivateUsage]
+        filter_items = selector_module.filter_items  # pyright: ignore[reportPrivateUsage]
         visible_indices, matched = filter_items(items, "gpt@chatgpt")
 
         assert visible_indices == [2, 3]
@@ -1937,7 +1937,7 @@ class TestTerminalSelectorFilter:
             ),
         ]
 
-        filter_items = selector_module._filter_items  # pyright: ignore[reportPrivateUsage]
+        filter_items = selector_module.filter_items  # pyright: ignore[reportPrivateUsage]
         visible_indices, matched = filter_items(items, "gpt@chat")
 
         assert visible_indices == [2, 3]
@@ -1969,7 +1969,7 @@ class TestTerminalSelectorFilter:
             ),
         ]
 
-        filter_items = selector_module._filter_items  # pyright: ignore[reportPrivateUsage]
+        filter_items = selector_module.filter_items  # pyright: ignore[reportPrivateUsage]
         visible_indices, matched = filter_items(items, "gpt chatgpt")
 
         assert visible_indices == [2, 3]
@@ -1983,7 +1983,7 @@ class TestTerminalSelectorFilter:
             selector_module.SelectItem(title=[("", "")], value="gpt-4", search_text="gpt-4"),
         ]
 
-        filter_items = selector_module._filter_items  # pyright: ignore[reportPrivateUsage]
+        filter_items = selector_module.filter_items  # pyright: ignore[reportPrivateUsage]
         visible_indices, matched = filter_items(items, "does-not-exist")
         assert visible_indices == []
         assert matched is False
@@ -1991,7 +1991,7 @@ class TestTerminalSelectorFilter:
     def test_type_to_search_renders_no_match_message(self) -> None:
         from klaude_code.tui.terminal import selector as selector_module
 
-        build_choices_tokens = selector_module._build_choices_tokens  # pyright: ignore[reportPrivateUsage]
+        build_choices_tokens = selector_module.build_choices_tokens  # pyright: ignore[reportPrivateUsage]
         tokens = build_choices_tokens([], [], 0, "→", empty_message="(no match)")
 
         assert tokens == [("class:text", "(no match)\n")]

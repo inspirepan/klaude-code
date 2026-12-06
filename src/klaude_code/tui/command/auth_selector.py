@@ -6,7 +6,7 @@ import os
 
 from klaude_code.auth.env import get_auth_env
 from klaude_code.config.builtin_config import SUPPORTED_API_KEYS
-from klaude_code.tui.terminal.selector import DEFAULT_PICKER_STYLE, SelectItem, select_one
+from klaude_code.tui.terminal.selector import SelectItem, select_one
 
 
 def _get_oauth_auth_state(provider_name: str) -> tuple[bool, bool]:
@@ -182,6 +182,5 @@ def select_provider(
         message=prompt,
         items=items,
         pointer="→",
-        style=DEFAULT_PICKER_STYLE(),
         use_search_filter=False,
     )

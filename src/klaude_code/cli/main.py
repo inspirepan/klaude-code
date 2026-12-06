@@ -184,9 +184,14 @@ class _PreprocessingTyperGroup(TyperGroup):
 
 
 def prepare_debug_logging(debug: bool) -> tuple[bool, Path | None]:
-    from klaude_code.cli.debug import prepare_debug_logging as _prepare_debug_logging
+    """Enable debug logging in the process that owns execution."""
+    if not debug:
+        return False, None
 
-    return _prepare_debug_logging(debug)
+    from klaude_code.log import get_current_log_file, set_debug_logging
+
+    set_debug_logging(True)
+    return True, get_current_log_file()
 
 
 app = typer.Typer(

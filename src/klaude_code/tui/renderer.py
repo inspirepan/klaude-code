@@ -68,6 +68,7 @@ from klaude_code.tui.commands import (
     RenderSessionStats,
     RenderSideQuestion,
     RenderSubAgentBatchSummary,
+    RenderSubAgentResponse,
     RenderSubAgentThinking,
     RenderTaskControlResult,
     RenderTaskFileChangeSummary,
@@ -126,9 +127,12 @@ from klaude_code.tui.components.rich.markdown import MarkdownStream, NoInsetMark
 from klaude_code.tui.components.rich.quote import Quote
 from klaude_code.tui.components.rich.status import DynamicText, ResponsiveDynamicText, StackedStatusText
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
-from klaude_code.tui.components.tools._common import AdaptiveIndent
-from klaude_code.tui.components.tools._manage_shell import ManageShellRow, render_shell_completion
-from klaude_code.tui.components.tools._presentation import parse_tool_arguments
+from klaude_code.tui.components.tools import (
+    AdaptiveIndent,
+    ManageShellRow,
+    parse_tool_arguments,
+    render_shell_completion,
+)
 from klaude_code.tui.input.flicker_safe_stdout import FlickerSafeStdoutProxy, write_scrollback_bulk
 from klaude_code.tui.input.pt_theme import CLASS_THINKING, CLASS_TOOL_RESULT
 from klaude_code.tui.layout import (
@@ -138,7 +142,6 @@ from klaude_code.tui.layout import (
     STATUS_SUB_AGENT_PREFIX,
     STATUS_SUB_AGENT_PREFIX_WIDTH,
 )
-from klaude_code.tui.machine import RenderSubAgentResponse
 from klaude_code.tui.status_runtime import clear_task_start, set_task_start
 from klaude_code.tui.terminal import tty_state
 from klaude_code.tui.terminal.image import print_kitty_image
@@ -303,7 +306,7 @@ class TUICommandRenderer:
         self._prompt_frame_updates: list[Callable[[], None]] | None = None
         self._deferred_prompt_update_slots: dict[str, int] | None = None
         self._spinner_visible: bool = False
-        self._progress_ui_suspended: bool = False
+        self._prompt_status_active: bool = False
         self._main_task_status: str | None = None
         self._spinner_last_update_key: _SpinnerUpdateKey | None = None
         self._spinner_pending_update: SpinnerUpdate | None = None
@@ -315,8 +318,6 @@ class TUICommandRenderer:
         self._status_text: StackedStatusText = StackedStatusText(
             None,
             (Text(STATUS_DEFAULT_TEXT, style=ThemeKey.STATUS_TEXT),),
-            show_hint=False,
-            shimmer=False,
         )
         self._status_line_specs: tuple[SpinnerStatusLine, ...] = ()
         self._notifier = notifier
@@ -850,8 +851,6 @@ class TUICommandRenderer:
         self._status_text = StackedStatusText(
             metadata_text=update.right_text,
             status_lines=rendered_status_lines,
-            show_hint=False,
-            shimmer=False,
         )
         self._emit_prompt_status()
         return True
@@ -893,9 +892,9 @@ class TUICommandRenderer:
         with contextlib.suppress(Exception):
             handle.cancel()
 
-    def set_progress_ui_suspended(self, suspended: bool) -> None:
-        self._progress_ui_suspended = suspended
-        if not suspended:
+    def set_prompt_status_active(self, active: bool) -> None:
+        self._prompt_status_active = active
+        if not active:
             self._cancel_spinner_flush()
             self._spinner_pending_update = None
             self._emit_prompt_status((), None)
@@ -931,11 +930,11 @@ class TUICommandRenderer:
         return separator_text
 
     def refresh_prompt_status(self) -> None:
-        if self._progress_ui_suspended and not self._flush_pending_spinner_update():
+        if self._prompt_status_active and not self._flush_pending_spinner_update():
             self._emit_prompt_status()
 
     def _prompt_status_lines(self) -> tuple[PromptStatusLine, ...]:
-        if not (self._progress_ui_suspended and self._spinner_visible):
+        if not (self._prompt_status_active and self._spinner_visible):
             return ()
         rendered = self.console.render_lines(self._status_text, self.console.options, pad=False)
         lines = tuple("".join(segment.text for segment in line if not segment.control).rstrip() for line in rendered)

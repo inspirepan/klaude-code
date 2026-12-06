@@ -24,7 +24,7 @@ from klaude_code.protocol.background_task import TaskRequest, TaskResponse
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog, ModelCatalogEntry
 from klaude_code.tui.client.base import SessionInfoSnapshot
-from klaude_code.tui.terminal.selector import SelectItem, _build_choices_tokens
+from klaude_code.tui.terminal.selector import SelectItem, build_choices_tokens
 
 # -- fakes ------------------------------------------------------------------
 
@@ -284,7 +284,7 @@ class FakeInputProvider:
         del title
 
     def refresh_model_footer(self) -> None:
-        self.call_log.append(("model_footer", self.kwargs["get_model_label"]()))
+        self.call_log.append(("model_footer", self.kwargs["get_session_info"]().model_label))
 
     def request_exit(self) -> None:
         self.exit_requests += 1
@@ -329,6 +329,7 @@ class FakeDisplay:
         from klaude_code.tui.transcript_detail import TranscriptDetail
 
         self._detail = TranscriptDetail()
+        self.detail = self._detail
         self.envelopes: list[events.EventEnvelope] = []
 
     async def start(self) -> None:
@@ -349,7 +350,7 @@ class FakeDisplay:
     def show_progress_ui(self) -> None:
         return None
 
-    def set_progress_ui_suspended(self, suspended: bool) -> None:
+    def set_prompt_status_active(self, suspended: bool) -> None:
         del suspended
 
     def refresh_prompt_status(self) -> None:
@@ -1247,7 +1248,7 @@ def test_local_exit_confirms_owned_background_tasks(monkeypatch: pytest.MonkeyPa
 
     def choose(*, items: list[SelectItem[bool]], use_search_filter: bool, **_kwargs: Any) -> bool:
         assert use_search_filter is False
-        tokens = _build_choices_tokens(items, list(range(len(items))), 0, "→")
+        tokens = build_choices_tokens(items, list(range(len(items))), 0, "→")
         lines = "".join(text for _, text in tokens).splitlines()
         assert [line.strip() for line in lines] == ["→ Keep working", "Stop tasks and exit"]
         choices.append(confirm)

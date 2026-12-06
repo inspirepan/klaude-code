@@ -1,37 +1,11 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 
 from rich.cells import cell_len
-from rich.color import Color
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.measure import Measurement
-from rich.style import Style
 from rich.text import Text
-
-from klaude_code.const import (
-    SPINNER_BREATH_PERIOD_SECONDS,
-    STATUS_HINT_TEXT,
-    STATUS_SHIMMER_ALPHA_SCALE,
-    STATUS_SHIMMER_BAND_HALF_WIDTH,
-    STATUS_SHIMMER_ENABLED,
-    STATUS_SHIMMER_PADDING,
-)
-from klaude_code.tui.components.rich.theme import ThemeKey
-from klaude_code.tui.status_runtime import elapsed_since_process_start
-
-
-def current_hint_text(*, min_time_width: int = 0) -> str:
-    """Return the hint string shown on status metadata line.
-
-    The elapsed task time is rendered in metadata text (when available), not
-    inside the hint.
-    """
-
-    # Keep the signature stable; min_time_width is intentionally ignored.
-    _ = min_time_width
-    return STATUS_HINT_TEXT
 
 
 class DynamicText:
@@ -96,75 +70,9 @@ class ResponsiveDynamicText(DynamicText):
         return self._factory()
 
 
-def _shimmer_profile(main_text: str) -> list[tuple[str, float]]:
-    """Compute per-character shimmer intensity for a horizontal band.
-
-    Returns a list of (character, intensity) where intensity is in [0, 1].
-    """
-
-    chars = list(main_text)
-    if not chars:
-        return []
-
-    if not STATUS_SHIMMER_ENABLED:
-        return [(ch, 0.0) for ch in chars]
-
-    padding = STATUS_SHIMMER_PADDING
-    char_count = len(chars)
-    period = char_count + padding * 2
-
-    # Use same period as breathing spinner for visual consistency
-    sweep_seconds = max(SPINNER_BREATH_PERIOD_SECONDS, 0.1)
-
-    elapsed = elapsed_since_process_start()
-    # Complete one full sweep in sweep_seconds, regardless of text length
-    pos_f = (elapsed / sweep_seconds % 1.0) * period
-    pos = int(pos_f)
-    band_half_width = STATUS_SHIMMER_BAND_HALF_WIDTH
-
-    profile: list[tuple[str, float]] = []
-    for index, ch in enumerate(chars):
-        i_pos = index + padding
-        dist = abs(i_pos - pos)
-        if dist <= band_half_width:
-            x = math.pi * (dist / band_half_width)
-            intensity = 0.5 * (1.0 + math.cos(x))
-        else:
-            intensity = 0.0
-        profile.append((ch, intensity))
-    return profile
-
-
-def _shimmer_style(console: Console, base_style: Style, intensity: float) -> Style:
-    """Compute shimmer style for a single character.
-
-    When intensity is 0, returns the base style. As intensity increases, the
-    foreground color is blended towards the terminal background color, similar
-    to codex-rs shimmer's use of default_fg/default_bg and blend().
-    """
-
-    if intensity <= 0.0:
-        return base_style
-
-    alpha = max(0.0, min(1.0, intensity * STATUS_SHIMMER_ALPHA_SCALE))
-
-    base_color = base_style.color or Color.default()
-    base_triplet = base_color.get_truecolor()
-    bg_triplet = Color.default().get_truecolor(foreground=False)
-
-    base_r, base_g, base_b = base_triplet
-    bg_r, bg_g, bg_b = bg_triplet
-    r = int(bg_r * alpha + base_r * (1.0 - alpha))
-    g = int(bg_g * alpha + base_g * (1.0 - alpha))
-    b = int(bg_b * alpha + base_b * (1.0 - alpha))
-
-    shimmer_color = Color.from_rgb(r, g, b)
-    return base_style + Style(color=shimmer_color)
-
-
 def truncate_right(text: Text, max_cells: int, *, console: Console, ellipsis: str = "…") -> Text:
     """Right-truncate Text to fit within max_cells."""
-
+    del console
     max_cells = max(0, int(max_cells))
     if max_cells == 0:
         return Text("")
@@ -179,110 +87,6 @@ def truncate_right(text: Text, max_cells: int, *, console: Console, ellipsis: st
         if plain.endswith("…"):
             truncated = Text.assemble(truncated[:-1], Text(ellipsis, style=truncated.style or text.style))
     return truncated
-
-
-def truncate_status(text: Text, max_cells: int, *, console: Console, ellipsis: str = "…") -> Text:
-    """Smart truncate Text to fit within max_cells.
-
-    If the text contains ' | ', it right-truncates the part before ' | '
-    while keeping the part after ' | ' intact.
-    Otherwise, it falls back to right-truncating the entire text.
-    """
-    max_cells = max(0, int(max_cells))
-    if max_cells == 0:
-        return Text("")
-
-    if cell_len(text.plain) <= max_cells:
-        return text
-
-    idx = text.plain.rfind(" | ")
-    if idx != -1:
-        left_part = text[:idx]
-        right_part = text[idx:]
-
-        right_cells = cell_len(right_part.plain)
-
-        if right_cells + cell_len(ellipsis) <= max_cells:
-            left_budget = max_cells - right_cells
-            ellipsis_cells = cell_len(ellipsis)
-
-            if left_budget <= ellipsis_cells:
-                clipped_left = Text(ellipsis, style=left_part.style or text.style)
-                clipped_left.truncate(left_budget, overflow="crop", pad=False)
-                return Text.assemble(clipped_left, right_part)
-
-            prefix_budget = left_budget - ellipsis_cells
-            prefix_cells = 0
-            end_index = 0
-            plain_left = left_part.plain
-            for i in range(len(plain_left)):
-                ch_cells = cell_len(plain_left[i])
-                if prefix_cells + ch_cells > prefix_budget:
-                    break
-                prefix_cells += ch_cells
-                end_index = i + 1
-
-            prefix = left_part[:end_index]
-            try:
-                ellipsis_style = prefix.get_style_at_offset(console, max(0, end_index - 1))
-            except Exception:
-                ellipsis_style = prefix.style or text.style
-
-            return Text.assemble(prefix, Text(ellipsis, style=ellipsis_style), right_part)
-
-    return truncate_right(text, max_cells, console=console, ellipsis=ellipsis)
-
-
-class StackedStatusText:
-    """Renderable [status..., metadata] with shimmer on status lines."""
-
-    def __init__(
-        self,
-        metadata_text: RenderableType | None = None,
-        status_lines: tuple[RenderableType, ...] = (),
-        show_hint: bool = True,
-        shimmer: bool = True,
-    ) -> None:
-        self._metadata_line = StatusMetadataLine(metadata_text, hint_style=ThemeKey.STATUS_HINT)
-        self._status_lines = status_lines
-        self._show_hint = show_hint
-        self._shimmer = shimmer
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        max_width = max(1, getattr(options, "max_width", options.size.width))
-        line_options = options.update(no_wrap=True, overflow="ellipsis", height=1)
-
-        rendered_status_lines: list[Text] = []
-        for status_line in self._status_lines:
-            line = _render_single_line_text(
-                status_line,
-                console=console,
-                options=line_options.update(max_width=max_width),
-            )
-            if self._shimmer:
-                line = _render_single_line_text(
-                    _StatusShimmerLine(main=line),
-                    console=console,
-                    options=line_options.update(max_width=max_width),
-                )
-            if line.plain:
-                rendered_status_lines.append(line)
-
-        metadata_line = self._metadata_line.render(
-            console=console,
-            line_options=line_options,
-            max_width=max_width,
-            show_hint=self._show_hint,
-        )
-
-        lines: list[Text] = []
-        lines.extend(rendered_status_lines)
-        lines.append(metadata_line)
-
-        if len(lines) == 1:
-            yield lines[0]
-        else:
-            yield Group(*lines)
 
 
 def _render_single_line_text(renderable: RenderableType, *, console: Console, options: ConsoleOptions) -> Text:
@@ -311,66 +115,61 @@ def _render_right_text(
     return _render_single_line_text(renderable, console=console, options=options)
 
 
-class StatusMetadataLine:
-    """Build the bottom metadata line, including narrow/hint fallback policy."""
+def _render_metadata_line(
+    metadata_text: RenderableType | None,
+    *,
+    console: Console,
+    line_options: ConsoleOptions,
+    max_width: int,
+) -> Text:
+    if metadata_text is None:
+        return Text("")
 
-    def __init__(self, metadata_text: RenderableType | None, *, hint_style: ThemeKey) -> None:
+    full = _render_right_text(metadata_text, console=console, options=line_options, narrow=False)
+    if cell_len(full.plain) <= max_width:
+        return full
+
+    narrow = _render_right_text(metadata_text, console=console, options=line_options, narrow=True)
+    if cell_len(narrow.plain) <= max_width:
+        return narrow
+    return truncate_right(narrow, max(1, max_width), console=console)
+
+
+class StackedStatusText:
+    """Renderable [status..., metadata] fitted to the terminal width."""
+
+    def __init__(
+        self,
+        metadata_text: RenderableType | None = None,
+        status_lines: tuple[RenderableType, ...] = (),
+    ) -> None:
         self._metadata_text = metadata_text
-        self._hint_style = hint_style
-
-    def render(self, *, console: Console, line_options: ConsoleOptions, max_width: int, show_hint: bool = True) -> Text:
-        hint_text = Text(current_hint_text().strip(), style=console.get_style(str(self._hint_style)))
-        if self._metadata_text is None:
-            return truncate_right(hint_text, max(1, max_width), console=console) if show_hint else Text("")
-
-        full_metadata_text = _render_right_text(
-            self._metadata_text, console=console, options=line_options, narrow=False
-        )
-        if cell_len(full_metadata_text.plain) == 0:
-            if not show_hint:
-                return Text("")
-            return truncate_right(hint_text, max(1, max_width), console=console)
-
-        if not show_hint:
-            if cell_len(full_metadata_text.plain) <= max_width:
-                return full_metadata_text
-            narrow_metadata_text = _render_right_text(
-                self._metadata_text, console=console, options=line_options, narrow=True
-            )
-            if cell_len(narrow_metadata_text.plain) <= max_width:
-                return narrow_metadata_text
-            return truncate_right(narrow_metadata_text, max(1, max_width), console=console)
-
-        separator = Text(" · ", style=ThemeKey.STATUS_HINT)
-        full_with_hint = Text.assemble(full_metadata_text, separator, hint_text)
-        if cell_len(full_with_hint.plain) <= max_width:
-            return full_with_hint
-        if cell_len(full_metadata_text.plain) <= max_width:
-            return full_metadata_text
-
-        narrow_metadata_text = _render_right_text(
-            self._metadata_text, console=console, options=line_options, narrow=True
-        )
-        if 0 < cell_len(narrow_metadata_text.plain) < cell_len(full_metadata_text.plain):
-            narrow_with_hint = Text.assemble(narrow_metadata_text, separator, hint_text)
-            if cell_len(narrow_with_hint.plain) <= max_width:
-                return narrow_with_hint
-        if cell_len(narrow_metadata_text.plain) <= max_width:
-            return narrow_metadata_text
-        return truncate_right(narrow_metadata_text, max(1, max_width), console=console)
-
-
-class _StatusShimmerLine:
-    def __init__(self, *, main: Text) -> None:
-        self._main = main
+        self._status_lines = status_lines
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        max_width = getattr(options, "max_width", options.size.width)
+        max_width = max(1, getattr(options, "max_width", options.size.width))
+        line_options = options.update(no_wrap=True, overflow="ellipsis", height=1)
 
-        main_text = Text()
-        for index, (ch, intensity) in enumerate(_shimmer_profile(self._main.plain)):
-            base_style = self._main.get_style_at_offset(console, index)
-            style = _shimmer_style(console, base_style, intensity)
-            main_text.append(ch, style=style)
+        lines: list[Text] = []
+        for status_line in self._status_lines:
+            line = _render_single_line_text(
+                status_line,
+                console=console,
+                options=line_options.update(max_width=max_width),
+            )
+            if line.plain:
+                lines.append(line)
 
-        yield truncate_status(main_text, max(1, max_width), console=console)
+        lines.append(
+            _render_metadata_line(
+                self._metadata_text,
+                console=console,
+                line_options=line_options,
+                max_width=max_width,
+            )
+        )
+
+        if len(lines) == 1:
+            yield lines[0]
+        else:
+            yield Group(*lines)

@@ -5,9 +5,8 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel
 
-from klaude_code.llm import LLMClientABC
 from klaude_code.protocol import events as protocol_events
-from klaude_code.protocol import llm_param, message, op
+from klaude_code.protocol import message, op
 from klaude_code.session.session import Session
 
 from .types import CommandName
@@ -16,26 +15,10 @@ if TYPE_CHECKING:
     from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem
 
 
-class AgentProfile(Protocol):
-    """Protocol for the agent's active model profile."""
-
-    @property
-    def llm_client(self) -> LLMClientABC: ...
-
-    @property
-    def system_prompt(self) -> str | None: ...
-
-    @property
-    def tools(self) -> list[llm_param.ToolSchema]: ...
-
-
 class Agent(Protocol):
     """Protocol for Agent objects passed to commands."""
 
     session: Session
-
-    @property
-    def profile(self) -> AgentProfile | None: ...
 
 
 class InlineSelector(Protocol):
@@ -56,19 +39,7 @@ class CommandResult(BaseModel):
     """Result of a command execution."""
 
     events: (
-        list[
-            protocol_events.NoticeEvent
-            | protocol_events.ErrorEvent
-            | protocol_events.WelcomeEvent
-            | protocol_events.ReplayHistoryEvent
-            | protocol_events.SessionStatsEvent
-            | protocol_events.ContextUsageEvent
-            | protocol_events.ThinkingChangedEvent
-            | protocol_events.SubAgentModelChangedEvent
-            | protocol_events.CompactModelChangedEvent
-            | protocol_events.RefreshDisplayEvent
-        ]
-        | None
+        list[protocol_events.NoticeEvent | protocol_events.ErrorEvent | protocol_events.RefreshDisplayEvent] | None
     ) = None  # List of UI events to display immediately
     operations: list[op.Operation] | None = None
     open_task_panel: bool = False

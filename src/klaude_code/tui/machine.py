@@ -66,6 +66,7 @@ from klaude_code.tui.commands import (
     RenderSessionStats,
     RenderSideQuestion,
     RenderSubAgentBatchSummary,
+    RenderSubAgentResponse,
     RenderSubAgentThinking,
     RenderTaskControlResult,
     RenderTaskFinish,
@@ -105,9 +106,13 @@ from klaude_code.tui.components.common import (
 )
 from klaude_code.tui.components.rich import status as r_status
 from klaude_code.tui.components.rich.theme import ThemeKey
-from klaude_code.tui.components.tools import get_agent_active_form, get_tool_active_form, is_sub_agent_tool
-from klaude_code.tui.components.tools._manage_shell import extract_shell_task_ui_extra
-from klaude_code.tui.components.tools._presentation import parse_tool_arguments
+from klaude_code.tui.components.tools import (
+    extract_shell_task_ui_extra,
+    get_agent_active_form,
+    get_tool_active_form,
+    is_sub_agent_tool,
+    parse_tool_arguments,
+)
 from klaude_code.tui.layout import STATUS_TASK_FOOTER_MARK
 from klaude_code.tui.status_runtime import current_elapsed_text
 from klaude_code.tui.transcript_detail import Detail, TranscriptDetail, is_visible
@@ -132,12 +137,6 @@ FAST_TOOLS: frozenset[str] = frozenset(
 TIME_MARKER_INTERVAL_S = 300.0
 
 
-@dataclass(frozen=True, slots=True)
-class RenderSubAgentResponse(RenderCommand):
-    session_id: str
-    content: str
-
-
 # Commands that mark the start of a visible transcript block. Stream chunks
 # (Append*/End*) and status-only commands are excluded so a marker never
 # interrupts an open Markdown stream or the prompt-owned status UI.
@@ -151,6 +150,7 @@ _TIME_MARKER_TRIGGER_COMMANDS: tuple[type[RenderCommand], ...] = (
     RenderBashCommandStart,
     RenderToolCall,
     StartThinkingStream,
+    RenderSubAgentResponse,
     RenderSubAgentThinking,
     RenderSubAgentResponse,
     StartAssistantStream,
@@ -720,7 +720,7 @@ class _StatusMetadataText(r_status.ResponsiveDynamicText):
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         # The stopped spinner renders metadata directly for the prompt footer.
         # Use the same narrow form as the running status stack.
-        yield r_status.StackedStatusText(metadata_text=self, show_hint=False, shimmer=False)
+        yield r_status.StackedStatusText(metadata_text=self)
 
 
 @dataclass(frozen=True, slots=True)

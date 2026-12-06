@@ -24,7 +24,6 @@ from klaude_code.session.codec import decode_jsonl_line
 ASCII_HORIZONAL = Box(" -- \n    \n -- \n    \n -- \n -- \n    \n -- \n")
 COST_CACHE_VERSION = 3
 COST_CACHE_PATH = Path.home() / ".klaude" / "cache" / "cost_cache.json"
-SPLIT_SUB_PROVIDER = False
 
 
 @dataclass
@@ -70,21 +69,11 @@ ModelKey = tuple[str, str]  # (model_name, provider)
 
 
 @dataclass
-class SubProviderGroup:
-    """Group of models under a sub-provider."""
+class ProviderGroup:
+    """Group of models under a top-level provider."""
 
     name: str
     models: list[ModelUsageStats]
-    total: ModelUsageStats
-
-
-@dataclass
-class ProviderGroup:
-    """Group of models/sub-providers under a top-level provider."""
-
-    name: str
-    sub_providers: dict[str, SubProviderGroup]  # empty if no sub-providers
-    models: list[ModelUsageStats]  # direct models (when no sub-provider)
     total: ModelUsageStats
 
 
@@ -92,35 +81,21 @@ def _sort_by_cost(stats: ModelUsageStats) -> tuple[float, float]:
     return (-stats.cost_usd, -stats.cost_cny)
 
 
-def group_models_by_provider(
-    models: dict[ModelKey, ModelUsageStats],
-    *,
-    split_sub_provider: bool = SPLIT_SUB_PROVIDER,
-) -> dict[str, ProviderGroup]:
-    """Group models by provider hierarchy.
-
-    Group by the part before the first slash, with separate subgroups if requested.
-
-    Returns dict of ProviderGroup sorted by cost desc.
-    """
+def group_models_by_provider(models: dict[ModelKey, ModelUsageStats]) -> dict[str, ProviderGroup]:
+    """Group models by top-level provider, sorted by cost descending."""
     provider_groups: dict[str, ProviderGroup] = {}
 
     for stats in models.values():
-        top_provider, _, upstream = (stats.provider or "(unknown)").partition("/")
-        sub_provider = upstream if split_sub_provider else ""
+        top_provider = (stats.provider or "(unknown)").partition("/")[0]
 
-        # Initialize top-level provider group
         if top_provider not in provider_groups:
             provider_groups[top_provider] = ProviderGroup(
                 name=top_provider,
-                sub_providers={},
                 models=[],
                 total=ModelUsageStats(model_name=top_provider),
             )
 
         group = provider_groups[top_provider]
-
-        # Accumulate to top-level total
         group.total.input_tokens += stats.input_tokens
         group.total.output_tokens += stats.output_tokens
         group.total.cached_tokens += stats.cached_tokens
@@ -128,47 +103,21 @@ def group_models_by_provider(
         group.total.cost_usd += stats.cost_usd
         group.total.cost_cny += stats.cost_cny
 
-        if sub_provider:
-            # Has sub-provider, add to sub-provider group
-            if sub_provider not in group.sub_providers:
-                group.sub_providers[sub_provider] = SubProviderGroup(
-                    name=sub_provider,
-                    models=[],
-                    total=ModelUsageStats(model_name=sub_provider),
-                )
-            sub_group = group.sub_providers[sub_provider]
-            sub_group.models.append(stats)
-            sub_group.total.input_tokens += stats.input_tokens
-            sub_group.total.output_tokens += stats.output_tokens
-            sub_group.total.cached_tokens += stats.cached_tokens
-            sub_group.total.cache_write_tokens += stats.cache_write_tokens
-            sub_group.total.cost_usd += stats.cost_usd
-            sub_group.total.cost_cny += stats.cost_cny
+        existing = next((m for m in group.models if m.model_name == stats.model_name), None)
+        if existing:
+            existing.input_tokens += stats.input_tokens
+            existing.output_tokens += stats.output_tokens
+            existing.cached_tokens += stats.cached_tokens
+            existing.cache_write_tokens += stats.cache_write_tokens
+            existing.cost_usd += stats.cost_usd
+            existing.cost_cny += stats.cost_cny
         else:
-            # No sub-provider, merge by model_name
-            existing = next((m for m in group.models if m.model_name == stats.model_name), None)
-            if existing:
-                existing.input_tokens += stats.input_tokens
-                existing.output_tokens += stats.output_tokens
-                existing.cached_tokens += stats.cached_tokens
-                existing.cache_write_tokens += stats.cache_write_tokens
-                existing.cost_usd += stats.cost_usd
-                existing.cost_cny += stats.cost_cny
-            else:
-                group.models.append(stats)
+            group.models.append(stats)
 
-    # Sort everything by cost
     for group in provider_groups.values():
         group.models.sort(key=_sort_by_cost)
-        for sub_group in group.sub_providers.values():
-            sub_group.models.sort(key=_sort_by_cost)
-        # Sort sub-providers by cost
-        group.sub_providers = dict(sorted(group.sub_providers.items(), key=lambda x: _sort_by_cost(x[1].total)))
 
-    # Sort top-level providers by cost
-    sorted_groups = dict(sorted(provider_groups.items(), key=lambda x: _sort_by_cost(x[1].total)))
-
-    return sorted_groups
+    return dict(sorted(provider_groups.items(), key=lambda x: _sort_by_cost(x[1].total)))
 
 
 @dataclass
@@ -502,33 +451,11 @@ def render_cost_table(daily_stats: dict[str, DailyStats]) -> Table:
         provider_groups = group_models_by_provider(models)
 
         for group in provider_groups.values():
-            # Top-level provider
             add_stats_row(group.total)
-
-            if group.sub_providers:
-                # Has sub-providers: render three-level tree
-                sub_list = list(group.sub_providers.values())
-                for sub_idx, sub_group in enumerate(sub_list):
-                    is_last_sub = sub_idx == len(sub_list) - 1
-                    sub_prefix = " ╰─ " if is_last_sub else " ├─ "
-
-                    # Sub-provider row
-                    add_stats_row(sub_group.total, prefix=sub_prefix)
-
-                    # Models under sub-provider
-                    for model_idx, stats in enumerate(sub_group.models):
-                        is_last_model = model_idx == len(sub_group.models) - 1
-                        if is_last_sub:
-                            model_prefix = "     ╰─ " if is_last_model else "     ├─ "
-                        else:
-                            model_prefix = " │   ╰─ " if is_last_model else " │   ├─ "
-                        add_stats_row(stats, prefix=model_prefix, row_style="dim", is_model=True)
-            else:
-                # No sub-providers: render two-level tree (direct models)
-                for model_idx, stats in enumerate(group.models):
-                    is_last_model = model_idx == len(group.models) - 1
-                    model_prefix = " ╰─ " if is_last_model else " ├─ "
-                    add_stats_row(stats, prefix=model_prefix, row_style="dim", is_model=True)
+            for model_idx, stats in enumerate(group.models):
+                is_last_model = model_idx == len(group.models) - 1
+                model_prefix = " ╰─ " if is_last_model else " ├─ "
+                add_stats_row(stats, prefix=model_prefix, row_style="dim", is_model=True)
 
         if show_subtotal:
             subtotal = ModelUsageStats(model_name="(subtotal)")

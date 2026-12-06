@@ -39,6 +39,7 @@ from klaude_code.config import load_config
 from klaude_code.const import STATUS_HINT_TEXT, project_key_from_path
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.model_catalog import ModelCatalog
+from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.command.registry import has_standalone_command, is_exit_input, requires_client_dispatch
 from klaude_code.tui.command.types import CommandInfo
 from klaude_code.tui.commands import PromptStatusLine
@@ -80,7 +81,6 @@ from klaude_code.tui.input.paste import (
     expand_paste_markers,
     expand_paste_markers_for_history,
 )
-from klaude_code.tui.input.program_status import ProgramStatusParser
 from klaude_code.tui.input.prompt_status_bar import PromptBottomBar, _truncate_line
 from klaude_code.tui.input.pt_theme import (
     CLASS_LINES,
@@ -95,7 +95,7 @@ from klaude_code.tui.input.shortcut_overlay import ShortcutHelpOverlay
 from klaude_code.tui.layout import L0_CONTENT_INDENT, L0_CONTENT_PAD
 from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.model_selector import ModelSelectionResult, ModelSelectOverlay
-from klaude_code.tui.terminal.program_status import ProgramStatusReporter
+from klaude_code.tui.terminal.program_status import ProgramStatusParser, ProgramStatusReporter
 from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay
 from klaude_code.tui.transcript_detail import TranscriptDetail
 from klaude_code.tui.workspace import active_work_dir
@@ -306,17 +306,12 @@ class PromptToolkitInput:
         self,
         prompt: str = USER_MESSAGE_MARK,
         pre_prompt: Callable[[], None] | None = None,
-        post_prompt: Callable[[], None] | None = None,
         on_prompt_start: Callable[[], None] | None = None,
         on_prompt_end: Callable[[], None] | None = None,
         on_user_activity: Callable[[], None] | None = None,
         on_change_model: Callable[[ModelSelectionResult], Awaitable[None]] | None = None,
         on_cycle_effort: Callable[[], Awaitable[None]] | None = None,
-        get_current_model_config_name: Callable[[], str | None] | None = None,
-        get_active_model_name: Callable[[], str | None] | None = None,
-        get_current_model_provider_name: Callable[[], str | None] | None = None,
-        get_current_model_effort: Callable[[], str | None] | None = None,
-        get_current_model_speed: Callable[[], str | None] | None = None,
+        get_session_info: Callable[[], SessionInfoSnapshot] | None = None,
         command_info_provider: Callable[[], list[CommandInfo]] | None = None,
         dequeue_pending_messages: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
         request_interrupt: Callable[[], None] | None = None,
@@ -329,14 +324,11 @@ class PromptToolkitInput:
         program_status: ProgramStatusReporter | None = None,
         exit_as_input: bool = False,
         draft_store: SessionDraftStore | None = None,
-        get_model_label: Callable[[], str | None] | None = None,
-        get_provider_label: Callable[[], str | None] | None = None,
         transcript_detail: TranscriptDetail | None = None,
     ):
         self._exit_as_input = exit_as_input
         self._prompt_text = prompt
         self._pre_prompt = pre_prompt
-        self._post_prompt = post_prompt
         self._on_prompt_start = on_prompt_start
         self._on_prompt_end = on_prompt_end
         self._on_user_activity = on_user_activity
@@ -344,13 +336,7 @@ class PromptToolkitInput:
         self._on_cycle_effort = on_cycle_effort
         self._get_model_catalog = get_model_catalog
         self._model_catalog_task: asyncio.Task[None] | None = None
-        self._get_current_model_config_name = get_current_model_config_name
-        self._get_active_model_name = get_active_model_name
-        self._get_current_model_provider_name = get_current_model_provider_name
-        self._get_current_model_effort = get_current_model_effort
-        self._get_current_model_speed = get_current_model_speed
-        self._get_model_label = get_model_label
-        self._get_provider_label = get_provider_label
+        self._get_session_info = get_session_info
         self._command_info_provider = command_info_provider
         self._dequeue_pending_messages = dequeue_pending_messages
         self._request_interrupt = request_interrupt
@@ -902,32 +888,17 @@ class PromptToolkitInput:
         dir_name = repo_display or cwd_name
         # The prompt bar names the model that actually runs: the session's
         # stored selector can be one that fell back to the main model.
-        current_model: str | None = None
-        if self._get_active_model_name is not None:
-            with contextlib.suppress(Exception):
-                current_model = self._get_active_model_name()
-        if not current_model and self._get_current_model_config_name is not None:
-            with contextlib.suppress(Exception):
-                current_model = self._get_current_model_config_name()
+        info = self._read_session_info()
+        current_model = (info.active_model_name or info.model_config_name) if info is not None else None
         if not current_model:
             with contextlib.suppress(Exception):
                 config = load_config()
                 main_candidates = config.iter_model_config_candidates(config.main_model)
                 current_model = main_candidates[0].selector if main_candidates else None
         model_name = current_model.split("@", 1)[0] if current_model else None
-        provider_name: str | None = None
-        if self._get_current_model_provider_name is not None:
-            with contextlib.suppress(Exception):
-                provider_name = self._get_current_model_provider_name()
-        effort: str | None = None
-        if self._get_current_model_effort is not None:
-            with contextlib.suppress(Exception):
-                effort = self._get_current_model_effort()
-        speed: str | None = None
-        get_speed = getattr(self, "_get_current_model_speed", None)
-        if get_speed is not None:
-            with contextlib.suppress(Exception):
-                speed = get_speed()
+        provider_name = info.provider_name if info is not None else None
+        effort = info.effort if info is not None else None
+        speed = info.speed if info is not None else None
 
         repo_name = repo_display.rsplit("/", 1)[-1] if repo_display else cwd_name
         workspace = f" [{cwd_name}]" if repo_name != cwd_name else ""
@@ -963,13 +934,9 @@ class PromptToolkitInput:
                     s_text.truncate(cols, overflow="ellipsis")
                     return [("", prefix), (CLASS_META, s_text.plain)]
             return base
-        model_label: str | None = None
-        if model_name and self._get_model_label is not None:
-            with contextlib.suppress(Exception):
-                model_label = self._get_model_label()
-        if model_name and self._get_provider_label is not None:
-            with contextlib.suppress(Exception):
-                provider_name = self._get_provider_label() or provider_name
+        model_label = info.model_label if model_name and info is not None else None
+        if model_name and info is not None and info.provider_label:
+            provider_name = info.provider_label
         shown_model = model_label or model_name or ""
         model_style = "class:accent.blue"
         effort_info: StyleAndTextTuples = []
@@ -2014,6 +1981,13 @@ class PromptToolkitInput:
 
         self._session.app.create_background_task(_run())
 
+    def _read_session_info(self) -> SessionInfoSnapshot | None:
+        if self._get_session_info is None:
+            return None
+        with contextlib.suppress(Exception):
+            return self._get_session_info()
+        return None
+
     async def _load_model_picker(self) -> None:
         try:
             if self._get_model_catalog is None:
@@ -2023,27 +1997,14 @@ class PromptToolkitInput:
                 return
             if not catalog.models or self._model_picker is None:
                 return
-            initial_effort: str | None = None
-            if self._get_current_model_effort is not None:
-                with contextlib.suppress(Exception):
-                    initial_effort = self._get_current_model_effort()
-            initial_speed: str | None = None
-            get_speed = getattr(self, "_get_current_model_speed", None)
-            if get_speed is not None:
-                with contextlib.suppress(Exception):
-                    initial_speed = get_speed()
+            info = self._read_session_info()
+            initial_effort = info.effort if info is not None else None
+            initial_speed = info.speed if info is not None else None
 
             active_selector: str | None = None
-            if self._get_active_model_name is not None and self._get_current_model_provider_name is not None:
-                with contextlib.suppress(Exception):
-                    active_name = self._get_active_model_name()
-                    active_provider = self._get_current_model_provider_name()
-                    if active_name and active_provider:
-                        active_selector = f"{active_name}@{active_provider}"
-            initial_raw: str | None = None
-            if active_selector is None and self._get_current_model_config_name is not None:
-                with contextlib.suppress(Exception):
-                    initial_raw = self._get_current_model_config_name()
+            if info is not None and info.active_model_name and info.provider_name:
+                active_selector = f"{info.active_model_name}@{info.provider_name}"
+            initial_raw = info.model_config_name if active_selector is None and info is not None else None
             initial_selector = active_selector or initial_raw
             available_by_selector = {m.selector: m for m in catalog.models}
             if initial_raw and initial_raw not in available_by_selector:
@@ -2173,9 +2134,6 @@ class PromptToolkitInput:
                     payload = submitted.payload
                 else:
                     payload = submitted
-                if self._post_prompt is not None:
-                    with contextlib.suppress(Exception):
-                        self._post_prompt()
 
                 line = expand_paste_markers(payload.text)
                 line = convert_dropped_text(line, cwd=active_work_dir())

@@ -18,8 +18,7 @@ from klaude_code.tui.components.rich.clip import MaxLines
 from klaude_code.tui.components.rich.markdown import NoInsetMarkdown
 from klaude_code.tui.components.rich.quote import TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
-from klaude_code.tui.components.tools import FileChangeStat
-from klaude_code.tui.components.tools._presentation import display_path
+from klaude_code.tui.components.tools import FileChangeStat, display_path
 
 _MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 _MARKDOWN_PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*)")

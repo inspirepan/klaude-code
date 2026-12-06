@@ -53,6 +53,7 @@ from klaude_code.tui.input.flicker_safe_stdout import settle_flicker_safe_stdout
 from klaude_code.tui.input.key_bindings import has_explicit_queued_message_separator, split_queued_message_edit_text
 from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
 from klaude_code.tui.input.pt_theme import CLASS_TOOL_RESULT, configure_pt_theme
+from klaude_code.tui.terminal.ask_user_question import select_questions
 from klaude_code.tui.terminal.color import is_light_terminal_background
 from klaude_code.tui.terminal.control import install_sigint_interrupt
 from klaude_code.tui.terminal.modal import collect_modal
@@ -60,11 +61,9 @@ from klaude_code.tui.terminal.model_selector import ModelSelectionResult, select
 from klaude_code.tui.terminal.program_resume import ProgramResumeReporter, ResumeToken
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
 from klaude_code.tui.terminal.selector import (
-    DEFAULT_PICKER_STYLE,
     QuestionPrompt,
     SelectItem,
     select_one,
-    select_questions,
 )
 from klaude_code.tui.terminal.title import update_terminal_title
 from klaude_code.tui.workspace import set_active_work_dir
@@ -76,22 +75,15 @@ async def _consume_transcript_envelope(
     show_toast: Callable[[str], None] | None = None,
 ) -> None:
     toggle_diffs = isinstance(envelope.event, events.ToggleDiffDetailEvent)
-    if toggle_diffs and not display.compact_transcript:
-        # Full detail always expands diffs. Keep the preference in the same
-        # display queue so the next compact render sees it.
-        async def toggle_diff_preference() -> None:
-            display._machine.toggle_diff_preference()
-            if show_toast is not None:
-                state = "expanded" if display.diffs_expanded else "folded"
-                show_toast(f"Compact diffs preference: {state}")
-
-        display._queue_display_change(toggle_diff_preference)
-        return
+    was_compact = display.compact_transcript
     await display.consume_envelope(envelope)
     if show_toast is not None:
         if toggle_diffs:
             state = "expanded" if display.diffs_expanded else "folded"
-            show_toast(f"Diffs & summaries {state}")
+            if was_compact:
+                show_toast(f"Diffs & summaries {state}")
+            else:
+                show_toast(f"Compact diffs preference: {state}")
         elif isinstance(envelope.event, events.ToggleTranscriptDetailEvent):
             show_toast("Compact view" if display.compact_transcript else "Expanded view")
 
@@ -340,7 +332,6 @@ async def _run_local_ui(
             model_efforts=payload.model_efforts,
             leading_items=leading_items or None,
             allow_save_default=payload.allow_save_default,
-            style=DEFAULT_PICKER_STYLE(),
             closed=closed,
         )
 
@@ -353,7 +344,6 @@ async def _run_local_ui(
             pointer="→",
             use_search_filter=True,
             initial_search_text=payload.initial_search_text,
-            style=DEFAULT_PICKER_STYLE(),
             closed=closed,
         )
         return selected if isinstance(selected, str) else None
@@ -436,7 +426,6 @@ async def _run_local_ui(
                 lambda: select_questions(
                     questions=prompts,
                     pointer="→",
-                    style=DEFAULT_PICKER_STYLE(),
                     closed=closed,
                 ),
                 closed,
@@ -716,13 +705,13 @@ async def _run_local_ui(
 
     def _on_prompt_start() -> None:
         prompt_started.set()
-        tui_display.set_progress_ui_suspended(True)
+        tui_display.set_prompt_status_active(True)
         away_summary_coordinator.notify_prompt_started()
 
     def _on_prompt_end() -> None:
         away_summary_coordinator.notify_prompt_ended()
         if not _agent_busy():
-            tui_display.set_progress_ui_suspended(False)
+            tui_display.set_prompt_status_active(False)
 
     def _pre_prompt() -> None:
         if not _agent_busy():
@@ -749,13 +738,7 @@ async def _run_local_ui(
         on_prompt_end=_on_prompt_end,
         on_user_activity=away_summary_coordinator.notify_user_activity,
         refresh_status=tui_display.refresh_prompt_status,
-        get_current_model_config_name=lambda: client.session_info().model_config_name,
-        get_active_model_name=lambda: client.session_info().active_model_name,
-        get_current_model_provider_name=lambda: client.session_info().provider_name,
-        get_current_model_effort=lambda: client.session_info().effort,
-        get_current_model_speed=lambda: client.session_info().speed,
-        get_model_label=lambda: client.session_info().model_label,
-        get_provider_label=lambda: client.session_info().provider_label,
+        get_session_info=client.session_info,
         on_change_model=_change_model_from_prompt,
         on_cycle_effort=_cycle_effort_from_prompt,
         get_model_catalog=_get_model_catalog,
@@ -763,7 +746,7 @@ async def _run_local_ui(
         request_toggle_transcript=_request_toggle_transcript,
         request_toggle_diffs=_request_toggle_diffs,
         request_refresh_transcript=_request_refresh_transcript,
-        transcript_detail=tui_display._detail,
+        transcript_detail=tui_display.detail,
         on_color_scheme_change=_on_terminal_color_scheme_change if cfg.theme is None else None,
         program_status=program_status,
         exit_as_input=True,
@@ -1182,7 +1165,6 @@ async def _run_local_ui(
                                     ],
                                     use_search_filter=False,
                                     initial_value=False,
-                                    style=DEFAULT_PICKER_STYLE(),
                                     closed=closed,
                                 ),
                                 closed,
@@ -1237,7 +1219,7 @@ async def _run_local_ui(
     finally:
         if program_resume is not None and input_provider.ended_by_tty_eof:
             program_resume.suppress_writes()
-        tui_display.set_progress_ui_suspended(False)
+        tui_display.set_prompt_status_active(False)
         for task in (watcher_task, interaction_task, startup_task):
             if task is not None and not task.done():
                 task.cancel()

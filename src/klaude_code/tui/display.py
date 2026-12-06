@@ -70,6 +70,10 @@ class TUIDisplay:
         self._tape = EventTape()
 
     @property
+    def detail(self) -> TranscriptDetail:
+        return self._detail
+
+    @property
     def transcript_detail(self) -> Detail:
         return self._detail.current
 
@@ -168,6 +172,10 @@ class TUIDisplay:
             await self._render_events_to_scrollback(apply_retractions(self._tape.snapshot()), clear_screen=True)
             return
         if isinstance(event, events.ToggleDiffDetailEvent):
+            if not self.compact_transcript:
+                # Full detail always expands diffs; update preference without repainting.
+                self._machine.toggle_diff_preference()
+                return
             self._detail.toggle_diffs()
             await self._render_events_to_scrollback(apply_retractions(self._tape.snapshot()), clear_screen=True)
             return
@@ -418,14 +426,14 @@ class TUIDisplay:
 
         self._apply_sync_display_change(show)
 
-    def set_progress_ui_suspended(self, suspended: bool) -> None:
-        """Prevent Rich Live progress UI from repainting while prompt-toolkit owns input."""
+    def set_prompt_status_active(self, active: bool) -> None:
+        """Route live status updates into the prompt-toolkit footer while it owns input."""
 
-        def set_suspended() -> None:
+        def set_active() -> None:
             with contextlib.suppress(Exception):
-                self._renderer.set_progress_ui_suspended(suspended)
+                self._renderer.set_prompt_status_active(active)
 
-        self._apply_sync_display_change(set_suspended)
+        self._apply_sync_display_change(set_active)
 
     def refresh_prompt_status(self) -> None:
         """Refresh the prompt-toolkit status snapshot from the current Rich status state."""

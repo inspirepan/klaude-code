@@ -3,10 +3,10 @@ from typing import cast
 
 import pytest
 
-import klaude_code.tui.command.grill_me_cmd as grill_me_module
+import klaude_code.tui.command.builtin_cmds as grill_me_module
 from klaude_code.protocol import message, op
+from klaude_code.tui.command.builtin_cmds import GrillMeCommand
 from klaude_code.tui.command.command_abc import Agent
-from klaude_code.tui.command.grill_me_cmd import GrillMeCommand
 from klaude_code.tui.command.types import CommandName
 
 

@@ -28,6 +28,7 @@ from klaude_code.protocol.models import (
     SubAgentState,
 )
 from klaude_code.tui import workspace
+from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.components.rich.theme import get_theme
 from klaude_code.tui.components.tools._common import render_generic_tool_call
 from klaude_code.tui.components.tools._dispatch import render_tool_result
@@ -57,8 +58,7 @@ def _render_text(renderable: object, *, width: int = 100, tty: bool = False) -> 
 def test_narrow_running_footer_preserves_model_and_running_hint_with_mode_and_toast(width: int) -> None:
     detail = TranscriptDetail(Detail.COMPACT)
     prompt = PromptToolkitInput(
-        get_active_model_name=lambda: "gpt-6.2-sol",
-        get_current_model_provider_name=lambda: "chatgpt",
+        get_session_info=lambda: SessionInfoSnapshot(active_model_name="gpt-6.2-sol", provider_name="chatgpt"),
         transcript_detail=detail,
     )
     prompt.set_agent_running(True)

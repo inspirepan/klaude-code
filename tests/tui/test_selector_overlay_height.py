@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
-from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, _overlay_list_cap
+from klaude_code.tui.terminal.selector import SelectItem, SelectOverlay, overlay_list_cap
 
 
 def _build_overlay(
@@ -58,8 +58,8 @@ def test_overlay_list_subtracts_host_reserved_rows() -> None:
     assert _list_height(overlay, rows=20) == 6
 
 
-def test_overlay_list_cap_ignores_unknown_terminal_size() -> None:
-    assert _overlay_list_cap(configured_height=20, terminal_rows=0, overhead_rows=7) == 20
-    assert _overlay_list_cap(configured_height=20, terminal_rows=30, overhead_rows=7) == 20
-    assert _overlay_list_cap(configured_height=20, terminal_rows=12, overhead_rows=7) == 5
-    assert _overlay_list_cap(configured_height=20, terminal_rows=5, overhead_rows=7) == 1
+def testoverlay_list_cap_ignores_unknown_terminal_size() -> None:
+    assert overlay_list_cap(configured_height=20, terminal_rows=0, overhead_rows=7) == 20
+    assert overlay_list_cap(configured_height=20, terminal_rows=30, overhead_rows=7) == 20
+    assert overlay_list_cap(configured_height=20, terminal_rows=12, overhead_rows=7) == 5
+    assert overlay_list_cap(configured_height=20, terminal_rows=5, overhead_rows=7) == 1

@@ -13,7 +13,6 @@ class CommandInfo:
 
 
 class CommandName(str, Enum):
-    INIT = "init"
     LOGIN = "login"
     LOGOUT = "logout"
     MODEL = "model"

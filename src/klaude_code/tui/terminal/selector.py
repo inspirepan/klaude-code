@@ -22,28 +22,13 @@ from prompt_toolkit.layout.containers import Container, ScrollOffsets
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
-from prompt_toolkit.styles import Style, merge_styles
+from prompt_toolkit.styles import merge_styles
 from prompt_toolkit.styles.base import BaseStyle
 
-from klaude_code.config import format_model_params
-from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 
 type ItemStyleTransform = Callable[[list[tuple[str, str]], int, int], list[tuple[str, str]]]
-
-
-def _default_picker_style_factory() -> Style:
-    """Backwards-compatible alias kept for call sites.
-
-    Historically this module exported a module-level ``DEFAULT_PICKER_STYLE``
-    constant. Because the theme is resolved at runtime, we expose it as a
-    callable returning the current theme's Style, and keep a convenience
-    module-level alias that callers can still import.
-    """
-
-    return get_base_style()
-
 
 # Rows reserved above the list for picker chrome (top spacer, header, search
 # input) plus a small buffer for caller-printed content (errors, hints). Keeps
@@ -54,10 +39,10 @@ _LIST_MIN_ROWS = 8
 # Large symmetric scroll offsets keep the pointed row vertically centered in
 # the list viewport across the middle of long lists while naturally settling at
 # the top/bottom edges when paired with ``allow_scroll_beyond_bottom=False``.
-_CENTERED_SCROLL_OFFSETS = ScrollOffsets(top=999, bottom=999)
+CENTERED_SCROLL_OFFSETS = ScrollOffsets(top=999, bottom=999)
 
 
-def _trim_trailing_newline(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
+def trim_trailing_newline(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Drop one trailing newline so FormattedTextControl does not add a phantom blank row."""
     for idx in range(len(tokens) - 1, -1, -1):
         style, text = tokens[idx]
@@ -80,14 +65,6 @@ def _list_max_height() -> Dimension:
     return Dimension(max=min(preferred, max(1, rows - 4)))
 
 
-# NOTE: intentionally a *function* object, not a Style instance. Call sites
-# that currently pass it as ``style=DEFAULT_PICKER_STYLE`` must instead call
-# it (``style=DEFAULT_PICKER_STYLE()``). A callable makes the theme-binding
-# explicit: the palette is resolved on each call rather than frozen at
-# module import time.
-DEFAULT_PICKER_STYLE = _default_picker_style_factory
-
-
 @dataclass(frozen=True, slots=True)
 class SelectItem[T]:
     """One selectable item for terminal selection UI."""
@@ -98,8 +75,8 @@ class SelectItem[T]:
     summary: str | None = None
     selectable: bool = True
     markdown: str | None = None
-    model_label: str | None = None
-    provider_label: str | None = None
+    exact_label: str | None = None
+    fallback_labels: tuple[str, ...] = ()
 
     @property
     def is_header(self) -> bool:
@@ -120,137 +97,6 @@ class QuestionPrompt[T]:
     multi_select: bool
     input_placeholder: str = "Type something."
     other_value: T | None = None
-
-
-# ---------------------------------------------------------------------------
-# Model selection items builder
-# ---------------------------------------------------------------------------
-
-
-def _format_picker_meta_parts(
-    model: Any,
-    display_name: str,
-    *,
-    effort_override: str | None = None,
-    speed_override: str | None = None,
-) -> list[tuple[str, str]]:
-    """Format concise picker row metadata: ``<effort>`` + ``<speed>`` (omitting noise).
-
-    Drops verbose protocol fields (``summary``, ``verbosity``, ``adaptive thinking``,
-    ``provider routing``, redundant ``reasoning``/``effort`` prefixes) and never
-    shows ``fast`` unless a speed tier is actually active.
-    """
-    parts: list[tuple[str, str]] = []
-
-    if isinstance(model, ModelCatalogEntry):
-        raw_params = model.params
-        effort = effort_override if effort_override is not None else model.default_effort
-        active_speed = speed_override
-    else:
-        raw_params = format_model_params(model)
-        effort = effort_override if effort_override is not None else getattr(model, "effective_effort", None)
-        active_speed = speed_override if speed_override is not None else getattr(model, "effective_speed", None)
-
-    # Keep reasoning mode visible unless the name already says Pro.
-    pro_label = next((p.removeprefix("reasoning ") for p in raw_params if p.startswith("reasoning pro")), None)
-    effort_label = pro_label if pro_label and not display_name.casefold().endswith(" pro") else effort
-    if effort_label:
-        parts.append(("class:meta", effort_label))
-
-    if active_speed:
-        parts.append(("class:accent.yellow", active_speed))
-
-    for param in raw_params:
-        if param.startswith("thinking budget ") or param == "no vision":
-            parts.append(("class:meta", param))
-
-    return parts
-
-
-def build_model_select_items(
-    models: list[Any],
-    *,
-    highlighted_selectors: set[str] | None = None,
-    current_selector: str | None = None,
-    effort_for_selector: Callable[[str], str | None] | None = None,
-    speed_for_selector: Callable[[str], str | None] | None = None,
-) -> list[SelectItem[str]]:
-    """Build SelectItem list from local config or model catalog entries.
-
-    Args:
-        models: ModelEntry or ModelCatalogEntry objects.
-        highlighted_selectors: Selectors to visually emphasize (e.g. recommended
-            alternatives when the configured main_model is unavailable). Matching
-            rows get a yellow background plus a star badge but remain in place
-            so users still see the full list.
-
-    Returns:
-        List of SelectItem[str] with model selector as the value.
-    """
-    highlighted = highlighted_selectors or set()
-
-    # Group models by provider in stable insertion order.
-    provider_grouped: dict[str, list[Any]] = {}
-    for m in models:
-        provider = str(getattr(m, "provider", ""))
-        provider_grouped.setdefault(provider, []).append(m)
-
-    items: list[SelectItem[str]] = []
-    for group_name, group_models in provider_grouped.items():
-        provider_label = getattr(group_models[0], "provider_label", None)
-        items.append(
-            SelectItem(
-                title=[("class:meta class:accent.yellow", (provider_label or group_name) + "\n")],
-                value=None,
-                search_text=group_name,
-                selectable=False,
-            )
-        )
-
-        for m in group_models:
-            display_name = m.model_label or m.model_name
-            effort_override = effort_for_selector(m.selector) if effort_for_selector is not None else None
-            speed_override = speed_for_selector(m.selector) if speed_for_selector is not None else None
-            meta_tokens = _format_picker_meta_parts(
-                m,
-                display_name,
-                effort_override=effort_override,
-                speed_override=speed_override,
-            )
-            if m.selector == current_selector:
-                meta_tokens.append(("class:meta", "(current)"))
-
-            title: list[tuple[str, str]] = [("class:msg", display_name)]
-            for meta_token in meta_tokens:
-                title.extend([("class:meta", " · "), meta_token])
-            title.append(("class:meta", "\n"))
-
-            if m.selector in highlighted:
-                # Prefix a star badge and tag every fragment with
-                # ``class:picker.suggested`` so prompt_toolkit paints a yellow
-                # background across the whole row. The badge class is styled
-                # independently (bold yellow fg) so it stands out even when the
-                # row becomes the pointer target.
-                title = [("class:picker.suggested class:picker.suggested.badge", "★ ")] + [
-                    (f"{style} class:picker.suggested", text) for style, text in title
-                ]
-            else:
-                title.insert(0, ("class:msg", "  "))
-
-            model_id_str = m.model_id or "N/A"
-            aliases = " ".join(getattr(m, "model_alias", []))
-            search_text = f"{m.selector} {m.model_name} {aliases} {model_id_str} {group_name}"
-            items.append(
-                SelectItem(
-                    title=title,
-                    value=m.selector,
-                    search_text=search_text,
-                    model_label=m.model_label,
-                    provider_label=provider_label,
-                )
-            )
-
-    return items
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +229,7 @@ def _matches_generic_search(haystack: str, needle: str) -> bool:
     return needle_norm in _normalize_search_key(haystack)
 
 
-def _matches_search_token(search_text: str, token: str) -> bool:
+def matches_search_token(search_text: str, token: str) -> bool:
     haystack = search_text.casefold()
     normalized_token = token.casefold().strip()
     if not normalized_token:
@@ -402,10 +248,10 @@ def _matches_search_token(search_text: str, token: str) -> bool:
     return _matches_generic_search(haystack, normalized_token)
 
 
-def _filter_items[T](
+def filter_items[T](
     items: list[SelectItem[T]],
     filter_text: str,
-    match_token: Callable[[str, str], bool] = _matches_search_token,
+    match_token: Callable[[str, str], bool] = matches_search_token,
 ) -> tuple[list[int], bool]:
     """Return visible item indices and whether any matched the filter."""
     if not items:
@@ -419,14 +265,14 @@ def _filter_items[T](
 
     label_query = filter_text.casefold().split() if "@" not in filter_text else None
 
-    # A full model label can overlap a raw ID; include every exact label match.
+    # A full display label can overlap a raw ID; include every exact label match.
     matched_items = [
         i
         for i, it in enumerate(items)
         if not it.is_header
         and (
             all(match_token(it.search_text, token) for token in tokens)
-            or (it.model_label is not None and it.model_label.casefold().split() == label_query)
+            or (it.exact_label is not None and it.exact_label.casefold().split() == label_query)
         )
     ]
     if not matched_items:
@@ -435,13 +281,10 @@ def _filter_items[T](
             i
             for i, it in enumerate(items)
             if not it.is_header
-            and (it.model_label or it.provider_label)
+            and it.fallback_labels
             and all(
                 match_token(it.search_text, token)
-                or (
-                    "@" not in token
-                    and any(label and match_token(label, token) for label in (it.model_label, it.provider_label))
-                )
+                or ("@" not in token and any(match_token(label, token) for label in it.fallback_labels))
                 for token in tokens
             )
         ]
@@ -473,7 +316,7 @@ def _filter_items[T](
     return visible, True
 
 
-def _coerce_pointed_at_to_selectable[T](
+def coerce_pointed_at_to_selectable[T](
     items: list[SelectItem[T]],
     visible_indices: list[int],
     pointed_at: int,
@@ -499,7 +342,7 @@ def _coerce_pointed_at_to_selectable[T](
     return start
 
 
-def _move_pointed_at[T](items: list[SelectItem[T]], indices: list[int], pointed_at: int, delta: int) -> int:
+def move_pointed_at[T](items: list[SelectItem[T]], indices: list[int], pointed_at: int, delta: int) -> int:
     if not indices:
         return 0
     selectable = any(items[index].selectable for index in indices)
@@ -511,7 +354,7 @@ def _move_pointed_at[T](items: list[SelectItem[T]], indices: list[int], pointed_
     return pointed_at
 
 
-def _build_choices_tokens[T](
+def build_choices_tokens[T](
     items: list[SelectItem[T]],
     visible_indices: list[int],
     pointed_at: int,
@@ -553,7 +396,7 @@ def _build_choices_tokens[T](
     return tokens
 
 
-def _build_rounded_frame(body: Container, *, padding_x: int = 0, padding_y: int = 0) -> HSplit:
+def build_rounded_frame(body: Container, *, padding_x: int = 0, padding_y: int = 0) -> HSplit:
     """Build a rounded border frame around the given container."""
     border = partial(Window, style="class:frame.border", height=1)
     pad = partial(Window, style="class:frame", char=" ", always_hide_cursor=Always())
@@ -650,7 +493,7 @@ def _build_search_container(
     )
     search_row: Container = VSplit([search_prefix_window, search_input_container], padding=0)
     if frame:
-        return input_window, _build_rounded_frame(search_row)
+        return input_window, build_rounded_frame(search_row)
     return input_window, search_row
 
 
@@ -702,11 +545,11 @@ def select_one[T](
         if items_provider is not None:
             items = items_provider()
         filter_text = get_filter_text()
-        indices, matched = _filter_items(items, filter_text)
+        indices, matched = filter_items(items, filter_text)
         if indices:
-            pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        return _trim_trailing_newline(
-            _build_choices_tokens(
+            pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        return trim_trailing_newline(
+            build_choices_tokens(
                 items,
                 indices,
                 pointed_at,
@@ -717,16 +560,16 @@ def select_one[T](
             )
         )
 
-    def move_pointed_at(delta: int) -> None:
+    def _step_pointer(delta: int) -> None:
         nonlocal pointed_at, items
         if items_provider is not None:
             items = items_provider()
-        indices, _ = _filter_items(items, get_filter_text())
+        indices, _ = filter_items(items, get_filter_text())
         if not indices:
             return
 
-        pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        pointed_at = _move_pointed_at(items, indices, pointed_at, delta)
+        pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        pointed_at = move_pointed_at(items, indices, pointed_at, delta)
 
     def on_search_changed(_buf: Buffer) -> None:
         nonlocal pointed_at
@@ -746,12 +589,12 @@ def select_one[T](
 
     @kb.add(Keys.Down, eager=True)
     def _(event: KeyPressEvent) -> None:
-        move_pointed_at(+1)
+        _step_pointer(+1)
         event.app.invalidate()
 
     @kb.add(Keys.Up, eager=True)
     def _(event: KeyPressEvent) -> None:
-        move_pointed_at(-1)
+        _step_pointer(-1)
         event.app.invalidate()
 
     @kb.add(Keys.Enter, eager=True)
@@ -760,13 +603,13 @@ def select_one[T](
         nonlocal pointed_at, items
         if items_provider is not None:
             items = items_provider()
-        indices, _ = _filter_items(items, get_filter_text())
+        indices, _ = filter_items(items, get_filter_text())
         if not indices:
             return
 
         idx = indices[pointed_at % len(indices)]
         if items[idx].is_header:
-            pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
+            pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
             idx = indices[pointed_at % len(indices)]
         if not items[idx].selectable:
             event.app.invalidate()
@@ -793,7 +636,7 @@ def select_one[T](
     if initial_value is not None:
         try:
             full_index = next(i for i, it in enumerate(items) if it.value == initial_value)
-            indices, _filtered = _filter_items(items, get_filter_text())
+            indices, _filtered = filter_items(items, get_filter_text())
             pointed_at = indices.index(full_index) if full_index in indices else 0
         except StopIteration:
             pointed_at = 0
@@ -812,7 +655,7 @@ def select_one[T](
     )
     list_window = Window(
         FormattedTextControl(get_choices_tokens),
-        scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+        scroll_offsets=CENTERED_SCROLL_OFFSETS,
         allow_scroll_beyond_bottom=False,
         dont_extend_height=Always(),
         always_hide_cursor=Always(),
@@ -859,41 +702,6 @@ def select_one[T](
     return run_modal(app, closed)
 
 
-def select_questions[T](
-    *,
-    questions: list[QuestionPrompt[T]],
-    closed: Event | None = None,
-    pointer: str = "→",
-    style: BaseStyle | None = None,
-) -> list[QuestionSelectResult[T]] | None:
-    from klaude_code.tui.terminal.ask_user_question import select_questions as _select_questions
-
-    return _select_questions(questions=questions, pointer=pointer, style=style, closed=closed)
-
-
-def select_question[T](
-    *,
-    message: str,
-    items: list[SelectItem[T]],
-    multi_select: bool,
-    pointer: str = "→",
-    style: BaseStyle | None = None,
-    input_placeholder: str = "Type something.",
-    other_value: T | None = None,
-) -> QuestionSelectResult[T] | None:
-    from klaude_code.tui.terminal.ask_user_question import select_question as _select_question
-
-    return _select_question(
-        message=message,
-        items=items,
-        multi_select=multi_select,
-        pointer=pointer,
-        style=style,
-        input_placeholder=input_placeholder,
-        other_value=other_value,
-    )
-
-
 # ---------------------------------------------------------------------------
 # SelectOverlay: embedded overlay for existing prompt_toolkit Application
 # ---------------------------------------------------------------------------
@@ -903,7 +711,7 @@ def select_question[T](
 _OVERLAY_FALLBACK_HOST_ROWS = 3
 
 
-def _overlay_list_cap(*, configured_height: int, terminal_rows: int, overhead_rows: int) -> int:
+def overlay_list_cap(*, configured_height: int, terminal_rows: int, overhead_rows: int) -> int:
     """Rows an embedded overlay list may use on the current terminal.
 
     Shrinks with the terminal height and floors at one row so short terminals
@@ -931,7 +739,7 @@ class SelectOverlay[T]:
         list_height: int = 8,
         highlight_pointed_item: bool = True,
         item_style_transform: ItemStyleTransform | None = None,
-        match_search_token: Callable[[str, str], bool] = _matches_search_token,
+        match_search_token: Callable[[str, str], bool] = matches_search_token,
         escape_clears_search: bool = True,
         closed: Event | None = None,
         on_select: Callable[[T], Coroutine[Any, Any, None] | None] | None = None,
@@ -973,7 +781,7 @@ class SelectOverlay[T]:
     def _get_visible_indices(self) -> tuple[list[int], bool]:
         if self.text_entry:
             return list(range(len(self._items))), True
-        return _filter_items(self._items, self._get_filter_text(), self._match_search_token)
+        return filter_items(self._items, self._get_filter_text(), self._match_search_token)
 
     @property
     def input_text(self) -> str:
@@ -988,22 +796,22 @@ class SelectOverlay[T]:
         kb = KeyBindings()
         is_open_filter = Condition(lambda: self._is_open)
 
-        def move_pointed_at(delta: int) -> None:
+        def _step_pointer(delta: int) -> None:
             indices, _ = self._get_visible_indices()
             if not indices:
                 return
 
-            self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            self._pointed_at = _move_pointed_at(self._items, indices, self._pointed_at, delta)
+            self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+            self._pointed_at = move_pointed_at(self._items, indices, self._pointed_at, delta)
 
         @kb.add(Keys.Down, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
-            move_pointed_at(+1)
+            _step_pointer(+1)
             event.app.invalidate()
 
         @kb.add(Keys.Up, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
-            move_pointed_at(-1)
+            _step_pointer(-1)
             event.app.invalidate()
 
         @kb.add(Keys.Enter, filter=is_open_filter, eager=True)
@@ -1013,7 +821,7 @@ class SelectOverlay[T]:
             if not indices:
                 return
 
-            self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+            self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
             idx = indices[self._pointed_at % len(indices)]
             if not self._items[idx].selectable:
                 return
@@ -1073,9 +881,9 @@ class SelectOverlay[T]:
             filter_text = self._get_filter_text()
             indices, matched = self._get_visible_indices()
             if indices:
-                self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            return _trim_trailing_newline(
-                _build_choices_tokens(
+                self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+            return trim_trailing_newline(
+                build_choices_tokens(
                     self._items,
                     indices,
                     self._pointed_at,
@@ -1105,7 +913,7 @@ class SelectOverlay[T]:
                     host_rows = max(0, int(self._get_reserved_rows()))
             try:
                 terminal_rows = get_app().output.get_size().rows
-                cap = _overlay_list_cap(
+                cap = overlay_list_cap(
                     configured_height=self._list_height,
                     terminal_rows=terminal_rows,
                     overhead_rows=chrome_rows + host_rows,
@@ -1133,7 +941,7 @@ class SelectOverlay[T]:
         list_window = Window(
             FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
             height=get_list_height,
-            scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+            scroll_offsets=CENTERED_SCROLL_OFFSETS,
             allow_scroll_beyond_bottom=False,
             dont_extend_height=Always(),
             always_hide_cursor=Always(),
@@ -1151,7 +959,7 @@ class SelectOverlay[T]:
             list_window,
         ]
 
-        framed_content = _build_rounded_frame(HSplit(root_children, padding=0), padding_x=1)
+        framed_content = build_rounded_frame(HSplit(root_children, padding=0), padding_x=1)
         return ConditionalContainer(content=framed_content, filter=Condition(lambda: self._is_open))
 
     @property

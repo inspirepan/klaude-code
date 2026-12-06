@@ -26,11 +26,11 @@ def choices(*, unlocked: bool = False) -> list[SelectItem[str]]:
 
 def test_disabled_choices_remain_searchable_under_their_header() -> None:
     items = choices()
-    assert selector._filter_items(items, "open") == ([0, 1], True)
-    assert selector._filter_items(items, "saved") == ([0, 2], True)
-    assert selector._filter_items(items, "no match") == ([], False)
-    assert selector._coerce_pointed_at_to_selectable(items, [0, 1, 2], 0) == 2
-    assert selector._move_pointed_at(items, [0, 1, 2], 2, 1) == 2
+    assert selector.filter_items(items, "open") == ([0, 1], True)
+    assert selector.filter_items(items, "saved") == ([0, 2], True)
+    assert selector.filter_items(items, "no match") == ([], False)
+    assert selector.coerce_pointed_at_to_selectable(items, [0, 1, 2], 0) == 2
+    assert selector.move_pointed_at(items, [0, 1, 2], 2, 1) == 2
 
 
 def test_keyboard_cannot_accept_disabled_match_and_refreshes_lease_before_accepting(

@@ -5,8 +5,8 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from klaude_code.cli.list_model import _build_model_rows
 from klaude_code.cli.main import app
+from klaude_code.cli.models_cmd import _build_model_display_rows
 from klaude_code.cli.skill_guide import build_agent_guide, build_agent_inventory
 from klaude_code.config import Config
 from klaude_code.config.config import ModelConfig, ProviderConfig
@@ -57,8 +57,8 @@ def test_unavailable_configured_model_reports_the_fallback() -> None:
 def test_model_table_tags_fallback_roles_on_the_main_model() -> None:
     config = _config({"finder": "flash", "code-reviewer": ["gpt-6.1-sol:max", "opus"]})
 
-    rows = _build_model_rows(config.provider_list[0], config)
-    trailing = {alias.plain: note.plain for alias, _, note in rows}
+    rows = _build_model_display_rows(config.provider_list[0], config)
+    trailing = {row.alias.plain: " · ".join(seg.plain for seg in row.segments) for row in rows}
 
     assert trailing["flash"] == "finder"
     assert trailing["sonnet"] == "main · code-reviewer (fallback)"
@@ -88,8 +88,8 @@ def test_model_table_attributes_roles_to_the_model_that_runs() -> None:
         sub_agent_models={"code-reviewer": ["gone-model", "also-gone"]},
     )
 
-    rows = _build_model_rows(config.provider_list[1], config)
-    trailing = {alias.plain: note.plain for alias, _, note in rows}
+    rows = _build_model_display_rows(config.provider_list[1], config)
+    trailing = {row.alias.plain: " · ".join(seg.plain for seg in row.segments) for row in rows}
 
     assert trailing["opus"] == "main · code-reviewer (fallback)"
 

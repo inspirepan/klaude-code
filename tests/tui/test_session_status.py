@@ -59,7 +59,7 @@ def test_live_status_survives_history_and_transcript_rebuilds(monkeypatch: pytes
         patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
         current = SessionStatus.model_validate(
             {
                 "category": "needs_you",
@@ -105,7 +105,7 @@ def test_status_update_preserves_standalone_compaction(monkeypatch: pytest.Monke
         patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
 
         async def emit(event: events.Event) -> None:
             await display.consume_envelope(make_envelope(event))
@@ -147,7 +147,7 @@ def test_execution_fallback_yields_to_main_activity_and_clears_on_idle(
         patch_scrollback_writes(monkeypatch)
         updates: list[tuple[PromptStatusLine, ...]] = []
         display = TUIDisplay(on_status_update=lambda lines, *_: updates.append(lines))
-        display.set_progress_ui_suspended(True)
+        display.set_prompt_status_active(True)
         status = SessionStatus.model_validate({"category": "working", "execution": execution})
 
         async def emit(event: events.Event) -> None:

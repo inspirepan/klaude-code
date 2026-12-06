@@ -53,7 +53,8 @@ def test_repl_and_external_picker_swap_in_one_terminal_frame(
 
     from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
     from klaude_code.tui.terminal import ask_user_question, selector
-    from klaude_code.tui.terminal.selector import QuestionPrompt, SelectItem, select_one, select_questions
+    from klaude_code.tui.terminal.ask_user_question import select_questions
+    from klaude_code.tui.terminal.selector import QuestionPrompt, SelectItem, select_one
 
     monkeypatch.setenv("TERM", "xterm")
     tty = SimpleNamespace(isatty=lambda: True)

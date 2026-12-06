@@ -42,17 +42,16 @@ from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 from klaude_code.tui.terminal.selector import (
-    _CENTERED_SCROLL_OFFSETS,
+    CENTERED_SCROLL_OFFSETS,
     SelectItem,
-    _build_choices_tokens,
-    _build_rounded_frame,
-    _coerce_pointed_at_to_selectable,
-    _filter_items,
-    _matches_search_token,
-    _move_pointed_at,
-    _overlay_list_cap,
-    _trim_trailing_newline,
-    build_model_select_items,
+    build_choices_tokens,
+    build_rounded_frame,
+    coerce_pointed_at_to_selectable,
+    filter_items,
+    matches_search_token,
+    move_pointed_at,
+    overlay_list_cap,
+    trim_trailing_newline,
 )
 
 _SLIDER_SLOT_WIDTH = 9
@@ -82,31 +81,123 @@ class ModelOptionInfo:
     supported_speeds: tuple[str, ...] = ()
 
 
-def build_model_option_infos(models: Sequence[Any]) -> dict[str, ModelOptionInfo]:
-    """Extract capability info keyed by base selector from ModelEntry / ModelCatalogEntry."""
-    infos: dict[str, ModelOptionInfo] = {}
-    for model in models:
-        selector = str(getattr(model, "selector", ""))
-        if not selector:
-            continue
-        if isinstance(model, ModelCatalogEntry):
-            supported_efforts = tuple(model.supported_efforts)
-            default_effort = model.default_effort
-            supported_speeds = tuple(model.supported_speeds)
-        else:
-            supported_efforts = tuple(getattr(model, "supported_efforts", ()) or ())
-            default_effort = getattr(model, "effective_effort", None)
-            raw_speeds = getattr(model, "speeds", None)
-            supported_speeds = tuple(raw_speeds.keys()) if isinstance(raw_speeds, dict) else ()
-        infos[selector] = ModelOptionInfo(
-            selector=selector,
-            model_name=str(getattr(model, "model_name", selector.split("@", 1)[0])),
-            provider=str(getattr(model, "provider", "")),
-            supported_efforts=supported_efforts,
-            default_effort=default_effort,
-            supported_speeds=supported_speeds,
+def _format_picker_meta_parts(
+    model: ModelCatalogEntry,
+    display_name: str,
+    *,
+    effort_override: str | None = None,
+    speed_override: str | None = None,
+) -> list[tuple[str, str]]:
+    """Format concise picker row metadata: ``<effort>`` + ``<speed>`` (omitting noise).
+
+    Drops verbose protocol fields (``summary``, ``verbosity``, ``adaptive thinking``,
+    ``provider routing``, redundant ``reasoning``/``effort`` prefixes) and never
+    shows ``fast`` unless a speed tier is actually active.
+    """
+    parts: list[tuple[str, str]] = []
+    raw_params = model.params
+    effort = effort_override if effort_override is not None else model.default_effort
+
+    # Keep reasoning mode visible unless the name already says Pro.
+    pro_label = next((p.removeprefix("reasoning ") for p in raw_params if p.startswith("reasoning pro")), None)
+    effort_label = pro_label if pro_label and not display_name.casefold().endswith(" pro") else effort
+    if effort_label:
+        parts.append(("class:meta", effort_label))
+
+    if speed_override:
+        parts.append(("class:accent.yellow", speed_override))
+
+    for param in raw_params:
+        if param.startswith("thinking budget ") or param == "no vision":
+            parts.append(("class:meta", param))
+
+    return parts
+
+
+def build_model_select_items(
+    models: Sequence[ModelCatalogEntry],
+    *,
+    highlighted_selectors: set[str] | None = None,
+    current_selector: str | None = None,
+    effort_for_selector: Callable[[str], str | None] | None = None,
+    speed_for_selector: Callable[[str], str | None] | None = None,
+) -> list[SelectItem[str]]:
+    """Build SelectItem list from model catalog entries."""
+    highlighted = highlighted_selectors or set()
+
+    # Group models by provider in stable insertion order.
+    provider_grouped: dict[str, list[ModelCatalogEntry]] = {}
+    for m in models:
+        provider_grouped.setdefault(m.provider, []).append(m)
+
+    items: list[SelectItem[str]] = []
+    for group_name, group_models in provider_grouped.items():
+        provider_label = group_models[0].provider_label
+        items.append(
+            SelectItem(
+                title=[("class:meta class:accent.yellow", (provider_label or group_name) + "\n")],
+                value=None,
+                search_text=group_name,
+                selectable=False,
+            )
         )
-    return infos
+
+        for m in group_models:
+            display_name = m.model_label or m.model_name
+            effort_override = effort_for_selector(m.selector) if effort_for_selector is not None else None
+            speed_override = speed_for_selector(m.selector) if speed_for_selector is not None else None
+            meta_tokens = _format_picker_meta_parts(
+                m,
+                display_name,
+                effort_override=effort_override,
+                speed_override=speed_override,
+            )
+            if m.selector == current_selector:
+                meta_tokens.append(("class:meta", "(current)"))
+
+            title: list[tuple[str, str]] = [("class:msg", display_name)]
+            for meta_token in meta_tokens:
+                title.extend([("class:meta", " · "), meta_token])
+            title.append(("class:meta", "\n"))
+
+            if m.selector in highlighted:
+                title = [("class:picker.suggested class:picker.suggested.badge", "★ ")] + [
+                    (f"{style} class:picker.suggested", text) for style, text in title
+                ]
+            else:
+                title.insert(0, ("class:msg", "  "))
+
+            model_id_str = m.model_id or "N/A"
+            aliases = " ".join(m.model_alias)
+            search_text = f"{m.selector} {m.model_name} {aliases} {model_id_str} {group_name}"
+            fallback_labels = tuple(label for label in (m.model_label, provider_label) if label)
+            items.append(
+                SelectItem(
+                    title=title,
+                    value=m.selector,
+                    search_text=search_text,
+                    exact_label=m.model_label,
+                    fallback_labels=fallback_labels,
+                )
+            )
+
+    return items
+
+
+def build_model_option_infos(models: Sequence[ModelCatalogEntry]) -> dict[str, ModelOptionInfo]:
+    """Extract capability info keyed by base selector from ModelCatalogEntry objects."""
+    return {
+        model.selector: ModelOptionInfo(
+            selector=model.selector,
+            model_name=model.model_name,
+            provider=model.provider,
+            supported_efforts=tuple(model.supported_efforts),
+            default_effort=model.default_effort,
+            supported_speeds=tuple(model.supported_speeds),
+        )
+        for model in models
+        if model.selector
+    }
 
 
 class ModelPickerState:
@@ -512,13 +603,13 @@ class ModelSelectOverlay:
         return self._state
 
     def _get_visible_indices(self) -> tuple[list[int], bool]:
-        return _filter_items(self._items, self._search_buffer.text, _matches_search_token)
+        return filter_items(self._items, self._search_buffer.text, matches_search_token)
 
     def _pointed_selector(self) -> str | None:
         indices, _ = self._get_visible_indices()
         if not indices:
             return None
-        self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+        self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
         item = self._items[indices[self._pointed_at % len(indices)]]
         return item.value if item.selectable else None
 
@@ -556,8 +647,8 @@ class ModelSelectOverlay:
             indices, _ = self._get_visible_indices()
             if not indices:
                 return
-            self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            self._pointed_at = _move_pointed_at(self._items, indices, self._pointed_at, delta)
+            self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+            self._pointed_at = move_pointed_at(self._items, indices, self._pointed_at, delta)
 
         @kb.add(Keys.Down, filter=is_open, eager=True)
         def _(event: KeyPressEvent) -> None:
@@ -665,9 +756,9 @@ class ModelSelectOverlay:
             filter_text = self._search_buffer.text
             indices, matched = self._get_visible_indices()
             if indices:
-                self._pointed_at = _coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            return _trim_trailing_newline(
-                _build_choices_tokens(
+                self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+            return trim_trailing_newline(
+                build_choices_tokens(
                     self._items,
                     indices,
                     self._pointed_at,
@@ -688,7 +779,7 @@ class ModelSelectOverlay:
                     host_rows = max(0, int(self._get_reserved_rows()))
             try:
                 terminal_rows = get_app().output.get_size().rows
-                cap = _overlay_list_cap(
+                cap = overlay_list_cap(
                     configured_height=self._list_height,
                     terminal_rows=terminal_rows,
                     overhead_rows=chrome_rows + host_rows,
@@ -718,7 +809,7 @@ class ModelSelectOverlay:
         list_window = Window(
             FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
             height=get_list_height,
-            scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+            scroll_offsets=CENTERED_SCROLL_OFFSETS,
             allow_scroll_beyond_bottom=False,
             dont_extend_height=Always(),
             always_hide_cursor=Always(),
@@ -730,7 +821,7 @@ class ModelSelectOverlay:
             dont_extend_height=Always(),
             always_hide_cursor=Always(),
         )
-        framed = _build_rounded_frame(
+        framed = build_rounded_frame(
             HSplit([header_window, search_container, list_window, footer_window], padding=0),
             padding_x=1,
         )
@@ -747,7 +838,7 @@ class ModelSelectOverlay:
     def set_content(
         self,
         *,
-        models: Sequence[Any],
+        models: Sequence[ModelCatalogEntry],
         message: str = "Switch Model",
         initial_selector: str | None = None,
         initial_effort: str | None = None,
@@ -819,7 +910,7 @@ class ModelSelectOverlay:
 
 def select_model_modal(
     *,
-    models: Sequence[Any],
+    models: Sequence[ModelCatalogEntry],
     message: str = "Switch Model",
     pointer: str = "→",
     style: BaseStyle | None = None,
@@ -875,14 +966,14 @@ def select_model_modal(
     search_buffer = Buffer(document=Document(text=initial_search, cursor_position=len(initial_search)))
 
     def get_visible_indices() -> tuple[list[int], bool]:
-        return _filter_items(items, search_buffer.text, _matches_search_token)
+        return filter_items(items, search_buffer.text, matches_search_token)
 
     def pointed_selector() -> str | None:
         nonlocal pointed_at
         indices, _ = get_visible_indices()
         if not indices:
             return None
-        pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
         item = items[indices[pointed_at % len(indices)]]
         return item.value if item.selectable else None
 
@@ -917,9 +1008,9 @@ def select_model_modal(
         filter_text = search_buffer.text
         indices, matched = get_visible_indices()
         if indices:
-            pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        return _trim_trailing_newline(
-            _build_choices_tokens(
+            pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        return trim_trailing_newline(
+            build_choices_tokens(
                 items,
                 indices,
                 pointed_at,
@@ -948,8 +1039,8 @@ def select_model_modal(
         indices, _ = get_visible_indices()
         if not indices:
             return
-        pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        pointed_at = _move_pointed_at(items, indices, pointed_at, +1)
+        pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        pointed_at = move_pointed_at(items, indices, pointed_at, +1)
         event.app.invalidate()
 
     @kb.add(Keys.Up, eager=True)
@@ -958,8 +1049,8 @@ def select_model_modal(
         indices, _ = get_visible_indices()
         if not indices:
             return
-        pointed_at = _coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        pointed_at = _move_pointed_at(items, indices, pointed_at, -1)
+        pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        pointed_at = move_pointed_at(items, indices, pointed_at, -1)
         event.app.invalidate()
 
     @kb.add(Keys.Left, eager=True)
@@ -1021,7 +1112,7 @@ def select_model_modal(
     search_input_window, search_container = _build_compact_search_container(search_buffer)
     list_window = Window(
         FormattedTextControl(get_choices_tokens),
-        scroll_offsets=_CENTERED_SCROLL_OFFSETS,
+        scroll_offsets=CENTERED_SCROLL_OFFSETS,
         allow_scroll_beyond_bottom=False,
         dont_extend_height=Always(),
         always_hide_cursor=Always(),
