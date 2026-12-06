@@ -1,6 +1,7 @@
 import math
 
 from rich.console import Group, RenderableType
+from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
@@ -8,9 +9,10 @@ from klaude_code.protocol import events
 from klaude_code.protocol.models import SessionIdUIExtra, TaskMetadata, Usage
 from klaude_code.protocol.models.cache_warming import CacheWarmingStatus
 from klaude_code.session import Session
-from klaude_code.tui.components.common import truncate_middle
+from klaude_code.tui.components.common import create_grid, truncate_middle
 from klaude_code.tui.components.metadata import SessionMetadataContent
 from klaude_code.tui.components.rich.theme import ThemeKey
+from klaude_code.tui.layout import L1_MARK_INDENT
 from klaude_code.tui.workspace import active_work_dir
 
 
@@ -20,7 +22,9 @@ def render_notice(e: events.NoticeEvent) -> RenderableType:
         return _render_fork_session_output(e)
     content = e.content or "(no content)"
     style: str = e.style if e.style else (ThemeKey.ERROR if e.is_error else ThemeKey.COMMAND_OUTPUT)
-    return truncate_middle(content, base_style=style)
+    grid = create_grid()
+    grid.add_row(Text("›", style=ThemeKey.TOOL_MARK), truncate_middle(content, base_style=style))
+    return Padding(grid, (0, 0, 0, L1_MARK_INDENT), expand=False)
 
 
 def _session_cost_summary(metadata: list[TaskMetadata], *, additional_usage: list[Usage] | None = None) -> str:

@@ -327,6 +327,9 @@ class FakeDisplay:
         return {}
 
     def __init__(self, **kwargs: Any) -> None:
+        from klaude_code.tui.transcript_detail import TranscriptDetail
+
+        self._detail = TranscriptDetail()
         self.envelopes: list[events.EventEnvelope] = []
 
     async def start(self) -> None:
@@ -1298,36 +1301,52 @@ def test_ctrl_t_in_full_detail_records_preference_without_clearing(monkeypatch: 
         display = TUIDisplay(theme="dark")
         display._machine.set_transcript_detail(Detail.FULL)
         bulk = AsyncMock()
-        changes: list[bool] = []
+        toasts: list[str] = []
         monkeypatch.setattr("klaude_code.tui.display.write_scrollback_bulk", bulk)
 
-        async def press_ctrl_t() -> None:
-            event = events.ToggleDiffDetailEvent(session_id="sess-1")
+        async def toggle(event: events.ToggleDiffDetailEvent | events.ToggleTranscriptDetailEvent) -> None:
             await runner_module._consume_transcript_envelope(
                 display,
                 events.EventEnvelope(
                     event_id="ctrl-t",
                     event_seq=1,
                     session_id=event.session_id,
-                    event_type="display.toggle_diffs",
+                    event_type=events.event_type_name(event),
                     durability="ephemeral",
                     timestamp=event.timestamp,
                     event=event,
                 ),
-                changes.append,
+                toasts.append,
             )
 
-        await press_ctrl_t()
-        assert display._display_tail is not None
-        await display._display_tail
+        toggle_diffs = events.ToggleDiffDetailEvent(session_id="sess-1")
+        toggle_expanded = events.ToggleTranscriptDetailEvent(session_id="sess-1")
+        for _ in range(3):
+            await toggle(toggle_diffs)
+            assert display._display_tail is not None
+            await display._display_tail
         bulk.assert_not_awaited()
-        assert changes == [True]
-        display._machine.set_transcript_detail(Detail.COMPACT)
+        assert toasts == [
+            "Compact diffs preference: expanded",
+            "Compact diffs preference: folded",
+            "Compact diffs preference: expanded",
+        ]
+        await toggle(toggle_expanded)
+        assert display.compact_transcript
         assert not display._detail.folds_diffs
-        await press_ctrl_t()
+        await toggle(toggle_diffs)
         assert display._detail.folds_diffs
-        assert changes == [True, False]
-        assert bulk.await_count == 1
+        await toggle(toggle_diffs)
+        assert not display._detail.folds_diffs
+        await toggle(toggle_expanded)
+        assert not display.compact_transcript
+        assert toasts[3:] == [
+            "Compact view",
+            "Diffs & summaries folded",
+            "Diffs & summaries expanded",
+            "Expanded view",
+        ]
+        assert bulk.await_count == 4
         assert bulk.await_args.kwargs["clear_screen"] is True
 
     asyncio.run(scenario())

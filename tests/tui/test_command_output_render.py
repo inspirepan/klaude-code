@@ -1,3 +1,5 @@
+import io
+
 import pytest
 from rich.cells import cell_len
 from rich.console import Console
@@ -9,24 +11,23 @@ from klaude_code.tui.components.command_output import render_notice, render_sess
 from klaude_code.tui.components.rich.theme import ThemeKey, get_theme
 
 
-def test_render_command_output_default_uses_command_output_style() -> None:
-    event = events.NoticeEvent(session_id="s1", content="hello")
-
-    rendered = render_notice(event)
-
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "hello"
-    assert rendered.style == ThemeKey.COMMAND_OUTPUT
-
-
-def test_render_command_output_default_error_uses_error_style() -> None:
-    event = events.NoticeEvent(session_id="s1", content="oops", is_error=True)
-
-    rendered = render_notice(event)
-
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "oops"
-    assert rendered.style == ThemeKey.ERROR
+@pytest.mark.parametrize(("is_error", "style"), [(False, ThemeKey.COMMAND_OUTPUT), (True, ThemeKey.ERROR)])
+def test_notice_uses_secondary_marker_and_keeps_body_style(is_error: bool, style: ThemeKey) -> None:
+    event = events.NoticeEvent(session_id="s1", content="Hello\nAgain", is_error=is_error)
+    output = io.StringIO()
+    console = Console(
+        file=output,
+        width=80,
+        force_terminal=True,
+        color_system="truecolor",
+        no_color=False,
+        theme=get_theme().app_theme,
+    )
+    console.print(render_notice(event))
+    first, second = [Text.from_ansi(line) for line in output.getvalue().splitlines()]
+    assert first.plain.rstrip() == "  › Hello"
+    assert second.plain.rstrip() == "    Again"
+    assert first.get_style_at_offset(console, 4).color == console.get_style(style).color
 
 
 def _stats(**updates: object) -> SessionStatsUIExtra:

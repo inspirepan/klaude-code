@@ -3,7 +3,10 @@ import re
 from rich.console import RenderableType
 
 from klaude_code.tui.components.rich.markdown import ThinkingMarkdown
+from klaude_code.tui.components.rich.quote import TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
+
+THINKING_MARK = "∵"
 
 
 def normalize_thinking_content(content: str) -> str:
@@ -32,8 +35,9 @@ def normalize_thinking_content(content: str) -> str:
 
 def render_sub_agent_thinking(content: str, *, code_theme: str) -> RenderableType:
     """Render a completed sub-agent thinking block."""
-    return ThinkingMarkdown(
+    body = ThinkingMarkdown(
         normalize_thinking_content(content),
         code_theme=code_theme,
         style=ThemeKey.THINKING,
     )
+    return TreeQuote.for_tool_call(body, mark=THINKING_MARK, style=ThemeKey.THINKING, style_first=ThemeKey.THINKING)

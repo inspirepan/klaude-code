@@ -13,8 +13,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+from rich.console import Console
+from rich.text import Text
+
 from klaude_code.control.event_tape import EventTape, apply_retractions
-from klaude_code.protocol import events, llm_param
+from klaude_code.protocol import events, llm_param, tools
 from klaude_code.protocol.models import SubAgentState
 from klaude_code.tui.display import TUIDisplay
 from klaude_code.tui.machine import DisplayStateMachine
@@ -321,6 +325,77 @@ def test_end_rebuild_drops_dangling_tasks_from_persisted_history() -> None:
 # ---------------------------------------------------------------------------
 # Display-level mid-run toggle
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_ctrl_o_replays_interleaved_main_markdown_in_live_order(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], thinking: bool
+) -> None:
+    async def scenario() -> None:
+        writes = patch_scrollback_writes(monkeypatch)
+        display = TUIDisplay()
+        renderer = display._renderer
+        renderer.console = Console(width=100, force_terminal=False, theme=renderer.themes.app_theme)
+        renderer.console.push_theme(renderer.themes.markdown_theme)
+        toggle = events.ToggleTranscriptDetailEvent(session_id="main")
+
+        async def consume(event: events.Event) -> None:
+            await display.consume_envelope(make_envelope(event))
+
+        await consume(events.TaskStartEvent(session_id="main"))
+        await consume(toggle)
+        await consume(
+            events.TaskStartEvent(
+                session_id="child",
+                parent_session_id="main",
+                sub_agent_state=SubAgentState(
+                    sub_agent_type="finder", sub_agent_desc="scan", sub_agent_prompt="Look up files"
+                ),
+            )
+        )
+        start = events.ThinkingStartEvent if thinking else events.AssistantTextStartEvent
+        delta = events.ThinkingDeltaEvent if thinking else events.AssistantTextDeltaEvent
+        end = events.ThinkingEndEvent if thinking else events.AssistantTextEndEvent
+        await consume(start(session_id="main"))
+        await consume(delta(session_id="main", content="First stable paragraph.\n\nSecond"))
+        await consume(
+            events.ToolCallEvent(
+                session_id="child", tool_call_id="one", tool_name=tools.READ, arguments='{"file_path":"read-a.py"}'
+            )
+        )
+        await consume(delta(session_id="main", content=" stable paragraph.\n\nUnfinished"))
+        await consume(
+            events.ToolCallEvent(
+                session_id="child", tool_call_id="two", tool_name=tools.READ, arguments='{"file_path":"read-b.py"}'
+            )
+        )
+        live_prefix = capsys.readouterr().out
+        await consume(toggle)
+        await consume(toggle)
+        replay_prefix, clear_screen = writes[-1]
+        assert clear_screen
+
+        expected_prefix = ["First stable paragraph.", "read-a.py", "Second stable paragraph.", "read-b.py"]
+
+        def assert_order(output: str, markers: list[str]) -> None:
+            plain = Text.from_ansi(output).plain
+            assert all(plain.count(marker) == 1 for marker in markers)
+            assert [plain.index(marker) for marker in markers] == sorted(plain.index(marker) for marker in markers)
+
+        assert_order(live_prefix, expected_prefix)
+        assert_order(replay_prefix, expected_prefix)
+        assert "Unfinished" not in replay_prefix and "Unfinished" not in live_prefix
+
+        await consume(delta(session_id="main", content=" paragraph is complete."))
+        await consume(end(session_id="main"))
+        full_tail = "Unfinished paragraph is complete."
+        assert full_tail in capsys.readouterr().out
+        for _ in range(2):
+            await consume(toggle)
+            await consume(toggle)
+            assert_order(writes[-1][0], [*expected_prefix, full_tail])
+
+    asyncio.run(scenario())
 
 
 def test_toggle_mid_run_reveals_thinking_and_keeps_open_stream(monkeypatch: Any) -> None:

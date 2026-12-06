@@ -73,7 +73,7 @@ from klaude_code.tui.workspace import set_active_work_dir
 async def _consume_transcript_envelope(
     display: TUIDisplay,
     envelope: events.EventEnvelope,
-    on_diffs_toggled: Callable[[bool], None] | None = None,
+    show_toast: Callable[[str], None] | None = None,
 ) -> None:
     toggle_diffs = isinstance(envelope.event, events.ToggleDiffDetailEvent)
     if toggle_diffs and not display.compact_transcript:
@@ -81,14 +81,19 @@ async def _consume_transcript_envelope(
         # display queue so the next compact render sees it.
         async def toggle_diff_preference() -> None:
             display._machine.toggle_diff_preference()
-            if on_diffs_toggled is not None:
-                on_diffs_toggled(display.diffs_expanded)
+            if show_toast is not None:
+                state = "expanded" if display.diffs_expanded else "folded"
+                show_toast(f"Compact diffs preference: {state}")
 
         display._queue_display_change(toggle_diff_preference)
         return
     await display.consume_envelope(envelope)
-    if toggle_diffs and on_diffs_toggled is not None:
-        on_diffs_toggled(display.diffs_expanded)
+    if show_toast is not None:
+        if toggle_diffs:
+            state = "expanded" if display.diffs_expanded else "folded"
+            show_toast(f"Diffs & summaries {state}")
+        elif isinstance(envelope.event, events.ToggleTranscriptDetailEvent):
+            show_toast("Compact view" if display.compact_transcript else "Expanded view")
 
 
 def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPayload, ...]:
@@ -218,9 +223,9 @@ async def _run_local_ui(
         if input_provider is not None:
             input_provider.set_prompt_suggestion(text)
 
-    def _show_diff_toast(expanded: bool) -> None:
+    def _show_transcript_toast(message: str) -> None:
         if input_provider is not None:
-            input_provider.show_toast("Diffs expanded" if expanded else "Diffs folded")
+            input_provider.show_toast(message)
 
     def _set_status_lines(
         lines: tuple[PromptStatusLine, ...],
@@ -545,7 +550,7 @@ async def _run_local_ui(
                 _spawn(_switch_to_rewound(event))
             return
         _report_program_status(envelope)
-        await _consume_transcript_envelope(tui_display, envelope, _show_diff_toast)
+        await _consume_transcript_envelope(tui_display, envelope, _show_transcript_toast)
 
     client = LocalRuntimeClient(
         session_id,
@@ -758,6 +763,7 @@ async def _run_local_ui(
         request_toggle_transcript=_request_toggle_transcript,
         request_toggle_diffs=_request_toggle_diffs,
         request_refresh_transcript=_request_refresh_transcript,
+        transcript_detail=tui_display._detail,
         on_color_scheme_change=_on_terminal_color_scheme_change if cfg.theme is None else None,
         program_status=program_status,
         exit_as_input=True,

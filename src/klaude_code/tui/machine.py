@@ -132,6 +132,13 @@ FAST_TOOLS: frozenset[str] = frozenset(
 # sense of wall-clock time without timestamping every message.
 TIME_MARKER_INTERVAL_S = 300.0
 
+
+@dataclass(frozen=True, slots=True)
+class RenderSubAgentResponse(RenderCommand):
+    session_id: str
+    content: str
+
+
 # Commands that mark the start of a visible transcript block. Stream chunks
 # (Append*/End*) and status-only commands are excluded so a marker never
 # interrupts an open Markdown stream or the prompt-owned status UI.
@@ -146,6 +153,7 @@ _TIME_MARKER_TRIGGER_COMMANDS: tuple[type[RenderCommand], ...] = (
     RenderToolCall,
     StartThinkingStream,
     RenderSubAgentThinking,
+    RenderSubAgentResponse,
     StartAssistantStream,
     RenderInterrupt,
     RenderError,
@@ -749,6 +757,8 @@ class _SessionState:
     assistant_stream_active: bool = False
     thinking_stream_active: bool = False
     assistant_char_count: int = 0
+    sub_agent_assistant_content: list[str] = field(default_factory=list)
+    sub_agent_assistant_end: events.AssistantTextEndEvent | None = None
     thinking_char_count: int = 0
     thinking_content: list[str] = field(default_factory=list)
     thinking_started_at: float | None = None
@@ -1855,6 +1865,8 @@ class DisplayStateMachine:
         s.task_finished_at = None
         s.terminal_status = None
         s.task_result = ""
+        s.sub_agent_assistant_content.clear()
+        s.sub_agent_assistant_end = None
         s.result_summary = ""
         s.task_metadata = None
         s.tool_call_ids = set()
@@ -2094,6 +2106,8 @@ class DisplayStateMachine:
         s.waiting_task_tools.clear()
         if s.is_sub_agent:
             s.step_count += 1
+            s.sub_agent_assistant_content.clear()
+            s.sub_agent_assistant_end = None
             s.reset_thinking()
             s.start_status_step()
         else:
@@ -2162,6 +2176,7 @@ class DisplayStateMachine:
         if s.is_sub_agent:
             s.status_composing = True
             s.assistant_char_count = 0
+            s.sub_agent_assistant_content.clear()
             cmds.extend(self._spinner_update_commands())
             return cmds
         if not self._is_primary(e.session_id):
@@ -2181,6 +2196,8 @@ class DisplayStateMachine:
         cmds: list[RenderCommand] = []
         if s.is_sub_agent:
             s.assistant_char_count += len(e.content)
+            if not self._compact:
+                s.sub_agent_assistant_content.append(e.content)
             cmds.extend(self._spinner_update_commands())
             return cmds
         if not self._is_primary(e.session_id):
@@ -2198,6 +2215,11 @@ class DisplayStateMachine:
         cmds: list[RenderCommand] = []
         if s.is_sub_agent:
             s.status_composing = False
+            content = "".join(s.sub_agent_assistant_content)
+            s.sub_agent_assistant_content.clear()
+            if self._visible(e, s) and content.strip() and e.stop_reason not in {"aborted", "error"}:
+                s.sub_agent_assistant_end = e
+                cmds.append(RenderSubAgentResponse(e.session_id, content))
             cmds.extend(self._spinner_update_commands())
             return cmds
         if not self._is_primary(e.session_id):
@@ -2216,6 +2238,13 @@ class DisplayStateMachine:
         cmds: list[RenderCommand] = []
         if s.is_sub_agent:
             s.status_composing = False
+            # The live snapshot follows the streamed text end. Providers with
+            # no text deltas still need a complete block here.
+            streamed = s.sub_agent_assistant_end is not None and s.sub_agent_assistant_end.response_id == e.response_id
+            s.sub_agent_assistant_end = None
+            s.sub_agent_assistant_content.clear()
+            if self._visible(e, s) and e.content.strip() and not streamed:
+                return [RenderSubAgentResponse(e.session_id, e.content)]
             return []
         if not self._is_primary(e.session_id):
             return []

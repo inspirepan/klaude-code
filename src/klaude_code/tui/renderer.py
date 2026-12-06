@@ -117,6 +117,7 @@ from klaude_code.tui.components.background_tasks import (
     render_sourced_message,
     render_task_control,
     render_task_outcome,
+    task_label,
     unreported_finished_tasks,
 )
 from klaude_code.tui.components.common import format_more_lines_indicator, format_pascal_case
@@ -133,10 +134,12 @@ from klaude_code.tui.input.flicker_safe_stdout import FlickerSafeStdoutProxy, wr
 from klaude_code.tui.input.pt_theme import CLASS_THINKING, CLASS_TOOL_RESULT
 from klaude_code.tui.layout import (
     L0_CONTENT_INDENT,
+    L0_CONTENT_PAD,
     L2_MARK_PAD,
     STATUS_SUB_AGENT_PREFIX,
     STATUS_SUB_AGENT_PREFIX_WIDTH,
 )
+from klaude_code.tui.machine import RenderSubAgentResponse
 from klaude_code.tui.status_runtime import clear_task_start, set_task_start
 from klaude_code.tui.terminal import tty_state
 from klaude_code.tui.terminal.image import print_kitty_image
@@ -195,8 +198,10 @@ def _text_fingerprint(text: Text) -> tuple[str, str, tuple[tuple[int, int, str],
 
 @dataclass
 class _ActiveStream:
+    session_id: str
     buffer: str
     mdstream: MarkdownStream
+    rendered_text: str | None = None
 
     def append(self, content: str) -> None:
         self.buffer += content
@@ -214,22 +219,34 @@ class _StreamState:
     def buffer(self) -> str:
         return self._active.buffer if self._active else ""
 
-    def start(self, mdstream: MarkdownStream) -> None:
-        self._active = _ActiveStream(buffer="", mdstream=mdstream)
+    @property
+    def session_id(self) -> str | None:
+        return self._active.session_id if self._active else None
+
+    def start(self, session_id: str, mdstream: MarkdownStream) -> None:
+        self._active = _ActiveStream(session_id=session_id, buffer="", mdstream=mdstream)
 
     def append(self, content: str) -> None:
         if self._active is None:
             return
         self._active.append(content)
 
-    def render(self, *, transform: Callable[[str], str] | None = None) -> bool:
-        if self._active is None:
-            return False
-        text = self._active.buffer
+    def render(self, *, transform: Callable[[str], str] | None = None, force: bool = False) -> None:
+        active = self._active
+        if active is None:
+            return
+        text = active.buffer
         if transform is not None:
             text = transform(text)
-        self._active.mdstream.update(text)
-        return True
+        if text == active.rendered_text or not text.strip():
+            return
+        stream = active.mdstream
+        if force:
+            stream.when = 0.0
+        previous = stream.when
+        stream.update(text)
+        if stream.when != previous:
+            active.rendered_text = text
 
     def finalize(self, paint: Callable[[MarkdownStream, str], None]) -> bool:
         if self._active is None:
@@ -255,6 +272,8 @@ class _SessionStatus:
     color: Style | None = None
     color_index: int | None = None
     sub_agent_state: SubAgentState | None = None
+    parent_label: str | None = None
+    last_assistant_reply: str = ""
 
 
 # Inputs the system fills back in after a background call; they render as report rows.
@@ -309,9 +328,7 @@ class TUICommandRenderer:
         self._assistant_stream = _StreamState()
         self._thinking_stream = _StreamState()
 
-        # Replay mode reuses the same event/state machine but does not need streaming UI.
-        # When enabled, we avoid bottom Live rendering and defer markdown rendering until
-        # the corresponding stream End event.
+        # Replay renders Markdown at visible boundaries and skips intermediate UI.
         self._replay_mode: bool = False
         self._replay_paints: OrderedDict[tuple[object, ...], _ReplayPaint] = OrderedDict()
         self._replay_paint_chars = 0
@@ -374,13 +391,17 @@ class TUICommandRenderer:
     def _visible(self, event: events.Event) -> bool:
         """Whether this event prints at the current detail level.
 
-        The policy lives in `transcript_detail`; each display method only asks,
-        after any bookkeeping it owns (e.g. session registration) has run.
+        A start event carries the identity even before the session is registered.
         """
+        is_sub_agent = (
+            event.sub_agent_state is not None
+            if isinstance(event, events.TaskStartEvent)
+            else self.is_sub_agent_session(event.session_id)
+        )
         return is_visible(
             event,
             detail=self._detail.current,
-            is_sub_agent=self.is_sub_agent_session(event.session_id),
+            is_sub_agent=is_sub_agent,
         )
 
     def set_replay_mode(self, enabled: bool) -> None:
@@ -388,7 +409,7 @@ class TUICommandRenderer:
 
         Replay mode is optimized for speed and stability:
         - Avoid Rich Live / bottom status rendering.
-        - Defer markdown stream rendering until End events.
+        - Coalesce markdown deltas until another session prints or the stream ends.
         """
 
         self._replay_mode = enabled
@@ -478,14 +499,11 @@ class TUICommandRenderer:
         """Render open stream prefixes after a tape rebuild.
 
         A rebuild that happens mid-turn ends with streams that started but have
-        not ended yet. Replay mode buffers their content without rendering, so
-        flush them once non-final here: the stabilized markdown prefix lands in
-        the rebuild capture while the stream object stays open, and live deltas
-        continue it seamlessly after the rebuild. An in-flight bash or thinking
-        tail is re-emitted to the prompt live area the same way.
+        not ended yet. Flush any remaining stable prefix before publishing the
+        rebuild, leaving the streams open for upcoming live deltas.
         """
-        self._flush_thinking()
-        self._flush_assistant()
+        self._flush_thinking(force=True)
+        self._flush_assistant(force=True)
         if self._bash_stream_active:
             self._render_bash_live_tail()
         if self._thinking_live_active:
@@ -709,15 +727,7 @@ class TUICommandRenderer:
         # Invisible lifecycle events must not split an otherwise continuous
         # tool block. TaskStart has not registered its session yet.
         event = getattr(cmd, "event", None)
-        if isinstance(event, events.Event) and not is_visible(
-            event,
-            detail=self._detail.current,
-            is_sub_agent=(
-                event.sub_agent_state is not None
-                if isinstance(event, events.TaskStartEvent)
-                else self.is_sub_agent_session(event.session_id)
-            ),
-        ):
+        if isinstance(event, events.Event) and not self._visible(event):
             return
 
         match cmd:
@@ -1157,7 +1167,7 @@ class TUICommandRenderer:
             theme=self.themes.thinking_markdown_theme,
             console=self.console,
             live_sink=None,
-            mark="∵",
+            mark=c_thinking.THINKING_MARK,
             mark_style=ThemeKey.THINKING,
             left_margin=MARKDOWN_LEFT_MARGIN,
             right_margin=MARKDOWN_RIGHT_MARGIN,
@@ -1184,11 +1194,39 @@ class TUICommandRenderer:
         self._flush_open_blocks(scoped=False)
         self._set_scrollback_boundary(False)
 
-    def _flush_thinking(self) -> None:
-        self._thinking_stream.render(transform=c_thinking.normalize_thinking_content)
+    def _flush_thinking(self, *, force: bool = False) -> None:
+        self._thinking_stream.render(transform=c_thinking.normalize_thinking_content, force=force)
 
-    def _flush_assistant(self) -> None:
-        self._assistant_stream.render()
+    def _flush_assistant(self, *, force: bool = False) -> None:
+        self._assistant_stream.render(force=force)
+
+    def _flush_streams_before_interleaved_output(self, cmd: RenderCommand) -> None:
+        owner = self._assistant_stream.session_id or self._thinking_stream.session_id
+        if owner is None:
+            return
+        match cmd:
+            case BackgroundTasksStatus() | AppendBashCommandOutput():
+                return
+            case RenderDeveloperMessage(event=event) if not c_developer.need_render_developer_message(event):
+                return
+            case RenderSubAgentBatchSummary():
+                pass
+            case (
+                RenderSubAgentResponse(session_id=session_id)
+                | RenderSubAgentThinking(session_id=session_id)
+                | RenderInterrupt(session_id=session_id)
+                | RenderCompactionSummary(session_id=session_id)
+                | RenderHandoff(session_id=session_id)
+            ):
+                if session_id is None or session_id == owner:
+                    return
+            case _:
+                event = getattr(cmd, "event", None)
+                if not isinstance(event, events.Event) or event.session_id == owner or not self._visible(event):
+                    return
+
+        self._flush_thinking(force=True)
+        self._flush_assistant(force=True)
 
     def _paint_final_markdown(self, stream: MarkdownStream, text: str, *, thinking: bool = False) -> None:
         if thinking:
@@ -1198,7 +1236,9 @@ class TUICommandRenderer:
             stream.update(text, final=True)
             return True
 
-        if "![" in text:
+        # Cached finals are standalone. An interleaved prefix already changed
+        # what this stream's final write should contain.
+        if stream.when or "![" in text:
             draw()
         else:
             self._replay_paint("thinking" if thinking else "assistant", draw, text)
@@ -1247,7 +1287,12 @@ class TUICommandRenderer:
                 key = ("task-wait", e.session_id, str(args.get("task_id") or ""))
                 if self._last_print_key == key:
                     return True
-                self._print_keyed(render_collaboration_call(e.tool_name, e.arguments, self._task_directory), key)
+                self._print_keyed(
+                    render_collaboration_call(
+                        e.tool_name, e.arguments, self._task_directory, detail=self._detail.current
+                    ),
+                    key,
+                )
                 return True
         if e.tool_name == tools.MESSAGE_PEER:
             # The body is the message itself, so its length follows the detail level.
@@ -1315,11 +1360,14 @@ class TUICommandRenderer:
         if is_sub_agent and e.is_error:
             style = ThemeKey.INTERRUPT if e.status == "aborted" else ThemeKey.ERROR
             self.print(
-                c_errors.render_tool_error(
-                    e.result,
-                    style=style,
-                    detail=self._detail.current,
-                    max_lines=c_tools.SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES,
+                AdaptiveIndent(
+                    c_errors.render_tool_error(
+                        e.result,
+                        style=style,
+                        detail=self._detail.current,
+                        max_lines=c_tools.SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES,
+                    ),
+                    c_tools.TOOL_SUBJECT_INDENT,
                 )
             )
             return True
@@ -1368,12 +1416,11 @@ class TUICommandRenderer:
         with self.session_print_context(e.session_id):
             self.print(c_developer.render_developer_message(e))
 
-        # Display images from @ file references and user attachments
-        if e.item.ui_extra:
-            for ui_item in e.item.ui_extra.items:
-                if isinstance(ui_item, (AtFileImagesUIItem, UserImagesUIItem)):
-                    for image_path in ui_item.paths:
-                        self.display_image(image_path)
+            if e.item.ui_extra:
+                for ui_item in e.item.ui_extra.items:
+                    if isinstance(ui_item, (AtFileImagesUIItem, UserImagesUIItem)):
+                        for image_path in ui_item.paths:
+                            self.display_image(image_path)
         return True
 
     def display_notice(self, e: events.NoticeEvent) -> None:
@@ -1744,6 +1791,15 @@ class TUICommandRenderer:
         self.register_session(event.session_id, event.sub_agent_state)
         if event.sub_agent_state is None or not self._visible(event):
             return
+        session = self._sessions[event.session_id]
+        session.last_assistant_reply = ""
+        parent = self._sessions.get(event.parent_session_id or "")
+        parent_state = parent.sub_agent_state if parent is not None else None
+        session.parent_label = (
+            " ".join(parent_state.sub_agent_desc.split()) or format_pascal_case(parent_state.sub_agent_type)
+            if parent_state is not None
+            else None
+        )
         with self.session_print_context(event.session_id):
             self.print(
                 c_sub_agent.render_sub_agent_call(
@@ -1752,6 +1808,7 @@ class TUICommandRenderer:
                     code_theme=self.themes.code_theme,
                     effective_model=event.model_id,
                     effective_effort=event.effort,
+                    parent_label=session.parent_label,
                 )
             )
         self._print_blank_line(event.session_id)
@@ -1779,7 +1836,12 @@ class TUICommandRenderer:
     def display_task_metadata(self, event: events.TaskMetadataEvent) -> None:
         if not self._visible(event):
             return
-        renderable = c_metadata.render_task_metadata(event, detail=self._detail.current)
+        task = self._task_directory.task(event.metadata.background_task_id)
+        renderable = c_metadata.render_task_metadata(
+            event,
+            detail=self._detail.current,
+            background_task_description=task_label(task) if task is not None else None,
+        )
         if renderable is None:
             return
         self.print(renderable)
@@ -1803,19 +1865,34 @@ class TUICommandRenderer:
     def display_task_finish(self, event: events.TaskFinishEvent) -> None:
         if not self._visible(event):
             return
-        sub_agent_state = self._sessions[event.session_id].sub_agent_state
-        if sub_agent_state is None:
+        session = self._sessions[event.session_id]
+        if events.is_cancelled_task_result(event.task_result):
+            self._print_sub_agent_finish(event.session_id, status="interrupted")
             return
-        with self.session_print_context(event.session_id):
-            self.print(
-                c_sub_agent.render_sub_agent_result(
-                    event.task_result,
-                    description=sub_agent_state.sub_agent_desc,
-                    sub_agent_color=self._current_sub_agent_color,
-                )
-            )
-        if event.task_result.strip():
+        result = event.task_result
+        normalized = result.strip()
+        self._print_sub_agent_finish(
+            event.session_id, status="done", result="" if normalized == session.last_assistant_reply else result
+        )
+        if normalized:
             self._task_directory.record_quoted_result(event.session_id)
+
+    def _print_sub_agent_finish(
+        self, session_id: str, *, status: Literal["done", "error", "interrupted"], result: str = ""
+    ) -> None:
+        session = self._sessions[session_id]
+        if session.sub_agent_state is not None:
+            with self.session_print_context(session_id):
+                self.print(
+                    c_sub_agent.render_sub_agent_result(
+                        session.sub_agent_state,
+                        result,
+                        status=status,
+                        color=session.color,
+                        code_theme=self.themes.code_theme,
+                        parent_label=session.parent_label,
+                    )
+                )
 
     def display_sub_agent_batch_summary(self, summaries: tuple[SubAgentSummary, ...]) -> None:
         summaries = tuple(summary for summary in summaries if self._task_directory.claim_summary(summary.session_id))
@@ -1903,6 +1980,8 @@ class TUICommandRenderer:
         else:
             self.print(content)
         if not event.can_retry:
+            if self.is_sub_agent_session(event.session_id):
+                self._print_sub_agent_finish(event.session_id, status="error")
             self.print()
 
     @staticmethod
@@ -1930,24 +2009,11 @@ class TUICommandRenderer:
             self._print_compaction_summary(summary, kept_items_brief)
 
     def _print_compaction_summary(self, summary: str, kept_items_brief: tuple[tuple[str, int, str], ...]) -> None:
-        stripped = summary.strip()
+        stripped = self._strip_summary_tags(summary).strip()
         if not stripped:
             return
-        stripped = self._strip_summary_tags(stripped)
-        self.print(
-            Rule(
-                Text("Context Compacted", style=ThemeKey.COMPACTION_SUMMARY),
-                characters="=",
-                style=ThemeKey.LINES,
-            )
-        )
         self.print()
-
-        # Limit panel width to min(100, terminal_width) minus left indent (2)
-        terminal_width = shutil.get_terminal_size().columns
-        panel_width = min(100, terminal_width) - 2
-
-        self.console.push_theme(self.themes.markdown_theme)
+        self.print(Text("※ Context Compacted", style=ThemeKey.COMPACTION_SUMMARY))
         content: RenderableType = NoInsetMarkdown(
             stripped, code_theme=self.themes.code_theme, style=ThemeKey.COMPACTION_SUMMARY
         )
@@ -1958,34 +2024,17 @@ class TUICommandRenderer:
                 ellipsis_style=ThemeKey.COMPACTION_SUMMARY,
                 expand_hint=EXPAND_DIFFS_HINT,
             )
-        panel = Panel(
-            content,
-            box=box.SIMPLE,
-            border_style=ThemeKey.LINES,
-            style=ThemeKey.COMPACTION_SUMMARY_PANEL,
-            width=panel_width,
-        )
-        self.print(Padding(panel, (0, 0, 0, MARKDOWN_LEFT_MARGIN)))
-        self.console.pop_theme()
+        with self.console.use_theme(self.themes.markdown_theme):
+            self.print(Quote(content, prefix=L0_CONTENT_PAD, style=Style()))
 
-        if kept_items_brief:
-            # Collect tool call counts (skip User/Assistant entries)
-            tool_counts: dict[str, int] = {}
-            for item_type, count, _ in kept_items_brief:
-                if item_type not in ("User", "Assistant"):
-                    tool_counts[item_type] = tool_counts.get(item_type, 0) + count
-
-            if tool_counts:
-                parts: list[str] = []
-                for tool_type, tool_count in tool_counts.items():
-                    if tool_count > 1:
-                        parts.append(f"{tool_type} x {tool_count}")
-                    else:
-                        parts.append(tool_type)
-                line = Text()
-                line.append("\nKept uncompacted: ", style=ThemeKey.COMPACTION_SUMMARY)
-                line.append(", ".join(parts), style=ThemeKey.COMPACTION_SUMMARY)
-                self.print(Padding(line, (0, 0, 0, MARKDOWN_LEFT_MARGIN), expand=False))
+        tool_counts: dict[str, int] = {}
+        for item_type, count, _ in kept_items_brief:
+            if item_type not in ("User", "Assistant"):
+                tool_counts[item_type] = tool_counts.get(item_type, 0) + count
+        if tool_counts:
+            parts = [f"{tool} x {count}" if count > 1 else tool for tool, count in tool_counts.items()]
+            line = Text(f"Kept uncompacted: {', '.join(parts)}", style=ThemeKey.COMPACTION_SUMMARY)
+            self.print(Quote(line, prefix=L0_CONTENT_PAD, style=Style()))
 
         self.print()
 
@@ -2286,6 +2335,7 @@ class TUICommandRenderer:
     async def _execute_commands(self, commands: list[RenderCommand]) -> list[RenderTaskFinish]:
         finished_tasks_to_notify: list[RenderTaskFinish] = []
         for cmd in commands:
+            self._flush_streams_before_interleaved_output(cmd)
             self._flush_open_blocks_before(cmd)
             log_debug(
                 f"{'[Cmd] [Replay]' if self._replay_mode else '[Cmd]'} [{cmd.__class__.__name__}]",
@@ -2323,15 +2373,13 @@ class TUICommandRenderer:
                     self.display_bash_command_delta(event)
                 case RenderBashCommandEnd(event=event):
                     self.display_bash_command_end(event)
-                case StartThinkingStream(session_id=_):
+                case StartThinkingStream(session_id=session_id):
                     # Compact mode previews reasoning in the prompt's live area
                     # instead of streaming it into the scrollback.
                     if self._compact:
                         self._start_thinking_live_tail()
                     elif not self._thinking_stream.is_active:
-                        self._thinking_stream.start(self._new_thinking_mdstream())
-                        if not self._replay_mode:
-                            self._thinking_stream.render(transform=c_thinking.normalize_thinking_content)
+                        self._thinking_stream.start(session_id, self._new_thinking_mdstream())
                 case AppendThinking(session_id=_, content=content):
                     if self._compact:
                         self._append_thinking_live_tail(content)
@@ -2357,16 +2405,23 @@ class TUICommandRenderer:
                         self.console.use_theme(self.themes.thinking_markdown_theme),
                         self.session_print_context(session_id),
                     ):
-                        self._replay_paint(
+                        rendered = self._replay_paint(
                             "sub-agent-thinking",
                             lambda: self._print_if_present(
                                 c_thinking.render_sub_agent_thinking(content, code_theme=self.themes.code_theme)
                             ),
                             content,
                         )
-                case StartAssistantStream(session_id=_):
+                    if rendered:
+                        self._print_blank_line(session_id)
+                case RenderSubAgentResponse(session_id=session_id, content=content):
+                    with self.session_print_context(session_id):
+                        self.print(c_sub_agent.render_sub_agent_response(content, code_theme=self.themes.code_theme))
+                        self._sessions[session_id].last_assistant_reply = content.strip()
+                    self._print_blank_line(session_id)
+                case StartAssistantStream(session_id=session_id):
                     if not self._assistant_stream.is_active:
-                        self._assistant_stream.start(self._new_assistant_mdstream())
+                        self._assistant_stream.start(session_id, self._new_assistant_mdstream())
                 case AppendAssistant(session_id=_, content=content):
                     if self._assistant_stream.is_active:
                         self._assistant_stream.append(content)

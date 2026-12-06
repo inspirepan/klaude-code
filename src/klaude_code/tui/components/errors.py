@@ -25,8 +25,7 @@ def render_tool_error(
     detail: Detail = Detail.COMPACT,
     max_lines: int | None = None,
 ) -> RenderableType:
-    """Render error with indent for tool results."""
-    grid = create_grid()
+    """Render the body of a tool error."""
     message = error_msg.plain if isinstance(error_msg, Text) else error_msg
     if detail.is_compact:
         rendered = truncate_head(message)
@@ -36,5 +35,4 @@ def render_tool_error(
         rendered = Text(message)
     rendered.style = style
     rendered.overflow = "fold"
-    grid.add_row(Text(" "), rendered)
-    return grid
+    return rendered

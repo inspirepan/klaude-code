@@ -1,4 +1,5 @@
 import re
+from typing import Literal
 
 from rich import box
 from rich.console import Group, RenderableType
@@ -173,13 +174,10 @@ def render_sub_agent_call(
     code_theme: str = "monokai",
     effective_model: str | None = None,
     effective_effort: str | None = None,
+    parent_label: str | None = None,
 ) -> RenderableType:
     """Render sub-agent tool call header and prompt body."""
-    name_style = Style(color=style.color if style else None, bold=True, reverse=True)
-    desc_style = Style(color=style.color if style else None, bgcolor=style.bgcolor if style else None)
-    name = Text(f" {format_pascal_case(e.sub_agent_type)} ", style=name_style)
-    desc = Text(f" {e.sub_agent_desc} ", style=desc_style)
-    header = Text.assemble(name, " ", desc)
+    header = _render_sub_agent_identity(e, style, parent_label=parent_label)
     if e.model:
         header.append(
             f" [model override: {format_model_with_effort(e.model, effective_effort)}]",
@@ -203,28 +201,44 @@ def render_sub_agent_call(
     return Group(*elements)
 
 
+def _render_sub_agent_identity(
+    state: SubAgentState,
+    color: Style | None,
+    *,
+    parent_label: str | None = None,
+) -> Text:
+    name_style = Style(color=color.color if color else None, bold=True, reverse=True)
+    header = Text.assemble((f"{format_pascal_case(state.sub_agent_type)} ", name_style))
+    description = " ".join(state.sub_agent_desc.split())
+    if parent_label:
+        description = f"{parent_label} › {description or format_pascal_case(state.sub_agent_type)}"
+    if description:
+        header.append(f" {description}", style=Style(color=color.color if color else None))
+    return header
+
+
+def render_sub_agent_response(content: str, *, code_theme: str, mark: str = "●") -> RenderableType:
+    return TreeQuote.for_tool_call(
+        NoInsetMarkdown(content, code_theme=code_theme),
+        mark=mark,
+        style=ThemeKey.TOOL_RESULT,
+        style_first=ThemeKey.TOOL_RESULT,
+    )
+
+
 def render_sub_agent_result(
+    state: SubAgentState,
     result: str,
     *,
-    description: str | None = None,
-    sub_agent_color: Style | None = None,
+    status: Literal["done", "error", "interrupted"],
+    color: Style | None,
+    code_theme: str,
+    parent_label: str | None = None,
 ) -> RenderableType:
-    stripped_result = result.strip()
-
-    elements: list[RenderableType] = []
-    if description:
-        elements.append(
-            Text(
-                f" {description} ",
-                style=Style(bold=True, color=sub_agent_color.color, bgcolor=sub_agent_color.bgcolor)
-                if sub_agent_color
-                else ThemeKey.TOOL_RESULT_BOLD,
-            )
-        )
-
-    if not stripped_result:
-        return Text()
-
-    elements.append(Text(stripped_result, style=ThemeKey.TOOL_RESULT))
-
-    return Group(*elements)
+    header = _render_sub_agent_identity(state, color, parent_label=parent_label)
+    status_style = {"done": ThemeKey.METADATA_GREEN, "error": ThemeKey.ERROR, "interrupted": ThemeKey.INTERRUPT}
+    header.append(" · ", style=ThemeKey.METADATA_DIM)
+    header.append(status, style=status_style[status])
+    if not result.strip():
+        return header
+    return Group(header, render_sub_agent_response(result, code_theme=code_theme, mark=" "))

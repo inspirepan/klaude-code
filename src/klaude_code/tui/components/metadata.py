@@ -17,22 +17,22 @@ from klaude_code.tui.components.common import (
     format_pascal_case,
 )
 from klaude_code.tui.components.rich.theme import ThemeKey
+from klaude_code.tui.layout import L0_CONTENT_INDENT, L1_MARK_PAD, L2_MARK_INDENT
 from klaude_code.tui.transcript_detail import Detail
 
 METADATA_MIN_DETAILS_WIDTH_FOR_SINGLE_LINE_IDENTITY = 60
 
-# Cell width of tree guide prefixes like "  ├─ " (see _RoundedTree.TREE_GUIDES).
-TREE_GUIDE_WIDTH = 5
+TREE_GUIDE_WIDTH = L2_MARK_INDENT + L0_CONTENT_INDENT
+_TREE_BRANCH = f"{L1_MARK_PAD}├─ "
+_TREE_LAST_BRANCH = f"{L1_MARK_PAD}╰─ "
 METRIC_COLUMN_GAP = 2
 MIN_SUB_AGENTS_FOR_ALIGNMENT = 2
 
 
 class _RoundedTree(Tree):
     TREE_GUIDES: ClassVar[list[tuple[str, str, str, str]]] = [
-        ("     ", "  │  ", "  ├─ ", "  ╰─ "),
-        ("     ", "  │  ", "  ├─ ", "  ╰─ "),
-        ("     ", "  │  ", "  ├─ ", "  ╰─ "),
-    ]
+        (" " * TREE_GUIDE_WIDTH, f"{L1_MARK_PAD}│   ", f"{_TREE_BRANCH} ", f"{_TREE_LAST_BRANCH} ")
+    ] * 3
 
 
 def _currency_symbol(currency: str) -> str:
@@ -92,7 +92,7 @@ def _should_split_sub_agent_identity(metadata: TaskMetadata, *, max_width: int) 
     if not metadata.sub_agent_name:
         return False
 
-    name_cells = cell_len(f" {metadata.sub_agent_name} ")
+    name_cells = cell_len(f"{metadata.sub_agent_name} ")
     model_cells = cell_len(_model_display_name(metadata))
     one_line_cells = name_cells + 1 + model_cells
     split_cells = max(name_cells, model_cells)
@@ -109,18 +109,12 @@ def _build_identity_text(metadata: TaskMetadata, *, split_sub_agent_and_model: b
     has_description = bool(metadata.description)
 
     if metadata.sub_agent_name:
-        identity.append_text(Text(f" {metadata.sub_agent_name} ", style=ThemeKey.METADATA_SUB_AGENT_NAME))
+        identity.append_text(Text(f"{metadata.sub_agent_name} ", style=ThemeKey.METADATA_SUB_AGENT_NAME))
         if has_description:
             identity.append_text(Text(" ", style=ThemeKey.METADATA))
             identity.append_text(Text(metadata.description or "", style=ThemeKey.METADATA_ITALIC))
 
-        if has_description:
-            if split_sub_agent_and_model:
-                identity.append_text(Text("\n", style=ThemeKey.METADATA))
-                identity.append_text(Text(" ", style=ThemeKey.METADATA_DIM))
-            else:
-                identity.append_text(Text(" ", style=ThemeKey.METADATA_DIM))
-        elif split_sub_agent_and_model:
+        if split_sub_agent_and_model:
             identity.append("\n")
         else:
             identity.append_text(Text(" ", style=ThemeKey.METADATA))
@@ -399,7 +393,7 @@ def _build_aligned_identity_line(metadata: TaskMetadata, *, badge_width: int, de
     """Render a sub-agent identity line with badge/description columns padded to shared widths."""
     line = Text()
     if badge_width:
-        badge = f" {metadata.sub_agent_name} " if metadata.sub_agent_name else ""
+        badge = f"{metadata.sub_agent_name} " if metadata.sub_agent_name else ""
         if badge:
             line.append(badge, style=ThemeKey.METADATA_SUB_AGENT_NAME)
         line.append(" " * (badge_width - cell_len(badge) + 1))
@@ -444,7 +438,7 @@ def _build_aligned_sub_agent_rows(
         return None
 
     badge_width = max(
-        (cell_len(f" {meta.sub_agent_name} ") for meta in sub_agents if meta.sub_agent_name),
+        (cell_len(f"{meta.sub_agent_name} ") for meta in sub_agents if meta.sub_agent_name),
         default=0,
     )
     description_width = max((cell_len(meta.description or "") for meta in sub_agents), default=0)
@@ -687,21 +681,24 @@ class _CompactTaskMetadataRenderable:
             lines.append(
                 _build_compact_row(
                     metadata,
-                    prefix="  ├─" if costs or index < len(sub_agents) - 1 else "  ╰─",
+                    prefix=_TREE_BRANCH if costs or index < len(sub_agents) - 1 else _TREE_LAST_BRANCH,
                     max_width=max_width,
                 )
             )
         if costs:
-            lines.append(_build_compact_total_cost_row(costs, prefix="  ╰─", max_width=max_width))
+            lines.append(_build_compact_total_cost_row(costs, prefix=_TREE_LAST_BRANCH, max_width=max_width))
         yield Group(*lines)
 
 
 class _TaskMetadataRenderable:
     """Width-aware renderer for a task metadata block (main agent + sub-agent tree)."""
 
-    def __init__(self, metadata: TaskMetadataItem, *, interrupted: bool) -> None:
+    def __init__(
+        self, metadata: TaskMetadataItem, *, interrupted: bool, background_task_description: str | None
+    ) -> None:
         self.metadata = metadata
         self.interrupted = interrupted
+        self.background_task_description = background_task_description
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         max_width = max(1, getattr(options, "max_width", options.size.width))
@@ -709,7 +706,10 @@ class _TaskMetadataRenderable:
         sub_agents = self.metadata.sub_agent_task_metadata
         if self.metadata.background_task_id is not None:
             grid = create_grid()
-            for meta in sub_agents:
+            entries = sub_agents or ([main] if _has_compact_content(main) or self.background_task_description else [])
+            for index, meta in enumerate(entries):
+                if index == 0 and not meta.description and self.background_task_description:
+                    meta = meta.model_copy(update={"description": self.background_task_description})
                 grid.add_row(
                     Text("•", style=ThemeKey.METADATA),
                     render_metadata_content(meta, interrupted=self.interrupted),
@@ -746,7 +746,9 @@ class _TaskMetadataRenderable:
         yield tree
 
 
-def render_task_metadata(e: events.TaskMetadataEvent, *, detail: Detail = Detail.FULL) -> RenderableType | None:
+def render_task_metadata(
+    e: events.TaskMetadataEvent, *, detail: Detail = Detail.FULL, background_task_description: str | None = None
+) -> RenderableType | None:
     """Render task metadata including main agent and sub-agents."""
     interrupted = e.is_partial or e.metadata.is_partial
     if detail.is_compact:
@@ -756,4 +758,6 @@ def render_task_metadata(e: events.TaskMetadataEvent, *, detail: Detail = Detail
         if not has_content:
             return None
         return _CompactTaskMetadataRenderable(e.metadata, interrupted=interrupted)
-    return _TaskMetadataRenderable(e.metadata, interrupted=interrupted)
+    return _TaskMetadataRenderable(
+        e.metadata, interrupted=interrupted, background_task_description=background_task_description
+    )

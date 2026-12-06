@@ -98,6 +98,7 @@ from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.model_selector import ModelSelectionResult, ModelSelectOverlay
 from klaude_code.tui.terminal.program_status import ProgramStatusReporter
 from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay
+from klaude_code.tui.transcript_detail import TranscriptDetail
 from klaude_code.tui.workspace import active_work_dir
 
 # Style class tokens used by the REPL prompt. The concrete colors live in
@@ -331,6 +332,7 @@ class PromptToolkitInput(InputProviderABC):
         draft_store: SessionDraftStore | None = None,
         get_model_label: Callable[[], str | None] | None = None,
         get_provider_label: Callable[[], str | None] | None = None,
+        transcript_detail: TranscriptDetail | None = None,
     ):
         self._exit_as_input = exit_as_input
         self._prompt_text = prompt
@@ -366,6 +368,7 @@ class PromptToolkitInput(InputProviderABC):
         self._external_editor_task: asyncio.Task[None] | None = None
         self._session_id: str | None = None
         self._draft_store = draft_store
+        self._transcript_detail = transcript_detail
         self._draft_timer: asyncio.TimerHandle | None = None
         self._prompt_suggestion: str | None = None
         self._toast: tuple[str, str] | None = None
@@ -1433,7 +1436,7 @@ class PromptToolkitInput(InputProviderABC):
         )
 
     def _running_input_hint_lines(self, columns: int, rows: int) -> list[StyleAndTextTuples]:
-        if not self._agent_running or self._toast is not None:
+        if not self._agent_running:
             return []
 
         # Leave space for the editor, its rules, the context and status rows.
@@ -1480,16 +1483,18 @@ class PromptToolkitInput(InputProviderABC):
                 with contextlib.suppress(RuntimeError):
                     self._toast_timer = asyncio.get_running_loop().call_later(remaining, self.clear_toast)
         columns = max(1, width - L0_CONTENT_INDENT)
+        accepts_completion = self._enter_accepts_completion()
         if self._toast is not None:
-            fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD)
+            fragments = self._build_prompt_context_fragments(prefix=L0_CONTENT_PAD, width=width)
             style, message = self._toast
             if fragment_list_width(fragments) + get_cwidth(f" · {message}") <= width:
                 fragments.append((style, f" · {message}"))
             else:
-                fragments[:] = [("", L0_CONTENT_PAD), (style, message)]
+                toast = Text(message)
+                toast.truncate(columns, overflow="ellipsis")
+                fragments[:] = [("", L0_CONTENT_PAD), (style, toast.plain)]
         else:
             hints: list[StyleAndTextTuples] = []
-            accepts_completion = self._enter_accepts_completion()
             if accepts_completion:
                 hints.append([(CLASS_META, " · enter to accept")])
             elif not self._agent_running:
@@ -1502,9 +1507,21 @@ class PromptToolkitInput(InputProviderABC):
                 running_hint=self._bottom_bar.running_separator_label,
                 hints=tuple(hints),
             )
-            if self._agent_running and not accepts_completion:
-                for line in self._running_input_hint_lines(columns, size.rows):
-                    fragments.extend([("", "\n"), ("", L0_CONTENT_PAD), *line])
+            mode_hint = self._transcript_detail.footer_hint if self._transcript_detail is not None else None
+            if mode_hint is not None:
+                full, short = mode_hint
+                remaining = width - fragment_list_width(fragments)
+                if get_cwidth(f" · {full}") <= remaining:
+                    fragments.append((CLASS_META, f" · {full}"))
+                elif get_cwidth(f" · {short}") <= remaining:
+                    fragments.append((CLASS_META, f" · {short}"))
+                else:
+                    hint_text = Text(short)
+                    hint_text.truncate(columns, overflow="ellipsis")
+                    fragments[:] = [("", L0_CONTENT_PAD), (CLASS_META, hint_text.plain)]
+        if self._agent_running and not accepts_completion:
+            for line in self._running_input_hint_lines(columns, size.rows):
+                fragments.extend([("", "\n"), ("", L0_CONTENT_PAD), *line])
         for line in self._bottom_bar.metadata_footer_lines:
             metadata = Text(line)
             metadata.truncate(columns, overflow="ellipsis")
@@ -1517,7 +1534,7 @@ class PromptToolkitInput(InputProviderABC):
         if self._is_picker_open():
             return 1
         metadata_rows = len(self._bottom_bar.metadata_footer_lines)
-        if not self._agent_running or self._toast is not None:
+        if not self._agent_running:
             return 1 + max(1, metadata_rows)
         size = get_app().output.get_size()
         columns = max(1, size.columns - L0_CONTENT_INDENT)

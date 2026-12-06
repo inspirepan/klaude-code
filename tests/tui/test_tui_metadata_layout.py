@@ -1,10 +1,16 @@
+import asyncio
+import io
+
 import pytest
 from rich.console import Console
 
 from klaude_code.protocol import events
+from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
+from klaude_code.tui.commands import BackgroundTasksStatus, RenderTaskMetadata
 from klaude_code.tui.components.metadata import render_task_metadata
 from klaude_code.tui.components.rich.theme import get_theme
+from klaude_code.tui.renderer import TUICommandRenderer
 from klaude_code.tui.transcript_detail import Detail
 
 
@@ -225,6 +231,21 @@ def test_multiple_sub_agents_fall_back_to_flow_style_on_narrow_console() -> None
     assert " · " not in output
 
 
+@pytest.mark.parametrize("width", [60, 200])
+def test_child_cost_tree_starts_guides_at_col_two_and_content_at_col_six(width: int) -> None:
+    lines = _render_metadata(_multi_sub_agent_event(), width=width, compact=False).splitlines()
+    identity_rows = [line for line in lines if "general-purpose" in line]
+    assert len(identity_rows) == 2
+    assert all(line.index("├") == 2 and line.index("general-purpose") == 6 for line in identity_rows)
+    metric_rows = [line for line in lines if line.lstrip(" │").startswith("in ")]
+    assert len(metric_rows) == 2
+    assert all(line.index("│") == 2 and line.index("in ") == 6 for line in metric_rows)
+    if width == 60:
+        model_rows = [line for line in lines if "sub-model" in line]
+        assert len(model_rows) == 2
+        assert all(line.index("│") == 2 and line.index("sub-model") == 6 for line in model_rows)
+
+
 def test_single_sub_agent_keeps_flow_style() -> None:
     event = events.TaskMetadataEvent(
         session_id="test",
@@ -338,9 +359,9 @@ def test_compact_task_metadata_shows_sub_agents_and_currency_totals() -> None:
 
     assert _render_metadata(event, width=160, compact=True).splitlines() == [
         "• main-model via main ↑1k ↓200 ¥0.0200",
-        "  ├─ Finder: scan repo Sub Model via sub ↑2k ↓300 $0.0100 5s",
-        "  ├─ GeneralPurpose: apply fix other-model via Other Provider ↑3k ↓400 ¥0.0300 8s",
-        "  ╰─ total cost ¥0.0500 $0.0100",
+        "  ├─  Finder: scan repo Sub Model via sub ↑2k ↓300 $0.0100 5s",
+        "  ├─  GeneralPurpose: apply fix other-model via Other Provider ↑3k ↓400 ¥0.0300 8s",
+        "  ╰─  total cost ¥0.0500 $0.0100",
     ]
     expanded = _render_metadata(event, width=160, compact=False)
     assert "• main-model via main" in expanded
@@ -392,7 +413,7 @@ def test_compact_sub_agent_truncates_identity_before_input_and_output_tokens() -
     )
 
     sub_agent_line = _render_metadata(event, width=25, compact=True).splitlines()[1]
-    assert sub_agent_line == "  ╰─ GeneralP… ↑50k ↓100k"
+    assert sub_agent_line == "  ╰─  General… ↑50k ↓100k"
 
 
 def test_expanded_task_metadata_marks_interrupt_and_uses_compact_tree_guides() -> None:
@@ -416,8 +437,8 @@ def test_expanded_task_metadata_marks_interrupt_and_uses_compact_tree_guides() -
 
     lines = _render_metadata(event, width=120, compact=False).splitlines()
     assert "• main-model interrupted" in lines[0]
-    assert any(line.startswith("  ├─ ") and "finder  Sub Model via Sub Provider" in line for line in lines)
-    assert lines[-1] == "  ╰─ total cost $0.0100"
+    assert any(line.startswith("  ├─  ") and "finder  Sub Model via Sub Provider" in line for line in lines)
+    assert lines[-1] == "  ╰─  total cost $0.0100"
 
 
 def test_task_metadata_hides_zero_total_cost_in_both_modes() -> None:
@@ -449,7 +470,7 @@ def test_expanded_background_metadata_has_no_empty_parent_or_redundant_total(wid
 
     output = _render_metadata(event, width=width, compact=False)
     lines = output.splitlines()
-    assert lines[0].startswith("•  general-purpose  scan repo")
+    assert lines[0].startswith("• general-purpose  scan repo")
     assert "in 10k out 2k" in output
     assert "cost $0.5000" in output
     assert "3m00s" in output and "5 steps" in output
@@ -457,6 +478,40 @@ def test_expanded_background_metadata_has_no_empty_parent_or_redundant_total(wid
     assert "total cost" not in output
     assert not any(mark in output for mark in ("├─", "╰─"))
     assert all(not line.startswith("in ") for line in lines)
+
+
+@pytest.mark.parametrize("width", [60, 160])
+def test_expanded_background_cost_uses_its_task_description_from_the_snapshot(width: int) -> None:
+    output = io.StringIO()
+    renderer = TUICommandRenderer()
+    renderer.set_transcript_detail(Detail.FULL)
+    renderer.console = Console(file=output, width=width, theme=renderer.themes.app_theme)
+    task = BackgroundTaskSnapshot(
+        ref=TaskReference(kind="agent", owner_session_id="main", task_id="task-a", run_id="run-a"),
+        status="completed",
+        description="Inspect parser",
+        started_at=1,
+        delivery_id="task-result:task-a",
+    )
+    metadata = events.TaskMetadataEvent(
+        session_id="main",
+        metadata=TaskMetadataItem(
+            background_task_id="task-a",
+            sub_agent_task_metadata=[
+                TaskMetadata(sub_agent_name="finder", model_name="sub-model", usage=Usage(input_cost=0.025))
+            ],
+        ),
+    )
+    asyncio.run(
+        renderer.execute(
+            [
+                BackgroundTasksStatus(events.BackgroundTasksUpdatedEvent(session_id="main", tasks=[task])),
+                RenderTaskMetadata(metadata),
+            ]
+        )
+    )
+    assert "• finder  Inspect parser" in output.getvalue()
+    assert "cost $0.0250" in output.getvalue()
 
 
 def test_compact_task_metadata_hides_empty_block() -> None:

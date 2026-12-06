@@ -25,6 +25,7 @@ from prompt_toolkit.layout.mouse_handlers import MouseHandlers
 from prompt_toolkit.layout.processors import TransformationInput
 from prompt_toolkit.layout.screen import Screen, WritePosition
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.utils import get_cwidth
 from rich.text import Text
 
 from klaude_code.protocol import message, op
@@ -48,6 +49,7 @@ from klaude_code.tui.input.prompt_toolkit import (
 from klaude_code.tui.layout import STATUS_SPINNER_FRAMES
 from klaude_code.tui.renderer import TUICommandRenderer
 from klaude_code.tui.terminal.selector import SelectItem
+from klaude_code.tui.transcript_detail import TranscriptDetail
 
 
 def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> PromptToolkitInput:
@@ -75,6 +77,7 @@ def _build_input(text: str, *, invalidations: SimpleNamespace | None = None) -> 
     prompt_input._next_prefill_text = None
     prompt_input._resumed_buffer_text = None
     prompt_input._prompt_suggestion = None
+    prompt_input._transcript_detail = None
     prompt_input._toast = None
     prompt_input._toast_timer = None
     prompt_input._idle_exit_deadline = None
@@ -1573,6 +1576,45 @@ def test_input_footer_renders_interrupt_hint_after_context() -> None:
         ("class:accent.cyan", "tab"),
         ("class:prompt-context", " task input"),
     ]
+
+
+@pytest.mark.parametrize("columns", [24, 200])
+@pytest.mark.parametrize("running", [False, True])
+def test_transcript_mode_and_toast_reuse_footer_row(columns: int, running: bool) -> None:
+    prompt = _build_input("")
+    detail = TranscriptDetail()
+    prompt._transcript_detail = detail
+    prompt._agent_running = running
+    prompt.set_status_lines((_metadata("in 10 · out 2"),))
+    output = SimpleNamespace(get_size=lambda: Size(rows=30, columns=columns))
+
+    def footer() -> list[str]:
+        return "".join(text for _, text, *_ in prompt._get_input_footer_fragments()).splitlines()
+
+    with patch("klaude_code.tui.input.prompt_toolkit.get_app", return_value=SimpleNamespace(output=output)):
+        original = footer()
+        height = prompt._get_reserved_non_input_rows()
+        assert " · expanded" not in original[0] and " · diffs" not in original[0]
+        detail.toggle()
+        expected = "expanded" if columns == 24 else "expanded · ctrl-o"
+        assert footer()[0].endswith(expected)
+        assert footer()[1:] == original[1:]
+        assert prompt._get_reserved_non_input_rows() == height
+        prompt.show_toast("Expanded view")
+        assert footer()[0].endswith("Expanded view")
+        assert footer()[1:] == original[1:]
+        assert prompt._get_reserved_non_input_rows() == height
+        prompt.clear_toast()
+        assert footer()[0].endswith(expected)
+        detail.toggle()
+        detail.toggle_diffs()
+        expected = "diffs" if columns == 24 else "diffs expanded · ctrl-t"
+        assert footer()[0].endswith(expected)
+        assert get_cwidth(footer()[0]) <= columns
+        assert footer()[1:] == original[1:]
+        assert prompt._get_reserved_non_input_rows() == height
+        detail.toggle_diffs()
+        assert footer() == original
 
 
 @pytest.mark.parametrize(

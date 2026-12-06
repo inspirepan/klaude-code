@@ -3,14 +3,22 @@ from __future__ import annotations
 import asyncio
 import io
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 from rich.console import Console
 from rich.segment import Segment
 
 from klaude_code.protocol import events, message, tools
-from klaude_code.protocol.models import DeveloperUIExtra, MarkdownDocUIExtra, SkillActivatedUIItem, SubAgentState
+from klaude_code.protocol.models import (
+    AtFileImagesUIItem,
+    DeveloperUIExtra,
+    MarkdownDocUIExtra,
+    SkillActivatedUIItem,
+    SubAgentState,
+)
 from klaude_code.protocol.peer import PeerMessage
+from klaude_code.tui import renderer as renderer_module
 from klaude_code.tui.commands import (
     AppendAssistant,
     AppendThinking,
@@ -315,8 +323,8 @@ def test_existing_boundary_is_not_duplicated_before_next_input() -> None:
 
     rendered = output.getvalue()
     lines = [line.rstrip() for line in rendered.splitlines()]
-    notice_index = lines.index("Log file: /tmp/debug.log")
-    assert lines[notice_index : notice_index + 3] == ["Log file: /tmp/debug.log", "", "❯ next"]
+    notice_index = lines.index("  › Log file: /tmp/debug.log")
+    assert lines[notice_index : notice_index + 3] == ["  › Log file: /tmp/debug.log", "", "❯ next"]
 
 
 def test_side_question_wraps_long_answer_without_truncating() -> None:
@@ -459,7 +467,7 @@ def test_developer_and_tool_group_is_continuous_until_next_standard_block() -> N
     lines = [line.rstrip() for line in output.getvalue().splitlines()]
     first_developer = next(index for index, line in enumerate(lines) if "commit" in line)
     second_developer = next(index for index, line in enumerate(lines) if "submit-pr" in line)
-    notice = lines.index("done")
+    notice = lines.index("  › done")
     assert "" not in lines[first_developer : second_developer + 1]
     assert lines[second_developer + 1 : notice] == [""]
 
@@ -520,6 +528,8 @@ def test_long_error_keeps_first_and_last_three_lines(child: bool, can_retry: boo
     expected = source_lines
     if line_count > 6:
         expected = [*source_lines[:3], f"… (more {line_count - 6} lines)", *source_lines[-3:]]
+    if child and not can_retry:
+        expected = [*expected, "Finder  review · error"]
     assert lines == expected
     assert event.error_message == "\n".join(source_lines)
 
@@ -709,7 +719,7 @@ def test_sub_agent_finish_result_does_not_include_trailing_quote_blank_line() ->
         )
     )
 
-    assert output.getvalue().endswith("▌  searching \n▌ done\n")
+    assert [line.rstrip() for line in output.getvalue().splitlines()][-2:] == ["▌ Finder  searching · done", "▌   done"]
 
 
 def test_sub_agent_finish_blank_line_after_result_is_not_quoted() -> None:
@@ -738,8 +748,9 @@ def test_sub_agent_finish_blank_line_after_result_is_not_quoted() -> None:
 
     asyncio.run(renderer.execute(commands))
 
-    assert output.getvalue().endswith("▌  searching \n▌ done\n\n")
-    assert not output.getvalue().endswith("▌  searching \n▌ done\n▌ \n")
+    lines = output.getvalue().splitlines()
+    assert [line.rstrip() for line in lines[-3:-1]] == ["▌ Finder  searching · done", "▌   done"]
+    assert lines[-1] == ""
 
 
 def test_sub_agent_developer_and_tool_blocks_have_no_blank_lines_between_them() -> None:
@@ -958,19 +969,94 @@ def test_sub_agent_thinking_content_uses_scoped_quote() -> None:
     )
 
     rendered = output.getvalue()
-    assert "▌ Full reasoning" in rendered
-    assert "▌  • first detail" in rendered
-    assert "▌  • second detail" in rendered
+    assert "▌ ∵ Full reasoning" in rendered
+    assert "▌    • first detail" in rendered
+    assert "▌    • second detail" in rendered
     assert "Thought for" not in rendered
 
 
-def test_child_compaction_kept_items_share_the_quote_margin() -> None:
+def test_child_thinking_leaves_one_scoped_row_before_adjacent_tools() -> None:
+    renderer, output = _renderer_and_output()
+    renderer.set_transcript_detail(Detail.FULL)
+    child = "child"
+    renderer.register_session(
+        child, SubAgentState(sub_agent_type="finder", sub_agent_desc="review", sub_agent_prompt="")
+    )
+    commands: list[RenderCommand] = [RenderSubAgentThinking(session_id=child, content="**Check the inputs**")]
+    for name in ("before.py", "after.py"):
+        commands.append(
+            RenderToolCall(
+                event=events.ToolCallEvent(
+                    session_id=child, tool_call_id=name, tool_name=tools.READ, arguments=f'{{"file_path":"{name}"}}'
+                )
+            )
+        )
+    asyncio.run(renderer.execute(commands))
+    thinking, separator, first_tool, second_tool = output.getvalue().splitlines()
+    assert thinking.rstrip() == "▌ ∵ Check the inputs"
+    assert separator == "▌ "
+    assert first_tool.startswith("▌ → Read") and "before.py" in first_tool
+    assert second_tool.startswith("▌ → Read") and "after.py" in second_tool
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_compaction_summary_uses_one_outer_separator_and_aligned_body(child: bool) -> None:
     renderer, output = _renderer_and_output()
     renderer.register_session(
         "child", SubAgentState(sub_agent_type="finder", sub_agent_desc="review", sub_agent_prompt="")
     )
-    renderer.display_compaction_summary("summary", (("Read", 2, "file.py"),), session_id="child")
-    assert "▌ Kept uncompacted: Read x 2\n" in output.getvalue()
+    session_id = "child" if child else "main"
+    renderer.display_compaction_summary("**summary**", (("Read", 2, "file.py"),), session_id=session_id)
+    gutter = "▌ " if child else ""
+    assert [line.rstrip() for line in output.getvalue().splitlines()] == [
+        gutter.rstrip(),
+        f"{gutter}※ Context Compacted",
+        f"{gutter}  summary",
+        f"{gutter}  Kept uncompacted: Read x 2",
+        gutter.rstrip(),
+    ]
+
+
+def test_child_developer_image_anchor_and_missing_file_share_its_gutter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    renderer, output = _renderer_and_output()
+    renderer.set_transcript_detail(Detail.FULL)
+    renderer.console.width = 200
+    child = "child"
+    renderer.register_session(
+        child, SubAgentState(sub_agent_type="finder", sub_agent_desc="review", sub_agent_prompt="")
+    )
+    path = tmp_path / "present.png"
+    path.touch()
+    missing = tmp_path / "missing.png"
+    captures: list[str] = []
+
+    def record_image(file_path: str, *, file: io.StringIO) -> None:
+        captures.append(file_path)
+        file.write("<image>\n")
+
+    monkeypatch.setattr(renderer_module, "print_kitty_image", record_image)
+    event = events.DeveloperMessageEvent(
+        session_id=child,
+        item=message.DeveloperMessage(
+            parts=[], ui_extra=DeveloperUIExtra(items=[AtFileImagesUIItem(paths=[str(path), str(missing)])])
+        ),
+    )
+    asyncio.run(
+        renderer.execute(
+            [
+                RenderDeveloperMessage(event=event),
+                RenderNotice(event=events.NoticeEvent(session_id=child, content="Child note")),
+            ]
+        )
+    )
+    lines = output.getvalue().splitlines()
+    anchors = [line for line in lines if line.startswith("▌ + Attached image")]
+    assert len(anchors) == 2 and "present.png" in anchors[0] and "missing.png" in anchors[1]
+    assert captures == [str(path)] and lines.index(anchors[0]) < lines.index("<image>")
+    assert any(line.startswith("▌           Image not found:") and "missing.png" in line for line in lines)
+    assert any(line.rstrip() == "▌ › Child note" for line in lines)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])

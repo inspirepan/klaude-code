@@ -131,6 +131,8 @@ def test_overlay_renders_on_the_grid_and_yields_rows_to_the_prompt() -> None:
         assert len(key_rows) == 17
         assert all(line.startswith(L0_CONTENT_PAD) for line in key_rows)
         assert len({line.index("│") for line in key_rows}) == 1
+        assert any("ctrl-o" in line and "toggle expanded view" in line for line in key_rows)
+        assert any("ctrl-t" in line and "fold or expand diffs & summaries" in line for line in key_rows)
         assert key_rows[0].index("│") % 2 == 0
         assert L0_CONTENT_PAD + "any key to close" in lines
 

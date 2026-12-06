@@ -76,6 +76,8 @@ _HIDDEN_IN: Mapping[type[events.Event], frozenset[Quadrant]] = {
     # main agent's own start/finish is implied by the surrounding prompt.
     events.TaskStartEvent: ONLY_FULL_SUB_AGENT,
     events.TaskFinishEvent: ONLY_FULL_SUB_AGENT,
+    events.AssistantTextEndEvent: COMPACT_SUB_AGENT,
+    events.ResponseCompleteEvent: COMPACT_SUB_AGENT,
     # Usage and file-change totals are reported once, by the parent task.
     events.TaskMetadataEvent: SUB_AGENT,
     events.TaskFileChangeSummaryEvent: SUB_AGENT,
@@ -133,6 +135,14 @@ class TranscriptDetail:
     def folds_diffs(self) -> bool:
         """Whether diffs and compaction summaries fold; full mode always shows them whole."""
         return self._detail.is_compact and not self.diffs_expanded
+
+    @property
+    def footer_hint(self) -> tuple[str, str] | None:
+        if self._detail is Detail.FULL:
+            return "expanded · ctrl-o", "expanded"
+        if self.diffs_expanded:
+            return "diffs expanded · ctrl-t", "diffs"
+        return None
 
     def toggle_diffs(self) -> bool:
         self.diffs_expanded = not self.diffs_expanded

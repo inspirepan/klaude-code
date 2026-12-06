@@ -140,9 +140,16 @@ def render_developer_message(e: events.DeveloperMessageEvent) -> RenderableType:
                 case SkillDiscoveredUIItem() as item:
                     if item.name not in discovered_skill_names:
                         discovered_skill_names.append(item.name)
-                case AtFileImagesUIItem():
-                    # Image display is handled by renderer.display_developer_message
-                    pass
+                case AtFileImagesUIItem() as item:
+                    grid = create_grid()
+                    for path in item.paths:
+                        grid.add_row(
+                            Text(ATTACHMENT_BULLET, style=ThemeKey.TOOL_MARK),
+                            Text.assemble(
+                                ("Attached image ", ThemeKey.ATTACHMENT), render_path(path, ThemeKey.ATTACHMENT_BOLD)
+                            ),
+                        )
+                    parts.append(grid)
     if available_skill_names:
         parts.append(_render_available_skills(available_skill_names, incremental=available_skills_incremental))
 
