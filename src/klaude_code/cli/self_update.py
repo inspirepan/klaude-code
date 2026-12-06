@@ -1,9 +1,38 @@
 """Self-update and version utilities for klaude-code."""
 
+import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 
 import typer
+
+
+def apply_startup_upgrade(args: Sequence[str], *, resume_token: str | None) -> None:
+    from klaude_code.update import try_startup_git_upgrade
+
+    if os.environ.pop("_KLAUDE_STARTUP_UPGRADED", None) == "1":
+        return
+    result = try_startup_git_upgrade()
+    if result is None:
+        return
+    if not result.performed or result.entry_point is None:
+        if result.message:
+            typer.echo(result.message, err=True)
+        if result.status == "blocked":
+            raise typer.Exit(1)
+        return
+
+    entry = str(result.entry_point)
+    typer.echo(f"Klaude auto-upgraded to {result.new_version} ({result.revision}).", err=True)
+    env = {**os.environ, "_KLAUDE_STARTUP_UPGRADED": "1"}
+    if resume_token is not None:
+        env["OSC7577_TOKEN"] = resume_token
+    try:
+        os.execve(entry, [entry, *args], env)
+    except OSError as exc:
+        typer.echo(f"Could not launch the updated Klaude: {exc}. Run `klaude` again.", err=True)
+        raise typer.Exit(1) from None
 
 
 def _print_version() -> None:

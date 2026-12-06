@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -21,6 +23,8 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
 from urllib.parse import urlparse
+
+from pydantic import BaseModel
 
 PACKAGE_NAME = "klaude-code"
 PYPI_URL = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
@@ -39,6 +43,8 @@ UPDATE_SOURCE_PYPI = "pypi"
 UPDATE_SOURCE_GIT = "git"
 
 UPGRADE_BRANCH = "main"
+AUTO_UPGRADE_KEY = "klaude.autoUpgrade"
+AUTO_UPGRADE_FETCH_TIMEOUT = 5
 
 
 class InstallationInfo(NamedTuple):
@@ -286,23 +292,18 @@ def _fetch_git_version_info(install_info: InstallationInfo, source_path: str) ->
     if _git_output(repo, ["rev-parse", "--git-dir"]) is None:
         return None
 
-    remote_ref = f"origin/{UPGRADE_BRANCH}"
-    fetch = _run_git(
-        repo,
-        ["fetch", "--quiet", "origin", f"+refs/heads/{UPGRADE_BRANCH}:refs/remotes/origin/{UPGRADE_BRANCH}"],
-        GIT_FETCH_TIMEOUT,
-    )
-    if fetch is None or fetch.returncode != 0:
-        raise RuntimeError(f"git fetch origin {UPGRADE_BRANCH} failed at {repo}; update status is unknown")
-
-    latest_sha = _git_output(repo, ["rev-parse", "--short", remote_ref])
+    try:
+        target = _fetch_upgrade_target(repo, GIT_FETCH_TIMEOUT)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc} at {repo}; update status is unknown") from None
+    latest_sha = _git_output(repo, ["rev-parse", "--short", target])
     if latest_sha is None:
-        raise RuntimeError(f"cannot resolve {remote_ref} at {repo}; update status is unknown")
+        raise RuntimeError(f"cannot resolve {target} at {repo}; update status is unknown")
 
     head_sha = _git_output(repo, ["rev-parse", "--short", "HEAD"])
-    behind_raw = _git_output(repo, ["rev-list", "--count", f"HEAD..{remote_ref}"])
+    behind_raw = _git_output(repo, ["rev-list", "--count", f"HEAD..{target}"])
     if behind_raw is None or not behind_raw.isdecimal():
-        raise RuntimeError(f"cannot compare HEAD with {remote_ref} at {repo}; update status is unknown")
+        raise RuntimeError(f"cannot compare HEAD with {target} at {repo}; update status is unknown")
     behind = int(behind_raw)
 
     version = install_info.version or "unknown"
@@ -537,12 +538,16 @@ def get_startup_update_summary() -> StartupUpdateSummary | None:
     return StartupUpdateSummary(message=message, level="warn")
 
 
-class UpgradeResult(NamedTuple):
-    performed: bool
-    new_version: str | None
-    message: str | None
-    level: Literal["info", "warn"] = "info"
+class UpgradeResult(BaseModel):
+    status: Literal["skipped", "updated", "blocked"] = "skipped"
+    new_version: str | None = None
+    message: str | None = None
     revision: str | None = None
+    entry_point: Path | None = None
+
+    @property
+    def performed(self) -> bool:
+        return self.status == "updated"
 
 
 def _invalidate_persisted_update_info() -> None:
@@ -558,33 +563,89 @@ def _git_upgrade_marker(source_path: str) -> Path:
     return Path.home() / ".klaude" / "updates" / f"{key}.json"
 
 
-def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
+def _uv_tool_root() -> Path:
+    tool_dir = subprocess.run(["uv", "tool", "dir"], capture_output=True, text=True, check=False, timeout=10)
+    if tool_dir.returncode != 0 or not tool_dir.stdout.strip():
+        raise RuntimeError("Cannot locate uv tool environment for verification")
+    return Path(tool_dir.stdout.strip()) / PACKAGE_NAME
+
+
+def try_startup_git_upgrade() -> UpgradeResult | None:
+    """Check the running uv tool's editable clone for an opted-in upgrade."""
+    if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")):
+        return None
+    install = get_installation_info()
+    if install.install_kind != INSTALL_KIND_EDITABLE:
+        return None
+    source = get_install_source_path()
+    if source is None:
+        return None
+    repo = str(Path(source).resolve())
+    if not (Path(repo) / ".git").is_dir():
+        return None
+    if _git_output(repo, ["config", "--local", "--type=bool", "--get", AUTO_UPGRADE_KEY]) != "true":
+        return None
+    worktree = _git_output(repo, ["rev-parse", "--show-toplevel"])
+    if worktree is None or Path(worktree).resolve() != Path(repo):
+        return None
+    try:
+        if Path(sys.prefix).resolve() != _uv_tool_root().resolve():
+            return None
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        return UpgradeResult(message=f"Auto-upgrade skipped: {exc}")
+    return upgrade_git_install(install.install_kind, repo, automatic=True)
+
+
+def _fetch_upgrade_target(repo: str, timeout: int) -> str:
+    remote_ref = f"refs/remotes/origin/{UPGRADE_BRANCH}"
+    fetch = _run_git(
+        repo,
+        ["fetch", "--quiet", "origin", f"+refs/heads/{UPGRADE_BRANCH}:{remote_ref}"],
+        timeout,
+    )
+    if fetch is None or fetch.returncode != 0:
+        raise RuntimeError(f"Git fetch of origin/{UPGRADE_BRANCH} failed; no cached ref was used")
+    target = _git_output(repo, ["rev-parse", remote_ref])
+    if target is None:
+        raise RuntimeError(f"Cannot resolve origin/{UPGRADE_BRANCH}")
+    return target
+
+
+def upgrade_git_install(install_kind: str, source_path: str, *, automatic: bool = False) -> UpgradeResult:
     """Update a local checkout and its uv tool under a per-checkout process lock."""
 
     repo = str(Path(source_path).expanduser().resolve())
     if not Path(repo).is_dir() or shutil.which("git") is None or shutil.which("uv") is None:
-        return UpgradeResult(False, None, f"Git upgrade unavailable at {repo}: source, git or uv missing", "warn")
+        return UpgradeResult(message=f"Git upgrade unavailable at {repo}: source, git or uv missing")
 
+    recovery = (
+        f"Run `klaude upgrade` to recover. If the CLI cannot start, first run "
+        f"`uv tool install --force --editable .` in {repo}."
+    )
     marker = _git_upgrade_marker(repo)
     state_dir = marker.parent
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         lock_file = marker.with_suffix(".lock").open("a+b")
     except OSError as exc:
-        return UpgradeResult(False, None, f"Cannot create upgrade lock: {exc}", "warn")
+        return UpgradeResult(message=f"Cannot create upgrade lock: {exc}")
 
     with lock_file:
         try:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return UpgradeResult(False, None, "Another upgrade is already running for this checkout", "warn")
+            return UpgradeResult(status="blocked", message="Another upgrade is already running for this checkout")
         except OSError as exc:
-            return UpgradeResult(False, None, f"Cannot lock upgrade: {exc}", "warn")
+            return UpgradeResult(message=f"Cannot lock upgrade: {exc}")
 
         stash_sha: str | None = None
         pre_head: str | None = None
+        target: str | None = None
+        rebuild_web = automatic
         try:
             if marker.exists():
+                if automatic:
+                    return UpgradeResult(status="blocked", message=f"Auto-upgrade paused. {recovery}")
                 pending = json.loads(marker.read_text(encoding="utf-8"))
                 if pending.get("repo") != repo or not isinstance(pending.get("stash"), (str, type(None))):
                     raise RuntimeError(f"Invalid recovery marker at {marker}; inspect it before retrying")
@@ -597,6 +658,7 @@ def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
                         f"Interrupted stash: inspect git status and git stash list before removing marker {marker}"
                     )
                 stash_sha = pending["stash"]
+                rebuild_web = pending.get("rebuild_web") is True
                 pre_head = pending.get("pre_head")
                 if not isinstance(pre_head, str) or not pre_head:
                     raise RuntimeError(f"Recovery marker lacks pre-upgrade HEAD: {marker}")
@@ -614,6 +676,24 @@ def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
                 pre_head = _git_output(repo, ["rev-parse", "HEAD"])
                 if pre_head is None:
                     raise RuntimeError("Cannot resolve checkout HEAD")
+                if automatic:
+                    if status:
+                        raise RuntimeError("Checkout has local changes")
+                    target = _fetch_upgrade_target(repo, AUTO_UPGRADE_FETCH_TIMEOUT)
+                    counts = _git_output(repo, ["rev-list", "--left-right", "--count", f"{pre_head}...{target}"])
+                    if counts is None:
+                        raise RuntimeError("Cannot compare checkout with origin/main")
+                    ahead, behind = map(int, counts.split())
+                    if not behind:
+                        return UpgradeResult()
+                    if ahead:
+                        raise RuntimeError("Checkout has diverged from origin/main")
+                    if (
+                        _git_output(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]) != UPGRADE_BRANCH
+                        or _git_output(repo, ["rev-parse", "HEAD"]) != pre_head
+                        or _git_output(repo, ["status", "--porcelain", "--untracked-files=all"]) != ""
+                    ):
+                        raise RuntimeError("Checkout changed during the update check")
                 if status:
                     marker.write_text(
                         json.dumps({"repo": repo, "stash": None, "phase": "stashing", "pre_head": pre_head}),
@@ -638,23 +718,52 @@ def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
                         )
                 # Arm recovery before changing HEAD. Never reset the user's checkout automatically.
                 marker.write_text(
-                    json.dumps({"repo": repo, "stash": stash_sha, "phase": "install", "pre_head": pre_head}),
+                    json.dumps(
+                        {
+                            "repo": repo,
+                            "stash": stash_sha,
+                            "phase": "install",
+                            "pre_head": pre_head,
+                            "rebuild_web": rebuild_web,
+                        }
+                    ),
                     encoding="utf-8",
                 )
 
             if _git_output(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]) != UPGRADE_BRANCH:
                 raise RuntimeError(f"Checkout branch changed; recovery marker: {marker}")
             if _git_output(repo, ["rev-parse", "HEAD"]) == pre_head:
-                fetch = _run_git(
-                    repo,
-                    ["fetch", "origin", f"+refs/heads/{UPGRADE_BRANCH}:refs/remotes/origin/{UPGRADE_BRANCH}"],
-                    GIT_FETCH_TIMEOUT,
-                )
-                if fetch is None or fetch.returncode != 0:
-                    raise RuntimeError("Git fetch failed; no cached origin/main was used")
-                merge = _run_git(repo, ["merge", "--ff-only", f"origin/{UPGRADE_BRANCH}"], UPGRADE_GIT_PULL_TIMEOUT)
+                target = target or _fetch_upgrade_target(repo, GIT_FETCH_TIMEOUT)
+                merge_args = ["--no-autostash", "--no-overwrite-ignore", "--no-squash"] if rebuild_web else []
+                merge = _run_git(repo, ["merge", "--ff-only", *merge_args, target], UPGRADE_GIT_PULL_TIMEOUT)
                 if merge is None or merge.returncode != 0:
+                    if (
+                        automatic
+                        and _git_output(repo, ["rev-parse", "HEAD"]) == pre_head
+                        and _git_output(repo, ["status", "--porcelain", "--untracked-files=all"]) == ""
+                    ):
+                        marker.unlink()
                     raise RuntimeError("Git fast-forward failed; checkout was not reset")
+                if rebuild_web and _git_output(repo, ["rev-parse", "HEAD"]) != target:
+                    raise RuntimeError("Checkout did not fast-forward to the fetched commit")
+            if rebuild_web:
+                web_diff = _run_git(
+                    repo, ["diff", "--quiet", pre_head, "HEAD", "--", "web", "Makefile"], GIT_QUERY_TIMEOUT
+                )
+                if web_diff is None or web_diff.returncode not in {0, 1}:
+                    raise RuntimeError("Cannot check for Web viewer changes")
+                if web_diff.returncode == 1:
+                    with subprocess.Popen(
+                        ["make", "web"], cwd=repo, stdin=subprocess.DEVNULL, start_new_session=True
+                    ) as web_build:
+                        try:
+                            exit_code = web_build.wait(timeout=UPGRADE_UV_INSTALL_TIMEOUT)
+                        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(web_build.pid, signal.SIGKILL)
+                            raise
+                    if exit_code != 0:
+                        raise RuntimeError(f"Web viewer build failed (exit {exit_code})")
             install_args = ["uv", "tool", "install", "--force"]
             if install_kind == INSTALL_KIND_EDITABLE:
                 install_args.append("--editable")
@@ -669,10 +778,7 @@ def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
                 raise RuntimeError(f"uv reinstall failed (exit {install.returncode})")
 
             expected = tomllib.loads((Path(repo) / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-            tool_dir = subprocess.run(["uv", "tool", "dir"], capture_output=True, text=True, check=False, timeout=10)
-            if tool_dir.returncode != 0 or not tool_dir.stdout.strip():
-                raise RuntimeError("Cannot locate uv tool environment for verification")
-            tool_root = Path(tool_dir.stdout.strip()) / PACKAGE_NAME
+            tool_root = _uv_tool_root()
             python = tool_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             entry = tool_root / ("Scripts/klaude.exe" if os.name == "nt" else "bin/klaude")
             if not entry.is_file():
@@ -748,10 +854,18 @@ def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
             marker.unlink()
             _invalidate_persisted_update_info()
             return UpgradeResult(
-                True, expected, "Git checkout and installed klaude verified; restart the CLI", revision=revision
+                status="updated",
+                new_version=expected,
+                message="Git checkout and installed klaude verified; restart the CLI",
+                revision=revision,
+                entry_point=entry,
             )
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, RuntimeError) as exc:
-            return UpgradeResult(False, None, f"Git upgrade incomplete: {exc}; retry `klaude upgrade`", "warn")
+            if automatic and not marker.exists():
+                return UpgradeResult(message=f"Auto-upgrade skipped: {exc}")
+            if automatic:
+                return UpgradeResult(status="blocked", message=f"Auto-upgrade incomplete: {exc}. {recovery}")
+            return UpgradeResult(message=f"Git upgrade incomplete: {exc}; retry `klaude upgrade`")
 
 
 UPGRADE_GIT_PULL_TIMEOUT = 60

@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -52,6 +53,15 @@ def _fake_uv(
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("#!/bin/sh\n")
     calls: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def popen(args: list[str], **kwargs: Any) -> Any:
+        if args == ["make", "web"]:
+            calls.append(args)
+            process = MagicMock()
+            process.__enter__.return_value.wait.return_value = 0
+            return process
+        return real_popen(args, **kwargs)
 
     def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(args)
@@ -80,7 +90,92 @@ def _fake_uv(
         return real_run(args, **kwargs)
 
     monkeypatch.setattr(update.subprocess, "run", run)
+    monkeypatch.setattr(update.subprocess, "Popen", popen)
     return calls
+
+
+def test_startup_upgrade_only_uses_the_installed_clones_local_opt_in(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(tmp_path / "origin.git"), str(other)], check=True)
+    _git(other, "config", "--local", "klaude.autoUpgrade", "true")
+    _git(checkout, "config", "--global", "klaude.autoUpgrade", "true")
+    monkeypatch.chdir(other)
+    calls = _fake_uv(monkeypatch, tmp_path)
+    monkeypatch.setattr(update.sys, "prefix", str(tmp_path / "tools" / "klaude-code"))
+    monkeypatch.setattr(
+        update, "get_installation_info", lambda: update.InstallationInfo("1.2.3", "editable", checkout.as_uri())
+    )
+
+    assert update.try_startup_git_upgrade() is None
+    assert (checkout / "src.txt").read_text() == "old"
+    assert not any(args[:3] == ["uv", "tool", "install"] for args in calls)
+
+    _git(checkout, "config", "--local", "klaude.autoUpgrade", "true")
+    _git(checkout, "config", "--local", "core.worktree", str(other))
+    assert update.try_startup_git_upgrade() is None
+    _git(checkout, "config", "--local", "--unset", "core.worktree")
+    _git(checkout, "config", "--local", "branch.main.mergeOptions", "--squash")
+    writer = tmp_path / "writer"
+    (writer / "web").mkdir()
+    (writer / "web" / "index.html").write_text("new")
+    _git(writer, "add", "web")
+    _git(writer, "commit", "-qm", "viewer update")
+    _git(writer, "push", "-q", "origin", "main")
+
+    result = update.try_startup_git_upgrade()
+    assert result is not None and result.performed and result.entry_point is not None
+    assert _git(checkout, "rev-parse", "HEAD") == _git(writer, "rev-parse", "HEAD")
+    install_args = ["uv", "tool", "install", "--force", "--editable", str(checkout.resolve())]
+    assert calls.index(["make", "web"]) < calls.index(install_args)
+    assert Path.cwd() == other.resolve()
+
+    current = update.try_startup_git_upgrade()
+    assert current is not None and not current.performed and current.message is None
+    assert calls.count(install_args) == 1
+
+
+@pytest.mark.parametrize("reason", ["dirty", "branch", "diverged", "offline"])
+def test_automatic_git_upgrade_skips_without_touching_checkout(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    if reason in {"dirty", "diverged"}:
+        (checkout / "local.txt").write_text("keep me")
+    if reason == "branch":
+        _git(checkout, "switch", "-qc", "feature")
+    elif reason == "diverged":
+        _git(checkout, "add", "local.txt")
+        _git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "local")
+    elif reason == "offline":
+        _git(checkout, "remote", "set-url", "origin", "/missing/upstream")
+    before = _git(checkout, "rev-parse", "HEAD")
+    calls = _fake_uv(monkeypatch, tmp_path)
+
+    result = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout), automatic=True)
+
+    assert result.status == "skipped" and result.message
+    assert _git(checkout, "rev-parse", "HEAD") == before
+    assert _git(checkout, "stash", "list") == ""
+    assert not update._git_upgrade_marker(str(checkout)).exists()
+    assert not any(args[:3] == ["uv", "tool", "install"] for args in calls)
+
+
+def test_startup_upgrade_requires_recovery_after_reinstall_failure(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_uv(monkeypatch, tmp_path, install_fails=True)
+    first = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout), automatic=True)
+    assert first.status == "blocked"
+    assert "uv tool install --force --editable ." in (first.message or "")
+    assert (checkout / "src.txt").read_text() == "new"
+
+    _fake_uv(monkeypatch, tmp_path)
+    next_start = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout), automatic=True)
+    assert next_start.status == "blocked"
+    recovered = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout))
+    assert recovered.performed
+    assert not update._git_upgrade_marker(str(checkout)).exists()
 
 
 def test_git_upgrade_stashes_untracked_and_restores_after_verification(

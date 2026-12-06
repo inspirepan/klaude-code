@@ -16,7 +16,7 @@ from klaude_code.cli.auth_cmd import register_auth_commands
 from klaude_code.cli.config_cmd import register_config_commands
 from klaude_code.cli.headless_cmd import register_headless_commands
 from klaude_code.cli.models_cmd import register_models_command
-from klaude_code.cli.self_update import register_self_upgrade_commands, version_option_callback
+from klaude_code.cli.self_update import apply_startup_upgrade, register_self_upgrade_commands, version_option_callback
 from klaude_code.cli.skill_guide import skill_option_callback
 from klaude_code.cli.web_cmd import register_web_command
 
@@ -322,6 +322,8 @@ def main_callback(
             log(("Error: interactive mode requires a TTY", "red"))
             log(("Hint: run klaude from an interactive terminal", "yellow"))
             raise typer.Exit(2)
+
+        apply_startup_upgrade(sys.argv[1:], resume_token=startup.token if startup is not None else None)
 
         from klaude_code.tui.command.model_picker import ModelSelectStatus, select_model_interactive
         from klaude_code.tui.terminal.program_resume import (

@@ -152,6 +152,18 @@ make install
 
 `make install` builds the web viewer and installs the CLI as an editable package. Restart running Klaude processes after code changes to load the new version, then resume with `klaude -r`.
 
+To opt a source install into automatic upgrades, run this once in its clone:
+
+```bash
+git config --local klaude.autoUpgrade true
+```
+
+Interactive `klaude` launches then check `origin/main` and start the new version
+when the installed clone can fast-forward. A dirty checkout, a different branch,
+or divergent history skips the upgrade. Close other Klaude processes before
+launching to update the shared install. Other clones keep manual upgrades. Set
+`klaude.autoUpgrade` to `false` in the clone to turn it off.
+
 Use the following checks during development:
 
 ```bash

@@ -30,7 +30,9 @@
 6. 旧执行 server、WS/socket 客户端、环境同步、全局 AgentsPanel、CLI attach/peek、`/reload` 与 `/detach` 已移除。
    - `/exit` 保存并关闭本进程；内部会话切换使用 `switch_session`。
 7. Web 列表使用 `/api/web/sessions`；移除旧执行状态字段和 WS history/meta observer。
-8. 更新检查只提示显式执行 `klaude upgrade`；移除旧自动升级配置、代码指纹和通知钩子。
+8. 默认只提示显式执行 `klaude upgrade`；源码 `uv tool` 安装可按仓库开启交互式启动升级。
+   - `git config --local klaude.autoUpgrade true`；仅快进干净的 `main`，升级后从新版继续启动。
+   - 验证：临时 clone 和真实 `uv tool` 安装通过启动升级冒烟；全量非网络测试 4729 通过，Web 与 Python 打包通过。审查修正后重跑 `make lint` 和升级相关 57 项测试，均通过。
 
 ## 已确认决策
 
@@ -204,6 +206,3 @@ klaude web：独立只读 Web server，持续刷新持久化历史
    - 旧 `src/klaude_code/skill/assets/` checkout 与 Git 元数据已移入废纸篓，本地子模块注册已撤销；不再存在内置 skill 指南或待发布子模块。
    - 用户已授权提交并发布 2.44.0；发布按仓库 publish 流程执行。后续仍需独立审查和人工检查历史列表、终端回放、焦点与弹窗。
 
-## 待确认
-
-- 是否支持独立进程自动升级；当前仅保留更新检查提示与显式 `klaude upgrade`。
