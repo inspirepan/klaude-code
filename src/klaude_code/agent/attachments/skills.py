@@ -221,8 +221,19 @@ def _get_loaded_skill_paths_by_name(session: Session, *, dynamic_only: bool) -> 
 _MAX_COMPANION_FILES = 10
 
 
-def _sample_companion_files(skill: Skill, *, limit: int = _MAX_COMPANION_FILES) -> list[str]:
-    """List up to ``limit`` non-hidden companion files inside a skill's base directory."""
+def _sample_companion_files(
+    skill: Skill,
+    *,
+    work_dir: Path | None = None,
+    limit: int = _MAX_COMPANION_FILES,
+) -> list[str]:
+    """List up to ``limit`` non-hidden companion files inside a skill's own directory."""
+    try:
+        resolved_base = skill.base_dir.resolve()
+        if work_dir is not None and resolved_base == work_dir.resolve():
+            return []
+    except OSError:
+        return []
     files: list[str] = []
     try:
         for path in sorted(skill.base_dir.rglob("*")):
@@ -242,10 +253,16 @@ def _sample_companion_files(skill: Skill, *, limit: int = _MAX_COMPANION_FILES) 
     return files
 
 
-def _format_skill_block_str(skill: Skill, skill_content: str, *, explicit: bool) -> str:
+def _format_skill_block_str(
+    skill: Skill,
+    skill_content: str,
+    *,
+    explicit: bool,
+    work_dir: Path | None = None,
+) -> str:
     rendered = _render_skill_inline_content(skill_content, skill)
     if explicit:
-        companions = _sample_companion_files(skill)
+        companions = _sample_companion_files(skill, work_dir=work_dir)
         if companions:
             listing = "\n".join(f"- {item}" for item in companions)
             rendered = f"{rendered.rstrip()}\n\n<companion-files>\n{listing}\n</companion-files>"
@@ -428,7 +445,7 @@ def _collect_skill_blocks(session: Session, skills: list[Skill], *, explicit: bo
         _mark_skill_loaded(session, skill_path, skill_content, source="explicit" if explicit else "dynamic")
         loaded_dynamic_paths_by_name[skill.name] = skill_path
         loaded_all_paths_by_name[skill.name] = skill_path
-        skill_blocks.append(_format_skill_block_str(skill, skill_content, explicit=explicit))
+        skill_blocks.append(_format_skill_block_str(skill, skill_content, explicit=explicit, work_dir=session.work_dir))
         activated_skills.append(skill)
 
     return skill_blocks, activated_skills

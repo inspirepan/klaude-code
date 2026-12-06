@@ -276,7 +276,10 @@ def load_system_prompt(
     conventions_prompt = "\n\n" + load_prompt_by_path("prompts/system/following-conventions-prompt.md")
     visual_prompt = "\n\n" + load_prompt_by_path("prompts/system/visual-explanation-prompt.md")
     append_prompt = _load_optional_append_system(work_dir)
-    dynamic_prompt = _build_env_info(model_name, work_dir, baseline_date=baseline_date)
+    if baseline_date is None:
+        dynamic_prompt = _build_env_info(model_name, work_dir)
+    else:
+        dynamic_prompt = _build_env_info(model_name, work_dir, baseline_date=baseline_date)
 
     return (
         base_prompt

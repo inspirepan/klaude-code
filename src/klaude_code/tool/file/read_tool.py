@@ -99,6 +99,8 @@ def _directory_file_preview(
 
 def _nearest_existing_parent(file_path: str) -> str | None:
     parent = os.path.dirname(file_path)
+    if not parent or os.path.isdir(parent):
+        return None
     while parent and parent != os.path.dirname(parent):
         if os.path.isdir(parent):
             return parent
