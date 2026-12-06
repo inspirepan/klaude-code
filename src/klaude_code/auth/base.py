@@ -9,14 +9,9 @@ from typing import Any, cast
 from filelock import FileLock, Timeout
 from pydantic import BaseModel
 
-from klaude_code.auth.store import delete_store, load_store, save_store
+from klaude_code.auth.store import LOCK_TIMEOUT_SECONDS, load_store, lock_file_for, update_store
 
 KLAUDE_AUTH_FILE = Path.home() / ".klaude" / "klaude-auth.json"
-# Maximum time to wait for lock acquisition. A holder can legitimately spend a
-# slow token request inside the lock (ChatGPT allows 40s of connect wait plus a
-# 30s read), so a waiter must outlast that instead of failing while another
-# process is still refreshing.
-LOCK_TIMEOUT_SECONDS = 120
 
 
 class BaseAuthState(BaseModel):
@@ -52,22 +47,24 @@ class BaseTokenManager[T: BaseAuthState](ABC):
         except ValueError:
             return None
 
-    def save(self, state: T) -> None:
-        store = load_store(self.auth_file)
-        store[self.storage_key] = state.model_dump(mode="json")
-        save_store(self.auth_file, store)
+    def _save_state(self, state: T, *, locked: bool) -> None:
+        def _mutate(store: dict[str, Any]) -> None:
+            store[self.storage_key] = state.model_dump(mode="json")
+
+        update_store(self.auth_file, _mutate, timeout=LOCK_TIMEOUT_SECONDS, locked=locked)
         self._state = state
+
+    def save(self, state: T) -> None:
+        self._save_state(state, locked=False)
 
     def delete(self) -> None:
         """Delete stored tokens after any in-flight refresh finishes."""
-        with FileLock(self._get_lock_file(), timeout=LOCK_TIMEOUT_SECONDS):
-            store = load_store(self.auth_file)
+
+        def _mutate(store: dict[str, Any]) -> None:
             store.pop(self.storage_key, None)
-            if not store:
-                delete_store(self.auth_file)
-            else:
-                save_store(self.auth_file, store)
-            self._state = None
+
+        update_store(self.auth_file, _mutate, timeout=LOCK_TIMEOUT_SECONDS, delete_if_empty=True)
+        self._state = None
 
     def is_logged_in(self) -> bool:
         state = self._state or self.load()
@@ -83,12 +80,12 @@ class BaseTokenManager[T: BaseAuthState](ABC):
         self._state = None
 
     def _get_lock_file(self) -> Path:
-        return self.auth_file.with_suffix(".lock")
+        return lock_file_for(self.auth_file)
 
     def refresh_with_lock(self, refresh_fn: Callable[[T], T]) -> T:
         """Serialize refreshes across processes and reuse tokens refreshed by another instance."""
-        lock_file = self._get_lock_file()
-        lock = FileLock(lock_file, timeout=LOCK_TIMEOUT_SECONDS)
+        self.auth_file.parent.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(self._get_lock_file(), timeout=LOCK_TIMEOUT_SECONDS)
 
         try:
             with lock:
@@ -103,7 +100,7 @@ class BaseTokenManager[T: BaseAuthState](ABC):
                     return state
 
                 new_state = refresh_fn(state)
-                self.save(new_state)
+                self._save_state(new_state, locked=True)
                 return new_state
 
         except Timeout:

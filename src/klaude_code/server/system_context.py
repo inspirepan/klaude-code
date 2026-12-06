@@ -18,11 +18,12 @@ than a model dump: no credential can reach the response by being added upstream.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any, Final
 
-from klaude_code.agent.agent_profile import load_agent_tools
+from klaude_code.agent.agent_profile import VANILLA_SYSTEM_PROMPT, VANILLA_TOOLS, load_agent_tools
 from klaude_code.agent.system_prompt import load_system_prompt
 from klaude_code.protocol import llm_param
 from klaude_code.session.meta import meta_is_unattended
@@ -32,11 +33,6 @@ CACHE_TTL_SECONDS: Final = 30.0
 
 # session_id -> (expires_at_monotonic, payload)
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-
-# Vanilla sessions strip the profile down to these; mirrors
-# ``agent/agent_profile.py:VanillaModelProfileProvider``.
-_VANILLA_SYSTEM_PROMPT: Final = "You're an agent running in user's terminal"
-_VANILLA_TOOLS: Final = ["Bash", "Edit", "Write", "Read"]
 
 
 def clear_cache() -> None:
@@ -80,8 +76,8 @@ def rebuilt_payload(meta: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         return {
             "available": True,
             "source": "rebuilt",
-            "system_prompt": _VANILLA_SYSTEM_PROMPT,
-            "tools": _tool_payload(get_tool_schemas(_VANILLA_TOOLS)),
+            "system_prompt": VANILLA_SYSTEM_PROMPT,
+            "tools": _tool_payload(get_tool_schemas(list(VANILLA_TOOLS))),
             "model": _cold_model_payload(meta),
             "reason": None,
         }
@@ -120,27 +116,24 @@ def unavailable(reason: str) -> dict[str, Any]:
     }
 
 
-def cached(session_id: str) -> dict[str, Any] | None:
+async def get_system_context(session_id: str, meta: dict[str, Any], work_dir: Path) -> dict[str, Any]:
+    """Return the cached or freshly rebuilt system context payload for a session."""
     hit = _CACHE.get(session_id)
-    if hit is None:
-        return None
-    expires_at, payload = hit
-    if expires_at <= time.monotonic():
+    if hit is not None:
+        expires_at, payload = hit
+        if expires_at > time.monotonic():
+            return payload
         _CACHE.pop(session_id, None)
-        return None
-    return payload
 
-
-def store(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    payload = await asyncio.to_thread(rebuilt_payload, meta, work_dir)
     _CACHE[session_id] = (time.monotonic() + CACHE_TTL_SECONDS, payload)
     return payload
 
 
 __all__ = [
     "CACHE_TTL_SECONDS",
-    "cached",
     "clear_cache",
+    "get_system_context",
     "rebuilt_payload",
-    "store",
     "unavailable",
 ]

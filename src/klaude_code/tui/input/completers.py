@@ -392,7 +392,7 @@ class _SlashCommandCompleter(Completer):
 
     def _get_available_skills(self) -> list[tuple[str, str, str]]:
         try:
-            from klaude_code.skill import get_available_skills
+            from klaude_code.skill.loader import get_available_skills
 
             return get_available_skills(active_work_dir())
         except (ImportError, RuntimeError):
@@ -464,7 +464,7 @@ class _SkillCompleter(Completer):
         """
         try:
             # Import here to avoid circular imports
-            from klaude_code.skill import get_available_skills
+            from klaude_code.skill.loader import get_available_skills
 
             return get_available_skills(active_work_dir())
         except (ImportError, RuntimeError):

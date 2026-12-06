@@ -38,10 +38,6 @@ from klaude_code.agent.runtime.sub_agent import SubAgentLauncher
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.session_title import generate_session_title
 from klaude_code.agent.side_question import run_side_question
-from klaude_code.agent.skill_inventory import (
-    get_skill_names_by_location,
-    get_skill_warnings_by_location,
-)
 from klaude_code.agent.user_input import freeze_user_input_for_history
 from klaude_code.agent.welcome_context import build_welcome_context_event
 from klaude_code.config import format_model_preference, load_config
@@ -56,6 +52,10 @@ from klaude_code.protocol.models import SubAgentState
 from klaude_code.protocol.models.session_status import SessionControl, SessionError
 from klaude_code.protocol.sub_agent import SubAgentResult, get_sub_agent_profile
 from klaude_code.session.session import Session
+from klaude_code.skill.loader import (
+    get_skill_names_by_location,
+    get_skill_warnings_by_location,
+)
 from klaude_code.tool.shell.task_manager import ShellTaskManager
 from klaude_code.update import get_startup_update_summary
 

@@ -18,7 +18,7 @@ from klaude_code.protocol.models import (
 )
 from klaude_code.session.session import Session
 from klaude_code.skill.loader import Skill, get_candidate_skill_dirs_for_anchor
-from klaude_code.tool.file._utils import hash_text_sha256
+from klaude_code.tool.file.fs import hash_text_sha256
 
 pytestmark = pytest.mark.usefixtures("isolated_home")
 

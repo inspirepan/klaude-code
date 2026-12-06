@@ -13,25 +13,72 @@ Registered before the static routes so ``/api/web/...`` wins over the bundle.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 
 from klaude_code.app.process_queries import persisted_status
-from klaude_code.app.session_index import resolve_session_work_dir
+from klaude_code.app.session_index import SessionIndex, resolve_session_work_dir
 from klaude_code.const import get_system_temp
 from klaude_code.server import system_context
-from klaude_code.server.web_state import ReadOnlyWebState, get_web_state
 from klaude_code.session import Session, search
 from klaude_code.session.store import JsonlSessionStore
 from klaude_code.session.store_registry import get_store_for_path
 from klaude_code.workspace import resolve_workspace_path
 
+
+@dataclass
+class ReadOnlyWebState:
+    home_dir: Path
+    index: SessionIndex
+
+
+def get_web_state(request: Request) -> ReadOnlyWebState:
+    state = getattr(request.app.state, "web_state", None)
+    if isinstance(state, ReadOnlyWebState):
+        return state
+    raise RuntimeError("Read-only Web state is not initialized")
+
+
 router = APIRouter(prefix="/api/web", tags=["web-api"])
 _STATE_DEP: Final = Depends(get_web_state)
+
+
+@router.get("/sessions")
+def list_history(
+    limit: int = 200,
+    include_children: bool = False,
+    include_archived: bool = False,
+    state: ReadOnlyWebState = _STATE_DEP,
+) -> dict[str, Any]:
+    state.index.reload()
+    summaries = sorted(
+        (
+            summary
+            for summary in state.index.list_all()
+            if (include_children or summary.parent_session_id is None) and (include_archived or not summary.archived)
+        ),
+        key=lambda summary: summary.updated_at,
+        reverse=True,
+    )
+    if limit > 0:
+        summaries = summaries[:limit]
+    rows = []
+    for summary in summaries:
+        session = Session.load_meta(summary.id, work_dir=Path(summary.work_dir))
+        status = persisted_status(session)
+        row = asdict(summary)
+        row.update(
+            state=status.category,
+            status=status.model_dump(mode="json"),
+            model=summary.model_config_name or summary.model_name,
+        )
+        rows.append(row)
+    return {"sessions": rows}
+
 
 DEFAULT_HISTORY_LIMIT: Final = 500
 MAX_HISTORY_LIMIT: Final = 2000
@@ -298,12 +345,7 @@ async def get_session_system_context(session_id: str, state: ReadOnlyWebState = 
     sent back then. Answers are cached per session for 30s.
     """
     ref = _resolve_session(state, session_id)
-    hit = system_context.cached(session_id)
-    if hit is not None:
-        return hit
-
-    payload = await asyncio.to_thread(system_context.rebuilt_payload, ref.meta, ref.work_dir)
-    return system_context.store(session_id, payload)
+    return await system_context.get_system_context(session_id, ref.meta, ref.work_dir)
 
 
 def _allowed_file_roots(ref: _SessionRef) -> tuple[Path, ...]:

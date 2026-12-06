@@ -4,7 +4,7 @@ from rich.text import Text
 
 from klaude_code.const import TAB_EXPAND_WIDTH
 from klaude_code.protocol.input_syntax import INLINE_RENDER_PATTERN
-from klaude_code.skill import list_skill_names
+from klaude_code.skill.loader import list_skill_names
 from klaude_code.tui.command import is_slash_command_name
 from klaude_code.tui.components.bash_syntax import highlight_bash_command
 from klaude_code.tui.components.rich.quote import TreeQuote

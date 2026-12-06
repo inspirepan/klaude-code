@@ -861,14 +861,16 @@ def test_system_context_rebuilds_for_a_cold_session(app_env: AppEnv) -> None:
 
 
 def test_system_context_reports_a_vanilla_session_without_the_main_prompt(app_env: AppEnv) -> None:
+    from klaude_code.agent.agent_profile import VANILLA_SYSTEM_PROMPT, VANILLA_TOOLS
+
     session_id = "sysctx02"
     _write_session(app_env.work_dir, session_id, [], meta_extra={"vanilla": True})
 
     payload = _system_context(app_env, session_id)
 
     assert payload["source"] == "rebuilt"
-    assert payload["system_prompt"] == "You're an agent running in user's terminal"
-    assert {tool["name"] for tool in payload["tools"]} == {"Bash", "Edit", "Write", "Read"}
+    assert payload["system_prompt"] == VANILLA_SYSTEM_PROMPT
+    assert {tool["name"] for tool in payload["tools"]} == set(VANILLA_TOOLS)
 
 
 def test_system_context_is_cached_per_session(app_env: AppEnv, monkeypatch: pytest.MonkeyPatch) -> None:

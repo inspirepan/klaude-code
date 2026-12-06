@@ -6,7 +6,7 @@ from klaude_code.protocol.models import FileStatus
 from klaude_code.session import Session
 from klaude_code.tool import build_todo_context
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.file._read_core import hash_file_content_sha256 as compute_file_content_sha256
+from klaude_code.tool.file.fs import hash_file_content_sha256 as compute_file_content_sha256
 
 
 def build_attachment_tool_context(session: Session) -> ToolContext:

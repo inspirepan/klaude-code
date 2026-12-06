@@ -7,9 +7,9 @@ from rich.text import Text
 from rich.tree import Tree
 
 from klaude_code.config.formatters import format_number
-from klaude_code.const import DEFAULT_MAX_TOKENS, LOW_CACHE_HIT_RATE_THRESHOLD
+from klaude_code.const import LOW_CACHE_HIT_RATE_THRESHOLD
 from klaude_code.protocol import events
-from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
+from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem
 from klaude_code.tui.components.common import (
     create_grid,
     format_compact_token_values,
@@ -178,14 +178,6 @@ class _MetricCell:
 _METRIC_COLUMNS = ["in", "cache", "cache_write", "out", "thought", "ctx", "cost", "time", "tps", "steps"]
 
 
-def _net_input_tokens(usage: Usage) -> int:
-    cache_tokens = usage.cached_tokens + usage.cache_write_tokens
-    if usage.input_tokens < cache_tokens:
-        # The recorded input cannot include both cache counts (legacy Bedrock).
-        return usage.input_tokens
-    return usage.input_tokens - cache_tokens
-
-
 def _build_metric_cells(
     metadata: TaskMetadata,
     *,
@@ -198,8 +190,8 @@ def _build_metric_cells(
     usage = metadata.usage
 
     if usage is not None:
-        input_tokens = _net_input_tokens(usage)
-        output_tokens = max(usage.output_tokens - usage.reasoning_tokens, 0)
+        input_tokens = usage.net_input_tokens
+        output_tokens = usage.net_output_tokens
 
         cells["in"] = _MetricCell("in", format_number(input_tokens))
         if usage.cached_tokens > 0:
@@ -227,8 +219,8 @@ def _build_metric_cells(
 
         if show_context_and_time and usage.context_usage_percent is not None:
             context_size = format_number(usage.context_size or 0)
-            effective_limit = (usage.context_limit or 0) - (usage.max_tokens or DEFAULT_MAX_TOKENS)
-            effective_limit_str = format_number(effective_limit) if effective_limit > 0 else "?"
+            effective_limit = usage.effective_context_limit
+            effective_limit_str = format_number(effective_limit) if effective_limit is not None else "?"
             cells["ctx"] = _MetricCell(
                 "",
                 f"{context_size}/{effective_limit_str}",
@@ -469,10 +461,10 @@ def _compact_token_values(metadata: TaskMetadata) -> dict[str, str]:
     if usage is None:
         return {}
     return format_compact_token_values(
-        input_tokens=_net_input_tokens(usage),
+        input_tokens=usage.net_input_tokens,
         cached_tokens=usage.cached_tokens,
         cache_write_tokens=usage.cache_write_tokens,
-        output_tokens=max(usage.output_tokens - usage.reasoning_tokens, 0),
+        output_tokens=usage.net_output_tokens,
         reasoning_tokens=usage.reasoning_tokens,
     )
 

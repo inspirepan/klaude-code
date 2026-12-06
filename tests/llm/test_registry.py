@@ -1,7 +1,6 @@
 import subprocess
 import sys
 
-from klaude_code.auth.chatgpt import ChatGPTAuthError, ChatGPTTokenManager
 from klaude_code.llm.openai_compatible import OpenAICompatibleClient
 from klaude_code.llm.openai_responses import ResponsesClient
 
@@ -9,8 +8,6 @@ from klaude_code.llm.openai_responses import ResponsesClient
 def test_lazy_package_exports_remain_accessible() -> None:
     assert OpenAICompatibleClient.__name__ == "OpenAICompatibleClient"
     assert ResponsesClient.__name__ == "ResponsesClient"
-    assert ChatGPTAuthError.__name__ == "ChatGPTAuthError"
-    assert ChatGPTTokenManager.__name__ == "ChatGPTTokenManager"
 
 
 def test_concurrent_protocol_loading_does_not_deadlock() -> None:

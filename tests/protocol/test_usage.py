@@ -183,3 +183,24 @@ def test_calculate_cost_includes_cache_write() -> None:
     assert usage.output_cost == 0.0008
     assert usage.total_cost is not None
     assert abs(usage.total_cost - 0.00138) < 1e-12
+
+
+def test_usage_derived_token_properties_handle_inclusive_and_legacy_bedrock() -> None:
+    inclusive = Usage(
+        input_tokens=100,
+        cached_tokens=60,
+        cache_write_tokens=10,
+        output_tokens=50,
+        reasoning_tokens=15,
+        context_limit=200_000,
+        max_tokens=16_000,
+    )
+    assert inclusive.normalized_input_tokens == 100
+    assert inclusive.net_input_tokens == 30
+    assert inclusive.net_output_tokens == 35
+    assert inclusive.effective_context_limit == 184_000
+
+    legacy_bedrock = Usage(input_tokens=50, cached_tokens=80, cache_write_tokens=10, output_tokens=20)
+    assert legacy_bedrock.normalized_input_tokens == 90
+    assert legacy_bedrock.net_input_tokens == 50
+    assert legacy_bedrock.net_output_tokens == 20

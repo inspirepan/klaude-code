@@ -588,7 +588,8 @@ def test_bedrock_stream_state_manager_full_sequence() -> None:
     assert final.stop_reason == "tool_use"
     assert final.response_id == "req-123"
     assert final.usage is not None
-    assert final.usage.input_tokens == 50
+    assert final.usage.input_tokens == 61
+    assert final.usage.net_input_tokens == 50
     assert final.usage.output_tokens == 12
     assert final.usage.cached_tokens == 8
     assert final.usage.cache_write_tokens == 3

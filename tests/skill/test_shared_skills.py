@@ -2,8 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from klaude_code.skill import manager
-from klaude_code.skill.loader import SkillLoader
+from klaude_code.skill.loader import SkillLoader, get_skill_loader
 
 
 def test_shared_symlink_loads_without_installing_hidden_content(
@@ -24,7 +23,7 @@ def test_shared_symlink_loads_without_installing_hidden_content(
     monkeypatch.setattr(SkillLoader, "USER_SKILLS_DIRS", [legacy, shared])
     monkeypatch.setattr(SkillLoader, "PROJECT_SKILLS_DIRS", [])
     before = {str(path.relative_to(home)) for path in home.rglob("*")}
-    loader = manager.get_skill_loader(tmp_path / "project")
+    loader = get_skill_loader(tmp_path / "project")
     assert list(loader.loaded_skills) == ["demo"]
     assert loader.loaded_skills["demo"].location == "user"
     assert loader.loaded_skills["demo"].skill_path == source / "SKILL.md"

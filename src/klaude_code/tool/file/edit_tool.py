@@ -1,27 +1,104 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from klaude_code.const import EDIT_MAX_FILE_SIZE
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.registry import register
-from klaude_code.tool.file._read_core import _track_file_access
-from klaude_code.tool.file._utils import (
-    file_exists,
-    find_actual_string,
-    is_directory,
-    normalize_newlines,
-    preserve_quote_style,
-    read_editable_text,
-    strip_trailing_whitespace,
-)
 from klaude_code.tool.file.diff_builder import build_structured_diff
+from klaude_code.tool.file.fs import load_and_verify_tracked_file, normalize_newlines, track_file_access
 from klaude_code.workspace import resolve_workspace_path
+
+# -- Quote normalization utilities (curly quotes <-> straight quotes) --
+
+_LEFT_SINGLE_CURLY = "\u2018"
+_RIGHT_SINGLE_CURLY = "\u2019"
+_LEFT_DOUBLE_CURLY = "\u201c"
+_RIGHT_DOUBLE_CURLY = "\u201d"
+
+
+def _normalize_quotes(s: str) -> str:
+    return (
+        s.replace(_LEFT_SINGLE_CURLY, "'")
+        .replace(_RIGHT_SINGLE_CURLY, "'")
+        .replace(_LEFT_DOUBLE_CURLY, '"')
+        .replace(_RIGHT_DOUBLE_CURLY, '"')
+    )
+
+
+def _find_actual_string(file_content: str, search_string: str) -> str | None:
+    if search_string in file_content:
+        return search_string
+
+    normalized_search = _normalize_quotes(search_string)
+    normalized_file = _normalize_quotes(file_content)
+    idx = normalized_file.find(normalized_search)
+    if idx != -1:
+        return file_content[idx : idx + len(search_string)]
+    return None
+
+
+def _is_opening_context(chars: list[str], index: int) -> bool:
+    if index == 0:
+        return True
+    prev = chars[index - 1]
+    return prev in {" ", "\t", "\n", "\r", "(", "[", "{", "\u2014", "\u2013"}
+
+
+def _apply_curly_double_quotes(s: str) -> str:
+    chars = list(s)
+    result: list[str] = []
+    for i, ch in enumerate(chars):
+        if ch == '"':
+            result.append(_LEFT_DOUBLE_CURLY if _is_opening_context(chars, i) else _RIGHT_DOUBLE_CURLY)
+        else:
+            result.append(ch)
+    return "".join(result)
+
+
+def _apply_curly_single_quotes(s: str) -> str:
+    chars = list(s)
+    result: list[str] = []
+    letter_re = re.compile(r"\w", re.UNICODE)
+    for i, ch in enumerate(chars):
+        if ch == "'":
+            prev = chars[i - 1] if i > 0 else ""
+            nxt = chars[i + 1] if i < len(chars) - 1 else ""
+            if letter_re.match(prev) and letter_re.match(nxt):
+                result.append(_RIGHT_SINGLE_CURLY)
+            else:
+                result.append(_LEFT_SINGLE_CURLY if _is_opening_context(chars, i) else _RIGHT_SINGLE_CURLY)
+        else:
+            result.append(ch)
+    return "".join(result)
+
+
+def _preserve_quote_style(old_string: str, actual_old_string: str, new_string: str) -> str:
+    if old_string == actual_old_string:
+        return new_string
+
+    has_double = _LEFT_DOUBLE_CURLY in actual_old_string or _RIGHT_DOUBLE_CURLY in actual_old_string
+    has_single = _LEFT_SINGLE_CURLY in actual_old_string or _RIGHT_SINGLE_CURLY in actual_old_string
+
+    if not has_double and not has_single:
+        return new_string
+
+    result = new_string
+    if has_double:
+        result = _apply_curly_double_quotes(result)
+    if has_single:
+        result = _apply_curly_single_quotes(result)
+    return result
+
+
+def _strip_trailing_whitespace(s: str) -> str:
+    return "\n".join(line.rstrip() for line in s.split("\n"))
 
 
 @register(tools.EDIT)
@@ -109,7 +186,7 @@ class EditTool(ToolABC):
         file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
 
         # Common file errors
-        if is_directory(file_path):
+        if os.path.isdir(file_path):
             return message.ToolResultMessage(
                 status="error",
                 output_text="<tool_use_error>Illegal operation on a directory: edit</tool_use_error>",
@@ -126,69 +203,21 @@ class EditTool(ToolABC):
 
         # FileTracker checks (only for editing existing files)
         file_tracker = context.file_tracker
-        if not file_exists(file_path):
+        if not os.path.exists(file_path):
             return message.ToolResultMessage(
                 status="error",
                 output_text=("File does not exist. If you want to create a file, use the Write tool instead."),
             )
 
-        # OOM guard: reject files larger than EDIT_MAX_FILE_SIZE
-        try:
-            file_size = Path(file_path).stat().st_size
-        except OSError:
-            file_size = 0
-        if file_size > EDIT_MAX_FILE_SIZE:
-            size_mb = file_size / (1024 * 1024)
-            limit_mb = EDIT_MAX_FILE_SIZE / (1024 * 1024)
-            return message.ToolResultMessage(
-                status="error",
-                output_text=f"<tool_use_error>File is too large to edit ({size_mb:.0f}MB). Maximum editable file size is {limit_mb:.0f}MB.</tool_use_error>",
-            )
-
-        tracked_status = file_tracker.get(file_path)
-        if tracked_status is None:
-            return message.ToolResultMessage(
-                status="error",
-                output_text=("File has not been read yet. Read it first before writing to it."),
-            )
-
-        # Edit existing file: validate and apply
-        try:
-            original = await asyncio.to_thread(read_editable_text, file_path)
-        except FileNotFoundError:
-            return message.ToolResultMessage(
-                status="error",
-                output_text="File has not been read yet. Read it first before writing to it.",
-            )
+        loaded = await load_and_verify_tracked_file(file_tracker, file_path, action="edit")
+        if isinstance(loaded, str):
+            return message.ToolResultMessage(status="error", output_text=loaded)
+        original = loaded
         before = original.content
-
-        # Re-check external modifications using content hash when available.
-        if tracked_status.content_sha256 is not None:
-            current_sha256 = original.format.hash_content(before)
-            if current_sha256 != tracked_status.content_sha256:
-                return message.ToolResultMessage(
-                    status="error",
-                    output_text=(
-                        "File has been modified externally. Either by user or a linter. Read it first before writing to it."
-                    ),
-                )
-        else:
-            # Backward-compat: old sessions only stored mtime.
-            try:
-                current_mtime = Path(file_path).stat().st_mtime
-            except OSError:
-                current_mtime = tracked_status.mtime
-            if current_mtime != tracked_status.mtime:
-                return message.ToolResultMessage(
-                    status="error",
-                    output_text=(
-                        "File has been modified externally. Either by user or a linter. Read it first before writing to it."
-                    ),
-                )
 
         # Quote normalization: find actual string in file (handles curly quotes)
         old_string = normalize_newlines(args.old_string)
-        actual_old_string = find_actual_string(before, old_string)
+        actual_old_string = _find_actual_string(before, old_string)
         if actual_old_string is None:
             actual_old_string = old_string  # fall through to valid() which will report not-found
 
@@ -196,10 +225,10 @@ class EditTool(ToolABC):
         is_markdown = file_path.lower().endswith((".md", ".mdx"))
         new_string = normalize_newlines(args.new_string)
         if not is_markdown:
-            new_string = strip_trailing_whitespace(new_string)
+            new_string = _strip_trailing_whitespace(new_string)
 
         # Preserve curly quote style when old_string was matched via normalization
-        new_string = preserve_quote_style(old_string, actual_old_string, new_string)
+        new_string = _preserve_quote_style(old_string, actual_old_string, new_string)
 
         err = cls.valid(
             content=before,
@@ -240,7 +269,7 @@ class EditTool(ToolABC):
                 path=file_path,
             )
 
-        _track_file_access(file_tracker, file_path, content_sha256=original.format.hash_content(after))
+        track_file_access(file_tracker, file_path, content_sha256=original.format.hash_content(after))
 
         # Build output message
         if args.replace_all:

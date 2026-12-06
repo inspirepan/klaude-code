@@ -62,16 +62,38 @@ class Usage(BaseModel):
             return None
         return total
 
+    @property
+    def normalized_input_tokens(self) -> int:
+        """Total prompt tokens across providers (handles legacy Bedrock records)."""
+        return max(self.input_tokens, self.cached_tokens + self.cache_write_tokens)
+
+    @property
+    def net_input_tokens(self) -> int:
+        """Non-cached input tokens (handles legacy Bedrock records that excluded cache counts)."""
+        cache_tokens = self.cached_tokens + self.cache_write_tokens
+        if self.input_tokens < cache_tokens:
+            return self.input_tokens
+        return self.input_tokens - cache_tokens
+
+    @property
+    def net_output_tokens(self) -> int:
+        """Net text output tokens excluding reasoning tokens."""
+        return max(self.output_tokens - self.reasoning_tokens, 0)
+
+    @property
+    def effective_context_limit(self) -> int | None:
+        """Context window available for prompt input after reserving max_tokens."""
+        if self.context_limit is None or self.context_limit <= 0:
+            return None
+        limit = self.context_limit - (self.max_tokens or DEFAULT_MAX_TOKENS)
+        return limit if limit > 0 else None
+
     @computed_field
     @property
     def context_usage_percent(self) -> float | None:
         """Context usage percentage computed from context_size / effective limit."""
-        if self.context_limit is None or self.context_limit <= 0:
-            return None
-        if self.context_size is None:
-            return None
-        effective_limit = self.context_limit - (self.max_tokens or DEFAULT_MAX_TOKENS)
-        if effective_limit <= 0:
+        effective_limit = self.effective_context_limit
+        if effective_limit is None or self.context_size is None:
             return None
         return (self.context_size / effective_limit) * 100
 

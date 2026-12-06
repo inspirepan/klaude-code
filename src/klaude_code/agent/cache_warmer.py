@@ -122,7 +122,7 @@ def evaluate(
     phase: CacheWarmingPhase,
     at: datetime | None = None,
 ) -> CacheWarmingDecision:
-    prompt_tokens = max(usage.input_tokens, usage.cached_tokens + usage.cache_write_tokens) if usage is not None else 0
+    prompt_tokens = usage.normalized_input_tokens if usage is not None else 0
     price = llm_config.cost.at(at) if llm_config.cost is not None else None
     economics_available = False
     miss_cost = warm_cost = 0.0

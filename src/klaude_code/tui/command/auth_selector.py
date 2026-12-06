@@ -144,7 +144,7 @@ def select_provider(
             )
         )
     if configured_only:
-        from klaude_code.auth.removed_provider import has_removed_github_copilot_auth_state
+        from klaude_code.auth.store import has_removed_github_copilot_auth_state
 
         if has_removed_github_copilot_auth_state():
             items.append(

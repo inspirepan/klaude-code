@@ -44,7 +44,7 @@ def calculate_cost(usage: Usage, cost_config: llm_param.Cost | None, *, at: date
     usage.currency = cost_config.currency
 
     # Non-cached input tokens cost
-    non_cached_input = max(0, usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens)
+    non_cached_input = usage.net_input_tokens
     usage.input_cost = (non_cached_input / 1_000_000) * cost_config.input
 
     # Output tokens cost (includes reasoning tokens)

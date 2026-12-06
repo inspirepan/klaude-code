@@ -111,8 +111,7 @@ def build_rewind_instruction(history: list[message.HistoryEvent], pivot_index: i
 def _cache_hit_rate(usage: Usage | None) -> float | None:
     if usage is None:
         return None
-    # Same cross-provider normalization as CacheTracker / build_fork_cache_event.
-    total = max(usage.input_tokens, usage.cached_tokens + usage.cache_write_tokens)
+    total = usage.normalized_input_tokens
     return usage.cached_tokens / total if total > 0 else None
 
 

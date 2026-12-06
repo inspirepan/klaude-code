@@ -20,19 +20,48 @@ from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.context import FileTracker, ToolContext
 from klaude_code.tool.core.registry import register
 from klaude_code.tool.file import apply_patch as apply_patch_module
-from klaude_code.tool.file._read_core import _track_file_access
-from klaude_code.tool.file._utils import TextFileFormat, normalize_newlines, read_editable_text
 from klaude_code.tool.file.diff_builder import build_structured_file_diff, build_unified_diff_text
+from klaude_code.tool.file.fs import TextFileFormat, normalize_newlines, read_editable_text, track_file_access
 from klaude_code.workspace import WorkspaceEscapeError, resolve_workspace_path
 
 
-class ApplyPatchHandler:
+@register(tools.APPLY_PATCH)
+class ApplyPatchTool(ToolABC):
+    class ApplyPatchArguments(BaseModel):
+        patch: str
+
     @classmethod
-    async def handle_apply_patch(cls, patch_text: str, context: ToolContext) -> message.ToolResultMessage:
+    def schema(cls) -> llm_param.ToolSchema:
+        return llm_param.ToolSchema(
+            name=tools.APPLY_PATCH,
+            type="function",
+            description=load_desc(Path(__file__).parent / "apply_patch_tool.md"),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "description": """Patch content""",
+                    },
+                },
+                "required": ["patch"],
+            },
+        )
+
+    @classmethod
+    async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+        try:
+            args = cls.ApplyPatchArguments.model_validate_json(arguments)
+        except ValueError as exc:
+            return message.ToolResultMessage(status="error", output_text=f"Invalid arguments: {exc}")
+        return await cls.call_with_args(args, context)
+
+    @classmethod
+    async def call_with_args(cls, args: ApplyPatchArguments, context: ToolContext) -> message.ToolResultMessage:
         try:
             status, output, ui_extra = await asyncio.to_thread(
                 cls._apply_patch_in_thread,
-                patch_text,
+                args.patch,
                 context.file_tracker,
                 context.file_change_summary,
                 context.work_dir,
@@ -86,7 +115,7 @@ class ApplyPatchHandler:
                 raise ap.DiffError(f"Cannot overwrite directory: {path}")
             file_format.write(resolved, content)
             formats[resolved] = file_format
-            _track_file_access(file_tracker, resolved, content_sha256=file_format.hash_content(content))
+            track_file_access(file_tracker, resolved, content_sha256=file_format.hash_content(content))
 
         def remove_fn(path: str) -> None:
             resolved = resolve_path(path)
@@ -150,8 +179,9 @@ class ApplyPatchHandler:
         if not landed_changes:
             raise ap.DiffError(output_text)
 
+        diff_ui = ApplyPatchTool._changes_to_structured_diff(landed_changes)
         if file_change_summary is not None:
-            for change_path, change in landed_changes:
+            for (change_path, change), file_diff in zip(landed_changes, diff_ui.files, strict=True):
                 resolved = resolve_path(change.move_path or change_path)
                 if change.type == ap.ActionType.ADD:
                     file_change_summary.record_created(resolved)
@@ -159,12 +189,8 @@ class ApplyPatchHandler:
                     file_change_summary.record_deleted(resolved)
                 elif change.type == ap.ActionType.UPDATE:
                     file_change_summary.record_edited(resolved)
-                file_diff = build_structured_file_diff(
-                    change.old_content or "", change.new_content or "", file_path=change_path
-                )
                 file_change_summary.add_diff(added=file_diff.stats_add, removed=file_diff.stats_remove, path=resolved)
 
-        diff_ui = ApplyPatchHandler._changes_to_structured_diff(landed_changes)
         return status, output_text, diff_ui if diff_ui.files else None
 
     @staticmethod
@@ -207,39 +233,3 @@ class ApplyPatchHandler:
 
         raw_unified_diff = "\n".join(raw_chunks) if raw_chunks else ""
         return DiffUIExtra(files=files, raw_unified_diff=raw_unified_diff)
-
-
-@register(tools.APPLY_PATCH)
-class ApplyPatchTool(ToolABC):
-    class ApplyPatchArguments(BaseModel):
-        patch: str
-
-    @classmethod
-    def schema(cls) -> llm_param.ToolSchema:
-        return llm_param.ToolSchema(
-            name=tools.APPLY_PATCH,
-            type="function",
-            description=load_desc(Path(__file__).parent / "apply_patch_tool.md"),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "patch": {
-                        "type": "string",
-                        "description": """Patch content""",
-                    },
-                },
-                "required": ["patch"],
-            },
-        )
-
-    @classmethod
-    async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
-        try:
-            args = cls.ApplyPatchArguments.model_validate_json(arguments)
-        except ValueError as exc:
-            return message.ToolResultMessage(status="error", output_text=f"Invalid arguments: {exc}")
-        return await cls.call_with_args(args, context)
-
-    @classmethod
-    async def call_with_args(cls, args: ApplyPatchArguments, context: ToolContext) -> message.ToolResultMessage:
-        return await ApplyPatchHandler.handle_apply_patch(args.patch, context)

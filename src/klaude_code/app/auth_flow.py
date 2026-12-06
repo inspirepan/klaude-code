@@ -185,7 +185,7 @@ def execute_logout(provider: str) -> None:
                 token_manager.delete()
                 log(("Signed out of ChatGPT.", "green"))
         case "github-copilot" | "copilot":
-            from klaude_code.auth.removed_provider import delete_removed_github_copilot_auth_state
+            from klaude_code.auth.store import delete_removed_github_copilot_auth_state
 
             if delete_removed_github_copilot_auth_state():
                 log(("Removed legacy GitHub Copilot auth state.", "green"))

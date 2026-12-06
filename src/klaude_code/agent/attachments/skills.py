@@ -34,7 +34,7 @@ from klaude_code.skill.loader import (
     discover_skills_near_paths,
     extract_skill_listing_paths_from_xml,
 )
-from klaude_code.tool.file._utils import hash_text_sha256, open_text
+from klaude_code.tool.file.fs import hash_text_sha256, open_text
 
 from . import truncate_text_by_lines
 from .collection import get_attachment_user_messages, should_refresh_user_input_attachments

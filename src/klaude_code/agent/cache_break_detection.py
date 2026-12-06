@@ -261,10 +261,7 @@ class CacheTracker:
         """Restore the previous request baseline persisted in the session."""
         if usage is None:
             return
-        prompt_tokens = max(
-            usage.input_tokens,
-            usage.cached_tokens + usage.cache_write_tokens,
-        )
+        prompt_tokens = usage.normalized_input_tokens
         if prompt_tokens <= 0:
             return
         self._prev_step_input_tokens = prompt_tokens
@@ -283,7 +280,7 @@ class CacheTracker:
 
         Returns a ``CacheBreakReport`` if a break is detected, ``None`` otherwise.
         """
-        prompt_tokens = max(usage.input_tokens, usage.cached_tokens + usage.cache_write_tokens)
+        prompt_tokens = usage.normalized_input_tokens
         if prompt_tokens <= 0:
             # Missing prompt usage is not evidence of a cache miss.
             self.last_hit_rate = None

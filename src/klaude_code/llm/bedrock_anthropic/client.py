@@ -528,7 +528,9 @@ async def parse_bedrock_stream(
             cache_write_tokens = cast(int, usage.get("cacheWriteInputTokens") or 0)
             metadata_tracker.set_usage(
                 Usage(
-                    input_tokens=input_tokens,
+                    # Bedrock ConverseStream reports non-cached inputTokens separately;
+                    # normalize to the repo-wide inclusive input_tokens contract.
+                    input_tokens=input_tokens + cached_tokens + cache_write_tokens,
                     output_tokens=output_tokens,
                     cached_tokens=cached_tokens,
                     cache_write_tokens=cache_write_tokens,

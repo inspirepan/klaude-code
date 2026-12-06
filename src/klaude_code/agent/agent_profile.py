@@ -232,6 +232,19 @@ class DefaultModelProfileProvider(ModelProfileProvider):
         )
 
 
+VANILLA_SYSTEM_PROMPT = "You're an agent running in user's terminal"
+VANILLA_TOOLS: tuple[str, ...] = (
+    tools.BASH,
+    tools.MANAGE_SHELL,
+    tools.MANAGE_TASKS,
+    tools.LIST_PEERS,
+    tools.MESSAGE_PEER,
+    tools.EDIT,
+    tools.WRITE,
+    tools.READ,
+)
+
+
 class VanillaModelProfileProvider(ModelProfileProvider):
     """Provider that strips prompts, attachments, and tools for vanilla mode."""
 
@@ -246,18 +259,7 @@ class VanillaModelProfileProvider(ModelProfileProvider):
         del sub_agent_type, work_dir, allow_user_interaction
         return AgentProfile(
             llm_client=llm_client,
-            system_prompt="You're an agent running in user's terminal",
-            tools=get_tool_schemas(
-                [
-                    tools.BASH,
-                    tools.MANAGE_SHELL,
-                    tools.MANAGE_TASKS,
-                    tools.LIST_PEERS,
-                    tools.MESSAGE_PEER,
-                    tools.EDIT,
-                    tools.WRITE,
-                    tools.READ,
-                ]
-            ),
+            system_prompt=VANILLA_SYSTEM_PROMPT,
+            tools=get_tool_schemas(list(VANILLA_TOOLS)),
             attachments=[],
         )

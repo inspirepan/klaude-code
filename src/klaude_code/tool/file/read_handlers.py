@@ -10,10 +10,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 
 from klaude_code.const import (
+    READ_CHAR_LIMIT_PER_LINE,
+    READ_GLOBAL_LINE_CAP,
+    READ_MAX_CHARS,
     READ_MAX_IMAGE_BYTES,
     READ_PARTIAL_PREVIEW_MAX_LINES,
 )
@@ -21,16 +27,107 @@ from klaude_code.llm.image import detect_mime_type_from_bytes, freeze_image_to_f
 from klaude_code.protocol import message
 from klaude_code.protocol.models import ImageUIExtra, ReadPreviewLine, ReadPreviewUIExtra
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.file._read_core import (
-    ReadOptions,
-    ReadSegmentResult,
-    _format_numbered_line,
-    _image_mime_type,
-    _read_segment,
-    _session_images_dir,
-    _track_file_access,
-    _truncate_content,
-)
+from klaude_code.tool.file.fs import image_mime_type, open_text, session_images_dir, track_file_access
+
+
+def _format_numbered_line(line_no: int, content: str) -> str:
+    # 6-width right-aligned line number followed by a right arrow
+    return f"{line_no:>6}→{content}"
+
+
+def _truncate_content(content: str, max_chars: int | None) -> tuple[str, bool]:
+    """Truncate content to max_chars, returning (content, was_truncated)."""
+    if max_chars is None or len(content) <= max_chars:
+        return content, False
+    return content[:max_chars], True
+
+
+@dataclass
+class ReadOptions:
+    file_path: str
+    offset: int
+    limit: int | None
+    char_limit_per_line: int | None = READ_CHAR_LIMIT_PER_LINE
+    global_line_cap: int | None = READ_GLOBAL_LINE_CAP
+    max_total_chars: int | None = READ_MAX_CHARS
+
+
+@dataclass
+class ReadSegmentResult:
+    total_lines: int
+    selected_lines: list[tuple[int, str]]
+    remaining_selected_beyond_cap: int
+    remaining_due_to_char_limit: int
+    next_offset: int | None
+    content_sha256: str
+    read_complete: bool
+    stat: os.stat_result
+
+
+def _read_segment(options: ReadOptions) -> ReadSegmentResult:
+    total_lines = 0
+    selected_lines: list[tuple[int, str]] = []
+    selected_chars = 0
+    char_limit_reached = line_truncated = False
+    hasher = hashlib.sha256()
+    bounds = [limit for limit in (options.limit, options.global_line_cap) if limit is not None]
+    window = range(min(bounds)) if bounds else count()
+
+    with open_text(options.file_path) as f:
+        stat = os.fstat(f.fileno())
+        for _, raw_line in zip(range(options.offset - 1), f, strict=False):
+            total_lines += 1
+            hasher.update(raw_line.encode("utf-8"))
+        for _, raw_line in zip(window, f, strict=False):
+            total_lines += 1
+            hasher.update(raw_line.encode("utf-8"))
+            content = raw_line.removesuffix("\n")
+            if total_lines == 1:
+                content = content.removeprefix("\ufeff")
+            char_limit = options.char_limit_per_line
+            if not selected_lines and options.max_total_chars is not None:
+                # Always make progress, even when one line exceeds the page budget.
+                first_line_limit = max(0, options.max_total_chars - 1)
+                char_limit = first_line_limit if char_limit is None else min(char_limit, first_line_limit)
+            truncated = char_limit is not None and len(content) > char_limit
+            if truncated and char_limit is not None:
+                truncated_chars = len(content) - char_limit
+                content = content[:char_limit] + f" … (more {truncated_chars} characters in this line are truncated)"
+            line_chars = len(content) + 1
+            if (
+                selected_lines
+                and options.max_total_chars is not None
+                and selected_chars + line_chars > options.max_total_chars
+            ):
+                char_limit_reached = True
+                break
+            selected_lines.append((total_lines, content))
+            selected_chars += line_chars
+            line_truncated |= truncated
+
+        # The trailing content only contributes to the hash and line count.
+        last_chunk_terminated = True
+        while chunk := f.read(64 * 1024):
+            hasher.update(chunk.encode("utf-8"))
+            total_lines += chunk.count("\n")
+            last_chunk_terminated = chunk.endswith("\n")
+        total_lines += not last_chunk_terminated
+
+    next_line = options.offset + len(selected_lines)
+    remaining = max(0, total_lines - next_line + 1)
+    remaining_in_window = remaining if options.limit is None else min(remaining, options.limit - len(selected_lines))
+    covers_file = options.offset == 1 and options.limit is None and not remaining
+
+    return ReadSegmentResult(
+        total_lines=total_lines,
+        selected_lines=selected_lines,
+        remaining_selected_beyond_cap=remaining_in_window if not char_limit_reached else 0,
+        remaining_due_to_char_limit=remaining_in_window if char_limit_reached else 0,
+        next_offset=next_line if remaining else None,
+        content_sha256=hasher.hexdigest(),
+        read_complete=covers_file and not line_truncated,
+        stat=stat,
+    )
 
 
 async def read_image(
@@ -49,7 +146,7 @@ async def read_image(
             ),
         )
     try:
-        mime_type = _image_mime_type(file_path)
+        mime_type = image_mime_type(file_path)
         with open(file_path, "rb") as image_file:
             image_bytes = image_file.read()
         await asyncio.to_thread(validate_image_bytes, image_bytes)
@@ -62,7 +159,7 @@ async def read_image(
         image_part = await asyncio.to_thread(
             freeze_image_to_file_for_history,
             message.ImageFilePart(file_path=file_path, mime_type=mime_type),
-            images_dir=_session_images_dir(context),
+            images_dir=session_images_dir(context),
         )
         if image_part is None:
             raise OSError("failed to snapshot image for session history")
@@ -72,7 +169,7 @@ async def read_image(
             output_text=f"<tool_use_error>Failed to read image file: {exc}</tool_use_error>",
         )
 
-    _track_file_access(
+    track_file_access(
         context.file_tracker, file_path, content_sha256=hashlib.sha256(image_bytes).hexdigest(), read_complete=True
     )
     size_kb = size_bytes / 1024.0 if size_bytes else 0.0
@@ -130,7 +227,7 @@ async def read_pdf(
 
     content, truncated = _truncate_content(content, max_chars)
 
-    _track_file_access(context.file_tracker, file_path)
+    track_file_access(context.file_tracker, file_path)
     header = f"[PDF] {Path(file_path).name}"
     suffix = "\n\n... (content truncated due to size limit)" if truncated else ""
     return message.ToolResultMessage(
@@ -177,7 +274,7 @@ async def read_notebook(
 
     content, truncated = _truncate_content(content, max_chars)
 
-    _track_file_access(context.file_tracker, file_path)
+    track_file_access(context.file_tracker, file_path)
     header = f"[Notebook] {Path(file_path).name}"
     suffix = "\n\n... (content truncated due to size limit)" if truncated else ""
     return message.ToolResultMessage(
@@ -267,7 +364,7 @@ async def read_text_file(
             output_text="<tool_use_error>Illegal operation on a directory: read</tool_use_error>",
         )
 
-    _track_file_access(
+    track_file_access(
         context.file_tracker,
         file_path,
         content_sha256=read_result.content_sha256,

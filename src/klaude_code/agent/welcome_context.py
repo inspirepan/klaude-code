@@ -1,11 +1,11 @@
 from pathlib import Path
 
 from klaude_code.agent.attachments.memory import get_existing_memory_paths_by_location
-from klaude_code.agent.skill_inventory import (
+from klaude_code.protocol import events
+from klaude_code.skill.loader import (
     get_skill_names_by_location,
     get_skill_warnings_by_location,
 )
-from klaude_code.protocol import events
 
 
 def build_welcome_context_event(*, session_id: str, work_dir: Path) -> events.WelcomeContextEvent:

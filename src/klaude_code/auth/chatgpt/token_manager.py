@@ -3,11 +3,10 @@
 import uuid
 from typing import Any
 
-from filelock import FileLock
 from pydantic import Field
 
-from klaude_code.auth.base import LOCK_TIMEOUT_SECONDS, BaseAuthState, BaseTokenManager
-from klaude_code.auth.store import load_store, save_store
+from klaude_code.auth.base import BaseAuthState, BaseTokenManager
+from klaude_code.auth.store import LOCK_TIMEOUT_SECONDS, update_store
 
 DEVICE_ID_KEY = "chatgpt_device_id"
 
@@ -36,16 +35,16 @@ class ChatGPTTokenManager(BaseTokenManager[ChatGPTAuthState]):
         The value survives logout, so every sign-in from the same installation
         reports the same `ext_agent_host_id`.
         """
-        with FileLock(self._get_lock_file(), timeout=LOCK_TIMEOUT_SECONDS):
-            store = load_store(self.auth_file)
+
+        def _mutate(store: dict[str, Any]) -> str:
             saved = store.get(DEVICE_ID_KEY)
             if isinstance(saved, str):
                 try:
                     return str(uuid.UUID(saved))
                 except ValueError:
                     pass
-
             device_id = str(uuid.uuid4())
             store[DEVICE_ID_KEY] = device_id
-            save_store(self.auth_file, store)
             return device_id
+
+        return update_store(self.auth_file, _mutate, timeout=LOCK_TIMEOUT_SECONDS)

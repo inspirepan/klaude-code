@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 import yaml
 
 from klaude_code.config.builtin_config import SAFE_YAML_LOADER
+from klaude_code.const import find_git_repo_root
 from klaude_code.log import log_debug
 
 SKILL_XML_ENTRY_PATTERN = re.compile(
@@ -36,16 +37,6 @@ def extract_skill_listing_paths_from_xml(skills_xml: str) -> dict[str, str]:
     return {html.unescape(match.group("name")): html.unescape(match.group("location")) for match in matches}
 
 
-def _find_git_repo_root(start: Path) -> Path | None:
-    current = start.resolve()
-    while True:
-        if (current / ".git").exists():
-            return current
-        if current.parent == current:
-            return None
-        current = current.parent
-
-
 def _resolve_skill_discovery_scope(path: Path, work_dir: Path) -> tuple[Path, Path, bool]:
     resolved_work_dir = work_dir.resolve()
     full_path = (resolved_work_dir / path).resolve() if not path.is_absolute() else path.resolve()
@@ -54,7 +45,7 @@ def _resolve_skill_discovery_scope(path: Path, work_dir: Path) -> tuple[Path, Pa
     try:
         anchor_dir.relative_to(resolved_work_dir)
     except ValueError:
-        repo_root = _find_git_repo_root(anchor_dir)
+        repo_root = find_git_repo_root(work_dir=anchor_dir)
         if repo_root is not None:
             return anchor_dir, repo_root, True
         return anchor_dir, anchor_dir, True
@@ -483,3 +474,55 @@ def discover_skills_near_paths(paths: Iterable[str], *, work_dir: Path) -> list[
                 selected_by_name[skill.name] = (skill, depth)
 
     return [skill for skill, _depth in sorted(selected_by_name.values(), key=lambda item: item[1], reverse=True)]
+
+
+def get_skill_loader(work_dir: Path) -> SkillLoader:
+    """Discover skills for a project directory, backed by the stat-validated discovery cache."""
+    loader = SkillLoader()
+    loader.discover_skills(work_dir=work_dir.resolve())
+    return loader
+
+
+def get_available_skills(work_dir: Path) -> list[tuple[str, str, str]]:
+    """Return available skills as (name, short_description, location) ordered by project > user."""
+    loader = get_skill_loader(work_dir)
+    skills = [(s.name, s.short_description, s.location) for s in loader.loaded_skills.values()]
+    location_order = {"project": 0, "user": 1}
+    skills.sort(key=lambda x: location_order.get(x[2], 3))
+    return skills
+
+
+def list_skill_names(work_dir: Path) -> list[str]:
+    """Return all loaded skill names for a project directory."""
+    return get_skill_loader(work_dir).list_skills()
+
+
+def get_skill_names_by_location(work_dir: Path) -> dict[str, list[str]]:
+    """Return sorted skill names grouped by location ('user' / 'project'), or {} when empty or unavailable."""
+    try:
+        result: dict[str, list[str]] = {"user": [], "project": []}
+        for name, _desc, location in get_available_skills(work_dir):
+            if location in result:
+                result[location].append(name)
+        if not result["user"] and not result["project"]:
+            return {}
+        result["user"].sort()
+        result["project"].sort()
+        return result
+    except Exception:
+        return {}
+
+
+def get_skill_warnings_by_location(work_dir: Path) -> dict[str, list[str]]:
+    """Return sorted skill discovery warnings grouped by location ('user' / 'project')."""
+    try:
+        warnings = get_skill_loader(work_dir).skill_warnings_by_location
+        result = {
+            "user": sorted(warnings.get("user", [])),
+            "project": sorted(warnings.get("project", [])),
+        }
+        if not result["user"] and not result["project"]:
+            return {}
+        return result
+    except Exception:
+        return {}

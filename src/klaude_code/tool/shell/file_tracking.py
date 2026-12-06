@@ -11,14 +11,13 @@ without spawning a subprocess.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 from pathlib import Path
 
 from klaude_code.protocol.models import FileStatus
 from klaude_code.tool.core.context import FileTracker
-from klaude_code.tool.file._read_core import hash_file_content_sha256 as hash_file_content_sha256
+from klaude_code.tool.file.fs import hash_file_content_sha256, track_file_access
 
 _RG_VALUE_OPTIONS = {
     "--after-context",
@@ -212,16 +211,4 @@ class ShellFileTracker:
 
     def _record(self, abs_path: str, sha: str, existing: FileStatus | None) -> None:
         """Store a tracker entry, carrying over classification flags from `existing`."""
-        with contextlib.suppress(Exception):
-            stat = Path(abs_path).stat()
-            self._file_tracker[abs_path] = FileStatus(
-                mtime=stat.st_mtime,
-                mtime_ns=stat.st_mtime_ns,
-                ctime_ns=stat.st_ctime_ns,
-                size=stat.st_size,
-                content_sha256=sha,
-                is_memory=existing.is_memory if existing else False,
-                is_skill=existing.is_skill if existing else False,
-                skill_attachment_source=None,
-                is_directory=existing.is_directory if existing else False,
-            )
+        track_file_access(self._file_tracker, abs_path, content_sha256=sha, existing=existing)

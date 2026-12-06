@@ -18,8 +18,7 @@ from klaude_code.tool.core.abc import ToolABC, load_desc
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.registry import register
 from klaude_code.tool.file import read_handlers
-from klaude_code.tool.file._read_core import _is_supported_image_file
-from klaude_code.tool.file._utils import file_exists, is_blocked_device_path, is_directory
+from klaude_code.tool.file.fs import is_blocked_device_path, is_supported_image_file
 from klaude_code.workspace import resolve_workspace_path
 
 
@@ -46,7 +45,7 @@ def _missing_file_directory_candidate(file_path: str) -> str | None:
         return None
 
     candidate = os.path.join(directory, stem)
-    return candidate if is_directory(candidate) else None
+    return candidate if os.path.isdir(candidate) else None
 
 
 def _directory_file_preview(
@@ -71,7 +70,7 @@ def _directory_file_preview(
 
     for entry in entries:
         entry_path = os.path.join(directory_path, entry)
-        if is_directory(entry_path):
+        if os.path.isdir(entry_path):
             continue
 
         entry_lower = entry.lower()
@@ -178,7 +177,7 @@ class ReadTool(ToolABC):
         file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
         char_per_line, line_cap, max_chars = cls._effective_limits()
 
-        if is_directory(file_path):
+        if os.path.isdir(file_path):
             return message.ToolResultMessage(
                 status="error",
                 output_text="<tool_use_error>Illegal operation on a directory: read</tool_use_error>",
@@ -191,7 +190,7 @@ class ReadTool(ToolABC):
                 output_text=f"<tool_use_error>Cannot read '{file_path}': this device file would block or produce infinite output.</tool_use_error>",
             )
 
-        if not file_exists(file_path):
+        if not os.path.exists(file_path):
             return message.ToolResultMessage(
                 status="error",
                 output_text=_missing_file_error(file_path),
@@ -207,7 +206,7 @@ class ReadTool(ToolABC):
         if suffix == ".ipynb":
             return await read_handlers.read_notebook(file_path, context, max_chars)
 
-        if _is_supported_image_file(file_path):
+        if is_supported_image_file(file_path):
             try:
                 size_bytes = Path(file_path).stat().st_size
             except OSError:

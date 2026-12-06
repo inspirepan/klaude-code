@@ -10,7 +10,7 @@ login/logout orchestration lives in `app/auth_flow.py`; the CLI and TUI commands
 - Sign in with ChatGPT state is managed by `auth/chatgpt/` and stores one account.
 - AWS Bedrock and Google Vertex use structured credential fields configured through the shared
   auth flow; they are not OAuth providers.
-- `auth/removed_provider.py` only supports cleanup of credentials left by removed providers.
+- Legacy credentials left by removed providers are cleaned up through `auth/store.py`.
 
 ## Adding an OAuth Protocol
 

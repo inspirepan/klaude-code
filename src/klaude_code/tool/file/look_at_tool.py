@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 from base64 import b64encode
 from pathlib import Path
 
@@ -18,8 +19,7 @@ from klaude_code.protocol.models import ImageUIExtra
 from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.registry import register
-from klaude_code.tool.file._read_core import _image_mime_type, _is_supported_image_file, _session_images_dir
-from klaude_code.tool.file._utils import file_exists, is_directory
+from klaude_code.tool.file.fs import image_mime_type, is_supported_image_file, session_images_dir
 from klaude_code.workspace import resolve_workspace_path
 
 _PROMPT_TEMPLATE = "Fully describe this image, then answer the following question:\n\n{question}"
@@ -149,11 +149,11 @@ class LookAtTool(ToolABC):
     async def call_with_args(cls, args: LookAtTool.LookAtArguments, context: ToolContext) -> message.ToolResultMessage:
         file_path = str(resolve_workspace_path(args.file_path, context.work_dir))
 
-        if is_directory(file_path):
+        if os.path.isdir(file_path):
             return _error("Illegal operation on a directory: LookAt")
-        if not file_exists(file_path):
+        if not os.path.exists(file_path):
             return _error("File does not exist.")
-        if not _is_supported_image_file(file_path):
+        if not is_supported_image_file(file_path):
             return _error(
                 f"Unsupported image file extension: {Path(file_path).suffix or '(none)'}. "
                 "Supported: .png, .jpg, .jpeg, .gif, .webp"
@@ -197,13 +197,13 @@ class LookAtTool(ToolABC):
                     source_file_path=file_path,
                 )
             else:
-                mime_type = detect_mime_type_from_bytes(image_bytes) or _image_mime_type(file_path)
+                mime_type = detect_mime_type_from_bytes(image_bytes) or image_mime_type(file_path)
                 source_part = message.ImageFilePart(file_path=file_path, mime_type=mime_type)
             # Snapshot compression is CPU-bound; keep the event loop moving.
             image_part = await asyncio.to_thread(
                 freeze_image_to_file_for_history,
                 source_part,
-                images_dir=_session_images_dir(context),
+                images_dir=session_images_dir(context),
             )
             if image_part is None:
                 raise OSError("failed to snapshot image")

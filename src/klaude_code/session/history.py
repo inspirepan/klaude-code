@@ -239,11 +239,7 @@ def update_last_request_usage(
         if item.stop_reason in {"aborted", "error"} or item.usage is None:
             usage = None
             continue
-        prompt_tokens = max(
-            item.usage.input_tokens,
-            item.usage.cached_tokens + item.usage.cache_write_tokens,
-        )
-        usage = item.usage if prompt_tokens > 0 else None
+        usage = item.usage if item.usage.normalized_input_tokens > 0 else None
     return usage
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from klaude_code.skill import manager
+from klaude_code.skill import loader as skill_loader
 from klaude_code.skill.loader import SkillLoader
 
 
@@ -19,8 +19,8 @@ def _write_project_skill(project_dir: Path, name: str) -> None:
 
 @pytest.fixture
 def isolated_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    del tmp_path
     monkeypatch.setattr(SkillLoader, "USER_SKILLS_DIRS", [])
-    monkeypatch.setattr(manager, "_loaders", {})
 
 
 def test_available_skills_are_per_work_dir(
@@ -39,8 +39,8 @@ def test_available_skills_are_per_work_dir(
     process_cwd.mkdir()
     monkeypatch.chdir(process_cwd)
 
-    names_a = {name for name, _desc, _loc in manager.get_available_skills(project_a)}
-    names_b = {name for name, _desc, _loc in manager.get_available_skills(project_b)}
+    names_a = {name for name, _desc, _loc in skill_loader.get_available_skills(project_a)}
+    names_b = {name for name, _desc, _loc in skill_loader.get_available_skills(project_b)}
 
     assert names_a == {"skill-a"}
     assert names_b == {"skill-b"}
@@ -52,22 +52,23 @@ def test_loader_cache_is_keyed_by_resolved_work_dir(tmp_path: Path, isolated_man
     project.mkdir()
     _write_project_skill(project, "cached-skill")
 
-    first = manager.get_skill_loader(project)
-    second = manager.get_skill_loader(project / "." / "..")
-    assert first is manager.get_skill_loader(project)
-    assert second is not first  # parent dir is a different workspace
+    first = skill_loader.get_skill_loader(project)
+    second = skill_loader.get_skill_loader(project / "." / "..")
+    assert first.list_skills() == ["cached-skill"]
+    assert second.list_skills() == []  # parent dir is a different workspace
 
-    assert manager.get_skill("cached-skill", project) is not None
-    assert manager.list_skill_names(project) == ["cached-skill"]
+    assert first.get_skill("cached-skill") is not None
+    assert skill_loader.list_skill_names(project) == ["cached-skill"]
 
 
 def test_skill_discovery_refreshes_existing_and_fresh_loaders(tmp_path: Path, isolated_manager: None) -> None:
-    assert not manager.get_available_skills(tmp_path)
+    del isolated_manager
+    assert not skill_loader.get_available_skills(tmp_path)
     _write_project_skill(tmp_path, "one")
     skill_file = tmp_path / ".claude/skills/one/SKILL.md"
 
     def inventory() -> list[tuple[str, str, str]]:
-        managed = manager.get_available_skills(tmp_path)
+        managed = skill_loader.get_available_skills(tmp_path)
         fresh = SkillLoader().discover_skills(tmp_path)
         assert managed == [(skill.name, skill.description, skill.location) for skill in fresh]
         return managed
@@ -78,7 +79,7 @@ def test_skill_discovery_refreshes_existing_and_fresh_loaders(tmp_path: Path, is
     renamed = skill_file.parent.with_name("two")
     skill_file.parent.rename(renamed)
     assert inventory() == [("one", "changed in place", "project")]
-    skill = manager.get_skill("one", tmp_path)
+    skill = skill_loader.get_skill_loader(tmp_path).get_skill("one")
     assert skill is not None and skill.base_dir == renamed.resolve()
     (renamed / "SKILL.md").rename(renamed / "NOT-A-SKILL.md")
     assert not inventory()

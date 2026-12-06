@@ -32,12 +32,11 @@ COMPACT_RESULT_MAX_LINES = 3
 
 
 def sub_agent_token_count(metadata: TaskMetadata | None) -> int | None:
-    """Total tokens a child spent, normalized across providers (see the Usage notes in AGENTS.md)."""
+    """Total tokens a child spent, normalized across providers."""
     if metadata is None or metadata.usage is None:
         return None
     usage = metadata.usage
-    input_tokens = max(usage.input_tokens, usage.cached_tokens + usage.cache_write_tokens)
-    return input_tokens + usage.output_tokens
+    return usage.normalized_input_tokens + usage.output_tokens
 
 
 def extract_result_summary(result: str) -> str:

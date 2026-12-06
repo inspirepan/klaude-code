@@ -104,9 +104,7 @@ async def run_side_question(
     usage = output.usage
     hit_rate: float | None = None
     if usage is not None:
-        # Providers disagree on whether input_tokens includes cached/write tokens;
-        # normalize to the true prompt total the same way fork cache stats do.
-        total = max(usage.input_tokens, usage.cached_tokens + usage.cache_write_tokens)
+        total = usage.normalized_input_tokens
         hit_rate = (usage.cached_tokens / total) if total > 0 else 0.0
         log_debug(
             f"[SideQuestion] usage cache_hit={hit_rate:.2%} read={usage.cached_tokens} "
