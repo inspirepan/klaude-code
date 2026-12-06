@@ -23,7 +23,7 @@ def test_render_look_at_shows_path_and_question() -> None:
         )
     )
 
-    assert "Look At" in output
+    assert "Look" in output
     assert "/tmp/imgs/summary.png" in output
     assert "请完整描述这张图片的内容" in output
     # Raw key names from the generic renderer must not appear
@@ -50,11 +50,11 @@ def test_render_look_at_long_question_is_truncated() -> None:
 def test_render_look_at_without_question_does_not_crash() -> None:
     output = _render_to_text(json.dumps({"file_path": "/tmp/a.png"}))
 
-    assert "Look At" in output
+    assert "Look" in output
     assert "/tmp/a.png" in output
 
 
 def test_render_look_at_invalid_json_does_not_crash() -> None:
     output = _render_to_text("{not json")
 
-    assert "Look At" in output
+    assert "Look" in output

@@ -36,11 +36,11 @@ _TOOL_DEFINITIONS: dict[str, ToolDefinition] = {
     tools.APPLY_PATCH: ToolDefinition("Patch", "Patching"),
     tools.EDIT: ToolDefinition("Edit", "Editing"),
     tools.READ: ToolDefinition("Read", "Reading"),
-    tools.LOOK_AT: ToolDefinition("Look At", "Looking At Image"),
+    tools.LOOK_AT: ToolDefinition("Look", "Looking At Image"),
     tools.WRITE: ToolDefinition("Write", "Writing"),
     tools.TODO_WRITE: ToolDefinition("Update To-Dos", "Updating Todos"),
-    tools.WEB_FETCH: ToolDefinition("Fetch Web", "Fetching Web"),
-    tools.WEB_SEARCH: ToolDefinition("Search Web", "Searching Web"),
+    tools.WEB_FETCH: ToolDefinition("Fetch", "Fetching Web"),
+    tools.WEB_SEARCH: ToolDefinition("Search", "Searching Web"),
     tools.AGENT: ToolDefinition("Agent", "Running Task"),
     tools.ASK_USER_QUESTION: ToolDefinition("Agent has a question for you", "Questioning"),
     tools.HANDOFF: ToolDefinition("Handoff", "Packing Context"),
@@ -89,7 +89,7 @@ def _tool_display_name(tool_name: str, args: dict[str, object]) -> str:
     if tool_name == tools.READ:
         file_path = args.get("file_path")
         if isinstance(file_path, str) and Path(file_path).name == "SKILL.md":
-            return "Read Skill"
+            return "Skill"
     if tool_name == tools.ASK_USER_QUESTION:
         questions = args.get("questions")
         if isinstance(questions, list) and len(questions) > 1:

@@ -320,9 +320,9 @@ def test_compact_read_activity_shortens_path(
             "Patch ./src/demo.py",
         ),
         (tools.TODO_WRITE, '{"todos":[]}', "Update To-Dos"),
-        (tools.WEB_FETCH, '{"url":"https://example.com/docs"}', "Fetch Web https://example.com/docs"),
-        (tools.WEB_SEARCH, '{"query":"shared labels"}', "Search Web shared labels"),
-        (tools.READ, '{"file_path":"skills/demo/SKILL.md"}', "Read Skill ./skills/demo/SKILL.md"),
+        (tools.WEB_FETCH, '{"url":"https://example.com/docs"}', "Fetch https://example.com/docs"),
+        (tools.WEB_SEARCH, '{"query":"shared labels"}', "Search shared labels"),
+        (tools.READ, '{"file_path":"skills/demo/SKILL.md"}', "Skill ./skills/demo/SKILL.md"),
         (
             tools.ASK_USER_QUESTION,
             '{"questions":[{"header":"Scope"},{"header":"Format"}]}',

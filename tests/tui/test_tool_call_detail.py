@@ -59,7 +59,8 @@ def test_full_web_call_wraps_without_losing_diagnostic_fields(tool: str, key: st
         session_id="main", tool_call_id="1", tool_name=tool, arguments=json.dumps({key: value})
     )
     full = _print(render_tool_call(event, detail=Detail.FULL), width=36)
-    assert "".join(line.strip() for line in full[1:]) == value
+    first_subject = full[0][TOOL_SUBJECT_INDENT:]
+    assert first_subject + "".join(line.strip() for line in full[1:]) == value
     assert all(line.startswith(" " * TOOL_SUBJECT_INDENT) for line in full[1:])
     assert not any("END" in line for line in _print(render_tool_call(event, detail=Detail.COMPACT), width=36))
 

@@ -794,10 +794,10 @@ def test_sub_agent_developer_and_tool_blocks_have_no_blank_lines_between_them() 
     )
 
     rendered = output.getvalue()
-    assert "▌ + Activated skill commit\n▌ → Read" in rendered
-    assert "▌ → Read Skill" in rendered
+    assert "▌ + Activated skill commit\n▌ → Skill" in rendered
+    assert "▌ → Skill" in rendered
     assert "SKILL.md 1:1\n▌ + Activated skill submit-pr" in rendered
-    assert "commit\n▌ \n▌ → Read" not in rendered
+    assert "commit\n▌ \n▌ → Skill" not in rendered
     assert "SKILL.md 1:1\n▌ \n▌ + Activated skill submit-pr" not in rendered
 
 
