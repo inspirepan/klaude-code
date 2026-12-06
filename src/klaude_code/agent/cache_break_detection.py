@@ -408,7 +408,12 @@ class CacheWasteStats:
     currency: str = "USD"
 
 
-def _estimate_missed_cost(usage: Usage, missed_tokens: int) -> float:
+def _estimate_missed_cost(
+    usage: Usage,
+    missed_tokens: int,
+    *,
+    fallback_cached_rate: float | None = None,
+) -> float:
     """Estimate extra cost paid for ``missed_tokens`` over the cached read rate."""
     if missed_tokens <= 0:
         return 0.0
@@ -420,9 +425,12 @@ def _estimate_missed_cost(usage: Usage, missed_tokens: int) -> float:
     if paid_cost <= 0.0:
         return 0.0
     effective_miss_rate = paid_cost / paid_non_cached_tokens
-    cached_rate = (
-        (usage.cache_read_cost / usage.cached_tokens) if (usage.cache_read_cost and usage.cached_tokens) else 0.0
-    )
+    if usage.cache_read_cost is not None and usage.cached_tokens > 0:
+        cached_rate: float | None = usage.cache_read_cost / usage.cached_tokens
+    else:
+        cached_rate = fallback_cached_rate
+    if cached_rate is None:
+        return 0.0
     delta_rate = max(0.0, effective_miss_rate - cached_rate)
     return missed_tokens * delta_rate
 
@@ -430,10 +438,12 @@ def _estimate_missed_cost(usage: Usage, missed_tokens: int) -> float:
 def compute_cache_waste(history: list[message.HistoryEvent]) -> CacheWasteStats:
     """Compute cumulative cache-miss tokens and cost across a session history.
 
-    Resets baseline at compaction boundaries and refreshes baseline timestamp
-    when standalone cache-warm requests occur.
+    Resets baseline at compaction boundaries and model/provider switches, and refreshes
+    baseline when standalone cache-warm requests occur.
     """
     prev_prompt_tokens = 0
+    prev_model_key: tuple[str, str | None] | None = None
+    known_cached_rates: dict[tuple[str, str | None], float] = {}
     total_missed_tokens = 0
     total_missed_cost = 0.0
     miss_count = 0
@@ -456,16 +466,28 @@ def compute_cache_waste(history: list[message.HistoryEvent]) -> CacheWasteStats:
         if prompt_tokens <= 0:
             continue
 
+        model_key = (usage.model_name, usage.provider)
+        if usage.cache_read_cost is not None and usage.cached_tokens > 0:
+            known_cached_rates[model_key] = usage.cache_read_cost / usage.cached_tokens
+
+        if prev_model_key is not None and model_key != prev_model_key:
+            prev_prompt_tokens = 0
+
         if prev_prompt_tokens > 0:
             expected_cacheable = min(prev_prompt_tokens, prompt_tokens)
             missed = expected_cacheable - usage.cached_tokens
             if missed >= _WASTE_NOISE_FLOOR_TOKENS:
                 total_missed_tokens += missed
-                total_missed_cost += _estimate_missed_cost(usage, missed)
+                total_missed_cost += _estimate_missed_cost(
+                    usage,
+                    missed,
+                    fallback_cached_rate=known_cached_rates.get(model_key),
+                )
                 miss_count += 1
                 currencies.add(usage.currency)
 
         prev_prompt_tokens = prompt_tokens
+        prev_model_key = model_key
 
     currency = next(iter(currencies)) if len(currencies) == 1 else "USD"
     return CacheWasteStats(

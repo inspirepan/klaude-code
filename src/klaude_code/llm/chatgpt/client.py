@@ -185,10 +185,15 @@ class ChatGPTClient(LLMClientABC):
             return False
 
     @override
+    async def aclose(self) -> None:
+        if self._ws_session is not None:
+            await self._ws_session.aclose()
+
+    @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
         refreshed = await asyncio.to_thread(self._ensure_valid_token)
         if refreshed and self._ws_session is not None:
-            await self._ws_session.invalidate_connection()
+            await self._ws_session.invalidate_if_idle()
 
         param = apply_config_defaults(param, self.get_llm_config())
 

@@ -186,6 +186,27 @@ class ResponsesStreamStateManager:
                 if isinstance(part, message.TextPart) and part.phase is None:
                     self.assistant_parts[idx] = message.TextPart(text=part.text, phase=phase)
 
+    def discard_output_index(self, output_index: int) -> None:
+        """Remove any accumulated text parts associated with an interrupted output_index."""
+        indices = self._output_part_indices.pop(output_index, None)
+        if not indices:
+            return
+        remove_set = set(indices)
+        kept: list[message.Part] = []
+        index_remap: dict[int, int] = {}
+        for old_idx, part in enumerate(self.assistant_parts):
+            if old_idx in remove_set:
+                continue
+            index_remap[old_idx] = len(kept)
+            kept.append(part)
+        self.assistant_parts = kept
+        remapped: dict[int, list[int]] = {}
+        for out_idx, part_idxs in self._output_part_indices.items():
+            new_idxs = [index_remap[i] for i in part_idxs if i in index_remap]
+            if new_idxs:
+                remapped[out_idx] = new_idxs
+        self._output_part_indices = remapped
+
     def start_new_thinking_part(self) -> bool:
         """Mark that the next thinking text should create a new ThinkingTextPart.
 
@@ -285,7 +306,7 @@ async def parse_responses_stream(
                 return "length"
             if normalized in {"content_filter", "safety"}:
                 return "error"
-            if normalized in {"cancelled", "canceled", "aborted"}:
+            if normalized in {"cancelled", "canceled", "aborted", "interrupted"}:
                 return "aborted"
         if status == "completed":
             return "stop"
@@ -484,6 +505,29 @@ async def parse_responses_stream(
                         terminal_received = True
                         state.response_id = state.response_id or event.response.id
                         error_reason = record_response_done(event.response)
+                        if state.stop_reason == "aborted":
+                            # On mid-stream interrupt (discard_partial_items), replace uncommitted partial
+                            # parts with only the items the server actually committed in response.output.
+                            retained = list(event.response.output) if isinstance(event.response.output, list) else []
+                            state.assistant_parts.clear()
+                            state._output_part_indices.clear()
+                            seen_text_blocks.clear()
+                            completed_tool_ids.clear()
+                            pending_tool_calls.clear()
+                            for index, output_item in enumerate(retained):
+                                if isinstance(output_item, responses.ResponseOutputMessage):
+                                    record_output_text(output_item, index)
+                                elif isinstance(
+                                    output_item, (responses.ResponseFunctionToolCall, responses.ResponseCustomToolCall)
+                                ):
+                                    append_tool_call(output_item)
+                                elif (
+                                    isinstance(output_item, responses.ResponseReasoningItem)
+                                    and output_item.encrypted_content
+                                ):
+                                    state.append_thinking_signature(output_item.encrypted_content)
+                            break
+
                         for index, output_item in enumerate(event.response.output):
                             if isinstance(output_item, responses.ResponseOutputMessage):
                                 if text := record_output_text(output_item, index):
@@ -523,11 +567,16 @@ async def parse_responses_stream(
                         state.stop_reason = "error"
                         break
                     case _:
-                        log_debug(
-                            "[Unhandled stream event]",
-                            str(event),
-                            debug_type=DebugType.LLM_STREAM,
-                        )
+                        if getattr(event, "type", None) == "response.output_item.interrupted":
+                            out_idx = getattr(event, "output_index", None)
+                            if isinstance(out_idx, int):
+                                state.discard_output_index(out_idx)
+                        else:
+                            log_debug(
+                                "[Unhandled stream event]",
+                                str(event),
+                                debug_type=DebugType.LLM_STREAM,
+                            )
     except (openai.OpenAIError, httpx.HTTPError, WebSocketException, OSError, json.JSONDecodeError, ImportError) as e:
         yield provider_exception_item(e, state.assistant_parts)
         state.stop_reason = "error"
@@ -596,26 +645,40 @@ class ResponsesLLMStream(ManagedLLMStream):
 class ResponsesClient(LLMClientABC):
     def __init__(self, config: llm_param.LLMConfigParameter):
         super().__init__(config)
-        self._is_volces_base_url = bool(config.base_url and "volces.com" in config.base_url.lower())
         self.client = self._create_client(config)
+        sdk_base_url = getattr(self.client, "base_url", None)
+        effective_base_url = str(sdk_base_url).rstrip("/") if sdk_base_url else config.base_url
+        self._is_volces_base_url = bool(effective_base_url and "volces.com" in effective_base_url.lower())
         self._ws_session: ResponsesWebSocketSession | None = (
             ResponsesWebSocketSession(
-                base_url=config.base_url,
+                base_url=effective_base_url,
                 get_headers=self._ws_headers,
             )
             if not self._is_volces_base_url
-            and responses_websocket_enabled(config.base_url)
+            and responses_websocket_enabled(effective_base_url)
             and not is_mock_http_client(self.client)
             else None
         )
 
     def _ws_headers(self, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {"User-Agent": _OPENAI_USER_AGENT}
-        if self._config.api_key:
-            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        api_key = self._config.api_key or getattr(self.client, "api_key", None)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        organization = getattr(self.client, "organization", None)
+        if organization:
+            headers["OpenAI-Organization"] = organization
+        project = getattr(self.client, "project", None)
+        if project:
+            headers["OpenAI-Project"] = project
         if extra_headers:
             headers.update(extra_headers)
         return headers
+
+    @override
+    async def aclose(self) -> None:
+        if self._ws_session is not None:
+            await self._ws_session.aclose()
 
     def _create_client(self, config: llm_param.LLMConfigParameter) -> AsyncOpenAI:
         """Create the provider SDK client."""

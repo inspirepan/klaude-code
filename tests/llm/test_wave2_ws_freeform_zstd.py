@@ -329,3 +329,139 @@ def test_responses_websocket_426_triggers_permanent_http_fallback() -> None:
                 assert ws_session.is_disabled is True
 
     asyncio.run(_run())
+
+
+def test_ws_busy_lease_falls_back_to_sse_and_normal_text_hits_incremental() -> None:
+    from klaude_code.llm.openai_responses.websocket import _compute_incremental_delta
+
+    # Server raw output includes id/status/annotations; client replay omits them.
+    prev = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+        },
+    ]
+    curr = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    delta = _compute_incremental_delta(prev, curr)
+    assert delta == [curr[-1]]
+
+    async def _run() -> None:
+        async def _handler(ws: Any) -> None:
+            raw = await ws.recv()
+            assert raw
+            await ws.send(json.dumps({"type": "response.created", "response": {"id": "resp_busy", "output": []}}))
+            await asyncio.sleep(0.05)
+            await ws.send(json.dumps({"type": "response.completed", "response": {"id": "resp_busy", "output": []}}))
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            ws_session = ResponsesWebSocketSession(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                get_headers=lambda extra: dict(extra or {}),
+            )
+            stream1 = await ws_session.start_turn({"model": "gpt-5.4", "input": []})
+            # Concurrent caller must immediately get non-permanent SSE fallback while stream1 holds lease.
+            try:
+                await ws_session.start_turn({"model": "gpt-5.4", "input": []})
+                raise AssertionError("expected busy fallback")
+            except WebSocketFallbackRequired as exc:
+                assert exc.permanent is False
+                assert ws_session.is_disabled is False
+            events = [ev async for ev in stream1]
+            assert any(ev.type == "response.completed" for ev in events)
+            await ws_session.aclose()
+
+    asyncio.run(_run())
+
+
+def test_openai_base_url_env_disables_official_ws(monkeypatch: Any) -> None:
+    from klaude_code.llm.openai_responses.client import ResponsesClient
+
+    monkeypatch.delenv("KLAUDE_OPENAI_WEBSOCKET", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://enterprise-gateway.internal/v1")
+    client = ResponsesClient(
+        llm_param.LLMConfigParameter(
+            protocol=llm_param.LLMClientProtocol.RESPONSES,
+            model_id="gpt-5.4",
+            api_key="sk-test",
+            base_url=None,
+        )
+    )
+    assert client._ws_session is None
+
+
+def test_parse_responses_stream_interrupted_discards_partial_text_without_error() -> None:
+    from openai._models import construct_type_unchecked
+    from openai.types import responses as oai_responses
+
+    from klaude_code.llm.openai_responses.client import ResponsesStreamStateManager, parse_responses_stream
+    from klaude_code.llm.usage import MetadataTracker
+
+    raw_events = [
+        {"type": "response.created", "response": {"id": "resp_int", "status": "in_progress", "output": []}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"id": "msg_0", "type": "message", "role": "assistant", "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_0",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "partial discarded",
+        },
+        {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_int",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "interrupted"},
+                "output": [],
+            },
+        },
+    ]
+
+    async def _gen() -> Any:
+        for ev in raw_events:
+            yield construct_type_unchecked(value=ev, type_=cast(Any, oai_responses.ResponseStreamEvent))
+
+    async def _collect() -> list[message.LLMStreamItem]:
+        state = ResponsesStreamStateManager("gpt-5.4")
+        param = llm_param.LLMCallParameter(input=[], model_id="gpt-5.4")
+        return [
+            item
+            async for item in parse_responses_stream(
+                _gen(),
+                state=state,
+                param=param,
+                metadata_tracker=MetadataTracker(),
+            )
+        ]
+
+    items = asyncio.run(_collect())
+    assert not any(isinstance(i, message.StreamErrorItem) for i in items)
+    assistant = next(i for i in items if isinstance(i, message.AssistantMessage))
+    assert assistant.stop_reason == "aborted"
+    assert assistant.parts == []
+
+
+def test_is_mock_http_client_unwraps_zstd_wrapper() -> None:
+    from klaude_code.llm.http import _ZstdRequestTransport, is_mock_http_client
+
+    wrapped_mock = httpx.AsyncClient(
+        transport=_ZstdRequestTransport(httpx.MockTransport(lambda _r: httpx.Response(200)))
+    )
+
+    class _SdkStub:
+        _client = wrapped_mock
+
+    assert is_mock_http_client(_SdkStub()) is True

@@ -205,6 +205,11 @@ class StepExecutor:
             return True
         if not self._step_result.continue_agent:
             return True
+        am = self._step_result.assistant_message
+        if am is not None and am.stop_reason == "aborted":
+            return False
+        if am is not None and am.end_turn is False:
+            return False
         return not self._step_result.tool_calls
 
     @property
@@ -291,6 +296,14 @@ class StepExecutor:
         if self.reached_output_limit:
             for ui_event in self._record_truncated_output(self._step_result):
                 yield ui_event
+        elif (
+            self._step_result.assistant_message is not None
+            and self._step_result.assistant_message.stop_reason == "aborted"
+        ):
+            # Server accepted a mid-stream response.interrupt (discard_partial_items):
+            # only persist retained server items, skip tool execution, and hand off to pending-input injection.
+            if self._step_result.assistant_message.parts:
+                self._append_success_history(self._step_result)
         else:
             self._append_success_history(self._step_result)
             if self._step_result.tool_calls:

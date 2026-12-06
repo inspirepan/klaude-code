@@ -88,8 +88,12 @@ class _ZstdRequestTransport(httpx.AsyncBaseTransport):
         self._inner = inner
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        is_buffered_body = isinstance(request.stream, httpx.ByteStream) or (
+            "content-length" in request.headers and "transfer-encoding" not in request.headers
+        )
         if (
             _zstd is not None
+            and is_buffered_body
             and request.method == "POST"
             and request.url.path.rstrip("/").endswith("/responses")
             and "content-encoding" not in request.headers
@@ -101,6 +105,7 @@ class _ZstdRequestTransport(httpx.AsyncBaseTransport):
                 compressed = _zstd.ZstdCompressor(level=3).compress(raw)
                 if len(compressed) < len(raw):
                     headers = httpx.Headers(request.headers)
+                    headers.pop("transfer-encoding", None)
                     headers["content-encoding"] = "zstd"
                     headers["content-length"] = str(len(compressed))
                     request = httpx.Request(
@@ -122,7 +127,9 @@ def is_mock_http_client(sdk_client: object) -> bool:
     if http_client is None:
         return True
     transport = getattr(http_client, "_transport", None)
-    return transport is None or not isinstance(transport, (httpx.AsyncHTTPTransport, _ZstdRequestTransport))
+    while isinstance(transport, _ZstdRequestTransport):
+        transport = transport._inner
+    return transport is None or not isinstance(transport, httpx.AsyncHTTPTransport)
 
 
 def create_async_http_client() -> httpx.AsyncClient:

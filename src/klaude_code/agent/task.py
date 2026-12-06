@@ -1025,7 +1025,7 @@ class TaskExecutor:
                         retry_number = failed_attempts + 1
                         delay = _retry_delay_seconds(retry_number)
                         if stream_error.retry_after_s is not None and (
-                            stream_error.error_kind == "rate_limit" or stream_error.status_code == 503
+                            stream_error.error_kind in {"rate_limit", "server"} or stream_error.status_code == 503
                         ):
                             delay = max(delay, min(stream_error.retry_after_s, message.MAX_RETRY_AFTER_S))
                         yield _retry_notice(
