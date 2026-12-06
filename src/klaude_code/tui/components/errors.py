@@ -28,11 +28,10 @@ def render_tool_error(
     """Render the body of a tool error."""
     message = error_msg.plain if isinstance(error_msg, Text) else error_msg
     if detail.is_compact:
-        rendered = truncate_head(message)
+        rendered = truncate_head(message, base_style=style)
     elif max_lines is not None:
-        rendered = truncate_middle_lines(message, max_lines=max_lines)
+        rendered = truncate_middle_lines(message, max_lines=max_lines, base_style=style)
     else:
-        rendered = Text(message)
-    rendered.style = style
+        rendered = Text(message, style=style)
     rendered.overflow = "fold"
     return rendered

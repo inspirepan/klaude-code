@@ -28,6 +28,8 @@ from klaude_code.tui.components.tools import (
     get_tool_call_presentation,
     one_line,
     parse_tool_arguments,
+    render_path,
+    render_result_rail,
     render_shell_callback,
     render_tool_call_tree,
 )
@@ -222,6 +224,28 @@ def _status_text(task: BackgroundTaskSnapshot) -> Text:
     return text
 
 
+def _task_state_summary(task: BackgroundTaskSnapshot, *, list_timestamp: float | None = None) -> Text:
+    state = Text(f"{'Agent' if task.ref.kind == 'agent' else 'Bash'} · ", style=ThemeKey.METADATA_DIM)
+    state.append_text(_status_text(task))
+    if list_timestamp is not None:
+        end = task.ended_at if task.ended_at is not None else list_timestamp
+        elapsed = format_elapsed_compact(end - task.started_at)
+        state.append(f" · {elapsed}", style=ThemeKey.METADATA_DIM)
+    elif task.ended_at is not None and task.started_at > 0 and task.ended_at >= task.started_at:
+        elapsed = format_elapsed_compact(task.ended_at - task.started_at)
+        state.append(f" · {elapsed}", style=ThemeKey.METADATA_DIM)
+    return state
+
+
+def _render_log_path_line(log_path: str) -> Text:
+    line = Text("log: ", style=ThemeKey.METADATA_DIM, no_wrap=True, overflow="ellipsis")
+    path_text = render_path(log_path, ThemeKey.METADATA_DIM)
+    path_text.no_wrap = True
+    path_text.overflow = "ellipsis"
+    line.append_text(path_text)
+    return line
+
+
 def render_task_response(
     response: TaskResponse,
     *,
@@ -229,7 +253,8 @@ def render_task_response(
     show_output: bool = True,
     max_lines: int | None = None,
     list_timestamp: float | None = None,
-) -> RenderableType:
+    skip_single_task_header: bool = False,
+) -> RenderableType | None:
     rows: list[RenderableType] = []
     limit = 8 if detail.is_compact else len(response.tasks)
     if max_lines is not None:
@@ -239,33 +264,41 @@ def render_task_response(
         key=lambda task: 0 if task.status in _FAILURE_STATUSES else 1 if task.status in ACTIVE_TASK_STATUSES else 2,
     )
     selected = tasks[:limit]
-    task_rows = Table.grid(padding=(0, 2), expand=True)
-    task_rows.add_column(ratio=1, overflow="ellipsis", no_wrap=detail.is_compact)
-    task_rows.add_column(justify="right", no_wrap=True)
-    for task in selected:
-        name = Text(task_label(task), style=ThemeKey.TOOL_RESULT)
-        state = Text(f"{'Agent' if task.ref.kind == 'agent' else 'Bash'} · ", style=ThemeKey.METADATA_DIM)
-        state.append_text(_status_text(task))
-        if list_timestamp is not None:
-            end = task.ended_at if task.ended_at is not None else list_timestamp
-            elapsed = format_elapsed_compact(end - task.started_at)
-            state.append(f" · {elapsed}", style=ThemeKey.METADATA_DIM)
-        task_rows.add_row(name, state)
-        if not detail.is_compact:
-            identity = Text(f"id: {task.ref.task_id}", style=ThemeKey.METADATA_DIM)
-            if task.ref.session_id:
-                identity.append(f" · session: {task.ref.session_id}")
-            task_rows.add_row(identity, Text(""))
-            if task.shell is not None:
-                task_rows.add_row(Text(f"log: {task.shell.output_path}", style=ThemeKey.METADATA_DIM), Text(""))
-    if selected:
-        rows.append(task_rows)
-    if not response.tasks:
-        rows.append(Text("No background tasks.", style=ThemeKey.METADATA_DIM))
-    if len(selected) < len(response.tasks):
-        rows.append(
-            Text(f"… {len(response.tasks) - len(selected)} more tasks · /tasks", style=ThemeKey.TOOL_RESULT_TRUNCATED)
-        )
+    hide_header = skip_single_task_header and len(response.tasks) == 1
+    if hide_header:
+        only = response.tasks[0]
+        if (
+            not detail.is_compact
+            and only.shell is not None
+            and only.shell.output_path
+            and (response.output or only.status not in ACTIVE_TASK_STATUSES)
+        ):
+            rows.append(_render_log_path_line(only.shell.output_path))
+    else:
+        task_rows = Table.grid(padding=(0, 2), expand=True)
+        task_rows.add_column(ratio=1, overflow="ellipsis", no_wrap=detail.is_compact)
+        task_rows.add_column(justify="right", no_wrap=True)
+        for task in selected:
+            name = Text(task_label(task), style=ThemeKey.TOOL_RESULT)
+            if not detail.is_compact:
+                name.append(f" · {task.ref.task_id[:8]}", style=ThemeKey.METADATA_DIM)
+                if task.ref.session_id:
+                    name.append(f" ({task.ref.session_id[:8]})", style=ThemeKey.METADATA_DIM)
+            state = _task_state_summary(task, list_timestamp=list_timestamp)
+            task_rows.add_row(name, state)
+            if not detail.is_compact and task.shell is not None and task.shell.output_path:
+                task_rows.add_row(_render_log_path_line(task.shell.output_path), Text(""))
+        if selected:
+            rows.append(task_rows)
+        if not response.tasks:
+            rows.append(Text("No background tasks.", style=ThemeKey.METADATA_DIM))
+        if len(selected) < len(response.tasks):
+            rows.append(
+                Text(
+                    f"… {len(response.tasks) - len(selected)} more tasks · /tasks",
+                    style=ThemeKey.TOOL_RESULT_TRUNCATED,
+                )
+            )
     if response.interrupted_wait and not detail.is_compact:
         rows.append(Text("Wait interrupted; no task was stopped.", style=ThemeKey.WARN))
     if response.output_unavailable:
@@ -274,7 +307,7 @@ def render_task_response(
         lines = response.output.splitlines()
         visible = response.output[:2000].splitlines()[:8] if detail.is_compact else lines
         output = (
-            truncate_middle_lines("\n".join(visible), max_lines=max(1, max_lines))
+            truncate_middle_lines("\n".join(visible), max_lines=max(1, max_lines), base_style=ThemeKey.TOOL_RESULT)
             if max_lines is not None
             else Text("\n".join(visible), style=ThemeKey.TOOL_RESULT)
         )
@@ -286,6 +319,8 @@ def render_task_response(
     if response.truncated:
         task_id = response.tasks[0].ref.task_id if response.tasks else "TASK_ID"
         rows.append(Text(f"More output: /tasks output {task_id} {response.next_offset}", style=ThemeKey.METADATA_DIM))
+    if not rows:
+        return None
     return Group(*rows)
 
 
@@ -294,7 +329,7 @@ def render_task_outcome(task: BackgroundTaskSnapshot) -> RenderableType:
     if task.shell is not None:
         return render_shell_callback(task.shell)
     details = Text(task_label(task), style=ThemeKey.BASH_TOOL_DESCRIPTION)
-    details.append(" · ")
+    details.append(" · ", style=ThemeKey.METADATA_DIM)
     details.append_text(_status_text(task))
     return render_tool_call_tree(mark=MARK_CALLBACK, tool_name="Shell", details=details)
 
@@ -317,24 +352,32 @@ def render_task_outcomes(response: TaskResponse, directory: TaskDirectory) -> Re
 
 
 def render_manage_tasks_call(
-    arguments: str, directory: TaskDirectory, *, detail: Detail = Detail.COMPACT
+    arguments: str,
+    directory: TaskDirectory,
+    *,
+    detail: Detail = Detail.COMPACT,
+    inline_task: BackgroundTaskSnapshot | None = None,
 ) -> RenderableType:
     args = parse_tool_arguments(arguments)
     action = one_line(args.get("action", ""))
     task_id = args.get("task_id")
-    label = directory.task_label(task_id)
+    label = task_label(inline_task) if inline_task is not None else directory.task_label(task_id)
     overflow = "ellipsis" if detail.is_compact else "fold"
     subject = Text(overflow=overflow, no_wrap=detail.is_compact)
     if action == "wait":
         subject.append("Waiting for ", style=ThemeKey.TOOL_PARAM)
         subject.append(label, style=ThemeKey.BASH_TOOL_DESCRIPTION)
-    elif action in {"output", "stop"} and task_id:
+    elif action in {"output", "stop", "send"} and (task_id or inline_task is not None):
         subject.append(action.title(), style=ThemeKey.TOOL_PARAM)
         subject.append(f" {label}", style=ThemeKey.BASH_TOOL_DESCRIPTION)
     else:
         subject.append(action.title() or "List", style=ThemeKey.TOOL_PARAM)
-    if detail is Detail.FULL and isinstance(task_id, str) and task_id:
-        subject.append(f" · id: {task_id}", style=ThemeKey.METADATA_DIM)
+    resolved_id = inline_task.ref.task_id if inline_task is not None else task_id
+    if detail is Detail.FULL and isinstance(resolved_id, str) and resolved_id and action != "list":
+        subject.append(f" · {resolved_id[:8]}", style=ThemeKey.METADATA_DIM)
+    if inline_task is not None and action != "list":
+        subject.append(" · ", style=ThemeKey.METADATA_DIM)
+        subject.append_text(_task_state_summary(inline_task))
     return render_tool_call_tree(mark=MARK_PLAN, tool_name="Tasks", details=subject, overflow=overflow)
 
 
@@ -347,6 +390,7 @@ def render_manage_tasks_result(
     max_lines: int | None = None,
     status: ToolResultStatus = "success",
     ui_extra: ToolResultUIExtra | None = None,
+    skip_single_task_header: bool = False,
 ) -> RenderableType | None:
     response = parse_task_response(result, ui_extra)
     if status == "success" and response is not None:
@@ -354,7 +398,12 @@ def render_manage_tasks_result(
             directory.update(response.tasks)
         if detail.is_compact and action != "list":
             return render_task_outcomes(response, directory or TaskDirectory())
-        return render_task_response(response, detail=detail, max_lines=max_lines)
+        return render_task_response(
+            response,
+            detail=detail,
+            max_lines=max_lines,
+            skip_single_task_header=skip_single_task_header,
+        )
     style = ThemeKey.INTERRUPT if status == "aborted" else ThemeKey.ERROR
     heading = "Task control interrupted" if status == "aborted" else "Task control failed"
     if status == "success":
@@ -371,11 +420,12 @@ def render_task_control(event: events.TaskControlResultEvent, *, detail: Detail)
         return Text(f"Tasks {event.request.action} failed: {event.error}", style=ThemeKey.ERROR)
     if event.response is None:
         return Text("Task control returned no result.", style=ThemeKey.ERROR)
-    return render_task_response(
+    rendered = render_task_response(
         event.response,
         detail=detail,
         list_timestamp=event.timestamp if event.request.action == "list" else None,
     )
+    return rendered if rendered is not None else Text("No background tasks.", style=ThemeKey.METADATA_DIM)
 
 
 _COMPACT_MESSAGE_MAX_LINES = 2
@@ -470,29 +520,55 @@ def render_sourced_message(
     if detail.is_compact:
         # Compact task reports go through `TUICommandRenderer`, which owns the batch blocks.
         return render_task_outcomes(response, directory) if response is not None else None
-    # The body's task rows name each task and its status; the heading only marks the report.
-    heading = Text("Background report", style=ThemeKey.METADATA)
     if response is None:
-        return _report_row(heading, Text("Result: /tasks output TASK_ID", style=ThemeKey.METADATA_DIM))
+        return _report_row(
+            Text("Background report", style=ThemeKey.METADATA),
+            Text("Result: /tasks output TASK_ID", style=ThemeKey.METADATA_DIM),
+        )
+    directory.update(response.tasks)
+    if response.tasks:
+        # Deduplicate automatic completion callbacks when a preceding wait already reported every finished task.
+        unreported = [
+            task for task in response.tasks if task.status in ACTIVE_TASK_STATUSES or directory.claim_report(task)
+        ]
+        if not unreported:
+            return None
+        if len(unreported) != len(response.tasks):
+            response = response.model_copy(update={"tasks": unreported})
+    single_task = response.tasks[0] if len(response.tasks) == 1 else None
+    if single_task is not None:
+        heading = Text(overflow="fold")
+        heading.append(task_label(single_task), style=ThemeKey.BASH_TOOL_DESCRIPTION)
+        heading.append(f" · {single_task.ref.task_id[:8]} · ", style=ThemeKey.METADATA_DIM)
+        heading.append_text(_task_state_summary(single_task))
+    else:
+        heading = Text(f"Background report ({len(response.tasks)} tasks)", style=ThemeKey.METADATA)
+    skip_header = single_task is not None
     if response.tasks and all(
         task.ref.kind == "agent" and directory.has_quoted_result(task.ref.session_id) for task in response.tasks
     ):
-        body: RenderableType = render_task_response(response, detail=detail, show_output=False)
+        body = render_task_response(response, detail=detail, show_output=False, skip_single_task_header=skip_header)
     elif response.truncated or len(response.output) > 8192:
         task_id = response.tasks[0].ref.task_id if response.tasks else "TASK_ID"
-        body = Group(
-            render_task_response(response, detail=detail, show_output=False),
-            Text(f"Result: /tasks output {task_id}", style=ThemeKey.METADATA_DIM),
+        summary_body = render_task_response(
+            response, detail=detail, show_output=False, skip_single_task_header=skip_header
         )
+        hint = Text(f"Result: /tasks output {task_id}", style=ThemeKey.METADATA_DIM)
+        body = Group(summary_body, hint) if summary_body is not None else hint
     else:
-        body = render_task_response(response, detail=detail)
-    return _report_row(heading, body)
+        body = render_task_response(response, detail=detail, skip_single_task_header=skip_header)
+    return _report_row(heading, body, rail=detail is Detail.FULL)
 
 
-def _report_row(heading: Text, body: RenderableType) -> RenderableType:
+def _report_row(heading: Text, body: RenderableType | None, *, rail: bool = False) -> RenderableType:
     """A background report as a callback row, its body aligned under the subject column."""
     row = render_tool_call_tree(mark=MARK_CALLBACK, tool_name="Task", details=heading, overflow="fold")
-    return Group(row, AdaptiveIndent(body, TOOL_SUBJECT_INDENT))
+    if body is None:
+        return row
+    indented = (
+        render_result_rail(body, indent=TOOL_SUBJECT_INDENT) if rail else AdaptiveIndent(body, TOOL_SUBJECT_INDENT)
+    )
+    return Group(row, indented)
 
 
 def render_collaboration_result(
@@ -531,9 +607,15 @@ def render_collaboration_result(
                 )
                 for peer in selected
             ]
+            body = Text("\n".join(lines) or "No active peers.", style=ThemeKey.TOOL_RESULT, overflow="fold")
             if len(selected) < len(peers):
-                lines.append(f"… {len(peers) - len(selected)} more peers · ctrl-o")
-            return Text("\n".join(lines) or "No active peers.", style=ThemeKey.TOOL_RESULT, overflow="fold")
+                if lines:
+                    body.append("\n")
+                body.append(
+                    f"… {len(peers) - len(selected)} more peers · ctrl-o",
+                    style=ThemeKey.TOOL_RESULT_TRUNCATED,
+                )
+            return body
         if tool_name == tools.MESSAGE_PEER:
             receipt = parse_peer_receipt(result, ui_extra)
             if receipt is None:
@@ -564,11 +646,16 @@ def is_accepted_peer_receipt(result: str, ui_extra: ToolResultUIExtra | None = N
 
 
 def render_collaboration_call(
-    tool_name: str, arguments: str, directory: TaskDirectory | None = None, *, detail: Detail = Detail.COMPACT
+    tool_name: str,
+    arguments: str,
+    directory: TaskDirectory | None = None,
+    *,
+    detail: Detail = Detail.COMPACT,
+    inline_task: BackgroundTaskSnapshot | None = None,
 ) -> RenderableType:
     directory = directory or TaskDirectory()
     if tool_name == tools.MANAGE_TASKS:
-        return render_manage_tasks_call(arguments, directory, detail=detail)
+        return render_manage_tasks_call(arguments, directory, detail=detail, inline_task=inline_task)
     if tool_name == tools.MESSAGE_PEER:
         args = parse_tool_arguments(arguments)
         target = directory.message_target_label(str(args.get("target", "")), include_type=False)

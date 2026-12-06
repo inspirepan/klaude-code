@@ -65,7 +65,7 @@ def test_full_web_call_wraps_without_losing_diagnostic_fields(tool: str, key: st
 
 
 @pytest.mark.parametrize("tool", [tools.MANAGE_SHELL, tools.MANAGE_TASKS])
-def test_full_task_calls_include_the_complete_id(tool: str) -> None:
+def test_full_task_calls_include_short_diagnostic_id_without_full_uuid_noise(tool: str) -> None:
     task_id = "12345678-abcd-4321-fedc-012345678901"
     event = events.ToolCallEvent(
         session_id="main",
@@ -73,5 +73,8 @@ def test_full_task_calls_include_the_complete_id(tool: str) -> None:
         tool_name=tool,
         arguments=json.dumps({"action": "wait", "task_id": task_id}),
     )
-    assert task_id in "\n".join(_print(render_tool_call(event, detail=Detail.FULL)))
-    assert task_id not in "\n".join(_print(render_tool_call(event, detail=Detail.COMPACT)))
+    full_text = "\n".join(_print(render_tool_call(event, detail=Detail.FULL)))
+    compact_text = "\n".join(_print(render_tool_call(event, detail=Detail.COMPACT)))
+    assert task_id[:8] in full_text
+    assert task_id not in full_text
+    assert task_id not in compact_text

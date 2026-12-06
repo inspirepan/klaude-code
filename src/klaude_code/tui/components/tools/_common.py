@@ -22,7 +22,7 @@ from klaude_code.tui.components.common import (
     truncate_middle,
     truncate_middle_lines,
 )
-from klaude_code.tui.components.rich.quote import TreeQuote
+from klaude_code.tui.components.rich.quote import Quote, TreeQuote
 from klaude_code.tui.components.rich.theme import ThemeKey
 from klaude_code.tui.layout import GUTTER_WIDTH, INDENT_STEP, L1_CONTENT_INDENT, L1_MARK_INDENT
 from klaude_code.tui.transcript_detail import Detail
@@ -301,6 +301,17 @@ def render_fallback_tool_result(
 # of each box sizing itself to its longest line.
 # Include the panel's borders and horizontal padding around diff content.
 RESULT_PANEL_MAX_WIDTH = DIFF_MAX_RENDER_WIDTH + 4
+
+
+def render_result_rail(
+    content: RenderableType,
+    *,
+    indent: int = TOOL_SUBJECT_INDENT,
+    style: StyleType = ThemeKey.LINES,
+) -> RenderableType:
+    """Attach a light left rail (`│ `) aligned so text stays on the subject column."""
+    rail_indent = max(0, indent - 2)
+    return AdaptiveIndent(Quote(content, prefix="│ ", style=style), rail_indent)
 
 
 def render_result_panel(

@@ -363,10 +363,20 @@ def test_ctrl_o_replays_interleaved_main_markdown_in_live_order(
                 session_id="child", tool_call_id="one", tool_name=tools.READ, arguments='{"file_path":"read-a.py"}'
             )
         )
+        await consume(
+            events.ToolResultEvent(
+                session_id="child", tool_call_id="one", tool_name=tools.READ, result="1→a", status="success"
+            )
+        )
         await consume(delta(session_id="main", content=" stable paragraph.\n\nUnfinished"))
         await consume(
             events.ToolCallEvent(
                 session_id="child", tool_call_id="two", tool_name=tools.READ, arguments='{"file_path":"read-b.py"}'
+            )
+        )
+        await consume(
+            events.ToolResultEvent(
+                session_id="child", tool_call_id="two", tool_name=tools.READ, result="1→b", status="success"
             )
         )
         live_prefix = capsys.readouterr().out

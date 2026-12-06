@@ -6,7 +6,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from klaude_code.protocol import events, tools
-from klaude_code.protocol.background_task import ACTIVE_TASK_STATUSES
+from klaude_code.protocol.background_task import ACTIVE_TASK_STATUSES, BackgroundTaskSnapshot
 from klaude_code.protocol.models import (
     AskUserQuestionSummaryUIExtra,
     DiffUIExtra,
@@ -33,6 +33,7 @@ from klaude_code.tui.components.tools._common import (
     render_generic_tool_call,
     render_path,
     render_result_panel,
+    render_result_rail,
 )
 from klaude_code.tui.components.tools._file import (
     render_apply_patch_tool_call,
@@ -70,6 +71,8 @@ def render_tool_call(
     e: events.ToolCallEvent,
     *,
     shell_task: ShellTaskSnapshot | None = None,
+    status_shell_task: ShellTaskSnapshot | None = None,
+    inline_task: BackgroundTaskSnapshot | None = None,
     task_directory: "TaskDirectory | None" = None,
     detail: Detail = Detail.COMPACT,
 ) -> RenderableType | None:
@@ -84,7 +87,9 @@ def render_tool_call(
     if e.tool_name in {tools.MANAGE_TASKS, tools.LIST_PEERS, tools.MESSAGE_PEER}:
         from klaude_code.tui.components.background_tasks import render_collaboration_call
 
-        return render_collaboration_call(e.tool_name, e.arguments, task_directory, detail=detail)
+        return render_collaboration_call(
+            e.tool_name, e.arguments, task_directory, detail=detail, inline_task=inline_task
+        )
 
     match e.tool_name:
         case tools.READ:
@@ -98,7 +103,9 @@ def render_tool_call(
         case tools.BASH:
             return render_bash_tool_call(e.arguments)
         case tools.MANAGE_SHELL:
-            return render_manage_shell_tool_call(e.arguments, shell_task=shell_task, detail=detail)
+            return render_manage_shell_tool_call(
+                e.arguments, shell_task=shell_task, detail=detail, status_task=status_shell_task
+            )
         case tools.APPLY_PATCH:
             return render_apply_patch_tool_call(e.arguments)
         case tools.TODO_WRITE:
@@ -190,11 +197,11 @@ def _render_diff_panels(
     for file in diff.files:
         header = render_path(file.file_path, ThemeKey.DIFF_FILE_NAME)
         if file.move_path:
-            header.append(" → ")
+            header.append(" → ", style=ThemeKey.METADATA_DIM)
             header.append_text(render_path(file.move_path, ThemeKey.DIFF_FILE_NAME))
-        header.append(" (")
+        header.append(" (", style=ThemeKey.METADATA_DIM)
         header.append_text(r_diffs.render_diff_stats(file, show_zero=True))
-        header.append(")")
+        header.append(")", style=ThemeKey.METADATA_DIM)
         body = r_diffs.render_structured_diff(DiffUIExtra(files=[file]), show_file_name=False)
         sections.extend((Padding(header, (0, 0, 0, indent), expand=False), render_result_panel(body, indent=indent)))
     return Group(*sections)
@@ -228,6 +235,9 @@ def render_tool_result(
     detail: Detail = Detail.COMPACT,
     max_lines: int = FULL_TOOL_RESULT_MAX_LINES,
     show_shell_task_identity: bool = False,
+    inline_shell_status: bool = False,
+    skip_single_task_header: bool = False,
+    rail: bool = False,
     task_action: str = "",
     task_directory: "TaskDirectory | None" = None,
     fold_diffs: bool = False,
@@ -242,6 +252,15 @@ def render_tool_result(
     def pad_result(content: RenderableType) -> RenderableType:
         # To-Do lists have no call line of their own, so render them at the
         # block-result level. Everything else lines up under its arguments.
+        if rail and e.tool_name != tools.TODO_WRITE:
+            rail_style = (
+                ThemeKey.ERROR_DIM
+                if e.status == "error"
+                else ThemeKey.INTERRUPT
+                if e.status == "aborted"
+                else ThemeKey.LINES
+            )
+            return render_result_rail(content, indent=TOOL_SUBJECT_INDENT, style=rail_style)
         indent = TOOL_RESULT_INDENT if e.tool_name == tools.TODO_WRITE else TOOL_SUBJECT_INDENT
         return AdaptiveIndent(content, indent)
 
@@ -256,6 +275,7 @@ def render_tool_result(
             max_lines=max_lines,
             status=e.status,
             ui_extra=e.ui_extra,
+            skip_single_task_header=skip_single_task_header,
         )
         return pad_result(result) if result is not None else None
 
@@ -365,11 +385,14 @@ def render_tool_result(
             if detail.is_compact:
                 return None
             if shell_ui is not None:
-                return pad_result(
-                    render_manage_shell_result(
-                        shell_ui, detail=detail, max_lines=max_lines, show_task_identity=show_shell_task_identity
-                    )
+                rendered_shell = render_manage_shell_result(
+                    shell_ui,
+                    detail=detail,
+                    max_lines=max_lines,
+                    show_task_identity=show_shell_task_identity,
+                    inline_status_shown=inline_shell_status,
                 )
+                return pad_result(rendered_shell) if rendered_shell is not None else None
             return _render_fallback()
         case tools.LIST_PEERS | tools.MESSAGE_PEER:
             from klaude_code.tui.components.background_tasks import (

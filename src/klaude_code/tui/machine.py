@@ -73,6 +73,7 @@ from klaude_code.tui.commands import (
     RenderTaskMetadata,
     RenderTaskStart,
     RenderTimeMarker,
+    RenderToolBlock,
     RenderToolCall,
     RenderToolResult,
     RenderTurnTiming,
@@ -137,6 +138,18 @@ FAST_TOOLS: frozenset[str] = frozenset(
 TIME_MARKER_INTERVAL_S = 300.0
 
 
+# Tools whose call line must appear immediately in expanded mode instead of
+# waiting for their paired result (interactive prompts, async launches, peer
+# messages whose body lives in the call, and call-less todo updates).
+_IMMEDIATE_EXPANDED_TOOLS: frozenset[str] = frozenset(
+    {
+        tools.AGENT,
+        tools.ASK_USER_QUESTION,
+        tools.TODO_WRITE,
+        tools.MESSAGE_PEER,
+    }
+)
+
 # Commands that mark the start of a visible transcript block. Stream chunks
 # (Append*/End*) and status-only commands are excluded so a marker never
 # interrupts an open Markdown stream or the prompt-owned status UI.
@@ -149,6 +162,7 @@ _TIME_MARKER_TRIGGER_COMMANDS: tuple[type[RenderCommand], ...] = (
     RenderSideQuestion,
     RenderBashCommandStart,
     RenderToolCall,
+    RenderToolBlock,
     StartThinkingStream,
     RenderSubAgentThinking,
     RenderSubAgentResponse,
@@ -1064,6 +1078,9 @@ class DisplayStateMachine:
         # Compact waits are status-bar-only; the automatic shell completion
         # report prints the single transcript row for the task.
         self._hidden_shell_wait_calls: dict[tuple[str, str], events.ToolCallEvent] = {}
+        # Expanded mode buffers calls until their result arrives so concurrent
+        # tools (and concurrent sub-agents) commit atomically as paired blocks.
+        self._pending_expanded_calls: dict[tuple[str, str], tuple[events.ToolCallEvent, ShellTaskSnapshot | None]] = {}
         self._bash_mode_output_chunks_by_session: dict[str, list[str]] = {}
         self._detail = detail if detail is not None else TranscriptDetail()
         self._pending_sub_agent_results: dict[str, events.ToolResultEvent] = {}
@@ -1109,6 +1126,7 @@ class DisplayStateMachine:
         self._live_bash_tool_call_ids = set()
         self._pending_bash_tool_outputs = {}
         self._hidden_shell_wait_calls = {}
+        self._pending_expanded_calls = {}
         self._bash_mode_output_chunks_by_session = {}
         self._pending_sub_agent_results = {}
         self._unspawned_sub_agents_by_batch = {}
@@ -1547,13 +1565,31 @@ class DisplayStateMachine:
         their tape does include the live turn.
         """
         self._rebuilding = False
+        flushed: list[RenderCommand] = []
         if drop_dangling_tasks:
+            flushed.extend(self._flush_pending_expanded_calls())
             for session in self._sessions.values():
                 session.task_active = False
                 session.compacting = False
         if not self._any_task_active() and not self._side_question_pending:
-            return [MainTaskStatus(self._main_task_status()), SpinnerStop()]
-        return [SpinnerStart(), *self._spinner_update_commands()]
+            return [*flushed, MainTaskStatus(self._main_task_status()), SpinnerStop()]
+        return [*flushed, SpinnerStart(), *self._spinner_update_commands()]
+
+    def _flush_pending_expanded_calls(self, session_id: str | None = None) -> list[RenderCommand]:
+        """Emit orphaned deferred calls for `session_id` (or all sessions) in arrival order."""
+        if not self._pending_expanded_calls:
+            return []
+        cmds: list[RenderCommand] = []
+        remaining: dict[tuple[str, str], tuple[events.ToolCallEvent, ShellTaskSnapshot | None]] = {}
+        for key, value in self._pending_expanded_calls.items():
+            call_session_id, _ = key
+            if session_id is None or call_session_id == session_id:
+                call_event, shell_task = value
+                cmds.append(RenderToolCall(call_event, shell_task=shell_task))
+            else:
+                remaining[key] = value
+        self._pending_expanded_calls = remaining
+        return cmds
 
     def _any_task_active(self) -> bool:
         """Whether the spinner has a running task to report."""
@@ -2124,8 +2160,7 @@ class DisplayStateMachine:
         return cmds
 
     def _handle_StepStartEvent(self, e: events.StepStartEvent, *, s: _SessionState) -> list[RenderCommand]:
-        del e
-        cmds: list[RenderCommand] = []
+        cmds: list[RenderCommand] = self._flush_pending_expanded_calls(e.session_id)
         s.active_tool_call_ids.clear()
         s.waiting_task_tools.clear()
         if s.is_sub_agent:
@@ -2196,7 +2231,7 @@ class DisplayStateMachine:
     def _handle_AssistantTextStartEvent(
         self, e: events.AssistantTextStartEvent, *, s: _SessionState
     ) -> list[RenderCommand]:
-        cmds: list[RenderCommand] = []
+        cmds: list[RenderCommand] = self._flush_pending_expanded_calls(e.session_id)
         if s.is_sub_agent:
             s.status_composing = True
             s.assistant_char_count = 0
@@ -2259,7 +2294,7 @@ class DisplayStateMachine:
     def _handle_ResponseCompleteEvent(
         self, e: events.ResponseCompleteEvent, *, s: _SessionState
     ) -> list[RenderCommand]:
-        cmds: list[RenderCommand] = []
+        cmds: list[RenderCommand] = self._flush_pending_expanded_calls(e.session_id)
         if s.is_sub_agent:
             s.status_composing = False
             # The live snapshot follows the streamed text end. Providers with
@@ -2268,8 +2303,8 @@ class DisplayStateMachine:
             s.sub_agent_assistant_end = None
             s.sub_agent_assistant_content.clear()
             if self._visible(e, s) and e.content.strip() and not streamed:
-                return [RenderSubAgentResponse(e.session_id, e.content)]
-            return []
+                cmds.append(RenderSubAgentResponse(e.session_id, e.content))
+            return cmds
         if not self._is_primary(e.session_id):
             return []
 
@@ -2372,17 +2407,27 @@ class DisplayStateMachine:
             s.status_composing = False
             s.reset_thinking()
 
-        if (
-            not s.is_sub_agent
-            and self._compact
-            and e.tool_name == tools.BASH
-            and not s.should_skip_tool_activity(e.tool_name)
-        ):
+        if not s.is_sub_agent and e.tool_name == tools.BASH and not s.should_skip_tool_activity(e.tool_name):
             activity = c_tools.render_compact_tool_activity(
                 e.tool_name,
                 e.arguments,
                 max_target_chars=None,
                 summarize_bash=False,
+            )
+            self._spinner.add_tool_call(activity, e.tool_call_id)
+            cmds.extend(self._spinner_update_commands())
+        elif (
+            not s.is_sub_agent
+            and not self._compact
+            and not is_wait
+            and e.tool_name not in _IMMEDIATE_EXPANDED_TOOLS
+            and not s.should_skip_tool_activity(e.tool_name)
+        ):
+            activity = c_tools.render_compact_tool_activity(
+                e.tool_name,
+                e.arguments,
+                max_target_chars=60,
+                shell_task=e.shell_task,
             )
             self._spinner.add_tool_call(activity, e.tool_call_id)
             cmds.extend(self._spinner_update_commands())
@@ -2415,7 +2460,12 @@ class DisplayStateMachine:
                         if hint is not None and hint.session_id == e.session_id and hint.task_id == task_id
                         else s.shell_tasks.get(task_id)
                     )
-            cmds.append(RenderToolCall(e, shell_task=shell_task))
+            if not self._compact and e.tool_name not in _IMMEDIATE_EXPANDED_TOOLS:
+                # Defer expanded-mode rendering until ToolResultEvent arrives so
+                # concurrent tool calls commit atomically without interleaving.
+                self._pending_expanded_calls[(e.session_id, e.tool_call_id)] = (e, shell_task)
+            else:
+                cmds.append(RenderToolCall(e, shell_task=shell_task))
         return cmds
 
     def _handle_ToolLongRunningEvent(self, e: events.ToolLongRunningEvent, *, s: _SessionState) -> list[RenderCommand]:
@@ -2463,6 +2513,7 @@ class DisplayStateMachine:
         cmds: list[RenderCommand] = []
         call_key = (e.session_id, e.tool_call_id)
         hidden_wait_call = self._hidden_shell_wait_calls.pop(call_key, None)
+        pending_expanded_call = self._pending_expanded_calls.pop(call_key, None)
         s.waiting_task_tools.discard(e.tool_call_id)
         s.active_tool_call_ids.discard(e.tool_call_id)
         if isinstance(e.ui_extra, ShellTaskUIExtra):
@@ -2540,6 +2591,26 @@ class DisplayStateMachine:
             if shell_task is None and isinstance(task_id, str):
                 shell_task = s.shell_tasks.get(task_id)
             cmds.append(RenderToolCall(hidden_wait_call, shell_task=shell_task))
+
+        if pending_expanded_call is not None and not self._compact:
+            call_event, call_shell_task = pending_expanded_call
+            resolved_shell_task = call_shell_task
+            if call_event.tool_name == tools.MANAGE_SHELL:
+                if shell_ui is not None and len(shell_ui.tasks) == 1 and shell_ui.tasks[0].session_id == e.session_id:
+                    resolved_shell_task = shell_ui.tasks[0]
+                elif resolved_shell_task is None:
+                    task_id = parse_tool_arguments(call_event.arguments).get("task_id")
+                    if isinstance(task_id, str):
+                        resolved_shell_task = s.shell_tasks.get(task_id)
+            cmds.append(
+                RenderToolBlock(
+                    call_event=call_event,
+                    result_event=e,
+                    is_sub_agent_session=s.is_sub_agent,
+                    shell_task=resolved_shell_task,
+                )
+            )
+            return cmds
 
         if self._compact and not s.is_sub_agent and e.tool_name == tools.BASH:
             cmds.append(RenderCompactToolResult(event=e, arguments=pending.arguments if pending is not None else ""))
@@ -2622,7 +2693,7 @@ class DisplayStateMachine:
         return []
 
     def _handle_TaskFinishEvent(self, e: events.TaskFinishEvent, *, s: _SessionState) -> list[RenderCommand]:
-        cmds: list[RenderCommand] = []
+        cmds: list[RenderCommand] = self._flush_pending_expanded_calls(e.session_id)
         s.task_active = False
         s.compacting = False
         s.pending_interactions.clear()
@@ -2688,7 +2759,7 @@ class DisplayStateMachine:
         return cmds
 
     def _handle_InterruptEvent(self, e: events.InterruptEvent, *, s: _SessionState) -> list[RenderCommand]:
-        cmds: list[RenderCommand] = []
+        cmds: list[RenderCommand] = self._flush_pending_expanded_calls(e.session_id)
         self._spinner.clear_task_state()
         s.task_active = False
         s.terminal_status = "aborted"
@@ -2723,6 +2794,7 @@ class DisplayStateMachine:
     def _handle_ErrorEvent(self, e: events.ErrorEvent, *, s: _SessionState) -> list[RenderCommand]:
         cmds: list[RenderCommand] = []
         if not e.can_retry:
+            cmds.extend(self._flush_pending_expanded_calls(e.session_id))
             s.task_active = False
             s.clear_status_activity()
             if s.is_sub_agent:

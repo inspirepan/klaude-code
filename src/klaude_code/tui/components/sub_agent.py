@@ -217,7 +217,7 @@ def _render_sub_agent_identity(
 
 def render_sub_agent_response(content: str, *, code_theme: str, mark: str = "●") -> RenderableType:
     return TreeQuote.for_tool_call(
-        NoInsetMarkdown(content, code_theme=code_theme),
+        NoInsetMarkdown(content, code_theme=code_theme, style=ThemeKey.TOOL_RESULT),
         mark=mark,
         style=ThemeKey.TOOL_RESULT,
         style_first=ThemeKey.TOOL_RESULT,

@@ -572,7 +572,7 @@ def test_peer_and_task_reports_survive_history_and_tape_detail_toggle(
                 assert value in expanded
             assert expanded.count("• inspect shared tasks child-model") == 1
             assert "Background task" not in expanded
-            assert "id: agent-1" in expanded
+            assert "inspect shared tasks · agent-1 · Agent · completed" in expanded
             await display.consume_envelope(make_envelope(events.RefreshDisplayEvent(session_id="main")))
             assert "full body" in writes[-1][0]
             assert writes[-1][0].count("• inspect shared tasks child-model") == 1

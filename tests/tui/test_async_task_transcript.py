@@ -359,13 +359,13 @@ def test_agent_callback_keeps_metadata_without_repeating_quoted_body(
         def check(output: str, current: Detail) -> None:
             assert output.count(body) == 1
             if current is Detail.FULL:
-                assert "Background report" in output
-                assert "id: task-a" in output and "session: child-a" in output
+                assert "› Task" in output
+                assert "Find the panel · task-a" in output
                 assert "Agent · completed" in output
                 if quoted_result:
                     assert any("▌" in line and body in line for line in output.splitlines())
             else:
-                assert "Background report" not in output and "id: task-a" not in output
+                assert "› Task" not in output and "task-a" not in output
                 assert "Finder Find the panel ✓" in output
 
         try:

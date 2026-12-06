@@ -141,6 +141,16 @@ class RenderToolResult(RenderCommand):
 
 
 @dataclass(frozen=True, slots=True)
+class RenderToolBlock(RenderCommand):
+    """Atomic paired tool call + result rendered together in expanded mode."""
+
+    call_event: events.ToolCallEvent
+    result_event: events.ToolResultEvent
+    is_sub_agent_session: bool
+    shell_task: ShellTaskSnapshot | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RenderCompactToolResult(RenderCommand):
     event: events.ToolResultEvent
     arguments: str

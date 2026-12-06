@@ -76,6 +76,7 @@ from klaude_code.tui.commands import (
     RenderTaskMetadata,
     RenderTaskStart,
     RenderTimeMarker,
+    RenderToolBlock,
     RenderToolCall,
     RenderToolResult,
     RenderTurnTiming,
@@ -266,6 +267,7 @@ class _ReplayPaint:
     boundary: bool
     open_block: str | None
     last_print_key: tuple[str, ...] | None
+    last_session_id: str | None
     size: int
 
 
@@ -362,6 +364,7 @@ class TUICommandRenderer:
         self._sub_agent_color_index = 0
         self._sub_agent_batch_color_starts: dict[str, int] = {}
         self._continuous_block_session_id: str | None = None
+        self._last_printed_session_id: str | None = None
         self._detail = detail if detail is not None else TranscriptDetail()
 
     def set_theme(self, theme: str | None) -> None:
@@ -438,6 +441,7 @@ class TUICommandRenderer:
             self._scrollback_boundary_printed,
             self._continuous_block_session_id,
             self._last_print_key,
+            self._last_printed_session_id,
             *(value.model_dump_json() if isinstance(value, events.Event) else value for value in inputs),
         )
         cached = self._replay_paints.pop(key, None)
@@ -448,6 +452,7 @@ class TUICommandRenderer:
                 self._set_scrollback_boundary(cached.boundary)
                 self._continuous_block_session_id = cached.open_block
                 self._last_print_key = cached.last_print_key
+                self._last_printed_session_id = cached.last_session_id
                 return cached.rendered
             self._replay_paint_chars -= cached.size
 
@@ -470,6 +475,7 @@ class TUICommandRenderer:
                 self._scrollback_boundary_printed,
                 self._continuous_block_session_id,
                 self._last_print_key,
+                self._last_printed_session_id,
                 size,
             )
             self._replay_paint_chars += size
@@ -485,6 +491,8 @@ class TUICommandRenderer:
         self._task_call_actions.clear()
         self._sub_agent_changes.clear()
         self._last_print_key = None
+        self._last_printed_session_id = None
+        self._set_scrollback_boundary(False)
         self._sub_agent_color_index = 0
         self._sub_agent_batch_color_starts = {}
         self._current_sub_agent_color = None
@@ -700,6 +708,52 @@ class TUICommandRenderer:
     def _clear_open_blocks(self) -> None:
         self._continuous_block_session_id = None
 
+    def _render_sub_agent_switch_header(self, session_id: str) -> RenderableType | None:
+        st = self._sessions.get(session_id)
+        if st is None or st.sub_agent_state is None:
+            return None
+        state = st.sub_agent_state
+        color = self._get_session_sub_agent_color(session_id)
+        fg = Style(color=color.color) if color.color is not None else Style()
+        title = format_pascal_case(state.sub_agent_type or "agent")
+        desc = " ".join(state.sub_agent_desc.split())
+        header = Text(no_wrap=True, overflow="ellipsis")
+        header.append(title, style=fg + Style(bold=True))
+        if desc:
+            header.append(f"  {desc}", style=fg + Style(italic=True))
+        return header
+
+    def _prepare_session_block(
+        self,
+        session_id: str,
+        *,
+        show_sub_agent_header: bool = True,
+        separate_same_session: bool = False,
+    ) -> None:
+        """Isolate blocks across different sessions (and between full-mode tool blocks)."""
+        if self._compact or not session_id:
+            return
+        previous = self._last_printed_session_id
+        if previous is not None and previous != session_id:
+            if self._continuous_block_session_id is not None:
+                self._flush_open_blocks(scoped=False)
+            else:
+                # When transitioning away from a sub-agent block that ended with a quoted
+                # gutter blank line, still emit one unquoted top-level separator line.
+                if self.is_sub_agent_session(previous):
+                    self._set_scrollback_boundary(False)
+                self._print_blank_line(None)
+            header = (
+                self._render_sub_agent_switch_header(session_id)
+                if show_sub_agent_header and self.is_sub_agent_session(session_id)
+                else None
+            )
+            if header is not None:
+                with self.session_print_context(session_id):
+                    self.print(header)
+        elif separate_same_session and previous == session_id:
+            self._print_blank_line(session_id)
+
     def _open_continuous_block(self, session_id: str) -> None:
         self._continuous_block_session_id = session_id
 
@@ -749,11 +803,16 @@ class TUICommandRenderer:
             case (
                 RenderToolCall()
                 | RenderToolResult()
+                | RenderToolBlock()
                 | RenderCompactToolResult()
                 | RenderBashCommandStart()
                 | AppendBashCommandOutput()
                 | RenderBashCommandEnd()
             ):
+                if isinstance(cmd, RenderToolBlock):
+                    next_sid = cmd.call_event.session_id
+                    if next_sid != self._continuous_block_session_id:
+                        self._flush_open_blocks(scoped=False)
                 return
             case RenderDeveloperMessage():
                 return
@@ -1195,6 +1254,11 @@ class TUICommandRenderer:
     def _mark_scrollback_content(self) -> None:
         # Both Markdown streams are owned by the main session.
         self._flush_open_blocks(scoped=False)
+        owner = self._assistant_stream.session_id or self._thinking_stream.session_id
+        if not self._compact and owner and self._last_printed_session_id not in (None, owner):
+            self._print_blank_line(None)
+        if owner:
+            self._last_printed_session_id = owner
         self._set_scrollback_boundary(False)
 
     def _flush_thinking(self, *, force: bool = False) -> None:
@@ -1246,6 +1310,8 @@ class TUICommandRenderer:
                 | RenderRewind()
                 | RenderTurnTiming()
             ):
+                pass
+            case RenderToolBlock():
                 pass
             case _:
                 event = getattr(cmd, "event", None)
@@ -1425,6 +1491,110 @@ class TUICommandRenderer:
         if e.tool_name in {tools.MANAGE_TASKS, tools.MANAGE_SHELL, tools.LIST_PEERS, tools.MESSAGE_PEER}:
             return draw()
         return self._replay_paint("tool-result", draw, e, is_sub_agent)
+
+    def display_tool_block(self, cmd: RenderToolBlock) -> bool:
+        """Render a paired tool call + result as one atomic, rail-bound block in expanded mode."""
+        call_ev = cmd.call_event
+        res_ev = cmd.result_event
+        session_id = call_ev.session_id
+        is_sub_agent = cmd.is_sub_agent_session
+        call_visible = self._visible(call_ev)
+        result_visible = self._visible(res_ev)
+        if not call_visible and not result_visible:
+            return False
+
+        status_shell_task: ShellTaskSnapshot | None = None
+        inline_shell_status = False
+        inline_task: BackgroundTaskSnapshot | None = None
+        skip_single_task_header = False
+        task_action = ""
+
+        if call_ev.tool_name == tools.MANAGE_SHELL and res_ev.status == "success":
+            shell_ui = c_tools.extract_shell_task_ui_extra(res_ev.ui_extra, res_ev.result)
+            if shell_ui is not None:
+                for task in shell_ui.tasks:
+                    if task.status not in ACTIVE_TASK_STATUSES:
+                        self._task_directory.claim_task(task.task_id)
+                if shell_ui.action != "list" and len(shell_ui.tasks) == 1:
+                    status_shell_task = shell_ui.tasks[0]
+                    inline_shell_status = True
+        elif call_ev.tool_name == tools.MANAGE_TASKS:
+            task_action = str(parse_tool_arguments(call_ev.arguments).get("action", ""))
+            if res_ev.status == "success":
+                response = parse_task_response(res_ev.result, res_ev.ui_extra)
+                if response is not None:
+                    self._task_directory.update(response.tasks)
+                    for task in response.tasks:
+                        if task.status not in ACTIVE_TASK_STATUSES:
+                            self._task_directory.claim_report(task)
+                    if task_action != "list" and len(response.tasks) == 1:
+                        inline_task = response.tasks[0]
+                        skip_single_task_header = True
+
+        header = (
+            c_tools.render_tool_call(
+                call_ev,
+                shell_task=cmd.shell_task,
+                status_shell_task=status_shell_task,
+                inline_task=inline_task,
+                task_directory=self._task_directory,
+                detail=self._detail.current,
+            )
+            if call_visible
+            else None
+        )
+
+        body: RenderableType | None = None
+        if result_visible:
+            max_lines = (
+                c_tools.SUB_AGENT_FULL_TOOL_RESULT_MAX_LINES if is_sub_agent else c_tools.FULL_TOOL_RESULT_MAX_LINES
+            )
+            if is_sub_agent and res_ev.is_error:
+                style = ThemeKey.INTERRUPT if res_ev.status == "aborted" else ThemeKey.ERROR
+                rail_style = ThemeKey.INTERRUPT if res_ev.status == "aborted" else ThemeKey.ERROR_DIM
+                body = c_tools.render_result_rail(
+                    c_errors.render_tool_error(
+                        res_ev.result,
+                        style=style,
+                        detail=self._detail.current,
+                        max_lines=max_lines,
+                    ),
+                    indent=c_tools.TOOL_SUBJECT_INDENT,
+                    style=rail_style,
+                )
+            else:
+                body = c_tools.render_tool_result(
+                    res_ev,
+                    code_theme=self.themes.code_theme,
+                    detail=self._detail.current,
+                    max_lines=max_lines,
+                    show_shell_task_identity=False,
+                    inline_shell_status=inline_shell_status,
+                    skip_single_task_header=skip_single_task_header,
+                    rail=True,
+                    task_action=task_action,
+                    task_directory=self._task_directory,
+                    fold_diffs=self._detail.folds_diffs,
+                )
+
+        parts = [part for part in (header, body) if part is not None]
+        if not parts:
+            if not is_sub_agent and isinstance(res_ev.ui_extra, ImageUIExtra):
+                self._prepare_session_block(session_id)
+                self.display_image(res_ev.ui_extra.file_path)
+                self._last_printed_session_id = session_id
+                return True
+            return False
+
+        self._prepare_session_block(session_id, separate_same_session=True)
+        block: RenderableType = parts[0] if len(parts) == 1 else Group(*parts)
+        with self.session_print_context(session_id):
+            self.print(block)
+            if not is_sub_agent and isinstance(res_ev.ui_extra, ImageUIExtra):
+                self.display_image(res_ev.ui_extra.file_path)
+        self._last_printed_session_id = session_id
+        self._open_continuous_block(session_id)
+        return True
 
     def display_compact_tool_result(self, event: events.ToolResultEvent, arguments: str) -> None:
         exit_code = event.ui_extra.exit_code if isinstance(event.ui_extra, BashUIExtra) else None
@@ -1786,10 +1956,13 @@ class TUICommandRenderer:
             if self.is_sub_agent_session(event.session_id):
                 # A sourced message addressed to a child is child content: it
                 # must keep the child's gutter, never read as a parent-level row.
+                self._prepare_session_block(event.session_id)
                 with self.session_print_context(event.session_id):
                     self.print(sourced)
             else:
+                self._prepare_session_block(event.session_id)
                 self.print(sourced)
+            self._last_printed_session_id = event.session_id
             if event.source == "peer_message":
                 return True
         elif event.source == "shell_completion":
@@ -1799,16 +1972,20 @@ class TUICommandRenderer:
                 if not tasks:
                     # A wait or an earlier report already printed this finish.
                     return self._compact
+            self._prepare_session_block(event.session_id)
             self.print(render_shell_completion(tasks, detail=self._detail.current))
+            self._last_printed_session_id = event.session_id
             if self._compact:
                 return True
         else:
+            self._prepare_session_block(event.session_id)
             if "/" in event.content:
                 self.print(c_user_input.render_user_input(event.content))
             else:
                 self._replay_paint(
                     "user", lambda: self._print_if_present(c_user_input.render_user_input(event.content)), event.content
                 )
+            self._last_printed_session_id = event.session_id
         self.print()
         return False
 
@@ -1831,6 +2008,7 @@ class TUICommandRenderer:
             if parent_state is not None
             else None
         )
+        self._prepare_session_block(event.session_id, show_sub_agent_header=False)
         with self.session_print_context(event.session_id):
             self.print(
                 c_sub_agent.render_sub_agent_call(
@@ -1842,6 +2020,7 @@ class TUICommandRenderer:
                     parent_label=session.parent_label,
                 )
             )
+        self._last_printed_session_id = event.session_id
         self._print_blank_line(event.session_id)
 
     def display_image(self, file_path: str, caption: str | None = None) -> None:
@@ -2459,6 +2638,7 @@ class TUICommandRenderer:
                     session_id=session_id,
                     content=content,
                 ):
+                    self._prepare_session_block(session_id)
                     with (
                         self.console.use_theme(self.themes.thinking_markdown_theme),
                         self.session_print_context(session_id),
@@ -2471,11 +2651,14 @@ class TUICommandRenderer:
                             content,
                         )
                     if rendered:
+                        self._last_printed_session_id = session_id
                         self._print_blank_line(session_id)
                 case RenderSubAgentResponse(session_id=session_id, content=content):
+                    self._prepare_session_block(session_id)
                     with self.session_print_context(session_id):
                         self.print(c_sub_agent.render_sub_agent_response(content, code_theme=self.themes.code_theme))
                         self._sessions[session_id].rendered_assistant_replies.append(content)
+                    self._last_printed_session_id = session_id
                     self._print_blank_line(session_id)
                 case StartAssistantStream(session_id=session_id):
                     if not self._assistant_stream.is_active:
@@ -2491,6 +2674,8 @@ class TUICommandRenderer:
                     if finalized and had_content:
                         self.print()
                 case RenderToolCall(event=event, shell_task=shell_task):
+                    if not self._compact and self._visible(event):
+                        self._prepare_session_block(event.session_id)
                     with self.session_print_context(event.session_id):
                         rendered = (
                             self.display_tool_call(event, shell_task=shell_task)
@@ -2498,12 +2683,18 @@ class TUICommandRenderer:
                             else self.display_tool_call(event)
                         )
                     if rendered:
+                        self._last_printed_session_id = event.session_id
                         self._open_continuous_block(event.session_id)
                 case RenderToolResult(event=event, is_sub_agent_session=is_sub_agent_session):
+                    if not self._compact and self._visible(event):
+                        self._prepare_session_block(event.session_id)
                     with self.session_print_context(event.session_id):
                         rendered = self.display_tool_call_result(event, is_sub_agent=is_sub_agent_session)
                     if rendered:
+                        self._last_printed_session_id = event.session_id
                         self._open_continuous_block(event.session_id)
+                case RenderToolBlock() as block_cmd:
+                    self.display_tool_block(block_cmd)
                 case RenderCompactToolResult(event=event, arguments=arguments):
                     with self.session_print_context(event.session_id):
                         self.display_compact_tool_result(event, arguments)

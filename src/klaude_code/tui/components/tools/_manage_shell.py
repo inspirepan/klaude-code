@@ -21,6 +21,7 @@ from klaude_code.tui.components.tools._common import (
     MIN_INDENTED_CONTENT_WIDTH,
     TOOL_SUBJECT_INDENT,
     AdaptiveIndent,
+    render_path,
     render_tool_call_tree,
 )
 from klaude_code.tui.components.tools._presentation import one_line, parse_tool_arguments, summarize_shell_diagnostic
@@ -32,7 +33,11 @@ _FAILURE_STATUSES = {"failed", "timed_out", "lost"}
 
 
 def render_manage_shell_subject(
-    arguments: str, *, shell_task: ShellTaskSnapshot | None = None, detail: Detail = Detail.COMPACT
+    arguments: str,
+    *,
+    shell_task: ShellTaskSnapshot | None = None,
+    detail: Detail = Detail.COMPACT,
+    status_task: ShellTaskSnapshot | None = None,
 ) -> Text:
     args = parse_tool_arguments(arguments)
     action = one_line(args.get("action", "")).title()
@@ -41,15 +46,17 @@ def render_manage_shell_subject(
     if action != "List":
         task_id = args.get("task_id")
         description = ""
-        if shell_task is not None:
-            description = one_line(shell_task.description) or one_line(shell_task.command)
+        resolved = shell_task or status_task
+        if resolved is not None:
+            description = one_line(resolved.description) or one_line(resolved.command)
             if description:
                 line.append(" ")
                 line.append(description, style=ThemeKey.BASH_TOOL_DESCRIPTION)
-            task_id = shell_task.task_id
+            task_id = resolved.task_id
         if isinstance(task_id, str) and task_id:
             if detail is Detail.FULL:
-                line.append(f" · id: {task_id}", style=ThemeKey.METADATA_DIM)
+                sep = " · " if description else " "
+                line.append(f"{sep}{task_id[:8]}", style=ThemeKey.METADATA_DIM)
             elif not description:
                 line.append(f" {task_id[:8]}", style=ThemeKey.METADATA_DIM)
     wait_ms = args.get("wait_ms")
@@ -58,13 +65,22 @@ def render_manage_shell_subject(
     offset = args.get("offset")
     if action == "Output" and isinstance(offset, int) and not isinstance(offset, bool) and offset != 0:
         line.append(f" · offset {offset}", style=ThemeKey.METADATA_DIM)
+    if status_task is not None and action != "List":
+        line.append(" · ", style=ThemeKey.METADATA_DIM)
+        line.append_text(_render_task(status_task, detail=detail, show_identity=False))
     return line
 
 
 def render_manage_shell_tool_call(
-    arguments: str, *, shell_task: ShellTaskSnapshot | None = None, detail: Detail = Detail.COMPACT
+    arguments: str,
+    *,
+    shell_task: ShellTaskSnapshot | None = None,
+    detail: Detail = Detail.COMPACT,
+    status_task: ShellTaskSnapshot | None = None,
 ) -> RenderableType:
-    return ManageShellRow(render_manage_shell_subject(arguments, shell_task=shell_task, detail=detail))
+    return ManageShellRow(
+        render_manage_shell_subject(arguments, shell_task=shell_task, detail=detail, status_task=status_task)
+    )
 
 
 class ManageShellRow:
@@ -217,14 +233,16 @@ def render_manage_shell_result(
     detail: Detail = Detail.COMPACT,
     max_lines: int = FULL_TOOL_RESULT_MAX_LINES,
     show_task_identity: bool = False,
-) -> RenderableType:
+    inline_status_shown: bool = False,
+) -> RenderableType | None:
     limit = _COMPACT_MAX_LINES if detail.is_compact else max(1, max_lines)
     tasks = ui_extra.tasks
     show_task_identity = show_task_identity or ui_extra.action == "list" or len(tasks) != 1
+    skip_status_row = inline_status_shown and ui_extra.action != "list" and len(tasks) == 1
     sections: list[RenderableType] = []
     if not tasks:
         sections.append(Text("No managed shell tasks.", style=ThemeKey.METADATA_DIM))
-    else:
+    elif not skip_status_row:
         selected, more = _select_tasks(tasks, limit)
         sections.extend(_render_task(task, detail=detail, show_identity=show_task_identity) for task in selected)
         if more is not None:
@@ -259,7 +277,14 @@ def render_manage_shell_result(
         sections.append(Text(page_hint, style=ThemeKey.METADATA_DIM, overflow="fold"))
     log_path = tasks[0].output_path if len(tasks) == 1 else ""
     if log_path and not detail.is_compact and (ui_extra.output is not None or ui_extra.truncated):
-        sections.append(Text(f"Log: {log_path}", style=ThemeKey.METADATA_DIM, overflow="fold"))
+        log_line = Text("Log: ", style=ThemeKey.METADATA_DIM, no_wrap=True, overflow="ellipsis")
+        path_text = render_path(log_path, ThemeKey.METADATA_DIM)
+        path_text.no_wrap = True
+        path_text.overflow = "ellipsis"
+        log_line.append_text(path_text)
+        sections.append(log_line)
+    if not sections:
+        return None
     return Group(*sections)
 
 
@@ -286,7 +311,9 @@ def render_shell_completion(
         return Group(*rows)
     header = ManageShellRow(Text("Background results", style=ThemeKey.METADATA_DIM), mark=MARK_CALLBACK)
     if not tasks:
-        result: RenderableType = Text("Task details unavailable.", style=ThemeKey.METADATA_DIM)
+        result: RenderableType | None = Text("Task details unavailable.", style=ThemeKey.METADATA_DIM)
     else:
         result = render_manage_shell_result(ShellTaskUIExtra(action="list", tasks=tasks), detail=detail)
+    if result is None:
+        return header
     return Group(header, AdaptiveIndent(result, TOOL_SUBJECT_INDENT))

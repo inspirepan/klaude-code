@@ -27,6 +27,7 @@ from klaude_code.tui.components.tools._common import (
     render_generic_tool_call,
     render_generic_tool_result,
     render_path,
+    render_result_rail,
     render_tool_call_tree,
 )
 from klaude_code.tui.components.tools._dispatch import (
@@ -139,6 +140,7 @@ __all__ = [
     "render_path",
     "render_read_preview",
     "render_read_tool_call",
+    "render_result_rail",
     "render_shell_callback",
     "render_shell_completion",
     "render_todo",

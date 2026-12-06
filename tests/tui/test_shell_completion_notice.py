@@ -249,7 +249,12 @@ def test_compact_wait_prints_only_the_completion_report(
                 assert rebuilt.count("completed") == 1
             else:
                 assert "Waiting for Run targeted tests" in live
-                assert "› Shell" in live
+                if order == "report-first":
+                    assert "› Shell" in live
+                else:
+                    # Wait already rendered the completed status atomically; duplicate callback is deduplicated.
+                    assert live.count("completed · exit 0") == 1
+                    assert "› Shell" not in live
         finally:
             await display.stop()
 

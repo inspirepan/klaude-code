@@ -21,7 +21,7 @@ from klaude_code.tui.components.tools._presentation import get_tool_call_present
 
 def render_ask_user_question_tool_call(arguments: str) -> RenderableType:
     presentation = get_tool_call_presentation(tools.ASK_USER_QUESTION, arguments)
-    details = Text(presentation.subject, style="dim") if presentation.subject else None
+    details = Text(presentation.subject, style=ThemeKey.METADATA_DIM) if presentation.subject else None
     return render_tool_call_tree(mark=MARK_QUESTION, tool_name=presentation.name, details=details)
 
 
