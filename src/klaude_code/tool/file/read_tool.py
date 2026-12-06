@@ -14,9 +14,8 @@ from klaude_code.const import (
 from klaude_code.log import log_debug
 from klaude_code.prompts.messages import FILE_UNCHANGED_STUB
 from klaude_code.protocol import llm_param, message, tools
-from klaude_code.tool.core.abc import ToolABC, load_desc
+from klaude_code.tool.core.abc import ToolABC, load_desc, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
 from klaude_code.tool.file import read_handlers
 from klaude_code.tool.file.fs import is_blocked_device_path, is_supported_image_file
 from klaude_code.workspace import resolve_workspace_path

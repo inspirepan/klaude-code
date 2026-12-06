@@ -11,7 +11,7 @@ from collections.abc import Sequence
 
 from klaude_code.protocol import message
 from klaude_code.protocol.models import TaskMetadataItem
-from klaude_code.session.history import LineStatus, rebuild_loaded_history, scan_history
+from klaude_code.session.history import LineStatus, scan_history
 
 
 def _rows(*items: message.HistoryEvent | None) -> list[tuple[int, message.HistoryEvent | None]]:
@@ -202,7 +202,7 @@ def test_scan_marks_the_tail_a_legacy_rewind_discarded() -> None:
     ]
 
 
-def test_rebuild_loaded_history_is_a_thin_wrapper_over_the_scan() -> None:
+def test_scan_history_keeps_compacted_prefix_and_drops_retracted() -> None:
     raw: list[message.HistoryEvent] = [
         _user("old"),
         _user("dropped"),
@@ -210,9 +210,8 @@ def test_rebuild_loaded_history_is_a_thin_wrapper_over_the_scan() -> None:
         message.CompactionEntry(summary="s", first_kept_index=1),
     ]
 
-    assert rebuild_loaded_history(raw) == scan_history(list(enumerate(raw))).active
     # The compacted prefix stays: only retracted items leave the active list.
-    assert [type(item).__name__ for item in rebuild_loaded_history(raw)] == [
+    assert [type(item).__name__ for item in scan_history(list(enumerate(raw))).active] == [
         "UserMessage",
         "RetractEntry",
         "CompactionEntry",

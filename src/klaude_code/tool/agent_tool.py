@@ -14,9 +14,8 @@ from klaude_code.protocol.sub_agent import (
     get_sub_agent_profile,
     iter_sub_agent_profiles,
 )
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc
+from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
 
 # The real decision tree ships in `config/assets/builtin_config.yaml` under
 # `sub_agent_model_decision_tree`, so users can override it. This is only the degraded path,
@@ -175,7 +174,7 @@ class AgentTool(ToolABC):
 
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=True)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

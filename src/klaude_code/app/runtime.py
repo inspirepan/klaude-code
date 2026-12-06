@@ -11,15 +11,14 @@ from klaude_code.agent.agent_profile import (
     VanillaModelProfileProvider,
 )
 from klaude_code.agent.runtime.llm import ModelResolutionError, build_llm_clients
-from klaude_code.app.ports import DisplayABC, InteractionHandlerABC
 from klaude_code.app.prevent_sleep import run_prevent_sleep_monitor
 from klaude_code.app.runtime_facade import RuntimeFacade
 from klaude_code.config import Config, ConfigReload, ConfigWatcher, load_config, start_config_watcher
 from klaude_code.control.event_bus import EventBus, EventSubscription
 from klaude_code.llm.http import configured_socks_proxy_var, is_missing_socks_proxy_support_error
 from klaude_code.log import DebugType, log, log_debug, set_debug_logging
-from klaude_code.protocol import events, op, user_interaction
-from klaude_code.session.store_registry import close_default_store
+from klaude_code.protocol import events
+from klaude_code.session.store import close_default_store
 
 SESSION_IDLE_TTL_SECONDS = 30 * 60
 SESSION_IDLE_RECLAIM_INTERVAL_SECONDS = 60
@@ -54,9 +53,7 @@ class AppComponents:
     runtime: RuntimeFacade
     event_bus: EventBus
     event_bus_subscription: SubscriptionHolder
-    display: DisplayABC
     display_task: asyncio.Task[None]
-    interaction_task: asyncio.Task[None] | None
     idle_reclaim_task: asyncio.Task[None]
     config_watcher: ConfigWatcher
     prevent_sleep_task: asyncio.Task[None] | None = None
@@ -69,16 +66,14 @@ class AppComponents:
 async def _consume_display_from_subscription(
     event_bus: EventBus,
     holder: SubscriptionHolder,
-    display: DisplayABC,
+    on_envelope: Callable[[events.EventEnvelope], Awaitable[None]],
 ) -> None:
-    await display.start()
     while True:
         async for envelope in holder.subscription:
             try:
                 if isinstance(envelope.event, events.EndEvent):
-                    await display.stop()
                     return
-                await display.consume_envelope(envelope)
+                await on_envelope(envelope)
             except Exception as e:
                 import traceback
 
@@ -96,40 +91,6 @@ async def _reclaim_idle_sessions_loop(runtime: RuntimeFacade) -> None:
     while True:
         await asyncio.sleep(SESSION_IDLE_RECLAIM_INTERVAL_SECONDS)
         await runtime.reclaim_idle_sessions(idle_for_seconds=SESSION_IDLE_TTL_SECONDS)
-
-
-async def _consume_interactions_from_subscription(
-    event_bus: EventBus,
-    holder: SubscriptionHolder,
-    runtime: RuntimeFacade,
-    handler: InteractionHandlerABC,
-) -> None:
-    while True:
-        async for envelope in holder.subscription:
-            event = envelope.event
-            if isinstance(event, events.EndEvent):
-                return
-            if not isinstance(event, events.UserInteractionRequestEvent):
-                continue
-
-            try:
-                response = await handler.collect_response(event)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                response = user_interaction.UserInteractionResponse(status="cancelled", payload=None)
-
-            await runtime.submit_and_wait(
-                op.UserInteractionRespondOperation(
-                    session_id=event.session_id,
-                    request_id=event.request_id,
-                    response=response,
-                )
-            )
-        # Disconnected by the bus (queue overflowed while a prompt was open);
-        # resubscribe so future permission prompts keep working.
-        log_debug("Interaction event stream overflowed; resubscribed", debug_type=DebugType.EVENT_BUS)
-        holder.subscription = event_bus.subscribe(None)
 
 
 def _start_config_watcher(event_bus: EventBus) -> ConfigWatcher:
@@ -162,9 +123,7 @@ def _start_config_watcher(event_bus: EventBus) -> ConfigWatcher:
 async def initialize_app_components(
     *,
     init_config: AppInitConfig,
-    display: DisplayABC,
-    interaction_handler: InteractionHandlerABC | None = None,
-    on_model_change: Callable[[str], None] | None = None,
+    on_envelope: Callable[[events.EventEnvelope], Awaitable[None]],
 ) -> AppComponents:
     """Initialize LLM clients, runtime, and display task."""
     set_debug_logging(init_config.debug)
@@ -230,19 +189,12 @@ async def initialize_app_components(
 
     event_bus = EventBus()
     event_bus_subscription = SubscriptionHolder(subscription=event_bus.subscribe(None))
-    interaction_subscription = (
-        SubscriptionHolder(subscription=event_bus.subscribe(None)) if interaction_handler is not None else None
-    )
 
     runtime = RuntimeFacade(
         event_bus,
         llm_clients,
         model_profile_provider=model_profile_provider,
-        on_model_change=on_model_change,
     )
-
-    if on_model_change is not None:
-        on_model_change(llm_clients.main_model_alias)
 
     def _drain_background_task_exception(task: asyncio.Task[None], *, label: str) -> None:
         def _on_done(t: asyncio.Task[None]) -> None:
@@ -268,24 +220,17 @@ async def initialize_app_components(
     )
     _drain_background_task_exception(prevent_sleep_task, label="prevent-sleep")
 
-    display_task = asyncio.create_task(_consume_display_from_subscription(event_bus, event_bus_subscription, display))
+    display_task = asyncio.create_task(
+        _consume_display_from_subscription(event_bus, event_bus_subscription, on_envelope)
+    )
     _drain_background_task_exception(display_task, label="display")
-
-    interaction_task: asyncio.Task[None] | None = None
-    if interaction_subscription is not None and interaction_handler is not None:
-        interaction_task = asyncio.create_task(
-            _consume_interactions_from_subscription(event_bus, interaction_subscription, runtime, interaction_handler)
-        )
-        _drain_background_task_exception(interaction_task, label="interaction")
 
     return AppComponents(
         config=config,
         runtime=runtime,
         event_bus=event_bus,
         event_bus_subscription=event_bus_subscription,
-        display=display,
         display_task=display_task,
-        interaction_task=interaction_task,
         idle_reclaim_task=idle_reclaim_task,
         config_watcher=config_watcher,
         prevent_sleep_task=prevent_sleep_task,
@@ -317,10 +262,6 @@ async def cleanup_app_components(components: AppComponents) -> None:
         if not components.display_task.done():
             await attempt(asyncio.wait_for(components.wait_for_display_idle(), timeout=5))
         await attempt(components.event_bus.publish(events.EndEvent()))
-        if components.interaction_task is not None:
-            components.interaction_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await attempt(components.interaction_task)
         await attempt(asyncio.wait_for(components.display_task, timeout=5))
         if failures:
             raise ExceptionGroup("Runtime cleanup failed", failures)

@@ -19,8 +19,7 @@ Create a new file (e.g. `my_tool.py` or `category/my_tool.py`). Implement `ToolA
 ```python
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.abc import ToolABC, load_desc
-from klaude_code.tool.core.registry import register
+from klaude_code.tool.core.abc import ToolABC, load_desc, register
 
 @register(tools.MY_TOOL)
 class MyTool(ToolABC):
@@ -81,8 +80,6 @@ Tools must not import from `agent`, `app`, `tui`, `server`, or `cli` (enforced b
 
 Override `metadata()` to change defaults:
 - `concurrency_policy`: `SEQUENTIAL` (default) or `CONCURRENT`. Concurrent tools can run in parallel when the LLM issues multiple tool calls.
-- `has_side_effects`: Whether the tool modifies external state.
-- `requires_tool_context`: Set `False` for tools that don't need context (rare).
 
 ### Result format
 

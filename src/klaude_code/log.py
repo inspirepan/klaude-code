@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import cast
 
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.text import Text
 
 from klaude_code.const import (
@@ -47,7 +46,6 @@ class DebugType(str, Enum):
 
 # Handler references for reconfiguration
 _file_handler: RotatingFileHandler | None = None
-_console_handler: RichHandler | None = None
 _debug_enabled = False
 _current_log_file: Path | None = None
 
@@ -55,77 +53,41 @@ LOG_RETENTION_DAYS = 3
 LOG_MAX_TOTAL_BYTES = 500 * 1024 * 1024
 
 
-def set_debug_logging(
-    enabled: bool,
-    *,
-    write_to_file: bool | None = None,
-    log_file: str | None = None,
-) -> None:
-    """Configure global debug logging behavior.
-
-    Args:
-        enabled: Enable or disable debug logging
-        write_to_file: If True, write to file; if False, output to console
-        log_file: Path to the log file (default: debug.log)
-    """
-    global _file_handler, _console_handler, _debug_enabled, _current_log_file
+def set_debug_logging(enabled: bool) -> None:
+    """Enable or disable debug logging to the per-session log file."""
+    global _file_handler, _debug_enabled, _current_log_file
 
     _debug_enabled = enabled
 
-    # Remove existing handlers
     if _file_handler is not None:
         logger.removeHandler(_file_handler)
         _file_handler.close()
         _file_handler = None
-    if _console_handler is not None:
-        logger.removeHandler(_console_handler)
-        _console_handler = None
 
     if not enabled:
         _current_log_file = None
         return
 
-    # Determine output mode
-    use_file = write_to_file if write_to_file is not None else True
-    if use_file:
-        if _current_log_file is None:
-            _current_log_file = _resolve_log_file(log_file)
-        file_path = _current_log_file
-    else:
-        _current_log_file = None
-        file_path = None
+    if _current_log_file is None:
+        _current_log_file = _resolve_log_file()
 
-    if use_file and file_path is not None:
-        _prune_old_logs(DEFAULT_DEBUG_LOG_DIR, LOG_RETENTION_DAYS, LOG_MAX_TOTAL_BYTES)
+    _prune_old_logs(DEFAULT_DEBUG_LOG_DIR, LOG_RETENTION_DAYS, LOG_MAX_TOTAL_BYTES)
 
-    if use_file and file_path is not None:
-        # Plain rotating handler: rollover runs inside emit() on the process's
-        # event loop, and gzipping 50MB there would stall every session.
-        _file_handler = RotatingFileHandler(
-            file_path,
-            maxBytes=DEBUG_LOG_MAX_BYTES,
-            backupCount=DEBUG_LOG_BACKUP_COUNT,
-            encoding="utf-8",
-        )
-        _file_handler.setLevel(logging.DEBUG)
-        # Foreign records (e.g. logging.getLogger(__name__) in agent/) carry
-        # no debug_type_label; default it instead of dropping the record.
-        _file_handler.setFormatter(
-            logging.Formatter(
-                "[%(asctime)s] %(debug_type_label)-12s %(message)s", defaults={"debug_type_label": "GENERAL"}
-            )
-        )
-        logger.addHandler(_file_handler)
-    else:
-        # Console handler with Rich formatting
-        _console_handler = RichHandler(
-            console=log_console,
-            show_time=False,
-            show_path=False,
-            rich_tracebacks=True,
-        )
-        _console_handler.setLevel(logging.DEBUG)
-        logger.addHandler(_console_handler)
+    # Plain rotating handler: rollover runs inside emit() on the process's
+    # event loop, and gzipping 50MB there would stall every session.
+    _file_handler = RotatingFileHandler(
+        _current_log_file,
+        maxBytes=DEBUG_LOG_MAX_BYTES,
+        backupCount=DEBUG_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    _file_handler.setLevel(logging.DEBUG)
+    # Foreign records (e.g. logging.getLogger(__name__) in agent/) carry
+    # no debug_type_label; default it instead of dropping the record.
+    _file_handler.setFormatter(
+        logging.Formatter("[%(asctime)s] %(debug_type_label)-12s %(message)s", defaults={"debug_type_label": "GENERAL"})
+    )
+    logger.addHandler(_file_handler)
 
 
 def log(*objects: str | tuple[str, str]) -> None:
@@ -207,15 +169,9 @@ def get_current_log_file() -> Path | None:
     return _current_log_file
 
 
-def _resolve_log_file(log_file: str | os.PathLike[str] | None) -> Path:
-    """Resolve the log file path and ensure directories exist."""
-
-    if log_file:
-        path = Path(log_file).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-    else:
-        path = _build_default_log_file_path()
+def _resolve_log_file() -> Path:
+    """Resolve the default per-session log file path and ensure directories exist."""
+    path = _build_default_log_file_path()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)

@@ -11,9 +11,8 @@ from klaude_code.agent.context_usage import analyze_context_usage
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
 from klaude_code.agent.runtime.llm import apply_client_effort, client_display_info, create_llm_client_for_candidates
 from klaude_code.agent.session_stats import build_session_stats_ui_extra
-from klaude_code.config import load_config, prioritize_model_preference
+from klaude_code.config import build_model_catalog_entry, load_config, prioritize_model_preference
 from klaude_code.config.config import Config, ModelEntry
-from klaude_code.config.model_catalog import build_model_catalog_entry
 from klaude_code.config.model_matcher import match_model_from_config
 from klaude_code.config.sub_agent_model import SubAgentModelResolver
 from klaude_code.llm.registry import create_llm_client
@@ -141,14 +140,12 @@ class ConfigHandler:
             Awaitable[user_interaction.UserInteractionResponse],
         ],
         current_session_id: Callable[[], str | None],
-        on_model_change: Callable[[str], None] | None,
     ) -> None:
         self._agent_operation_handler = agent_operation_handler
         self._model_switcher = model_switcher
         self._emit_event = emit_event
         self._request_user_interaction = request_user_interaction
         self._current_session_id = current_session_id
-        self._on_model_change = on_model_change
 
     @staticmethod
     def _format_thinking_for_display(thinking: Thinking | None) -> str:
@@ -178,9 +175,6 @@ class ConfigHandler:
             client=agent.profile.llm_client,
             model_alias=llm_client_name,
         )
-
-        if self._on_model_change is not None and self._current_session_id() == agent.session.id:
-            self._on_model_change(llm_client_name)
 
     async def handle_change_thinking(self, operation: op.ChangeThinkingOperation) -> None:
         self._agent_operation_handler.cancel_auto_away_summary(operation.session_id)

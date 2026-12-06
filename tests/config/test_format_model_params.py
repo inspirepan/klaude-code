@@ -1,4 +1,4 @@
-from klaude_code.config.formatters import format_model_params
+from klaude_code.config import format_model_params
 from klaude_code.protocol.llm_param import LLMConfigModelParameter, OpenRouterProviderRouting, Thinking
 
 

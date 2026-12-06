@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from klaude_code.const import BASH_TERMINATE_TIMEOUT_SEC, ProjectPaths, project_key_from_path
+from klaude_code.const import BASH_TERMINATE_TIMEOUT_SEC, ProjectPaths
 from klaude_code.protocol.shell_task import ShellTaskOutput, ShellTaskSnapshot
 from klaude_code.tool.core.ansi import strip_ansi
 from klaude_code.tool.core.disk import write_snapshot
@@ -76,7 +76,7 @@ class ShellTaskManager:
             raise ValueError("Invalid session ID")
         if self._storage_root is not None:
             return self._storage_root / session_id / "shell_tasks"
-        return ProjectPaths(project_key_from_path(work_dir)).session_dir(session_id) / "shell_tasks"
+        return ProjectPaths.for_work_dir(work_dir).session_dir(session_id) / "shell_tasks"
 
     async def _persist(self, task: _Task) -> None:
         async with task.write_lock:

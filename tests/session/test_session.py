@@ -21,8 +21,7 @@ from klaude_code.protocol.models import (
     Usage,
 )
 from klaude_code.session.session import Session
-from klaude_code.session.store import JsonlSessionWriter
-from klaude_code.session.store_registry import close_default_store
+from klaude_code.session.store import JsonlSessionWriter, close_default_store, get_store_for_path
 
 
 class _ForkSessionDummyAgent:
@@ -867,10 +866,9 @@ class TestSessionPersistence:
 
 
 class TestSessionListAndClean:
-    """Tests for Session.list_sessions and clean methods."""
+    """Tests for operator input filtering and session clean methods."""
 
-    @pytest.mark.parametrize("legacy_cache", [False, True])
-    def test_list_sessions_only_includes_operator_inputs(self, tmp_path: Path, legacy_cache: bool) -> None:
+    def test_user_messages_only_includes_operator_inputs(self, tmp_path: Path) -> None:
         from klaude_code.prompts.messages import EMPTY_RESPONSE_CONTINUATION_PROMPT, STREAM_ERROR_CONTINUATION_REMINDER
         from klaude_code.prompts.sub_agents import FORK_CONTEXT_GENERAL_PROMPT
 
@@ -898,146 +896,9 @@ class TestSessionListAndClean:
             assert session.user_messages == expected
             await session.wait_for_flush()
             assert Session.load(session.id, work_dir=tmp_path).user_messages == expected
-
-            meta_path = Session.paths(tmp_path).meta_file(session.id)
-            if legacy_cache:
-                from klaude_code.session.codec import encode_jsonl_line
-
-                session.append_history([message.UserMessage(parts=message.text_parts_from_str("withdrawn"))])
-                assert session.retract_last_user_message("withdrawn")
-                await session.wait_for_flush()
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                meta.pop("user_messages_filtered")
-                meta["user_messages"] = [
-                    message.join_text_parts(item.parts)
-                    for item in session.conversation_history
-                    if isinstance(item, message.UserMessage)
-                ]
-                meta_path.write_text(json.dumps(meta), encoding="utf-8")
-                events_path = Session.paths(tmp_path).events_file(session.id)
-                contents = events_path.read_text(encoding="utf-8")
-                events_path.write_text(
-                    contents
-                    + "invalid json\n"
-                    + encode_jsonl_line(message.UserMessage(parts=message.text_parts_from_str("third input"))),
-                    encoding="utf-8",
-                )
-                expected.append("third input")
-
-            sessions = Session.list_sessions(tmp_path)
-            assert len(sessions) == 1
-            assert sessions[0].user_messages == expected
-            assert json.loads(meta_path.read_text(encoding="utf-8"))["user_messages"] == expected
-            assert Session.list_sessions(work_dir=tmp_path)[0].user_messages == expected
             await close_default_store()
 
         arun(_test())
-
-    def test_list_sessions_does_not_cache_failed_history_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        from klaude_code.session.codec import encode_jsonl_line
-
-        paths = Session.paths(tmp_path)
-        session_id = "unreadable_history"
-        paths.session_dir(session_id).mkdir(parents=True)
-        events_path = paths.events_file(session_id)
-        events_path.write_text(encode_jsonl_line(message.UserMessage(parts=message.text_parts_from_str("input"))))
-        meta_path = paths.meta_file(session_id)
-        meta = {"id": session_id, "work_dir": str(tmp_path), "user_messages": ["old cached input"]}
-        meta_path.write_text(json.dumps(meta))
-        original_read_text = Path.read_text
-
-        def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
-            if path == events_path:
-                raise PermissionError("unreadable history")
-            return original_read_text(path, *args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, "read_text", read_text)
-            assert Session.list_sessions(work_dir=tmp_path)[0].user_messages == []
-            assert json.loads(meta_path.read_text()) == meta
-
-        assert Session.list_sessions(work_dir=tmp_path)[0].user_messages == ["input"]
-
-    def test_list_sessions_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "empty_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        sessions = Session.list_sessions(work_dir=project_dir)
-        assert sessions == []
-
-    def test_list_sessions_returns_metadata(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            session = Session(work_dir=project_dir, model_name="gpt-4")
-            session.update_title("Session summary")
-            session.append_history([message.UserMessage(parts=message.text_parts_from_str("Test message"))])
-            await session.wait_for_flush()
-
-            sessions = Session.list_sessions(work_dir=project_dir)
-            assert len(sessions) == 1
-            meta = sessions[0]
-            assert meta.id == session.id
-            assert meta.title == "Session summary"
-            assert meta.model_name == "gpt-4"
-            assert len(meta.user_messages) == 1
-            assert meta.user_messages[0] == "Test message"
-            assert meta.messages_count == 1
-            await close_default_store()
-
-        arun(_test())
-
-    def test_list_sessions_backfills_user_messages_to_meta(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        from klaude_code.session.codec import encode_jsonl_line
-
-        session_id = "backfill_test"
-        paths = Session.paths(project_dir)
-        session_dir = paths.session_dir(session_id)
-        session_dir.mkdir(parents=True, exist_ok=True)
-
-        events_path = paths.events_file(session_id)
-        events_path.write_text(
-            "".join(
-                [
-                    encode_jsonl_line(message.UserMessage(parts=message.text_parts_from_str("m1"))),
-                    encode_jsonl_line(message.AssistantMessage(parts=message.text_parts_from_str("a1"))),
-                    encode_jsonl_line(message.UserMessage(parts=message.text_parts_from_str("m2"))),
-                ]
-            ),
-            encoding="utf-8",
-        )
-
-        meta_path = paths.meta_file(session_id)
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "id": session_id,
-                    "work_dir": str(project_dir),
-                    "sub_agent_state": None,
-                    "created_at": time.time() - 10,
-                    "updated_at": time.time() - 5,
-                    "messages_count": 3,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        sessions = Session.list_sessions(work_dir=project_dir)
-        assert len(sessions) == 1
-        assert sessions[0].id == session_id
-        assert sessions[0].user_messages == ["m1", "m2"]
-
-        backfilled = json.loads(meta_path.read_text(encoding="utf-8"))
-        assert backfilled["user_messages"] == ["m1", "m2"]
 
 
 class TestForkSessionCommand:
@@ -1058,7 +919,7 @@ class TestForkSessionCommand:
             assert len(result.events) == 1
             assert isinstance(result.events[0], events.NoticeEvent)
             assert result.events[0].content == "(no messages to fork)"
-            assert Session.list_sessions(work_dir=project_dir) == []
+            assert list(get_store_for_path(project_dir).iter_meta_files()) == []
             await close_default_store()
 
         arun(_test())
@@ -1142,30 +1003,6 @@ class TestForkSessionCommand:
             branch.append_history(list(history))
             assert branch.fork().title == "Fork · 修复登录问题"
 
-            await close_default_store()
-
-        arun(_test())
-
-    def test_list_sessions_sorted_by_updated_at(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            session1 = Session(work_dir=project_dir)
-            session1.created_at = time.time() - 100
-            session1.append_history([message.UserMessage(parts=message.text_parts_from_str("First"))])
-            await session1.wait_for_flush()
-
-            session2 = Session(work_dir=project_dir)
-            session2.created_at = time.time()
-            session2.append_history([message.UserMessage(parts=message.text_parts_from_str("Second"))])
-            await session2.wait_for_flush()
-
-            sessions = Session.list_sessions(work_dir=project_dir)
-            assert len(sessions) == 2
-            assert sessions[0].id == session2.id
-            assert sessions[1].id == session1.id
             await close_default_store()
 
         arun(_test())
@@ -1395,48 +1232,6 @@ class TestGetLlmHistoryDanglingToolCalls:
         assert len([p for p in assistant.parts if isinstance(p, message.ToolCallPart)]) == 1
 
 
-class TestSessionMetaBrief:
-    """Tests for Session.SessionMetaBrief"""
-
-    def test_create_meta_brief(self):
-        meta = Session.SessionMetaBrief(
-            id="test123",
-            created_at=1700000000.0,
-            updated_at=1700001000.0,
-            work_dir="/home/user/project",
-            path="/home/user/.klaude/projects/test/sessions/test123.json",
-            title="Session title",
-            user_messages=["Hello world"],
-            messages_count=5,
-            model_name="gpt-4",
-            archived=True,
-        )
-        assert meta.id == "test123"
-        assert meta.created_at == 1700000000.0
-        assert meta.updated_at == 1700001000.0
-        assert meta.work_dir == "/home/user/project"
-        assert meta.path == "/home/user/.klaude/projects/test/sessions/test123.json"
-        assert meta.title == "Session title"
-        assert meta.user_messages == ["Hello world"]
-        assert meta.messages_count == 5
-        assert meta.model_name == "gpt-4"
-        assert meta.archived is True
-
-    def test_default_values(self):
-        meta = Session.SessionMetaBrief(
-            id="test",
-            created_at=0.0,
-            updated_at=0.0,
-            work_dir="",
-            path="",
-        )
-        assert meta.title is None
-        assert meta.user_messages == []
-        assert meta.messages_count == -1
-        assert meta.model_name is None
-        assert meta.archived is False
-
-
 class TestSessionTitle:
     def test_update_title_persists_to_meta(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         project_dir = tmp_path / "test_project"
@@ -1522,102 +1317,6 @@ class TestCliResume:
             assert "cannot be combined" in result.output
         finally:
             _cli_main.asyncio.run = _orig_run  # type: ignore[assignment]
-
-
-class TestFindSessionsByPrefix:
-    """Tests for Session.find_sessions_by_prefix method."""
-
-    def test_find_by_prefix_single_match(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            session = Session.create(id="abcd1234", work_dir=project_dir)
-            session.append_history([message.UserMessage(parts=message.text_parts_from_str("Test"))])
-            await session.wait_for_flush()
-
-            matches = Session.find_sessions_by_prefix("abc", work_dir=project_dir)
-            assert matches == ["abcd1234"]
-            await close_default_store()
-
-        arun(_test())
-
-    def test_find_by_prefix_multiple_matches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            s1 = Session.create(id="abc123", work_dir=project_dir)
-            s1.append_history([message.UserMessage(parts=message.text_parts_from_str("Test 1"))])
-            await s1.wait_for_flush()
-
-            s2 = Session.create(id="abc456", work_dir=project_dir)
-            s2.append_history([message.UserMessage(parts=message.text_parts_from_str("Test 2"))])
-            await s2.wait_for_flush()
-
-            matches = Session.find_sessions_by_prefix("abc", work_dir=project_dir)
-            assert sorted(matches) == ["abc123", "abc456"]
-            await close_default_store()
-
-        arun(_test())
-
-    def test_find_by_prefix_no_match(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            session = Session.create(id="xyz789", work_dir=project_dir)
-            session.append_history([message.UserMessage(parts=message.text_parts_from_str("Test"))])
-            await session.wait_for_flush()
-
-            matches = Session.find_sessions_by_prefix("abc", work_dir=project_dir)
-            assert matches == []
-            await close_default_store()
-
-        arun(_test())
-
-    def test_find_by_prefix_excludes_sub_agents(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            main_session = Session.create(id="abc_main", work_dir=project_dir)
-            main_session.append_history([message.UserMessage(parts=message.text_parts_from_str("Test"))])
-            await main_session.wait_for_flush()
-
-            sub_session = Session.create(id="abc_sub", work_dir=project_dir)
-            sub_session.parent_session_id = "abc_main"
-            sub_session.sub_agent_state = SubAgentState(
-                sub_agent_type="Task", sub_agent_desc="test", sub_agent_prompt="test"
-            )
-            sub_session.append_history([message.AssistantMessage(parts=message.text_parts_from_str("Done"))])
-            await sub_session.wait_for_flush()
-
-            matches = Session.find_sessions_by_prefix("abc", work_dir=project_dir)
-            assert matches == ["abc_main"]
-            await close_default_store()
-
-        arun(_test())
-
-    def test_find_by_prefix_case_insensitive(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        project_dir = tmp_path / "test_project"
-        project_dir.mkdir()
-        monkeypatch.chdir(project_dir)
-
-        async def _test() -> None:
-            session = Session.create(id="AbCd1234", work_dir=project_dir)
-            session.append_history([message.UserMessage(parts=message.text_parts_from_str("Test"))])
-            await session.wait_for_flush()
-
-            matches = Session.find_sessions_by_prefix("ABCD", work_dir=project_dir)
-            assert matches == ["AbCd1234"]
-            await close_default_store()
-
-        arun(_test())
 
 
 class TestShortestUniquePrefix:

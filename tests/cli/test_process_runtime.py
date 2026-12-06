@@ -15,7 +15,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from klaude_code.cli.process_client import request, spawn_process
+from klaude_code.cli.process_client import (
+    get_session_snapshot,
+    list_sessions,
+    manage_tasks,
+    send_message,
+    spawn_process,
+)
 from klaude_code.session import Session
 
 
@@ -133,25 +139,25 @@ def test_headless_process_finishes_owned_shell_and_offline_queries_work(tmp_path
         ready = parent.recv()
         session_id = ready["session_id"]
         assert process.is_alive()
-        status, body = request("GET", "/api/headless/sessions", params={"targets": session_id})
-        assert status == 200
-        assert body["sessions"][0]["id"] == session_id
-        assert "output" not in body["sessions"][0]
-        assert "streaming_output" not in body["sessions"][0]
+        sessions = list_sessions(targets=[session_id])
+        assert sessions[0]["id"] == session_id
+        assert "output" not in sessions[0]
+        assert "streaming_output" not in sessions[0]
         process.join(15)
         assert process.exitcode == 0
 
-        status, body = request("GET", f"/api/headless/sessions/{session_id}/output")
-        assert status == 200
+        body = get_session_snapshot(session_id)
         assert body["output"] == "headless result"
         assert body["status"]["last_turn"]["result"] == "succeeded"
-        assert request("GET", "/api/headless/sessions")[1]["sessions"] == []
-        history = request("GET", "/api/headless/sessions", params={"history": True})[1]["sessions"]
+        assert list_sessions() == []
+        history = list_sessions(include_history=True)
         assert history[0]["id"] == session_id
         assert history[0]["online"] is False
 
-        status, body = request("POST", f"/api/headless/sessions/{session_id}/send", json_body={"text": "offline"})
-        assert status == 400 and "offline" in body["detail"]
+        import pytest
+
+        with pytest.raises(ValueError, match="offline"):
+            send_message(session_id, text="offline")
         session = Session.load(session_id, work_dir=tmp_path)
         assert not session.steering_queue
         tasks = list((isolated_home / ".klaude" / "projects").glob("*/sessions/*/shell_tasks/*.json"))
@@ -176,8 +182,11 @@ def test_sigterm_stops_owned_shell_and_unregisters_process(tmp_path: Path, isola
         session_id = parent.recv()["session_id"]
         body = {"tasks": []}
         for _ in range(100):
-            status, body = request("POST", f"/api/headless/sessions/{session_id}/tasks", json_body={"action": "list"})
-            if status == 200 and body["tasks"]:
+            try:
+                body = manage_tasks(session_id, {"action": "list"})
+            except (OSError, ValueError, TimeoutError):
+                body = {"tasks": []}
+            if body["tasks"]:
                 break
             time.sleep(0.02)
         assert body["tasks"] and body["tasks"][0]["status"] == "running"
@@ -186,7 +195,7 @@ def test_sigterm_stops_owned_shell_and_unregisters_process(tmp_path: Path, isola
         assert process.exitcode == 0
         tasks = list((isolated_home / ".klaude" / "projects").glob("*/sessions/*/shell_tasks/*.json"))
         assert len(tasks) == 1 and json.loads(tasks[0].read_text())["status"] == "stopped"
-        assert request("GET", "/api/headless/sessions")[1]["sessions"] == []
+        assert list_sessions() == []
     finally:
         if process.is_alive():
             process.kill()
@@ -259,17 +268,16 @@ def test_headless_process_waits_for_native_agent_report_and_rejects_second_execu
         session_id = parent.recv()["session_id"]
         body: dict[str, Any] = {"output": ""}
         for _ in range(200):
-            status, body = request("GET", f"/api/headless/sessions/{session_id}/output")
-            if (
-                status == 200
-                and body["output"] == "parent finished"
-                and body["status"]["execution"] == "waiting_agents"
-            ):
+            try:
+                body = get_session_snapshot(session_id)
+            except (OSError, ValueError, TimeoutError):
+                body = {"output": ""}
+            if body.get("output") == "parent finished" and body["status"]["execution"] == "waiting_agents":
                 break
             time.sleep(0.02)
         assert body["output"] == "parent finished" and process.is_alive()
         assert body["status"]["execution"] == "waiting_agents"
-        tasks = request("POST", f"/api/headless/sessions/{session_id}/tasks", json_body={"action": "list"})[1]["tasks"]
+        tasks = manage_tasks(session_id, {"action": "list"})["tasks"]
         assert len(tasks) == 1 and tasks[0]["status"] == "running"
 
         async def attempt_restore() -> None:
@@ -291,7 +299,7 @@ def test_headless_process_waits_for_native_agent_report_and_rejects_second_execu
         parent.send("finish child")
         process.join(15)
         assert process.exitcode == 0
-        body = request("GET", f"/api/headless/sessions/{session_id}/output")[1]
+        body = get_session_snapshot(session_id)
         assert body["output"] == "report acknowledged"
         session = Session.load(session_id, work_dir=tmp_path)
         reports = [
@@ -300,7 +308,7 @@ def test_headless_process_waits_for_native_agent_report_and_rejects_second_execu
             if isinstance(item, message.UserMessage) and item.source == "task_completion"
         ]
         assert len(reports) == 1 and "child report" in message.join_text_parts(reports[0].parts)
-        assert request("GET", "/api/headless/sessions")[1]["sessions"] == []
+        assert list_sessions() == []
     finally:
         if process.is_alive():
             parent.send("finish child")

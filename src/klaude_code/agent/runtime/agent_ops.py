@@ -38,7 +38,6 @@ from klaude_code.agent.runtime.llm import (
     create_llm_client_for_candidates,
     model_resolution_error_detail,
 )
-from klaude_code.agent.runtime.peers import PeerControl
 from klaude_code.agent.runtime.sub_agent import SubAgentLauncher
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.session_title import generate_session_title
@@ -47,7 +46,7 @@ from klaude_code.config import format_model_preference, load_config
 from klaude_code.config.config import Config, ModelConfigCandidate, ModelPreference
 from klaude_code.control.event_bus import detached_context, event_publish_context
 from klaude_code.control.runtime.actor import SessionActor
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
+from klaude_code.control.runtime.registry import SessionRegistry
 from klaude_code.llm.client import LLMClientABC
 from klaude_code.llm.image import freeze_user_input_for_history
 from klaude_code.log import DebugType, log_debug
@@ -55,11 +54,13 @@ from klaude_code.protocol import events, message, op, user_interaction
 from klaude_code.protocol.models import SubAgentState
 from klaude_code.protocol.models.session_status import SessionControl, SessionError
 from klaude_code.protocol.sub_agent import SubAgentResult, get_sub_agent_profile
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 from klaude_code.session.session import Session
 from klaude_code.skill.loader import (
     get_skill_names_by_location,
     get_skill_warnings_by_location,
 )
+from klaude_code.tool.core.context import PeerControlPort
 from klaude_code.tool.shell.task_manager import ShellTaskManager
 from klaude_code.update import get_startup_update_summary
 
@@ -253,20 +254,14 @@ class AgentOperationHandler:
         emit_event: Callable[[events.Event], Awaitable[None]],
         llm_clients: LLMClients,
         model_profile_provider: ModelProfileProvider,
-        on_child_task_state_change: Callable[[str, str, bool], None],
-        ensure_session_actor: Callable[[str], SessionActor],
-        get_session_actor: Callable[[str], SessionActor | None],
-        get_session_actor_for_operation: Callable[[str], SessionActor | None],
-        list_session_actors: Callable[[], list[SessionActor]],
-        register_task: Callable[[str, str, str, asyncio.Task[None]], None],
-        remove_task: Callable[[str, str], None],
+        session_registry: SessionRegistry,
         request_user_interaction: Callable[
             [PendingUserInteractionRequest],
             Awaitable[user_interaction.UserInteractionResponse],
         ],
         shell_task_manager: ShellTaskManager | None = None,
         task_manager: TaskManager | None = None,
-        peer_control: PeerControl | None = None,
+        peer_control: PeerControlPort | None = None,
     ) -> None:
         self._emit_event = emit_event
         self._shell_task_manager = shell_task_manager
@@ -275,13 +270,7 @@ class AgentOperationHandler:
         self._llm_clients_template = llm_clients
         self._model_profile_provider = model_profile_provider
         self._sub_agent_launcher: SubAgentLauncher | None = None
-        self._on_child_task_state_change = on_child_task_state_change
-        self._ensure_session_actor = ensure_session_actor
-        self._get_session_actor = get_session_actor
-        self._get_session_actor_for_operation = get_session_actor_for_operation
-        self._list_session_actors = list_session_actors
-        self._register_runtime_task = register_task
-        self._remove_runtime_task = remove_task
+        self._session_registry = session_registry
         self._request_user_interaction_callback = request_user_interaction
         self._primary_session_id: str | None = None
         self._title_refresh_tasks: dict[str, asyncio.Task[None]] = {}
@@ -289,6 +278,28 @@ class AgentOperationHandler:
         self._prompt_suggestion_tasks: dict[str, asyncio.Task[None]] = {}
         self._auto_away_summary_tasks: dict[str, asyncio.Task[None]] = {}
         self._side_question_tasks: dict[str, _PendingSideQuestion] = {}
+
+    def _ensure_session_actor(self, session_id: str) -> SessionActor:
+        return self._session_registry.ensure_session_actor(session_id)
+
+    def _get_session_actor(self, session_id: str) -> SessionActor | None:
+        return self._session_registry.get_session_actor(session_id)
+
+    def _get_session_actor_for_operation(self, operation_id: str) -> SessionActor | None:
+        return self._session_registry.get_session_actor_for_operation(operation_id)
+
+    def _list_session_actors(self) -> list[SessionActor]:
+        return self._session_registry.list_session_actors()
+
+    def _register_runtime_task(
+        self, session_id: str, operation_id: str, task_id: str, task: asyncio.Task[None]
+    ) -> None:
+        self._session_registry.register_task(
+            session_id=session_id, operation_id=operation_id, task_id=task_id, task=task
+        )
+
+    def _remove_runtime_task(self, session_id: str, task_id: str) -> None:
+        self._session_registry.remove_task(session_id=session_id, task_id=task_id)
 
     def set_sub_agent_launcher(self, launcher: SubAgentLauncher) -> None:
         self._sub_agent_launcher = launcher

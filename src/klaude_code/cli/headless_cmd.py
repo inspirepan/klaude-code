@@ -7,12 +7,18 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
 
 import typer
 
+from klaude_code.app.session_index import SessionTargetError
+from klaude_code.cli import process_client
+
 if TYPE_CHECKING:
     from klaude_code.config import Config
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 WAIT_POLL_INTERVAL_SECONDS = 1.0
 PS_WATCH_INTERVAL_SECONDS = 1.0
@@ -33,34 +39,19 @@ STATE_OPTION = typer.Option(None, "--state", help="Filter by state (repeatable)"
 # -- shared helpers --
 
 
-def _api(
-    method: str,
-    path: str,
-    *,
-    json_body: dict[str, Any] | None = None,
-    params: dict[str, Any] | None = None,
-    timeout: float = 30.0,
-) -> Any:
-    from klaude_code.cli.process_client import request
-
-    status, body = request(method, path, json_body=json_body, params=params, timeout=timeout)
-    if status >= 400:
-        detail = body.get("detail") if isinstance(body, dict) else body
-        if isinstance(detail, dict):
-            message = detail.get("message", detail)
-            typer.echo(f"error: {message}", err=True)
-            candidates = detail.get("candidates")
-            if isinstance(candidates, list) and candidates:
-                typer.echo("candidates:", err=True)
-                for candidate in candidates:
-                    typer.echo(f"  {candidate}", err=True)
-            agent_types = detail.get("agent_types")
-            if isinstance(agent_types, list) and agent_types:
-                typer.echo(f"agent types: {', '.join(agent_types)}", err=True)
-        else:
-            typer.echo(f"error: {detail}", err=True)
-        raise typer.Exit(EXIT_USAGE)
-    return body
+def _call_client(fn: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    try:
+        return fn(*args, **kwargs)
+    except SessionTargetError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        if exc.candidates:
+            typer.echo("candidates:", err=True)
+            for candidate in exc.candidates:
+                typer.echo(f"  {candidate}", err=True)
+        raise typer.Exit(EXIT_USAGE) from None
+    except (OSError, ValueError, TimeoutError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(EXIT_USAGE) from None
 
 
 def _split_targets(values: list[str]) -> list[str]:
@@ -151,24 +142,18 @@ def _fetch_rows(
     include_history: bool = True,
     include_model_source: bool = False,
 ) -> list[dict[str, Any]]:
-    params: dict[str, Any] = {"limit": limit, "history": include_history}
-    if targets:
-        params["targets"] = ",".join(targets)
-    if group:
-        params["group"] = group
-    if dir_:
-        params["dir"] = dir_
-    if states:
-        params["state"] = states
-    if include_archived:
-        params["include_archived"] = True
-    if include_children:
-        params["include_children"] = True
-    if include_model_source:
-        params["include_model_source"] = True
-    body = _api("GET", "/api/headless/sessions", params=params)
-    sessions = body.get("sessions", [])
-    return sessions if isinstance(sessions, list) else []
+    return _call_client(
+        process_client.list_sessions,
+        targets=targets,
+        group=group,
+        dir_=dir_,
+        states=states,
+        limit=limit,
+        include_archived=include_archived,
+        include_children=include_children,
+        include_history=include_history,
+        include_model_source=include_model_source,
+    )
 
 
 def _order_rows_as_tree(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -214,12 +199,7 @@ def _fetch_output(
     turns: int | None = None,
     transcript: bool = False,
 ) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    if turns is not None:
-        params["turns"] = turns
-    if transcript:
-        params["transcript"] = True
-    return _api("GET", f"/api/headless/sessions/{target}/output", params=params)
+    return _call_client(process_client.get_session_snapshot, target, turns=turns, transcript=transcript)
 
 
 _PS_COLUMNS = ("SESSION", "STATUS", "MODEL", "RECENT", "DIR")
@@ -266,7 +246,7 @@ def _format_session_model(row: dict[str, Any], config: Config | None) -> str:
     if config is None:
         return model
 
-    from klaude_code.config.model_display import format_model_id_for_display
+    from klaude_code.config import format_model_id_for_display
 
     source = row.get("_model_source")
     if source == "selector":
@@ -382,7 +362,7 @@ def _run_ps_watch(fetch: Callable[[], list[dict[str, Any]]]) -> None:
     from rich.console import Console
     from rich.live import Live
 
-    from klaude_code.config.model_display import load_model_display_config
+    from klaude_code.config import load_model_display_config
 
     config = load_model_display_config()
     console = Console()
@@ -543,10 +523,9 @@ def run_command(
         return
 
     work_dir = str(Path(dir_).expanduser().resolve()) if dir_ else str(Path.cwd())
-    body = _api(
-        "POST",
-        "/api/headless/run",
-        json_body={
+    body = _call_client(
+        process_client.spawn_process,
+        {
             "prompt": prompt_text,
             "work_dir": work_dir,
             "model": model,
@@ -651,7 +630,7 @@ def ps_command(
         typer.echo("no sessions")
         return
 
-    from klaude_code.config.model_display import load_model_display_config
+    from klaude_code.config import load_model_display_config
 
     config = load_model_display_config()
     # Pipes share the human layout without terminal control sequences.
@@ -697,13 +676,12 @@ def brief_command(
     In-progress assistant text is included and marked as streaming.
     Metadata and pending requests are never cut to meet the budget.
     """
-    params = None if json_ else {"include_model_source": True}
-    body = _api("GET", f"/api/headless/sessions/{target}/brief", params=params)
+    body = _call_client(process_client.get_session_snapshot, target, include_model_source=not json_)
     if json_:
         _print_json(body)
         return
 
-    from klaude_code.config.model_display import load_model_display_config
+    from klaude_code.config import load_model_display_config
 
     lines: list[str] = []
     name = body.get("name")
@@ -940,19 +918,18 @@ def _send_message(
     wait: bool,
     timeout: float | None,
     json_: bool,
-    steer: bool = False,
     sender: str | None = None,
     message_id: str | None = None,
     reply_to: str | None = None,
 ) -> None:
-    json_body: dict[str, Any] = {"text": text, "steer": steer}
-    if message_id is not None:
-        json_body["message_id"] = message_id
-    if reply_to is not None:
-        json_body["reply_to"] = reply_to
-    if sender:
-        json_body["sender"] = sender
-    body = _api("POST", f"/api/headless/sessions/{target}/send", json_body=json_body)
+    body = _call_client(
+        process_client.send_message,
+        target,
+        text=text,
+        sender=sender,
+        message_id=message_id,
+        reply_to=reply_to,
+    )
     session_id = str(body.get("session_id", ""))
     mode = str(body.get("mode", ""))
 
@@ -1006,6 +983,7 @@ def send_command(
     not confer operator identity or resume paused work.
     --wait reads settled session output, not a correlated message reply.
     """
+    del steer
     message = " ".join(text).strip()
     if not message:
         typer.echo("error: message text is empty", err=True)
@@ -1016,7 +994,6 @@ def send_command(
         wait=wait,
         timeout=timeout,
         json_=json_,
-        steer=steer,
         sender=sender,
         message_id=message_id,
         reply_to=reply_to,
@@ -1037,22 +1014,24 @@ def respond_command(
 
     Run `klaude brief TARGET` first to see the request and its options.
     """
-    actions: list[tuple[str, dict[str, Any]]] = []
+    actions: list[tuple[Literal["deny", "option", "text"], int | None, str | None]] = []
     if deny:
-        actions.append(("deny", {}))
+        actions.append(("deny", None, None))
     if option is not None:
-        actions.append(("option", {"option": option}))
+        actions.append(("option", option, None))
     if text is not None:
-        actions.append(("text", {"text": text}))
+        actions.append(("text", None, text))
     if len(actions) != 1:
         typer.echo("error: pass exactly one of --deny / --option N / --text TEXT", err=True)
         raise typer.Exit(EXIT_USAGE)
 
-    action, extra = actions[0]
-    body = _api(
-        "POST",
-        f"/api/headless/sessions/{target}/respond",
-        json_body={"action": action, **extra},
+    action, chosen_option, chosen_text = actions[0]
+    body = _call_client(
+        process_client.respond_interaction,
+        target,
+        action=action,
+        option=chosen_option,
+        text=chosen_text,
     )
     if json_:
         _print_json(body)
@@ -1096,7 +1075,7 @@ def interrupt_command(
         return
 
     for target in ids:
-        body = _api("POST", f"/api/headless/sessions/{target}/interrupt")
+        body = _call_client(process_client.interrupt_session, target)
         typer.echo(f"interrupted {_short_id(str(body.get('session_id', target)))} (was {body.get('was')})")
 
 
@@ -1106,7 +1085,8 @@ def stop_command(
     json_: bool = typer.Option(False, "--json", help="Machine-readable"),
 ) -> None:
     """Stop TARGET's child agents, not its root, independent Bash tasks, or peers."""
-    body = _api("POST", f"/api/headless/sessions/{target}/stop")
+    del children
+    body = _call_client(process_client.stop_children, target)
     if json_:
         _print_json(body)
     else:
@@ -1118,7 +1098,7 @@ def unpause_command(
     json_: bool = typer.Option(False, "--json", help="Machine-readable"),
 ) -> None:
     """Explicitly clear a pause/error and allow pending work to continue."""
-    body = _api("POST", f"/api/headless/sessions/{target}/control", json_body={"action": "resume"})
+    body = _call_client(process_client.control_session, target, action="resume")
     if json_:
         _print_json(body)
     else:
@@ -1130,7 +1110,7 @@ def dismiss_command(
     json_: bool = typer.Option(False, "--json", help="Machine-readable"),
 ) -> None:
     """Acknowledge a current error without resuming paused work."""
-    body = _api("POST", f"/api/headless/sessions/{target}/control", json_body={"action": "dismiss"})
+    body = _call_client(process_client.control_session, target, action="dismiss")
     if json_:
         _print_json(body)
     else:
@@ -1165,12 +1145,7 @@ def _task_request(
                 "wait_ms": wait_ms,
             }
         )
-        body = _api(
-            "POST",
-            f"/api/headless/sessions/{target}/tasks",
-            json_body=request.model_dump(),
-            timeout=max(30.0, wait_ms / 1000 + 15),
-        )
+        body = _call_client(process_client.manage_tasks, target, request.model_dump())
         response = TaskResponse.model_validate(body)
         active = any(task.status in ACTIVE_TASK_STATUSES for task in response.tasks)
         timed_out = action == "wait" and active and deadline is not None and time.monotonic() >= deadline

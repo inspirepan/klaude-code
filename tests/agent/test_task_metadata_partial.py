@@ -13,9 +13,9 @@ from klaude_code.agent.agent_profile import AgentProfile
 from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExecutor
 from klaude_code.protocol import events, llm_param, message
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import close_default_store
+from klaude_code.session.store import close_default_store
+from klaude_code.tool.core.abc import get_tool_schemas
 from klaude_code.tool.core.context import build_todo_context
-from klaude_code.tool.core.registry import get_tool_schemas
 
 
 def arun[T](coro: Coroutine[Any, Any, T]) -> T:

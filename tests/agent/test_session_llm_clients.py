@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -108,18 +109,20 @@ def _handler(
     async def _request_user_interaction(_request: Any) -> user_interaction.UserInteractionResponse:
         raise AssertionError("no interaction expected")
 
+    stub_registry = SimpleNamespace(
+        ensure_session_actor=lambda _sid: actor,
+        get_session_actor=lambda sid: parents.get(sid),
+        get_session_actor_for_operation=lambda _op: None,
+        list_session_actors=lambda: [],
+        register_task=lambda **_kwargs: None,
+        remove_task=lambda **_kwargs: None,
+    )
     handler = AgentOperationHandler(
         emit_event=_emit,
         llm_clients=LLMClients(main=_StubClient("startup-model-id"), main_model_alias=template_alias),
         # The provider is only reached by the agent-initializing entry points.
         model_profile_provider=profile_provider,
-        on_child_task_state_change=lambda *_args: None,
-        ensure_session_actor=lambda _sid: actor,  # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
-        get_session_actor=lambda sid: parents.get(sid),  # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
-        get_session_actor_for_operation=lambda _op: None,
-        list_session_actors=lambda: [],
-        register_task=lambda *_args: None,
-        remove_task=lambda *_args: None,
+        session_registry=cast(Any, stub_registry),
         request_user_interaction=_request_user_interaction,
     )
     return handler, actor

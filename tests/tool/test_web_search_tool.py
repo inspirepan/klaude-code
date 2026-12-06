@@ -13,11 +13,11 @@ from klaude_code.protocol import message
 from klaude_code.protocol.models import WebSearchUIExtra
 from klaude_code.tool import WebSearchTool
 from klaude_code.tool.core.context import TodoContext, ToolContext
-from klaude_code.tool.web.external_content import (
+from klaude_code.tool.web._common import (
     _BOUNDARY_END,  # pyright: ignore[reportPrivateUsage]
     _BOUNDARY_START,  # pyright: ignore[reportPrivateUsage]
 )
-from klaude_code.tool.web.web_cache import _cache as web_cache  # pyright: ignore[reportPrivateUsage]
+from klaude_code.tool.web._common import _cache as web_cache  # pyright: ignore[reportPrivateUsage]
 from klaude_code.tool.web.web_search_tool import SearchOutcome, SearchProviderError, SearchResult
 
 

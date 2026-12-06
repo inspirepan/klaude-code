@@ -290,6 +290,6 @@ class TestFetchJson:
             _fetch_json(req, 1)
 
     def test_redirects_are_not_followed(self) -> None:
-        handler = web_search_tool._NoRedirectHandler()  # pyright: ignore[reportPrivateUsage]
+        handler = web_search_tool.NoRedirectHandler()  # pyright: ignore[reportPrivateUsage]
         req = web_search_tool.urllib.request.Request("https://example.com")
         assert handler.redirect_request(req, None, 302, "Found", Message(), "https://evil.com") is None

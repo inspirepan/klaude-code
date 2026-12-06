@@ -6,7 +6,6 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-from klaude_code.config.formatters import format_number
 from klaude_code.const import (
     MIN_HIDDEN_LINES_FOR_INDICATOR,
     TAB_EXPAND_WIDTH,
@@ -64,6 +63,22 @@ def format_elapsed_compact(seconds: float) -> str:
 
     hours, minute = divmod(minutes, 60)
     return f"{hours}h{minute:02d}m{sec:02d}s"
+
+
+def format_number(tokens: int) -> str:
+    if tokens < 1000:
+        return f"{tokens}"
+    if tokens < 1000000:
+        k = tokens / 1000
+        if k == int(k):
+            return f"{int(k)}k"
+        return f"{k:.1f}k"
+
+    m = tokens // 1000000
+    remaining = (tokens % 1000000) // 1000
+    if remaining == 0:
+        return f"{m}M"
+    return f"{m}M{remaining}k"
 
 
 def format_compact_token_values(

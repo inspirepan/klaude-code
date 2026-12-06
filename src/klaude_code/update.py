@@ -558,7 +558,7 @@ def _git_upgrade_marker(source_path: str) -> Path:
     return Path.home() / ".klaude" / "updates" / f"{key}.json"
 
 
-def _upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
+def upgrade_git_install(install_kind: str, source_path: str) -> UpgradeResult:
     """Update a local checkout and its uv tool under a per-checkout process lock."""
 
     repo = str(Path(source_path).expanduser().resolve())

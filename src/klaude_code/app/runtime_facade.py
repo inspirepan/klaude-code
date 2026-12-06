@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -13,10 +12,10 @@ from klaude_code.agent.runtime.llm import LLMClients
 from klaude_code.app.session_lease import SessionLease
 from klaude_code.control.event_bus import EventBus, event_publish_context
 from klaude_code.control.runtime.registry import OperationLifecycleHooks, SessionRegistry
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.log import DebugType, log_debug
-from klaude_code.protocol import events, op, user_interaction
+from klaude_code.protocol import events, op
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 from klaude_code.tool.shell.task_manager import ShellTaskManager
 
 
@@ -93,7 +92,6 @@ class RuntimeFacade:
         event_bus: EventBus,
         llm_clients: LLMClients,
         model_profile_provider: ModelProfileProvider | None = None,
-        on_model_change: Callable[[str], None] | None = None,
     ):
         self._stopped = False
         self._session_leases: dict[str, SessionLease] = {}
@@ -111,37 +109,18 @@ class RuntimeFacade:
         self._operation_dispatcher = OperationDispatcher(
             event_bus,
             llm_clients,
+            self.session_registry,
             OperationDispatcherPorts(
-                ensure_session_actor=self.session_registry.ensure_session_actor,
-                get_session_actor=self.session_registry.get_session_actor,
-                get_session_actor_for_operation=self.session_registry.get_session_actor_for_operation,
-                list_session_actors=self.session_registry.list_session_actors,
-                register_task=lambda session_id, operation_id, task_id, task: self.session_registry.register_task(
-                    session_id=session_id,
-                    operation_id=operation_id,
-                    task_id=task_id,
-                    task=task,
-                ),
-                remove_task=lambda session_id, task_id: self.session_registry.remove_task(
-                    session_id=session_id,
-                    task_id=task_id,
-                ),
                 close_session=self.close_session,
-                request_user_interaction=self._request_user_interaction,
-                respond_user_interaction=self._respond_user_interaction,
-                cancel_pending_interactions=self._cancel_pending_user_interactions,
-                on_child_task_state_change=self._on_child_task_state_change,
                 submit_operation=self.submit,
                 wait_for_operation=self.wait_for,
             ),
             model_profile_provider,
-            on_model_change,
             shell_task_manager=self.shell_task_manager,
         )
         self._operation_awaiter = OperationCompletionAwaiter(event_bus)
         self.task_manager = self._operation_dispatcher.task_manager
         self.peer_control = self._operation_dispatcher.peer_control
-        self._stopped = False
 
     async def _reject_operation(self, operation: op.Operation, active_task_id: str | None) -> None:
         session_id = getattr(operation, "session_id", None)
@@ -158,38 +137,6 @@ class RuntimeFacade:
             ),
             operation_id=operation.id,
         )
-
-    def _on_operation_applied(self, operation: op.Operation) -> None:
-        self.session_registry.apply_operation_effect(operation)
-
-    def _respond_user_interaction(
-        self,
-        request_id: str,
-        session_id: str,
-        response: user_interaction.UserInteractionResponse,
-    ) -> None:
-        self.session_registry.respond_user_interaction(
-            request_id=request_id,
-            session_id=session_id,
-            response=response,
-        )
-
-    async def _request_user_interaction(
-        self,
-        request: PendingUserInteractionRequest,
-    ) -> user_interaction.UserInteractionResponse:
-        runtime = self.session_registry.ensure_session_actor(request.session_id)
-        future = runtime.open_pending_interaction(request)
-        return await future
-
-    def _cancel_pending_user_interactions(
-        self,
-        session_id: str | None,
-    ) -> list[PendingUserInteractionRequest]:
-        return self.session_registry.cancel_pending_interactions_with_requests(session_id=session_id)
-
-    def _on_child_task_state_change(self, session_id: str, task_id: str, is_active: bool) -> None:
-        self.session_registry.mark_child_task_state(session_id=session_id, task_id=task_id, is_active=is_active)
 
     async def _emit_operation_accepted(self, operation: op.Operation) -> None:
         session_id = getattr(operation, "session_id", None)
@@ -228,8 +175,6 @@ class RuntimeFacade:
             ),
             operation_id=operation.id,
         )
-        if isinstance(operation, op.InitAgentOperation):
-            return
 
     async def submit(self, operation: op.Operation) -> str:
         if self._stopped:
@@ -280,19 +225,12 @@ class RuntimeFacade:
     def current_session_id(self) -> str | None:
         return self._operation_dispatcher.current_session_id()
 
-    @property
-    def current_agent(self) -> Agent | None:
-        return self._operation_dispatcher.current_agent
-
     def has_running_tasks(self) -> bool:
         return (
             self.shell_task_manager.has_running_tasks()
             or self._operation_dispatcher.has_running_side_questions()
             or any(not active.task.done() for active in self._operation_dispatcher.list_active_tasks())
         )
-
-    def cancel_auto_away_summary(self, session_id: str) -> None:
-        self._operation_dispatcher.cancel_auto_away_summary(session_id)
 
     async def close_session(self, session_id: str, force: bool = False) -> bool:
         # Side-question answers live outside the actor's task handles, so closing
@@ -416,7 +354,7 @@ class RuntimeFacade:
 
             with event_publish_context(operation_id=operation.id):
                 await operation.execute(handler=self._operation_dispatcher)
-            self._on_operation_applied(operation)
+            self.session_registry.apply_operation_effect(operation)
         except Exception as e:
             log_debug(
                 f"Failed to handle operation {operation.id}: {e!s}",

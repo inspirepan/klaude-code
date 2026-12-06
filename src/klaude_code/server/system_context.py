@@ -27,7 +27,7 @@ from klaude_code.agent.agent_profile import VANILLA_SYSTEM_PROMPT, VANILLA_TOOLS
 from klaude_code.agent.system_prompt import load_system_prompt
 from klaude_code.protocol import llm_param
 from klaude_code.session.meta import meta_is_unattended
-from klaude_code.tool.core.registry import get_tool_schemas
+from klaude_code.tool.core.abc import get_tool_schemas
 
 CACHE_TTL_SECONDS: Final = 30.0
 

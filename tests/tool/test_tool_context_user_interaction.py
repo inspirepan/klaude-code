@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from klaude_code.protocol import user_interaction
@@ -18,7 +19,7 @@ def test_tool_context_can_attach_user_interaction_callback() -> None:
     ) -> user_interaction.UserInteractionResponse:
         raise RuntimeError("not called")
 
-    replaced = context.with_request_user_interaction(_callback)
+    replaced = replace(context, request_user_interaction=_callback)
 
     assert context.request_user_interaction is None
     assert replaced.request_user_interaction is _callback

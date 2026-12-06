@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from klaude_code.const import ProjectPaths
+from klaude_code.const import ProjectPaths, project_key_from_path
 from klaude_code.log import log_debug
 from klaude_code.protocol import llm_param, message
 from klaude_code.protocol.models import (
@@ -420,24 +420,12 @@ class JsonlSessionStore:
                 return False
             return True
 
-    def load_history(self, session_id: str) -> list[message.HistoryEvent]:
-        """Return the decoded history, using an mtime/size-keyed cache.
-
-        The cache stores the decoded lines for an unchanged events file so
-        repeated loads avoid re-reading and re-deserializing the jsonl. Items
-        are deep-copied on the way out so callers may mutate their own copies
-        without affecting the cache or other callers (matching the previous
-        per-call decode semantics).
-        """
-        return [item.model_copy(deep=True) for _, item in self._cached_rows(session_id) if item is not None]
-
     def load_history_lines(self, session_id: str) -> list[tuple[int, message.HistoryEvent | None]]:
         """Return every physical jsonl line with its zero-based line index.
 
         Undecodable lines (bad UTF-8, bad JSON, unknown ``type``) yield ``None`` but keep
         their index, so line coordinates stay stable — the ledger and
         ``Session._history_lines`` both count file lines, not decoded items.
-        Shares the decode cache with ``load_history``.
         """
         return [
             (line_index, item.model_copy(deep=True) if item is not None else None)
@@ -704,3 +692,23 @@ def build_meta_snapshot(
         "vanilla": vanilla or None,
     }
     return {k: v for k, v in snapshot.items() if v is not None}
+
+
+_DEFAULT_STORES: dict[str, JsonlSessionStore] = {}
+
+
+def get_store_for_path(work_dir: Path) -> JsonlSessionStore:
+    """Return a session store for the given work directory."""
+    project_key = project_key_from_path(work_dir)
+    store = _DEFAULT_STORES.get(project_key)
+    if store is None:
+        store = JsonlSessionStore(project_key=project_key)
+        _DEFAULT_STORES[project_key] = store
+    return store
+
+
+async def close_default_store() -> None:
+    stores = list(_DEFAULT_STORES.values())
+    _DEFAULT_STORES.clear()
+    for store in stores:
+        await store.aclose()

@@ -25,8 +25,7 @@ from klaude_code.app.session_index import SessionIndex, resolve_session_work_dir
 from klaude_code.const import get_system_temp
 from klaude_code.server import system_context
 from klaude_code.session import Session, search
-from klaude_code.session.store import JsonlSessionStore
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import JsonlSessionStore, get_store_for_path
 from klaude_code.workspace import resolve_workspace_path
 
 

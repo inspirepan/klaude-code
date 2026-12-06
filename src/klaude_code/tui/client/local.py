@@ -13,27 +13,24 @@ from uuid import uuid4
 
 from klaude_code.agent.runtime.llm import client_display_info
 from klaude_code.app.peer_endpoint import PeerEndpoint, locate_session
-from klaude_code.app.ports import DisplayABC
 from klaude_code.app.runtime import AppComponents, AppInitConfig, cleanup_app_components, initialize_app_components
 from klaude_code.app.scheduler import HeadlessRuntime
-from klaude_code.app.session_index import load_session_summary_from_meta
 from klaude_code.app.session_lease import SessionInUseError
 from klaude_code.app.session_state import live_descendant_session_ids
-from klaude_code.config import config_revision, load_config
-from klaude_code.config.model_catalog import build_model_catalog_entry
+from klaude_code.config import build_model_catalog_entry, config_revision, load_config
 from klaude_code.log import log_debug
 from klaude_code.protocol import events, message, op
 from klaude_code.protocol.background_task import TaskRequest, TaskResponse
 from klaude_code.protocol.model_catalog import ModelCatalog
 from klaude_code.protocol.peer import PeerMessage, PeerReceipt
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import get_store_for_path
 from klaude_code.tui.client.base import SessionInfoSnapshot
 from klaude_code.tui.diagnostics import diagnostic_phase, log_event_stage
 from klaude_code.tui.workspace import active_work_dir
 
 
-class LocalRuntimeClient(DisplayABC):
+class LocalRuntimeClient:
     def __init__(
         self,
         session_id: str | None,
@@ -80,11 +77,12 @@ class LocalRuntimeClient(DisplayABC):
         return self._components
 
     async def start(self) -> None:
-        # initialize_app_components also starts this display bridge.
         if self._components is not None:
             return
         with diagnostic_phase("local.initialize_components", self.session_id):
-            self._components = await initialize_app_components(init_config=self._init_config, display=self)
+            self._components = await initialize_app_components(
+                init_config=self._init_config, on_envelope=self.consume_envelope
+            )
         try:
             with diagnostic_phase("local.start_scheduler", self.session_id):
                 self._scheduler = HeadlessRuntime(self.components.runtime)
@@ -131,12 +129,8 @@ class LocalRuntimeClient(DisplayABC):
                 self.session_id,
                 updates,
             )
-        summary = load_session_summary_from_meta(
-            get_store_for_path(self._work_dir).load_meta(self.session_id) or {},
-            fallback_session_id=self.session_id,
-        )
-        if summary is not None and self._scheduler is not None:
-            self._scheduler.restore([summary], schedule=False)
+        if self._scheduler is not None:
+            self._scheduler.restore_session(self.session_id, self._work_dir)
         await self.components.runtime.submit_and_wait(
             op.InitAgentOperation(session_id=self.session_id, work_dir=self._work_dir)
         )
@@ -146,10 +140,6 @@ class LocalRuntimeClient(DisplayABC):
         await self.components.wait_for_display_idle()
         self._refresh_info()
         self._replay_complete.set()
-
-    async def stop(self) -> None:
-        # The application owns the bridge; the runner owns the terminal display.
-        pass
 
     async def close(self) -> None:
         for closed in self._interaction_closed.values():
@@ -324,10 +314,20 @@ class LocalRuntimeClient(DisplayABC):
 
     async def submit(self, operation: op.Operation) -> str:
         self._my_operations.add(operation.id)
-        if isinstance(operation, op.RunAgentOperation) and self._scheduler is not None:
-            self._scheduler.mark_session_active(operation.session_id)
-            self._scheduler.mark_turn_starting(operation.session_id, operation.id)
-        return await self.components.runtime.submit(operation)
+        starting_session_id = (
+            operation.session_id
+            if isinstance(operation, op.RunAgentOperation) and self._scheduler is not None
+            else None
+        )
+        if starting_session_id is not None and self._scheduler is not None:
+            self._scheduler.mark_session_active(starting_session_id)
+            self._scheduler.mark_turn_starting(starting_session_id, operation.id)
+        try:
+            return await self.components.runtime.submit(operation)
+        except BaseException:
+            if starting_session_id is not None and self._scheduler is not None:
+                self._scheduler.clear_turn_starting(starting_session_id, operation.id)
+            raise
 
     async def wait_for(self, operation_id: str) -> None:
         await self.components.runtime.wait_for(operation_id)
@@ -350,9 +350,6 @@ class LocalRuntimeClient(DisplayABC):
             # The completion waiter can resume before the display subscriber updates the snapshot.
             self._refresh_info()
 
-    async def emit_user_message(self, event: events.UserMessageEvent) -> None:
-        await self.components.event_bus.publish(event)
-
     async def emit_local_event(self, event: events.Event) -> None:
         await self.components.event_bus.publish(event)
 
@@ -361,20 +358,7 @@ class LocalRuntimeClient(DisplayABC):
         agent = actor.get_agent() if actor is not None else None
         if agent is None:
             return ()
-        texts = tuple(item.text for item in agent.pop_all_steering())
-        texts += tuple(item.text for item in agent.pop_all_follow_up())
-        await agent.session.wait_for_flush()
-        await self.components.event_bus.publish(
-            events.SteeringQueueUpdatedEvent(
-                session_id=self.session_id, texts=[item.text for item in agent.steering_snapshot()]
-            )
-        )
-        await self.components.event_bus.publish(
-            events.FollowUpQueueChangedEvent(
-                session_id=self.session_id, texts=[item.text for item in agent.follow_up_snapshot()]
-            )
-        )
-        return texts
+        return await agent.clear_queued_inputs(self.components.event_bus.publish)
 
     async def get_model_catalog(self) -> ModelCatalog:
         config = load_config()
@@ -461,3 +445,23 @@ class LocalRuntimeClient(DisplayABC):
 
     def interaction_closed_event(self, request: events.UserInteractionRequestEvent) -> Event:
         return self._interaction_closed[(request.session_id, request.request_id)]
+
+    async def start_headless_turn(self, prompt: message.UserInputPayload) -> None:
+        if self._scheduler is None:
+            raise RuntimeError("Local runtime is not started")
+        await self._scheduler.spawn(session_id=self.session_id, prompt=prompt, work_dir=self._work_dir)
+
+    async def wait_until_headless_settled(self) -> None:
+        if self._scheduler is None or self._endpoint is None:
+            raise RuntimeError("Local runtime is not started")
+        while True:
+            await asyncio.sleep(0.05)
+            if self.has_running_tasks() or self._scheduler.has_scheduled_work():
+                continue
+            # Close admission without yielding, then recheck already accepted input.
+            self._endpoint.accepting_input = False
+            if self.has_running_tasks() or self._scheduler.has_scheduled_work():
+                self._endpoint.accepting_input = True
+                continue
+            await self.command_agent().session.wait_for_flush()
+            return

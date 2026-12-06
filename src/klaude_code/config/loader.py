@@ -559,3 +559,12 @@ def print_no_available_models_hint() -> None:
             log(f"  {key_info.env_var:<{max_len}}  {key_info.description}")
     log("")
     log(f"Or add custom providers in: {_schema.config_path}")
+
+
+def load_model_display_config() -> _schema.Config | None:
+    """Best-effort config load for human-readable model labels."""
+    try:
+        return load_config()
+    except (ValueError, OSError, AttributeError):
+        # Malformed model entries can fail in pre-validation hooks.
+        return None

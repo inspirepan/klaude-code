@@ -93,12 +93,11 @@ def test_ps_filters_tree_and_json_preserve_authoritative_status(monkeypatch: pyt
     grandchild = {**_row(), "id": "grandchild-session", "parent_session_id": child["id"]}
     calls: list[dict[str, Any]] = []
 
-    def api(method: str, path: str, *, params: dict[str, Any]) -> dict[str, Any]:
-        assert (method, path) == ("GET", "/api/headless/sessions")
-        calls.append(params)
-        return {"sessions": [grandchild, child, root]}
+    def list_sessions(**kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(kwargs)
+        return [grandchild, child, root]
 
-    monkeypatch.setattr(headless_cmd, "_api", api)
+    monkeypatch.setattr(headless_cmd.process_client, "list_sessions", list_sessions)
     result = CliRunner().invoke(
         app,
         [
@@ -122,14 +121,15 @@ def test_ps_filters_tree_and_json_preserve_authoritative_status(monkeypatch: pyt
     assert json.loads(result.output) == {"sessions": [root, child, grandchild]}
     assert calls == [
         {
-            "limit": 0,
-            "history": True,
-            "targets": "one,two",
+            "targets": ["one", "two"],
             "group": "batch",
-            "dir": "/w",
-            "state": ["needs_you", "working"],
+            "dir_": "/w",
+            "states": ["needs_you", "working"],
+            "limit": 0,
             "include_archived": True,
             "include_children": True,
+            "include_history": True,
+            "include_model_source": False,
         }
     ]
     cells = headless_cmd._ps_table_rows([root, child, grandchild])  # pyright: ignore[reportPrivateUsage]

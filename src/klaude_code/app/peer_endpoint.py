@@ -10,24 +10,73 @@ import os
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel
 
-from klaude_code.app.interaction_reply import HeadlessRespondRequest, _build_interaction_response
-from klaude_code.app.process_queries import session_snapshot
-from klaude_code.app.session_state import live_descendant_session_ids
-from klaude_code.app.session_view import serialize_pending_request
-from klaude_code.protocol import events, op
+from klaude_code.app.process_queries import serialize_pending_request, session_snapshot
+from klaude_code.app.session_state import pending_requests_in_tree
+from klaude_code.protocol import events, op, user_interaction
 from klaude_code.protocol.background_task import TaskRequest
 from klaude_code.protocol.peer import PeerInfo, PeerMessage, PeerReceipt
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 
 if TYPE_CHECKING:
     from klaude_code.app.runtime_facade import RuntimeFacade
     from klaude_code.app.scheduler import HeadlessRuntime
 
 _FRAME_LIMIT = 64 * 1024 * 1024
+
+
+class HeadlessRespondRequest(BaseModel):
+    action: Literal["deny", "option", "text"]
+    option: int | None = None
+    text: str | None = None
+
+
+def _build_interaction_response(
+    request: PendingUserInteractionRequest, payload: HeadlessRespondRequest
+) -> user_interaction.UserInteractionResponse:
+    interaction = request.payload
+    if payload.action == "deny":
+        return user_interaction.UserInteractionResponse(status="cancelled", payload=None)
+    if payload.action == "option":
+        if payload.option is None or payload.option < 1:
+            raise ValueError("--option requires a 1-based option number")
+        if isinstance(interaction, user_interaction.AskUserQuestionRequestPayload):
+            if not interaction.questions:
+                raise ValueError("pending request has no questions")
+            question = interaction.questions[0]
+            if payload.option > len(question.options):
+                raise ValueError(f"option out of range (1-{len(question.options)})")
+            answer = user_interaction.AskUserQuestionAnswer(
+                question_id=question.id, selected_option_ids=[question.options[payload.option - 1].id]
+            )
+            return user_interaction.UserInteractionResponse(
+                status="submitted", payload=user_interaction.AskUserQuestionResponsePayload(answers=[answer])
+            )
+        if payload.option > len(interaction.options):
+            raise ValueError(f"option out of range (1-{len(interaction.options)})")
+        return user_interaction.UserInteractionResponse(
+            status="submitted",
+            payload=user_interaction.OperationSelectResponsePayload(
+                selected_option_id=interaction.options[payload.option - 1].id
+            ),
+        )
+    if not payload.text or not payload.text.strip():
+        raise ValueError("--text requires a non-empty answer")
+    if isinstance(interaction, user_interaction.AskUserQuestionRequestPayload):
+        if not interaction.questions:
+            raise ValueError("pending request has no questions")
+        question = interaction.questions[0]
+        answer = user_interaction.AskUserQuestionAnswer(
+            question_id=question.id, selected_option_ids=["__other__"], other_text=payload.text.strip()
+        )
+        return user_interaction.UserInteractionResponse(
+            status="submitted", payload=user_interaction.AskUserQuestionResponsePayload(answers=[answer])
+        )
+    raise ValueError("pending request is a choice; pick it with --option N")
 
 
 class EndpointRecord(BaseModel):
@@ -221,14 +270,8 @@ class PeerEndpoint:
         )
         return receipt.model_dump(mode="json")
 
-    def _pending_requests(self, session_id: str):
-        ids = {session_id, *live_descendant_session_ids(self.runtime.session_registry, session_id)}
-        return [
-            pending
-            for actor in self.runtime.session_registry.list_session_actors()
-            if actor.session_id in ids
-            for pending in actor.pending_requests_snapshot()
-        ]
+    def _pending_requests(self, session_id: str) -> list[PendingUserInteractionRequest]:
+        return pending_requests_in_tree(self.runtime.session_registry, session_id)
 
     async def _control(self, request: dict[str, Any]) -> Any:
         session_id = str(request.get("session_id", ""))

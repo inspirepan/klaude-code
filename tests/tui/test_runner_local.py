@@ -142,11 +142,10 @@ class FakeRuntimeClient:
         await self.submit(operation)
         await self.wait_for(operation.id)
 
-    async def emit_user_message(self, event: events.UserMessageEvent) -> None:
-        self.emitted_user_messages.append(event)
-
     async def emit_local_event(self, event: events.Event) -> None:
         self.local_events.append(event)
+        if isinstance(event, events.UserMessageEvent):
+            self.emitted_user_messages.append(event)
 
     async def dequeue_pending_messages(self) -> tuple[str, ...]:
         self.dequeue_calls += 1

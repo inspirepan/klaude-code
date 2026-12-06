@@ -13,7 +13,7 @@ from klaude_code.agent.compaction import CompactionResult, should_compact_thresh
 from klaude_code.agent.context_usage import estimate_llm_input_tokens
 from klaude_code.protocol import events, llm_param, message, tools
 from klaude_code.session import Session
-from klaude_code.tool.core.offload import HeadTailOffloadStrategy
+from klaude_code.tool.core.offload import offload_tool_output
 from tests.agent.agent_harness import FakeLLMClient
 
 
@@ -136,10 +136,9 @@ def test_micro_pruning_rechecks_budget_before_using_compaction_model(tmp_path: P
         config.context_limit = 16_000
         config.max_tokens = 2_000
         agent = Agent(session, AgentProfile(llm_client=client, system_prompt=None, attachments=[], tools=[]))
-        strategy = HeadTailOffloadStrategy(
-            max_length=44_000, head_chars=21_000, tail_chars=21_000, offload_dir=str(tmp_path)
+        offloaded = offload_tool_output(
+            "x" * 60_000, max_length=44_000, head_chars=21_000, tail_chars=21_000, offload_dir=tmp_path
         )
-        offloaded = strategy.process("x" * 60_000)
         session.append_history(
             [
                 _user("search"),

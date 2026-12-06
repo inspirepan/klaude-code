@@ -21,7 +21,8 @@ from klaude_code.cli.headless_cmd import (
     _split_targets,  # pyright: ignore[reportPrivateUsage]
     _watch_ps_rows,  # pyright: ignore[reportPrivateUsage]
 )
-from klaude_code.config import Config, model_display
+from klaude_code.config import Config
+from klaude_code.config import loader as config_loader
 from klaude_code.config.config import ModelConfig, ProviderConfig
 from klaude_code.protocol.llm_param import LLMClientProtocol
 from klaude_code.session import Session
@@ -130,7 +131,7 @@ def test_brief_shows_request_and_recent_tools(
             "diff_lines_removed": 2,
         },
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
+    monkeypatch.setattr(process_client, "get_session_snapshot", lambda *_args, **_kwargs: body)
 
     result = CliRunner().invoke(app, ["brief", "session-id", *(["--json"] if json_mode else [])])
 
@@ -161,7 +162,7 @@ def test_brief_preserves_latest_text_and_both_ends_of_earlier_text(
         "last_assistant_message": latest,
         "assistant_streaming": streaming,
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
+    monkeypatch.setattr(process_client, "get_session_snapshot", lambda *_args, **_kwargs: body)
 
     result = CliRunner().invoke(app, ["brief", "session-id", "--max-chars", "1400"])
 
@@ -189,7 +190,7 @@ def test_brief_long_latest_text_preserves_tail_or_full_text(
         "recent_assistant_messages": ["earlier", latest],
         "last_assistant_message": latest,
     }
-    monkeypatch.setattr(headless_cmd, "_api", lambda *_args, **_kwargs: body)
+    monkeypatch.setattr(process_client, "get_session_snapshot", lambda *_args, **_kwargs: body)
 
     args = ["brief", "session-id", "--max-chars", "500", *(["--full-last"] if full_last else [])]
     result = CliRunner().invoke(app, args)
@@ -284,11 +285,10 @@ def test_headless_model_labels_are_display_only(
             ),
         ],
     )
-    monkeypatch.setattr(model_display, "load_config", lambda: config)
+    monkeypatch.setattr(config_loader, "load_config", lambda: config)
     body = {"id": "session-id", "state": "idle", "model": raw}
-    monkeypatch.setattr(
-        headless_cmd, "_api", lambda *_args, **_kwargs: {"sessions": [body]} if args[0] == "ps" else body
-    )
+    monkeypatch.setattr(process_client, "list_sessions", lambda **_kwargs: [body])
+    monkeypatch.setattr(process_client, "get_session_snapshot", lambda *_args, **_kwargs: body)
 
     def watch_once(fetch: Callable[[], list[dict[str, Any]]], update: Callable[[list[dict[str, Any]]], None]) -> None:
         _watch_ps_rows(fetch, update, max_refreshes=1)
@@ -333,7 +333,7 @@ def test_headless_model_label_uses_known_source(
             ),
         ],
     )
-    monkeypatch.setattr(model_display, "load_config", lambda: config)
+    monkeypatch.setattr(config_loader, "load_config", lambda: config)
     session = Session.create(work_dir=tmp_path)
     session.model_config_name = selector
     session.model_name = "first-actual" if selector else "shared"
@@ -525,17 +525,17 @@ def test_order_rows_as_tree_places_children_under_parent() -> None:
 def test_session_control_is_explicit(monkeypatch: pytest.MonkeyPatch, command: str, action: str) -> None:
     from klaude_code.cli.main import app
 
-    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    calls: list[tuple[str, str]] = []
     body = {"session_id": "session-id", "state": "idle", "status": {"category": "idle"}}
 
-    def api(method: str, path: str, *, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
-        calls.append((method, path, json_body))
+    def control(target: str, *, action: str) -> dict[str, Any]:
+        calls.append((target, action))
         return body
 
-    monkeypatch.setattr(headless_cmd, "_api", api)
+    monkeypatch.setattr(process_client, "control_session", control)
 
     result = CliRunner().invoke(app, [command, "session-id", "--json"])
 
     assert result.exit_code == 0
     assert json.loads(result.output) == body
-    assert calls == [("POST", "/api/headless/sessions/session-id/control", {"action": action})]
+    assert calls == [("session-id", action)]

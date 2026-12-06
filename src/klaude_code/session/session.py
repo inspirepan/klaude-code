@@ -30,11 +30,9 @@ from klaude_code.protocol.models import (
 from klaude_code.protocol.models.session_status import (
     SessionActiveTurn,
     SessionControl,
-    SessionError,
     SessionRuntimeFacts,
     SessionTurnResult,
 )
-from klaude_code.session.codec import decode_jsonl_line
 from klaude_code.session.history import (
     compaction_cut,
     extract_xml_tag,
@@ -44,8 +42,7 @@ from klaude_code.session.history import (
 )
 from klaude_code.session.ledger import is_auto_user_message, is_fork_context_message
 from klaude_code.session.meta import parse_session_meta, read_json_dict
-from klaude_code.session.store import JsonlSessionStore, UserInputFlushResult, build_meta_snapshot
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import JsonlSessionStore, UserInputFlushResult, build_meta_snapshot, get_store_for_path
 
 _FORK_TITLE_PREFIX = "Fork · "
 
@@ -306,18 +303,6 @@ class Session(BaseModel):
             )
         return store.update_meta(session_id, updates)
 
-    @classmethod
-    def persist_headless_completed_turn(cls, session_id: str, work_dir: Path, *, turn_id: str) -> bool:
-        session = cls.load_meta(session_id, work_dir)
-        session.runtime.completed_input_id = turn_id
-        return session.persist_runtime()
-
-    @classmethod
-    def persist_headless_failed(cls, session_id: str, work_dir: Path, *, failed: bool) -> None:
-        session = cls.load_meta(session_id, work_dir)
-        session.runtime.error = SessionError(message="Execution failed.") if failed else None
-        session.persist_runtime()
-
     def persist_runtime(self) -> bool:
         self.ensure_meta_exists()
         return self._store.update_meta(
@@ -410,37 +395,7 @@ class Session(BaseModel):
             self.created_at = time.time()
         self.updated_at = time.time()
 
-        meta = build_meta_snapshot(
-            session_id=self.id,
-            work_dir=self.work_dir,
-            title=self.title,
-            file_tracker=self.file_tracker,
-            file_change_summary=self.file_change_summary,
-            background_task_ids=self.background_task_ids,
-            todos=list(self.todos),
-            user_messages=self.user_messages,
-            created_at=self.created_at,
-            updated_at=self.updated_at,
-            messages_count=self.messages_count,
-            model_name=self.model_name,
-            archived=self.archived,
-            model_config_name=self.model_config_name,
-            model_from_role=self.model_from_role,
-            model_thinking=self.model_thinking,
-            model_effort=self.model_effort,
-            prompt_cache_key=self.prompt_cache_key,
-            steering_queue=self.steering_queue,
-            follow_up_queue=self.follow_up_queue,
-            headless_queued_turn=self.headless_queued_turn,
-            runtime=self.runtime,
-            name=self.name,
-            group=self.group,
-            agent_type=self.agent_type,
-            spawn_kind=self.spawn_kind,
-            unattended=self.unattended,
-            parent_session_id=self.parent_session_id,
-            vanilla=self.vanilla,
-        )
+        meta = self._meta_snapshot()
         flush = self._store.append_and_flush(
             session_id=self.id,
             items=write_items,
@@ -520,8 +475,8 @@ class Session(BaseModel):
         if not self._store.update_meta(self.id, updates):
             self.ensure_meta_exists()
 
-    def ensure_meta_exists(self) -> None:
-        meta = build_meta_snapshot(
+    def _meta_snapshot(self) -> dict[str, Any]:
+        return build_meta_snapshot(
             session_id=self.id,
             work_dir=self.work_dir,
             title=self.title,
@@ -552,7 +507,9 @@ class Session(BaseModel):
             parent_session_id=self.parent_session_id,
             vanilla=self.vanilla,
         )
-        self._store.create_meta_if_missing(self.id, meta)
+
+    def ensure_meta_exists(self) -> None:
+        self._store.create_meta_if_missing(self.id, self._meta_snapshot())
 
     def retract_last_user_message(self, text: str) -> bool:
         """Withdraw the most recent user message from active history.
@@ -1340,123 +1297,6 @@ class Session(BaseModel):
         if not isinstance(ui_extra, SessionIdUIExtra):
             return
         yield from self._iter_sub_agent_history_by_id(ui_extra.session_id, seen_sub_agent_sessions)
-
-    class SessionMetaBrief(BaseModel):
-        id: str
-        created_at: float
-        updated_at: float
-        work_dir: str
-        path: str
-        title: str | None = None
-        user_messages: list[str] = []
-        messages_count: int = -1
-        model_name: str | None = None
-        archived: bool = False
-
-    @classmethod
-    def list_sessions(cls, work_dir: Path) -> list[SessionMetaBrief]:
-        store = get_store_for_path(work_dir)
-
-        def _get_user_messages(session_id: str) -> list[str] | None:
-            events_path = store.paths.events_file(session_id)
-            try:
-                lines = events_path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeError):
-                return None
-            history = scan_history((index, decode_jsonl_line(line)) for index, line in enumerate(lines)).active
-            return [
-                message.join_text_parts(item.parts)
-                for item in history
-                if isinstance(item, message.UserMessage)
-                and _is_user_input(item)
-                and message.join_text_parts(item.parts)
-            ]
-
-        def _backfill_user_messages(*, session_id: str, user_messages: list[str]) -> None:
-            # Persist through the store so the write is serialized under the
-            # store's meta lock (re-read + merge), avoiding a lost-update race
-            # with concurrent runtime-state writes during listing.
-            store.update_meta(session_id, {"user_messages": user_messages, "user_messages_filtered": True})
-
-        items: list[Session.SessionMetaBrief] = []
-        for meta_path in store.iter_meta_files():
-            data = read_json_dict(meta_path)
-            if data is None:
-                continue
-            if data.get("sub_agent_state") is not None or data.get("parent_session_id"):
-                continue
-
-            sid = str(data.get("id", meta_path.parent.name))
-            created = float(data.get("created_at", meta_path.stat().st_mtime))
-            updated = float(data.get("updated_at", meta_path.stat().st_mtime))
-            session_work_dir = str(data.get("work_dir", ""))
-            title = data.get("title") if isinstance(data.get("title"), str) else None
-
-            user_messages_raw = data.get("user_messages")
-            if (
-                data.get("user_messages_filtered") is True
-                and isinstance(user_messages_raw, list)
-                and all(isinstance(m, str) for m in cast(list[object], user_messages_raw))
-            ):
-                user_messages = cast(list[str], user_messages_raw)
-            else:
-                rebuilt = _get_user_messages(sid)
-                user_messages = rebuilt if rebuilt is not None else []
-                if rebuilt is not None:
-                    _backfill_user_messages(session_id=sid, user_messages=rebuilt)
-            messages_count = int(data.get("messages_count", -1))
-            model_name = data.get("model_name") if isinstance(data.get("model_name"), str) else None
-            archived_raw = data.get("archived")
-            archived = archived_raw if isinstance(archived_raw, bool) else False
-
-            items.append(
-                Session.SessionMetaBrief(
-                    id=sid,
-                    created_at=created,
-                    updated_at=updated,
-                    work_dir=session_work_dir,
-                    path=str(meta_path),
-                    title=title,
-                    user_messages=user_messages,
-                    messages_count=messages_count,
-                    model_name=model_name,
-                    archived=archived,
-                )
-            )
-
-        items.sort(key=lambda d: d.updated_at, reverse=True)
-        return items
-
-    @classmethod
-    def find_sessions_by_prefix(cls, prefix: str, work_dir: Path) -> list[str]:
-        """Find main session IDs matching a prefix.
-
-        Args:
-            prefix: Session ID prefix to match.
-            work_dir: Project working directory.
-
-        Returns:
-            List of matching session IDs, sorted alphabetically.
-        """
-        prefix = (prefix or "").strip().lower()
-        if not prefix:
-            return []
-
-        store = get_store_for_path(work_dir)
-        matches: set[str] = set()
-
-        for meta_path in store.iter_meta_files():
-            data = read_json_dict(meta_path)
-            if data is None:
-                continue
-            # Exclude sub-agent sessions.
-            if data.get("sub_agent_state") is not None or data.get("parent_session_id"):
-                continue
-            sid = str(data.get("id", meta_path.parent.name)).strip()
-            if sid.lower().startswith(prefix):
-                matches.add(sid)
-
-        return sorted(matches)
 
     @classmethod
     def shortest_unique_prefix(cls, session_id: str, work_dir: Path, min_length: int = 4) -> str:

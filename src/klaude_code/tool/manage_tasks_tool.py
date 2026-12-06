@@ -3,16 +3,15 @@
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.background_task import TaskRequest, format_task_response
 from klaude_code.protocol.models.tool_ui import ControlUIExtra
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata
+from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
 
 
 @register(tools.MANAGE_TASKS)
 class ManageTasksTool(ToolABC):
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=True)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

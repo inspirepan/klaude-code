@@ -214,17 +214,6 @@ def scan_history(rows: Iterable[tuple[int, message.HistoryEvent | None]]) -> Sca
     return result
 
 
-def rebuild_loaded_history(raw_history: Iterable[message.HistoryEvent]) -> list[message.HistoryEvent]:
-    """Active history for a loaded session: raw lines minus retracted ones.
-
-    The compacted prefix is NOT cut here — that keeps loaded coordinates equal
-    to live ones (a live session never cuts either), so a compaction recorded
-    after a reload still points at the right item. ``get_llm_history`` applies
-    the compaction boundary when a request is built.
-    """
-    return scan_history(enumerate(raw_history)).active
-
-
 def update_last_request_usage(
     usage: Usage | None,
     history: Iterable[message.HistoryEvent],
@@ -255,7 +244,6 @@ __all__ = [
     "extract_xml_tag",
     "find_checkpoint_index_in_history",
     "last_request_usage",
-    "rebuild_loaded_history",
     "scan_history",
     "update_last_request_usage",
 ]

@@ -35,7 +35,6 @@ from prompt_toolkit.styles import DynamicStyle
 from prompt_toolkit.utils import get_cwidth
 from rich.text import Text
 
-from klaude_code.app.ports import InputProviderABC
 from klaude_code.config import load_config
 from klaude_code.const import STATUS_HINT_TEXT, project_key_from_path
 from klaude_code.protocol.message import UserInputPayload
@@ -302,7 +301,7 @@ def _editor_command() -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-class PromptToolkitInput(InputProviderABC):
+class PromptToolkitInput:
     def __init__(
         self,
         prompt: str = USER_MESSAGE_MARK,
@@ -747,7 +746,6 @@ class PromptToolkitInput(InputProviderABC):
             break
         return _resume
 
-    @override
     def set_prompt_suggestion(self, text: str | None) -> None:
         """Update the predicted-next-prompt state and repaint the placeholder.
 
@@ -2114,7 +2112,6 @@ class PromptToolkitInput(InputProviderABC):
         self._cancel_model_catalog_request()
         self._bottom_bar.stop()
 
-    @override
     async def iter_inputs(self) -> AsyncIterator[UserInputPayload]:
         # Clear any kitty keyboard-protocol flags leaked into the terminal by
         # a previous program; the REPL expects legacy key encoding. Terminals

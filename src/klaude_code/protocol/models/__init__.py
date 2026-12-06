@@ -35,7 +35,7 @@ from klaude_code.protocol.models.file_tracking import (
     build_file_changes_since,
     merge_file_changes,
 )
-from klaude_code.protocol.models.session_runtime import SessionRuntimeState
+from klaude_code.protocol.models.session_status import SessionRuntimeState
 from klaude_code.protocol.models.sub_agent import SubAgentState
 from klaude_code.protocol.models.task_metadata import TaskMetadata, TaskMetadataItem
 from klaude_code.protocol.models.todo import TodoItem, todo_list_str

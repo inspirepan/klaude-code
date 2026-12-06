@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+class SessionRuntimeState(str, Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    WAITING_USER_INPUT = "waiting_user_input"
+
 
 type SessionStatusCategory = Literal["needs_you", "working", "idle"]
 

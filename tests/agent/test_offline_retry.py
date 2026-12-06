@@ -23,7 +23,7 @@ from klaude_code.agent.task import SessionContext, TaskExecutionContext, TaskExe
 from klaude_code.const import MAX_FAILED_STEP_RETRIES, OFFLINE_RETRY_WINDOW_S
 from klaude_code.protocol import events, llm_param, message
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import close_default_store
+from klaude_code.session.store import close_default_store
 from klaude_code.tool.core.context import build_todo_context
 
 

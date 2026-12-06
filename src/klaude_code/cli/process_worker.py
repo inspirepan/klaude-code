@@ -47,24 +47,9 @@ async def _run_background(payload: dict[str, Any], ready: Callable[[dict[str, An
     try:
         await client.start()
         client.start_display()
-        scheduler = client._scheduler
-        endpoint = client._endpoint
-        assert scheduler is not None and endpoint is not None
-        await scheduler.spawn(
-            session_id=session.id, prompt=UserInputPayload(text=payload["prompt"]), work_dir=directory
-        )
+        await client.start_headless_turn(UserInputPayload(text=payload["prompt"]))
         ready({"session_id": session.id, "name": session.name})
-        while True:
-            await asyncio.sleep(0.05)
-            if client.has_running_tasks() or scheduler.has_scheduled_work():
-                continue
-            # Close admission without yielding, then recheck already accepted input.
-            endpoint.accepting_input = False
-            if client.has_running_tasks() or scheduler.has_scheduled_work():
-                endpoint.accepting_input = True
-                continue
-            await client.command_agent().session.wait_for_flush()
-            break
+        await client.wait_until_headless_settled()
     finally:
         await client.close()
 

@@ -59,7 +59,6 @@ def test_get_session_stats_operation_emits_status_event(tmp_path: Path) -> None:
             emit_event=_emit_event,
             request_user_interaction=_request_user_interaction,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_get_session_stats(op.GetSessionStatsOperation(session_id=session.id))

@@ -153,6 +153,28 @@ class Agent:
         self._follow_up_queue.clear()
         return inputs
 
+    async def clear_queued_inputs(
+        self,
+        emit_event: Callable[[events.Event], Awaitable[None]],
+    ) -> tuple[str, ...]:
+        """Clear pending steering and follow-up queues, flush persistence, and publish updates."""
+        texts = tuple(item.text for item in self.pop_all_steering())
+        texts += tuple(item.text for item in self.pop_all_follow_up())
+        await self.session.wait_for_flush()
+        await emit_event(
+            events.SteeringQueueUpdatedEvent(
+                session_id=self.session.id,
+                texts=[item.text for item in self.steering_snapshot()],
+            )
+        )
+        await emit_event(
+            events.FollowUpQueueChangedEvent(
+                session_id=self.session.id,
+                texts=[item.text for item in self.follow_up_snapshot()],
+            )
+        )
+        return texts
+
     async def inject_pending_inputs(self) -> AsyncGenerator[events.Event]:
         """Persist a FIFO snapshot before acknowledging its durable queue copy."""
         for queued in self._steering_queue:

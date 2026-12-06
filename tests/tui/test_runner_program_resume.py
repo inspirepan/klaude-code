@@ -21,7 +21,7 @@ from prompt_toolkit.output import DummyOutput
 from klaude_code.app.session_lease import SessionLease
 from klaude_code.protocol import op
 from klaude_code.session import Session
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import get_store_for_path
 from klaude_code.tui import runner
 from klaude_code.tui.client import SessionInfoSnapshot
 from klaude_code.tui.input.draft_store import SessionDraftStore

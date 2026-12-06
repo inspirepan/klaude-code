@@ -13,11 +13,10 @@ from prompt_toolkit.output import DummyOutput
 
 from klaude_code.protocol.background_task import TaskRequest, TaskResponse
 from klaude_code.protocol.peer import PeerReceipt
-from klaude_code.tui.client.base import RuntimeClient
 from klaude_code.tui.commands import PromptStatusLine
 from klaude_code.tui.input import prompt_toolkit as prompt_module
 from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
-from klaude_code.tui.task_panel import TaskPanel, _item
+from klaude_code.tui.task_panel import TaskPanel, TaskPanelClient, _item
 
 from .test_shared_tasks import task_snapshot
 
@@ -109,7 +108,7 @@ def test_busy_overlay_escape_preserves_live_draft_and_cursor_and_yields_to_atten
                         tasks=[task_snapshot("failed", description="Long task name " * 40)], output="Preview result"
                     )
 
-            panel = TaskPanel(cast(RuntimeClient, Client()), prompt, lambda: {})
+            panel = TaskPanel(cast(TaskPanelClient, Client()), prompt, lambda: {})
             panel_task = asyncio.create_task(panel.open())
             await until(lambda: any("Agent · failed" in line for line in rendered_lines()))
             assert not any("Window too small" in line for line in rendered_lines())
@@ -192,7 +191,7 @@ def test_panel_pages_stops_owned_task_and_confirms_exact_peer_target_with_failur
 
     async def run() -> None:
         client, prompt = Client(), Prompt()
-        await TaskPanel(cast(RuntimeClient, client), cast(PromptToolkitInput, prompt), lambda: {}).open()
+        await TaskPanel(cast(TaskPanelClient, client), cast(PromptToolkitInput, prompt), lambda: {}).open()
         assert [(r.task_id, r.offset) for r in client.requests if r.action == "output"] == [
             ("agent-1", 0),
             ("agent-1", 8),
@@ -240,7 +239,7 @@ def test_picker_refresh_keeps_finished_tasks_and_prioritizes_attention_then_fail
     async def run() -> None:
         client = Client()
         await TaskPanel(
-            cast(RuntimeClient, client), cast(PromptToolkitInput, Prompt()), lambda: {"waiting": "Needs input"}
+            cast(TaskPanelClient, client), cast(PromptToolkitInput, Prompt()), lambda: {"waiting": "Needs input"}
         ).open()
         assert client.calls == 2
 
@@ -254,7 +253,7 @@ def test_message_confirmation_cancel_never_sends() -> None:
         async def choose_task_action(self, *args: Any, **kwargs: Any) -> str | None:
             return next(self.choices)
 
-    panel = TaskPanel(cast(RuntimeClient, None), cast(PromptToolkitInput, Prompt()), lambda: {})
+    panel = TaskPanel(cast(TaskPanelClient, None), cast(PromptToolkitInput, Prompt()), lambda: {})
     assert asyncio.run(panel._message(task_snapshot())) == "Message not sent"
 
 
@@ -295,7 +294,7 @@ def test_browser_discards_output_for_selection_changed_during_fetch() -> None:
                     return TaskResponse(tasks=[], output="old selection output")
                 return TaskResponse(tasks=[first, second])
 
-        panel = TaskPanel(cast(RuntimeClient, Client()), cast(PromptToolkitInput, None), lambda: {})
+        panel = TaskPanel(cast(TaskPanelClient, Client()), cast(PromptToolkitInput, None), lambda: {})
         refresh = asyncio.create_task(panel._refresh_browser(browser))
         await output_started.wait()
         browser._pointed_at = 1
@@ -427,7 +426,7 @@ def test_task_browser_poll_does_not_redraw_an_unchanged_list_and_preview(monkeyp
         app: Application[None] = Application(input=DummyInput(), output=DummyOutput())
         invalidate = Mock()
         monkeypatch.setattr(app, "invalidate", invalidate)
-        panel = TaskPanel(cast(RuntimeClient, Client()), cast(PromptToolkitInput, object()), lambda: {})
+        panel = TaskPanel(cast(TaskPanelClient, Client()), cast(PromptToolkitInput, object()), lambda: {})
         with set_app(app):
             poll = asyncio.create_task(panel._refresh_browser(browser))
             try:

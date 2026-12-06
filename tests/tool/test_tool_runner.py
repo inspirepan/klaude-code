@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from klaude_code.tool.core.runner import (
     ToolExecutionTodoChange,
     ToolExecutor,
     ToolExecutorEvent,
-    run_tool,
+    _invoke_tool,
 )
 from klaude_code.tool.file.read_tool import ReadTool
 from klaude_code.tool.shell.bash_tool import BashTool
@@ -120,7 +121,7 @@ class MockConcurrentTool(ToolABC):
 
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=False)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:
@@ -143,7 +144,7 @@ class MockSlowConcurrentTool(ToolABC):
 
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=False)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:
@@ -275,7 +276,7 @@ class TestRunTool:
             tool_name="MockSuccess",
             arguments_json="{}",
         )
-        result = arun(run_tool(tool_call, registry, _tool_context()))
+        result = arun(_invoke_tool(tool_call, registry, _tool_context()))
 
         assert result.status == "success"
         assert result.output_text == "Success!"
@@ -290,7 +291,7 @@ class TestRunTool:
             tool_name="NonExistent",
             arguments_json="{}",
         )
-        result = arun(run_tool(tool_call, registry, _tool_context()))
+        result = arun(_invoke_tool(tool_call, registry, _tool_context()))
 
         assert result.status == "error"
         assert result.output_text is not None and "not exists" in result.output_text
@@ -304,7 +305,7 @@ class TestRunTool:
             tool_name="MockError",
             arguments_json="{}",
         )
-        result = arun(run_tool(tool_call, registry, _tool_context()))
+        result = arun(_invoke_tool(tool_call, registry, _tool_context()))
 
         assert result.status == "error"
         assert result.output_text is not None and "ValueError" in result.output_text
@@ -960,7 +961,7 @@ class TestBashToolCancellation:
 
             args = BashTool.BashArguments(command="echo partial_before_interrupt; sleep 10", timeout_ms=60_000)
             task = asyncio.create_task(
-                BashTool.call_with_args(args, _tool_context().with_emit_tool_output_delta(_emit))
+                BashTool.call_with_args(args, replace(_tool_context(), emit_tool_output_delta=_emit))
             )
             await asyncio.wait_for(stdout_seen.wait(), timeout=2.0)
             task.cancel()
@@ -1000,7 +1001,7 @@ class TestBashToolStreaming:
 
         async def _run() -> None:
             args = BashTool.BashArguments(command="echo short; sleep 0.1; echo done", timeout_ms=5_000)
-            result = await BashTool.call_with_args(args, _tool_context().with_emit_tool_output_delta(_emit))
+            result = await BashTool.call_with_args(args, replace(_tool_context(), emit_tool_output_delta=_emit))
             assert result.output_text == "short\ndone"
 
         arun(_run())

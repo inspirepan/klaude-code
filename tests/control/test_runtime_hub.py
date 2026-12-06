@@ -6,10 +6,10 @@ from collections.abc import Coroutine
 from typing import Any, TypeVar
 
 from klaude_code.control.runtime.registry import SessionRegistry
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.protocol import op, user_interaction
 from klaude_code.protocol.llm_param import Thinking
 from klaude_code.protocol.message import UserInputPayload
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 
 T = TypeVar("T")
 
@@ -88,7 +88,7 @@ def test_runtime_hub_routes_interrupt_to_target_session_runtime() -> None:
         await hub.submit(operation)
         await asyncio.wait_for(started.wait(), timeout=1.0)
 
-        assert hub.has_session_actor("s1")
+        assert hub.get_session_actor("s1") is not None
 
         with contextlib.suppress(Exception):
             await hub.stop()
@@ -325,7 +325,8 @@ def test_runtime_hub_tracks_pending_request_state_per_session() -> None:
         req = _pending_request("r1", "s1")
         task = asyncio.create_task(hub.request_user_interaction(req))
         await asyncio.sleep(0)
-        assert hub.pending_request_count("s1") == 1
+        actor = hub.get_session_actor("s1")
+        assert actor is not None and actor.pending_request_count() == 1
 
         hub.respond_user_interaction(
             request_id=req.request_id,
@@ -334,7 +335,7 @@ def test_runtime_hub_tracks_pending_request_state_per_session() -> None:
         )
         response = await task
         assert response.status == "cancelled"
-        assert hub.pending_request_count("s1") == 0
+        assert actor.pending_request_count() == 0
 
         await hub.stop()
 
@@ -360,22 +361,23 @@ def test_runtime_hub_idle_runtime_ids_reflect_active_and_pending_state() -> None
 
         await hub.submit(root_op)
         await asyncio.wait_for(started.wait(), timeout=1.0)
-        assert "s1" not in hub.idle_runtime_ids()
+        actor = hub.get_session_actor("s1")
+        assert actor is not None and not actor.is_idle()
 
         req = _pending_request("r1", "s1")
         pending_task = asyncio.create_task(hub.request_user_interaction(req))
         await asyncio.sleep(0)
-        assert "s1" not in hub.idle_runtime_ids()
+        assert not actor.is_idle()
 
         release.set()
         hub.mark_operation_completed(root_op.id)
         await asyncio.sleep(0)
-        assert "s1" not in hub.idle_runtime_ids()
+        assert not actor.is_idle()
 
-        assert hub.cancel_pending_interactions(session_id="s1")
+        assert hub.cancel_pending_interactions_with_requests(session_id="s1")
         with contextlib.suppress(asyncio.CancelledError):
             await pending_task
-        assert "s1" in hub.idle_runtime_ids()
+        assert actor.is_idle()
 
         await hub.stop()
 
@@ -412,9 +414,10 @@ def test_runtime_hub_resolve_one_request_keeps_other_pending() -> None:
         first_result = await first
         assert first_result.status == "cancelled"
 
-        assert hub.pending_request_count("s1") == 1
+        actor = hub.get_session_actor("s1")
+        assert actor is not None and actor.pending_request_count() == 1
 
-        assert hub.cancel_pending_interactions(session_id="s1")
+        assert hub.cancel_pending_interactions_with_requests(session_id="s1")
         with contextlib.suppress(asyncio.CancelledError):
             await second
 
@@ -461,8 +464,10 @@ def test_runtime_hub_tracks_session_local_config_by_session() -> None:
 
         await asyncio.wait_for(processed.wait(), timeout=1.0)
 
-        s1 = hub.config_snapshot("s1")
-        s2 = hub.config_snapshot("s2")
+        actor1 = hub.get_session_actor("s1")
+        actor2 = hub.get_session_actor("s2")
+        s1 = actor1.config_snapshot() if actor1 is not None else None
+        s2 = actor2.config_snapshot() if actor2 is not None else None
         assert s1 is not None
         assert s2 is not None
 
@@ -503,8 +508,9 @@ def test_runtime_hub_snapshot_reflects_runtime_state() -> None:
         request_task = asyncio.create_task(hub.request_user_interaction(req))
         await asyncio.sleep(0)
 
-        snapshot = hub.snapshot("s1")
-        assert snapshot is not None
+        actor = hub.get_session_actor("s1")
+        assert actor is not None
+        snapshot = actor.snapshot()
         assert snapshot.session_id == "s1"
         assert snapshot.active_root_task is not None
         assert snapshot.active_root_task.operation_id == root_op.id
@@ -516,12 +522,12 @@ def test_runtime_hub_snapshot_reflects_runtime_state() -> None:
 
         release.set()
         hub.mark_operation_completed(root_op.id)
-        assert hub.cancel_pending_interactions(session_id="s1")
+        assert hub.cancel_pending_interactions_with_requests(session_id="s1")
         with contextlib.suppress(asyncio.CancelledError):
             await request_task
         await asyncio.sleep(0)
 
-        done_snapshot = hub.snapshot("s1")
+        done_snapshot = actor.snapshot()
         assert done_snapshot is not None
         assert done_snapshot.active_root_task is None
         assert done_snapshot.child_task_count == 0
@@ -559,7 +565,7 @@ def test_runtime_hub_close_session_respects_idle_state() -> None:
         await asyncio.sleep(0)
 
         assert await hub.close_session("s1", force=False) is True
-        assert hub.has_session_actor("s1") is False
+        assert hub.get_session_actor("s1") is None
 
         await hub.stop()
 
@@ -594,10 +600,10 @@ def test_runtime_hub_reclaim_idle_sessions_only_reclaims_idle() -> None:
 
         reclaimed = await hub.reclaim_idle_sessions()
         assert reclaimed == ["s1"]
-        assert hub.has_session_actor("s1") is False
-        assert hub.has_session_actor("s2") is True
+        assert hub.get_session_actor("s1") is None
+        assert hub.get_session_actor("s2") is not None
 
-        assert hub.cancel_pending_interactions(session_id="s2")
+        assert hub.cancel_pending_interactions_with_requests(session_id="s2")
         with contextlib.suppress(asyncio.CancelledError):
             await request_task
 
@@ -630,7 +636,7 @@ def test_runtime_hub_reclaim_idle_sessions_respects_idle_ttl() -> None:
 
         reclaimed_too_early = await hub.reclaim_idle_sessions(idle_for_seconds=0.5)
         assert reclaimed_too_early == []
-        assert hub.has_session_actor("s1") is True
+        assert hub.get_session_actor("s1") is not None
 
         await asyncio.sleep(0.55)
         reclaimed = await hub.reclaim_idle_sessions(idle_for_seconds=0.5)
@@ -654,7 +660,8 @@ def test_runtime_hub_request_user_interaction_roundtrip() -> None:
 
         task = asyncio.create_task(hub.request_user_interaction(request))
         await asyncio.sleep(0)
-        assert hub.pending_request_count("s1") == 1
+        actor = hub.get_session_actor("s1")
+        assert actor is not None and actor.pending_request_count() == 1
 
         hub.respond_user_interaction(
             request_id="req1",
@@ -678,7 +685,7 @@ def test_runtime_hub_request_user_interaction_roundtrip() -> None:
         assert isinstance(response.payload, user_interaction.AskUserQuestionResponsePayload)
         assert response.payload.kind == "ask_user_question"
         assert response.payload.answers[0].selected_option_ids == ["o1"]
-        assert hub.pending_request_count("s1") == 0
+        assert actor.pending_request_count() == 0
 
         await hub.stop()
 
@@ -700,7 +707,8 @@ def test_runtime_hub_respond_immediately_clears_pending_count() -> None:
 
         task = asyncio.create_task(hub.request_user_interaction(request))
         await asyncio.sleep(0)
-        assert hub.pending_request_count("s1") == 1
+        actor = hub.get_session_actor("s1")
+        assert actor is not None and actor.pending_request_count() == 1
 
         # respond_user_interaction must eagerly finalize: count drops without yielding.
         hub.respond_user_interaction(
@@ -709,7 +717,7 @@ def test_runtime_hub_respond_immediately_clears_pending_count() -> None:
             response=user_interaction.UserInteractionResponse(status="cancelled", payload=None),
         )
         # No await / sleep here -- count should already be 0.
-        assert hub.pending_request_count("s1") == 0
+        assert actor.pending_request_count() == 0
 
         await task
         await hub.stop()
@@ -804,20 +812,19 @@ def test_runtime_hub_child_task_state_affects_snapshot_and_idle() -> None:
         await asyncio.wait_for(started.wait(), timeout=1.0)
         hub.mark_operation_completed(op1.id)
 
-        snap_idle = hub.snapshot("s1")
-        assert snap_idle is not None
+        actor = hub.get_session_actor("s1")
+        assert actor is not None
+        snap_idle = actor.snapshot()
         assert snap_idle.child_task_count == 0
         assert snap_idle.is_idle is True
 
-        hub.mark_child_task_state(session_id="s1", task_id="child-1", is_active=True)
-        snap_busy = hub.snapshot("s1")
-        assert snap_busy is not None
+        actor.mark_child_task_started("child-1")
+        snap_busy = actor.snapshot()
         assert snap_busy.child_task_count == 1
         assert snap_busy.is_idle is False
 
-        hub.mark_child_task_state(session_id="s1", task_id="child-1", is_active=False)
-        snap_done = hub.snapshot("s1")
-        assert snap_done is not None
+        actor.mark_child_task_completed("child-1")
+        snap_done = actor.snapshot()
         assert snap_done.child_task_count == 0
         assert snap_done.is_idle is True
 
@@ -874,14 +881,16 @@ def test_runtime_hub_cancel_pending_interactions_cancels_waiter() -> None:
         task = asyncio.create_task(hub.request_user_interaction(request))
         await asyncio.sleep(0)
 
-        assert hub.cancel_pending_interactions(session_id="s1") is True
+        actor = hub.get_session_actor("s1")
+        assert actor is not None
+        assert bool(hub.cancel_pending_interactions_with_requests(session_id="s1")) is True
         cancelled = False
         try:
             await task
         except asyncio.CancelledError:
             cancelled = True
         assert cancelled
-        assert hub.pending_request_count("s1") == 0
+        assert actor.pending_request_count() == 0
 
         await hub.stop()
 

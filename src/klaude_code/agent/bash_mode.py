@@ -15,20 +15,14 @@ import signal
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
 from klaude_code.const import BASH_MODE_SESSION_OUTPUT_MAX_BYTES, BASH_TERMINATE_TIMEOUT_SEC, TOOL_OUTPUT_TRUNCATION_DIR
-from klaude_code.protocol import events, message
+from klaude_code.protocol import events, message, tools
 from klaude_code.session.session import Session
 from klaude_code.tool.core.ansi import strip_ansi
 from klaude_code.tool.core.offload import offload_tool_output
-
-
-@dataclass(frozen=True)
-class _BashModeToolCall:
-    tool_name: str = "Bash"
 
 
 def _escape_xml(text: str) -> str:
@@ -225,7 +219,7 @@ async def run_bash_command(
                     stdout_content = "(no output)"
                     await emit_event(events.BashCommandOutputDeltaEvent(session_id=session_id, content="(no output)\n"))
                 else:
-                    offloaded = offload_tool_output(output_text, _BashModeToolCall())
+                    offloaded = offload_tool_output(output_text, tools.BASH)
                     stdout_content = offloaded.output
 
             if isinstance(exit_code, int) and exit_code != 0:

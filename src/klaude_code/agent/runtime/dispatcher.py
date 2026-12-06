@@ -9,39 +9,48 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from klaude_code.agent.agent import Agent
 from klaude_code.agent.agent_profile import DefaultModelProfileProvider, ModelProfileProvider
 from klaude_code.agent.runtime.agent_ops import ActiveTask, AgentOperationHandler
 from klaude_code.agent.runtime.config_ops import ConfigHandler, ModelSwitcher
 from klaude_code.agent.runtime.llm import LLMClients
-from klaude_code.agent.runtime.peers import PeerControl
 from klaude_code.agent.runtime.sub_agent import SubAgentLauncher
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.control.event_bus import EventBus
 from klaude_code.control.runtime.actor import SessionActor
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
+from klaude_code.control.runtime.registry import SessionRegistry
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.protocol.background_task import TaskReference
 from klaude_code.protocol.op_handler import OperationHandler
+from klaude_code.protocol.peer import PeerInfo, PeerReceipt
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 from klaude_code.tool.shell.task_manager import ShellTaskManager
+
+type PeerInfoList = list[PeerInfo]
+type ListPeers = Callable[[str, Path], Awaitable[PeerInfoList]]
+type MessagePeer = Callable[[str, str, str, str | None], Awaitable[PeerReceipt]]
+
+
+class PeerControl:
+    """Narrow callback bridge; discovery and scheduling stay process-owned."""
+
+    def __init__(self) -> None:
+        self.list_callback: ListPeers | None = None
+        self.send_callback: MessagePeer | None = None
+
+    async def list(self, sender: str, work_dir: Path) -> PeerInfoList:
+        if self.list_callback is None:
+            raise ValueError("Peer discovery is unavailable")
+        return await self.list_callback(sender, work_dir)
+
+    async def send(self, sender: str, target: str, body: str, reply_to: str | None = None) -> PeerReceipt:
+        if self.send_callback is None:
+            raise ValueError("Peer messaging is unavailable")
+        return await self.send_callback(sender, target, body, reply_to)
 
 
 @dataclass(frozen=True)
 class OperationDispatcherPorts:
-    ensure_session_actor: Callable[[str], SessionActor]
-    get_session_actor: Callable[[str], SessionActor | None]
-    get_session_actor_for_operation: Callable[[str], SessionActor | None]
-    list_session_actors: Callable[[], list[SessionActor]]
-    register_task: Callable[[str, str, str, asyncio.Task[None]], None]
-    remove_task: Callable[[str, str], None]
     close_session: Callable[[str, bool], Awaitable[bool]]
-    request_user_interaction: Callable[
-        [PendingUserInteractionRequest],
-        Awaitable[user_interaction.UserInteractionResponse],
-    ]
-    respond_user_interaction: Callable[[str, str, user_interaction.UserInteractionResponse], None]
-    cancel_pending_interactions: Callable[[str | None], list[PendingUserInteractionRequest]]
-    on_child_task_state_change: Callable[[str, str, bool], None]
     # Sub-agent sessions run through their own actors; the launcher submits
     # and awaits operations on them via these facade entry points.
     submit_operation: Callable[[op.Operation], Awaitable[str]]
@@ -62,13 +71,14 @@ class OperationDispatcher:
         self,
         event_bus: EventBus,
         llm_clients: LLMClients,
+        session_registry: SessionRegistry,
         ports: OperationDispatcherPorts,
         model_profile_provider: ModelProfileProvider | None = None,
-        on_model_change: Callable[[str], None] | None = None,
         shell_task_manager: ShellTaskManager | None = None,
     ):
         self._event_bus = event_bus
         self.llm_clients: LLMClients = llm_clients
+        self._session_registry = session_registry
         self._ports = ports
         self.peer_control = PeerControl()
         self._shell_task_manager = shell_task_manager
@@ -77,10 +87,10 @@ class OperationDispatcher:
             shell_task_manager,
             self._stop_child_run,
             self.emit_event,
-            pin_owner=lambda owner, task_id, active: ports.ensure_session_actor(owner).set_lifecycle_pin(
+            pin_owner=lambda owner, task_id, active: session_registry.ensure_session_actor(owner).set_lifecycle_pin(
                 task_id, active
             ),
-            hold_child_admission=lambda session_id, operation_id: ports.ensure_session_actor(
+            hold_child_admission=lambda session_id, operation_id: session_registry.ensure_session_actor(
                 session_id
             ).reserve_root_admission(operation_id),
         )
@@ -92,13 +102,7 @@ class OperationDispatcher:
             emit_event=self.emit_event,
             llm_clients=llm_clients,
             model_profile_provider=resolved_profile_provider,
-            on_child_task_state_change=self._on_child_task_state_change,
-            ensure_session_actor=ports.ensure_session_actor,
-            get_session_actor=ports.get_session_actor,
-            get_session_actor_for_operation=ports.get_session_actor_for_operation,
-            list_session_actors=ports.list_session_actors,
-            register_task=ports.register_task,
-            remove_task=ports.remove_task,
+            session_registry=session_registry,
             request_user_interaction=self.request_user_interaction,
             shell_task_manager=shell_task_manager,
             task_manager=self.task_manager,
@@ -119,7 +123,6 @@ class OperationDispatcher:
             emit_event=self.emit_event,
             request_user_interaction=self._request_operation_user_interaction,
             current_session_id=self.current_session_id,
-            on_model_change=on_model_change,
         )
 
     async def _request_operation_user_interaction(
@@ -152,10 +155,10 @@ class OperationDispatcher:
                 payload=request.payload,
             )
         )
-        return await self._ports.request_user_interaction(request)
+        return await self._session_registry.request_user_interaction(request)
 
     def cancel_pending_user_interactions(self, *, session_id: str | None) -> list[PendingUserInteractionRequest]:
-        return self._ports.cancel_pending_interactions(session_id)
+        return self._session_registry.cancel_pending_interactions_with_requests(session_id=session_id)
 
     async def _emit_interaction_cancelled_events(
         self,
@@ -180,9 +183,6 @@ class OperationDispatcher:
                 ),
                 causation_id=request.request_id,
             )
-
-    def _on_child_task_state_change(self, session_id: str, task_id: str, is_active: bool) -> None:
-        self._ports.on_child_task_state_change(session_id, task_id, is_active)
 
     async def emit_event(
         self,
@@ -213,12 +213,6 @@ class OperationDispatcher:
         """Return the client set owned by an initialized session."""
         return self._agent_operation_handler.get_session_llm_clients(session_id)
 
-    @property
-    def current_agent(self) -> Agent | None:
-        """Return the currently active agent, if any."""
-
-        return self._agent_operation_handler.current_agent
-
     async def handle_init_agent(self, operation: op.InitAgentOperation) -> None:
         """Initialize an agent for a session and replay history to UI."""
         await self._agent_operation_handler.init_agent(
@@ -245,7 +239,7 @@ class OperationDispatcher:
         manager = self._shell_task_manager
         if manager is None:
             return
-        actor = self._ports.get_session_actor(operation.session_id)
+        actor = self._session_registry.get_session_actor(operation.session_id)
         agent = actor.get_agent() if actor is not None else None
         work_dir = agent.session.work_dir if agent is not None else None
         try:
@@ -295,7 +289,7 @@ class OperationDispatcher:
         await self._manage_tasks(operation)
 
     async def _manage_tasks(self, operation: op.ManageTasksOperation) -> None:
-        actor = self._ports.get_session_actor(operation.session_id)
+        actor = self._session_registry.get_session_actor(operation.session_id)
         agent = actor.get_agent() if actor is not None else None
         try:
             if agent is None:
@@ -325,9 +319,6 @@ class OperationDispatcher:
 
     async def handle_generate_away_summary(self, operation: op.GenerateAwaySummaryOperation) -> None:
         await self._agent_operation_handler.generate_away_summary(operation)
-
-    def cancel_auto_away_summary(self, session_id: str) -> None:
-        self._agent_operation_handler.cancel_auto_away_summary(session_id)
 
     async def handle_ask_side_question(self, operation: op.AskSideQuestionOperation) -> None:
         await self._agent_operation_handler.ask_side_question(operation)
@@ -384,7 +375,7 @@ class OperationDispatcher:
     async def handle_interrupt(self, operation: op.InterruptOperation) -> None:
         """Handle an interrupt by invoking agent.on_interrupt() and cancelling tasks."""
         if operation.expected_operation_id is not None:
-            actor = self._ports.get_session_actor(operation.session_id)
+            actor = self._session_registry.get_session_actor(operation.session_id)
             root = actor.snapshot().active_root_task if actor is not None else None
             if root is None or root.operation_id != operation.expected_operation_id:
                 return
@@ -404,7 +395,7 @@ class OperationDispatcher:
             return
         # Wait until this specific submitted run is admitted or has terminated.
         # A stop must never target a later explicit resume of the same session.
-        actor = self._ports.get_session_actor(ref.session_id)
+        actor = self._session_registry.get_session_actor(ref.session_id)
         if actor is None:
             await self.task_manager.stop_shell_tasks(ref.session_id, operation_id=ref.operation_id)
             return
@@ -428,39 +419,34 @@ class OperationDispatcher:
                     return
                 break
             # The collector remains authoritative about operation completion.
-            if self._ports.get_session_actor_for_operation(ref.operation_id) is None:
+            if self._session_registry.get_session_actor_for_operation(ref.operation_id) is None:
                 break
             await asyncio.sleep(0.001)
         await self.task_manager.stop_shell_tasks(ref.session_id, operation_id=ref.operation_id)
 
     async def handle_stop_sub_agents(self, operation: op.StopSubAgentsOperation) -> None:
-        actor = self._ports.get_session_actor(operation.session_id)
+        actor = self._session_registry.get_session_actor(operation.session_id)
         agent = actor.get_agent() if actor is not None else None
         if agent is None:
             raise ValueError("Session is unavailable; child agents were not stopped.")
         await self.task_manager.stop_sub_agents(operation.session_id, agent.session.work_dir)
-        for child in self._ports.list_session_actors():
+        for child in self._session_registry.list_session_actors():
             child_agent = child.get_agent()
             if child_agent is None or child_agent.session.parent_session_id != operation.session_id:
                 continue
             child.cancel_queued_runs()
             if not child.snapshot().is_idle:
                 await self.handle_interrupt(op.InterruptOperation(session_id=child.session_id))
-            if child_agent.steering_count():
-                child_agent.pop_all_steering()
-                await child_agent.session.wait_for_flush()
-                await self.emit_event(events.SteeringQueueUpdatedEvent(session_id=child.session_id, texts=[]))
-            if child_agent.follow_up_count():
-                child_agent.pop_all_follow_up()
-                await self.emit_event(events.FollowUpQueueChangedEvent(session_id=child.session_id, texts=[]))
+            if child_agent.steering_count() or child_agent.follow_up_count():
+                await child_agent.clear_queued_inputs(self.emit_event)
 
     async def handle_stop_all_tasks(self, operation: op.StopAllTasksOperation) -> None:
-        actor = self._ports.get_session_actor(operation.session_id)
+        actor = self._session_registry.get_session_actor(operation.session_id)
         if actor is None or actor.get_agent() is None:
             raise ValueError("Session is unavailable; tasks were not stopped.")
         failures: list[Exception] = []
 
-        async def attempt(action: Awaitable[None]) -> None:
+        async def attempt(action: Awaitable[object]) -> None:
             try:
                 await action
             except Exception as exc:
@@ -476,7 +462,7 @@ class OperationDispatcher:
                     return
                 owners[owner.session_id] = owner
                 stack.enter_context(owner.block_task_admission())
-                for child in self._ports.list_session_actors():
+                for child in self._session_registry.list_session_actors():
                     child_agent = child.get_agent()
                     if child_agent is not None and child_agent.session.parent_session_id == owner.session_id:
                         discover(child)
@@ -494,18 +480,10 @@ class OperationDispatcher:
                         failures.append(RuntimeError(f"Session {session_id}: tasks did not stop after interrupt"))
                     agent = owner.get_agent()
                     if agent is not None:
-                        agent.pop_all_steering()
-                        agent.pop_all_follow_up()
-                        await attempt(agent.session.wait_for_flush())
-                        await attempt(
-                            self.emit_event(events.SteeringQueueUpdatedEvent(session_id=session_id, texts=[]))
-                        )
-                        await attempt(
-                            self.emit_event(events.FollowUpQueueChangedEvent(session_id=session_id, texts=[]))
-                        )
+                        await attempt(agent.clear_queued_inputs(self.emit_event))
                         await attempt(self.task_manager.stop_all_tasks(session_id, agent.session.work_dir))
                     # Accepted launches can finish creating actors while the root unwinds.
-                    for child in self._ports.list_session_actors():
+                    for child in self._session_registry.list_session_actors():
                         child_agent = child.get_agent()
                         if child_agent is not None and child_agent.session.parent_session_id == session_id:
                             discover(child)
@@ -518,7 +496,11 @@ class OperationDispatcher:
 
     async def handle_user_interaction_respond(self, operation: op.UserInteractionRespondOperation) -> None:
         try:
-            self._ports.respond_user_interaction(operation.request_id, operation.session_id, operation.response)
+            self._session_registry.respond_user_interaction(
+                request_id=operation.request_id,
+                session_id=operation.session_id,
+                response=operation.response,
+            )
         except user_interaction.StaleUserInteractionError:
             # Concurrent attached clients can answer the same request. The first
             # answer wins; a late answer must not publish an error or resolution.

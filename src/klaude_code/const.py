@@ -171,7 +171,6 @@ TRUNCATE_DISPLAY_MAX_LINE_LENGTH = 500  # Maximum line length for truncated disp
 TRUNCATE_DISPLAY_MAX_LINES = 6  # Maximum lines for truncated display
 MIN_HIDDEN_LINES_FOR_INDICATOR = 5  # Minimum hidden lines before showing truncation indicator
 READ_PARTIAL_PREVIEW_MAX_LINES = 3  # Lines shown in Read preview when reading from the middle of a file
-SUB_AGENT_RESULT_MAX_LINES = 10  # Maximum lines for sub-agent result display
 TRUNCATE_HEAD_MAX_LINES = 2  # Maximum lines for sub-agent error display
 BASH_MULTILINE_STRING_TRUNCATE_MAX_LINES = (
     20  # Max lines shown for heredoc / multiline string tokens in bash tool calls
@@ -235,8 +234,6 @@ COMPLETER_CMD_TIMEOUT_SEC = 3.0  # Timeout for completion subprocess commands (s
 
 DEFAULT_DEBUG_LOG_DIR = Path.home() / ".klaude" / "logs"  # Default debug log directory
 DEFAULT_DEBUG_LOG_FILE = DEFAULT_DEBUG_LOG_DIR / "debug.log"  # Default debug log file path
-LOG_MAX_BYTES = 10 * 1024 * 1024  # Maximum log file size before rotation (10MB)
-LOG_BACKUP_COUNT = 3  # Number of backup log files to keep
 DEBUG_LOG_MAX_BYTES = 50 * 1024 * 1024  # Debug log rotation threshold (50MB)
 DEBUG_LOG_BACKUP_COUNT = 10  # Debug log rotated files to keep
 
@@ -277,6 +274,10 @@ class ProjectPaths:
     """Path utilities for project-scoped storage."""
 
     project_key: str
+
+    @classmethod
+    def for_work_dir(cls, work_dir: Path) -> ProjectPaths:
+        return cls(project_key_from_path(work_dir))
 
     @property
     def base_dir(self) -> Path:

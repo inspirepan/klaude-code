@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+from klaude_code.config import build_model_catalog_entry
 from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.config.config import ModelEntry
-from klaude_code.config.model_catalog import build_model_catalog_entry
 from klaude_code.protocol import llm_param
 from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.tui.terminal.selector import SelectItem, _filter_items, build_model_select_items

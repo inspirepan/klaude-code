@@ -9,17 +9,18 @@ import signal
 import sys
 import threading
 import weakref
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import klaude_code.tool.shell.task_manager as shell_task_manager_module
-from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.const import ProjectPaths
 from klaude_code.protocol import tools
 from klaude_code.protocol.shell_task import ShellTaskSnapshot
 from klaude_code.tool.core.context import TodoContext, ToolContext
-from klaude_code.tool.core.runner import ToolCallRequest, run_tool
+from klaude_code.tool.core.runner import ToolCallRequest, ToolExecutionResult, ToolExecutor
 from klaude_code.tool.shell.bash_tool import BashTool
 from klaude_code.tool.shell.manage_shell_tool import ManageShellTool
 from klaude_code.tool.shell.task_manager import ShellTaskManager
@@ -148,7 +149,7 @@ def test_long_foreground_bash_output_survives_log_rotation(
 
     async def run() -> None:
         manager = ShellTaskManager(max_completed_per_session=1) if mode != "unmanaged" else None
-        session_dir = ProjectPaths(project_key_from_path(tmp_path)).session_dir("test")
+        session_dir = ProjectPaths.for_work_dir(tmp_path).session_dir("test")
         call = ToolCallRequest(
             None,
             "bash-long",
@@ -156,7 +157,18 @@ def test_long_foreground_bash_output_survives_log_rotation(
             json.dumps({"command": "printf '%45000s' x"}),
         )
         try:
-            result = await run_tool(call, {tools.BASH: BashTool}, _context(tmp_path, manager))
+            executor = ToolExecutor(
+                context=_context(tmp_path, manager),
+                registry={tools.BASH: BashTool},
+                append_history=lambda _items: None,
+            )
+            results = [
+                event.tool_result
+                async for event in executor.run_tools([call])
+                if isinstance(event, ToolExecutionResult)
+            ]
+            assert len(results) == 1
+            result = results[0]
             assert result.status == "success"
             assert len(result.output_text) < 25_000
             (log_path,) = (session_dir / "tool_outputs").glob("*.log")
@@ -908,7 +920,7 @@ def test_parallel_foreground_output_is_pinned_until_bash_consumes_it(tmp_path: P
         first = asyncio.create_task(
             BashTool.call_with_args(
                 BashTool.BashArguments(command="printf first"),
-                _context(tmp_path, manager).with_emit_tool_output_delta(emit),
+                replace(_context(tmp_path, manager), emit_tool_output_delta=emit),
             )
         )
         try:

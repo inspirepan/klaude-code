@@ -3,7 +3,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -73,17 +73,6 @@ class ReadRepeatState:
         self._count = 0
 
 
-async def run_tool(
-    tool_call: ToolCallRequest,
-    registry: dict[str, type[ToolABC]],
-    context: ToolContext,
-) -> message.ToolResultMessage:
-    """Execute a tool call and return the result with output limits applied."""
-    result = await _invoke_tool(tool_call, registry, context)
-    _limit_tool_output(tool_call, result, context)
-    return result
-
-
 async def _invoke_tool(
     tool_call: ToolCallRequest, registry: dict[str, type[ToolABC]], context: ToolContext
 ) -> message.ToolResultMessage:
@@ -115,7 +104,7 @@ def _limit_tool_output(tool_call: ToolCallRequest, result: message.ToolResultMes
     if result.output_text:
         offload = offload_tool_output(
             result.output_text,
-            tool_call,
+            tool_call.tool_name,
             context=context,
             existing_output_path=result.output_path if isinstance(result, ToolResultWithOutputPath) else None,
         )
@@ -475,14 +464,15 @@ class ToolExecutor:
             if content:
                 await event_queue.put(ToolExecutionOutputDelta(tool_call=tool_call, content=content))
 
-        call_context = self._context.with_record_sub_agent_session_id(_record_sub_agent_session_id)
-        call_context = call_context.with_register_tool_interrupt_result_getter(_register_interrupt_result_getter)
-        call_context = call_context.with_emit_tool_output_delta(_emit_tool_output_delta)
         batch_info = self._tool_batch_info.get(tool_call.call_id)
-        call_context = call_context.with_tool_batch(
-            batch_id=batch_info[0] if batch_info is not None else None,
-            batch_index=batch_info[1] if batch_info is not None else None,
-            batch_size=batch_info[2] if batch_info is not None else None,
+        call_context = replace(
+            self._context,
+            record_sub_agent_session_id=_record_sub_agent_session_id,
+            register_tool_interrupt_result_getter=_register_interrupt_result_getter,
+            emit_tool_output_delta=_emit_tool_output_delta,
+            tool_batch_id=batch_info[0] if batch_info is not None else None,
+            tool_batch_index=batch_info[1] if batch_info is not None else None,
+            tool_batch_size=batch_info[2] if batch_info is not None else None,
         )
         started_at = time.monotonic()
         tool_task = asyncio.create_task(_invoke_tool(tool_call, self._registry, call_context))

@@ -10,7 +10,7 @@ from klaude_code.agent.context_hygiene import (
 from klaude_code.llm.anthropic.input import convert_history_to_input
 from klaude_code.protocol import message, tools
 from klaude_code.session import Session
-from klaude_code.tool.core.offload import HeadTailOffloadStrategy
+from klaude_code.tool.core.offload import offload_tool_output
 
 
 def _batch(
@@ -139,8 +139,9 @@ def test_write_watermark_resets_on_compaction_and_rewind(tmp_path: Path) -> None
 
 
 def test_pruning_batches_offloaded_outputs_without_losing_recent_results_or_skills(tmp_path: Path) -> None:
-    strategy = HeadTailOffloadStrategy(max_length=12_000, head_chars=4_500, tail_chars=4_500, offload_dir=str(tmp_path))
-    offloaded = strategy.process("z" * 25_000)
+    offloaded = offload_tool_output(
+        "z" * 25_000, max_length=12_000, head_chars=4_500, tail_chars=4_500, offload_dir=tmp_path
+    )
     assert offloaded.offloaded_path is not None
     assert Path(offloaded.offloaded_path).read_text() == "z" * 25_000
 
@@ -182,9 +183,9 @@ def test_pruning_batches_offloaded_outputs_without_losing_recent_results_or_skil
 
 def test_context_hygiene_preserves_prefix_of_replayed_sonnet_signature(tmp_path: Path) -> None:
     model = "claude-sonnet-4-5"
-    offloaded = HeadTailOffloadStrategy(
-        max_length=22_000, head_chars=9_000, tail_chars=9_000, offload_dir=str(tmp_path)
-    ).process("z" * 40_000)
+    offloaded = offload_tool_output(
+        "z" * 40_000, max_length=22_000, head_chars=9_000, tail_chars=9_000, offload_dir=tmp_path
+    )
     older_tool = _batch(
         message.ToolCallPart(call_id="offloaded", tool_name=tools.BASH, arguments_json="{}"), offloaded.output
     )

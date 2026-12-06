@@ -16,9 +16,8 @@ from klaude_code.llm.registry import create_llm_client
 from klaude_code.log import log_debug
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import ImageUIExtra
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc
+from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
 from klaude_code.tool.file.fs import image_mime_type, is_supported_image_file, session_images_dir
 from klaude_code.workspace import resolve_workspace_path
 
@@ -100,7 +99,7 @@ class LookAtTool(ToolABC):
 
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=False)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

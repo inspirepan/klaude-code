@@ -252,7 +252,7 @@ def select_history(target: str | None = None) -> SessionSummary | None:
         try:
             selected = resolve_session_target(sessions, target)
         except SessionTargetError as exc:
-            if exc.status_code == 404:
+            if exc.kind == "not_found":
                 raise ValueError(f"Session not found: {target}") from None
             raise
         _reject_active(selected)

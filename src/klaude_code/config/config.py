@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from klaude_code.auth.env import get_auth_env
 from klaude_code.config.builtin_config import get_builtin_config
 from klaude_code.protocol import llm_param
+from klaude_code.protocol.model_catalog import ModelCatalogEntry
 from klaude_code.protocol.models.cache_warming import CacheWarmingMode
 from klaude_code.protocol.sub_agent import iter_sub_agent_profiles
 
@@ -27,14 +28,6 @@ _ENV_VAR_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*(?:\|[A-Za-z_][A-Za-
 # Unanchored variant for extracting every ${...} reference from a value.
 _ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*(?:\|[A-Za-z_][A-Za-z0-9_]*)*)\}")
 _REMOVED_PROVIDER_NAMES = {"copilot", "github-copilot"}
-
-
-def describe_model_unavailable(model_selector: str, diagnosis: "ModelDiagnosis") -> str:
-    """Render a model availability failure as a 400 detail string."""
-    detail = f"model '{model_selector}' is unavailable"
-    if diagnosis.detail:
-        detail += f" ({diagnosis.detail})"
-    return detail
 
 
 class RemovedProviderError(ValueError):
@@ -1228,3 +1221,91 @@ class Config(BaseModel):
         # re-applies changes made from here on, instead of replaying this delta
         # over whatever another process wrote in the meantime.
         object.__setattr__(self, "_user_config_baseline", user_config.model_copy(deep=True))
+
+
+def _format_provider_routing(pr: llm_param.OpenRouterProviderRouting) -> str:
+    items: list[str] = []
+    if pr.sort:
+        items.append(pr.sort)
+    if pr.only:
+        items.append(" > ".join(pr.only))
+    if pr.order:
+        items.append(" > ".join(pr.order))
+    if pr.ignore:
+        items.append(f"ignore {' > '.join(pr.ignore)}")
+    return " · ".join(items) if items else ""
+
+
+def format_model_params(model_params: llm_param.LLMConfigModelParameter) -> list[str]:
+    parts: list[str] = []
+
+    if model_params.thinking:
+        if model_params.thinking.type == "adaptive":
+            parts.append("adaptive thinking")
+        elif model_params.thinking.reasoning_mode:
+            if model_params.thinking.reasoning_effort:
+                parts.append(
+                    f"reasoning {model_params.thinking.reasoning_mode} {model_params.thinking.reasoning_effort}"
+                )
+            else:
+                parts.append(f"reasoning {model_params.thinking.reasoning_mode}")
+        elif model_params.thinking.reasoning_effort:
+            parts.append(f"reasoning {model_params.thinking.reasoning_effort}")
+        if model_params.thinking.reasoning_summary:
+            parts.append(f"summary {model_params.thinking.reasoning_summary}")
+        if model_params.thinking.budget_tokens:
+            parts.append(f"thinking budget {model_params.thinking.budget_tokens}")
+
+    if model_params.effort:
+        parts.append(f"effort {model_params.effort}")
+
+    if model_params.verbosity:
+        parts.append(f"verbosity {model_params.verbosity}")
+
+    speed = getattr(model_params, "speed", None)
+    if speed:
+        parts.append(f"{speed} mode")
+    elif model_params.fast_mode:
+        parts.append("fast mode")
+
+    if model_params.cache_retention:
+        parts.append(f"cache retention {model_params.cache_retention}")
+
+    if not model_params.supports_vision:
+        parts.append("no vision")
+
+    if model_params.provider_routing:
+        parts.append(f"provider routing {_format_provider_routing(model_params.provider_routing)}")
+
+    return parts
+
+
+def build_model_catalog_entry(entry: ModelEntry) -> ModelCatalogEntry:
+    return ModelCatalogEntry(
+        selector=entry.selector,
+        model_name=entry.model_name,
+        model_label=entry.model_label,
+        provider=entry.provider,
+        provider_label=entry.provider_label,
+        model_id=entry.model_id,
+        model_alias=entry.model_alias,
+        params=format_model_params(entry),
+        supported_efforts=list(entry.supported_efforts),
+        default_effort=entry.effective_effort,
+        supported_speeds=list(entry.speeds.keys()),
+    )
+
+
+def format_model_id_for_display(config: Config, model_id: str, *, provider: str = "") -> str | None:
+    """Return None for an unknown ID, or the raw ID if matches lack a common label."""
+    provider = provider.casefold()
+    labels = {
+        model.model_label
+        for entry in config.provider_list
+        if not provider or entry.provider_name.casefold() == provider
+        for model in entry.model_list
+        if model.model_id == model_id or any(speed.model_id == model_id for speed in model.speeds.values())
+    }
+    if not labels:
+        return None
+    return (next(iter(labels)) or model_id) if len(labels) == 1 else model_id

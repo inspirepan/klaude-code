@@ -7,7 +7,8 @@ from typer.testing import CliRunner
 
 from klaude_code.cli import cost_cmd
 from klaude_code.cli.main import app
-from klaude_code.config import Config, model_display
+from klaude_code.config import Config
+from klaude_code.config import loader as config_loader
 from klaude_code.config.config import ModelConfig, ProviderConfig
 from klaude_code.protocol.llm_param import LLMClientProtocol
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
@@ -52,7 +53,7 @@ def test_cost_resolves_labels_without_changing_cached_model_keys(
             ),
         ],
     )
-    monkeypatch.setattr(model_display, "load_config", lambda: config)
+    monkeypatch.setattr(config_loader, "load_config", lambda: config)
     events = tmp_path / "events.jsonl"
     cache = tmp_path / "cost_cache.json"
     rows = [

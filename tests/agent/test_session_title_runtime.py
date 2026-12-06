@@ -465,13 +465,20 @@ def test_session_model_config_restore_keeps_main_fallback_suffix(
         emit_event=_noop_emit,
         llm_clients=LLMClients(main=template_client),
         model_profile_provider=cast_any(object()),
-        on_child_task_state_change=_noop_child_task_state_change,
-        ensure_session_actor=lambda _sid: cast_any(actor),
-        get_session_actor=lambda _sid: None,
-        get_session_actor_for_operation=lambda _op: None,
-        list_session_actors=lambda: [],
-        register_task=_noop_register_task,
-        remove_task=_noop_remove_task,
+        session_registry=cast_any(
+            type(
+                "_Reg",
+                (),
+                {
+                    "ensure_session_actor": staticmethod(lambda _sid: cast_any(actor)),
+                    "get_session_actor": staticmethod(lambda _sid: None),
+                    "get_session_actor_for_operation": staticmethod(lambda _op: None),
+                    "list_session_actors": staticmethod(lambda: []),
+                    "register_task": staticmethod(lambda **_k: None),
+                    "remove_task": staticmethod(lambda **_k: None),
+                },
+            )()
+        ),
         request_user_interaction=_noop_request_user_interaction,
     )
 
@@ -578,13 +585,20 @@ def test_refresh_session_title_prefers_fast_client(
             emit_event=_emit,
             llm_clients=LLMClients(main=main_client, fast=fast_client, compact=compact_client),
             model_profile_provider=cast_any(object()),
-            on_child_task_state_change=_noop_child_task_state_change,
-            ensure_session_actor=_unexpected_session_actor,
-            get_session_actor=lambda _sid: None,
-            get_session_actor_for_operation=lambda _op: None,
-            list_session_actors=lambda: [],
-            register_task=_noop_register_task,
-            remove_task=_noop_remove_task,
+            session_registry=cast_any(
+                type(
+                    "_Reg",
+                    (),
+                    {
+                        "ensure_session_actor": staticmethod(_unexpected_session_actor),
+                        "get_session_actor": staticmethod(lambda _sid: None),
+                        "get_session_actor_for_operation": staticmethod(lambda _op: None),
+                        "list_session_actors": staticmethod(lambda: []),
+                        "register_task": staticmethod(lambda **_k: None),
+                        "remove_task": staticmethod(lambda **_k: None),
+                    },
+                )()
+            ),
             request_user_interaction=_noop_request_user_interaction,
         )
         session = Session(work_dir=tmp_path)
@@ -622,13 +636,20 @@ def test_schedule_session_title_refresh_runs_in_background(
             emit_event=_noop_emit,
             llm_clients=LLMClients(main=client, fast=client, compact=client),
             model_profile_provider=cast_any(object()),
-            on_child_task_state_change=_noop_child_task_state_change,
-            ensure_session_actor=_unexpected_session_actor,
-            get_session_actor=lambda _sid: None,
-            get_session_actor_for_operation=lambda _op: None,
-            list_session_actors=lambda: [],
-            register_task=_noop_register_task,
-            remove_task=_noop_remove_task,
+            session_registry=cast_any(
+                type(
+                    "_Reg",
+                    (),
+                    {
+                        "ensure_session_actor": staticmethod(_unexpected_session_actor),
+                        "get_session_actor": staticmethod(lambda _sid: None),
+                        "get_session_actor_for_operation": staticmethod(lambda _op: None),
+                        "list_session_actors": staticmethod(lambda: []),
+                        "register_task": staticmethod(lambda **_k: None),
+                        "remove_task": staticmethod(lambda **_k: None),
+                    },
+                )()
+            ),
             request_user_interaction=_noop_request_user_interaction,
         )
         session = Session(work_dir=tmp_path)

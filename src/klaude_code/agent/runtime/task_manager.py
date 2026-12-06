@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.const import ProjectPaths
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events
 from klaude_code.protocol.background_task import (
@@ -192,7 +192,7 @@ class TaskManager:
     @staticmethod
     def has_durable_agent_results(owner: str, work_dir: Path) -> bool:
         """Detect interrupted/unread agents without loading or reviving tasks."""
-        directory = ProjectPaths(project_key_from_path(work_dir)).session_dir(owner) / "background_tasks"
+        directory = ProjectPaths.for_work_dir(work_dir).session_dir(owner) / "background_tasks"
         for path in directory.glob("*.json"):
             try:
                 if path.is_symlink():
@@ -280,7 +280,7 @@ class TaskManager:
             return
         if not owner or Path(owner).name != owner or owner in {".", ".."}:
             raise ValueError("Invalid owner session ID")
-        directory = ProjectPaths(project_key_from_path(work_dir)).session_dir(owner) / "background_tasks"
+        directory = ProjectPaths.for_work_dir(work_dir).session_dir(owner) / "background_tasks"
         directory.mkdir(parents=True, exist_ok=True)
         for path in directory.glob("*.json"):
             try:
@@ -318,9 +318,7 @@ class TaskManager:
 
     async def _register(self, task: BackgroundTaskSnapshot, work_dir: Path) -> None:
         await self._load(task.ref.owner_session_id, work_dir)
-        directory = (
-            ProjectPaths(project_key_from_path(work_dir)).session_dir(task.ref.owner_session_id) / "background_tasks"
-        )
+        directory = ProjectPaths.for_work_dir(work_dir).session_dir(task.ref.owner_session_id) / "background_tasks"
         self._directories[task.ref.task_id] = directory
         self._records[task.ref.task_id] = task
         self._done[task.ref.task_id] = asyncio.Event()

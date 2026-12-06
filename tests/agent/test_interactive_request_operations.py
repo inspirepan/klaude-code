@@ -19,7 +19,7 @@ from klaude_code.config.config import Config, ModelEntry
 from klaude_code.config.model_matcher import ModelMatchResult
 from klaude_code.protocol import events, llm_param, op, user_interaction
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import get_store_for_path
 
 T = TypeVar("T")
 
@@ -95,7 +95,6 @@ def _build_handler(
         emit_event=_emit_event,
         request_user_interaction=_request_user_interaction,
         current_session_id=lambda: session.id,
-        on_model_change=None,
     )
 
 
@@ -283,7 +282,6 @@ def test_model_picker_rejects_model_disabled_before_submission(target: str, isol
             emit_event=_emit,
             request_user_interaction=_request,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
         with pytest.raises(ValueError, match="disabled"):
             if target in {"main", "same-main"}:
@@ -411,7 +409,6 @@ def test_request_model_operation_uses_initial_search_text_for_picker(
             emit_event=_emit_event,
             request_user_interaction=_request_user_interaction,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_request_model(
@@ -547,7 +544,6 @@ def test_request_model_persists_effort_edits_when_selecting_current_model(
             emit_event=_emit,
             request_user_interaction=_request,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
         await handler.handle_request_model(
             op.RequestModelOperation(session_id=session.id, initial_search_text="other:high@effort-test")
@@ -656,7 +652,6 @@ def test_change_model_keeps_session_when_config_save_fails(
         emit_event=AsyncMock(),
         request_user_interaction=AsyncMock(),
         current_session_id=lambda: session.id,
-        on_model_change=None,
     )
 
     replace = Path.replace
@@ -753,7 +748,6 @@ def test_request_model_prefills_standard_speed_from_active_fallback(
             emit_event=_emit,
             request_user_interaction=_request,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
         await handler.handle_request_model(op.RequestModelOperation(session_id=session.id))
         (notice,) = emitted
@@ -815,7 +809,6 @@ def test_request_sub_agent_model_operation_selects_fast_model(monkeypatch: pytes
             emit_event=_emit_event,
             request_user_interaction=_request_user_interaction,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_request_sub_agent_model(
@@ -917,7 +910,6 @@ def test_sub_agent_model_picker_displays_labels_in_summaries_and_defaults(
         emit_event=_emit,
         request_user_interaction=_request,
         current_session_id=lambda: session.id,
-        on_model_change=None,
     )
     arun(handler.handle_request_sub_agent_model(op.RequestSubAgentModelOperation(session_id=session.id)))
 
@@ -1012,7 +1004,6 @@ def test_request_sub_agent_model_operation_selects_compact_model(
             emit_event=_emit_event,
             request_user_interaction=_request_user_interaction,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_request_sub_agent_model(
@@ -1070,7 +1061,6 @@ def test_change_sub_agent_model_always_persists_to_config(
             emit_event=_emit_event,
             request_user_interaction=_unexpected_request,
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_change_sub_agent_model(
@@ -1118,7 +1108,6 @@ def test_change_sub_agent_model_clears_config_on_default(monkeypatch: pytest.Mon
             emit_event=_emit_event,
             request_user_interaction=cast(Any, object()),
             current_session_id=lambda: session.id,
-            on_model_change=None,
         )
 
         await handler.handle_change_sub_agent_model(

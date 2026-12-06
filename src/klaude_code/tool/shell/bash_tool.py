@@ -11,11 +11,10 @@ from pydantic import BaseModel, Field
 from klaude_code.const import BASH_DEFAULT_TIMEOUT_MS, BASH_DEFAULT_WAIT_MS
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import BashUIExtra
-from klaude_code.tool.core.abc import ToolABC, load_desc
+from klaude_code.tool.core.abc import ToolABC, load_desc, register
 from klaude_code.tool.core.ansi import strip_ansi
 from klaude_code.tool.core.context import ToolContext
 from klaude_code.tool.core.offload import ToolResultWithOutputPath, preserve_bash_output
-from klaude_code.tool.core.registry import register
 from klaude_code.tool.shell.command_safety import is_safe_command
 from klaude_code.tool.shell.file_tracking import ShellFileTracker
 from klaude_code.tool.shell.task_manager import ShellTaskManager

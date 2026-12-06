@@ -25,12 +25,12 @@ from klaude_code.agent.session_stats import accumulate_session_usage
 from klaude_code.app.runtime_facade import RuntimeFacade
 from klaude_code.config.config import Config, ModelConfig, ProviderConfig
 from klaude_code.control.event_bus import EventBus, EventSubscription
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC
 from klaude_code.protocol import events, llm_param, message, op, tools, user_interaction
 from klaude_code.protocol.background_task import TaskRequest, format_task_response
 from klaude_code.protocol.models import SessionIdUIExtra, SubAgentState, TaskMetadataItem, Usage
 from klaude_code.protocol.sub_agent import SubAgentResult, is_sub_agent_tool
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 from klaude_code.session.session import Session
 from klaude_code.tool import ToolABC, WriteTool, get_tool_schemas
 from klaude_code.tool.agent_tool import AgentTool
@@ -100,7 +100,7 @@ class _SlowSubAgentTool(ToolABC):
 
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=True)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

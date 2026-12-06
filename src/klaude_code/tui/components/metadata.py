@@ -6,7 +6,6 @@ from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderR
 from rich.text import Text
 from rich.tree import Tree
 
-from klaude_code.config.formatters import format_number
 from klaude_code.const import LOW_CACHE_HIT_RATE_THRESHOLD
 from klaude_code.protocol import events
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem
@@ -14,6 +13,7 @@ from klaude_code.tui.components.common import (
     create_grid,
     format_compact_token_values,
     format_elapsed_compact,
+    format_number,
     format_pascal_case,
 )
 from klaude_code.tui.components.rich.theme import ThemeKey

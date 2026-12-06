@@ -18,7 +18,7 @@ from klaude_code.prompts.compaction import (
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import DiffFileDiff, DiffUIExtra, FileStatus
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import close_default_store
+from klaude_code.session.store import close_default_store
 
 
 def arun[T](coro: Coroutine[Any, Any, T]) -> T:

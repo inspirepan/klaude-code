@@ -21,11 +21,15 @@ from klaude_code.const import (
 )
 from klaude_code.protocol import llm_param, message, tools
 from klaude_code.protocol.models import WebSearchUIExtra
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc
+from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
-from klaude_code.tool.web.external_content import wrap_web_content
-from klaude_code.tool.web.web_cache import get_cached, make_cache_key, set_cached
+from klaude_code.tool.web._common import (
+    NoRedirectHandler,
+    get_cached,
+    make_cache_key,
+    set_cached,
+    wrap_web_content,
+)
 
 _BRAVE_LLM_CONTEXT_URL = "https://api.search.brave.com/res/v1/llm/context"
 _EXA_SEARCH_URL = "https://api.exa.ai/search"
@@ -68,22 +72,7 @@ class _ResolvedProvider:
     model: str | None
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects so API-key headers are never forwarded to another origin."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> None:
-        return None
-
-
-_opener = urllib.request.build_opener(_NoRedirectHandler)
+_opener = urllib.request.build_opener(NoRedirectHandler)
 
 
 def _fetch_json(req: urllib.request.Request, timeout: int) -> dict[str, Any]:
@@ -438,7 +427,7 @@ def _format_results(results: list[SearchResult], answer: str | None = None) -> s
 class WebSearchTool(ToolABC):
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=False)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

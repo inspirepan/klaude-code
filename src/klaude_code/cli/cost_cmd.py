@@ -16,7 +16,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from klaude_code.agent.session_stats import format_cost, format_tokens
-from klaude_code.config.model_display import format_model_id_for_display, load_model_display_config
+from klaude_code.config import format_model_id_for_display, load_model_display_config
 from klaude_code.protocol import message
 from klaude_code.protocol.models import TaskMetadata, TaskMetadataItem, Usage
 from klaude_code.session.codec import decode_jsonl_line

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
@@ -46,14 +47,17 @@ def test_manual_recap_emits_spinner_events_but_auto_does_not(
             emitted.append(event)
 
         def _register_task(
-            _session_id: str,
-            _operation_id: str,
-            _task_id: str,
+            *,
+            session_id: str,
+            operation_id: str,
+            task_id: str,
             task: asyncio.Task[None],
         ) -> None:
+            del session_id, operation_id, task_id
             registered_tasks.append(task)
 
-        def _remove_task(_session_id: str, _task_id: str) -> None:
+        def _remove_task(*, session_id: str, task_id: str) -> None:
+            del session_id, task_id
             return None
 
         async def _drain_registered_tasks() -> None:
@@ -61,17 +65,19 @@ def test_manual_recap_emits_spinner_events_but_auto_does_not(
                 task = registered_tasks.pop(0)
                 await task
 
-        handler = AgentOperationHandler(
-            emit_event=_emit,
-            llm_clients=LLMClients(main=client, fast=client, compact=client),
-            model_profile_provider=cast_any(object()),
-            on_child_task_state_change=_noop_child_task_state_change,
+        stub_registry = SimpleNamespace(
             ensure_session_actor=_unexpected_session_actor,
             get_session_actor=lambda _sid: None,
             get_session_actor_for_operation=lambda _op: None,
             list_session_actors=lambda: [],
             register_task=_register_task,
             remove_task=_remove_task,
+        )
+        handler = AgentOperationHandler(
+            emit_event=_emit,
+            llm_clients=LLMClients(main=client, fast=client, compact=client),
+            model_profile_provider=cast_any(object()),
+            session_registry=cast_any(stub_registry),
             request_user_interaction=_noop_request_user_interaction,
         )
 

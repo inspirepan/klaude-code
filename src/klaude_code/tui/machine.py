@@ -12,7 +12,6 @@ from rich.cells import cell_len, set_cell_size
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 
-from klaude_code.config.formatters import format_number
 from klaude_code.const import (
     SIGINT_DOUBLE_PRESS_EXIT_TEXT,
     STATUS_COMPACTING_TEXT,
@@ -101,6 +100,7 @@ from klaude_code.tui.components.common import (
     format_elapsed_compact,
     format_model_with_effort,
     format_more_lines_indicator,
+    format_number,
     format_pascal_case,
 )
 from klaude_code.tui.components.rich import status as r_status

@@ -15,7 +15,7 @@ from klaude_code.cli import history
 from klaude_code.protocol import message
 from klaude_code.session import Session
 from klaude_code.session.codec import encode_jsonl_line
-from klaude_code.session.store_registry import close_default_store, get_store_for_path
+from klaude_code.session.store import close_default_store, get_store_for_path
 from klaude_code.tui.input.draft_store import SessionDraftStore
 
 

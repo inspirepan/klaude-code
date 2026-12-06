@@ -20,6 +20,7 @@ from klaude_code.protocol.models.session_status import (
 
 if TYPE_CHECKING:
     from klaude_code.control.runtime.registry import SessionRegistry
+    from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 
 type RuntimeStateLiteral = Literal["idle", "running", "waiting_user_input"]
 
@@ -95,3 +96,13 @@ def live_descendant_session_ids(registry: SessionRegistry, session_id: str) -> s
                 result.add(child)
                 queue.append(child)
     return result
+
+
+def pending_requests_in_tree(registry: SessionRegistry, session_id: str) -> list[PendingUserInteractionRequest]:
+    """Pending interaction requests across a session and its live descendants."""
+    return [
+        request
+        for target in (session_id, *sorted(live_descendant_session_ids(registry, session_id)))
+        if (target_actor := registry.get_session_actor(target)) is not None
+        for request in target_actor.pending_requests_snapshot()
+    ]

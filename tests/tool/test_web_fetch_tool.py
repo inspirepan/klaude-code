@@ -12,11 +12,11 @@ from unittest.mock import patch
 
 from klaude_code.tool import WebFetchTool
 from klaude_code.tool.core.context import TodoContext, ToolContext
-from klaude_code.tool.web.external_content import (
+from klaude_code.tool.web._common import (
     _BOUNDARY_END,  # pyright: ignore[reportPrivateUsage]
     _BOUNDARY_START,  # pyright: ignore[reportPrivateUsage]
 )
-from klaude_code.tool.web.web_cache import _cache as web_cache  # pyright: ignore[reportPrivateUsage]
+from klaude_code.tool.web._common import _cache as web_cache  # pyright: ignore[reportPrivateUsage]
 from klaude_code.tool.web.web_fetch_tool import (
     _READABILITY_MAX_HTML_CHARS,  # pyright: ignore[reportPrivateUsage]
     _RETRY_HTTP_STATUS_CODES,  # pyright: ignore[reportPrivateUsage]
@@ -237,7 +237,7 @@ class TestWebFetchTool:
     def test_ssrf_blocks_dns_to_private(self) -> None:
         """Domain that resolves to a private IP should be blocked."""
         fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
-        with patch("klaude_code.tool.web.ssrf.socket.getaddrinfo", return_value=fake_addrinfo):
+        with patch("klaude_code.tool.web._common.socket.getaddrinfo", return_value=fake_addrinfo):
             args = WebFetchTool.WebFetchArguments(url="http://evil.example.com/steal").model_dump_json()
             result = asyncio.run(WebFetchTool.call(args, _tool_context()))
             assert result.status == "error"

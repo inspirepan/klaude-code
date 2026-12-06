@@ -474,7 +474,7 @@ def test_cancelled_question_retains_follow_up_without_blocking_later_steering(
             await asyncio.sleep(0.1)
             assert inputs == [["initial"]] and agent.follow_up_count() == 1
             assert owner._scheduler is not None
-            assert not owner._scheduler.has_live_steering(owner.session_id)
+            assert not owner._scheduler.continuation(owner.session_id).automatic
             await owner.submit_and_wait(
                 op.SteerAgentOperation(session_id=owner.session_id, input=message.UserInputPayload(text="steering"))
             )
@@ -823,7 +823,7 @@ def test_ipc_does_not_ack_failed_metadata_write_and_retry_is_durable(
     local_group, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from klaude_code.session import Session, store
-    from klaude_code.session.store_registry import get_store_for_path
+    from klaude_code.session.store import get_store_for_path
 
     async def run() -> None:
         async with local_group() as env:

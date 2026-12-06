@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -94,3 +95,12 @@ type UserInteractionResponsePayload = AskUserQuestionResponsePayload | Operation
 class UserInteractionResponse(BaseModel):
     status: Literal["submitted", "cancelled"]
     payload: UserInteractionResponsePayload | None = None
+
+
+@dataclass(frozen=True)
+class PendingUserInteractionRequest:
+    request_id: str
+    session_id: str
+    source: UserInteractionSource
+    tool_call_id: str | None
+    payload: UserInteractionRequestPayload

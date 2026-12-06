@@ -35,9 +35,7 @@ def test_display_consumer_resubscribes_after_overflow() -> None:
         holder = SubscriptionHolder(subscription=bus.subscribe(None))
         display = _RecordingDisplay()
 
-        consumer = asyncio.create_task(
-            _consume_display_from_subscription(bus, holder, display)  # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
-        )
+        consumer = asyncio.create_task(_consume_display_from_subscription(bus, holder, display.consume_envelope))
         # Overflow before the consumer drains: fill to maxsize, then one more
         # publish disconnects the subscriber.
         for _ in range(5):
@@ -55,7 +53,6 @@ def test_display_consumer_resubscribes_after_overflow() -> None:
         # EndEvent still terminates the loop cleanly.
         await bus.publish(events.EndEvent(session_id="s2"))
         await asyncio.wait_for(consumer, timeout=1)
-        assert display.stopped
 
     asyncio.run(_run())
 

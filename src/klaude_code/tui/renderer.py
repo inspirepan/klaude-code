@@ -21,7 +21,6 @@ from rich.segment import Segment
 from rich.style import Style, StyleType
 from rich.text import Text
 
-from klaude_code.config.formatters import format_number
 from klaude_code.const import (
     MARKDOWN_LEFT_MARGIN,
     MARKDOWN_RIGHT_MARGIN,
@@ -120,7 +119,7 @@ from klaude_code.tui.components.background_tasks import (
     task_label,
     unreported_finished_tasks,
 )
-from klaude_code.tui.components.common import format_more_lines_indicator, format_pascal_case
+from klaude_code.tui.components.common import format_more_lines_indicator, format_number, format_pascal_case
 from klaude_code.tui.components.diffs import EXPAND_DIFFS_HINT, FOLD_DOC_PREVIEW_LINES
 from klaude_code.tui.components.rich.clip import MaxLines
 from klaude_code.tui.components.rich.markdown import MarkdownStream, NoInsetMarkdown, ThinkingMarkdown

@@ -8,7 +8,7 @@ from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
 
-from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.const import ProjectPaths
 from klaude_code.tui.workspace import active_work_dir
 
 _MAX_DRAFT_BYTES = 256 * 1024
@@ -23,7 +23,7 @@ class SessionDraftStore:
         if base_dir is None:
             with suppress(OSError, RuntimeError, ValueError):
                 if project is None:
-                    project = ProjectPaths(project_key_from_path(active_work_dir()))
+                    project = ProjectPaths.for_work_dir(active_work_dir())
                 base_dir = project.base_dir / "input" / "drafts"
         self._base_dir = base_dir
 

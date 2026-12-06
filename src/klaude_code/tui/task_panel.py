@@ -2,12 +2,24 @@
 
 import asyncio
 from collections.abc import Callable
+from typing import Protocol
 
-from klaude_code.protocol.background_task import ACTIVE_TASK_STATUSES, BackgroundTaskSnapshot, TaskRequest
-from klaude_code.tui.client.base import RuntimeClient
+from klaude_code.protocol.background_task import (
+    ACTIVE_TASK_STATUSES,
+    BackgroundTaskSnapshot,
+    TaskRequest,
+    TaskResponse,
+)
+from klaude_code.protocol.peer import PeerReceipt
 from klaude_code.tui.input.prompt_toolkit import PromptToolkitInput
 from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.selector import SelectItem
+
+
+class TaskPanelClient(Protocol):
+    async def manage_tasks(self, request: TaskRequest) -> TaskResponse: ...
+
+    async def send_task_message(self, task_id: str, body: str) -> PeerReceipt: ...
 
 
 def _item(label: str, value: str) -> SelectItem[str]:
@@ -20,7 +32,7 @@ def task_label(task: BackgroundTaskSnapshot) -> str:
 
 class TaskPanel:
     def __init__(
-        self, client: RuntimeClient, prompt: PromptToolkitInput, attention: Callable[[], dict[str, str]]
+        self, client: TaskPanelClient, prompt: PromptToolkitInput, attention: Callable[[], dict[str, str]]
     ) -> None:
         self.client = client
         self.prompt = prompt

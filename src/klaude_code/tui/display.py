@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from typing import Any, override
+from typing import Any
 
-from klaude_code.app.ports import DisplayABC
 from klaude_code.control.event_tape import EventTape, apply_retractions
 from klaude_code.log import DebugType, is_debug_enabled, log_debug
 from klaude_code.protocol import events
@@ -25,7 +24,7 @@ from klaude_code.tui.terminal.tty_state import scrollback_write_in_flight, stdou
 from klaude_code.tui.transcript_detail import Detail, TranscriptDetail
 
 
-class TUIDisplay(DisplayABC):
+class TUIDisplay:
     """Interactive terminal display using Rich for rendering."""
 
     _CONTINUE_PROMPT_SUGGESTION = "/continue"
@@ -131,7 +130,6 @@ class TUIDisplay(DisplayABC):
         # A task cancelled before its first step never reaches its finally.
         task.add_done_callback(lambda _task: release())
 
-    @override
     async def consume_envelope(self, envelope: events.EventEnvelope) -> None:
         previous, release = self._reserve_display_operation()
         try:
@@ -301,7 +299,6 @@ class TUIDisplay(DisplayABC):
             return
         self._set_prompt_suggestion(suggestion)
 
-    @override
     async def start(self) -> None:
         self._create_bg_task(self._watch_event_loop_stalls())
 
@@ -337,7 +334,6 @@ class TUIDisplay(DisplayABC):
             if sampler is not None:
                 sampler.close()
 
-    @override
     async def stop(self) -> None:
         clear_terminal_title_locator()
         self._stopped = True

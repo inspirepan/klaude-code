@@ -21,7 +21,7 @@ from klaude_code.agent.away_summary import AwaySummaryCoordinator
 from klaude_code.app.process_lifecycle import cancel_on_termination
 from klaude_code.app.session_lease import SessionInUseError, SessionLease
 from klaude_code.config import load_config
-from klaude_code.const import ProjectPaths, project_key_from_path
+from klaude_code.const import ProjectPaths
 from klaude_code.log import DebugType, log, log_console, log_debug
 from klaude_code.protocol import events, op, user_interaction
 from klaude_code.protocol.llm_param import next_effort
@@ -109,7 +109,7 @@ def _split_queue_edit_payload(user_input: UserInputPayload) -> tuple[UserInputPa
 
 
 def _trash_unused_sessions(session_ids: set[str], work_dir: Path) -> None:
-    project = ProjectPaths(project_key_from_path(work_dir))
+    project = ProjectPaths.for_work_dir(work_dir)
     drafts = SessionDraftStore(project=project)
     if trash := shutil.which("trash"):
         command = [trash]
@@ -1092,7 +1092,7 @@ async def _run_local_ui(
             user_input = UserInputPayload(text=text, images=user_input.images)
 
         with diagnostic_phase("input.publish", client.session_id):
-            await client.emit_user_message(
+            await client.emit_local_event(
                 events.UserMessageEvent(content=user_input.text, session_id=client.session_id, images=user_input.images)
             )
 

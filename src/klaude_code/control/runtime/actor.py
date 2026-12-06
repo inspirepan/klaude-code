@@ -8,9 +8,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from klaude_code.control.event_bus import detached_context
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events, llm_param, op, user_interaction
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 
 if TYPE_CHECKING:
     from klaude_code.agent.agent import Agent

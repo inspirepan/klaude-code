@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -18,8 +17,8 @@ from typing import Any, Literal
 
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.app.runtime_facade import RuntimeFacade
-from klaude_code.app.session_index import SessionIndex, SessionSummary, resolve_session_work_dir_fast
-from klaude_code.app.session_state import derive_session_status, live_descendant_session_ids
+from klaude_code.app.session_index import resolve_session_work_dir_fast
+from klaude_code.app.session_state import derive_session_status, pending_requests_in_tree
 from klaude_code.control.event_bus import EventBus, EventSubscription, detached_context, detached_event_context
 from klaude_code.log import DebugType, log_debug, log_info
 from klaude_code.protocol import events, message, op
@@ -37,57 +36,18 @@ from klaude_code.protocol.models.session_status import (
 )
 from klaude_code.protocol.peer import PeerMessage, PeerReceipt, validate_external_message_id
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import get_store_for_path
-
-_ACTIVITY_ARG_KEYS = (
-    "command",
-    "file_path",
-    "path",
-    "pattern",
-    "prompt",
-    "description",
-    "url",
-    "question",
-    "skill",
-)
-
-
-def format_tool_call_activity(tool_name: str, arguments: str, *, max_len: int = 80) -> str:
-    """Render a tool call as a one-line activity label, e.g. ``Bash: uv run pytest``."""
-    detail = ""
-    try:
-        parsed: Any = json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
-        parsed = None
-    if isinstance(parsed, dict):
-        for key in _ACTIVITY_ARG_KEYS:
-            value = parsed.get(key)
-            if isinstance(value, str) and value.strip():
-                detail = value.strip()
-                break
-        else:
-            detail = json.dumps(parsed, ensure_ascii=False)
-    elif arguments:
-        detail = arguments
-    detail = " ".join(detail.split())
-    label = f"{tool_name}: {detail}" if detail else tool_name
-    if len(label) > max_len:
-        label = label[: max_len - 1] + "…"
-    return label
+from klaude_code.session.store import get_store_for_path
 
 
 @dataclass
 class _SessionActivity:
-    current_tool_call: tuple[str, str] | None = None  # (tool_name, arguments)
     failed: bool = False
     interrupted: bool = False
-    finished_at: float | None = None
 
 
 class SessionActivityTracker:
     """Tracks per-session live activity from the event stream.
 
-    - current tool call: last ToolCallEvent, cleared on turn boundaries
     - failed: the last turn *ended* with a fatal ErrorEvent (cleared on the
       next turn). Two invariants from agent/task.py keep this honest:
       ``can_retry=True`` errors continue the task loop, and TaskFinishEvent is
@@ -111,42 +71,21 @@ class SessionActivityTracker:
         session_id = event.session_id
         if not session_id or session_id == "__app__":
             return
-        if isinstance(event, events.ToolCallEvent):
-            entry = self._entry(session_id)
-            entry.current_tool_call = (event.tool_name, event.arguments)
-            return
         if isinstance(event, events.TaskStartEvent) or (
             isinstance(event, events.UserMessageEvent) and _is_operator_input(event)
         ):
             entry = self._entry(session_id)
             entry.failed = False
             entry.interrupted = False
-            entry.current_tool_call = None
-            entry.finished_at = None
             return
         if isinstance(event, events.InterruptEvent):
             entry = self._entry(session_id)
             # An Esc that resumes the queue is not a stop: leaving the flag
             # set would block the steering drain this interrupt asked for.
             entry.interrupted = not event.resume_follow_ups
-            entry.current_tool_call = None
-            entry.finished_at = time.time()
             return
-        if isinstance(event, events.TaskFinishEvent):
-            entry = self._entry(session_id)
-            entry.current_tool_call = None
-            entry.finished_at = time.time()
-            return
-        if isinstance(event, events.ErrorEvent):
-            entry = self._entry(session_id)
-            if not event.can_retry:
-                entry.failed = True
-            entry.current_tool_call = None
-            entry.finished_at = time.time()
-
-    def current_tool_call(self, session_id: str) -> tuple[str, str] | None:
-        entry = self._by_session.get(session_id)
-        return entry.current_tool_call if entry is not None else None
+        if isinstance(event, events.ErrorEvent) and not event.can_retry:
+            self._entry(session_id).failed = True
 
     def is_failed(self, session_id: str) -> bool:
         entry = self._by_session.get(session_id)
@@ -207,13 +146,9 @@ class HeadlessRuntime:
         self,
         runtime: RuntimeFacade,
         *,
-        max_running: int = 8,
-        index: SessionIndex | None = None,
         task_result_coalesce_seconds: float = 0.5,
     ) -> None:
         self._runtime = runtime
-        self._index = index
-        self._max_running = max(1, max_running)
         self.tracker = SessionActivityTracker()
         self._running: set[str] = set()
         self._queue: deque[QueuedRun] = deque()
@@ -246,13 +181,8 @@ class HeadlessRuntime:
         self._restored_facts: dict[str, SessionRuntimeFacts] = {}
         self._last_status: dict[str, SessionStatus] = {}
         self._durable_pending: set[str] = set()
-        self._restoring_steering: set[str] = set()
         self._resumed_result_owners: set[str] = set()
         self._restored_pending_agents: set[str] = set()
-
-    @property
-    def max_running(self) -> int:
-        return self._max_running
 
     def start(self, event_bus: EventBus) -> None:
         if self._consumer_task is not None:
@@ -260,106 +190,53 @@ class HeadlessRuntime:
         self._closing = False
         self._consumer_task = asyncio.create_task(self._consume_events(event_bus))
 
-    def restore(self, summaries: list[SessionSummary], *, schedule: bool = True) -> None:
-        """Restore durable queued turns, steering messages, and failed state."""
-        restored: list[QueuedRun] = []
-        for summary in summaries:
-            work_dir = Path(summary.work_dir)
-            session = Session.load_meta(summary.id, work_dir=work_dir)
-            active = session.runtime.active_turn
-            if active is not None and active.started:
-                session.runtime.last_turn = SessionTurnResult(
-                    id=active.id, result="interrupted", reason="process_restart"
+    def restore_session(self, session_id: str, work_dir: Path) -> None:
+        """Restore durable queued turns, steering messages, and paused/failed state."""
+        session = Session.load_meta(session_id, work_dir=work_dir)
+        active = session.runtime.active_turn
+        if active is not None and active.started:
+            session.runtime.last_turn = SessionTurnResult(id=active.id, result="interrupted", reason="process_restart")
+            session.runtime.active_turn = None
+            session.runtime.control = SessionControl(paused=True, reason="process_restart")
+            session.persist_runtime()
+        queued = session.headless_queued_turn
+        if (
+            queued is not None
+            and queued.id != session.runtime.completed_input_id
+            and not (active is not None and active.id == queued.id and not active.started)
+            and not session.runtime.control.paused
+        ):
+            session.runtime.control = SessionControl(paused=True, reason="execution_state_unknown")
+            session.persist_runtime()
+        if TaskManager.has_durable_agent_results(session_id, work_dir):
+            self._restored_pending_agents.add(session_id)
+            session.runtime.control = SessionControl(paused=True, reason="process_restart")
+            session.persist_runtime()
+        self._restored_facts[session_id] = session.runtime
+        if session.headless_queued_turn or session.steering_queue or session.follow_up_queue:
+            self._durable_pending.add(session_id)
+        if session.runtime.control.paused:
+            self._wake_paused.add(session_id)
+        if session.runtime.error is not None:
+            self.tracker.restore_failed(session_id)
+        if session.headless_queued_turn is not None:
+            queued_turn = session.headless_queued_turn
+            if session.runtime.completed_input_id == queued_turn.id:
+                Session.persist_headless_queued_turn(
+                    session_id,
+                    work_dir,
+                    expected_turn_id=queued_turn.id,
                 )
-                session.runtime.active_turn = None
-                session.runtime.control = SessionControl(paused=True, reason="process_restart")
-                session.persist_runtime()
-            queued = session.headless_queued_turn
-            if (
-                queued is not None
-                and queued.id != session.runtime.completed_input_id
-                and not (active is not None and active.id == queued.id and not active.started)
-                and not session.runtime.control.paused
-            ):
-                session.runtime.control = SessionControl(paused=True, reason="execution_state_unknown")
-                session.persist_runtime()
-            if TaskManager.has_durable_agent_results(summary.id, work_dir):
-                self._restored_pending_agents.add(summary.id)
-                session.runtime.control = SessionControl(paused=True, reason="process_restart")
-                session.persist_runtime()
-            self._restored_facts[summary.id] = session.runtime
-            if session.headless_queued_turn or session.steering_queue or session.follow_up_queue:
-                self._durable_pending.add(summary.id)
-            if session.runtime.control.paused:
-                self._wake_paused.add(summary.id)
-            if session.runtime.error is not None:
-                self.tracker.restore_failed(summary.id)
-            if session.headless_queued_turn is not None:
-                queued_turn = session.headless_queued_turn
-                if session.runtime.completed_input_id == queued_turn.id:
-                    Session.persist_headless_queued_turn(
-                        summary.id,
-                        work_dir,
-                        expected_turn_id=queued_turn.id,
-                    )
-                    session.headless_queued_turn = None
-                elif schedule and not session.runtime.control.paused and session.runtime.error is None:
-                    restored.append(
-                        QueuedRun(
-                            session_id=summary.id,
-                            queued=queued_turn,
-                            work_dir=work_dir,
-                        )
-                    )
-            while session.steering_queue and session.runtime.completed_input_id == session.steering_queue[0].id:
-                session.set_steering_queue(session.steering_queue[1:])
-            if (
-                schedule
-                and session.headless_queued_turn is None
-                and (session.steering_queue or session.follow_up_queue)
-                and not session.runtime.control.paused
-                and session.runtime.error is None
-            ):
-                if summary.spawn_kind == "headless":
-                    restored.append(
-                        QueuedRun(
-                            session_id=summary.id,
-                            queued=(session.steering_queue or session.follow_up_queue)[0],
-                            work_dir=work_dir,
-                            kind="steering",
-                        )
-                    )
-                else:
-                    self._restoring_steering.add(summary.id)
-                    task = asyncio.create_task(
-                        self._restore_interactive_steering(summary.id, work_dir), context=detached_context()
-                    )
-                    self._watch_tasks.add(task)
-                    task.add_done_callback(self._watch_tasks.discard)
-        for entry in sorted(restored, key=lambda item: item.queued.enqueued_at):
-            self._enqueue(entry)
-        self._pump()
-
-    async def _restore_interactive_steering(self, session_id: str, work_dir: Path) -> None:
-        try:
-            await self._ensure_agent(session_id, work_dir)
-            self._schedule_steering_drain(session_id)
-        except Exception as exc:
-            log_info(
-                f"[headless] could not restore queued input for {session_id[:8]}: {exc}",
-                debug_type=DebugType.EXECUTION,
-            )
-            await self._persist_failed(session_id, failed=True)
-        finally:
-            self._restoring_steering.discard(session_id)
-            await self.publish_statuses(session_id)
+                session.headless_queued_turn = None
+        while session.steering_queue and session.runtime.completed_input_id == session.steering_queue[0].id:
+            session.set_steering_queue(session.steering_queue[1:])
 
     def _status_session(self, session_id: str) -> Session | None:
         actor = self._runtime.session_registry.get_session_actor(session_id)
         agent = actor.get_agent() if actor is not None else None
         if agent is not None:
             return agent.session
-        work_dir = resolve_session_work_dir_fast(self._index, Path.home(), session_id)
+        work_dir = resolve_session_work_dir_fast(None, Path.home(), session_id)
         return Session.load_meta(session_id, work_dir) if work_dir is not None else None
 
     def runtime_facts(self, session_id: str, fallback: SessionRuntimeFacts | None = None) -> SessionRuntimeFacts:
@@ -380,7 +257,6 @@ class HeadlessRuntime:
         agent = actor.get_agent() if actor is not None else None
         queue = (
             session_id in self._queued_by_id
-            or session_id in self._restoring_steering
             or bool(agent is not None and agent.peek_next_steering())
             or bool(agent is not None and agent.session.follow_up_queue and _next_queued_input(agent) is not None)
         )
@@ -436,9 +312,7 @@ class HeadlessRuntime:
                 source_session_id=request.session_id,
                 request_id=request.request_id,
             )
-            for target in (session_id, *sorted(live_descendant_session_ids(registry, session_id)))
-            if (target_actor := registry.get_session_actor(target)) is not None
-            for request in target_actor.pending_requests_snapshot()
+            for request in pending_requests_in_tree(registry, session_id)
         ]
         tasks = self._runtime.task_manager.session_tasks_snapshot(session_id)
         owned = SessionOwnedTasks(
@@ -719,14 +593,6 @@ class HeadlessRuntime:
                 self.clear_turn_starting(session_id, operation.id)
                 raise
 
-    def nudge_steering_drain(self, session_id: str) -> None:
-        """Kick the drain for a session that may hold a persisted queue.
-
-        Re-arm permitted work after actor rehydration without treating history restoration
-        as operator input. Paused and failed queues remain blocked.
-        """
-        self._schedule_steering_drain(session_id)
-
     def mark_session_active(self, session_id: str) -> None:
         """Lift the kill/failed latches without scheduling a drain.
 
@@ -956,19 +822,6 @@ class HeadlessRuntime:
             or any(not task.done() for task in self._watch_tasks)
         )
 
-    def queued_session_ids(self) -> list[str]:
-        return [entry.session_id for entry in self._queue]
-
-    def has_live_steering(self, session_id: str) -> bool:
-        """True when queued steering messages will start a turn on their own.
-
-        A latched queue (stopped session, failed turn) waits for the user, so
-        it does not make the session busy.
-        """
-
-        continuation = self.continuation(session_id)
-        return continuation.automatic and "queue" in continuation.triggers
-
     async def spawn(self, *, session_id: str, prompt: UserInputPayload, work_dir: Path) -> str:
         """Start a headless run or queue it. Returns "running" or "queued"."""
         entry = QueuedRun(session_id=session_id, queued=QueuedUserInput(input=prompt), work_dir=work_dir)
@@ -982,25 +835,6 @@ class HeadlessRuntime:
         self._stopped_sessions.discard(session_id)
         self._pump()
         return "running" if session_id in self._running else "queued"
-
-    async def send(
-        self,
-        *,
-        session_id: str,
-        prompt: UserInputPayload,
-        work_dir: Path,
-    ) -> str:
-        """Persist and schedule an idle turn, or append behind existing steering messages."""
-        self._cancel_task_result_timer(session_id)
-        lock = self._scheduling_locks.setdefault(session_id, asyncio.Lock())
-        async with lock:
-            handoff = self._launch_handoffs.get(session_id)
-            if session_id in self._running and handoff is not None:
-                await asyncio.shield(handoff)
-            await self._ensure_agent(session_id, work_dir)
-            if prompt.source in (None, "user", "bash_mode"):
-                self.mark_session_active(session_id)
-            return await self._send_locked(session_id=session_id, prompt=prompt, work_dir=work_dir)
 
     async def deliver_peer(
         self, peer: PeerMessage, work_dir: Path, *, expected_operation_id: str | None = None
@@ -1091,93 +925,6 @@ class HeadlessRuntime:
                 self._schedule_task_result_wake(peer.recipient)
             return PeerReceipt(message_id=peer.id, target=peer.recipient)
 
-    async def _send_locked(
-        self,
-        *,
-        session_id: str,
-        prompt: UserInputPayload,
-        work_dir: Path,
-    ) -> str:
-        actor = self._runtime.session_registry.get_session_actor(session_id)
-        agent = actor.get_agent() if actor is not None else None
-        busy = (
-            session_id in self._running
-            or session_id in self._queued_by_id
-            or self.turn_start_pending(session_id)
-            or (actor is not None and not actor.snapshot().is_idle)
-            or bool(self.continuation(session_id).blocked_by)
-        )
-        if busy and agent is None and session_id in self._running:
-            handoff = self._launch_handoffs.get(session_id)
-            if handoff is None:
-                raise RuntimeError(f"missing launch handoff for running session {session_id}")
-            # A cancelled request must not cancel the launch handoff shared by
-            # other requests and the launch task itself.
-            agent = await asyncio.shield(handoff)
-            actor = self._runtime.session_registry.get_session_actor(session_id)
-            registered_agent = actor.get_agent() if actor is not None else None
-            if registered_agent is None or registered_agent is not agent:
-                raise RuntimeError(f"initialized agent is unavailable for session {session_id}")
-        busy = (
-            session_id in self._running
-            or session_id in self._queued_by_id
-            or self.turn_start_pending(session_id)
-            or (actor is not None and not actor.snapshot().is_idle)
-            or bool(self.continuation(session_id).blocked_by)
-        )
-        has_steering = agent is not None and agent.peek_next_steering() is not None
-        session = agent.session if agent is not None else Session.load_meta(session_id, work_dir=work_dir)
-        if session.spawn_kind != "headless":
-            if busy or has_steering:
-                operation_id = await self._runtime.submit(op.SteerAgentOperation(session_id=session_id, input=prompt))
-                await self._runtime.wait_for(operation_id)
-                self._schedule_steering_drain(session_id)
-                return "queued"
-            await self._ensure_agent(session_id, work_dir)
-            await self._runtime.emit_event(
-                events.UserMessageEvent(
-                    content=prompt.text,
-                    session_id=session_id,
-                    images=prompt.images,
-                    source=prompt.source,
-                    peer_message=prompt.peer_message,
-                    shell_tasks=prompt.shell_tasks,
-                )
-            )
-            run = op.RunAgentOperation(session_id=session_id, input=prompt)
-            self.mark_turn_starting(session_id, run.id)
-            try:
-                await self._runtime.submit(run)
-            except BaseException:
-                self.clear_turn_starting(session_id, run.id)
-                raise
-            return "started"
-        if busy or has_steering:
-            operation_id = await self._runtime.submit(op.SteerAgentOperation(session_id=session_id, input=prompt))
-            await self._runtime.wait_for(operation_id)
-            self._schedule_steering_drain(session_id)
-            return "queued"
-        entry = QueuedRun(session_id=session_id, queued=QueuedUserInput(input=prompt), work_dir=work_dir)
-        await asyncio.to_thread(
-            Session.persist_headless_queued_turn,
-            session_id,
-            work_dir,
-            queued_turn=entry.queued,
-        )
-        self._enqueue(entry)
-        self._pump()
-        return "started" if session_id in self._running else "queued"
-
-    async def steer(
-        self,
-        *,
-        session_id: str,
-        prompt: UserInputPayload,
-        work_dir: Path,
-    ) -> str:
-        """Compatibility alias: steering never interrupts the active run."""
-        return await self.send(session_id=session_id, prompt=prompt, work_dir=work_dir)
-
     def _enqueue(self, entry: QueuedRun) -> None:
         if entry.session_id in self._queued_by_id:
             return
@@ -1210,16 +957,9 @@ class HeadlessRuntime:
                     session.headless_queued_turn = None
                 cancelled = True
             if agent is not None:
-                if agent.peek_next_steering() is not None or agent.session.follow_up_queue:
+                cleared = await agent.clear_queued_inputs(self._runtime.emit_event)
+                if cleared:
                     cancelled = True
-                agent.pop_all_steering()
-                agent.pop_all_follow_up()
-                await self._runtime.emit_event(events.FollowUpQueueChangedEvent(session_id=session_id, texts=[]))
-                await self._runtime.emit_event(
-                    events.SteeringQueueUpdatedEvent(
-                        session_id=session_id, texts=[item.text for item in agent.steering_snapshot()]
-                    )
-                )
             else:
                 if session.steering_queue or session.follow_up_queue:
                     cancelled = True
@@ -1406,7 +1146,7 @@ class HeadlessRuntime:
         if self._closing:
             return
         attempts = len(self._queue)
-        while self._queue and len(self._running) < self._max_running and attempts > 0:
+        while self._queue and attempts > 0:
             entry = self._queue.popleft()
             attempts -= 1
             if entry.session_id not in self._queued_by_id:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 from collections.abc import Awaitable, Callable, MutableMapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -54,24 +54,13 @@ class TodoContext:
     set_todos: Callable[[list[TodoItem]], None]
 
 
-@dataclass
-class SessionTodoStore:
-    """Adapter exposing session todos through an explicit interface."""
-
-    session: Session
-
-    def get(self) -> list[TodoItem]:
-        return self.session.todos
-
-    def set(self, todos: list[TodoItem]) -> None:
-        self.session.todos = todos
-
-
 def build_todo_context(session: Session) -> TodoContext:
     """Create a TodoContext backed by the given session."""
 
-    store = SessionTodoStore(session)
-    return TodoContext(get_todos=store.get, set_todos=store.set)
+    def _set_todos(todos: list[TodoItem]) -> None:
+        session.todos = todos
+
+    return TodoContext(get_todos=lambda: session.todos, set_todos=_set_todos)
 
 
 class HandoffManagerABC(Protocol):
@@ -117,31 +106,3 @@ class ToolContext:
     peer_control: PeerControlPort | None = None
     pending_input_activity: asyncio.Event | None = None
     operation_id: str | None = None
-
-    def with_record_sub_agent_session_id(self, callback: Callable[[str], None] | None) -> ToolContext:
-        return replace(self, record_sub_agent_session_id=callback)
-
-    def with_register_tool_interrupt_result_getter(
-        self, callback: Callable[[GetInterruptResultFn], None] | None
-    ) -> ToolContext:
-        return replace(self, register_tool_interrupt_result_getter=callback)
-
-    def with_request_user_interaction(self, callback: RequestUserInteraction | None) -> ToolContext:
-        return replace(self, request_user_interaction=callback)
-
-    def with_emit_tool_output_delta(self, callback: EmitToolOutputDelta | None) -> ToolContext:
-        return replace(self, emit_tool_output_delta=callback)
-
-    def with_tool_batch(
-        self,
-        *,
-        batch_id: str | None,
-        batch_index: int | None,
-        batch_size: int | None,
-    ) -> ToolContext:
-        return replace(
-            self,
-            tool_batch_id=batch_id,
-            tool_batch_index=batch_index,
-            tool_batch_size=batch_size,
-        )

@@ -2,9 +2,9 @@ from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
-from klaude_code.config.formatters import format_number
 from klaude_code.protocol import events
 from klaude_code.protocol.models import ContextCategoryKey, ContextUsageUIExtra
+from klaude_code.tui.components.common import format_number
 from klaude_code.tui.components.rich.theme import ThemeKey
 
 _GRID_COLUMNS = 20

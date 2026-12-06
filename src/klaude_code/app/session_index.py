@@ -5,7 +5,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from klaude_code.protocol.models.session_status import SessionRuntimeFacts
 from klaude_code.session.meta import meta_is_unattended, parse_runtime_facts, parse_session_timestamp, read_json_dict
@@ -267,21 +267,31 @@ def resolve_session_work_dir(home: Path, session_id: str) -> Path | None:
 
 
 class SessionTargetError(ValueError):
-    def __init__(self, message: str, *, status_code: int = 400, candidates: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: Literal["empty", "not_found", "ambiguous"] = "not_found",
+        candidates: list[str] | None = None,
+    ) -> None:
         super().__init__(message)
-        self.status_code = status_code
-        self.detail = {"message": message, "candidates": candidates} if candidates else message
+        self.kind = kind
+        self.candidates: list[str] = list(candidates) if candidates else []
 
 
 def resolve_session_target(summaries: list[SessionSummary], target: str) -> SessionSummary:
     needle = target.strip()
     if not needle:
-        raise SessionTargetError("empty target")
+        raise SessionTargetError("empty target", kind="empty")
     exact = [item for item in summaries if item.id == needle]
     named = [item for item in summaries if item.name == needle]
     matches = exact or named or [item for item in summaries if item.id.lower().startswith(needle.lower())]
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        raise SessionTargetError(f"no session matches target '{target}'", status_code=404)
-    raise SessionTargetError(f"ambiguous target '{target}'", candidates=[item.id for item in matches])
+        raise SessionTargetError(f"no session matches target '{target}'", kind="not_found")
+    raise SessionTargetError(
+        f"ambiguous target '{target}'",
+        kind="ambiguous",
+        candidates=[item.id for item in matches],
+    )

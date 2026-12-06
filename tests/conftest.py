@@ -19,7 +19,7 @@ from klaude_code.auth import base as auth_base  # noqa: E402
 from klaude_code.config import config as config_module  # noqa: E402
 from klaude_code.config.builtin_config import SUPPORTED_API_KEYS  # noqa: E402
 from klaude_code.config.loader import load_config  # noqa: E402
-from klaude_code.session.store_registry import close_default_store  # noqa: E402
+from klaude_code.session.store import close_default_store  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

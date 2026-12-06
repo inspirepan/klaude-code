@@ -90,7 +90,7 @@ def test_git_upgrade_stashes_untracked_and_restores_after_verification(
     (checkout / "local.txt").write_text("keep me")
     (checkout / "stable.txt").write_text("local edit")
     calls = _fake_uv(monkeypatch, tmp_path)
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert result.performed, result.message
     assert (checkout / "local.txt").read_text() == "keep me"
     assert (checkout / "stable.txt").read_text() == "local edit"
@@ -105,13 +105,13 @@ def test_git_upgrade_retries_install_without_losing_stash(
     del isolated_home
     (checkout / "local.txt").write_text("keep me")
     _fake_uv(monkeypatch, tmp_path, install_fails=True)
-    first = update._upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout))
+    first = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout))
     assert not first.performed and "reinstall failed" in (first.message or "")
     assert _git(checkout, "stash", "list")
     assert list((Path.home() / ".klaude" / "updates").glob("*.json"))
     _git(checkout, "remote", "set-url", "origin", "/missing/upstream")
     _fake_uv(monkeypatch, tmp_path)
-    second = update._upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout))
+    second = update.upgrade_git_install(update.INSTALL_KIND_EDITABLE, str(checkout))
     assert second.performed, second.message
     assert (checkout / "local.txt").read_text() == "keep me"
 
@@ -122,14 +122,14 @@ def test_manual_upgrade_recovers_without_cached_update(
     del isolated_home
     (checkout / "local.txt").write_text("keep me")
     _fake_uv(monkeypatch, tmp_path, install_fails=True)
-    assert not update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout)).performed
+    assert not update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout)).performed
     _fake_uv(monkeypatch, tmp_path)
     monkeypatch.setattr(
         update,
         "get_installation_info",
         lambda: update.InstallationInfo("1.2.3", update.INSTALL_KIND_LOCAL, checkout.as_uri()),
     )
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert result.performed, result.message
     assert (checkout / "local.txt").read_text() == "keep me"
 
@@ -139,7 +139,7 @@ def test_cli_recovers_after_fetch_check_fails(
 ) -> None:
     del isolated_home
     _fake_uv(monkeypatch, tmp_path, install_fails=True)
-    assert not update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout)).performed
+    assert not update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout)).performed
     _fake_uv(monkeypatch, tmp_path)
     _git(checkout, "remote", "set-url", "origin", "/missing/upstream")
     monkeypatch.setattr(
@@ -193,7 +193,7 @@ def test_failed_manual_upgrade_preserves_update_notice(
     _persist_git_update()
     _git(checkout, "checkout", "-q", "-b", "feature")
 
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not result.performed and result.message
 
     persisted = update._load_persisted_update_info()
@@ -210,7 +210,7 @@ def test_git_upgrade_refuses_concurrent_lock(
     path.parent.mkdir(parents=True)
     with path.open("a+b") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+        result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not result.performed and "already running" in (result.message or "")
 
 
@@ -220,12 +220,12 @@ def test_git_upgrade_keeps_stash_after_restore_conflict(
     del isolated_home
     (checkout / "src.txt").write_text("conflicting edit")
     _fake_uv(monkeypatch, tmp_path)
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not result.performed and "preserved" in (result.message or "")
     assert _git(checkout, "stash", "list")
     marker = update._git_upgrade_marker(str(checkout))
     assert json.loads(marker.read_text())["phase"] == "restore"
-    retry = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    retry = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not retry.performed and "manual restoration" in (retry.message or "")
 
 
@@ -234,7 +234,7 @@ def test_git_upgrade_rejects_stale_installed_entry(
 ) -> None:
     del isolated_home
     _fake_uv(monkeypatch, tmp_path, version="0.0.0")
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not result.performed and "version check" in (result.message or "")
     assert update._git_upgrade_marker(str(checkout)).exists()
 
@@ -247,7 +247,7 @@ def test_git_upgrade_does_not_move_head_when_stash_fails(
     _git(checkout, "add", "-N", "new.txt")
     before = _git(checkout, "rev-parse", "HEAD")
     monkeypatch.setattr(update.shutil, "which", lambda _: "/usr/bin/tool")
-    result = update._upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
+    result = update.upgrade_git_install(update.INSTALL_KIND_LOCAL, str(checkout))
     assert not result.performed and "Stash failed" in (result.message or "")
     assert _git(checkout, "rev-parse", "HEAD") == before
     assert (checkout / "new.txt").read_text() == "keep me"

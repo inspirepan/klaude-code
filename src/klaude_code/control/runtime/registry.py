@@ -11,11 +11,10 @@ from klaude_code.control.runtime.actor import (
     RuntimeTaskHandle,
     SessionActor,
     SessionActorSnapshot,
-    SessionConfig,
 )
-from klaude_code.control.user_interaction import PendingUserInteractionRequest
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import op, user_interaction
+from klaude_code.protocol.user_interaction import PendingUserInteractionRequest
 
 
 @dataclass(frozen=True)
@@ -100,9 +99,6 @@ class SessionRegistry:
             cancelled.extend(runtime.cancel_pending_interactions())
         return cancelled
 
-    def cancel_pending_interactions(self, *, session_id: str | None = None) -> bool:
-        return bool(self.cancel_pending_interactions_with_requests(session_id=session_id))
-
     def mark_operation_completed(self, operation_id: str) -> None:
         runtime_id = self._operation_runtime_ids.pop(operation_id, None)
         if runtime_id is None:
@@ -121,21 +117,6 @@ class SessionRegistry:
             return
         runtime.bind_root_task(operation_id=operation_id, task_id=task_id)
 
-    def mark_child_task_state(self, *, session_id: str, task_id: str, is_active: bool) -> None:
-        runtime = self._session_actors.get(session_id)
-        if runtime is None:
-            return
-        if is_active:
-            runtime.mark_child_task_started(task_id)
-            return
-        runtime.mark_child_task_completed(task_id)
-
-    def pending_request_count(self, session_id: str) -> int:
-        runtime = self._session_actors.get(session_id)
-        if runtime is None:
-            return 0
-        return runtime.pending_request_count()
-
     def apply_operation_effect(self, operation: op.Operation) -> None:
         session_id = getattr(operation, "session_id", None)
         if session_id is None:
@@ -144,21 +125,6 @@ class SessionRegistry:
         if runtime is None:
             return
         runtime.apply_operation_effect(operation)
-
-    def config_snapshot(self, session_id: str) -> SessionConfig | None:
-        runtime = self._session_actors.get(session_id)
-        if runtime is None:
-            return None
-        return runtime.config_snapshot()
-
-    def idle_runtime_ids(self) -> list[str]:
-        return [runtime_id for runtime_id, runtime in self._session_actors.items() if runtime.is_idle()]
-
-    def snapshot(self, session_id: str) -> SessionActorSnapshot | None:
-        runtime = self._session_actors.get(session_id)
-        if runtime is None:
-            return None
-        return runtime.snapshot()
 
     def all_snapshots(self) -> list[SessionActorSnapshot]:
         return [runtime.snapshot() for runtime in self._session_actors.values()]
@@ -222,9 +188,6 @@ class SessionRegistry:
                 reclaimed.append(session_id)
         return reclaimed
 
-    def has_session_actor(self, runtime_id: str) -> bool:
-        return runtime_id in self._session_actors
-
     def ensure_session_actor(self, session_id: str) -> SessionActor:
         return self._ensure_session_actor(session_id)
 
@@ -267,13 +230,6 @@ class SessionRegistry:
         if handle is None:
             return None
         return runtime.session_id, handle
-
-    def list_active_tasks(self) -> list[tuple[str, RuntimeTaskHandle]]:
-        return [
-            (runtime.session_id, handle)
-            for runtime in self._session_actors.values()
-            for handle in runtime.list_active_tasks()
-        ]
 
     def _resolve_runtime_id(self, operation: op.Operation) -> str:
         session_id = getattr(operation, "session_id", None)

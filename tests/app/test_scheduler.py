@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,20 +10,19 @@ import pytest
 
 from klaude_code.agent.attachments.autonomy import autonomy_attachment
 from klaude_code.agent.attachments.state import reset_attachment_loaded_flags
+from klaude_code.app.process_queries import format_tool_call_activity
 from klaude_code.app.scheduler import (
     HeadlessRuntime,
-    QueuedRun,
     SessionActivityTracker,
-    format_tool_call_activity,
 )
-from klaude_code.app.session_index import SessionSummary
-from klaude_code.app.session_index import SessionTargetError as HTTPException
+from klaude_code.app.session_index import SessionSummary, SessionTargetError
 from klaude_code.app.session_index import resolve_session_target as _resolve_target
 from klaude_code.protocol import events, message, op
 from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference
 from klaude_code.protocol.message import QueuedUserInput, UserInputPayload
+from klaude_code.protocol.models.session_status import SessionError
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import get_store_for_path
 
 
 def _empty_task_manager() -> SimpleNamespace:
@@ -40,7 +38,11 @@ def test_idle_background_completion_wake(tmp_path: Path, mode: str) -> None:
         admitted_results: list[str] = []
         started = asyncio.Event()
         agent = SimpleNamespace(session=session, peek_next_steering=lambda: None, signal_task_result=lambda: None)
-        actor = SimpleNamespace(get_agent=lambda: agent, snapshot=lambda: SimpleNamespace(is_idle=True))
+        actor = SimpleNamespace(
+            get_agent=lambda: agent,
+            snapshot=lambda: SimpleNamespace(is_idle=True, active_root_task=None, child_task_count=0),
+            pending_requests_snapshot=lambda: [],
+        )
 
         async def submit(operation: op.Operation) -> str:
             submitted.append(operation)
@@ -49,7 +51,7 @@ def test_idle_background_completion_wake(tmp_path: Path, mode: str) -> None:
             return operation.id
 
         facade = SimpleNamespace(
-            session_registry=SimpleNamespace(get_session_actor=lambda _: actor),
+            session_registry=SimpleNamespace(get_session_actor=lambda _: actor, list_session_actors=lambda: []),
             task_manager=SimpleNamespace(
                 pending_results=AsyncMock(side_effect=lambda *_: list(pending)),
                 session_tasks_snapshot=lambda _: pending,
@@ -95,17 +97,19 @@ def test_idle_background_completion_wake(tmp_path: Path, mode: str) -> None:
             assert scheduler._task_result_timers[session.id] is timer
             assert scheduler.has_scheduled_work() and submitted == []
             if mode == "user-preempts":
-                assert (
-                    await scheduler.send(
-                        session_id=session.id, prompt=UserInputPayload(text="user input"), work_dir=tmp_path
+                await scheduler._consume_one(  # pyright: ignore[reportPrivateUsage]
+                    events.OperationAcceptedEvent(
+                        session_id=session.id,
+                        operation_id="user-op",
+                        operation_type=op.OperationType.RUN_AGENT.value,
                     )
-                    == "started"
                 )
-                assert timer.cancelled() and isinstance(submitted[0], op.RunAgentOperation)
+                assert timer.cancelled()
+                assert submitted == []
             else:
                 await asyncio.wait_for(started.wait(), 1)
                 assert isinstance(submitted[0], op.ContinueAgentOperation)
-            assert len(submitted) == 1 and admitted_results == ["first", "second"]
+                assert len(submitted) == 1 and admitted_results == ["first", "second"]
         finally:
             await scheduler.aclose()
 
@@ -241,22 +245,20 @@ class TestResolveTarget:
 
     def test_ambiguous_prefix_lists_candidates(self) -> None:
         summaries = [_summary("abcd1234"), _summary("abzz9999")]
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(SessionTargetError) as exc_info:
             _resolve_target(summaries, "ab")
-        assert exc_info.value.status_code == 400
-        detail = exc_info.value.detail
-        assert isinstance(detail, dict)
-        assert set(detail["candidates"]) == {"abcd1234", "abzz9999"}
+        assert exc_info.value.kind == "ambiguous"
+        assert set(exc_info.value.candidates) == {"abcd1234", "abzz9999"}
 
     def test_duplicate_name_remains_ambiguous_even_if_archived(self) -> None:
         summaries = [_summary("abcd1234", name="dup", archived=True), _summary("efgh5678", name="dup")]
-        with pytest.raises(HTTPException, match="ambiguous"):
+        with pytest.raises(SessionTargetError, match="ambiguous"):
             _resolve_target(summaries, "dup")
 
-    def test_unknown_target_404(self) -> None:
-        with pytest.raises(HTTPException) as exc_info:
+    def test_unknown_target_not_found(self) -> None:
+        with pytest.raises(SessionTargetError) as exc_info:
             _resolve_target([_summary("abcd1234")], "zzzz")
-        assert exc_info.value.status_code == 404
+        assert exc_info.value.kind == "not_found"
 
 
 class TestFormatToolCallActivity:
@@ -298,38 +300,15 @@ class TestAutonomyAttachment:
         assert asyncio.run(autonomy_attachment(session)) is not None
 
 
-@pytest.mark.parametrize("follow_up", [False, True])
-def test_runtime_rebuild_restores_queued_steering_and_failed(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, follow_up: bool
-) -> None:
+def test_restore_session_preserves_durable_queues_and_failed_state(isolated_home: Path, tmp_path: Path) -> None:
     del isolated_home
     runtime = cast(Any, SimpleNamespace(task_manager=_empty_task_manager(), session_registry=SimpleNamespace()))
-
-    queued = Session.create(work_dir=tmp_path)
-    queued.spawn_kind = "headless"
-    queued.ensure_meta_exists()
-    first_runtime = HeadlessRuntime(runtime, max_running=1)
-    monkeypatch.setattr(first_runtime, "_pump", lambda: None)
-    asyncio.run(first_runtime.spawn(session_id=queued.id, prompt=UserInputPayload(text="durable"), work_dir=tmp_path))
-
-    steering = Session.create(work_dir=tmp_path)
-    steering.spawn_kind = "headless"
-    steering.ensure_meta_exists()
-    set_queue = steering.set_follow_up_queue if follow_up else steering.set_steering_queue
-    set_queue(
-        [
-            QueuedUserInput(input=UserInputPayload(text="one"), enqueued_at=2.0),
-            QueuedUserInput(input=UserInputPayload(text="two"), enqueued_at=3.0),
-        ]
-    )
-    if follow_up:
-        steering.runtime.completed_input_id = steering.follow_up_queue[0].id
-        steering.persist_runtime()
 
     failed = Session.create(work_dir=tmp_path)
     failed.spawn_kind = "headless"
     failed.ensure_meta_exists()
-    Session.persist_headless_failed(failed.id, tmp_path, failed=True)
+    failed.runtime.error = SessionError(message="Execution failed.")
+    failed.persist_runtime()
     failed.set_follow_up_queue([QueuedUserInput(input=UserInputPayload(text="failed pending"))])
 
     paused = Session.create(work_dir=tmp_path)
@@ -338,26 +317,10 @@ def test_runtime_rebuild_restores_queued_steering_and_failed(
     paused.persist_runtime()
     paused.set_follow_up_queue([QueuedUserInput(input=UserInputPayload(text="paused pending"))])
 
-    summaries = [
-        SimpleNamespace(
-            id=session.id,
-            spawn_kind="headless",
-            work_dir=str(tmp_path),
-            created_at=float(index + 1),
-        )
-        for index, session in enumerate((queued, steering, failed, paused))
-    ]
-    rebuilt = HeadlessRuntime(runtime, max_running=1)
-    monkeypatch.setattr(rebuilt, "_pump", lambda: None)
-    rebuilt.restore(cast(list[SessionSummary], summaries))
+    rebuilt = HeadlessRuntime(runtime)
+    rebuilt.restore_session(failed.id, tmp_path)
+    rebuilt.restore_session(paused.id, tmp_path)
 
-    assert set(rebuilt.queued_session_ids()) == {queued.id, steering.id}
-    restored_queued = Session.load_meta(queued.id, work_dir=tmp_path)
-    assert restored_queued.headless_queued_turn is not None
-    assert restored_queued.headless_queued_turn.input == UserInputPayload(text="durable")
-    restored_steering = Session.load_meta(steering.id, work_dir=tmp_path)
-    restored_queue = restored_steering.follow_up_queue if follow_up else restored_steering.steering_queue
-    assert [item.input.text for item in restored_queue] == ["one", "two"]
     assert rebuilt.tracker.is_failed(failed.id)
     assert Session.load_meta(paused.id, tmp_path).runtime.control.paused
 
@@ -491,54 +454,7 @@ def test_legacy_queued_turn_is_read_once_and_new_write_removes_old_keys(isolated
     assert not {"headless_queued_prompt", "headless_queued_turn_id", "headless_queued_at"} & raw.keys()
 
 
-def test_restore_requeues_turn_when_only_user_message_is_persisted(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    del isolated_home
-
-    async def _seed() -> Session:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-        Session.persist_headless_queued_turn(
-            session.id,
-            tmp_path,
-            queued_turn=QueuedUserInput(
-                id="persisted-turn", input=UserInputPayload(text="already durable"), enqueued_at=1.0
-            ),
-        )
-        session.append_history(
-            [message.UserMessage(id="persisted-turn", parts=message.text_parts_from_str("already durable"))]
-        )
-        await session.wait_for_flush()
-        return session
-
-    session = asyncio.run(_seed())
-    runtime = HeadlessRuntime(
-        cast(Any, SimpleNamespace(task_manager=_empty_task_manager(), session_registry=SimpleNamespace()))
-    )
-    monkeypatch.setattr(runtime, "_pump", lambda: None)
-    runtime.restore(
-        [
-            cast(
-                SessionSummary,
-                SimpleNamespace(
-                    id=session.id,
-                    spawn_kind="headless",
-                    work_dir=str(tmp_path),
-                    created_at=1.0,
-                ),
-            )
-        ]
-    )
-
-    assert runtime.queued_session_ids() == [session.id]
-    assert Session.load_meta(session.id, tmp_path).headless_queued_turn is not None
-
-
-def test_restore_acknowledges_completed_turn_before_queue_ack(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_restore_acknowledges_completed_turn_before_queue_ack(isolated_home: Path, tmp_path: Path) -> None:
     del isolated_home
     session = Session.create(work_dir=tmp_path)
     session.spawn_kind = "headless"
@@ -550,33 +466,21 @@ def test_restore_acknowledges_completed_turn_before_queue_ack(
             id="completed-turn", input=UserInputPayload(text="already completed"), enqueued_at=1.0
         ),
     )
-    Session.persist_headless_completed_turn(session.id, tmp_path, turn_id="completed-turn")
+    reloaded = Session.load_meta(session.id, tmp_path)
+    reloaded.runtime.completed_input_id = "completed-turn"
+    reloaded.persist_runtime()
 
     runtime = HeadlessRuntime(
         cast(Any, SimpleNamespace(task_manager=_empty_task_manager(), session_registry=SimpleNamespace()))
     )
-    monkeypatch.setattr(runtime, "_pump", lambda: None)
-    runtime.restore(
-        [
-            cast(
-                SessionSummary,
-                SimpleNamespace(
-                    id=session.id,
-                    spawn_kind="headless",
-                    work_dir=str(tmp_path),
-                    created_at=1.0,
-                ),
-            )
-        ]
-    )
+    runtime.restore_session(session.id, tmp_path)
 
-    assert runtime.queued_session_ids() == []
     assert Session.load_meta(session.id, tmp_path).headless_queued_turn is None
 
 
 @pytest.mark.parametrize("started", [True, False], ids=["started", "unknown"])
 def test_restore_started_or_unknown_turn_preserves_input_but_requires_explicit_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: bool
+    tmp_path: Path, started: bool
 ) -> None:
     session = Session.create(work_dir=tmp_path)
     session.spawn_kind = "headless"
@@ -588,11 +492,9 @@ def test_restore_started_or_unknown_turn_preserves_input_but_requires_explicit_r
     else:
         session.persist_runtime()
     runtime = HeadlessRuntime(cast(Any, SimpleNamespace()))
-    monkeypatch.setattr(runtime, "_pump", lambda: None)
-    runtime.restore([replace(_summary(session.id), spawn_kind="headless", work_dir=str(tmp_path))])
+    runtime.restore_session(session.id, tmp_path)
 
     loaded = Session.load_meta(session.id, tmp_path)
-    assert runtime.queued_session_ids() == []
     assert loaded.headless_queued_turn == queued
     assert loaded.runtime.active_turn is None
     if started:
@@ -691,9 +593,7 @@ def test_cancelled_steering_stays_queued_until_turn_confirmation(
     asyncio.run(_test())
 
 
-def test_restore_acknowledges_persisted_steering_and_keeps_next(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_restore_acknowledges_persisted_steering_and_keeps_next(isolated_home: Path, tmp_path: Path) -> None:
     del isolated_home
 
     async def _seed() -> Session:
@@ -705,446 +605,19 @@ def test_restore_acknowledges_persisted_steering_and_keeps_next(
         session.ensure_meta_exists()
         session.append_history([message.UserMessage(id=first.id, parts=message.text_parts_from_str("first"))])
         await session.wait_for_flush()
-        Session.persist_headless_completed_turn(session.id, tmp_path, turn_id=first.id)
+        reloaded = Session.load_meta(session.id, tmp_path)
+        reloaded.runtime.completed_input_id = first.id
+        reloaded.persist_runtime()
         return session
 
     session = asyncio.run(_seed())
     runtime = HeadlessRuntime(
         cast(Any, SimpleNamespace(task_manager=_empty_task_manager(), session_registry=SimpleNamespace()))
     )
-    monkeypatch.setattr(runtime, "_pump", lambda: None)
-    runtime.restore(
-        [
-            cast(
-                SessionSummary,
-                SimpleNamespace(
-                    id=session.id,
-                    spawn_kind="headless",
-                    work_dir=str(tmp_path),
-                    created_at=1.0,
-                ),
-            )
-        ]
-    )
+    runtime.restore_session(session.id, tmp_path)
 
     restored = Session.load_meta(session.id, tmp_path)
     assert [item.id for item in restored.steering_queue] == ["second"]
-    assert runtime.queued_session_ids() == [session.id]
-
-
-def test_headless_steering_are_fifo_and_fair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    async def _test() -> None:
-        records = {
-            "first": [
-                QueuedUserInput(id="first-1", input=UserInputPayload(text="first-1"), enqueued_at=1.0),
-                QueuedUserInput(id="first-2", input=UserInputPayload(text="first-2"), enqueued_at=3.0),
-            ],
-            "second": [QueuedUserInput(id="second-1", input=UserInputPayload(text="second-1"), enqueued_at=2.0)],
-        }
-
-        class FakeAgent:
-            def __init__(self, session_id: str) -> None:
-                self.session = Session(id=session_id, work_dir=tmp_path)
-
-            def peek_next_steering_record(self) -> QueuedUserInput | None:
-                queue = records[self.session.id]
-                return queue[0] if queue else None
-
-            def peek_next_steering(self) -> UserInputPayload | None:
-                queued = self.peek_next_steering_record()
-                return queued.input if queued is not None else None
-
-        agents = {session_id: FakeAgent(session_id) for session_id in records}
-        registry = SimpleNamespace(
-            list_session_actors=lambda: [],
-            get_session_actor=lambda session_id: SimpleNamespace(get_agent=lambda: agents[session_id]),
-        )
-        runtime = HeadlessRuntime(
-            cast(Any, SimpleNamespace(task_manager=_empty_task_manager(), session_registry=registry)), max_running=1
-        )
-        execution_order: list[str] = []
-
-        async def _run_one(entry: Any) -> None:
-            queue = records[entry.session_id]
-            execution_order.append(queue.pop(0).id)
-
-        monkeypatch.setattr(runtime, "_run_headless_steering", _run_one)
-        runtime._enqueue(  # pyright: ignore[reportPrivateUsage]
-            cast(Any, SimpleNamespace(session_id="first", prompt=None, work_dir=tmp_path, kind="steering"))
-        )
-        runtime._enqueue(  # pyright: ignore[reportPrivateUsage]
-            cast(Any, SimpleNamespace(session_id="second", prompt=None, work_dir=tmp_path, kind="steering"))
-        )
-        runtime._pump()  # pyright: ignore[reportPrivateUsage]
-        while runtime._running or runtime.queued_session_ids():  # pyright: ignore[reportPrivateUsage]
-            await asyncio.sleep(0)
-
-        assert execution_order == ["first-1", "second-1", "first-2"]
-
-    asyncio.run(_test())
-
-
-def test_send_waits_for_launch_initialization_handoff(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    del isolated_home
-
-    async def _test() -> None:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-        init_started = asyncio.Event()
-        finish_init = asyncio.Event()
-        finish_turn = asyncio.Event()
-        run_operation_id: str | None = None
-        agent: Any | None = None
-
-        class FakeAgent:
-            def __init__(self) -> None:
-                self.session = session
-
-            def peek_next_steering(self) -> UserInputPayload | None:
-                queue = self.session.steering_queue
-                return queue[0].input if queue else None
-
-            def peek_next_steering_record(self) -> QueuedUserInput | None:
-                queue = self.session.steering_queue
-                return queue[0] if queue else None
-
-            def steer(self, prompt: UserInputPayload) -> None:
-                self.session.set_steering_queue([*self.session.steering_queue, QueuedUserInput(input=prompt)])
-
-        actor = SimpleNamespace(
-            get_agent=lambda: agent,
-            snapshot=lambda: SimpleNamespace(is_idle=False),
-        )
-
-        async def _submit_and_wait(_operation: Any) -> None:
-            nonlocal agent
-            init_started.set()
-            await finish_init.wait()
-            agent = FakeAgent()
-
-        async def _submit(operation: Any) -> str:
-            nonlocal run_operation_id
-            assert agent is not None
-            if isinstance(operation, op.RunAgentOperation):
-                run_operation_id = operation.id
-            else:
-                assert isinstance(operation, op.SteerAgentOperation)
-                agent.steer(operation.input)
-            return cast(str, operation.id)
-
-        async def _wait_for(operation_id: str) -> None:
-            if operation_id == run_operation_id:
-                await finish_turn.wait()
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit_and_wait=_submit_and_wait,
-                submit=_submit,
-                wait_for=_wait_for,
-                emit_event=lambda _event: asyncio.sleep(0),
-            ),
-        )
-        runtime = HeadlessRuntime(facade)
-        monkeypatch.setattr(runtime, "_schedule_steering_drain", lambda _session_id: None)
-        runtime._enqueue(  # pyright: ignore[reportPrivateUsage]
-            QueuedRun(session.id, QueuedUserInput(input=UserInputPayload(text="first")), tmp_path)
-        )
-        runtime._pump()  # pyright: ignore[reportPrivateUsage]
-        await init_started.wait()
-
-        send_task = asyncio.create_task(
-            runtime.send(session_id=session.id, prompt=UserInputPayload(text="second"), work_dir=tmp_path)
-        )
-        await asyncio.sleep(0)
-        assert not send_task.done()
-        finish_init.set()
-
-        assert await asyncio.wait_for(send_task, timeout=1) == "queued"
-        assert [item.input.text for item in Session.load_meta(session.id, tmp_path).steering_queue] == ["second"]
-        finish_turn.set()
-        await runtime.aclose()
-
-    asyncio.run(_test())
-
-
-def test_concurrent_idle_sends_preserve_both_turns(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-
-    async def _test() -> None:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-
-        class FakeAgent:
-            def __init__(self) -> None:
-                self.session = session
-
-            def peek_next_steering(self) -> UserInputPayload | None:
-                queue = self.session.steering_queue
-                return queue[0].input if queue else None
-
-            def peek_next_steering_record(self) -> QueuedUserInput | None:
-                queue = self.session.steering_queue
-                return queue[0] if queue else None
-
-            def steer(self, prompt: UserInputPayload) -> None:
-                self.session.set_steering_queue([*self.session.steering_queue, QueuedUserInput(input=prompt)])
-
-        agent = FakeAgent()
-        actor = SimpleNamespace(get_agent=lambda: agent, snapshot=lambda: SimpleNamespace(is_idle=True))
-
-        async def _submit(operation: Any) -> str:
-            assert isinstance(operation, op.SteerAgentOperation)
-            agent.steer(operation.input)
-            return operation.id
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit=_submit,
-                wait_for=lambda _operation_id: asyncio.sleep(0),
-            ),
-        )
-        runtime = HeadlessRuntime(facade, max_running=1)
-        runtime._running.add("slot-blocker")  # pyright: ignore[reportPrivateUsage]
-
-        results = await asyncio.gather(
-            runtime.send(session_id=session.id, prompt=UserInputPayload(text="first"), work_dir=tmp_path),
-            runtime.send(session_id=session.id, prompt=UserInputPayload(text="second"), work_dir=tmp_path),
-        )
-
-        assert results == ["queued", "queued"]
-        queued = Session.load_meta(session.id, tmp_path)
-        assert queued.headless_queued_turn is not None
-        assert queued.headless_queued_turn.input == UserInputPayload(text="first")
-        assert [item.input.text for item in queued.steering_queue] == ["second"]
-        await runtime.aclose()
-
-    asyncio.run(_test())
-
-
-def test_send_propagates_launch_initialization_failure(tmp_path: Path) -> None:
-    async def _test() -> None:
-        init_started = asyncio.Event()
-        fail_init = asyncio.Event()
-        actor = SimpleNamespace(get_agent=lambda: None, snapshot=lambda: SimpleNamespace(is_idle=False))
-
-        async def _submit_and_wait(_operation: Any) -> None:
-            init_started.set()
-            await fail_init.wait()
-            raise RuntimeError("init exploded")
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit_and_wait=_submit_and_wait,
-            ),
-        )
-        runtime = HeadlessRuntime(facade)
-        runtime._enqueue(  # pyright: ignore[reportPrivateUsage]
-            QueuedRun("failed", QueuedUserInput(input=UserInputPayload(text="first")), tmp_path)
-        )
-        runtime._pump()  # pyright: ignore[reportPrivateUsage]
-        await init_started.wait()
-
-        send_task = asyncio.create_task(
-            runtime.send(session_id="failed", prompt=UserInputPayload(text="second"), work_dir=tmp_path)
-        )
-        await asyncio.sleep(0)
-        fail_init.set()
-
-        with pytest.raises(RuntimeError, match="init exploded"):
-            await asyncio.wait_for(send_task, timeout=1)
-        await runtime.aclose()
-
-    asyncio.run(_test())
-
-
-def test_shutdown_cancels_send_waiting_for_launch_initialization(isolated_home: Path, tmp_path: Path) -> None:
-    del isolated_home
-
-    async def _test() -> None:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-        init_started = asyncio.Event()
-        submitted: list[op.Operation] = []
-        actor = SimpleNamespace(get_agent=lambda: None, snapshot=lambda: SimpleNamespace(is_idle=False))
-
-        async def _submit_and_wait(operation: Any) -> None:
-            submitted.append(operation)
-            init_started.set()
-            await asyncio.Event().wait()
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit_and_wait=_submit_and_wait,
-            ),
-        )
-        runtime = HeadlessRuntime(facade)
-        assert (
-            await runtime.spawn(
-                session_id=session.id,
-                prompt=UserInputPayload(text="first"),
-                work_dir=tmp_path,
-            )
-            == "running"
-        )
-        await init_started.wait()
-
-        send_task = asyncio.create_task(
-            runtime.send(session_id=session.id, prompt=UserInputPayload(text="second"), work_dir=tmp_path)
-        )
-        await asyncio.sleep(0)
-        await runtime.aclose()
-
-        with pytest.raises(asyncio.CancelledError):
-            await send_task
-        assert len(submitted) == 1
-        assert isinstance(submitted[0], op.InitAgentOperation)
-        restored = Session.load_meta(session.id, work_dir=tmp_path)
-        assert restored.headless_queued_turn is not None
-        assert restored.headless_queued_turn.input == UserInputPayload(text="first")
-        assert restored.headless_queued_turn.id is not None
-
-    asyncio.run(_test())
-
-
-def test_steer_queues_without_interrupting_or_releasing_running_slot(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    del isolated_home
-
-    async def _test() -> None:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-        queue: list[UserInputPayload] = []
-        agent = SimpleNamespace(session=session, peek_next_steering=lambda: queue[0] if queue else None)
-        actor = SimpleNamespace(
-            get_agent=lambda: agent,
-            snapshot=lambda: SimpleNamespace(is_idle=False),
-        )
-
-        async def _submit(operation: Any) -> str:
-            assert isinstance(operation, op.SteerAgentOperation)
-            queue.append(operation.input)
-            return cast(str, operation.id)
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit=_submit,
-                wait_for=lambda _id: asyncio.sleep(0),
-            ),
-        )
-        runtime = HeadlessRuntime(facade, max_running=1)
-        runtime._running.add(session.id)  # pyright: ignore[reportPrivateUsage]
-
-        monkeypatch.setattr(runtime, "_schedule_steering_drain", lambda _id: None)
-        assert (
-            await runtime.steer(
-                session_id=session.id,
-                prompt=UserInputPayload(text="new direction"),
-                work_dir=tmp_path,
-            )
-            == "queued"
-        )
-        assert runtime.has_pending(session.id)
-        assert runtime.is_running(session.id)
-        assert queue == [UserInputPayload(text="new direction")]
-        await runtime.aclose()
-
-    asyncio.run(_test())
-
-
-def test_consecutive_steers_preserve_queued_turn_when_slots_are_full(
-    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    del isolated_home
-
-    async def _test() -> None:
-        session = Session.create(work_dir=tmp_path)
-        session.spawn_kind = "headless"
-        session.ensure_meta_exists()
-        queue: list[UserInputPayload] = []
-        agent = SimpleNamespace(session=session, peek_next_steering=lambda: queue[0] if queue else None)
-        actor = SimpleNamespace(
-            get_agent=lambda: agent,
-            snapshot=lambda: SimpleNamespace(is_idle=True),
-        )
-
-        async def _submit(operation: Any) -> str:
-            assert isinstance(operation, op.SteerAgentOperation)
-            queue.append(operation.input)
-            session.set_steering_queue([QueuedUserInput(input=item) for item in queue])
-            return cast(str, operation.id)
-
-        facade = cast(
-            Any,
-            SimpleNamespace(
-                task_manager=_empty_task_manager(),
-                session_registry=SimpleNamespace(
-                    list_session_actors=lambda: [], get_session_actor=lambda _session_id: actor
-                ),
-                submit=_submit,
-                wait_for=lambda _id: asyncio.sleep(0),
-            ),
-        )
-        runtime = HeadlessRuntime(facade, max_running=1)
-        runtime._running.add("slot-blocker")  # pyright: ignore[reportPrivateUsage]
-        monkeypatch.setattr(runtime, "_schedule_steering_drain", lambda _id: None)
-
-        assert (
-            await runtime.steer(
-                session_id=session.id,
-                prompt=UserInputPayload(text="first direction"),
-                work_dir=tmp_path,
-            )
-            == "queued"
-        )
-        assert (
-            await runtime.steer(
-                session_id=session.id,
-                prompt=UserInputPayload(text="latest direction"),
-                work_dir=tmp_path,
-            )
-            == "queued"
-        )
-
-        assert runtime.queued_session_ids().count(session.id) == 1
-        restored = Session.load_meta(session.id, work_dir=tmp_path)
-        assert restored.headless_queued_turn is not None
-        assert restored.headless_queued_turn.input == UserInputPayload(text="first direction")
-        assert [item.input.text for item in restored.steering_queue] == ["latest direction"]
-        await runtime.aclose()
-
-    asyncio.run(_test())
 
 
 class TestChildSessionIndexing:
@@ -1220,7 +693,7 @@ def test_latched_queue_notifies_once_and_revives_on_activity(tmp_path: Path) -> 
             emit_event=_emit_event,
         ),
     )
-    hr = HeadlessRuntime(runtime, max_running=1)
+    hr = HeadlessRuntime(runtime)
 
     async def scenario() -> None:
         from klaude_code.protocol import events
@@ -1257,7 +730,7 @@ def test_mark_session_active_lifts_kill_latch(tmp_path: Path) -> None:
             session_registry=SimpleNamespace(list_session_actors=lambda: [], get_session_actor=lambda _sid: None),
         ),
     )
-    hr = HeadlessRuntime(runtime, max_running=1)
+    hr = HeadlessRuntime(runtime)
     hr._stopped_sessions.add("s1")  # pyright: ignore[reportPrivateUsage]
     hr.tracker.restore_failed("s1")
 

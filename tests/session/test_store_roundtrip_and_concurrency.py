@@ -35,9 +35,10 @@ from klaude_code.session.store import (
     JsonlSessionStore,
     UserInputFlushResult,
     build_meta_snapshot,
+    close_default_store,
     count_file_lines,
+    get_store_for_path,
 )
-from klaude_code.session.store_registry import close_default_store, get_store_for_path
 from klaude_code.tool.core.offload import ToolResultWithOutputPath
 
 
@@ -435,7 +436,7 @@ def test_flush_wakes_debug_loop_waiters_and_callbacks(tmp_path: Path, write_fail
                     assert await asyncio.shield(flush) == UserInputFlushResult(
                         line_count=1, user_lines={"input": 0}, background_task_lines={}
                     )
-                    assert store.load_history(session_id) == [item]
+                    assert [item for _, item in store.load_history_lines(session_id) if item is not None] == [item]
                 assert await callback_loop is loop
         finally:
             await close_default_store()
@@ -458,7 +459,6 @@ def test_history_load_isolates_invalid_utf8_lines(tmp_path: Path, corrupt_middle
         + b'{"type":"UserMessage","data":"\xe4\xb8'
     )
 
-    assert store.load_history(session_id) == [first, second]
     if corrupt_middle:
         assert store.load_history_lines(session_id) == [(0, first), (1, None), (2, second), (3, None)]
     else:

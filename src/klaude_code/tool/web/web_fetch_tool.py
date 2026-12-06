@@ -7,9 +7,9 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from http.client import HTTPMessage, HTTPResponse
+from http.client import HTTPResponse
 from pathlib import Path
-from typing import IO, cast
+from typing import cast
 from urllib.parse import quote, urljoin, urlparse, urlunparse
 
 from pydantic import BaseModel
@@ -23,12 +23,17 @@ from klaude_code.const import (
     WEB_FETCH_USER_AGENT,
 )
 from klaude_code.protocol import llm_param, message, tools
-from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc
+from klaude_code.tool.core.abc import ToolABC, ToolConcurrencyPolicy, ToolMetadata, load_desc, register
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.registry import register
-from klaude_code.tool.web.external_content import wrap_web_content
-from klaude_code.tool.web.ssrf import SSRFBlockedError, check_ssrf
-from klaude_code.tool.web.web_cache import get_cached, make_cache_key, set_cached
+from klaude_code.tool.web._common import (
+    NoRedirectHandler,
+    SSRFBlockedError,
+    check_ssrf,
+    get_cached,
+    make_cache_key,
+    set_cached,
+    wrap_web_content,
+)
 
 WEB_FETCH_SAVE_DIR = Path(TOOL_OUTPUT_TRUNCATION_DIR)
 
@@ -40,26 +45,10 @@ _RETRY_HTTP_STATUS_CODES = frozenset({500, 502, 503, 504})
 _MAX_FETCH_RETRIES = 2
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Suppress automatic redirects so we can check each hop for SSRF."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        del req, fp, code, msg, headers, newurl
-        return None
-
-
 def _build_opener() -> urllib.request.OpenerDirector:
     """Build opener with manual redirect handling and per-request cookie jar."""
     cookie_jar = http.cookiejar.CookieJar()
-    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar), _NoRedirectHandler)
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar), NoRedirectHandler)
 
 
 def _encode_url(url: str) -> str:
@@ -357,7 +346,7 @@ def _fetch_url_with_retry(
 class WebFetchTool(ToolABC):
     @classmethod
     def metadata(cls) -> ToolMetadata:
-        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT, has_side_effects=True)
+        return ToolMetadata(concurrency_policy=ToolConcurrencyPolicy.CONCURRENT)
 
     @classmethod
     def schema(cls) -> llm_param.ToolSchema:

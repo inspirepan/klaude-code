@@ -6,7 +6,7 @@ from pathlib import Path
 from klaude_code.protocol import message
 from klaude_code.protocol.models.session_status import SessionControl
 from klaude_code.session.session import Session
-from klaude_code.session.store_registry import get_store_for_path
+from klaude_code.session.store import get_store_for_path
 
 
 def test_old_metadata_preserves_history_without_guessing_a_turn_result(tmp_path: Path) -> None:
@@ -77,7 +77,9 @@ def test_input_ack_does_not_replace_newer_turn_or_active_execution(tmp_path: Pat
     session.finish_turn("interrupted")
     session.begin_turn("next")
 
-    assert Session.persist_headless_completed_turn(session.id, tmp_path, turn_id="first")
+    reloaded = Session.load_meta(session.id, tmp_path)
+    reloaded.runtime.completed_input_id = "first"
+    assert reloaded.persist_runtime()
 
     loaded = Session.load_meta(session.id, tmp_path)
     assert loaded.runtime.completed_input_id == "first"

@@ -27,9 +27,9 @@ def version_command() -> None:
 
 def _upgrade_local_git_install(install_kind: str, source_path: str) -> None:
     from klaude_code.log import log
-    from klaude_code.update import _upgrade_git_install
+    from klaude_code.update import upgrade_git_install
 
-    result = _upgrade_git_install(install_kind, source_path)
+    result = upgrade_git_install(install_kind, source_path)
     if not result.performed:
         log((result.message or "Git upgrade failed", "red"))
         raise typer.Exit(1)
