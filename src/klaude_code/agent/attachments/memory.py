@@ -340,12 +340,41 @@ def _load_auto_memory_file(memory_path: Path) -> Memory | None:
     return Memory(path=str(memory_path), instruction=instruction, content=text)
 
 
+MEMORY_SUMMARY_FILE = "memory_summary.md"
+_MEMORY_SUMMARY_MAX_CHARS = 10_000
+
+
+def _load_memory_summary_file(summary_path: Path, full_memory_path: Path) -> Memory | None:
+    if not summary_path.is_file():
+        return None
+    try:
+        text = summary_path.read_text(encoding="utf-8", errors="replace").strip()
+    except (PermissionError, UnicodeDecodeError, OSError):
+        return None
+    if not text.startswith("v1"):
+        return None
+    if len(text) > _MEMORY_SUMMARY_MAX_CHARS:
+        text = text[:_MEMORY_SUMMARY_MAX_CHARS].rstrip() + "\n... (truncated)"
+    instruction = (
+        f"{AUTO_MEMORY_INSTRUCTION}; consolidated cross-session summary "
+        f"(full index at {full_memory_path}; cite used memories with <oai-mem-citation><rollout_ids>...</rollout_ids></oai-mem-citation>)"
+    )
+    return Memory(path=str(summary_path), instruction=instruction, content=text)
+
+
 def load_auto_memories(work_dir: Path) -> list[Memory]:
-    """Load klaude and Claude Code auto-memory files for a project."""
+    """Load klaude (preferring consolidated memory_summary.md when present) and Claude Code auto-memory files."""
 
     memories: list[Memory] = []
     seen: set[Path] = set()
-    for memory_path in (get_auto_memory_path(work_dir), get_claude_code_auto_memory_path(work_dir)):
+    auto_path = get_auto_memory_path(work_dir)
+    summary_path = auto_path.parent / MEMORY_SUMMARY_FILE
+    summary_mem = _load_memory_summary_file(summary_path, auto_path)
+    if summary_mem is not None:
+        memories.append(summary_mem)
+        seen.add(summary_path.resolve())
+        seen.add(auto_path.resolve())
+    for memory_path in (auto_path, get_claude_code_auto_memory_path(work_dir)):
         resolved = memory_path.resolve()
         if resolved in seen:
             continue

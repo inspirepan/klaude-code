@@ -5,7 +5,7 @@ import random
 import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -35,6 +35,7 @@ from klaude_code.agent.context_hygiene import (
 )
 from klaude_code.agent.context_usage import clamp_output_max_tokens, estimate_llm_input_tokens
 from klaude_code.agent.handoff import HandoffManager, run_handoff
+from klaude_code.agent.memory_consolidation import record_memory_citations
 from klaude_code.agent.model_fallback import (
     build_fallback_model_config_warn,
     fallback_llm_client,
@@ -864,6 +865,9 @@ class TaskExecutor:
                                 pass
                         match e:
                             case events.ResponseCompleteEvent() as am:
+                                if am.content and "<oai-mem-citation>" in am.content:
+                                    with suppress(Exception):
+                                        record_memory_citations(session_ctx.work_dir, am.content)
                                 yield am
                             case events.UsageEvent() as e:
                                 display = client_display_info(step_context.llm_client)

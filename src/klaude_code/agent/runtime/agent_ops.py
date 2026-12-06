@@ -22,6 +22,10 @@ from klaude_code.agent.compaction import (
     get_last_context_tokens,
 )
 from klaude_code.agent.llm_request import LLMRequestLog, append_request_records
+from klaude_code.agent.memory_consolidation import (
+    has_pending_memory_work,
+    run_background_memory_consolidation,
+)
 from klaude_code.agent.model_fallback import (
     build_fallback_model_config_warn,
     build_model_config_warn,
@@ -48,6 +52,7 @@ from klaude_code.control.event_bus import detached_context, event_publish_contex
 from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.runtime.registry import SessionRegistry
 from klaude_code.llm.client import LLMClientABC
+from klaude_code.llm.http import is_mock_http_client
 from klaude_code.llm.image import freeze_user_input_for_history
 from klaude_code.log import DebugType, log_debug
 from klaude_code.protocol import events, message, op, user_interaction
@@ -278,6 +283,7 @@ class AgentOperationHandler:
         self._welcome_context_tasks: dict[str, asyncio.Task[None]] = {}
         self._prompt_suggestion_tasks: dict[str, asyncio.Task[None]] = {}
         self._auto_away_summary_tasks: dict[str, asyncio.Task[None]] = {}
+        self._memory_consolidation_tasks: dict[str, asyncio.Task[None]] = {}
         self._side_question_tasks: dict[str, _PendingSideQuestion] = {}
 
     def _ensure_session_actor(self, session_id: str) -> SessionActor:
@@ -520,6 +526,7 @@ class AgentOperationHandler:
                 self._welcome_context_tasks,
                 self._prompt_suggestion_tasks,
                 self._auto_away_summary_tasks,
+                self._memory_consolidation_tasks,
             )
             for owner, task in group.items()
             if session_id is None or owner == session_id
@@ -745,6 +752,49 @@ class AgentOperationHandler:
             await self._replay_session_history(session_id)
         if not suppress_welcome:
             self._primary_session_id = agent.session.id
+        self._schedule_background_memory_consolidation(agent.session)
+
+    def _schedule_background_memory_consolidation(self, session: Session) -> None:
+        if session.parent_session_id is not None or session.vanilla:
+            return
+        if session.id in self._memory_consolidation_tasks and not self._memory_consolidation_tasks[session.id].done():
+            return
+        session_clients = self.get_session_llm_clients(session.id)
+        mem_client = session_clients.fast or session_clients.main
+        # Only schedule when backed by a real HTTP client (skip in-memory test stubs / mock transports).
+        raw_http_client = getattr(mem_client, "client", None)
+        if raw_http_client is None or is_mock_http_client(raw_http_client):
+            return
+
+        async def _run() -> None:
+            try:
+                pending = await asyncio.to_thread(
+                    has_pending_memory_work,
+                    session.work_dir,
+                    exclude_session_id=session.id,
+                )
+                if not pending:
+                    return
+                await run_background_memory_consolidation(
+                    work_dir=session.work_dir,
+                    llm_client=mem_client,
+                    exclude_session_id=session.id,
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log_debug(f"[Memory Consolidation] failed: {exc}", debug_type=DebugType.EXECUTION)
+
+        task = asyncio.create_task(_run())
+        self._memory_consolidation_tasks[session.id] = task
+
+        def _cleanup(completed: asyncio.Task[None]) -> None:
+            if self._memory_consolidation_tasks.get(session.id) is completed:
+                self._memory_consolidation_tasks.pop(session.id, None)
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                _ = completed.exception()
+
+        task.add_done_callback(_cleanup)
 
     async def _replay_session_history(self, session_id: str) -> None:
         runtime = self._get_session_actor(session_id)

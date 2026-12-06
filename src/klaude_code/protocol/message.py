@@ -343,7 +343,7 @@ class ForkSummaryEntry(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
 
 
-LLMRequestKind = Literal["compaction", "side_question", "fork", "cache_warm"]
+LLMRequestKind = Literal["compaction", "side_question", "fork", "cache_warm", "memory"]
 LLMRequestStatus = Literal["completed", "error", "interrupted"]
 
 
