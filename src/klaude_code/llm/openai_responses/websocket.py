@@ -292,7 +292,7 @@ class ResponsesWebSocketSession:
         self._get_headers = get_headers
         self._lock = asyncio.Lock()
         self._conn: ClientConnection | None = None
-        self._conn_key: tuple[str, str | None] | None = None
+        self._conn_key: tuple[str, str | None, str | None, str | None] | None = None
         self._active_stream: ResponsesWebSocketStream | None = None
         self._disabled: bool = False
         self._consecutive_failures: int = 0
@@ -369,15 +369,25 @@ class ResponsesWebSocketSession:
         await self.invalidate_connection()
 
     async def aclose(self) -> None:
-        """Idempotently close any open socket held by this session."""
+        """Idempotently close any active stream and open socket held by this session."""
+        active = self._active_stream
+        self._active_stream = None
+        if active is not None:
+            with contextlib.suppress(Exception):
+                await active.close()
         await self.invalidate_connection()
 
     async def _ensure_connected(self, extra_headers: dict[str, str] | None = None) -> ClientConnection:
         headers = self._get_headers(extra_headers)
         headers["OpenAI-Beta"] = RESPONSES_WEBSOCKETS_BETA_HEADER
+        lower_headers = {k.lower(): v for k, v in headers.items()}
         desired_key = (
-            headers.get("Authorization", ""),
-            headers.get("session_id") or headers.get("x-client-request-id"),
+            lower_headers.get("authorization", ""),
+            lower_headers.get("openai-organization"),
+            lower_headers.get("openai-project"),
+            lower_headers.get("session_id")
+            or lower_headers.get("x-session-id")
+            or lower_headers.get("x-client-request-id"),
         )
         if self._conn is not None:
             state_name = getattr(getattr(self._conn, "state", None), "name", "")

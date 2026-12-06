@@ -179,3 +179,114 @@ def test_corrupt_memory_state_is_never_overwritten(tmp_path: Path, monkeypatch) 
     updated = asyncio.run(run_background_memory_consolidation(work_dir=work, llm_client=client))
     assert updated is False
     assert state_file.read_text(encoding="utf-8") == "{corrupt json"
+
+
+def test_legacy_v1_empty_memory_record_reextracts_without_mtime_change(tmp_path: Path, monkeypatch) -> None:
+    from klaude_code.agent.memory_consolidation import has_pending_memory_work, resolve_memory_store_dir
+    from klaude_code.session.codec import encode_jsonl_line
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    work = tmp_path / "repo_legacy_v1"
+    work.mkdir()
+    paths = ProjectPaths.for_work_dir(work)
+    hist_sid = "legacy_sess_01"
+    hist_dir = paths.sessions_dir / hist_sid
+    hist_dir.mkdir(parents=True)
+    updated_at = 1_700_000_123.0
+    (hist_dir / "meta.json").write_text(
+        json.dumps({"id": hist_sid, "work_dir": str(work), "updated_at": updated_at}),
+        encoding="utf-8",
+    )
+    (hist_dir / "events.jsonl").write_text(
+        encode_jsonl_line(
+            message.UserMessage(
+                parts=[
+                    message.TextPart(
+                        text="Remember this repository rule: always run make pre-push to verify formatting, linting, import-linter, pytest, and dist builds before pushing any commit."
+                    )
+                ]
+            )
+        )
+        + "\n"
+        + encode_jsonl_line(
+            message.AssistantMessage(
+                parts=[
+                    message.TextPart(
+                        text="Noted. I will always run make pre-push and confirm ruff, ty, import-linter, pytest, and build succeed before pushing."
+                    )
+                ],
+                stop_reason="stop",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Legacy v1 state JSON: top-level version=1, session entry has NO schema_version field and empty raw_memory.
+    mem_dir = resolve_memory_store_dir(work)
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    (mem_dir / "consolidation_state.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": {
+                    hist_sid: {
+                        "session_id": hist_sid,
+                        "source_updated_at": updated_at,
+                        "generated_at": updated_at,
+                        "raw_memory": "",
+                        "rollout_summary": "",
+                        "rollout_slug": "",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert has_pending_memory_work(work) is True
+
+    phase1_json = json.dumps(
+        {
+            "raw_memory": "Run make pre-push before pushing.",
+            "rollout_summary": "# Pre-push\n- Always run make pre-push.",
+            "rollout_slug": "pre-push",
+        }
+    )
+    client = _ScriptedLLMClient([phase1_json])
+    extracted = asyncio.run(run_phase1_extraction(work_dir=work, llm_client=client))
+    assert extracted == 1
+    assert len(client.calls) == 1
+    state_data = json.loads((mem_dir / "consolidation_state.json").read_text(encoding="utf-8"))
+    assert state_data["sessions"][hist_sid]["schema_version"] == 2
+    assert "make pre-push" in state_data["sessions"][hist_sid]["raw_memory"]
+
+
+def test_colliding_work_dir_keys_isolate_memory_stores(tmp_path: Path, monkeypatch) -> None:
+    from klaude_code.agent.memory_consolidation import resolve_memory_store_dir
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    work_a = tmp_path / "a-b"
+    work_b = tmp_path / "a" / "b"
+    work_a.mkdir(parents=True)
+    work_b.mkdir(parents=True)
+    # Confirm ProjectPaths collides on these two paths.
+    assert ProjectPaths.for_work_dir(work_a).memory_dir == ProjectPaths.for_work_dir(work_b).memory_dir
+
+    dir_a = resolve_memory_store_dir(work_a)
+    dir_a.mkdir(parents=True, exist_ok=True)
+    (dir_a / "consolidation_state.json").write_text(
+        json.dumps({"version": 2, "work_dir": str(work_a.resolve()), "sessions": {}}),
+        encoding="utf-8",
+    )
+    (dir_a / MEMORY_SUMMARY_FILE).write_text("v1\nProject A private fact", encoding="utf-8")
+
+    # work_b must resolve to an isolated subdirectory and must not read work_a's memory.
+    dir_b = resolve_memory_store_dir(work_b)
+    assert dir_b != dir_a
+    assert load_auto_memories(work_b) == []
+    loaded_a = load_auto_memories(work_a)
+    assert len(loaded_a) == 1
+    assert "Project A private fact" in loaded_a[0].content

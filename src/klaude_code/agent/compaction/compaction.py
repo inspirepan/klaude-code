@@ -39,6 +39,7 @@ from klaude_code.prompts.compaction import (
 )
 from klaude_code.protocol import events, llm_param, message
 from klaude_code.protocol.models import DiffUIExtra, MarkdownDocUIExtra, MultiUIExtra, Usage
+from klaude_code.session.ledger import is_auto_user_message
 from klaude_code.session.session import Session
 
 _MAX_TOOL_OUTPUT_CHARS = 4000
@@ -502,9 +503,8 @@ def _call_args_probably_modify_file(args: dict[str, object]) -> bool:
     return isinstance(edits, list)
 
 
-_SYNTHETIC_USER_PREFIXES = (
-    "The previous response reached its output token limit.",
-    "Continue.",
+_SYNTHETIC_USER_EXACT_PREFIXES = (
+    "The previous response reached its output token limit. Continue from where it stopped",
     "<summary>",
     "The conversation history before this point was compacted",
 )
@@ -521,8 +521,10 @@ def _extract_preserved_user_messages(
     for msg in reversed(messages):
         if not isinstance(msg, message.UserMessage) or msg.source not in {None, "user"}:
             continue
+        if is_auto_user_message(msg):
+            continue
         text = _strip_system_reminders(_join_text_parts(msg.parts)).strip()
-        if not text or text.startswith(_SYNTHETIC_USER_PREFIXES):
+        if not text or text.startswith(_SYNTHETIC_USER_EXACT_PREFIXES):
             continue
         tokens = estimate_text_tokens(text) + 4
         if kept and used + tokens > max_tokens:
@@ -1060,21 +1062,31 @@ async def _call_summarizer(
     scale_factors: tuple[float, ...] = (1.0, *_OVERFLOW_SHRINK_STEPS)
     last_exc: Exception | None = None
     prev_prompt_len: int | None = None
-    for scale in scale_factors:
+    effective_scale = 1.0
+    for idx, scale in enumerate(scale_factors):
+        effective_scale = scale if idx == 0 else min(scale, effective_scale * 0.75)
         prompt = _fit_summary_prompt(
             messages,
             instructions,
             previous_summary,
             actual_model.context_limit,
             max_tokens,
-            budget_scale=scale,
+            budget_scale=effective_scale,
         )
+        # Keep halving transcript budget via _fit_summary_prompt until prompt actually shrinks,
+        # preserving summarization instructions, focus, and high-priority user messages.
+        while prev_prompt_len is not None and len(prompt) >= prev_prompt_len and effective_scale > 0.05:
+            effective_scale *= 0.5
+            prompt = _fit_summary_prompt(
+                messages,
+                instructions,
+                previous_summary,
+                actual_model.context_limit,
+                max_tokens,
+                budget_scale=effective_scale,
+            )
         if prev_prompt_len is not None and len(prompt) >= prev_prompt_len:
-            # Force strict shrinkage against actual prompt size when server limit is smaller than model window.
-            shrunk_limit = max(256, int(prev_prompt_len * scale))
-            if shrunk_limit >= prev_prompt_len:
-                break
-            prompt = prompt[:shrunk_limit]
+            break
         prev_prompt_len = len(prompt)
         call_param = llm_param.LLMCallParameter(
             input=[message.UserMessage(parts=message.text_parts_from_str(prompt))],

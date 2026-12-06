@@ -274,3 +274,85 @@ def test_mutation_lock_registry_cleans_up_and_resolves_ambiguous_read_recovery(t
     (tmp_path / "shot 10 AM\u2019s.png").write_bytes(b"2")
     req = str(tmp_path / "shot 10 AM's.png")
     assert resolve_existing_read_path(req) == req
+
+
+def test_numeric_dir_case_insensitive_lock_key_and_markdown_trailing_space_edit(tmp_path: Path) -> None:
+    import sys
+
+    from klaude_code.tool.file import fs as fs_mod
+
+    num_dir = tmp_path / "123"
+    num_dir.mkdir()
+    if sys.platform == "darwin":
+        assert fs_mod._canonical_lock_key(str(num_dir / "README")) == fs_mod._canonical_lock_key(
+            str(num_dir / "readme")
+        )
+
+    # Intentional trailing spaces (e.g. Markdown hard line breaks) must be preserved when caller changes them.
+    md = tmp_path / "doc.md"
+    md.write_text("line one\nline two\n", encoding="utf-8")
+    ctx = _make_context(tmp_path)
+    track_file_access(ctx.file_tracker, str(md))
+    res = asyncio.run(
+        EditTool.call(
+            EditTool.EditArguments(
+                file_path=str(md),
+                old_string="line one",
+                new_string="line one  ",
+            ).model_dump_json(),
+            ctx,
+        )
+    )
+    assert res.status == "success"
+    assert md.read_text(encoding="utf-8") == "line one  \nline two\n"
+
+
+def test_repeated_cancellation_keeps_file_lock_until_thread_write_finishes(tmp_path: Path) -> None:
+    import threading
+
+    from klaude_code.tool.file.fs import run_shielded_in_thread
+
+    target = str(tmp_path / "shared.txt")
+    entered = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def _slow_write() -> str:
+        order.append("w1_start")
+        entered.set()
+        release.wait(timeout=2.0)
+        order.append("w1_end")
+        return "ok"
+
+    async def _run() -> None:
+        async def _writer1() -> None:
+            async with with_file_mutation_lock(target):
+                _res, was_cancelled = await run_shielded_in_thread(_slow_write)
+                if was_cancelled:
+                    raise asyncio.CancelledError
+
+        async def _writer2() -> None:
+            async with with_file_mutation_lock(target):
+                order.append("w2_acquired")
+
+        t1 = asyncio.create_task(_writer1())
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        t2 = asyncio.create_task(_writer2())
+        await asyncio.sleep(0.01)
+
+        # Cancel writer1 twice while worker thread is still blocked.
+        t1.cancel()
+        await asyncio.sleep(0.01)
+        t1.cancel()
+        await asyncio.sleep(0.01)
+        # writer2 MUST NOT have acquired the lock before writer1's disk write completes.
+        assert "w2_acquired" not in order
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        await t2
+
+    asyncio.run(_run())
+    assert order == ["w1_start", "w1_end", "w2_acquired"]

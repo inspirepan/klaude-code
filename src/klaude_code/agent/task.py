@@ -574,7 +574,6 @@ class TaskExecutor:
         """Run a single threshold/overflow compaction with model-fallback retries."""
         ctx = self._context
         session_ctx = ctx.session_ctx
-        self._speculative_compaction.cancel()
         if ctx.cache_warmer is not None:
             ctx.cache_warmer.cancel("conversation context changed")
 

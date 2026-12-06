@@ -457,6 +457,10 @@ def compute_cache_waste(history: list[message.HistoryEvent]) -> CacheWasteStats:
             prompt_tokens = event.usage.normalized_input_tokens
             if prompt_tokens > 0:
                 prev_prompt_tokens = prompt_tokens
+                prev_model_key = (
+                    event.usage.model_name or event.model or "",
+                    event.usage.provider or event.provider,
+                )
             continue
         if not isinstance(event, message.AssistantMessage) or event.usage is None:
             continue

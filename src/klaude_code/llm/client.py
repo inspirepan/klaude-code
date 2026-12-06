@@ -37,6 +37,10 @@ class LLMStreamABC(ABC):
         """Ask the upstream server to cleanly discard partial output and close the current turn."""
         return False
 
+    async def aclose(self) -> None:
+        """Release any underlying transport resources even if the stream was never iterated."""
+        return None
+
     @abstractmethod
     def get_partial_message(self) -> message.AssistantMessage | None:
         """Get accumulated message for cancel scenarios.

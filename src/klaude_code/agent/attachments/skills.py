@@ -525,16 +525,17 @@ async def available_skills_attachment_for(
     """Attach the static model-visible skill inventory or announce changes to it."""
 
     # Exclude disable-model-invocation skills from model-visible inventory and incremental diff announcements.
-    skills = [
-        skill
-        for skill in _sort_skills_for_listing(get_available_skills_for_session_fn(session))
-        if not skill.disable_model_invocation
-    ]
+    all_skills = _sort_skills_for_listing(get_available_skills_for_session_fn(session))
+    hidden_names = {skill.name for skill in all_skills if skill.disable_model_invocation}
+    skills = [skill for skill in all_skills if not skill.disable_model_invocation]
     effective_context_limit = context_limit
     if effective_context_limit is None and session.last_request_usage is not None:
         effective_context_limit = session.last_request_usage.context_limit
 
     previous = _get_skill_inventory(session)
+    if previous is not None and hidden_names:
+        # Upgrading sessions whose older inventory included hidden skills must not announce their names as "Removed".
+        previous = {name: meta for name, meta in previous.items() if name not in hidden_names}
     if not skills and previous is None:
         return None
 

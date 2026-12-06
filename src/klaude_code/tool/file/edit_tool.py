@@ -152,7 +152,7 @@ def _preserve_unchanged_context_lines(
     matched_slice: str,
     new_string: str,
 ) -> str:
-    """When fuzzy-matched, copy unchanged context lines verbatim from the file slice."""
+    """When fuzzy-matched, copy verbatim file lines only for lines unchanged in caller's old vs new."""
     if search_string == matched_slice:
         return new_string
     old_lines = search_string.split("\n")
@@ -161,9 +161,7 @@ def _preserve_unchanged_context_lines(
     if len(old_lines) != len(matched_lines):
         return new_string
 
-    norm_old = [normalize_unicode_punctuation(line.rstrip(" \t")) for line in old_lines]
-    norm_new = [normalize_unicode_punctuation(line.rstrip(" \t")) for line in new_lines]
-    matcher = difflib.SequenceMatcher(a=norm_old, b=norm_new, autojunk=False)
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
     out: list[str] = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
@@ -465,13 +463,18 @@ class EditTool(ToolABC):
             else:
                 after = before[:start] + replacement + before[end:]
         else:
-            # replace_all: replace every matched span from back to front so offsets stay exact.
-            after = before
-            for start, end in reversed(spans):
+            # replace_all: assemble in O(N) forward order without repeated full-string copies.
+            chunks: list[str] = []
+            cursor = 0
+            for start, end in spans:
+                chunks.append(before[cursor:start])
                 actual_slice = before[start:end]
                 replacement = _preserve_quote_style(old_string, actual_slice, raw_new_string)
                 replacement = _preserve_unchanged_context_lines(old_string, actual_slice, replacement)
-                after = after[:start] + replacement + after[end:]
+                chunks.append(replacement)
+                cursor = end
+            chunks.append(before[cursor:])
+            after = "".join(chunks)
 
         # If nothing changed due to replacement semantics, guard anyway
         if before == after:

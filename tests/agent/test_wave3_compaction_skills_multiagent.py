@@ -243,3 +243,53 @@ def test_manage_tasks_send_action_routes_to_child_agent_and_blocks_stopping(tmp_
         raise AssertionError("expected ValueError for stopping task")
     except ValueError as exc:
         assert "stopping" in str(exc)
+
+
+def test_preserved_user_messages_keeps_continue_and_hides_disabled_skills_from_diff(tmp_path: Path) -> None:
+    msgs: list[message.Message] = [
+        message.UserMessage(parts=[message.TextPart(text="Continue. Do not deploy.")]),
+        message.UserMessage(
+            parts=[
+                message.TextPart(
+                    text="The previous response reached its output token limit. Continue from where it stopped."
+                )
+            ]
+        ),
+        message.UserMessage(parts=[message.TextPart(text="child done")], source="task_completion"),
+    ]
+    assert _extract_preserved_user_messages(msgs) == ["Continue. Do not deploy."]
+
+    from klaude_code.agent.attachments.skills import _mark_skill_listing_loaded
+
+    # Upgrade path: an existing session recorded "manual-only" before it became disable-model-invocation.
+    # It must NOT show up as a removed skill in the incremental diff.
+    hidden_skill = Skill(
+        name="manual-only",
+        description="Manual skill",
+        skill_path=tmp_path / "manual" / "SKILL.md",
+        base_dir=tmp_path / "manual",
+        location="project",
+        disable_model_invocation=True,
+    )
+    visible_skill = Skill(
+        name="visible",
+        description="Visible skill",
+        skill_path=tmp_path / "visible" / "SKILL.md",
+        base_dir=tmp_path / "visible",
+        location="project",
+    )
+    session = Session(work_dir=tmp_path)
+    _mark_skill_listing_loaded(
+        session,
+        {
+            "manual-only": (str(hidden_skill.skill_path), "Manual skill"),
+            "visible": (str(visible_skill.skill_path), "Visible skill"),
+        },
+    )
+    result = asyncio.run(
+        available_skills_attachment_for(
+            session,
+            get_available_skills_for_session_fn=lambda _s: [hidden_skill, visible_skill],
+        )
+    )
+    assert result is None

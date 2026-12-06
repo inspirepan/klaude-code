@@ -42,6 +42,7 @@ from klaude_code.prompts.memory_consolidation import (
 from klaude_code.protocol import llm_param, message
 from klaude_code.session.codec import decode_jsonl_line
 from klaude_code.session.history import scan_history
+from klaude_code.session.meta import has_queued_input
 
 MEMORY_SUMMARY_FILE = "memory_summary.md"
 MEMORY_SUMMARY_MAX_TOKENS = 2_500
@@ -77,7 +78,9 @@ class ExtractedSessionMemory(BaseModel):
     session_id: str
     source_updated_at: float
     generated_at: float
-    schema_version: int = _MEMORY_SCHEMA_VERSION
+    # Default to 1 when deserializing legacy v1 records that lacked this field so empty v1 records re-extract.
+    schema_version: int = 1
+    work_dir: str = ""
     raw_memory: str = ""
     rollout_summary: str = ""
     rollout_slug: str = ""
@@ -87,6 +90,7 @@ class ExtractedSessionMemory(BaseModel):
 
 class MemoryConsolidationState(BaseModel):
     version: int = _MEMORY_SCHEMA_VERSION
+    work_dir: str = ""
     sessions: dict[str, ExtractedSessionMemory] = Field(default_factory=dict)
     last_phase2_fingerprint: str | None = None
     last_phase2_index_sha: str | None = None
@@ -185,12 +189,28 @@ def _save_state(memory_dir: Path, state: MemoryConsolidationState) -> None:
     _atomic_write_text(_state_file(memory_dir), state.model_dump_json(indent=2))
 
 
+def resolve_memory_store_dir(work_dir: Path) -> Path:
+    """Return the consolidation memory directory isolated against ProjectPaths key collisions."""
+    base_dir = ProjectPaths.for_work_dir(work_dir).memory_dir
+    canonical = str(work_dir.resolve())
+    state_path = _state_file(base_dir)
+    if state_path.is_file():
+        try:
+            existing = MemoryConsolidationState.model_validate_json(state_path.read_text(encoding="utf-8"))
+            if existing.work_dir and existing.work_dir != canonical:
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+                return base_dir / f"ws_{digest}"
+        except (OSError, ValueError):
+            pass
+    return base_dir
+
+
 def record_memory_citations(work_dir: Path, assistant_text: str) -> int:
     """Increment usage_count and last_usage for any cited memories in ``assistant_text``."""
     cited_ids = parse_memory_citations(assistant_text)
     if not cited_ids:
         return 0
-    memory_dir = ProjectPaths.for_work_dir(work_dir).memory_dir
+    memory_dir = resolve_memory_store_dir(work_dir)
     if not _state_file(memory_dir).is_file():
         return 0
     memory_dir.mkdir(parents=True, exist_ok=True)
@@ -296,6 +316,7 @@ def _serialize_session_events_for_phase1(events_file: Path) -> str:
 def _select_active_memories(
     state: MemoryConsolidationState,
     *,
+    canonical_work_dir: str | None = None,
     now: float | None = None,
     max_unused_days: int = _MAX_UNUSED_DAYS,
     limit: int = _PHASE2_MAX_ACTIVE_MEMORIES,
@@ -306,7 +327,9 @@ def _select_active_memories(
     eligible = [
         rec
         for rec in state.sessions.values()
-        if rec.raw_memory.strip() and max(rec.last_usage, rec.generated_at) >= cutoff
+        if rec.raw_memory.strip()
+        and max(rec.last_usage, rec.generated_at) >= cutoff
+        and (not canonical_work_dir or not rec.work_dir or rec.work_dir == canonical_work_dir)
     ]
     eligible.sort(key=lambda r: (-r.usage_count, -r.last_usage, -r.generated_at, r.session_id))
     return eligible[:limit]
@@ -352,11 +375,11 @@ def _is_candidate_root_session(
                     return False, 0.0, None
             except OSError:
                 return False, 0.0, None
-        # Skip sessions that still have an active turn or queued inputs.
+        # Skip sessions that still have an active turn or any queued inputs (incl. headless_queued_turn).
         runtime = meta.get("runtime")
         if isinstance(runtime, dict) and runtime.get("active_turn"):
             return False, 0.0, None
-        if meta.get("follow_up_queue") or meta.get("pending_follow_ups"):
+        if has_queued_input(meta):
             return False, 0.0, None
         updated_at = float(meta.get("updated_at", events_file.stat().st_mtime))
     except (OSError, ValueError):
@@ -407,8 +430,10 @@ def has_pending_memory_work(work_dir: Path, *, exclude_session_id: str | None = 
     paths = ProjectPaths.for_work_dir(work_dir)
     if not paths.sessions_dir.is_dir():
         return False
+    memory_dir = resolve_memory_store_dir(work_dir)
+    canonical_work_dir = str(work_dir.resolve())
     try:
-        state = _load_state(paths.memory_dir)
+        state = _load_state(memory_dir)
     except _CorruptMemoryStateError as exc:
         log_debug(f"[Memory Consolidation] {exc}", debug_type=DebugType.EXECUTION)
         return False
@@ -416,9 +441,9 @@ def has_pending_memory_work(work_dir: Path, *, exclude_session_id: str | None = 
     if _scan_phase1_candidates(work_dir, state, exclude_session_id=exclude_session_id):
         return True
 
-    summary_path = paths.memory_dir / MEMORY_SUMMARY_FILE
-    index_path = paths.memory_dir / "MEMORY.md"
-    active = _select_active_memories(state)
+    summary_path = memory_dir / MEMORY_SUMMARY_FILE
+    index_path = memory_dir / "MEMORY.md"
+    active = _select_active_memories(state, canonical_work_dir=canonical_work_dir)
     if not active:
         # Pending cleanup if a previously published summary now has zero active memories.
         return bool(state.last_phase2_fingerprint) and summary_path.is_file()
@@ -443,7 +468,8 @@ async def run_phase1_extraction(
     paths = ProjectPaths.for_work_dir(work_dir)
     if not paths.sessions_dir.is_dir():
         return 0
-    memory_dir = paths.memory_dir
+    memory_dir = resolve_memory_store_dir(work_dir)
+    canonical_work_dir = str(work_dir.resolve())
     memory_dir.mkdir(parents=True, exist_ok=True)
 
     def _load_candidates() -> list[tuple[float, str, Path]]:
@@ -461,12 +487,26 @@ async def run_phase1_extraction(
     request_log = LLMRequestLog()
 
     for updated_at, sid, events_file in candidates[:max_sessions]:
+        session_dir = events_file.parent
         transcript = await asyncio.to_thread(_serialize_session_events_for_phase1, events_file)
         if len(transcript) < 200:
-            # Too short to contain meaningful cross-session memory; mark processed as no-op.
-            def _mark_noop(target_sid: str = sid, target_updated_at: float = updated_at) -> None:
+            # Too short to contain meaningful cross-session memory; re-verify source freshness under lock before marking no-op.
+            def _mark_noop(
+                target_sid: str = sid,
+                target_updated_at: float = updated_at,
+                target_dir: Path = session_dir,
+            ) -> None:
                 with FileLock(str(_lock_file(memory_dir)), timeout=5):
+                    still_ok, live_updated_at, _ = _is_candidate_root_session(
+                        target_dir,
+                        canonical_work_dir=canonical_work_dir,
+                        exclude_session_id=exclude_session_id,
+                    )
+                    if not still_ok or live_updated_at != target_updated_at:
+                        return
                     live_state = _load_state(memory_dir)
+                    if not live_state.work_dir:
+                        live_state.work_dir = canonical_work_dir
                     prev = live_state.sessions.get(target_sid)
                     if prev is not None and prev.source_updated_at > target_updated_at:
                         return
@@ -475,10 +515,21 @@ async def run_phase1_extraction(
                         source_updated_at=target_updated_at,
                         generated_at=time.time(),
                         schema_version=_MEMORY_SCHEMA_VERSION,
+                        work_dir=canonical_work_dir,
                     )
                     _save_state(memory_dir, live_state)
 
             await asyncio.to_thread(_mark_noop)
+            continue
+
+        # Re-check source session is still idle & unchanged right before invoking LLM.
+        still_eligible, pre_updated_at, _ = await asyncio.to_thread(
+            _is_candidate_root_session,
+            session_dir,
+            canonical_work_dir=canonical_work_dir,
+            exclude_session_id=exclude_session_id,
+        )
+        if not still_eligible or pre_updated_at != updated_at:
             continue
 
         call_param = llm_param.LLMCallParameter(
@@ -517,13 +568,24 @@ async def run_phase1_extraction(
         def _commit_phase1(
             target_sid: str = sid,
             target_updated_at: float = updated_at,
+            target_dir: Path = session_dir,
             target_raw: str = raw_mem,
             target_summary: str = summary,
             target_slug: str = slug,
             target_now: float = now,
         ) -> bool:
             with FileLock(str(_lock_file(memory_dir)), timeout=5):
+                # Re-verify source session did not change or become active during LLM call.
+                still_ok, live_updated_at, _ = _is_candidate_root_session(
+                    target_dir,
+                    canonical_work_dir=canonical_work_dir,
+                    exclude_session_id=exclude_session_id,
+                )
+                if not still_ok or live_updated_at != target_updated_at:
+                    return False
                 live_state = _load_state(memory_dir)
+                if not live_state.work_dir:
+                    live_state.work_dir = canonical_work_dir
                 prev = live_state.sessions.get(target_sid)
                 if prev is not None and prev.source_updated_at > target_updated_at:
                     return False
@@ -535,6 +597,7 @@ async def run_phase1_extraction(
                     source_updated_at=target_updated_at,
                     generated_at=target_now,
                     schema_version=_MEMORY_SCHEMA_VERSION,
+                    work_dir=canonical_work_dir,
                     raw_memory=target_raw,
                     rollout_summary=target_summary,
                     rollout_slug=target_slug,
@@ -556,7 +619,8 @@ async def run_phase2_consolidation(
     llm_client: LLMClientABC,
 ) -> bool:
     """Consolidate ranked Phase 1 memories into `memory_summary.md` and `MEMORY.md` when inputs changed."""
-    memory_dir = ProjectPaths.for_work_dir(work_dir).memory_dir
+    memory_dir = resolve_memory_store_dir(work_dir)
+    canonical_work_dir = str(work_dir.resolve())
     memory_dir.mkdir(parents=True, exist_ok=True)
     summary_path = memory_dir / MEMORY_SUMMARY_FILE
     index_path = memory_dir / "MEMORY.md"
@@ -564,7 +628,7 @@ async def run_phase2_consolidation(
     def _snapshot() -> tuple[list[ExtractedSessionMemory], str, str, str, str] | None:
         with FileLock(str(_lock_file(memory_dir)), timeout=5):
             state = _load_state(memory_dir)
-            active = _select_active_memories(state)
+            active = _select_active_memories(state, canonical_work_dir=canonical_work_dir)
             if not active:
                 # If all memories expired after a prior publication, clear the stale system summary.
                 if state.last_phase2_fingerprint and summary_path.is_file():
@@ -645,7 +709,9 @@ async def run_phase2_consolidation(
     def _publish() -> bool:
         with FileLock(str(_lock_file(memory_dir)), timeout=5):
             live_state = _load_state(memory_dir)
-            live_active = _select_active_memories(live_state)
+            if not live_state.work_dir:
+                live_state.work_dir = canonical_work_dir
+            live_active = _select_active_memories(live_state, canonical_work_dir=canonical_work_dir)
             live_fingerprint = _phase2_fingerprint(live_active) if live_active else ""
             _, live_index_sha = _read_text_and_sha(index_path)
             # Discard stale results if inputs or user-edited MEMORY.md changed while LLM was running.

@@ -172,15 +172,28 @@ def _is_dir_case_insensitive(directory: str) -> bool:
         return cached
     result = os.name == "nt"
     if not result:
-        name = os.path.basename(directory)
-        parent = os.path.dirname(directory)
-        swapped = name.swapcase()
-        if swapped and swapped != name:
-            alt = os.path.join(parent, swapped)
-            try:
-                result = os.path.exists(alt) and os.path.samefile(directory, alt)
-            except OSError:
-                result = False
+        try:
+            root_dev = os.stat(directory).st_dev
+        except OSError:
+            root_dev = None
+        probe = directory
+        while probe and probe != os.path.dirname(probe):
+            if root_dev is not None:
+                try:
+                    if os.stat(probe).st_dev != root_dev:
+                        break
+                except OSError:
+                    break
+            name = os.path.basename(probe)
+            swapped = name.swapcase()
+            if swapped and swapped != name:
+                alt = os.path.join(os.path.dirname(probe), swapped)
+                try:
+                    result = os.path.exists(alt) and os.path.samefile(probe, alt)
+                except OSError:
+                    result = False
+                break
+            probe = os.path.dirname(probe)
     if len(_DIR_CASE_INSENSITIVE_CACHE) >= 256:
         _DIR_CASE_INSENSITIVE_CACHE.clear()
     _DIR_CASE_INSENSITIVE_CACHE[directory] = result
@@ -271,15 +284,15 @@ async def with_file_mutation_locks(file_paths: Sequence[str]) -> AsyncIterator[N
 
 
 async def run_shielded_in_thread[T](fn: Callable[[], T]) -> tuple[T, bool]:
-    """Run a disk write in a worker thread, finishing it cleanly before propagating cancellation."""
+    """Run a disk write in a worker thread, finishing it cleanly even across repeated cancellations."""
     task = asyncio.create_task(asyncio.to_thread(fn))
     cancelled = False
-    try:
-        result = await asyncio.shield(task)
-    except asyncio.CancelledError:
-        cancelled = True
-        result = await task
-    return result, cancelled
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    return task.result(), cancelled
 
 
 _UNICODE_PUNCT_MAP = str.maketrans(

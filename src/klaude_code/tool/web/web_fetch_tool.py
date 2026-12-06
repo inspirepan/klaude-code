@@ -34,7 +34,7 @@ from klaude_code.tool.core.abc import (
     register,
 )
 from klaude_code.tool.core.context import ToolContext
-from klaude_code.tool.core.offload import ToolResultWithOutputPath
+from klaude_code.tool.core.offload import ToolResultWithOutputPath, _maybe_prune_fallback_dir
 from klaude_code.tool.web._common import (
     NoRedirectHandler,
     SSRFBlockedError,
@@ -224,6 +224,7 @@ def _save_binary_content(url: str, data: bytes, extension: str = ".bin") -> str 
     """Save binary content to file. Returns file path or None on failure."""
     try:
         WEB_FETCH_SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        _maybe_prune_fallback_dir(WEB_FETCH_SAVE_DIR)
         identifier = _extract_url_filename(url)
         filename = f"klaude-webfetch-{identifier}{extension}"
         file_path = WEB_FETCH_SAVE_DIR / filename
@@ -237,6 +238,7 @@ def _save_text_content(url: str, content: str) -> str | None:
     """Save text content to file. Returns file path or None on failure."""
     try:
         WEB_FETCH_SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        _maybe_prune_fallback_dir(WEB_FETCH_SAVE_DIR)
         identifier = _extract_url_filename(url)
         filename = f"klaude-webfetch-{identifier}.txt"
         file_path = WEB_FETCH_SAVE_DIR / filename

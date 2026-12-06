@@ -31,9 +31,9 @@
 5. **本地真实 ChatGPT 配置端到端实测**：逐项验证 WS 建连、增量续传、`response.interrupt`、Freeform `apply_patch`、图片 `original`、缓存参数与 Zstd。
 
 ### Wave 3：Compaction 增强、Prompt/Skill/模板与多 Agent 深化
-1. **Compaction**：85% 阈值后台投机异步预压缩；优先保留近期真实用户消息；多步溢出 `SHRINK_STEPS` 降级；缺 `##` 模板 nudge 重试；`/compact` 优先于同边界 `steer`；压缩后重注最新 `WorldState`；可选 In-band Remote Compaction V2（`compaction_trigger` + `type: "compaction"` 加密回放，本地 cache-safe fork 兜底）。
-2. **Prompt / Skill / Templates**：审计精简常驻 System Prompt + 模型族 `append`/`override` 补丁；Skill `disable-model-invocation`、显式激活附带 ≤10 伴随文件、目录 2% 窗口预算 + 路径别名表 + 脏 YAML 容错；零常驻开销 `.klaude/prompts/*.md` 参数化模板。
-3. **多 Agent 复用与协同**：向运行中/空闲子 Agent 发送 `send_message`/`followup_task` 复用上下文与 KV Cache；并行 worker 显式文件所有权约定；Code Review 补充 `AGENTS.md` 行范围归因。
+1. **Compaction**：85% 阈值后台投机异步预压缩；优先保留近期真实用户消息；多步溢出 `SHRINK_STEPS` 降级；缺 `##` 模板 nudge 重试；`/compact` 优先于同边界 `steer`；压缩后重注最新 `WorldState`；`CompactionEntry` 预留远端压缩 schema 字段（本期使用本地 cache-safe 预压缩）。
+2. **Prompt / Skill / Templates**：审计精简常驻 System Prompt + 可选 `APPEND_SYSTEM.md` 补丁；Skill `disable-model-invocation`、显式激活附带 ≤10 伴随文件、目录 2% 窗口预算 + 脏 YAML 容错；零常驻开销 `.klaude/prompts/*.md` 参数化模板。
+3. **多 Agent 复用与协同**：通过 `ManageTasks(action="send")` 向运行中子 Agent 发送 steering 或对已完成子 Agent 创建新受管续跑任务（复用子 `session_id` 与 KV Cache）；并行 worker 显式文件所有权约定；Code Review 补充 `AGENTS.md` 行范围归因。
 
 ### Wave 4（#9）：两阶段后台跨会话 Memory 沉淀
 1. Phase 1：后台低 effort 从历史会话提取结构化 `raw_memory` + `rollout_summary`（No-Op 门控 + secrets 脱敏）。

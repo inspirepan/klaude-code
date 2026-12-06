@@ -214,7 +214,8 @@ class BashTool(ToolABC):
                     await context.emit_tool_output_delta(chunk)
             stdout = stdout_buf.to_text()
             stderr = stderr_buf.to_text()
-            output_path = Path(snapshot.output_path) if context.shell_task_manager is not None else None
+            raw_log_path = Path(snapshot.output_path) if snapshot.output_path else None
+            output_path = raw_log_path if (raw_log_path is not None and raw_log_path.is_file()) else None
             if snapshot.status in {"timed_out", "stopped"} or snapshot.reason is not None:
                 parts = [snapshot.reason or snapshot.status]
                 if stdout:

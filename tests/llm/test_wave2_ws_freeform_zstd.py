@@ -465,3 +465,148 @@ def test_is_mock_http_client_unwraps_zstd_wrapper() -> None:
         _client = wrapped_mock
 
     assert is_mock_http_client(_SdkStub()) is True
+
+
+def test_uniterated_responses_stream_aclose_releases_ws_lease() -> None:
+    async def _run() -> None:
+        received_types: list[str] = []
+
+        async def _handler(ws: Any) -> None:
+            async for raw in ws:
+                frame = json.loads(raw)
+                received_types.append(frame["type"])
+                if frame["type"] == "response.create":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {"id": f"resp_{len(received_types)}", "status": "completed", "output": []},
+                            }
+                        )
+                    )
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            session = ResponsesWebSocketSession(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                get_headers=lambda extra: {"Authorization": "Bearer tok_test", **(extra or {})},
+            )
+            try:
+                raw_stream = await session.start_turn(
+                    {"model": "gpt-5.4", "input": [{"role": "user", "content": "one"}]},
+                )
+                public_stream = ResponsesLLMStream(
+                    raw_stream,
+                    param=llm_param.LLMCallParameter(input=[], model_id="gpt-5.4"),
+                    metadata_tracker=MetadataTracker(),
+                )
+                assert session._active_stream is raw_stream
+                # Close public stream without ever iterating it.
+                await public_stream.aclose()
+                assert session._active_stream is None
+
+                # Subsequent turn can immediately reuse WS instead of hitting busy fallback.
+                raw_stream_2 = await session.start_turn(
+                    {"model": "gpt-5.4", "input": [{"role": "user", "content": "two"}]},
+                )
+                events_2 = [ev async for ev in raw_stream_2]
+                assert any(getattr(ev, "type", None) == "response.completed" for ev in events_2)
+            finally:
+                await session.aclose()
+
+    asyncio.run(_run())
+
+
+def test_interrupted_output_index_preserves_completed_earlier_output_index() -> None:
+    from klaude_code.agent.step import StepExecutor, StepResult
+    from klaude_code.llm.openai_responses.client import ResponsesStreamStateManager, parse_responses_stream
+
+    raw_events = [
+        {"type": "response.created", "response": {"id": "resp_multi", "status": "in_progress", "output": []}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"id": "msg_0", "type": "message", "role": "assistant", "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_0",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "kept prefix",
+        },
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_0",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "kept prefix"}],
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 0,
+            "delta": "aborted suffix",
+        },
+        {"type": "response.output_item.interrupted", "output_index": 1},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_multi",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "interrupted"},
+                "output": [
+                    {
+                        "id": "msg_0",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "kept prefix"}],
+                    },
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "incomplete",
+                        "content": [{"type": "output_text", "text": "aborted suffix"}],
+                    },
+                ],
+            },
+        },
+    ]
+
+    async def _gen() -> Any:
+        for ev in raw_events:
+            yield construct_type_unchecked(value=ev, type_=cast(Any, responses.ResponseStreamEvent))
+
+    async def _collect() -> list[message.LLMStreamItem]:
+        state = ResponsesStreamStateManager("gpt-5.4")
+        param = llm_param.LLMCallParameter(input=[], model_id="gpt-5.4")
+        return [
+            item
+            async for item in parse_responses_stream(
+                _gen(),
+                state=state,
+                param=param,
+                metadata_tracker=MetadataTracker(),
+            )
+        ]
+
+    items = asyncio.run(_collect())
+    assistant = next(i for i in items if isinstance(i, message.AssistantMessage))
+    assert assistant.stop_reason == "aborted"
+    assert message.join_text_parts(assistant.parts) == "kept prefix"
+    # Upstream aborted without pending tool calls must finish the step rather than looping forever.
+    executor = StepExecutor.__new__(StepExecutor)
+    executor._step_result = StepResult(assistant_message=assistant, tool_calls=[], stream_error=None)
+    assert executor.task_finished is True

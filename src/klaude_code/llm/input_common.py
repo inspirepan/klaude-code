@@ -63,14 +63,16 @@ def count_images(messages: list[tuple[message.Message, DeveloperAttachment]]) ->
 def _image_placeholder(image: ImagePart, prepared: InlineRequestImage | str | None) -> str:
     source = image.source_file_path if isinstance(image, message.ImageURLPart) else image.file_path
     source_text = f" source={source}" if source else ""
-    if isinstance(prepared, InlineRequestImage):
+    # Always derive size_bytes from stable image metadata so placeholders stay byte-identical
+    # whether hydrated on the triggering turn or skipped via watermark on subsequent turns.
+    if isinstance(image, message.ImageURLPart):
+        size_bytes = len(image.url.encode("utf-8"))
+    elif image.byte_size is not None:
+        size_bytes = ((image.byte_size + 2) // 3) * 4
+    elif isinstance(prepared, InlineRequestImage):
         size_bytes = len(prepared.url.encode("utf-8")) if not prepared.url.isascii() else len(prepared.url)
     elif prepared is not None:
         size_bytes = len(prepared.encode("utf-8"))
-    elif isinstance(image, message.ImageFilePart) and image.byte_size is not None:
-        size_bytes = ((image.byte_size + 2) // 3) * 4
-    elif isinstance(image, message.ImageURLPart):
-        size_bytes = len(image.url.encode("utf-8"))
     else:
         size_bytes = 0
     size_kb = size_bytes / 1024

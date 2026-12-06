@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -284,9 +286,9 @@ def discover_memory_files_near_paths(
 def get_auto_memory_path(work_dir: Path) -> Path:
     """Return the path to the per-project MEMORY.md (may not exist yet)."""
 
-    paths = ProjectPaths(project_key=project_key_from_path(work_dir))
-    paths.memory_dir.mkdir(parents=True, exist_ok=True)
-    return paths.memory_dir / AUTO_MEMORY_FILE
+    memory_dir = _resolve_consolidated_memory_dir(work_dir)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    return memory_dir / AUTO_MEMORY_FILE
 
 
 def get_claude_code_auto_memory_path(work_dir: Path) -> Path:
@@ -315,6 +317,62 @@ def _load_auto_memory_file(memory_path: Path) -> Memory | None:
 MEMORY_SUMMARY_FILE = "memory_summary.md"
 _MEMORY_SUMMARY_MAX_CHARS = 10_000
 _MEMORY_SUMMARY_MAX_TOKENS = 2_500
+_SUMMARY_TRUNCATION_SUFFIX = "\n... (truncated)"
+
+
+def _trim_summary_to_token_budget(text: str) -> str:
+    """Trim consolidated summary text so even with truncation marker it stays <= 2,500 estimated tokens."""
+    stripped = text.strip()
+    if estimate_text_tokens(stripped) <= _MEMORY_SUMMARY_MAX_TOKENS and len(stripped) <= _MEMORY_SUMMARY_MAX_CHARS:
+        return stripped
+    suffix_tokens = estimate_text_tokens(_SUMMARY_TRUNCATION_SUFFIX)
+    budget_tokens = max(16, _MEMORY_SUMMARY_MAX_TOKENS - suffix_tokens)
+    lo = 0
+    hi = min(len(stripped), _MEMORY_SUMMARY_MAX_CHARS - len(_SUMMARY_TRUNCATION_SUFFIX))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_text_tokens(stripped[:mid]) <= budget_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return stripped[:lo].rstrip() + _SUMMARY_TRUNCATION_SUFFIX
+
+
+def _resolve_consolidated_memory_dir(work_dir: Path) -> Path:
+    base_dir = ProjectPaths.for_work_dir(work_dir).memory_dir
+    canonical = str(work_dir.resolve())
+    state_path = base_dir / "consolidation_state.json"
+    if state_path.is_file():
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                owner_wd = raw.get("work_dir")
+                if isinstance(owner_wd, str) and owner_wd and owner_wd != canonical:
+                    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+                    return base_dir / f"ws_{digest}"
+        except (OSError, ValueError):
+            pass
+    return base_dir
+
+
+def _is_expired_generated_index(memory_dir: Path, index_path: Path) -> bool:
+    """Return True when all memories expired and MEMORY.md is still the unchanged Phase-2 generated copy."""
+    state_path = memory_dir / "consolidation_state.json"
+    if not state_path.is_file() or not index_path.is_file():
+        return False
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        if raw.get("last_phase2_fingerprint") != "":
+            return False
+        saved_sha = raw.get("last_phase2_index_sha")
+        if not isinstance(saved_sha, str) or not saved_sha:
+            return False
+        live_sha = hashlib.sha256(index_path.read_text(encoding="utf-8", errors="replace").encode("utf-8")).hexdigest()
+        return live_sha == saved_sha
+    except (OSError, ValueError):
+        return False
 
 
 def _load_memory_summary_file(summary_path: Path, full_memory_path: Path) -> Memory | None:
@@ -326,16 +384,7 @@ def _load_memory_summary_file(summary_path: Path, full_memory_path: Path) -> Mem
         return None
     if not text.startswith("v1"):
         return None
-    if estimate_text_tokens(text) > _MEMORY_SUMMARY_MAX_TOKENS or len(text) > _MEMORY_SUMMARY_MAX_CHARS:
-        lo = 0
-        hi = min(len(text), _MEMORY_SUMMARY_MAX_CHARS)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if estimate_text_tokens(text[:mid]) <= _MEMORY_SUMMARY_MAX_TOKENS:
-                lo = mid
-            else:
-                hi = mid - 1
-        text = text[:lo].rstrip() + "\n... (truncated)"
+    text = _trim_summary_to_token_budget(text)
     instruction = (
         f"{AUTO_MEMORY_INSTRUCTION}; consolidated cross-session summary "
         f"(full index at {full_memory_path}; cite used memories with <oai-mem-citation><rollout_ids>...</rollout_ids></oai-mem-citation>)"
@@ -349,11 +398,14 @@ def load_auto_memories(work_dir: Path) -> list[Memory]:
     memories: list[Memory] = []
     seen: set[Path] = set()
     auto_path = get_auto_memory_path(work_dir)
-    summary_path = auto_path.parent / MEMORY_SUMMARY_FILE
+    memory_dir = auto_path.parent
+    summary_path = memory_dir / MEMORY_SUMMARY_FILE
     summary_mem = _load_memory_summary_file(summary_path, auto_path)
     if summary_mem is not None:
         memories.append(summary_mem)
         seen.add(summary_path.resolve())
+        seen.add(auto_path.resolve())
+    elif _is_expired_generated_index(memory_dir, auto_path):
         seen.add(auto_path.resolve())
     for memory_path in (auto_path, get_claude_code_auto_memory_path(work_dir)):
         resolved = memory_path.resolve()
@@ -406,7 +458,11 @@ def _collect_modified_memory_updates(session: Session, *, remaining_budget: int)
             continue
 
         try:
-            new_text = truncate_memory_content(path.read_text(encoding="utf-8", errors="replace"), path_str)
+            raw_new = path.read_text(encoding="utf-8", errors="replace")
+            if path.name == MEMORY_SUMMARY_FILE:
+                new_text = _trim_summary_to_token_budget(raw_new)
+            else:
+                new_text = truncate_memory_content(raw_new, path_str)
         except (PermissionError, UnicodeDecodeError, OSError):
             continue
 

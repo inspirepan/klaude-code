@@ -171,6 +171,7 @@ class ResponsesStreamStateManager:
         self._new_thinking_part: bool = True  # Start fresh for first thinking part
         self._summary_count: int = 0  # Track number of summary parts seen
         self._output_part_indices: dict[int, list[int]] = {}
+        self._last_text_output_index: int | None = None
 
     def set_assistant_phase(self, phase: object) -> AssistantPhase | None:
         normalized = _normalize_assistant_phase(phase)
@@ -237,9 +238,18 @@ class ResponsesStreamStateManager:
         phase: AssistantPhase | None = None,
         output_index: int | None = None,
     ) -> None:
-        """Append text, merging with previous TextPart if phase matches."""
-        idx = append_text_part(self.assistant_parts, text, phase=phase)
+        """Append text, keeping distinct output_index items in separate TextParts."""
+        if (
+            output_index is not None
+            and self._last_text_output_index is not None
+            and output_index != self._last_text_output_index
+        ):
+            self.assistant_parts.append(message.TextPart(text=text, phase=phase))
+            idx: int | None = len(self.assistant_parts) - 1
+        else:
+            idx = append_text_part(self.assistant_parts, text, phase=phase)
         if idx is not None and output_index is not None:
+            self._last_text_output_index = output_index
             indices = self._output_part_indices.setdefault(output_index, [])
             if not indices or indices[-1] != idx:
                 indices.append(idx)
@@ -389,6 +399,7 @@ async def parse_responses_stream(
         return text
 
     pending_tool_calls: dict[str, responses.ResponseFunctionToolCall | responses.ResponseCustomToolCall] = {}
+    interrupted_output_indices: set[int] = set()
     terminal_received = False
     try:
         async with progress.events(stream) as stream_events:
@@ -507,14 +518,19 @@ async def parse_responses_stream(
                         error_reason = record_response_done(event.response)
                         if state.stop_reason == "aborted":
                             # On mid-stream interrupt (discard_partial_items), replace uncommitted partial
-                            # parts with only the items the server actually committed in response.output.
+                            # parts with only the completed items the server actually committed in response.output.
                             retained = list(event.response.output) if isinstance(event.response.output, list) else []
                             state.assistant_parts.clear()
                             state._output_part_indices.clear()
+                            state._last_text_output_index = None
                             seen_text_blocks.clear()
                             completed_tool_ids.clear()
                             pending_tool_calls.clear()
                             for index, output_item in enumerate(retained):
+                                if index in interrupted_output_indices:
+                                    continue
+                                if getattr(output_item, "status", None) in {"incomplete", "in_progress"}:
+                                    continue
                                 if isinstance(output_item, responses.ResponseOutputMessage):
                                     record_output_text(output_item, index)
                                 elif isinstance(
@@ -570,6 +586,7 @@ async def parse_responses_stream(
                         if getattr(event, "type", None) == "response.output_item.interrupted":
                             out_idx = getattr(event, "output_index", None)
                             if isinstance(out_idx, int):
+                                interrupted_output_indices.add(out_idx)
                                 state.discard_output_index(out_idx)
                         else:
                             log_debug(
@@ -632,6 +649,12 @@ class ResponsesLLMStream(ManagedLLMStream):
             return False
         return bool(await handler())
 
+    @override
+    async def aclose(self) -> None:
+        closer = getattr(self._stream, "close", None) or getattr(self._stream, "aclose", None)
+        if closer is not None:
+            await closer()
+
     def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         return parse_responses_stream(
             self._stream,
@@ -679,6 +702,9 @@ class ResponsesClient(LLMClientABC):
     async def aclose(self) -> None:
         if self._ws_session is not None:
             await self._ws_session.aclose()
+        close_http = getattr(self.client, "close", None)
+        if close_http is not None:
+            await close_http()
 
     def _create_client(self, config: llm_param.LLMConfigParameter) -> AsyncOpenAI:
         """Create the provider SDK client."""

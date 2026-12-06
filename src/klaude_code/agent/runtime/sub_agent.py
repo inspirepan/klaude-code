@@ -99,10 +99,18 @@ class SubAgentLauncher:
         agent_type: str | None = None,
     ) -> BackgroundTaskSnapshot:
         """Start a new managed follow-up task reusing an existing child session and its KV cache."""
-        child_work_dir = self._resolve_child_work_dir(child_session_id, owner_work_dir)
+        parent_agent = await self._handler.ensure_agent(owner_session_id, work_dir=owner_work_dir)
+        child_work_dir, has_persisted_child = self._resolve_child_work_dir(
+            child_session_id,
+            parent_session=parent_agent.session,
+            fallback_work_dir=owner_work_dir,
+        )
         if not child_work_dir.is_dir():
             raise ValueError(f"Sub-agent workspace no longer exists (e.g. cleaned worktree): {child_work_dir}")
-        parent_agent = await self._handler.ensure_agent(owner_session_id, work_dir=owner_work_dir)
+        if not has_persisted_child:
+            raise ValueError(
+                f"Sub-agent session {child_session_id} metadata not found under workspace {child_work_dir}."
+            )
         child_agent = await self._handler.ensure_agent(child_session_id, work_dir=child_work_dir)
         child_session = child_agent.session
         effective_type = agent_type or child_session.agent_type or "general"
@@ -129,18 +137,41 @@ class SubAgentLauncher:
             on_result=lambda: self._task_manager.settle_agent_results(parent_agent.session),
         )
 
-    def _resolve_child_work_dir(self, child_session_id: str, fallback_work_dir: Path) -> Path:
+    def _resolve_child_work_dir(
+        self,
+        child_session_id: str,
+        *,
+        parent_session: Session,
+        fallback_work_dir: Path,
+    ) -> tuple[Path, bool]:
         actor = self._handler._get_session_actor(child_session_id)
         if actor is not None:
             existing_agent = actor.get_agent()
             if existing_agent is not None:
-                return existing_agent.session.work_dir
+                return existing_agent.session.work_dir, True
+
+        # Check parent session's SpawnSubAgentEntry first so isolated/worktree sub-agents
+        # never silently fall back to the parent's workspace after cold restart or cleanup.
+        spawn_work_dir: Path | None = None
+        for item in reversed(parent_session.conversation_history):
+            if isinstance(item, message.SpawnSubAgentEntry) and item.session_id == child_session_id:
+                if item.work_dir:
+                    spawn_work_dir = Path(item.work_dir)
+                break
+
+        if spawn_work_dir is not None:
+            if not spawn_work_dir.is_dir():
+                return spawn_work_dir, False
+            meta = get_store_for_path(spawn_work_dir).load_meta(child_session_id)
+            return spawn_work_dir, isinstance(meta, dict)
+
         meta = get_store_for_path(fallback_work_dir).load_meta(child_session_id)
         if isinstance(meta, dict):
             raw_wd = meta.get("work_dir")
             if isinstance(raw_wd, str) and raw_wd.strip():
-                return Path(raw_wd)
-        return fallback_work_dir
+                return Path(raw_wd), True
+            return fallback_work_dir, True
+        return fallback_work_dir, False
 
     async def _collect_existing_child_turn(
         self,

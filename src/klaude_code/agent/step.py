@@ -206,8 +206,6 @@ class StepExecutor:
         if not self._step_result.continue_agent:
             return True
         am = self._step_result.assistant_message
-        if am is not None and am.stop_reason == "aborted":
-            return False
         if am is not None and am.end_turn is False:
             return False
         return not self._step_result.tool_calls

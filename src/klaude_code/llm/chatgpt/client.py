@@ -188,6 +188,9 @@ class ChatGPTClient(LLMClientABC):
     async def aclose(self) -> None:
         if self._ws_session is not None:
             await self._ws_session.aclose()
+        close_http = getattr(self.client, "close", None)
+        if close_http is not None:
+            await close_http()
 
     @override
     async def call(self, param: llm_param.LLMCallParameter) -> LLMStreamABC:
