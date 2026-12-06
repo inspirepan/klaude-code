@@ -15,7 +15,7 @@ surface on a 2-column step grid:
   and callbacks, developer `+` attachments, retry errors, status-bar sub-agent
   `  ⣾ `/`  ● ` rows, block-level tool results, queue items and divider).
 - **L2 (`Col 4` mark, `Col 6` / `Col 12` content)**: status-bar sub-agent tool
-  continuations (`    ↳ ` at Col 4) and aligned tool arguments/textual outputs
+  continuations (`    → ` / `    $ ` / `    ↳ ` at Col 4) and aligned tool arguments/textual outputs
   (`TOOL_SUBJECT_INDENT = 12`).
 
 ## Keyboard Hints

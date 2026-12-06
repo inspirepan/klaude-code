@@ -1847,3 +1847,81 @@ def test_terminal_lines_cache_expires_after_ttl(monkeypatch: pytest.MonkeyPatch)
     # ...while a fresh entry is reused as-is.
     monkeypatch.setattr(machine_module, "_terminal_lines_cache", (time.monotonic(), 7))
     assert machine_module._terminal_lines() == 7
+
+
+def test_sub_agent_status_tool_rows_use_tool_icons_and_keep_grid_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from klaude_code.tui.components.tools import MARK_BASH, MARK_EDIT, MARK_GENERIC, MARK_READ, MARK_WRITE
+    from klaude_code.tui.input.prompt_status_bar import PromptStatusLine
+    from klaude_code.tui.layout import INDENT_STEP, L2_MARK_INDENT
+    from klaude_code.tui.renderer import TUICommandRenderer
+
+    monkeypatch.setattr(machine_module.shutil, "get_terminal_size", lambda fallback: os.terminal_size((120, 40)))
+    monkeypatch.setattr(machine_module, "_terminal_lines_cache", None)
+    machine = DisplayStateMachine()
+    machine.transition(events.TaskStartEvent(session_id="main", model_id="test-model"))
+    init_cmds = machine.transition(
+        events.TaskStartEvent(
+            session_id="sub-1",
+            sub_agent_state=SubAgentState(sub_agent_type="finder", sub_agent_desc="searching", sub_agent_prompt="p"),
+            model_id="test-model",
+        )
+    )
+    init_rows = _agent_rows(_last_spinner_update(init_cmds))
+    assert init_rows[1].continuation_mark is None
+
+    last_cmds: list[RenderCommand] = []
+    for call_id, name, args in (
+        ("c1", tools.READ, '{"file_path": "src/a.py"}'),
+        ("c2", tools.BASH, '{"command": "pytest -q"}'),
+        ("c3", tools.EDIT, '{"file_path": "src/b.py"}'),
+        ("c4", "CustomTool", '{"query": "demo"}'),
+    ):
+        last_cmds = machine.transition(
+            events.ToolCallEvent(session_id="sub-1", tool_call_id=call_id, tool_name=name, arguments=args)
+        )
+    assert [row.continuation_mark for row in _agent_rows(_last_spinner_update(last_cmds))[1:]] == [
+        MARK_READ,
+        MARK_BASH,
+        MARK_EDIT,
+        MARK_GENERIC,
+    ]
+
+    # Adding a 5th tool triggers the hidden-tools summary row (keeps ↳) above the latest 3 tool rows.
+    last_cmds = machine.transition(
+        events.ToolCallEvent(
+            session_id="sub-1", tool_call_id="c5", tool_name=tools.WRITE, arguments='{"file_path": "src/c.py"}'
+        )
+    )
+    update = _last_spinner_update(last_cmds)
+    rows = _agent_rows(update)
+    assert [row.continuation_mark for row in rows[1:]] == [None, MARK_EDIT, MARK_GENERIC, MARK_WRITE]
+
+    # Verify renderer places each tool icon at Col 4 (L2_MARK_INDENT) and content at Col 6.
+    import io
+
+    from rich.console import Console
+
+    from klaude_code.tui.components.rich.theme import get_theme
+
+    emitted: list[tuple[PromptStatusLine, ...]] = []
+    renderer = TUICommandRenderer(status_sink=lambda lines, _sep: emitted.append(lines))
+    renderer.console = Console(file=io.StringIO(), width=120, force_terminal=True, theme=get_theme().app_theme)
+    renderer.register_session(
+        "sub-1",
+        SubAgentState(sub_agent_type="finder", sub_agent_desc="searching", sub_agent_prompt="prompt"),
+    )
+    renderer.set_progress_ui_suspended(True)
+    renderer.spinner_start()
+    renderer.spinner_update(status_lines=update.status_lines)
+    assert emitted
+    rendered_rows = [line.text for line in emitted[-1] if line.text.startswith("    ")]
+    assert rendered_rows[0].startswith("    ↳ … (more 2 tools)")
+    assert rendered_rows[1].startswith(f"    {MARK_EDIT} ")
+    assert rendered_rows[2].startswith(f"    {MARK_GENERIC} ")
+    assert rendered_rows[3].startswith(f"    {MARK_WRITE} ")
+    content_col = L2_MARK_INDENT + INDENT_STEP
+    for row in rendered_rows:
+        assert len(row) - len(row.lstrip(" ")) == L2_MARK_INDENT
+        assert row[content_col - 1] == " " and row[content_col] != " "

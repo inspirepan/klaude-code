@@ -61,7 +61,11 @@ from klaude_code.tui.components.tools._web import (
     render_web_search_results,
     render_web_search_tool_call,
 )
-from klaude_code.tui.components.tools.compact import render_compact_tool_activity, render_compact_tool_result
+from klaude_code.tui.components.tools.compact import (
+    get_tool_mark,
+    render_compact_tool_activity,
+    render_compact_tool_result,
+)
 
 __all__ = [
     # Constants
@@ -92,6 +96,7 @@ __all__ = [
     "file_change_stats",
     "get_agent_active_form",
     "get_tool_active_form",
+    "get_tool_mark",
     "indent_bash_output",
     "is_sub_agent_tool",
     "parse_web_search_results",

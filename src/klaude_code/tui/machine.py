@@ -14,7 +14,6 @@ from rich.text import Text
 
 from klaude_code.config.formatters import format_number
 from klaude_code.const import (
-    DEFAULT_MAX_TOKENS,
     SIGINT_DOUBLE_PRESS_EXIT_TEXT,
     STATUS_COMPACTING_TEXT,
     STATUS_COMPOSING_TEXT,
@@ -528,19 +527,16 @@ class SpinnerStatusState:
             )
         )
         if has_token_usage:
-            self._token_input = (self._token_input or 0) + max(
-                usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens, 0
-            )
+            self._token_input = (self._token_input or 0) + usage.net_input_tokens
             self._token_cached = (self._token_cached or 0) + usage.cached_tokens
             self._token_cache_write = (self._token_cache_write or 0) + usage.cache_write_tokens
-            self._token_output = (self._token_output or 0) + max(usage.output_tokens - usage.reasoning_tokens, 0)
+            self._token_output = (self._token_output or 0) + usage.net_output_tokens
             self._token_thought = (self._token_thought or 0) + usage.reasoning_tokens
 
         context_percent = usage.context_usage_percent
         if context_percent is not None:
-            effective_limit = (usage.context_limit or 0) - (usage.max_tokens or DEFAULT_MAX_TOKENS)
             self._context_size = usage.context_size
-            self._context_effective_limit = effective_limit if effective_limit > 0 else None
+            self._context_effective_limit = usage.effective_context_limit
             self._context_percent = context_percent
 
         total_cost = usage.total_cost
@@ -727,6 +723,12 @@ class _StatusMetadataText(r_status.ResponsiveDynamicText):
         yield r_status.StackedStatusText(metadata_text=self, show_hint=False, shimmer=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _CompactToolActivityLine:
+    text: Text
+    mark: str | None = None
+
+
 @dataclass
 class _SubAgentToolActivity:
     tool_name: str
@@ -887,22 +889,44 @@ class _SessionState:
             self.tool_activities[tool_call_id] = activity
         activity.status = status
 
+    def compact_tool_activity_items(
+        self,
+        max_lines: int = SUB_AGENT_TOOL_ACTIVITY_MAX_LINES,
+        *,
+        message_target_label: Callable[[str], str] | None = None,
+    ) -> list[_CompactToolActivityLine]:
+        activities = list(self.tool_activities.values())
+        if not activities:
+            return [_CompactToolActivityLine(Text("Initializing…", style=ThemeKey.STATUS_HINT))]
+        if len(activities) <= max_lines:
+            return [
+                _CompactToolActivityLine(
+                    activity.render(message_target_label),
+                    mark=c_tools.get_tool_mark(activity.tool_name),
+                )
+                for activity in activities
+            ]
+        visible_count = max_lines - 1
+        hidden_count = len(activities) - visible_count
+        return [
+            _CompactToolActivityLine(Text(f"… (more {hidden_count} tools)", style=ThemeKey.STATUS_HINT)),
+            *(
+                _CompactToolActivityLine(
+                    activity.render(message_target_label),
+                    mark=c_tools.get_tool_mark(activity.tool_name),
+                )
+                for activity in activities[-visible_count:]
+            ),
+        ]
+
     def compact_tool_activity_lines(
         self,
         max_lines: int = SUB_AGENT_TOOL_ACTIVITY_MAX_LINES,
         *,
         message_target_label: Callable[[str], str] | None = None,
     ) -> list[Text]:
-        activities = list(self.tool_activities.values())
-        if not activities:
-            return [Text("Initializing…", style=ThemeKey.STATUS_HINT)]
-        if len(activities) <= max_lines:
-            return [activity.render(message_target_label) for activity in activities]
-        visible_count = max_lines - 1
-        hidden_count = len(activities) - visible_count
         return [
-            Text(f"… (more {hidden_count} tools)", style=ThemeKey.STATUS_HINT),
-            *(activity.render(message_target_label) for activity in activities[-visible_count:]),
+            item.text for item in self.compact_tool_activity_items(max_lines, message_target_label=message_target_label)
         ]
 
     def expanded_status_activity_text(self) -> str | None:
@@ -1183,11 +1207,12 @@ class DisplayStateMachine:
             else:
                 group.extend(
                     SpinnerStatusLine(
-                        text=activity,
+                        text=item.text,
                         session_id=session.session_id,
                         sub_agent_continuation=True,
+                        continuation_mark=item.mark,
                     )
-                    for activity in session.compact_tool_activity_lines(
+                    for item in session.compact_tool_activity_items(
                         tool_line_limit, message_target_label=self._message_target_label
                     )
                 )

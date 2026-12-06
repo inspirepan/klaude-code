@@ -822,6 +822,8 @@ class TUICommandRenderer:
                     line.session_id,
                     line.sub_agent_continuation,
                     line.sub_agent_animated,
+                    line.continuation_leading,
+                    line.continuation_mark,
                     line.waiting,
                     self._spinner_text_key(line.text),
                 )
@@ -1088,11 +1090,14 @@ class TUICommandRenderer:
                 for span in tuple(content.spans):
                     if span.style == ThemeKey.TOOL_NAME and span.start > 0:
                         content.stylize(Style(bold=False), span.start, span.end)
-                marker = (
-                    c_sub_agent.COMPACT_CONTINUATION_PREFIX
-                    if line.continuation_leading
-                    else c_sub_agent.COMPACT_CONTINUATION_INDENT
-                )
+                if line.continuation_leading:
+                    marker = (
+                        f"{line.continuation_mark} "
+                        if line.continuation_mark
+                        else c_sub_agent.COMPACT_CONTINUATION_PREFIX
+                    )
+                else:
+                    marker = c_sub_agent.COMPACT_CONTINUATION_INDENT
                 prefix_text = f"{L2_MARK_PAD}{marker}"
             else:
                 prefix_text = STATUS_SUB_AGENT_PREFIX

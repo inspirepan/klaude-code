@@ -23,6 +23,7 @@ from klaude_code.tui.components.tools._common import (
     MARK_WEB_FETCH,
     MARK_WEB_SEARCH,
     MARK_WRITE,
+    is_sub_agent_tool,
     render_tool_call_tree,
 )
 from klaude_code.tui.components.tools._manage_shell import (
@@ -42,6 +43,9 @@ from klaude_code.tui.components.tools._presentation import (
 _COMPACT_MARKS: dict[str, str] = {
     tools.BASH: MARK_BASH,
     tools.MANAGE_SHELL: MARK_BASH,
+    tools.MANAGE_TASKS: MARK_PLAN,
+    tools.LIST_PEERS: MARK_PLAN,
+    tools.MESSAGE_PEER: MARK_READ,
     tools.READ: MARK_READ,
     tools.LOOK_AT: MARK_LOOK_AT,
     tools.EDIT: MARK_EDIT,
@@ -52,6 +56,15 @@ _COMPACT_MARKS: dict[str, str] = {
     tools.WEB_SEARCH: MARK_WEB_SEARCH,
     tools.ASK_USER_QUESTION: MARK_QUESTION,
 }
+
+
+def get_tool_mark(tool_name: str) -> str:
+    """Return the single-cell icon mark for a tool name."""
+    if tool_name in _COMPACT_MARKS:
+        return _COMPACT_MARKS[tool_name]
+    if is_sub_agent_tool(tool_name):
+        return MARK_PLAN
+    return MARK_GENERIC
 
 
 def _clamp_subject(value: str, max_chars: int | None, *, include_mark: bool) -> str:
@@ -167,7 +180,7 @@ def render_compact_tool_result(
         body = details
 
     return render_tool_call_tree(
-        mark=_COMPACT_MARKS.get(tool_name, MARK_GENERIC),
+        mark=get_tool_mark(tool_name),
         tool_name=presentation.name,
         details=body,
     )

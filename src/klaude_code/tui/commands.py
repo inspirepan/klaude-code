@@ -257,8 +257,11 @@ class SpinnerStatusLine:
     sub_agent_continuation: bool = False
     sub_agent_animated: bool = True
     # False on the wrapped remainder of a continuation, which aligns under the
-    # "↳ " marker rather than repeating it.
+    # leading marker rather than repeating it.
     continuation_leading: bool = True
+    # Single-cell tool icon (e.g. "→", "$", "±") for sub-agent tool rows;
+    # defaults to None which renders the "↳ " continuation marker.
+    continuation_mark: str | None = None
     waiting: bool = False
 
 
