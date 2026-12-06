@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 from klaude_code.agent.agent import Agent
 from klaude_code.agent.agent_profile import AgentProfile, ModelProfileProvider
+from klaude_code.agent.attachments.env_delta import session_baseline_date
 from klaude_code.agent.attachments.memory import get_existing_memory_paths_by_location
 from klaude_code.agent.away_summary import generate_away_summary
 from klaude_code.agent.bash_mode import run_bash_command
@@ -34,6 +36,7 @@ from klaude_code.agent.model_fallback import (
 from klaude_code.agent.prompt_suggestion import run_prompt_suggestion, should_suggest
 from klaude_code.agent.rewind.summary import run_rewind_summary
 from klaude_code.agent.runtime.llm import (
+    FallbackLLMClient,
     LLMClients,
     apply_client_effort,
     build_llm_clients,
@@ -46,6 +49,7 @@ from klaude_code.agent.runtime.sub_agent import SubAgentLauncher
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.session_title import generate_session_title
 from klaude_code.agent.side_question import run_side_question
+from klaude_code.agent.system_prompt import with_baseline_date
 from klaude_code.config import format_model_preference, load_config
 from klaude_code.config.config import Config, ModelConfigCandidate, ModelPreference
 from klaude_code.control.event_bus import detached_context, event_publish_context
@@ -586,16 +590,22 @@ class AgentOperationHandler:
             from klaude_code.agent.agent_profile import VanillaModelProfileProvider
 
             profile_provider = VanillaModelProfileProvider()
-        # System-prompt assembly scans skills and memory files on disk; keep off the loop.
+        # System-prompt assembly scans skills and memory files on disk; keep off the loop
+        # while binding the session's frozen baseline date so cross-day resume keeps its KV prefix.
         build_args = (
             (session_clients.main,) if profile_agent_type is None else (session_clients.main, profile_agent_type)
         )
-        profile = await asyncio.to_thread(
-            profile_provider.build_profile,
-            *build_args,
-            work_dir=session.work_dir,
-            allow_user_interaction=not session.unattended,
-        )
+        baseline_date = session_baseline_date(session.created_at)
+
+        def _build_profile() -> AgentProfile:
+            with with_baseline_date(baseline_date):
+                return profile_provider.build_profile(
+                    *build_args,
+                    work_dir=session.work_dir,
+                    allow_user_interaction=not session.unattended,
+                )
+
+        profile = await asyncio.to_thread(_build_profile)
         return Agent(
             session=session,
             profile=profile,
@@ -757,14 +767,17 @@ class AgentOperationHandler:
     def _schedule_background_memory_consolidation(self, session: Session) -> None:
         if session.parent_session_id is not None or session.vanilla:
             return
+        if os.environ.get("KLAUDE_BACKGROUND_MEMORY", "1") == "0":
+            return
         if session.id in self._memory_consolidation_tasks and not self._memory_consolidation_tasks[session.id].done():
             return
         session_clients = self.get_session_llm_clients(session.id)
         mem_client = session_clients.fast or session_clients.main
-        # Only schedule when backed by a real HTTP client (skip in-memory test stubs / mock transports).
-        raw_http_client = getattr(mem_client, "client", None)
-        if raw_http_client is None or is_mock_http_client(raw_http_client):
-            return
+        # Skip in-memory test stubs / mock transports, while allowing production FallbackLLMClient and real clients.
+        if not isinstance(mem_client, FallbackLLMClient):
+            raw_http_client = getattr(mem_client, "client", None)
+            if raw_http_client is None or is_mock_http_client(raw_http_client):
+                return
 
         async def _run() -> None:
             try:

@@ -5,7 +5,7 @@ import random
 import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -866,8 +866,13 @@ class TaskExecutor:
                         match e:
                             case events.ResponseCompleteEvent() as am:
                                 if am.content and "<oai-mem-citation>" in am.content:
-                                    with suppress(Exception):
-                                        record_memory_citations(session_ctx.work_dir, am.content)
+                                    # Record citations asynchronously off the event loop so file locking never stalls UI.
+                                    _citation_task = asyncio.create_task(
+                                        asyncio.to_thread(record_memory_citations, session_ctx.work_dir, am.content)
+                                    )
+                                    _citation_task.add_done_callback(
+                                        lambda t: t.exception() if not t.cancelled() else None
+                                    )
                                 yield am
                             case events.UsageEvent() as e:
                                 display = client_display_info(step_context.llm_client)

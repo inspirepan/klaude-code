@@ -248,7 +248,7 @@ def _load_optional_append_system(work_dir: Path) -> str:
                 text = candidate.read_text(encoding="utf-8").strip()
                 if text:
                     return "\n\n" + text
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
     return ""
 

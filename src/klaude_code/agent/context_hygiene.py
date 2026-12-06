@@ -172,6 +172,14 @@ def _persist_context_edit(session: Session, entry: message.ContextEditEntry) -> 
         asyncio.get_running_loop()
     except RuntimeError:
         session.conversation_history.append(entry)
+        # Keep _history_lines aligned with conversation_history so get_llm_history() never raises IndexError.
+        if (
+            hasattr(session, "_history_lines")
+            and hasattr(session, "_line_count")
+            and len(session._history_lines) == len(session.conversation_history) - 1
+        ):
+            session._history_lines.append(session._line_count)
+            session._line_count += 1
         return
     session.append_history([entry])
 

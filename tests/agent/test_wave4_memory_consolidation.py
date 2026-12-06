@@ -74,34 +74,33 @@ def test_two_phase_memory_consolidation_end_to_end_and_idempotency(tmp_path: Pat
     work = tmp_path / "repo"
     work.mkdir()
 
-    # Seed one completed historical root session on disk
+    # Seed one completed historical root session on disk using the REAL production JSONL encoder
+    from klaude_code.session.codec import encode_jsonl_line
+
     paths = ProjectPaths.for_work_dir(work)
     hist_sid = "sess_history01"
     hist_dir = paths.session_dir(hist_sid)
     hist_dir.mkdir(parents=True)
-    (hist_dir / "meta.json").write_text(json.dumps({"updated_at": 1700000000.0}), encoding="utf-8")
+    (hist_dir / "meta.json").write_text(
+        json.dumps({"updated_at": 1700000000.0, "work_dir": str(work.resolve())}),
+        encoding="utf-8",
+    )
+    raw_secret = "sk-proj-secretinputtoken1234567890abcd"
     events_lines = [
-        json.dumps(
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "type": "text",
-                        "text": "Always use uv instead of pip and run make lint before commits. " + ("detail " * 40),
-                    }
-                ],
-            }
+        encode_jsonl_line(
+            message.UserMessage(
+                parts=[
+                    message.TextPart(
+                        text=f"Always use uv instead of pip and run make lint before commits. Secret={raw_secret} "
+                        + ("detail " * 40)
+                    )
+                ]
+            )
         ),
-        json.dumps(
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "text": "Understood, using uv and make lint for all changes in this repo.",
-                    }
-                ],
-            }
+        encode_jsonl_line(
+            message.AssistantMessage(
+                parts=[message.TextPart(text="Understood, using uv and make lint for all changes in this repo.")]
+            )
         ),
     ]
     (hist_dir / "events.jsonl").write_text("\n".join(events_lines) + "\n", encoding="utf-8")
@@ -130,6 +129,10 @@ def test_two_phase_memory_consolidation_end_to_end_and_idempotency(tmp_path: Pat
     )
     assert updated is True
     assert len(client.calls) == 2
+    # Secret must be redacted BEFORE sending transcript to Phase 1 LLM.
+    p1_sent_text = message.join_text_parts(client.calls[0].input[0].parts)  # type: ignore[union-attr]
+    assert raw_secret not in p1_sent_text
+    assert "[REDACTED_API_KEY]" in p1_sent_text
 
     summary_file = paths.memory_dir / MEMORY_SUMMARY_FILE
     index_file = paths.memory_dir / "MEMORY.md"
@@ -159,3 +162,20 @@ def test_two_phase_memory_consolidation_end_to_end_and_idempotency(tmp_path: Pat
     state_data = json.loads((paths.memory_dir / "consolidation_state.json").read_text(encoding="utf-8"))
     assert state_data["sessions"][hist_sid]["usage_count"] == 1
     assert state_data["sessions"][hist_sid]["last_usage"] > 0
+
+
+def test_corrupt_memory_state_is_never_overwritten(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    work = tmp_path / "repo_corrupt"
+    work.mkdir()
+    paths = ProjectPaths.for_work_dir(work)
+    paths.memory_dir.mkdir(parents=True)
+    state_file = paths.memory_dir / "consolidation_state.json"
+    state_file.write_text("{corrupt json", encoding="utf-8")
+    paths.sessions_dir.mkdir(parents=True)
+
+    client = _ScriptedLLMClient([])
+    updated = asyncio.run(run_background_memory_consolidation(work_dir=work, llm_client=client))
+    assert updated is False
+    assert state_file.read_text(encoding="utf-8") == "{corrupt json"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from klaude_code.agent.token_estimate import estimate_text_tokens
 from klaude_code.const import (
     ATTACHMENT_MEMORY_MAX_BYTES_PER_FILE,
     ATTACHMENT_MEMORY_MAX_LINES,
@@ -84,26 +85,6 @@ def _fmt_auto_memory_hint(auto_memory_path: Path) -> str:
     return AUTO_MEMORY_HINT_TEMPLATE.format(auto_memory_path=auto_memory_path)
 
 
-def _find_linked_worktree_main_root(worktree_root: Path) -> Path | None:
-    """If ``worktree_root`` is a git linked worktree, return its main repo root."""
-    git_entry = worktree_root / ".git"
-    if not git_entry.is_file():
-        return None
-    try:
-        raw = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not raw.startswith("gitdir:"):
-        return None
-    gitdir_str = raw.split(":", 1)[1].strip()
-    gitdir = Path(gitdir_str)
-    gitdir = (worktree_root / gitdir).resolve() if not gitdir.is_absolute() else gitdir.resolve()
-    # Standard linked worktree layout: <main_repo>/.git/worktrees/<name>
-    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
-        return gitdir.parent.parent.parent.resolve()
-    return None
-
-
 def get_project_memory_dirs(*, work_dir: Path) -> list[Path]:
     """Return project memory search directories from work_dir up to git root (inclusive)."""
 
@@ -112,6 +93,7 @@ def get_project_memory_dirs(*, work_dir: Path) -> list[Path]:
     resolved_git_root = git_root.resolve() if git_root is not None else None
 
     # Walk all intermediate directories between work_dir and git_root (monorepo support).
+    # find_git_repo_root already stops at the nearest repo/worktree .git boundary.
     chain: list[Path] = [work_dir]
     if resolved_git_root is not None and resolved_git_root != work_dir:
         try:
@@ -125,18 +107,8 @@ def get_project_memory_dirs(*, work_dir: Path) -> list[Path]:
         except ValueError:
             chain.append(resolved_git_root)
 
-    # Linked worktree shadowing: if worktree is nested under main repo and has
-    # its own root memory file, avoid duplicating the shadowed main repo root.
-    shadowed_root: Path | None = None
-    if resolved_git_root is not None:
-        main_root = _find_linked_worktree_main_root(resolved_git_root)
-        if main_root is not None and main_root != resolved_git_root and _get_memory_path(resolved_git_root) is not None:
-            shadowed_root = main_root
-
     dirs: list[Path] = []
     for directory in chain:
-        if shadowed_root is not None and directory == shadowed_root:
-            continue
         dirs.extend([directory, directory / ".claude", directory / ".agents"])
 
     deduped_dirs: list[Path] = []
@@ -342,6 +314,7 @@ def _load_auto_memory_file(memory_path: Path) -> Memory | None:
 
 MEMORY_SUMMARY_FILE = "memory_summary.md"
 _MEMORY_SUMMARY_MAX_CHARS = 10_000
+_MEMORY_SUMMARY_MAX_TOKENS = 2_500
 
 
 def _load_memory_summary_file(summary_path: Path, full_memory_path: Path) -> Memory | None:
@@ -353,8 +326,16 @@ def _load_memory_summary_file(summary_path: Path, full_memory_path: Path) -> Mem
         return None
     if not text.startswith("v1"):
         return None
-    if len(text) > _MEMORY_SUMMARY_MAX_CHARS:
-        text = text[:_MEMORY_SUMMARY_MAX_CHARS].rstrip() + "\n... (truncated)"
+    if estimate_text_tokens(text) > _MEMORY_SUMMARY_MAX_TOKENS or len(text) > _MEMORY_SUMMARY_MAX_CHARS:
+        lo = 0
+        hi = min(len(text), _MEMORY_SUMMARY_MAX_CHARS)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if estimate_text_tokens(text[:mid]) <= _MEMORY_SUMMARY_MAX_TOKENS:
+                lo = mid
+            else:
+                hi = mid - 1
+        text = text[:lo].rstrip() + "\n... (truncated)"
     instruction = (
         f"{AUTO_MEMORY_INSTRUCTION}; consolidated cross-session summary "
         f"(full index at {full_memory_path}; cite used memories with <oai-mem-citation><rollout_ids>...</rollout_ids></oai-mem-citation>)"
@@ -398,10 +379,14 @@ def _count_memory_session_bytes(session: Session) -> int:
     return total
 
 
-def _collect_modified_memory_updates(session: Session) -> list[str]:
-    """Lazily detect on-disk changes to already-loaded memory files and build compact diff/full updates."""
+def _collect_modified_memory_updates(session: Session, *, remaining_budget: int) -> tuple[list[str], list[str], int]:
+    """Lazily detect on-disk changes to already-loaded memory files within the remaining session byte budget."""
+    if remaining_budget <= 0:
+        return [], [], 0
     cache = _session_memory_cache(session)
     updates: list[str] = []
+    updated_paths: list[str] = []
+    used_bytes = 0
     seen_resolved: set[Path] = set()
 
     for path_str, status in list(session.file_tracker.items()):
@@ -426,9 +411,7 @@ def _collect_modified_memory_updates(session: Session) -> list[str]:
             continue
 
         old_text = cache.get(str(resolved))
-        mark_memory_loaded(session, path_str)
-        cache[str(resolved)] = new_text
-
+        update_text: str | None = None
         if old_text is not None:
             diff_lines = list(
                 difflib.unified_diff(
@@ -441,33 +424,38 @@ def _collect_modified_memory_updates(session: Session) -> list[str]:
             )
             diff_body = "\n".join(diff_lines)
             if diff_body and len(diff_body) < len(new_text):
-                updates.append(f"Updated memory file {path_str} (diff):\n```diff\n{diff_body}\n```")
-                continue
+                update_text = f"Updated memory file {path_str} (diff):\n```diff\n{diff_body}\n```"
+        if update_text is None:
+            update_text = f"Updated memory file {path_str} (full replacement):\n\n{new_text}"
 
-        updates.append(f"Updated memory file {path_str} (full replacement):\n\n{new_text}")
+        update_bytes = len(update_text.encode("utf-8"))
+        if used_bytes + update_bytes > remaining_budget:
+            continue
 
-    return updates
+        mark_memory_loaded(session, path_str)
+        cache[str(resolved)] = new_text
+        updates.append(update_text)
+        updated_paths.append(path_str)
+        used_bytes += update_bytes
+
+    return updates, updated_paths, used_bytes
 
 
 async def memory_attachment(session: Session) -> message.DeveloperMessage | None:
     """Load global, project, and auto memory files with a session budget, plus lazy diff hot-reload."""
 
-    updated_diffs = _collect_modified_memory_updates(session)
     content_cache = _session_memory_cache(session)
-
     session_bytes = _count_memory_session_bytes(session)
     if session_bytes >= MEMORY_MAX_SESSION_BYTES:
-        if updated_diffs:
-            return message.DeveloperMessage(
-                parts=message.text_parts_from_str(
-                    f"<system-reminder>\n{'\n\n'.join(updated_diffs)}\n</system-reminder>"
-                ),
-                attachment_position="prepend",
-            )
         return None
 
-    memories: list[Memory] = []
     remaining_budget = MEMORY_MAX_SESSION_BYTES - session_bytes
+    updated_diffs, updated_paths, diff_bytes = _collect_modified_memory_updates(
+        session, remaining_budget=remaining_budget
+    )
+    remaining_budget = max(0, remaining_budget - diff_bytes)
+
+    memories: list[Memory] = []
     for memory_path, instruction in get_memory_paths(work_dir=session.work_dir):
         path_str = str(memory_path)
         if not (memory_path.exists() and memory_path.is_file()) or is_memory_loaded(session, path_str):
@@ -517,9 +505,10 @@ async def memory_attachment(session: Session) -> message.DeveloperMessage | None
     if not memories and not auto_memory_hint and not updated_diffs:
         return None
 
-    ui_items: list[DeveloperUIItem] = (
-        [MemoryLoadedUIItem(files=[MemoryFileLoaded(path=memory.path) for memory in memories])] if memories else []
-    )
+    loaded_file_entries = [MemoryFileLoaded(path=memory.path) for memory in memories] + [
+        MemoryFileLoaded(path=p) for p in updated_paths
+    ]
+    ui_items: list[DeveloperUIItem] = [MemoryLoadedUIItem(files=loaded_file_entries)] if loaded_file_entries else []
     content_text = format_memories_attachment(memories, include_header=True) if memories else ""
     extra_sections: list[str] = []
     if updated_diffs:

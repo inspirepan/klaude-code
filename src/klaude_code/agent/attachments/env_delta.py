@@ -19,7 +19,8 @@ def session_baseline_date(created_at: float | datetime.datetime) -> str:
 
 
 def _last_announced_date(session: Session) -> str:
-    for item in reversed(session.conversation_history):
+    # Scan only LLM-visible history so a date reminder compacted away is re-announced.
+    for item in reversed(session.get_llm_history()):
         if isinstance(item, message.DeveloperMessage):
             for part in item.parts:
                 if isinstance(part, message.TextPart):

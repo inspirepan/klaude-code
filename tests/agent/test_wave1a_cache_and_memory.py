@@ -48,6 +48,26 @@ def test_dual_threshold_hysteresis_image_eviction() -> None:
     ]
     assert kept_flags == [False, False, True, True]
 
+    # Appending a 5th image keeps total at 3*unit <= 3.5*unit: MUST NOT evict the 3rd image (true hysteresis).
+    attached_5 = [
+        *attached,
+        (
+            message.UserMessage(parts=[message.ImageURLPart(url=url, frozen=True)]),
+            DeveloperAttachment(),
+        ),
+    ]
+    trimmed_5 = apply_inline_image_budget(
+        attached_5,
+        max_dimension=4000,
+        inline_payload_budget_bytes=int(unit * 3.5),
+        inline_payload_target_bytes=int(unit * 2.1),
+    )
+    kept_flags_5 = [
+        isinstance(msg, message.UserMessage) and any(isinstance(p, message.ImageURLPart) for p in msg.parts)
+        for msg, _ in trimmed_5
+    ]
+    assert kept_flags_5 == [False, False, True, True, True]
+
 
 def test_monorepo_intermediate_ancestors_override_and_worktree_dedup(tmp_path: Path) -> None:
     repo = tmp_path / "repo"

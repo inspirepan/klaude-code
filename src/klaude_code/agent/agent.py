@@ -59,6 +59,9 @@ class Agent:
         self.session: Session = session
         self.profile: AgentProfile = profile
         self.hygiene_state = ContextHygieneState()
+        # Eagerly restore persisted ContextEditEntry projections so auxiliary calls (/btw, manual /compact)
+        # immediately see the same prefix as the main loop on cold resume.
+        self.hygiene_state._sync(session.conversation_history)
         self.cache_warmer = (
             CacheWarmer(session, _cache_warming_mode)
             if session.sub_agent_state is None and session.parent_session_id is None

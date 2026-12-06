@@ -174,20 +174,22 @@ def _kept_image_occurrences(
 ) -> set[tuple[int, str, int]]:
     if not occurrences:
         return set()
+    from collections import deque
+
     from PIL.Image import DecompressionBombError
 
+    target = INLINE_IMAGE_PAYLOAD_TARGET_BYTES if inline_payload_target_bytes is None else inline_payload_target_bytes
+    effective_target = target if 0 < target < inline_payload_budget_bytes else inline_payload_budget_bytes
+
     kept: set[tuple[int, str, int]] = set()
-    kept_inline: list[tuple[tuple[int, str, int], int]] = []
+    active_inline: deque[tuple[tuple[int, str, int], int]] = deque()
     inline_bytes = 0
-    inline_cutoff_reached = False
-    for occurrence in reversed(occurrences):
+
+    # Simulate chronological forward append so dual-threshold hysteresis (25 MiB -> 15 MiB)
+    # produces a stable eviction frontier across subsequent turns without evicting on every turn.
+    for occurrence in occurrences:
         key = (occurrence.tuple_index, occurrence.source, occurrence.part_index)
         image = occurrence.image
-        if inline_cutoff_reached and not (
-            isinstance(image, message.ImageURLPart) and not image.url.startswith("data:")
-        ):
-            continue
-
         try:
             prepared = prepare_request_image(image, max_dimension=max_dimension)
         except (OSError, ValueError, SyntaxError, EOFError, DecompressionBombError):
@@ -200,25 +202,19 @@ def _kept_image_occurrences(
         if not prepared.within_size_limits:
             continue
         size = len(prepared.url) if prepared.url.isascii() else len(prepared.url.encode("utf-8"))
-        if inline_bytes + size <= inline_payload_budget_bytes:
-            inline_bytes += size
-            kept.add(key)
-            kept_inline.append((key, size))
-        else:
-            inline_cutoff_reached = True
+        if size > inline_payload_budget_bytes:
+            continue
 
-    # Dual-threshold hysteresis: once total inline images exceed the high-water
-    # budget, trim oldest kept images down to the target so subsequent images
-    # have a static buffer before the next eviction breaks the prompt cache.
-    if inline_cutoff_reached:
-        target = (
-            INLINE_IMAGE_PAYLOAD_TARGET_BYTES if inline_payload_target_bytes is None else inline_payload_target_bytes
-        )
-        if 0 < target < inline_payload_budget_bytes:
-            while len(kept_inline) > 1 and inline_bytes > target:
-                oldest_key, oldest_size = kept_inline.pop()
+        active_inline.append((key, size))
+        kept.add(key)
+        inline_bytes += size
+
+        if inline_bytes > inline_payload_budget_bytes:
+            while len(active_inline) > 1 and inline_bytes > effective_target:
+                oldest_key, oldest_size = active_inline.popleft()
                 kept.discard(oldest_key)
                 inline_bytes -= oldest_size
+
     return kept
 
 
