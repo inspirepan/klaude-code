@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, cast
+
+import httpx
+import websockets
+import zstandard as zstd
+from openai._models import construct_type_unchecked
+from openai.types import responses
+
+from klaude_code.llm.http import _ZstdRequestTransport
+from klaude_code.llm.openai_responses.client import ResponsesLLMStream, build_payload
+from klaude_code.llm.openai_responses.input import convert_history_to_input, convert_tool_schema
+from klaude_code.llm.openai_responses.websocket import (
+    RESPONSES_WEBSOCKETS_BETA_HEADER,
+    ResponsesWebSocketSession,
+    WebSocketFallbackRequired,
+    build_responses_ws_url,
+)
+from klaude_code.llm.usage import MetadataTracker
+from klaude_code.protocol import llm_param, message, tools
+from klaude_code.tool.core.context import TodoContext, ToolContext
+from klaude_code.tool.file.apply_patch_tool import ApplyPatchTool
+
+
+def test_freeform_apply_patch_schema_and_round_trip(tmp_path) -> None:
+    schema = ApplyPatchTool.schema()
+    assert schema.freeform_format is not None
+    assert schema.freeform_format.syntax == "lark"
+
+    custom_wire = convert_tool_schema([schema], enable_freeform=True)
+    assert len(custom_wire) == 1
+    assert cast(dict[str, Any], custom_wire[0])["type"] == "custom"
+    assert cast(dict[str, Any], custom_wire[0])["format"]["syntax"] == "lark"
+
+    fn_wire = convert_tool_schema([schema], enable_freeform=False)
+    assert cast(dict[str, Any], fn_wire[0])["type"] == "function"
+
+    # Parse a ResponseCustomToolCall stream event -> dual JSON + custom_input storage
+    raw_patch = "*** Begin Patch\n*** Add File: hi.txt\n+hello\n*** End Patch\n"
+    events = [
+        cast(
+            responses.ResponseStreamEvent,
+            construct_type_unchecked(
+                value={
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "sequence_number": 1,
+                    "item": {
+                        "type": "custom_tool_call",
+                        "id": "ct_1",
+                        "call_id": "call_1",
+                        "name": tools.APPLY_PATCH,
+                        "input": raw_patch,
+                    },
+                },
+                type_=cast(Any, responses.ResponseStreamEvent),
+            ),
+        ),
+        cast(
+            responses.ResponseStreamEvent,
+            construct_type_unchecked(
+                value={
+                    "type": "response.completed",
+                    "sequence_number": 2,
+                    "response": {"id": "resp_1", "created_at": 0, "status": "completed", "output": []},
+                },
+                type_=cast(Any, responses.ResponseStreamEvent),
+            ),
+        ),
+    ]
+
+    async def _collect() -> list[message.LLMStreamItem]:
+        async def _iter() -> Any:
+            for ev in events:
+                yield ev
+
+        stream = ResponsesLLMStream(
+            _iter(),
+            param=llm_param.LLMCallParameter(input=[], model_id="gpt-5.4", tools=[schema]),
+            metadata_tracker=MetadataTracker(),
+        )
+        return [item async for item in stream]
+
+    items = asyncio.run(_collect())
+    assistant = next(item for item in items if isinstance(item, message.AssistantMessage))
+    call_part = next(part for part in assistant.parts if isinstance(part, message.ToolCallPart))
+    assert call_part.custom_input == raw_patch
+    assert json.loads(call_part.arguments_json) == {"patch": raw_patch}
+
+    # Replay back to Responses wire input uses custom_tool_call + custom_tool_call_output
+    history: list[message.Message] = [
+        assistant,
+        message.ToolResultMessage(call_id="call_1", tool_name=tools.APPLY_PATCH, status="success", output_text="Done"),
+    ]
+    wire_history = cast(
+        list[dict[str, Any]], convert_history_to_input(history, model_name="gpt-5.4", enable_freeform=True)
+    )
+    assert wire_history[0]["type"] == "custom_tool_call"
+    assert wire_history[0]["input"] == raw_patch
+    assert wire_history[1]["type"] == "custom_tool_call_output"
+    assert wire_history[1]["output"] == "Done"
+
+    # ApplyPatchTool directly accepts raw freeform patch text
+    ctx = ToolContext(
+        file_tracker={},
+        todo_context=TodoContext(get_todos=lambda: [], set_todos=lambda _todos: None),
+        session_id="s1",
+        work_dir=tmp_path,
+    )
+    res = asyncio.run(ApplyPatchTool.call(raw_patch, ctx))
+    assert res.status == "success"
+    assert (tmp_path / "hi.txt").read_text(encoding="utf-8") == "hello"
+
+
+def test_routing_fields_ordered_first_and_zstd_request_compression() -> None:
+    payload = build_payload(
+        llm_param.LLMCallParameter(
+            input=[message.UserMessage(parts=[message.TextPart(text="hello")])],
+            model_id="gpt-5.4",
+            service_tier="priority",
+            session_id="s1",
+            tools=[ApplyPatchTool.schema()],
+        )
+    )
+    keys = list(payload.keys())
+    assert keys.index("model") < keys.index("input")
+    assert keys.index("service_tier") < keys.index("input")
+    assert keys.index("tools") < keys.index("input")
+
+    captured: list[httpx.Request] = []
+
+    class _MockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"ok": True})
+
+    transport = _ZstdRequestTransport(_MockTransport())
+    big_json = json.dumps({"model": "gpt-5.4", "input": "x" * 4096}).encode("utf-8")
+    req = httpx.Request("POST", "https://api.openai.com/v1/responses", content=big_json)
+    asyncio.run(transport.handle_async_request(req))
+    assert len(captured) == 1
+    assert captured[0].headers.get("content-encoding") == "zstd"
+    decompressed = zstd.ZstdDecompressor().decompress(captured[0].content)
+    assert decompressed == big_json
+
+
+def test_responses_websocket_incremental_prewarm_and_interrupt() -> None:
+    assert build_responses_ws_url("https://api.openai.com/v1") == "wss://api.openai.com/v1/responses"
+    assert build_responses_ws_url("http://127.0.0.1:9999/v1") == "ws://127.0.0.1:9999/v1/responses"
+
+    received_frames: list[dict[str, Any]] = []
+    received_headers: dict[str, str] = {}
+
+    async def _run() -> None:
+        async def _handler(ws: Any) -> None:
+            req_headers = ws.request.headers
+            received_headers["beta"] = req_headers.get("OpenAI-Beta", "")
+            received_headers["auth"] = req_headers.get("Authorization", "")
+            async for raw in ws:
+                frame = json.loads(raw)
+                received_frames.append(frame)
+                if frame["type"] == "response.create" and frame.get("generate") is False:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "sequence_number": 1,
+                                "response": {
+                                    "id": "resp_prewarm",
+                                    "created_at": 0,
+                                    "status": "completed",
+                                    "output": [],
+                                },
+                            }
+                        )
+                    )
+                elif frame["type"] == "response.create":
+                    resp_id = "resp_turn1" if len(received_frames) == 2 else "resp_turn2"
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.created",
+                                "sequence_number": 1,
+                                "response": {"id": resp_id, "created_at": 0, "status": "in_progress", "output": []},
+                            }
+                        )
+                    )
+                    if resp_id == "resp_turn1":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_text.delta",
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "sequence_number": 2,
+                                    "delta": "hi",
+                                }
+                            )
+                        )
+                        out_item = {
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                        }
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_item.done",
+                                    "output_index": 0,
+                                    "sequence_number": 3,
+                                    "item": out_item,
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.completed",
+                                    "sequence_number": 4,
+                                    "response": {
+                                        "id": resp_id,
+                                        "created_at": 0,
+                                        "status": "completed",
+                                        "output": [out_item],
+                                    },
+                                }
+                            )
+                        )
+                    else:
+                        # Turn 2 waits for response.interrupt
+                        interrupt_raw = await ws.recv()
+                        interrupt_frame = json.loads(interrupt_raw)
+                        received_frames.append(interrupt_frame)
+                        await ws.send(json.dumps({"type": "response.interrupt.accepted", "response_id": resp_id}))
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.incomplete",
+                                    "sequence_number": 2,
+                                    "response": {
+                                        "id": resp_id,
+                                        "created_at": 0,
+                                        "status": "incomplete",
+                                        "incomplete_details": {"reason": "cancelled"},
+                                        "output": [],
+                                    },
+                                }
+                            )
+                        )
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            ws_session = ResponsesWebSocketSession(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                get_headers=lambda extra: {"Authorization": "Bearer tok_test", **(extra or {})},
+            )
+            base_payload = {
+                "model": "gpt-5.4",
+                "store": False,
+                "instructions": "sys",
+                "tools": [],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "p0"}]}],
+            }
+            prewarm_id = await ws_session.prewarm(base_payload)
+            assert prewarm_id == "resp_prewarm"
+            assert received_headers["beta"] == RESPONSES_WEBSOCKETS_BETA_HEADER
+            assert received_headers["auth"] == "Bearer tok_test"
+
+            # Turn 1 extends prewarm input -> should send incremental delta + previous_response_id
+            turn1_payload = {
+                **base_payload,
+                "input": [
+                    *base_payload["input"],
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "p1"}]},
+                ],
+            }
+            stream1 = await ws_session.start_turn(turn1_payload)
+            events1 = [ev async for ev in stream1]
+            assert any(ev.type == "response.completed" for ev in events1)
+            assert received_frames[1]["previous_response_id"] == "resp_prewarm"
+            assert len(received_frames[1]["input"]) == 1
+
+            # Turn 2 triggers mid-stream response.interrupt cleanly
+            turn2_payload = {
+                **base_payload,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fresh"}]}],
+            }
+            stream2 = await ws_session.start_turn(turn2_payload)
+            it = aiter(stream2)
+            first = await anext(it)
+            assert first.type == "response.created"
+            assert await stream2.request_interrupt() is True
+            rest = [ev async for ev in it]
+            assert any(ev.type == "response.incomplete" for ev in rest)
+            assert received_frames[-1] == {
+                "type": "response.interrupt",
+                "response_id": "resp_turn2",
+                "mode": "discard_partial_items",
+            }
+            await ws_session.invalidate_connection()
+
+    asyncio.run(_run())
+
+
+def test_responses_websocket_426_triggers_permanent_http_fallback() -> None:
+    async def _run() -> None:
+        async def _reject_426(_connection: Any, _request: Any) -> Any:
+            return websockets.http11.Response(426, "Upgrade Required", websockets.Headers())
+
+        async def _noop(_ws: Any) -> None:
+            return None
+
+        async with websockets.serve(_noop, "127.0.0.1", 0, process_request=_reject_426) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            ws_session = ResponsesWebSocketSession(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                get_headers=lambda extra: dict(extra or {}),
+            )
+            try:
+                await ws_session.start_turn({"model": "gpt-5.4", "input": []})
+                raise AssertionError("expected WebSocketFallbackRequired")
+            except WebSocketFallbackRequired as exc:
+                assert exc.permanent is True
+                assert ws_session.is_disabled is True
+
+    asyncio.run(_run())

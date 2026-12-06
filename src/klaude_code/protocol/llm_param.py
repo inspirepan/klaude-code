@@ -90,11 +90,18 @@ class LLMClientProtocol(Enum):
     GOOGLE = "google"
 
 
+class FreeformToolFormat(BaseModel):
+    type: Literal["grammar"] = "grammar"
+    syntax: Literal["lark"] = "lark"
+    definition: str
+
+
 class ToolSchema(BaseModel):
     name: str
-    type: Literal["function"]
+    type: Literal["function", "custom"] = "function"
     description: str
     parameters: JsonSchemaValue
+    freeform_format: FreeformToolFormat | None = None
 
 
 class Thinking(BaseModel):

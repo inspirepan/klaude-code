@@ -237,19 +237,19 @@ async def run_compaction(
     first_request_index = len(log.entries)
 
     actual_model = llm_client.get_llm_config()
-    sizing_config = (
-        main_profile.llm_client.get_llm_config()
-        if main_profile is not None and reason != CompactionReason.MANUAL
-        else actual_model
+    main_model = main_profile.llm_client.get_llm_config() if main_profile is not None else actual_model
+    cut_config = _resolve_compaction_config(
+        actual_model if reason == CompactionReason.MANUAL else main_model,
+        reason=reason,
     )
-    compaction_config = _resolve_compaction_config(sizing_config, reason=reason)
+    summary_config = _resolve_compaction_config(main_model, reason=reason)
     history = session.conversation_history
     if not history:
         raise ValueError("No conversation history to compact")
     last_compaction_index, last_compaction = _find_last_compaction(history)
     base_start_index = session.compaction_start_index(last_compaction) if last_compaction else 0
 
-    cut_index = _find_cut_index(history, base_start_index, compaction_config.keep_recent_tokens)
+    cut_index = _find_cut_index(history, base_start_index, cut_config.keep_recent_tokens)
     cut_index = _adjust_cut_index(history, cut_index, base_start_index)
 
     if cut_index <= base_start_index:
@@ -264,7 +264,7 @@ async def run_compaction(
     if tokens_before is None:
         tokens_before = estimate_history_tokens(history)
 
-    max_summary_tokens = _compaction_max_tokens(compaction_config.max_summary_tokens, actual_model)
+    max_summary_tokens = _compaction_max_tokens(summary_config.max_summary_tokens, actual_model)
     can_use_fork = (
         main_profile is not None
         and last_compaction_index < cut_index

@@ -69,6 +69,7 @@ def _build_tool_result_item(
     function_call_output_string: bool = False,
     include_input_status: bool = False,
     image_detail: str = "auto",
+    is_custom_call: bool = False,
 ) -> responses.ResponseInputItemParam:
     text_output = merge_attachment_text(
         tool.output_text or EMPTY_TOOL_OUTPUT_MESSAGE,
@@ -80,10 +81,11 @@ def _build_tool_result_item(
     ]
     images.extend(attachment.images)
 
-    item: dict[str, Any] = {"type": "function_call_output", "call_id": tool.call_id}
-    if function_call_output_string:
+    item_type = "custom_tool_call_output" if is_custom_call else "function_call_output"
+    item: dict[str, Any] = {"type": item_type, "call_id": tool.call_id}
+    if function_call_output_string or (is_custom_call and not images):
         item["output"] = text_output
-        if include_input_status:
+        if include_input_status and not is_custom_call:
             item["status"] = "completed"
         return cast(responses.ResponseInputItemParam, item)
 
@@ -108,6 +110,7 @@ def convert_history_to_input(
     *,
     function_call_output_string: bool = False,
     include_input_status: bool = False,
+    enable_freeform: bool = False,
 ) -> responses.ResponseInputParam:
     """Convert messages to Responses API input.
 
@@ -119,6 +122,7 @@ def convert_history_to_input(
     """
     items: list[responses.ResponseInputItemParam] = []
     image_detail = resolve_openai_image_detail(model_name)
+    custom_call_ids: set[str] = set()
 
     attached = apply_inline_image_budget(attach_developer_messages(history), max_dimension=MAX_IMAGE_DIMENSION)
     for msg, attachment in attached:
@@ -144,6 +148,7 @@ def convert_history_to_input(
                         function_call_output_string=function_call_output_string,
                         include_input_status=include_input_status,
                         image_detail=image_detail,
+                        is_custom_call=enable_freeform and msg.call_id in custom_call_ids,
                     )
                 )
             case message.AssistantMessage():
@@ -229,18 +234,30 @@ def convert_history_to_input(
                         )
                     elif isinstance(part, message.ToolCallPart):
                         flush_text()
-                        items.append(
-                            cast(
-                                responses.ResponseInputItemParam,
-                                {
-                                    "type": "function_call",
-                                    "name": part.tool_name,
-                                    "arguments": part.arguments_json,
-                                    "call_id": part.call_id,
-                                    "id": part.id,
-                                },
+                        if enable_freeform and part.custom_input is not None:
+                            custom_call_ids.add(part.call_id)
+                            custom_item: dict[str, Any] = {
+                                "type": "custom_tool_call",
+                                "name": part.tool_name,
+                                "input": part.custom_input,
+                                "call_id": part.call_id,
+                            }
+                            if part.id is not None:
+                                custom_item["id"] = part.id
+                            items.append(cast(responses.ResponseInputItemParam, custom_item))
+                        else:
+                            items.append(
+                                cast(
+                                    responses.ResponseInputItemParam,
+                                    {
+                                        "type": "function_call",
+                                        "name": part.tool_name,
+                                        "arguments": part.arguments_json,
+                                        "call_id": part.call_id,
+                                        "id": part.id,
+                                    },
+                                )
                             )
-                        )
 
                 emit_reasoning()
                 flush_text()
@@ -272,18 +289,39 @@ def convert_reasoning_inputs(
 
 def convert_tool_schema(
     tools: list[llm_param.ToolSchema] | None,
+    *,
+    enable_freeform: bool = False,
 ) -> list[responses.ToolParam]:
     if tools is None:
         return []
-    return [
-        cast(
-            responses.ToolParam,
-            {
-                "type": "function",
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": canonicalize_json(tool.parameters),
-            },
-        )
-        for tool in tools
-    ]
+    result: list[responses.ToolParam] = []
+    for tool in tools:
+        if enable_freeform and tool.freeform_format is not None:
+            result.append(
+                cast(
+                    responses.ToolParam,
+                    {
+                        "type": "custom",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "format": {
+                            "type": tool.freeform_format.type,
+                            "syntax": tool.freeform_format.syntax,
+                            "definition": tool.freeform_format.definition,
+                        },
+                    },
+                )
+            )
+        else:
+            result.append(
+                cast(
+                    responses.ToolParam,
+                    {
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": canonicalize_json(tool.parameters),
+                    },
+                )
+            )
+    return result

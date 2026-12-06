@@ -28,6 +28,15 @@ class LLMStreamABC(ABC):
         """Iterate over stream items."""
         ...
 
+    @property
+    def supports_mid_stream_interrupt(self) -> bool:
+        """Whether this stream supports graceful mid-stream server interruption (e.g. WS response.interrupt)."""
+        return False
+
+    async def request_interrupt(self) -> bool:
+        """Ask the upstream server to cleanly discard partial output and close the current turn."""
+        return False
+
     @abstractmethod
     def get_partial_message(self) -> message.AssistantMessage | None:
         """Get accumulated message for cancel scenarios.

@@ -800,6 +800,9 @@ class TaskExecutor:
                     request_history=preflight.history,
                     max_tokens=preflight.max_tokens,
                     on_llm_request=self._start_cache_warming if ctx.cache_warmer is not None else None,
+                    steering_event=(
+                        session_ctx.pending_input_activity if ctx.inject_pending_inputs is not None else None
+                    ),
                 )
 
                 step = StepExecutor(step_context)

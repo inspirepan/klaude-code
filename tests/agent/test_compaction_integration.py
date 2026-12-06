@@ -624,3 +624,52 @@ def test_compaction_retries_transient_error_before_output() -> None:
     )
     assert result == "complete summary"
     assert [entry.status for entry in log.entries] == ["error", "completed"]
+
+
+def test_manual_compaction_uses_compact_model_window_not_main_model(tmp_path: Path) -> None:
+    main_config = llm_param.LLMConfigParameter(
+        protocol=llm_param.LLMClientProtocol.OPENAI,
+        model_id="main-200k",
+        context_limit=200_000,
+    )
+    compact_config = llm_param.LLMConfigParameter(
+        protocol=llm_param.LLMClientProtocol.OPENAI,
+        model_id="compact-8k",
+        context_limit=8_192,
+    )
+    main_client = _CapturingSummarizerClient(main_config)
+    compact_client = _CapturingSummarizerClient(compact_config)
+    main_profile = AgentProfile(llm_client=main_client, system_prompt="sys", tools=[], attachments=[])
+    # ~4.2k estimated tokens: below 200k main model keep_recent_tokens (~30k), above 8k compact model (~1.2k).
+    session = Session(
+        work_dir=tmp_path,
+        conversation_history=[
+            _text_user("earlier context " * 600),
+            _text_assistant("earlier answer " * 600),
+            _text_user("recent question " * 400),
+            _text_assistant("recent answer " * 400),
+        ],
+    )
+
+    result = arun(
+        run_compaction(
+            session=session,
+            reason=CompactionReason.MANUAL,
+            focus=None,
+            llm_client=compact_client,
+            main_profile=main_profile,
+        )
+    )
+    assert result.summary
+    assert result.first_kept_index > 0
+
+    with pytest.raises(ValueError, match="Nothing to compact"):
+        arun(
+            run_compaction(
+                session=session,
+                reason=CompactionReason.THRESHOLD,
+                focus=None,
+                llm_client=compact_client,
+                main_profile=main_profile,
+            )
+        )

@@ -6,10 +6,16 @@ import os
 import socket
 import ssl
 from collections.abc import Iterator, Mapping
+from urllib.parse import urlparse
 
 import certifi
 import httpx
 import httpx2
+
+try:
+    import zstandard as _zstd  # type: ignore[import-untyped]
+except ImportError:
+    _zstd = None  # ty: ignore[invalid-assignment]
 
 from klaude_code.const import LLM_HTTP_TIMEOUT_CONNECT, LLM_HTTP_TIMEOUT_READ, LLM_HTTP_TIMEOUT_TOTAL
 from klaude_code.log import log_debug
@@ -60,29 +66,84 @@ def create_http_transport(*, proxy: str | None = None) -> httpx.AsyncHTTPTranspo
     )
 
 
-def create_async_http_client() -> httpx.AsyncClient:
-    """Async httpx client with the standard LLM timeout and TCP keepalive.
+_ZSTD_MIN_BODY_BYTES = 1024
+_OPENAI_OFFICIAL_HOSTS = frozenset({"api.openai.com"})
 
-    Handing httpx an explicit transport disables its env-proxy handling, so
-    the HTTP(S)_PROXY/ALL_PROXY mounts (with NO_PROXY exclusions) are rebuilt
-    here on keepalive-enabled transports; without this, users behind a proxy
-    would be bypassed entirely. SDK call sites still pass ``timeout=`` to the
-    SDK itself: the SDKs apply it per request, and both derive from the same
-    LLM_HTTP_TIMEOUT_* constants.
-    """
+
+def is_openai_official_base_url(base_url: str | None) -> bool:
+    """Return True when ``base_url`` targets OpenAI's official API host (or is unset/default)."""
+    if not base_url:
+        return True
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _OPENAI_OFFICIAL_HOSTS
+
+
+class _ZstdRequestTransport(httpx.AsyncBaseTransport):
+    """Wrap an httpx AsyncBaseTransport to zstd-compress large JSON POST bodies to OpenAI /responses."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if (
+            _zstd is not None
+            and request.method == "POST"
+            and request.url.path.rstrip("/").endswith("/responses")
+            and "content-encoding" not in request.headers
+            and is_openai_official_base_url(str(request.url))
+            and os.environ.get("KLAUDE_OPENAI_ZSTD", "1") != "0"
+        ):
+            raw = await request.aread()
+            if len(raw) >= _ZSTD_MIN_BODY_BYTES:
+                compressed = _zstd.ZstdCompressor(level=3).compress(raw)
+                if len(compressed) < len(raw):
+                    headers = httpx.Headers(request.headers)
+                    headers["content-encoding"] = "zstd"
+                    headers["content-length"] = str(len(compressed))
+                    request = httpx.Request(
+                        method=request.method,
+                        url=request.url,
+                        headers=headers,
+                        content=compressed,
+                        extensions=request.extensions,
+                    )
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def is_mock_http_client(sdk_client: object) -> bool:
+    """Return True when ``sdk_client`` uses a test/mock transport instead of live network sockets."""
+    http_client = getattr(sdk_client, "_client", None)
+    if http_client is None:
+        return True
+    transport = getattr(http_client, "_transport", None)
+    return transport is None or not isinstance(transport, (httpx.AsyncHTTPTransport, _ZstdRequestTransport))
+
+
+def create_async_http_client() -> httpx.AsyncClient:
+    """Async httpx client with the standard LLM timeout, TCP keepalive, and OpenAI /responses zstd."""
+
+    def _wrap(transport: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
+        return _ZstdRequestTransport(transport)
+
     if get_environment_proxies is None:
         # Env-proxy rebuild is impossible without httpx internals; fall back
         # to httpx defaults (env proxies keep working, keepalive is lost).
         log_debug("httpx._utils.get_environment_proxies unavailable; TCP keepalive disabled")
         return httpx.AsyncClient(timeout=create_http_timeout(), follow_redirects=True)
-    mounts: dict[str, httpx.AsyncHTTPTransport | None] = {
-        pattern: None if proxy_url is None else create_http_transport(proxy=proxy_url)
+    mounts: dict[str, httpx.AsyncBaseTransport | None] = {
+        pattern: None if proxy_url is None else _wrap(create_http_transport(proxy=proxy_url))
         for pattern, proxy_url in get_environment_proxies().items()
     }
     # follow_redirects mirrors the openai/anthropic SDK default clients.
     return httpx.AsyncClient(
         timeout=create_http_timeout(),
-        transport=create_http_transport(),
+        transport=_wrap(create_http_transport()),
         mounts=mounts,
         follow_redirects=True,
     )

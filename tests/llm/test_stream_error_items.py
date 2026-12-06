@@ -332,3 +332,32 @@ def test_bedrock_stream_urllib3_error_becomes_stream_error_item(monkeypatch: pyt
     assert "_TestProtocolError" in error_items[0].error
     assert "Response ended prematurely" in error_items[0].error
     assert any(isinstance(item, message.AssistantMessage) for item in items)
+
+
+def test_responses_stream_aclose_closes_underlying_stream_immediately() -> None:
+    closed = False
+
+    class _ClosableErrorStream:
+        def __aiter__(self) -> AsyncIterator[object]:
+            return self
+
+        async def __anext__(self) -> object:
+            raise ConnectionResetError("boom")
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    async def _run() -> None:
+        stream = ResponsesLLMStream(
+            cast(Any, _ClosableErrorStream()),
+            param=_basic_call_param(model_id="gpt-4.1-mini"),
+            metadata_tracker=MetadataTracker(),
+        )
+        agen = stream.__aiter__()
+        first = await anext(agen)
+        assert isinstance(first, message.StreamErrorItem)
+        await agen.aclose()
+        assert closed is True
+
+    asyncio.run(_run())

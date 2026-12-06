@@ -23,6 +23,28 @@ from klaude_code.tool.file.diff_builder import build_structured_file_diff, build
 from klaude_code.tool.file.fs import TextFileFormat, normalize_newlines, read_editable_text, track_file_access
 from klaude_code.workspace import WorkspaceEscapeError, resolve_workspace_path
 
+# Official Codex Lark grammar constraining OpenAI Responses freeform `apply_patch` calls.
+APPLY_PATCH_LARK_GRAMMAR = """start: begin_patch hunk+ end_patch
+begin_patch: "*** Begin Patch" LF
+end_patch: "*** End Patch" LF?
+
+hunk: add_hunk | delete_hunk | update_hunk
+add_hunk: "*** Add File: " filename LF add_line+
+delete_hunk: "*** Delete File: " filename LF
+update_hunk: "*** Update File: " filename LF change_move? change?
+
+filename: /(.+)/
+add_line: "+" /(.*)/ LF -> line
+
+change_move: "*** Move to: " filename LF
+change: (change_context | change_line)+ eof_line?
+change_context: ("@@" | "@@ " /(.+)/) LF
+change_line: ("+" | "-" | " ") /(.*)/ LF
+eof_line: "*** End of File" LF
+
+%import common.LF
+"""
+
 
 @register(tools.APPLY_PATCH)
 class ApplyPatchTool(ToolABC):
@@ -45,10 +67,13 @@ class ApplyPatchTool(ToolABC):
                 },
                 "required": ["patch"],
             },
+            freeform_format=llm_param.FreeformToolFormat(definition=APPLY_PATCH_LARK_GRAMMAR),
         )
 
     @classmethod
     async def call(cls, arguments: str, context: ToolContext) -> message.ToolResultMessage:
+        if arguments.lstrip().startswith("*** Begin Patch"):
+            return await cls.call_with_args(cls.ApplyPatchArguments(patch=arguments), context)
         try:
             args = cls.ApplyPatchArguments.model_validate_json(arguments)
         except ValueError as exc:

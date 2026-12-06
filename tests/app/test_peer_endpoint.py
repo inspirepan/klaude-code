@@ -351,3 +351,50 @@ def test_crash_releases_execution_lock_and_stale_endpoint_is_ignored(
             process.kill()
             process.join(5)
         parent.close()
+
+
+def test_pending_requests_in_tree_preserves_actor_registration_order() -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from klaude_code.app.session_state import pending_requests_in_tree
+    from klaude_code.protocol.user_interaction import (
+        OperationSelectOption,
+        OperationSelectRequestPayload,
+        PendingUserInteractionRequest,
+    )
+
+    def _req(session_id: str, request_id: str) -> PendingUserInteractionRequest:
+        return PendingUserInteractionRequest(
+            request_id=request_id,
+            session_id=session_id,
+            source="operation_model",
+            tool_call_id=None,
+            payload=OperationSelectRequestPayload(
+                header="Choose",
+                question="pick",
+                options=[OperationSelectOption(id="opt1", label="One", description="First option")],
+            ),
+        )
+
+    def _actor(session_id: str, parent_id: str | None, reqs: list[PendingUserInteractionRequest]) -> Any:
+        agent = SimpleNamespace(session=SimpleNamespace(parent_session_id=parent_id))
+        return SimpleNamespace(
+            session_id=session_id,
+            get_agent=lambda: agent,
+            pending_requests_snapshot=lambda: list(reqs),
+        )
+
+    # Child "b" was registered before child "a"; lexicographic sorting must not reorder them.
+    actors = [
+        _actor("root", None, []),
+        _actor("b-child", "root", [_req("b-child", "req-b")]),
+        _actor("a-child", "root", [_req("a-child", "req-a")]),
+    ]
+    registry = cast(Any, SimpleNamespace(list_session_actors=lambda: actors))
+
+    pending = pending_requests_in_tree(registry, "root")
+    assert [(item.session_id, item.request_id) for item in pending] == [
+        ("b-child", "req-b"),
+        ("a-child", "req-a"),
+    ]

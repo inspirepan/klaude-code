@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncGenerator, Callable
@@ -75,6 +76,7 @@ class StepExecutionContext:
     request_history: list[message.HistoryEvent] | None = None
     max_tokens: int | None = None
     on_llm_request: Callable[[LLMClientABC, llm_param.LLMCallParameter], None] | None = None
+    steering_event: asyncio.Event | None = None
 
 
 @dataclass
@@ -349,9 +351,33 @@ class StepExecutor:
             if ctx.cache_tracker is not None:
                 ctx.cache_tracker.record_request_image_hashes(self._llm_stream.request_image_hashes)
             stream_iter = self._llm_stream.__aiter__()
+            can_interrupt = ctx.steering_event is not None and self._llm_stream.supports_mid_stream_interrupt
+            interrupt_sent = False
             while True:
                 try:
-                    delta = await anext(stream_iter)
+                    if can_interrupt and not interrupt_sent and ctx.steering_event is not None:
+                        if ctx.steering_event.is_set():
+                            interrupt_sent = await self._llm_stream.request_interrupt()
+                            delta = await anext(stream_iter)
+                        else:
+                            next_task = asyncio.create_task(anext(stream_iter))
+                            steer_task = asyncio.create_task(ctx.steering_event.wait())
+                            try:
+                                done, _pending = await asyncio.wait(
+                                    {next_task, steer_task}, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if steer_task in done and next_task not in done:
+                                    interrupt_sent = await self._llm_stream.request_interrupt()
+                                    delta = await next_task
+                                else:
+                                    steer_task.cancel()
+                                    delta = next_task.result()
+                            except BaseException:
+                                next_task.cancel()
+                                steer_task.cancel()
+                                raise
+                    else:
+                        delta = await anext(stream_iter)
                 except StopAsyncIteration:
                     break
 

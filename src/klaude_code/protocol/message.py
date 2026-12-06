@@ -477,6 +477,8 @@ class ToolCallPart(BaseModel):
     id: str | None = None  # Responses API: fc_xxx, different from call_id
     tool_name: str
     arguments_json: str
+    # Raw input string for OpenAI Responses freeform `custom_tool_call` round-tripping.
+    custom_input: str | None = None
 
 
 Part = Annotated[

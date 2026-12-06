@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, Literal, cast, override
 
@@ -8,12 +9,18 @@ import openai
 from openai import AsyncOpenAI
 from openai.types import responses
 from openai.types.responses.response_create_params import Reasoning, ResponseCreateParamsBase
+from websockets.exceptions import WebSocketException
 
 from klaude_code.const import CHATGPT_USAGE_LIMIT_CODES, CHATGPT_USAGE_SETTINGS_URL
 from klaude_code.llm.client import LLMClientABC, LLMStreamABC, session_headers
-from klaude_code.llm.http import create_async_http_client, create_http_timeout
+from klaude_code.llm.http import create_async_http_client, create_http_timeout, is_mock_http_client
 from klaude_code.llm.input_common import apply_config_defaults
 from klaude_code.llm.openai_responses.input import convert_history_to_input, convert_tool_schema
+from klaude_code.llm.openai_responses.websocket import (
+    ResponsesWebSocketSession,
+    WebSocketFallbackRequired,
+    responses_websocket_enabled,
+)
 from klaude_code.llm.registry import register
 from klaude_code.llm.stream import (
     ManagedLLMStream,
@@ -27,8 +34,8 @@ from klaude_code.llm.stream import (
 )
 from klaude_code.llm.usage import MetadataTracker
 from klaude_code.log import DebugType, debug_json, log_debug
-from klaude_code.protocol import llm_param, message
-from klaude_code.protocol.model_id import build_prompt_cache_payload
+from klaude_code.protocol import llm_param, message, tools
+from klaude_code.protocol.model_id import build_prompt_cache_payload, is_gpt5_plus_model
 from klaude_code.protocol.models import AssistantPhase, StopReason, Usage
 from klaude_code.protocol.system_prompt import strip_system_prompt_boundary
 
@@ -71,46 +78,55 @@ def _log_response_diagnostic_headers(stream: object) -> None:
         log_debug("[response.headers]", json.dumps(diag, sort_keys=True), debug_type=DebugType.LLM_STREAM)
 
 
+def _freeform_enabled(model_id: str | None, *, is_volces_base_url: bool = False) -> bool:
+    if is_volces_base_url:
+        return False
+    if os.environ.get("KLAUDE_OPENAI_FREEFORM", "1") == "0":
+        return False
+    return is_gpt5_plus_model(model_id)
+
+
 def build_payload(
     param: llm_param.LLMCallParameter,
     *,
     is_volces_base_url: bool = False,
 ) -> ResponseCreateParamsBase:
-    """Build OpenAI Responses API request parameters."""
+    """Build OpenAI Responses API request parameters with routing fields ordered first."""
+    enable_freeform = _freeform_enabled(param.model_id, is_volces_base_url=is_volces_base_url)
     inputs = convert_history_to_input(
         param.input,
         param.model_id,
         function_call_output_string=is_volces_base_url,
         include_input_status=is_volces_base_url,
+        enable_freeform=enable_freeform,
     )
-    tools = convert_tool_schema(param.tools)
+    wire_tools = convert_tool_schema(param.tools, enable_freeform=enable_freeform)
 
+    # Order small routing/control fields ahead of large input/tools payloads.
     payload: ResponseCreateParamsBase = {
         "model": str(param.model_id),
+        "store": False,
         "tool_choice": "auto",
         "parallel_tool_calls": True,
-        "store": False,
         "max_output_tokens": param.max_tokens,
-        "input": inputs,
-        "instructions": strip_system_prompt_boundary(param.system),
-        "tools": tools,
     }
+
+    if param.service_tier:
+        cast(dict[str, Any], payload)["service_tier"] = param.service_tier
+    elif param.fast_mode:
+        payload["service_tier"] = "priority"  # type: ignore[typeddict-item]
+
+    if not is_volces_base_url:
+        payload["prompt_cache_key"] = param.prompt_cache_key or param.session_id or ""
+        payload.update(
+            cast(ResponseCreateParamsBase, build_prompt_cache_payload(param.model_id, param.cache_retention))
+        )
+        payload["include"] = ["reasoning.encrypted_content"]
 
     # Strict OpenAI-compatible upstreams reject explicit null for temperature;
     # only send it when set.
     if param.temperature is not None:
         payload["temperature"] = param.temperature
-
-    if not is_volces_base_url:
-        payload["prompt_cache_key"] = param.prompt_cache_key or param.session_id or ""
-
-    if not is_volces_base_url:
-        payload.update(
-            cast(ResponseCreateParamsBase, build_prompt_cache_payload(param.model_id, param.cache_retention))
-        )
-
-    if not is_volces_base_url:
-        payload["include"] = ["reasoning.encrypted_content"]
 
     if param.thinking and (
         param.thinking.reasoning_effort or param.thinking.reasoning_mode or param.thinking.reasoning_context
@@ -130,10 +146,9 @@ def build_payload(
         # Our verbosity literal ("max") is wider than the SDK's TypedDict declaration.
         payload["text"] = {"verbosity": cast(Literal["low", "medium", "high"], param.verbosity)}
 
-    if param.service_tier:
-        cast(dict[str, Any], payload)["service_tier"] = param.service_tier
-    elif param.fast_mode:
-        payload["service_tier"] = "priority"  # type: ignore[typeddict-item]
+    payload["instructions"] = strip_system_prompt_boundary(param.system)
+    payload["tools"] = wire_tools
+    payload["input"] = inputs
 
     return payload
 
@@ -218,7 +233,15 @@ class ResponsesStreamStateManager:
             )
         )
 
-    def append_tool_call(self, call_id: str, item_id: str | None, name: str, arguments_json: str) -> None:
+    def append_tool_call(
+        self,
+        call_id: str,
+        item_id: str | None,
+        name: str,
+        arguments_json: str,
+        *,
+        custom_input: str | None = None,
+    ) -> None:
         """Append a ToolCallPart."""
         self.assistant_parts.append(
             message.ToolCallPart(
@@ -226,6 +249,7 @@ class ResponsesStreamStateManager:
                 id=item_id,
                 tool_name=name,
                 arguments_json=arguments_json,
+                custom_input=custom_input,
             )
         )
 
@@ -297,10 +321,21 @@ async def parse_responses_stream(
 
     completed_tool_ids: set[str] = set()
 
-    def append_tool_call(item: responses.ResponseFunctionToolCall) -> None:
+    def append_tool_call(item: responses.ResponseFunctionToolCall | responses.ResponseCustomToolCall) -> None:
         if item.call_id in completed_tool_ids:
             return
         completed_tool_ids.add(item.call_id)
+        if isinstance(item, responses.ResponseCustomToolCall):
+            raw_input = item.input
+            key = "patch" if item.name == tools.APPLY_PATCH else "input"
+            state.append_tool_call(
+                call_id=item.call_id,
+                item_id=item.id,
+                name=item.name,
+                arguments_json=json.dumps({key: raw_input}, ensure_ascii=False),
+                custom_input=raw_input,
+            )
+            return
         state.append_tool_call(
             call_id=item.call_id,
             item_id=item.id,
@@ -332,7 +367,7 @@ async def parse_responses_stream(
             state.append_text(text, phase=effective_phase, output_index=output_index)
         return text
 
-    pending_tool_calls: dict[str, responses.ResponseFunctionToolCall] = {}
+    pending_tool_calls: dict[str, responses.ResponseFunctionToolCall | responses.ResponseCustomToolCall] = {}
     terminal_received = False
     try:
         async with progress.events(stream) as stream_events:
@@ -411,7 +446,9 @@ async def parse_responses_stream(
                             if added_phase is not None:
                                 output_phases[event.output_index] = added_phase
                                 state.tag_output_phase(event.output_index, added_phase)
-                        if isinstance(event.item, responses.ResponseFunctionToolCall):
+                        if isinstance(
+                            event.item, (responses.ResponseFunctionToolCall, responses.ResponseCustomToolCall)
+                        ):
                             pending_tool_calls[event.item.call_id] = event.item
                             progress.mark()
                             metadata_tracker.record_token()
@@ -420,7 +457,12 @@ async def parse_responses_stream(
                                 call_id=event.item.call_id,
                                 name=event.item.name,
                             )
-                    case responses.ResponseFunctionCallArgumentsDeltaEvent() as event if event.delta:
+                    case (
+                        (
+                            responses.ResponseFunctionCallArgumentsDeltaEvent()
+                            | responses.ResponseCustomToolCallInputDeltaEvent()
+                        ) as event
+                    ) if event.delta:
                         progress.mark()
                     case responses.ResponseOutputItemDoneEvent() as event:
                         match event.item:
@@ -431,7 +473,7 @@ async def parse_responses_stream(
                             case responses.ResponseOutputMessage() as item:
                                 if text := record_output_text(item, event.output_index):
                                     yield message.AssistantTextDelta(content=text, response_id=state.response_id)
-                            case responses.ResponseFunctionToolCall() as item:
+                            case (responses.ResponseFunctionToolCall() | responses.ResponseCustomToolCall()) as item:
                                 pending_tool_calls.pop(item.call_id, None)
                                 progress.mark()
                                 metadata_tracker.record_token()
@@ -446,7 +488,9 @@ async def parse_responses_stream(
                             if isinstance(output_item, responses.ResponseOutputMessage):
                                 if text := record_output_text(output_item, index):
                                     yield message.AssistantTextDelta(content=text, response_id=state.response_id)
-                            elif isinstance(output_item, responses.ResponseFunctionToolCall):
+                            elif isinstance(
+                                output_item, (responses.ResponseFunctionToolCall, responses.ResponseCustomToolCall)
+                            ):
                                 if state.stop_reason == "stop":
                                     append_tool_call(output_item)
                                 elif state.stop_reason == "length":
@@ -484,7 +528,7 @@ async def parse_responses_stream(
                             str(event),
                             debug_type=DebugType.LLM_STREAM,
                         )
-    except (openai.OpenAIError, httpx.HTTPError, OSError, json.JSONDecodeError, ImportError) as e:
+    except (openai.OpenAIError, httpx.HTTPError, WebSocketException, OSError, json.JSONDecodeError, ImportError) as e:
         yield provider_exception_item(e, state.assistant_parts)
         state.stop_reason = "error"
 
@@ -527,6 +571,18 @@ class ResponsesLLMStream(ManagedLLMStream):
         self._state = ResponsesStreamStateManager(str(param.model_id))
         super().__init__(self._state)
 
+    @property
+    @override
+    def supports_mid_stream_interrupt(self) -> bool:
+        return bool(getattr(self._stream, "supports_mid_stream_interrupt", False))
+
+    @override
+    async def request_interrupt(self) -> bool:
+        handler = getattr(self._stream, "request_interrupt", None)
+        if handler is None:
+            return False
+        return bool(await handler())
+
     def _iter_items(self) -> AsyncGenerator[message.LLMStreamItem]:
         return parse_responses_stream(
             self._stream,
@@ -542,6 +598,24 @@ class ResponsesClient(LLMClientABC):
         super().__init__(config)
         self._is_volces_base_url = bool(config.base_url and "volces.com" in config.base_url.lower())
         self.client = self._create_client(config)
+        self._ws_session: ResponsesWebSocketSession | None = (
+            ResponsesWebSocketSession(
+                base_url=config.base_url,
+                get_headers=self._ws_headers,
+            )
+            if not self._is_volces_base_url
+            and responses_websocket_enabled(config.base_url)
+            and not is_mock_http_client(self.client)
+            else None
+        )
+
+    def _ws_headers(self, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {"User-Agent": _OPENAI_USER_AGENT}
+        if self._config.api_key:
+            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        if extra_headers:
+            headers.update(extra_headers)
+        return headers
 
     def _create_client(self, config: llm_param.LLMConfigParameter) -> AsyncOpenAI:
         """Create the provider SDK client."""
@@ -573,6 +647,17 @@ class ResponsesClient(LLMClientABC):
         extra_headers = session_headers(self.get_llm_config().provider_name, param.session_id)
         if param.before_dispatch is not None:
             param.before_dispatch()
+
+        if self._ws_session is not None and not self._ws_session.is_disabled:
+            try:
+                ws_stream = await self._ws_session.start_turn(
+                    cast(dict[str, Any], payload),
+                    extra_headers=extra_headers,
+                )
+                return ResponsesLLMStream(ws_stream, param=param, metadata_tracker=metadata_tracker)
+            except WebSocketFallbackRequired as exc:
+                log_debug(f"Responses WebSocket fallback to HTTP SSE: {exc}", debug_type=DebugType.LLM_STREAM)
+
         # These structures already use wire field names. Bypass SDK schema traversal.
         extra_body = {"input": payload.pop("input"), "tools": payload.pop("tools")}
         try:

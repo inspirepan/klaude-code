@@ -133,7 +133,7 @@ class StreamProgress[T]:
             if close is not None:
                 await close()
 
-    async def _read(self, iterator: AsyncIterator[T]) -> AsyncIterator[T]:
+    async def _read(self, iterator: AsyncIterator[T]) -> AsyncGenerator[T]:
         while True:
             try:
                 if asyncio.get_running_loop().time() >= self._deadline:

@@ -27,3 +27,21 @@ def test_auth_writers_share_path_and_preserve_other_sections(tmp_path: Path, mon
 
     store.save_store(path, {})
     assert path.read_text() == "{}"
+
+
+def test_save_store_preserves_owner_only_permissions(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    if os.name == "nt":
+        pytest.skip("POSIX file mode check")
+
+    path = tmp_path / "auth.json"
+    old_umask = os.umask(0o022)
+    try:
+        store.save_store(path, {"env": {"KEY": "v1"}})
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        store.save_store(path, {"env": {"KEY": "v2"}})
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
