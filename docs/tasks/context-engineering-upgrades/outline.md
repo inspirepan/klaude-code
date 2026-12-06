@@ -46,7 +46,7 @@
 - [x] Wave 1C（API P0 + 缓存浪费统计）
 - [x] Wave 1B（工具并发、容错与护栏）
 - [x] Wave 1A（前缀缓存保护 + `ContextEditEntry` 持久化）
-- [x] Wave 2（Freeform `apply_patch` + WS v2 + `response.interrupt` + Zstd）+ 本地 ChatGPT 实测（`gpt-6.2-astra@chatgpt` 实测通过：WS v2 建连、同连接 `previous_response_id` 增量续传 recall `7742`、Freeform `apply_patch` `custom_tool_call`、图片 `detail="original"`、HTTP SSE + `Content-Encoding: zstd`；实测确认 `compaction_trigger` 暂不支持 subscription sharing，Wave 3 远端压缩仅对标准 `RESPONSES` API 路由启用）
+- [x] Wave 2（Freeform `apply_patch` + WS v2 + `response.interrupt` + Zstd）+ 本地 ChatGPT 实测（`gpt-6.2-astra@chatgpt` 实测通过：WS v2 建连、同连接 `previous_response_id` 增量续传 recall `7742`、Freeform `apply_patch` `custom_tool_call`、图片 `detail="original"`、HTTP SSE + `Content-Encoding: zstd`；实测确认 `compaction_trigger` 暂不支持 subscription sharing，`CompactionEntry` 仅预留远端压缩 schema 字段，本期继续使用本地缓存安全预压缩）
 - [x] Wave 3（Compaction + Prompt/Skill/Templates + 多 Agent 复用）
 - [x] Wave 4 #9（两阶段后台 Memory 沉淀：`memory_consolidation.py` Phase 1/2 + secrets 脱敏 + `memory_summary.md` 优先读路径 + `<oai-mem-citation>` 回写闭环 + 启动非阻塞触发）
 - [x] 全量 `make pre-push` 与最终收口（`ruff` / `ty` / `import-linter` / `pytest` 4700 passed, 1 skipped / `uv build` + `verify_dist.py` 全部通过）

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from klaude_code.agent.attachments.skills import _format_skill_block_str
+from klaude_code.agent.attachments.skills import _format_skill_block_str, available_skills_attachment_for
 from klaude_code.agent.compaction.compaction import (
     CompactionResult,
     SpeculativeCompactionSlot,
@@ -11,6 +11,7 @@ from klaude_code.agent.compaction.compaction import (
     _format_preserved_user_messages,
     should_precompact_threshold,
 )
+from klaude_code.agent.llm_request import LLMRequestLog
 from klaude_code.agent.runtime.task_manager import TaskManager
 from klaude_code.agent.system_prompt import load_system_prompt
 from klaude_code.protocol import message
@@ -63,8 +64,10 @@ def test_speculative_compaction_slot_adopt_and_invalidate(tmp_path: Path) -> Non
             kept_items_brief=[],
         )
 
-        async def _done() -> CompactionResult:
-            return done_result
+        done_log = LLMRequestLog()
+
+        async def _done() -> tuple[CompactionResult, LLMRequestLog]:
+            return done_result, done_log
 
         task = asyncio.create_task(_done())
         await task
@@ -72,22 +75,36 @@ def test_speculative_compaction_slot_adopt_and_invalidate(tmp_path: Path) -> Non
         slot._model_name = "gpt-5.4"
         slot._started_history_len = len(session.conversation_history)
         slot._prefix_tail_id = id(session.conversation_history[-1])
+        slot._latest_compaction_id = None
 
         # Appending new turn after precompact started keeps prefix valid -> adopt!
         session.conversation_history.append(message.UserMessage(parts=[message.TextPart(text="u2")]))
         adopted = slot.take_if_ready(session=session, model_name="gpt-5.4")
-        assert adopted is done_result
+        assert adopted is not None
+        assert adopted[0] is done_result
+        assert adopted[1] is done_log
+        assert slot.take_if_ready(session=session, model_name="gpt-5.4") is None
+
+        # New CompactionEntry (e.g. handoff) invalidates precomputed summary even if prefix tail matches!
+        task2 = asyncio.create_task(_done())
+        await task2
+        slot._task = task2
+        slot._model_name = "gpt-5.4"
+        slot._started_history_len = len(session.conversation_history)
+        slot._prefix_tail_id = id(session.conversation_history[-1])
+        slot._latest_compaction_id = None
+        session.conversation_history.append(message.CompactionEntry(summary="handoff", first_kept_index=2))
         assert slot.take_if_ready(session=session, model_name="gpt-5.4") is None
 
     asyncio.run(_run())
 
 
 def test_skill_disable_model_invocation_dirty_yaml_budget_and_companions(tmp_path: Path) -> None:
-    # Dirty YAML unquoted colon + disable-model-invocation + companion files
+    # Dirty YAML unquoted colon + inline comment on boolean flag + companion files
     hidden_dir = tmp_path / "hidden-skill"
     hidden_dir.mkdir()
     (hidden_dir / "SKILL.md").write_text(
-        "---\nname: hidden-skill\ndescription: Deploy: production release helper\ndisable-model-invocation: true\n---\nbody\n",
+        "---\nname: hidden-skill\ndescription: Deploy: production release helper\ndisable-model-invocation: true # scope: manual\n---\nbody\n",
         encoding="utf-8",
     )
     (hidden_dir / "scripts").mkdir()
@@ -100,8 +117,25 @@ def test_skill_disable_model_invocation_dirty_yaml_budget_and_companions(tmp_pat
     assert loaded.disable_model_invocation is True
 
     loader.loaded_skills = {loaded.name: loaded}
-    # Excluded from model-visible XML catalog
+    # Excluded from model-visible XML catalog AND incremental available_skills announcements
     assert "hidden-skill" not in loader.get_skills_xml()
+    session = Session(work_dir=tmp_path)
+    visible_skill = Skill(
+        name="visible-skill",
+        description="Visible",
+        location="project",
+        skill_path=tmp_path / "visible-skill" / "SKILL.md",
+        base_dir=tmp_path / "visible-skill",
+    )
+    first_msg = asyncio.run(
+        available_skills_attachment_for(session, get_available_skills_for_session_fn=lambda _s: [visible_skill])
+    )
+    assert first_msg is not None
+    # Adding a hidden skill must NOT leak its name into incremental Added skills notice.
+    second_msg = asyncio.run(
+        available_skills_attachment_for(session, get_available_skills_for_session_fn=lambda _s: [visible_skill, loaded])
+    )
+    assert second_msg is None
 
     # Explicit activation includes sampled companion files
     block = _format_skill_block_str(loaded, "body", explicit=True)
@@ -134,6 +168,8 @@ def test_prompt_templates_expansion_and_append_system(tmp_path: Path, monkeypatc
         "Review $1 focusing on ${2:-correctness}. Extra: ${@:3}",
         encoding="utf-8",
     )
+    # An unrelated non-UTF-8 template file must NOT break loading valid templates.
+    (prompts_dir / "broken.md").write_bytes(b"\xff\xfe\x00invalid")
 
     assert parse_command_args('src/a.py "edge cases" extra1 extra2') == ["src/a.py", "edge cases", "extra1", "extra2"]
     assert substitute_template_args("A=$1 B=${2:-def} C=$@", ["x"]) == "A=x B=def C=x"
@@ -150,12 +186,15 @@ def test_prompt_templates_expansion_and_append_system(tmp_path: Path, monkeypatc
     assert "Custom team addendum." in sys_prompt
 
 
-def test_manage_tasks_send_action_routes_to_child_agent(tmp_path: Path) -> None:
+def test_manage_tasks_send_action_routes_to_child_agent_and_blocks_stopping(tmp_path: Path) -> None:
     sent: list[tuple[str, str, str]] = []
 
-    async def _send_agent(child_session_id: str, task_id: str, text: str) -> str:
-        sent.append((child_session_id, task_id, text))
-        return f"Steered {task_id}"
+    async def _send_agent(
+        task: BackgroundTaskSnapshot, _work_dir: Path, text: str
+    ) -> tuple[BackgroundTaskSnapshot, str]:
+        assert task.ref.session_id is not None
+        sent.append((task.ref.session_id, task.ref.task_id, text))
+        return task, f"Steered {task.ref.task_id}"
 
     async def _noop_stop(_ref: TaskReference) -> None:
         return None
@@ -190,3 +229,17 @@ def test_manage_tasks_send_action_routes_to_child_agent(tmp_path: Path) -> None:
     )
     assert sent == [("child1", task_id, "Also update docs.")]
     assert "Steered" in resp.output
+
+    # Stopping tasks must be rejected before calling _send_agent.
+    snap.status = "stopping"
+    try:
+        asyncio.run(
+            manager.manage(
+                "owner1",
+                tmp_path,
+                TaskRequest(action="send", task_id=task_id, message="Late steer"),
+            )
+        )
+        raise AssertionError("expected ValueError for stopping task")
+    except ValueError as exc:
+        assert "stopping" in str(exc)

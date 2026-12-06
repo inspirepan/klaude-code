@@ -131,19 +131,23 @@ _UNQUOTED_COLON_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+:\s+)(.+)$")
 
 
 def _repair_yaml_unquoted_colons(raw_yaml: str) -> str:
-    """Quote plain scalar frontmatter values containing ': ' so dirty YAML parses cleanly."""
+    """Quote plain scalar frontmatter values containing ': ' while preserving comments and valid booleans."""
     repaired: list[str] = []
     for line in raw_yaml.splitlines():
         match = _UNQUOTED_COLON_LINE_RE.match(line)
         if match:
-            prefix, value = match.group(1), match.group(2).strip()
+            prefix, raw_value = match.group(1), match.group(2).strip()
+            # Preserve inline YAML comments (e.g. `disable-model-invocation: true # scope: manual`).
+            value_part, comment_sep, comment_part = raw_value.partition(" #")
+            value = value_part.strip()
             if (
                 ": " in value
                 and not value.startswith(('"', "'", "[", "{", "|", ">"))
-                and value.lower() not in {"true", "false", "null"}
+                and value.lower() not in {"true", "false", "null", "yes", "no"}
             ):
                 escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-                repaired.append(f'{prefix}"{escaped}"')
+                suffix = f"{comment_sep}{comment_part}" if comment_sep else ""
+                repaired.append(f'{prefix}"{escaped}"{suffix}')
                 continue
         repaired.append(line)
     return "\n".join(repaired)
@@ -442,7 +446,7 @@ class SkillLoader:
         """
         max_desc_chars = 1024
         if context_limit is not None and context_limit > 0:
-            char_budget = min(40_000, max(4_000, int(context_limit * 0.02 * 4)))
+            char_budget = min(40_000, max(512, int(context_limit * 0.02 * 4)))
         else:
             char_budget = 32_000
 
@@ -472,10 +476,12 @@ class SkillLoader:
         if sum(len(part) + 1 for part in xml_parts) > char_budget:
             xml_parts = _render_entries(include_description=False)
         if sum(len(part) + 1 for part in xml_parts) > char_budget:
+            omission_reserve = 72
+            effective_budget = max(128, char_budget - omission_reserve)
             kept: list[str] = []
             used = 0
             for part in xml_parts:
-                if kept and used + len(part) + 1 > char_budget:
+                if kept and used + len(part) + 1 > effective_budget:
                     break
                 kept.append(part)
                 used += len(part) + 1

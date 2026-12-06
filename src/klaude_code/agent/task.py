@@ -35,6 +35,7 @@ from klaude_code.agent.context_hygiene import (
 )
 from klaude_code.agent.context_usage import clamp_output_max_tokens, estimate_llm_input_tokens
 from klaude_code.agent.handoff import HandoffManager, run_handoff
+from klaude_code.agent.llm_request import LLMRequestLog
 from klaude_code.agent.memory_consolidation import record_memory_citations
 from klaude_code.agent.model_fallback import (
     build_fallback_model_config_warn,
@@ -289,6 +290,7 @@ class _HandoffAborted(Exception):
 @dataclass(frozen=True)
 class _StepPreflight:
     history: list[message.HistoryEvent]
+    input_tokens: int
     max_tokens: int | None
     should_compact: bool
     output_error: str | None
@@ -372,6 +374,7 @@ class TaskExecutor:
             output_error = "The context window has no room for the model's minimum output."
         return _StepPreflight(
             history=history,
+            input_tokens=input_tokens,
             max_tokens=max_tokens,
             should_compact=requested >= minimum_valid_output and (threshold or budget.should_compact),
             output_error=output_error,
@@ -571,6 +574,7 @@ class TaskExecutor:
         """Run a single threshold/overflow compaction with model-fallback retries."""
         ctx = self._context
         session_ctx = ctx.session_ctx
+        self._speculative_compaction.cancel()
         if ctx.cache_warmer is not None:
             ctx.cache_warmer.cancel("conversation context changed")
 
@@ -593,9 +597,13 @@ class TaskExecutor:
             else None
         )
         if precomputed is not None:
+            pre_result, pre_log = precomputed
 
-            async def _adopt_precomputed(**_kwargs: object) -> CompactionResult:
-                return precomputed
+            async def _adopt_precomputed(**kwargs: object) -> CompactionResult:
+                caller_log = kwargs.get("request_log")
+                if isinstance(caller_log, LLMRequestLog):
+                    caller_log.entries.extend(pre_log.entries)
+                return pre_result
 
             compact_runner = _adopt_precomputed
         else:
@@ -634,6 +642,7 @@ class TaskExecutor:
         """
         ctx = self._context
         session_ctx = ctx.session_ctx
+        self._speculative_compaction.cancel()
         if ctx.cache_warmer is not None:
             ctx.cache_warmer.cancel("conversation context changed")
         try:
@@ -782,9 +791,9 @@ class TaskExecutor:
                     and ctx.sub_agent_state is None
                     and not skip_threshold_compaction
                     and should_precompact_threshold(
-                        current_tokens=metadata_accumulator.cache.prev_step_input_tokens,
+                        current_tokens=preflight.input_tokens,
                         context_limit=profile.llm_client.get_llm_config().context_limit,
-                        max_tokens=preflight.max_tokens,
+                        max_tokens=profile.llm_client.get_llm_config().max_tokens,
                     )
                 ):
                     self._speculative_compaction.maybe_start(

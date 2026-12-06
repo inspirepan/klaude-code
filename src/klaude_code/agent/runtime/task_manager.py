@@ -220,7 +220,8 @@ class TaskManager:
         *,
         pin_owner: Callable[[str, str, bool], None] | None = None,
         hold_child_admission: Callable[[str, str], AbstractContextManager[None]] | None = None,
-        send_agent: Callable[[str, str, str], Awaitable[str]] | None = None,
+        send_agent: Callable[[BackgroundTaskSnapshot, Path, str], Awaitable[tuple[BackgroundTaskSnapshot, str]]]
+        | None = None,
     ) -> None:
         self.shell = shell
         self._stop_agent = stop_agent
@@ -556,13 +557,15 @@ class TaskManager:
                 raise ValueError("action=send is only supported for Agent tasks")
             if not request.message:
                 raise ValueError("message is required for action=send")
+            if task.status == "stopping":
+                raise ValueError(f"Agent task {task.ref.task_id} is stopping and cannot accept messages.")
             if self._send_agent is None or not task.ref.session_id:
                 raise ValueError("Agent task cannot accept messages right now")
-            delivery_note = await self._send_agent(task.ref.session_id, task.ref.task_id, request.message)
+            target_task, delivery_note = await self._send_agent(task, work_dir, request.message)
             return TaskResponse(
-                tasks=[self._snapshot(task)],
+                tasks=[self._snapshot(target_task)],
                 output=delivery_note,
-                output_unavailable=task.output_unavailable,
+                output_unavailable=target_task.output_unavailable,
             )
         interrupted = False
         if request.action == "wait" and not self._done[task.ref.task_id].is_set():

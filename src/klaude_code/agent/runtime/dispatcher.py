@@ -19,7 +19,7 @@ from klaude_code.control.event_bus import EventBus
 from klaude_code.control.runtime.actor import SessionActor
 from klaude_code.control.runtime.registry import SessionRegistry
 from klaude_code.protocol import events, op, user_interaction
-from klaude_code.protocol.background_task import TaskReference
+from klaude_code.protocol.background_task import BackgroundTaskSnapshot, TaskReference
 from klaude_code.protocol.message import UserInputPayload
 from klaude_code.protocol.op_handler import OperationHandler
 from klaude_code.protocol.peer import PeerInfo, PeerReceipt
@@ -215,16 +215,43 @@ class OperationDispatcher:
         """Return the client set owned by an initialized session."""
         return self._agent_operation_handler.get_session_llm_clients(session_id)
 
-    async def _send_to_child_agent(self, child_session_id: str, task_id: str, text: str) -> str:
-        """Steer a running child sub-agent or schedule a follow-up turn on its existing session."""
-        actor = self._session_registry.get_session_actor(child_session_id)
-        agent = actor.get_agent() if actor is not None else None
+    async def _send_to_child_agent(
+        self,
+        task: BackgroundTaskSnapshot,
+        owner_work_dir: Path,
+        text: str,
+    ) -> tuple[BackgroundTaskSnapshot, str]:
+        """Steer a running child sub-agent or spawn a managed follow-up task on its existing session."""
+        child_session_id = task.ref.session_id
+        if not child_session_id:
+            raise ValueError(f"Agent task {task.ref.task_id} has no bound session yet.")
+        if task.status == "stopping":
+            raise ValueError(f"Agent task {task.ref.task_id} is stopping and cannot accept messages.")
+
         payload = UserInputPayload(text=text)
-        if agent is not None and actor is not None and actor.list_active_tasks():
+        if task.status in {"queued", "running"}:
+            actor = self._session_registry.get_session_actor(child_session_id)
+            agent = actor.get_agent() if actor is not None else None
+            if agent is None:
+                raise ValueError(f"Agent task {task.ref.task_id} is still initializing; retry once running.")
+            # Queues steering on the active/starting child turn without racing the reserved root admission slot.
             agent.steer(payload)
-            return f"Steered running agent task {task_id}."
-        await self._ports.submit_operation(op.RunAgentOperation(session_id=child_session_id, input=payload))
-        return f"Scheduled follow-up turn on agent task {task_id} (session {child_session_id})."
+            return task, f"Steered running agent task {task.ref.task_id}."
+
+        # Terminal child task: launch a NEW managed task reusing the child session so wait/output/delivery work cleanly.
+        new_task = await self._sub_agent_launcher.continue_sub_agent(
+            owner_session_id=task.ref.owner_session_id,
+            owner_work_dir=owner_work_dir,
+            child_session_id=child_session_id,
+            prompt=text,
+            description=task.description,
+            agent_type=task.agent_type,
+        )
+        return (
+            new_task,
+            f"Started follow-up agent task {new_task.ref.task_id} (reusing session {child_session_id}). "
+            f"Use ManageTasks(action='wait', task_id='{new_task.ref.task_id}') to wait for its result.",
+        )
 
     async def handle_init_agent(self, operation: op.InitAgentOperation) -> None:
         """Initialize an agent for a session and replay history to UI."""

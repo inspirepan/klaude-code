@@ -32,6 +32,7 @@ from klaude_code.protocol.models import (
 )
 from klaude_code.protocol.sub_agent import SubAgentResult, get_sub_agent_profile
 from klaude_code.session.session import Session
+from klaude_code.session.store import get_store_for_path
 
 if TYPE_CHECKING:
     from klaude_code.agent.runtime.agent_ops import AgentOperationHandler
@@ -86,6 +87,161 @@ class SubAgentLauncher:
             parent_tool_batch_size=state.parent_tool_batch_size,
             on_result=lambda: self._task_manager.settle_agent_results(parent_agent.session),
         )
+
+    async def continue_sub_agent(
+        self,
+        *,
+        owner_session_id: str,
+        owner_work_dir: Path,
+        child_session_id: str,
+        prompt: str,
+        description: str,
+        agent_type: str | None = None,
+    ) -> BackgroundTaskSnapshot:
+        """Start a new managed follow-up task reusing an existing child session and its KV cache."""
+        child_work_dir = self._resolve_child_work_dir(child_session_id, owner_work_dir)
+        if not child_work_dir.is_dir():
+            raise ValueError(f"Sub-agent workspace no longer exists (e.g. cleaned worktree): {child_work_dir}")
+        parent_agent = await self._handler.ensure_agent(owner_session_id, work_dir=owner_work_dir)
+        child_agent = await self._handler.ensure_agent(child_session_id, work_dir=child_work_dir)
+        child_session = child_agent.session
+        effective_type = agent_type or child_session.agent_type or "general"
+
+        async def collect(
+            task_id: str, started: Callable[[str, str], Awaitable[None]], _work_dir: Path
+        ) -> SubAgentResult:
+            return await self._collect_existing_child_turn(
+                child_session=child_session,
+                prompt=prompt,
+                sub_agent_type=effective_type,
+                sub_agent_desc=description,
+                on_started=started,
+                on_event=lambda event: self._task_manager.record_agent_event(task_id, event),
+            )
+
+        return await self._task_manager.start_agent(
+            owner_session_id,
+            owner_work_dir,
+            f"Follow-up: {description}" if description else "Sub-agent follow-up",
+            collect,
+            isolation=None,
+            agent_type=effective_type,
+            on_result=lambda: self._task_manager.settle_agent_results(parent_agent.session),
+        )
+
+    def _resolve_child_work_dir(self, child_session_id: str, fallback_work_dir: Path) -> Path:
+        actor = self._handler._get_session_actor(child_session_id)
+        if actor is not None:
+            existing_agent = actor.get_agent()
+            if existing_agent is not None:
+                return existing_agent.session.work_dir
+        meta = get_store_for_path(fallback_work_dir).load_meta(child_session_id)
+        if isinstance(meta, dict):
+            raw_wd = meta.get("work_dir")
+            if isinstance(raw_wd, str) and raw_wd.strip():
+                return Path(raw_wd)
+        return fallback_work_dir
+
+    async def _collect_existing_child_turn(
+        self,
+        *,
+        child_session: Session,
+        prompt: str,
+        sub_agent_type: str,
+        sub_agent_desc: str,
+        on_started: Callable[[str, str], Awaitable[None]] | None = None,
+        on_event: Callable[[events.Event], None] | None = None,
+    ) -> SubAgentResult:
+        child_file_change_baseline = child_session.file_change_summary.model_copy(deep=True)
+        run_op = op.RunAgentOperation(
+            session_id=child_session.id,
+            input=message.UserInputPayload(text=prompt),
+        )
+
+        task_result = ""
+        child_history_baseline = len(child_session.conversation_history)
+        task_metadata: TaskMetadata | None = None
+        finished = False
+        error_message: str | None = None
+        status: str | None = None
+        interrupted = False
+
+        subscription = self._event_bus.subscribe(child_session.id)
+        envelopes = subscription.__aiter__()
+        try:
+            if on_started is not None:
+                await on_started(child_session.id, run_op.id)
+            await self._submit_operation(run_op)
+            async for envelope in envelopes:
+                event = envelope.event
+                if on_event is not None and envelope.operation_id in {None, run_op.id}:
+                    on_event(event)
+                if isinstance(event, events.InterruptEvent):
+                    interrupted = True
+                if isinstance(
+                    event, events.TaskFinishEvent | events.TaskMetadataEvent | events.ErrorEvent
+                ) and envelope.operation_id not in {None, run_op.id}:
+                    continue
+                if isinstance(event, events.TaskFinishEvent):
+                    task_result = event.task_result
+                    finished = True
+                elif isinstance(event, events.TaskMetadataEvent):
+                    task_metadata = event.metadata.main_agent.model_copy(deep=True)
+                    task_metadata.sub_agent_name = sub_agent_type
+                    task_metadata.description = sub_agent_desc or None
+                elif isinstance(event, events.ErrorEvent):
+                    error_message = event.error_message
+                elif isinstance(event, events.OperationRejectedEvent) and event.operation_id == run_op.id:
+                    status = "rejected"
+                    break
+                elif isinstance(event, events.OperationFinishedEvent) and event.operation_id == run_op.id:
+                    status = event.status
+                    break
+
+            if status is None:
+                status = await self._wait_for_operation(run_op.id) or "lost"
+            run_history = child_session.conversation_history[child_history_baseline:]
+            for index, item in enumerate(run_history):
+                if isinstance(item, TaskMetadataItem):
+                    task_metadata = item.main_agent.model_copy(deep=True)
+                    task_metadata.sub_agent_name = sub_agent_type
+                    task_metadata.description = sub_agent_desc or None
+                    interrupted = interrupted or item.is_partial
+                    run_history = run_history[: index + 1]
+                    break
+            interrupted = interrupted or any(
+                isinstance(item, message.InterruptEntry)
+                or (isinstance(item, message.AssistantMessage) and item.stop_reason == "aborted")
+                for item in run_history
+            )
+            if not finished and status == "completed" and error_message is None and not interrupted:
+                for item in reversed(run_history):
+                    if isinstance(item, message.AssistantMessage):
+                        text = message.join_text_parts(item.parts)
+                        if text.strip():
+                            task_result = text
+                            finished = True
+                            break
+
+            await child_session.wait_for_flush()
+            child_changes = build_file_changes_since(child_file_change_baseline, child_session.file_change_summary)
+            if status != "completed" or not finished or interrupted:
+                return SubAgentResult(
+                    task_result=error_message or task_result or f"Sub-agent follow-up {status} before completion",
+                    session_id=child_session.id,
+                    error=True,
+                    status="lost" if status == "lost" else "stopped" if interrupted else "failed",
+                    task_metadata=task_metadata,
+                    file_changes=child_changes,
+                )
+            return SubAgentResult(
+                task_result=task_result,
+                session_id=child_session.id,
+                task_metadata=task_metadata,
+                file_changes=child_changes,
+            )
+        finally:
+            await envelopes.aclose()
 
     async def _collect_sub_agent(
         self,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -219,6 +220,8 @@ def _get_loaded_skill_paths_by_name(session: Session, *, dynamic_only: bool) -> 
 
 
 _MAX_COMPANION_FILES = 10
+_MAX_COMPANION_DIRS_VISITED = 200
+_SKIPPED_COMPANION_DIRS = frozenset({"node_modules", "__pycache__", ".git", ".venv", "venv"})
 
 
 def _sample_companion_files(
@@ -227,27 +230,36 @@ def _sample_companion_files(
     work_dir: Path | None = None,
     limit: int = _MAX_COMPANION_FILES,
 ) -> list[str]:
-    """List up to ``limit`` non-hidden companion files inside a skill's own directory."""
+    """List up to ``limit`` non-hidden companion files inside a skill's own directory using bounded traversal."""
     try:
         resolved_base = skill.base_dir.resolve()
         if work_dir is not None and resolved_base == work_dir.resolve():
             return []
+        resolved_skill = skill.skill_path.resolve()
     except OSError:
         return []
     files: list[str] = []
+    dirs_visited = 0
     try:
-        for path in sorted(skill.base_dir.rglob("*")):
-            if not path.is_file() or path.resolve() == skill.skill_path:
-                continue
-            try:
-                rel = path.relative_to(skill.base_dir)
-            except ValueError:
-                continue
-            if any(part.startswith(".") for part in rel.parts):
-                continue
-            files.append(str(rel))
-            if len(files) >= limit:
+        for root, dirnames, filenames in os.walk(resolved_base, followlinks=False):
+            dirs_visited += 1
+            if dirs_visited > _MAX_COMPANION_DIRS_VISITED:
                 break
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in _SKIPPED_COMPANION_DIRS)
+            root_path = Path(root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                candidate = root_path / fname
+                try:
+                    if candidate.resolve() == resolved_skill:
+                        continue
+                    rel = candidate.relative_to(resolved_base)
+                except (OSError, ValueError):
+                    continue
+                files.append(str(rel))
+                if len(files) >= limit:
+                    return files
     except OSError:
         return []
     return files
@@ -284,18 +296,18 @@ def _is_skill_content_already_in_context(session: Session, path: str) -> bool:
     return is_tracked_file_unchanged(session, path)
 
 
-def _build_skills_xml(skills: Sequence[Skill]) -> str:
+def _build_skills_xml(skills: Sequence[Skill], *, context_limit: int | None = None) -> str:
     loader = SkillLoader()
     loader.loaded_skills = {skill.name: skill for skill in _sort_skills_for_listing(skills)}
-    return loader.get_skills_xml().rstrip()
+    return loader.get_skills_xml(context_limit=context_limit).rstrip()
 
 
-def _format_dynamic_available_skills_str(skills: list[Skill]) -> str:
-    return _fmt_dynamic_available_skills(_build_skills_xml(skills))
+def _format_dynamic_available_skills_str(skills: list[Skill], *, context_limit: int | None = None) -> str:
+    return _fmt_dynamic_available_skills(_build_skills_xml(skills, context_limit=context_limit))
 
 
-def format_available_skills_str(skills: list[Skill]) -> str:
-    return _fmt_available_skills(_build_skills_xml(skills))
+def format_available_skills_str(skills: list[Skill], *, context_limit: int | None = None) -> str:
+    return _fmt_available_skills(_build_skills_xml(skills, context_limit=context_limit))
 
 
 def _sort_skills_for_listing(skills: Sequence[Skill]) -> list[Skill]:
@@ -508,10 +520,20 @@ async def available_skills_attachment_for(
     session: Session,
     *,
     get_available_skills_for_session_fn: Callable[[Session], list[Skill]],
+    context_limit: int | None = None,
 ) -> message.DeveloperMessage | None:
-    """Attach the static skill inventory or announce changes to it."""
+    """Attach the static model-visible skill inventory or announce changes to it."""
 
-    skills = _sort_skills_for_listing(get_available_skills_for_session_fn(session))
+    # Exclude disable-model-invocation skills from model-visible inventory and incremental diff announcements.
+    skills = [
+        skill
+        for skill in _sort_skills_for_listing(get_available_skills_for_session_fn(session))
+        if not skill.disable_model_invocation
+    ]
+    effective_context_limit = context_limit
+    if effective_context_limit is None and session.last_request_usage is not None:
+        effective_context_limit = session.last_request_usage.context_limit
+
     previous = _get_skill_inventory(session)
     if not skills and previous is None:
         return None
@@ -523,7 +545,7 @@ async def available_skills_attachment_for(
 
     removed: list[str] = []
     if previous is None:
-        content = format_available_skills_str(skills)
+        content = format_available_skills_str(skills, context_limit=effective_context_limit)
         names = [skill.name for skill in skills]
     else:
         added: list[str] = []
@@ -546,7 +568,9 @@ async def available_skills_attachment_for(
 
         sections: list[str] = []
         if changed_skills:
-            sections.append(_fmt_available_skills_added(_build_skills_xml(changed_skills)))
+            sections.append(
+                _fmt_available_skills_added(_build_skills_xml(changed_skills, context_limit=effective_context_limit))
+            )
         if added:
             sections.append(f"Added skills: {', '.join(added)}.")
         if updated:

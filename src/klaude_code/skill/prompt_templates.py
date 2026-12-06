@@ -41,7 +41,7 @@ def discover_prompt_templates(*, work_dir: Path) -> dict[str, PromptTemplate]:
                 continue
             try:
                 content = md_file.read_text(encoding="utf-8").strip()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             if not content:
                 continue
@@ -90,6 +90,26 @@ def substitute_template_args(template: str, args: list[str]) -> str:
     return _PLACEHOLDER_RE.sub(_replace, template)
 
 
+def load_prompt_template(name: str, *, work_dir: Path) -> PromptTemplate | None:
+    """Load only the requested template file (project overrides user) without scanning unrelated files."""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    candidates = (
+        ("project", work_dir.resolve() / ".klaude" / "prompts" / f"{name}.md"),
+        ("user", Path.home() / ".klaude" / "prompts" / f"{name}.md"),
+    )
+    for location, md_file in candidates:
+        if not md_file.is_file():
+            continue
+        try:
+            content = md_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if content:
+            return PromptTemplate(name=name, path=md_file.resolve(), content=content, location=location)
+    return None
+
+
 def expand_prompt_template(text: str, *, work_dir: Path) -> str:
     """Expand ``/<template_name> [args...]`` when a matching Markdown template exists."""
     stripped = text.strip()
@@ -99,8 +119,7 @@ def expand_prompt_template(text: str, *, work_dir: Path) -> str:
     if match is None:
         return text
     name = match.group("name")
-    templates = discover_prompt_templates(work_dir=work_dir)
-    template = templates.get(name)
+    template = load_prompt_template(name, work_dir=work_dir)
     if template is None:
         return text
     args = parse_command_args(match.group("args") or "")

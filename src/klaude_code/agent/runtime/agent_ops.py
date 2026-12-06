@@ -1089,7 +1089,12 @@ class AgentOperationHandler:
 
     async def steer_agent(self, operation: op.SteerAgentOperation) -> None:
         agent = await self.ensure_agent(operation.session_id)
-        agent.steer(operation.input)
+        payload = operation.input
+        if payload.text and payload.source in (None, "user"):
+            expanded = expand_prompt_template(payload.text, work_dir=agent.session.work_dir)
+            if expanded != payload.text:
+                payload = payload.model_copy(update={"text": expanded})
+        agent.steer(payload)
         self._cancel_prompt_suggestion(operation.session_id)
         self._cancel_auto_away_summary(operation.session_id)
         await self._emit_event(
@@ -1100,7 +1105,12 @@ class AgentOperationHandler:
 
     async def queue_follow_up(self, operation: op.QueueFollowUpOperation) -> None:
         agent = await self.ensure_agent(operation.session_id)
-        agent.follow_up(operation.input)
+        payload = operation.input
+        if payload.text and payload.source in (None, "user"):
+            expanded = expand_prompt_template(payload.text, work_dir=agent.session.work_dir)
+            if expanded != payload.text:
+                payload = payload.model_copy(update={"text": expanded})
+        agent.follow_up(payload)
         self._cancel_prompt_suggestion(operation.session_id)
         self._cancel_auto_away_summary(operation.session_id)
         await self._emit_event(

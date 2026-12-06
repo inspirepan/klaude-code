@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import traceback
@@ -420,7 +421,14 @@ async def _build_summary_fork(
         max_tokens=max_summary_tokens,
     )
 
-    return await _request_summary(call_param, llm_client, cancel, request_log, label="fork")
+    return await _request_summary(
+        call_param,
+        llm_client,
+        cancel,
+        request_log,
+        label="fork",
+        allow_template_nudge=True,
+    )
 
 
 def collect_kept_items_brief(history: list[message.HistoryEvent], cut_index: int) -> list[message.KeptItemBrief]:
@@ -494,6 +502,14 @@ def _call_args_probably_modify_file(args: dict[str, object]) -> bool:
     return isinstance(edits, list)
 
 
+_SYNTHETIC_USER_PREFIXES = (
+    "The previous response reached its output token limit.",
+    "Continue.",
+    "<summary>",
+    "The conversation history before this point was compacted",
+)
+
+
 def _extract_preserved_user_messages(
     messages: Sequence[message.Message],
     *,
@@ -506,7 +522,7 @@ def _extract_preserved_user_messages(
         if not isinstance(msg, message.UserMessage) or msg.source not in {None, "user"}:
             continue
         text = _strip_system_reminders(_join_text_parts(msg.parts)).strip()
-        if not text:
+        if not text or text.startswith(_SYNTHETIC_USER_PREFIXES):
             continue
         tokens = estimate_text_tokens(text) + 4
         if kept and used + tokens > max_tokens:
@@ -553,26 +569,40 @@ def should_precompact_threshold(
     return int(threshold * _PRECOMPACT_TRIGGER_RATIO) <= current_tokens < threshold
 
 
+def _latest_compaction_entry_id(history: Sequence[message.HistoryEvent]) -> int | None:
+    for item in reversed(history):
+        if isinstance(item, message.CompactionEntry):
+            return id(item)
+    return None
+
+
 class SpeculativeCompactionSlot:
     """Runs one background pre-compaction while KV cache is still warm and adopts it on threshold."""
 
     def __init__(self) -> None:
-        self._task: asyncio.Task[CompactionResult] | None = None
+        self._task: asyncio.Task[tuple[CompactionResult, LLMRequestLog]] | None = None
         self._cancel: asyncio.Event | None = None
         self._model_name: str | None = None
         self._started_history_len: int = 0
         self._prefix_tail_id: int | None = None
+        self._latest_compaction_id: int | None = None
 
     def cancel(self) -> None:
         if self._cancel is not None:
             self._cancel.set()
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
+        task = self._task
         self._task = None
         self._cancel = None
         self._model_name = None
         self._started_history_len = 0
         self._prefix_tail_id = None
+        self._latest_compaction_id = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                with contextlib.suppress(Exception):
+                    _ = task.exception()
 
     def maybe_start(
         self,
@@ -591,9 +621,11 @@ class SpeculativeCompactionSlot:
         self._model_name = main_profile.llm_client.model_name
         self._started_history_len = len(session.conversation_history)
         self._prefix_tail_id = id(session.conversation_history[-1])
+        self._latest_compaction_id = _latest_compaction_entry_id(session.conversation_history)
 
-        async def _worker() -> CompactionResult:
-            return await run_compaction(
+        async def _worker() -> tuple[CompactionResult, LLMRequestLog]:
+            request_log = LLMRequestLog()
+            result = await run_compaction(
                 session=session,
                 reason=CompactionReason.THRESHOLD,
                 focus=None,
@@ -601,18 +633,33 @@ class SpeculativeCompactionSlot:
                 cancel=cancel,
                 main_profile=main_profile,
                 hygiene_state=hygiene_state,
+                request_log=request_log,
             )
+            return result, request_log
 
-        self._task = asyncio.create_task(_worker())
+        task = asyncio.create_task(_worker())
+        self._task = task
+
+        def _on_done(done_task: asyncio.Task[tuple[CompactionResult, LLMRequestLog]]) -> None:
+            if done_task.cancelled():
+                if self._task is done_task:
+                    self.cancel()
+                return
+            exc = done_task.exception()
+            if exc is not None and self._task is done_task:
+                self.cancel()
+
+        task.add_done_callback(_on_done)
         return True
 
-    def take_if_ready(self, *, session: Session, model_name: str) -> CompactionResult | None:
+    def take_if_ready(self, *, session: Session, model_name: str) -> tuple[CompactionResult, LLMRequestLog] | None:
         task = self._task
         if task is None or not task.done():
             return None
         expected_model = self._model_name
         started_len = self._started_history_len
         prefix_tail_id = self._prefix_tail_id
+        expected_compaction_id = self._latest_compaction_id
         self.cancel()
         if task.cancelled() or task.exception() is not None:
             return None
@@ -621,10 +668,12 @@ class SpeculativeCompactionSlot:
         history = session.conversation_history
         if len(history) < started_len or started_len <= 0 or id(history[started_len - 1]) != prefix_tail_id:
             return None
-        result = task.result()
+        if _latest_compaction_entry_id(history) != expected_compaction_id:
+            return None
+        result, request_log = task.result()
         if result.first_kept_index >= len(history):
             return None
-        return result
+        return result, request_log
 
 
 def collect_file_operations(
@@ -1010,6 +1059,7 @@ async def _call_summarizer(
     actual_model = llm_client.get_llm_config()
     scale_factors: tuple[float, ...] = (1.0, *_OVERFLOW_SHRINK_STEPS)
     last_exc: Exception | None = None
+    prev_prompt_len: int | None = None
     for scale in scale_factors:
         prompt = _fit_summary_prompt(
             messages,
@@ -1019,6 +1069,13 @@ async def _call_summarizer(
             max_tokens,
             budget_scale=scale,
         )
+        if prev_prompt_len is not None and len(prompt) >= prev_prompt_len:
+            # Force strict shrinkage against actual prompt size when server limit is smaller than model window.
+            shrunk_limit = max(256, int(prev_prompt_len * scale))
+            if shrunk_limit >= prev_prompt_len:
+                break
+            prompt = prompt[:shrunk_limit]
+        prev_prompt_len = len(prompt)
         call_param = llm_param.LLMCallParameter(
             input=[message.UserMessage(parts=message.text_parts_from_str(prompt))],
             system=SUMMARIZATION_SYSTEM_PROMPT,
@@ -1034,7 +1091,7 @@ async def _call_summarizer(
                 cancel,
                 request_log,
                 label=label,
-                allow_template_nudge=(label == "summary"),
+                allow_template_nudge=label in {"summary", "task_prefix"},
             )
             return text
         except Exception as exc:
