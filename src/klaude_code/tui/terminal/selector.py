@@ -7,7 +7,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
 from threading import Event
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
@@ -17,18 +17,43 @@ from prompt_toolkit.filters import Always, Condition
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout import (
+    ConditionalContainer,
+    DynamicContainer,
+    Float,
+    FloatContainer,
+    HSplit,
+    Layout,
+    VSplit,
+    Window,
+)
 from prompt_toolkit.layout.containers import Container, ScrollOffsets
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.styles import merge_styles
 from prompt_toolkit.styles.base import BaseStyle
+from prompt_toolkit.utils import get_cwidth
 
 from klaude_code.tui.input.pt_theme import get_base_style
 from klaude_code.tui.terminal.modal import create_modal_application, run_modal
 
 type ItemStyleTransform = Callable[[list[tuple[str, str]], int, int], list[tuple[str, str]]]
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewContent:
+    """Rendered preview for the currently highlighted selector item."""
+
+    header: list[tuple[str, str]]
+    lines: list[list[tuple[str, str]]]
+
+
+type PreviewRenderer[T] = Callable[[T, int], PreviewContent | None]
+
+_SIDE_PREVIEW_MIN_INNER_WIDTH = 76
+_BOTTOM_PREVIEW_MIN_ROWS = 8
+_SPLIT_DIVIDER_WIDTH = 3  # " │ "
 
 # Rows reserved above the list for picker chrome (top spacer, header, search
 # input) plus a small buffer for caller-printed content (errors, hints). Keeps
@@ -443,17 +468,139 @@ def build_rounded_frame(body: Container, *, padding_x: int = 0, padding_y: int =
     return HSplit([top, middle, bottom], padding=0, style="class:frame")
 
 
+def _compute_split_widths(inner_width: int) -> tuple[int, int]:
+    left_width = max(28, min(42, inner_width * 38 // 100))
+    right_width = max(1, inner_width - left_width - _SPLIT_DIVIDER_WIDTH)
+    return left_width, right_width
+
+
+def _truncate_choice_lines(tokens: list[tuple[str, str]], max_width: int) -> list[tuple[str, str]]:
+    """Clip each rendered line in formatted tokens to ``max_width`` cells with an ellipsis."""
+    if max_width <= 0:
+        return tokens
+
+    lines: list[list[tuple[str, str]]] = [[]]
+    for style, text in tokens:
+        if style.startswith("[") and text == "":
+            lines[-1].append((style, text))
+            continue
+        if "\n" not in text:
+            lines[-1].append((style, text))
+            continue
+        parts = text.split("\n")
+        for idx, part in enumerate(parts):
+            if part:
+                lines[-1].append((style, part))
+            if idx < len(parts) - 1:
+                lines.append([])
+
+    out: list[tuple[str, str]] = []
+    ellipsis_width = get_cwidth("…")
+    for line_idx, line in enumerate(lines):
+        total_width = sum(0 if (style.startswith("[") and text == "") else get_cwidth(text) for style, text in line)
+        if total_width <= max_width:
+            out.extend(line)
+        else:
+            budget = max(0, max_width - ellipsis_width)
+            used = 0
+            last_style = "class:msg"
+            for style, text in line:
+                if style.startswith("[") and text == "":
+                    out.append((style, text))
+                    continue
+                last_style = style
+                if used >= budget:
+                    continue
+                kept: list[str] = []
+                for ch in text:
+                    cw = get_cwidth(ch)
+                    if used + cw > budget:
+                        used = budget
+                        break
+                    kept.append(ch)
+                    used += cw
+                if kept:
+                    out.append((style, "".join(kept)))
+            if max_width >= ellipsis_width:
+                out.append((last_style, "…"))
+        if line_idx < len(lines) - 1:
+            out.append(("", "\n"))
+    return out
+
+
+def _format_preview_header(
+    header: list[tuple[str, str]],
+    *,
+    width: int,
+    scroll: int,
+    viewport_height: int,
+    total_lines: int,
+) -> list[tuple[str, str]]:
+    """Build a 1-line preview header with a right-aligned scroll position when scrollable."""
+    if width <= 0:
+        return []
+    pos_text = ""
+    if total_lines > viewport_height > 0:
+        start = scroll + 1
+        end = min(total_lines, scroll + viewport_height)
+        pos_text = f"{start}–{end} / {total_lines}"
+
+    pos_width = get_cwidth(pos_text)
+    if pos_text and width >= pos_width + 6:
+        left_budget = width - pos_width - 1
+        left = _truncate_choice_lines(header, left_budget)
+        left_width = sum(get_cwidth(text) for _style, text in left)
+        gap = max(1, width - left_width - pos_width)
+        return [*left, ("class:meta", " " * gap + pos_text)]
+    return _truncate_choice_lines(header, width)
+
+
+def _slice_preview_lines(
+    lines: list[list[tuple[str, str]]],
+    *,
+    scroll: int,
+    viewport_height: int,
+    width: int,
+) -> list[tuple[str, str]]:
+    """Extract the visible slice of pre-wrapped preview lines as flat prompt_toolkit fragments."""
+    if not lines or viewport_height <= 0:
+        return []
+    visible = lines[scroll : scroll + viewport_height]
+    tokens: list[tuple[str, str]] = []
+    for idx, line in enumerate(visible):
+        if line:
+            tokens.extend(_truncate_choice_lines(line, width))
+        if idx < len(visible) - 1:
+            tokens.append(("", "\n"))
+    return tokens
+
+
 def _build_search_container(
     search_buffer: Buffer,
     search_placeholder: str,
     *,
     frame: bool = True,
+    has_preview: Callable[[], bool] | None = None,
 ) -> tuple[Window, Container]:
     """Build the search input container with placeholder."""
 
     def placeholder_tokens() -> list[tuple[str, str]]:
         columns = get_app().output.get_size().columns
-        if columns >= 72:
+        preview_active = has_preview is not None and has_preview()
+        if preview_active:
+            if columns >= 96:
+                text = (
+                    f"{search_placeholder} · ↑/↓ to select · pgup/pgdn to scroll · enter/tab to confirm · esc to quit"
+                )
+            elif columns >= 70:
+                text = f"{search_placeholder} · ↑/↓ to select · pgup/pgdn to scroll · esc to quit"
+            elif columns >= 44:
+                text = "↑/↓ to select · enter to confirm · esc to quit"
+            elif columns >= 24:
+                text = "search · esc to quit"
+            else:
+                text = "search"
+        elif columns >= 72:
             text = f"{search_placeholder} · ↑/↓ to select · enter/tab to confirm · esc to quit"
         elif columns >= 50:
             text = f"{search_placeholder} · enter to confirm · esc to quit"
@@ -516,6 +663,7 @@ def select_one[T](
     closed: Event | None = None,
     item_style_transform: (Callable[[list[tuple[str, str]], int, int], list[tuple[str, str]]] | None) = None,
     items_provider: Callable[[], list[SelectItem[T]]] | None = None,
+    preview_renderer: PreviewRenderer[T] | None = None,
 ) -> T | None:
     """Terminal single-choice selector based on prompt_toolkit."""
     if not items:
@@ -526,6 +674,7 @@ def select_one[T](
         return None
 
     pointed_at = 0
+    preview_scroll = 0
     initial_search = initial_search_text or ""
 
     search_buffer: Buffer | None = (
@@ -540,6 +689,53 @@ def select_one[T](
     def get_header_tokens() -> list[tuple[str, str]]:
         return [("class:question", message + " ")]
 
+    def _modal_terminal_size() -> tuple[int, int]:
+        try:
+            size = get_app().output.get_size()
+            return size.columns, size.rows
+        except Exception:
+            size = shutil.get_terminal_size((80, 24))
+            return size.columns, size.lines
+
+    def _modal_preview_mode() -> Literal["side", "bottom", "none"]:
+        if preview_renderer is None:
+            return "none"
+        cols, rows = _modal_terminal_size()
+        cap = max(1, min(max(_LIST_MIN_ROWS, rows - _LIST_RESERVED_ROWS), max(1, rows - 4)))
+        if cols >= _SIDE_PREVIEW_MIN_INNER_WIDTH and cap >= 5:
+            return "side"
+        if cap >= _BOTTOM_PREVIEW_MIN_ROWS:
+            return "bottom"
+        return "none"
+
+    def _modal_preview_width() -> int:
+        cols, _ = _modal_terminal_size()
+        if _modal_preview_mode() == "side":
+            return _compute_split_widths(cols)[1]
+        return max(1, cols)
+
+    def _modal_current_preview() -> PreviewContent | None:
+        nonlocal pointed_at, items
+        if preview_renderer is None:
+            return None
+        if items_provider is not None:
+            items = items_provider()
+        indices, _ = filter_items(items, get_filter_text())
+        if not indices:
+            return None
+        pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
+        item = items[indices[pointed_at % len(indices)]]
+        if not item.selectable or item.value is None:
+            return None
+        return preview_renderer(item.value, _modal_preview_width())
+
+    def _modal_preview_body_height() -> int:
+        _, rows = _modal_terminal_size()
+        cap = max(1, min(max(_LIST_MIN_ROWS, rows - _LIST_RESERVED_ROWS), max(1, rows - 4)))
+        if _modal_preview_mode() == "side":
+            return max(1, cap - 2)
+        return max(1, cap - max(3, cap * 2 // 5) - 2)
+
     def get_choices_tokens() -> list[tuple[str, str]]:
         nonlocal pointed_at, items
         if items_provider is not None:
@@ -548,7 +744,7 @@ def select_one[T](
         indices, matched = filter_items(items, filter_text)
         if indices:
             pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
-        return trim_trailing_newline(
+        tokens = trim_trailing_newline(
             build_choices_tokens(
                 items,
                 indices,
@@ -559,9 +755,16 @@ def select_one[T](
                 item_style_transform=item_style_transform,
             )
         )
+        mode = _modal_preview_mode()
+        if mode == "side":
+            left_width, _ = _compute_split_widths(_modal_terminal_size()[0])
+            return _truncate_choice_lines(tokens, left_width)
+        if mode == "bottom":
+            return _truncate_choice_lines(tokens, max(1, _modal_terminal_size()[0]))
+        return tokens
 
     def _step_pointer(delta: int) -> None:
-        nonlocal pointed_at, items
+        nonlocal pointed_at, preview_scroll, items
         if items_provider is not None:
             items = items_provider()
         indices, _ = filter_items(items, get_filter_text())
@@ -570,10 +773,22 @@ def select_one[T](
 
         pointed_at = coerce_pointed_at_to_selectable(items, indices, pointed_at)
         pointed_at = move_pointed_at(items, indices, pointed_at, delta)
+        preview_scroll = 0
+
+    def _step_preview_scroll(direction: int) -> None:
+        nonlocal preview_scroll
+        preview = _modal_current_preview()
+        if preview is None:
+            return
+        viewport = _modal_preview_body_height()
+        step = max(1, viewport // 2) * direction
+        max_scroll = max(0, len(preview.lines) - viewport)
+        preview_scroll = max(0, min(max_scroll, preview_scroll + step))
 
     def on_search_changed(_buf: Buffer) -> None:
-        nonlocal pointed_at
+        nonlocal pointed_at, preview_scroll
         pointed_at = 0
+        preview_scroll = 0
         with contextlib.suppress(Exception):
             get_app().invalidate()
 
@@ -596,6 +811,20 @@ def select_one[T](
     def _(event: KeyPressEvent) -> None:
         _step_pointer(-1)
         event.app.invalidate()
+
+    if preview_renderer is not None:
+
+        @kb.add(Keys.PageUp, eager=True)
+        @kb.add(Keys.ControlU, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            _step_preview_scroll(-1)
+            event.app.invalidate()
+
+        @kb.add(Keys.PageDown, eager=True)
+        @kb.add(Keys.ControlD, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            _step_preview_scroll(+1)
+            event.app.invalidate()
 
     @kb.add(Keys.Enter, eager=True)
     @kb.add(Keys.Tab, eager=True)
@@ -622,10 +851,11 @@ def select_one[T](
 
     @kb.add(Keys.Escape, eager=True)
     def _(event: KeyPressEvent) -> None:
-        nonlocal pointed_at
+        nonlocal pointed_at, preview_scroll
         if use_search_filter and search_buffer is not None and search_buffer.text:
             search_buffer.reset(append_to_history=False)
             pointed_at = 0
+            preview_scroll = 0
             event.app.invalidate()
             return
         event.app.exit(result=None)
@@ -655,6 +885,11 @@ def select_one[T](
     )
     list_window = Window(
         FormattedTextControl(get_choices_tokens),
+        width=lambda: (
+            Dimension.exact(_compute_split_widths(_modal_terminal_size()[0])[0])
+            if _modal_preview_mode() == "side"
+            else None
+        ),
         scroll_offsets=CENTERED_SCROLL_OFFSETS,
         allow_scroll_beyond_bottom=False,
         dont_extend_height=Always(),
@@ -667,6 +902,82 @@ def select_one[T](
         height=_list_max_height,
     )
 
+    body_container: Container = list_window
+    if preview_renderer is not None:
+
+        def get_modal_preview_header_tokens() -> list[tuple[str, str]]:
+            nonlocal preview_scroll
+            preview = _modal_current_preview()
+            if preview is None:
+                return [("class:meta", "Preview")]
+            viewport = _modal_preview_body_height()
+            max_scroll = max(0, len(preview.lines) - viewport)
+            preview_scroll = min(preview_scroll, max_scroll)
+            return _format_preview_header(
+                preview.header,
+                width=_modal_preview_width(),
+                scroll=preview_scroll,
+                viewport_height=viewport,
+                total_lines=len(preview.lines),
+            )
+
+        def get_modal_preview_body_tokens() -> list[tuple[str, str]]:
+            nonlocal preview_scroll
+            preview = _modal_current_preview()
+            if preview is None:
+                return [("class:meta", "(no preview)")]
+            viewport = _modal_preview_body_height()
+            max_scroll = max(0, len(preview.lines) - viewport)
+            preview_scroll = min(preview_scroll, max_scroll)
+            return _slice_preview_lines(
+                preview.lines,
+                scroll=preview_scroll,
+                viewport_height=viewport,
+                width=_modal_preview_width(),
+            )
+
+        modal_preview_header = Window(
+            FormattedTextControl(get_modal_preview_header_tokens),
+            height=1,
+            dont_extend_height=Always(),
+            always_hide_cursor=Always(),
+            wrap_lines=False,
+        )
+        modal_preview_divider = Window(height=1, char="─", style="class:lines", always_hide_cursor=Always())
+        modal_preview_body = Window(
+            FormattedTextControl(get_modal_preview_body_tokens),
+            height=_modal_preview_body_height,
+            dont_extend_height=Always(),
+            always_hide_cursor=Always(),
+            wrap_lines=False,
+        )
+        modal_v_divider = VSplit(
+            [
+                Window(width=1, char=" ", always_hide_cursor=Always()),
+                Window(width=1, char="│", style="class:lines", always_hide_cursor=Always()),
+                Window(width=1, char=" ", always_hide_cursor=Always()),
+            ],
+            padding=0,
+        )
+        modal_h_divider = Window(height=1, char="─", style="class:lines", always_hide_cursor=Always())
+        modal_side_container = VSplit(
+            [list_window, modal_v_divider, HSplit([modal_preview_header, modal_preview_divider, modal_preview_body])],
+            padding=0,
+        )
+        modal_bottom_container = HSplit(
+            [list_window, modal_h_divider, modal_preview_header, modal_preview_body],
+            padding=0,
+        )
+        body_container = DynamicContainer(
+            lambda: (
+                modal_side_container
+                if _modal_preview_mode() == "side"
+                else modal_bottom_container
+                if _modal_preview_mode() == "bottom"
+                else list_window
+            )
+        )
+
     search_container: Container | None = None
     search_input_window: Window | None = None
     if use_search_filter and search_buffer is not None:
@@ -674,6 +985,7 @@ def select_one[T](
             search_buffer,
             search_placeholder,
             frame=False,
+            has_preview=(lambda: _modal_preview_mode() != "none") if preview_renderer is not None else None,
         )
 
     base_style = get_base_style()
@@ -682,7 +994,7 @@ def select_one[T](
     root_children: list[Container] = [top_spacer_window, header_window]
     if search_container is not None:
         root_children.append(search_container)
-    root_children.append(list_window)
+    root_children.append(body_container)
 
     app: Application[T | None] = create_modal_application(
         lambda: Application(
@@ -745,6 +1057,7 @@ class SelectOverlay[T]:
         on_select: Callable[[T], Coroutine[Any, Any, None] | None] | None = None,
         on_cancel: Callable[[], Coroutine[Any, Any, None] | None] | None = None,
         get_reserved_rows: Callable[[], int] | None = None,
+        preview_renderer: PreviewRenderer[T] | None = None,
     ) -> None:
         self._pointer = pointer
         self._use_search_filter = use_search_filter
@@ -759,17 +1072,20 @@ class SelectOverlay[T]:
         self._escape_clears_search = escape_clears_search
         self._on_select = on_select
         self._on_cancel = on_cancel
+        self._preview_renderer = preview_renderer
 
         self._is_open = False
         self.text_entry = False
         self._message: str = ""
         self._items: list[SelectItem[T]] = []
         self._pointed_at = 0
+        self._preview_scroll = 0
 
         self._prev_focus: Window | None = None
         self._search_buffer = Buffer(on_text_changed=self._on_search_changed)
 
         self._list_window: Window | None = None
+        self._preview_body_window: Window | None = None
         self._search_input_window: Window | None = None
 
         self.key_bindings = self._build_key_bindings()
@@ -783,18 +1099,121 @@ class SelectOverlay[T]:
             return list(range(len(self._items))), True
         return filter_items(self._items, self._get_filter_text(), self._match_search_token)
 
+    def _terminal_size(self) -> tuple[int, int]:
+        try:
+            size = get_app().output.get_size()
+            return size.columns, size.rows
+        except Exception:
+            return 80, 0
+
+    def _body_cap(self) -> int:
+        # Dynamic height: min of configured height and available terminal
+        # space. The overlay's own chrome is the frame borders (2), the
+        # header row, and the optional search row; the host's rows come
+        # from ``get_reserved_rows`` (fallback: a rough prompt-area guess).
+        chrome_rows = 3 + (1 if self._use_search_filter else 0)
+        host_rows = _OVERLAY_FALLBACK_HOST_ROWS
+        if self._get_reserved_rows is not None:
+            with contextlib.suppress(Exception):
+                host_rows = max(0, int(self._get_reserved_rows()))
+        _, terminal_rows = self._terminal_size()
+        if terminal_rows <= 0:
+            return self._list_height
+        return overlay_list_cap(
+            configured_height=self._list_height,
+            terminal_rows=terminal_rows,
+            overhead_rows=chrome_rows + host_rows,
+        )
+
+    def _preview_layout_mode(self) -> Literal["side", "bottom", "none"]:
+        if self._preview_renderer is None:
+            return "none"
+        columns, _ = self._terminal_size()
+        inner_width = max(1, columns - 4)
+        cap = self._body_cap()
+        if inner_width >= _SIDE_PREVIEW_MIN_INNER_WIDTH and cap >= 5:
+            return "side"
+        if cap >= _BOTTOM_PREVIEW_MIN_ROWS:
+            return "bottom"
+        return "none"
+
+    def _preview_width(self) -> int:
+        columns, _ = self._terminal_size()
+        inner_width = max(1, columns - 4)
+        if self._preview_layout_mode() == "side":
+            return _compute_split_widths(inner_width)[1]
+        return inner_width
+
+    def _current_preview(self) -> PreviewContent | None:
+        if self._preview_renderer is None:
+            return None
+        indices, _ = self._get_visible_indices()
+        if not indices:
+            return None
+        self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
+        item = self._items[indices[self._pointed_at % len(indices)]]
+        if not item.selectable or item.value is None:
+            return None
+        return self._preview_renderer(item.value, self._preview_width())
+
+    def _visible_list_lines(self, cap: int) -> int:
+        indices, _ = self._get_visible_indices()
+        if not indices:
+            return 1
+        visible_lines = 0
+        for idx in indices:
+            item = self._items[idx]
+            newlines = sum(text.count("\n") for _style, text in item.title)
+            visible_lines += max(1, newlines)
+            if visible_lines >= cap:
+                break
+        return max(1, min(cap, visible_lines))
+
+    def _list_pane_height(self) -> int:
+        cap = self._body_cap()
+        mode = self._preview_layout_mode()
+        if mode == "none":
+            return self._visible_list_lines(cap)
+        if mode == "side":
+            list_lines = self._visible_list_lines(cap)
+            return min(cap, max(list_lines, min(cap, 14)))
+        list_cap = max(3, cap * 2 // 5)
+        return self._visible_list_lines(list_cap)
+
+    def _preview_body_height(self) -> int:
+        mode = self._preview_layout_mode()
+        if mode == "side":
+            return max(1, self._list_pane_height() - 2)
+        if mode == "bottom":
+            cap = self._body_cap()
+            list_h = self._list_pane_height()
+            body_cap = max(1, cap - list_h - 2)
+            return min(body_cap, 10)
+        return 1
+
+    def _scroll_preview(self, direction: int) -> None:
+        preview = self._current_preview()
+        if preview is None:
+            return
+        viewport = self._preview_body_height()
+        step = max(1, viewport // 2) * direction
+        max_scroll = max(0, len(preview.lines) - viewport)
+        self._preview_scroll = max(0, min(max_scroll, self._preview_scroll + step))
+
     @property
     def input_text(self) -> str:
         return self._get_filter_text()
 
     def _on_search_changed(self, _buf: Buffer) -> None:
         self._pointed_at = 0
+        self._preview_scroll = 0
         with contextlib.suppress(Exception):
             get_app().invalidate()
 
     def _build_key_bindings(self) -> KeyBindings:
         kb = KeyBindings()
         is_open_filter = Condition(lambda: self._is_open)
+        preview_active_filter = Condition(lambda: self._is_open and self._preview_renderer is not None)
 
         def _step_pointer(delta: int) -> None:
             indices, _ = self._get_visible_indices()
@@ -803,6 +1222,7 @@ class SelectOverlay[T]:
 
             self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
             self._pointed_at = move_pointed_at(self._items, indices, self._pointed_at, delta)
+            self._preview_scroll = 0
 
         @kb.add(Keys.Down, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
@@ -812,6 +1232,18 @@ class SelectOverlay[T]:
         @kb.add(Keys.Up, filter=is_open_filter, eager=True)
         def _(event: KeyPressEvent) -> None:
             _step_pointer(-1)
+            event.app.invalidate()
+
+        @kb.add(Keys.PageUp, filter=preview_active_filter, eager=True)
+        @kb.add(Keys.ControlU, filter=preview_active_filter, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self._scroll_preview(-1)
+            event.app.invalidate()
+
+        @kb.add(Keys.PageDown, filter=preview_active_filter, eager=True)
+        @kb.add(Keys.ControlD, filter=preview_active_filter, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self._scroll_preview(+1)
             event.app.invalidate()
 
         @kb.add(Keys.Enter, filter=is_open_filter, eager=True)
@@ -843,6 +1275,7 @@ class SelectOverlay[T]:
             if self._escape_clears_search and self._get_filter_text():
                 self._search_buffer.reset(append_to_history=False)
                 self._pointed_at = 0
+                self._preview_scroll = 0
                 event.app.invalidate()
                 return
             self._close_and_invoke_cancel(event)
@@ -882,7 +1315,7 @@ class SelectOverlay[T]:
             indices, matched = self._get_visible_indices()
             if indices:
                 self._pointed_at = coerce_pointed_at_to_selectable(self._items, indices, self._pointed_at)
-            return trim_trailing_newline(
+            tokens = trim_trailing_newline(
                 build_choices_tokens(
                     self._items,
                     indices,
@@ -893,6 +1326,51 @@ class SelectOverlay[T]:
                     item_style_transform=self._item_style_transform,
                 )
             )
+            mode = self._preview_layout_mode()
+            if mode == "side":
+                columns, _ = self._terminal_size()
+                left_width, _ = _compute_split_widths(max(1, columns - 4))
+                return _truncate_choice_lines(tokens, left_width)
+            if mode == "bottom":
+                columns, _ = self._terminal_size()
+                return _truncate_choice_lines(tokens, max(1, columns - 4))
+            return tokens
+
+        def get_list_width() -> Dimension | None:
+            if self._preview_layout_mode() != "side":
+                return None
+            columns, _ = self._terminal_size()
+            left_width, _ = _compute_split_widths(max(1, columns - 4))
+            return Dimension.exact(left_width)
+
+        def get_preview_header_tokens() -> list[tuple[str, str]]:
+            preview = self._current_preview()
+            if preview is None:
+                return [("class:meta", "Preview")]
+            viewport = self._preview_body_height()
+            max_scroll = max(0, len(preview.lines) - viewport)
+            self._preview_scroll = min(self._preview_scroll, max_scroll)
+            return _format_preview_header(
+                preview.header,
+                width=self._preview_width(),
+                scroll=self._preview_scroll,
+                viewport_height=viewport,
+                total_lines=len(preview.lines),
+            )
+
+        def get_preview_body_tokens() -> list[tuple[str, str]]:
+            preview = self._current_preview()
+            if preview is None:
+                return [("class:meta", "(no preview)")]
+            viewport = self._preview_body_height()
+            max_scroll = max(0, len(preview.lines) - viewport)
+            self._preview_scroll = min(self._preview_scroll, max_scroll)
+            return _slice_preview_lines(
+                preview.lines,
+                scroll=self._preview_scroll,
+                viewport_height=viewport,
+                width=self._preview_width(),
+            )
 
         header_window = Window(
             FormattedTextControl(get_header_tokens),
@@ -901,46 +1379,10 @@ class SelectOverlay[T]:
             always_hide_cursor=Always(),
         )
 
-        def get_list_height() -> int:
-            # Dynamic height: min of configured height and available terminal
-            # space. The overlay's own chrome is the frame borders (2), the
-            # header row, and the optional search row; the host's rows come
-            # from ``get_reserved_rows`` (fallback: a rough prompt-area guess).
-            chrome_rows = 3 + (1 if self._use_search_filter else 0)
-            host_rows = _OVERLAY_FALLBACK_HOST_ROWS
-            if self._get_reserved_rows is not None:
-                with contextlib.suppress(Exception):
-                    host_rows = max(0, int(self._get_reserved_rows()))
-            try:
-                terminal_rows = get_app().output.get_size().rows
-                cap = overlay_list_cap(
-                    configured_height=self._list_height,
-                    terminal_rows=terminal_rows,
-                    overhead_rows=chrome_rows + host_rows,
-                )
-            except Exception:
-                cap = self._list_height
-
-            # Shrink list height when content is shorter than the configured cap.
-            # This is especially helpful for small pickers (e.g. thinking level)
-            # where a fixed list_height would otherwise render extra blank rows.
-            indices, _ = self._get_visible_indices()
-            if not indices:
-                return 1
-
-            visible_lines = 0
-            for idx in indices:
-                item = self._items[idx]
-                newlines = sum(text.count("\n") for _style, text in item.title)
-                visible_lines += max(1, newlines)
-                if visible_lines >= cap:
-                    break
-
-            return max(1, min(cap, visible_lines))
-
         list_window = Window(
             FormattedTextControl(get_choices_tokens, focusable=True, modal=True),
-            height=get_list_height,
+            width=get_list_width,
+            height=self._list_pane_height,
             scroll_offsets=CENTERED_SCROLL_OFFSETS,
             allow_scroll_beyond_bottom=False,
             dont_extend_height=Always(),
@@ -948,15 +1390,60 @@ class SelectOverlay[T]:
         )
         self._list_window = list_window
 
+        preview_header_window = Window(
+            FormattedTextControl(get_preview_header_tokens),
+            height=1,
+            dont_extend_height=Always(),
+            always_hide_cursor=Always(),
+            wrap_lines=False,
+        )
+        preview_divider_window = Window(height=1, char="─", style="class:lines", always_hide_cursor=Always())
+        preview_body_window = Window(
+            FormattedTextControl(get_preview_body_tokens),
+            height=self._preview_body_height,
+            dont_extend_height=Always(),
+            always_hide_cursor=Always(),
+            wrap_lines=False,
+        )
+        self._preview_body_window = preview_body_window
+
+        v_divider = VSplit(
+            [
+                Window(width=1, char=" ", always_hide_cursor=Always()),
+                Window(width=1, char="│", style="class:lines", always_hide_cursor=Always()),
+                Window(width=1, char=" ", always_hide_cursor=Always()),
+            ],
+            padding=0,
+        )
+        h_divider = Window(height=1, char="─", style="class:lines", always_hide_cursor=Always())
+        side_body = VSplit(
+            [list_window, v_divider, HSplit([preview_header_window, preview_divider_window, preview_body_window])],
+            padding=0,
+        )
+        bottom_body = HSplit(
+            [list_window, h_divider, preview_header_window, preview_body_window],
+            padding=0,
+        )
+        body_container = DynamicContainer(
+            lambda: (
+                side_body
+                if self._preview_layout_mode() == "side"
+                else bottom_body
+                if self._preview_layout_mode() == "bottom"
+                else list_window
+            )
+        )
+
         self._search_input_window, search_container = _build_search_container(
             self._search_buffer,
             self._search_placeholder,
             frame=False,
+            has_preview=lambda: self._preview_layout_mode() != "none",
         )
         root_children: list[Container] = [
             header_window,
             ConditionalContainer(search_container, filter=Condition(lambda: self._use_search_filter)),
-            list_window,
+            body_container,
         ]
 
         framed_content = build_rounded_frame(HSplit(root_children, padding=0), padding_x=1)
@@ -973,11 +1460,14 @@ class SelectOverlay[T]:
         use_search_filter: bool = True,
         highlight_pointed_item: bool = True,
         item_style_transform: ItemStyleTransform | None = None,
+        preview_renderer: PreviewRenderer[T] | None = None,
     ) -> None:
         self._pointer = pointer
         self._use_search_filter = use_search_filter
         self._highlight_pointed_item = highlight_pointed_item
         self._item_style_transform = item_style_transform
+        self._preview_renderer = preview_renderer
+        self._preview_scroll = 0
 
     def set_content(self, *, message: str, items: list[SelectItem[T]], initial_value: T | None = None) -> None:
         self._message = message
@@ -985,6 +1475,7 @@ class SelectOverlay[T]:
 
         self._search_buffer.reset(append_to_history=False)
         self._pointed_at = 0
+        self._preview_scroll = 0
         if initial_value is not None:
             try:
                 full_index = next(i for i, it in enumerate(items) if it.value == initial_value)

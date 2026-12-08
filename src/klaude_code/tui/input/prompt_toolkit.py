@@ -96,7 +96,7 @@ from klaude_code.tui.layout import L0_CONTENT_INDENT, L0_CONTENT_PAD
 from klaude_code.tui.task_browser import TaskBrowser
 from klaude_code.tui.terminal.model_selector import ModelSelectionResult, ModelSelectOverlay
 from klaude_code.tui.terminal.program_status import ProgramStatusParser, ProgramStatusReporter
-from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem, SelectOverlay
+from klaude_code.tui.terminal.selector import ItemStyleTransform, PreviewRenderer, SelectItem, SelectOverlay
 from klaude_code.tui.transcript_detail import TranscriptDetail
 from klaude_code.tui.workspace import active_work_dir
 
@@ -1184,6 +1184,7 @@ class PromptToolkitInput:
         use_search_filter: bool = True,
         highlight_pointed_item: bool = True,
         item_style_transform: ItemStyleTransform | None = None,
+        preview_renderer: PreviewRenderer[T] | None = None,
     ) -> T | None:
         picker = self._inline_picker
         if picker is None or not items or not self._can_show_overlay():
@@ -1198,6 +1199,7 @@ class PromptToolkitInput:
                 use_search_filter=use_search_filter,
                 highlight_pointed_item=highlight_pointed_item,
                 item_style_transform=item_style_transform,
+                preview_renderer=preview_renderer,
             )
             picker.set_content(message=message, items=items, initial_value=initial_value)
             if not picker.open():

@@ -15,9 +15,9 @@ from markdown_it.token import Token
 from prompt_toolkit.patch_stdout import StdoutProxy
 from rich import box
 from rich._loop import loop_first
+from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
 from rich.markdown import CodeBlock, Heading, ImageItem, ListItem, Markdown, MarkdownElement, TableElement
-from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style, StyleType
 from rich.syntax import Syntax
@@ -108,21 +108,53 @@ class ThinkingHTMLBlock(MarkdownElement):
         yield text
 
 
-def _code_block_panel(console: Console, body: RenderableType, lang: str) -> Panel:
-    """Frame a code block in a panel, with the language as its left-aligned title.
+_CODE_BLOCK_MIN_RULE_WIDTH = 16
 
-    expand=False keeps the panel as narrow as the longest line.
+
+def _render_code_block(
+    console: Console,
+    options: ConsoleOptions,
+    body: RenderableType,
+    lang: str,
+) -> RenderResult:
+    """Frame a code block with top and bottom horizontal rules and no side borders.
+
+    Omitting vertical borders and right-side padding keeps lines clean when drag-selecting
+    from terminal scrollback (for example preserving shell backslash continuations).
     """
 
-    title = Text(lang, style=console.get_style("markdown.code.fence.title", default="none")) if lang else None
-    return Panel(
-        body,
-        title=title,
-        title_align="left",
-        box=box.ROUNDED,
-        border_style=console.get_style("markdown.code.border", default="none"),
-        expand=False,
-    )
+    border_style = console.get_style("markdown.code.border", default="none")
+    title_style = console.get_style("markdown.code.fence.title", default="none")
+    max_width = max(options.max_width, 1)
+
+    body_lines = console.render_lines(body, options, pad=False)
+    body_width = max((sum(segment.cell_length for segment in line) for line in body_lines), default=0)
+
+    if lang:
+        title_width = cell_len(lang)
+        # "── " (3) + lang + " " (1) + at least one "─" (1)
+        if title_width + 5 <= max_width:
+            rule_width = min(max_width, max(body_width, title_width + 6, _CODE_BLOCK_MIN_RULE_WIDTH))
+            trailing_dashes = max(rule_width - 3 - title_width - 1, 1)
+            top_rule = Text(no_wrap=True)
+            top_rule.append("── ", style=border_style)
+            top_rule.append(lang, style=title_style)
+            top_rule.append(" " + "─" * trailing_dashes, style=border_style)
+        else:
+            top_rule = Text(lang, style=title_style, no_wrap=True)
+            top_rule.truncate(max_width, overflow="ellipsis")
+            rule_width = min(max_width, max(body_width, top_rule.cell_len))
+    else:
+        rule_width = min(max_width, max(body_width, _CODE_BLOCK_MIN_RULE_WIDTH))
+        top_rule = Text("─" * rule_width, style=border_style, no_wrap=True)
+
+    bottom_rule = Text("─" * rule_width, style=border_style, no_wrap=True)
+
+    yield top_rule
+    for line in body_lines:
+        yield from line
+        yield Segment.line()
+    yield bottom_rule
 
 
 def _mermaid_styles(console: Console) -> MermaidStyles:
@@ -182,15 +214,32 @@ class MermaidAwareCodeBlock(CodeBlock):
         return _render_mermaid_block(console, options, code)
 
 
+@lru_cache(maxsize=16)
+def _fence_background_color(theme: str) -> str | None:
+    """Suppress non-transparent Pygments theme backgrounds so Rich does not pad lines with spaces."""
+    if Syntax.get_theme(theme).get_background_style().bgcolor is not None:
+        return "default"
+    return None
+
+
 @lru_cache(maxsize=128)
 def _highlight_fence(code: str, lexer: str, theme: str) -> Text:
-    # Highlighting is independent of width. Rich still lays out each panel.
-    return Syntax(code, lexer, theme=theme, word_wrap=True).highlight(code)
+    # Highlighting is independent of width. Rich still lays out each code block.
+    return Syntax(code, lexer, theme=theme, word_wrap=True, background_color=_fence_background_color(theme)).highlight(
+        code
+    )
 
 
 class _FenceSyntax(Syntax):
     def __init__(self, code: str, lexer: str, theme: str) -> None:
-        super().__init__(code, lexer, theme=theme, word_wrap=True, padding=(0, 0))
+        super().__init__(
+            code,
+            lexer,
+            theme=theme,
+            word_wrap=True,
+            padding=(0, 0),
+            background_color=_fence_background_color(theme),
+        )
         self._fence_lexer = lexer
         self._fence_theme = theme
 
@@ -201,7 +250,7 @@ class _FenceSyntax(Syntax):
 
 
 class NoInsetCodeBlock(MermaidAwareCodeBlock):
-    """A code block with syntax highlighting, framed in a panel instead of ``` markers."""
+    """A code block with syntax highlighting, framed by horizontal rules."""
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         code = str(self.text).rstrip()
@@ -218,11 +267,11 @@ class NoInsetCodeBlock(MermaidAwareCodeBlock):
         except Exception:
             # Fallback to plain text if the pygments lexer is unavailable.
             body = Text(code)
-        yield _code_block_panel(console, body, self.lexer_name if self.lexer_name != "text" else "")
+        yield from _render_code_block(console, options, body, self.lexer_name if self.lexer_name != "text" else "")
 
 
 class ThinkingCodeBlock(MermaidAwareCodeBlock):
-    """A code block for thinking content, framed in a panel with no syntax highlighting."""
+    """A code block for thinking content, framed by horizontal rules without syntax highlighting."""
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         code = str(self.text).rstrip()
@@ -233,7 +282,7 @@ class ThinkingCodeBlock(MermaidAwareCodeBlock):
             yield art
             return
         body = Text(code, style="markdown.code.block")
-        yield _code_block_panel(console, body, self.lexer_name if self.lexer_name != "text" else "")
+        yield from _render_code_block(console, options, body, self.lexer_name if self.lexer_name != "text" else "")
 
 
 class Divider(MarkdownElement):

@@ -684,6 +684,55 @@ def test_inline_chooser_replaces_other_panel_and_resets_options_on_reopen() -> N
     asyncio.run(run())
 
 
+def test_inline_copy_picker_previews_scrolls_and_switches_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = Session.create(work_dir=tmp_path)
+    long_code = "\n".join(f"echo step_{i:02d}" for i in range(1, 31))
+    reply = "Intro explanation.\n\n```bash\n" + long_code + "\n```\n"
+    session.conversation_history = [
+        message.AssistantMessage(parts=message.text_parts_from_str(reply)),
+    ]
+    agent = SimpleNamespace(session=session, profile=None)
+    copy = Mock(return_value=True)
+    monkeypatch.setattr("klaude_code.tui.command.copy_cmd.copy_to_clipboard", copy)
+
+    async def run() -> None:
+        async with _live_input(commands=True) as (pipe, prompt, pending):
+            pipe.send_text("/copy\r")
+            payload = await asyncio.wait_for(pending, 3)
+            async with asyncio.TaskGroup() as tasks:
+                dispatch = tasks.create_task(
+                    dispatch_command(payload, agent, submission_id="test", select_inline=prompt.choose_inline_option)
+                )
+                await _wait_until(prompt._is_picker_open)
+                picker = prompt._inline_picker
+                assert picker is not None and picker._preview_body_window is not None
+                preview_control = picker._preview_body_window.content
+                assert isinstance(preview_control, FormattedTextControl)
+
+                def preview_plain() -> str:
+                    return "".join(text for _style, text, *_ in to_formatted_text(preview_control.text))
+
+                assert "echo step_01" in preview_plain()
+                pipe.send_text("\x04")  # ctrl-d scrolls preview down
+                await _wait_until(lambda: picker._preview_scroll > 0)
+                assert "echo step_01" not in preview_plain()
+
+                pipe.send_text("\x1b[B")  # down arrow moves to full reply and resets scroll
+                await _wait_until(lambda: picker._pointed_at == 1 and picker._preview_scroll == 0)
+                assert "Intro explanation." in preview_plain()
+
+                pipe.send_text("\r")
+                result = await dispatch
+                copy.assert_called_once_with(reply.strip())
+                assert result.toast == f"Copied selected assistant message ({len(reply.strip()):,} chars)"
+
+            assert not prompt._is_picker_open()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("clear_key", ["\x18", "\x03"])
 def test_clear_then_undo_restores_the_live_draft(clear_key: str) -> None:
     async def run() -> None:

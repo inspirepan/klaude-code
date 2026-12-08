@@ -73,6 +73,13 @@ def _ensure_configured() -> None:
         configure_pt_theme(None)
 
 
+def get_theme_name() -> str:
+    """Return the active prompt_toolkit theme name (``"light"`` or ``"dark"``)."""
+
+    _ensure_configured()
+    return _theme_name
+
+
 def _palette() -> Palette:
     _ensure_configured()
     return LIGHT_PALETTE if _theme_name == "light" else DARK_PALETTE

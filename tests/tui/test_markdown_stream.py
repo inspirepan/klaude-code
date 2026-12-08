@@ -668,3 +668,46 @@ def test_streaming_mixed_blocks_matches_full_document_ansi(chunk_size: int, monk
     assert isinstance(full.console.file, io.StringIO)
     assert "\x1b[" in full.console.file.getvalue()
     assert streamed.console.file.getvalue() == full.console.file.getvalue()
+
+
+@pytest.mark.parametrize("code_theme", ["ansi_light", "ansi_dark", "monokai"])
+def test_code_block_renders_without_side_borders_or_trailing_spaces(code_theme: str) -> None:
+    from klaude_code.tui.components.rich.markdown import NoInsetMarkdown
+
+    source = "```bash\ncd /private/tmp && trash \\\n  agent-platform-ui/image \\\n  agent-platform-ui/main\n```\n"
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=True, color_system="truecolor", width=60)
+    console.print(NoInsetMarkdown(source, code_theme=code_theme))
+
+    plain_lines = _ANSI_ESCAPE_RE.sub("", buf.getvalue()).splitlines()
+    assert len(plain_lines) == 5
+    assert plain_lines[0].startswith("── bash ")
+    assert plain_lines[0].endswith("─")
+    assert plain_lines[1] == "cd /private/tmp && trash \\"
+    assert plain_lines[2] == "  agent-platform-ui/image \\"
+    assert plain_lines[3] == "  agent-platform-ui/main"
+    assert set(plain_lines[4]) == {"─"}
+    assert len(plain_lines[0]) == len(plain_lines[4]) == len("  agent-platform-ui/image \\")
+    assert all(ch not in "\n".join(plain_lines) for ch in ("│", "╭", "╮", "╰", "╯"))
+
+
+def test_code_block_handles_plain_fence_thinking_and_narrow_width() -> None:
+    from klaude_code.tui.components.rich.markdown import NoInsetMarkdown, ThinkingMarkdown
+
+    plain_buf = io.StringIO()
+    Console(file=plain_buf, force_terminal=False, width=40).print(NoInsetMarkdown("```\nhello\n```\n"))
+    plain_lines = plain_buf.getvalue().splitlines()
+    assert plain_lines == ["────────────────", "hello", "────────────────"]
+
+    thinking_buf = io.StringIO()
+    Console(file=thinking_buf, force_terminal=False, width=40).print(ThinkingMarkdown("```py\nx = 1\n```\n"))
+    thinking_lines = thinking_buf.getvalue().splitlines()
+    assert thinking_lines == ["── py ──────────", "x = 1", "────────────────"]
+
+    narrow_buf = io.StringIO()
+    Console(file=narrow_buf, force_terminal=False, width=6).print(NoInsetMarkdown("```typescript\na = 1\n```\n"))
+    narrow_lines = narrow_buf.getvalue().splitlines()
+    assert narrow_lines[0] == "types…"
+    assert narrow_lines[1] == "a = 1"
+    assert set(narrow_lines[-1]) == {"─"}
+    assert all(len(line) <= 6 for line in narrow_lines)

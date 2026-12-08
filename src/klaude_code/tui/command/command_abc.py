@@ -12,7 +12,7 @@ from klaude_code.session.session import Session
 from .types import CommandName
 
 if TYPE_CHECKING:
-    from klaude_code.tui.terminal.selector import ItemStyleTransform, SelectItem
+    from klaude_code.tui.terminal.selector import ItemStyleTransform, PreviewRenderer, SelectItem
 
 
 class Agent(Protocol):
@@ -32,6 +32,7 @@ class InlineSelector(Protocol):
         use_search_filter: bool = True,
         highlight_pointed_item: bool = True,
         item_style_transform: ItemStyleTransform | None = None,
+        preview_renderer: PreviewRenderer[T] | None = None,
     ) -> T | None: ...
 
 
