@@ -62,7 +62,7 @@ def test_builtin_config_pruned_providers_and_models() -> None:
         assert removed_provider not in by_provider
 
     assert by_provider["chatgpt"] == [
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.2-sol-pro",
         "gpt-6.1-terra",

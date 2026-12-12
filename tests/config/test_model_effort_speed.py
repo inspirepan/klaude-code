@@ -53,12 +53,20 @@ def test_selector_supports_orthogonal_effort_and_speed_combinations(monkeypatch:
     # Modifier order is flexible
     assert config.get_model_config("opus:fast:max@anthropic") == opus_max_fast
 
-    # OpenAI gpt-6.2-astra: high + fast -> service_tier="priority" and 2x cost
-    astra_high_fast = config.get_model_config("gpt-6.2-astra:high:fast@openai")
+    # OpenAI Astra: high + fast uses priority processing at twice the standard price.
+    astra_high_fast = config.get_model_config("gpt-6.3-astra:high:fast@openai")
+    assert astra_high_fast.model_id == "gpt-6.3-astra"
+    assert config.get_model_config("astra:high:fast@openai") == astra_high_fast
     assert astra_high_fast.effective_effort == "high"
     assert astra_high_fast.service_tier == "priority"
     assert astra_high_fast.fast_mode is True
     assert astra_high_fast.cost == llm_param.Cost(input=16, output=80, cache_read=0.8, cache_write=20)
+
+    router_astra = config.get_model_config("gpt-6:max:fast@openrouter")
+    assert router_astra.model_id == "openai/gpt-6.3-astra"
+    assert router_astra.effective_effort == "max"
+    assert router_astra.provider_routing == llm_param.OpenRouterProviderRouting(only=["openai/fast"])
+    assert not config.iter_model_config_candidates("gpt-6.2-astra")
 
     # GPT-5.5 clamps :max down to xhigh
     gpt55_max = config.get_model_config("gpt-5.5:max@openai")
@@ -97,13 +105,13 @@ def test_parse_model_selector_modifiers(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai")
     config = get_builtin_config()
 
-    assert config.parse_model_selector_modifiers("gpt-6.2-astra:xhigh:fast@openai") == (
-        "gpt-6.2-astra@openai",
+    assert config.parse_model_selector_modifiers("gpt-6.3-astra:xhigh:fast@openai") == (
+        "gpt-6.3-astra@openai",
         "xhigh",
         "fast",
     )
-    assert config.parse_model_selector_modifiers("gpt-6.2-astra@openai") == (
-        "gpt-6.2-astra@openai",
+    assert config.parse_model_selector_modifiers("gpt-6.3-astra@openai") == (
+        "gpt-6.3-astra@openai",
         "medium",
         None,
     )

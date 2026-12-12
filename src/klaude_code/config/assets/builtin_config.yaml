@@ -161,11 +161,11 @@ provider_list:
   model_list:
 
   # Use short-context pricing and compact before 272K input tokens.
-  - &gpt62astra
-    model_name: gpt-6.2-astra
-    model_label: GPT 6.2 Astra
+  - &gpt63astra
+    model_name: gpt-6.3-astra
+    model_label: GPT 6.3 Astra
     model_alias: [ gpt-6, astra ]
-    model_id: gpt-6.2-astra
+    model_id: gpt-6.3-astra
     max_tokens: 128000
     context_limit: 400000
     verbosity: low
@@ -416,7 +416,7 @@ provider_list:
   protocol: chatgpt_oauth
   model_list:
 
-  - *gpt62astra
+  - *gpt63astra
   - *gpt62sol
   - *gpt62sol_pro
   - *gpt61terra
@@ -429,8 +429,8 @@ provider_list:
   api_key: ${OPENROUTER_API_KEY}
   model_list:
 
-  - <<: *gpt62astra
-    model_id: openai/gpt-6.2-astra
+  - <<: *gpt63astra
+    model_id: openai/gpt-6.3-astra
     speeds:
       fast:
         fast_mode: true
