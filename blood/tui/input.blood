@@ -1,0 +1,287 @@
+namespace tui
+
+priv fn tui_split_queue(text: str, editing: bool) -> Vec<str> {
+    if !text.contains("---") { return [text.clone()] }
+    let explicit = false
+    let separated = false
+    let parts: Vec<str> = []
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let marker = std.text.lower(std.text.join(line.split_whitespace(), " "))
+        let split = marker == "--- split ---" || marker == "--- split---"
+        if split { explicit = true }
+        if !split && marker != "---" && marker != "------" && marker != "--- ---" {
+            lines.push(line.clone())
+            continue
+        }
+        let piece = std.text.join(lines, "\n").trim_matches("\n")
+        if piece.trim() != "" { parts.push(piece) }
+        separated = true
+        lines = []
+    }
+    if !separated || (!editing && !explicit) { return [text.clone()] }
+    let last = std.text.join(lines, "\n").trim_matches("\n")
+    if last.trim() != "" { parts.push(last) }
+    if parts.len() == 1 { return [text.clone()] }
+    parts
+}
+
+priv fn tui_dequeue(mut ui: Tui) -> bool {
+    let parts = ui.live.steer.clone()
+    tui_append(mut parts, ui.live.follow)
+    if parts.len() == 0 { return false }
+    if ui.editor.text != "" { parts.push(ui.editor.text.clone()) }
+    tui_set_input(mut ui.editor, std.text.join(parts, "\n\n"))
+    ui.store.editing_queue = true
+    ui.live.steer.clear()
+    ui.live.follow.clear()
+    true
+}
+
+priv fn tui_complete(mut ui: Tui, now: u64) needs { KcTui, std.sys.Fs, std.sys.Process } {
+    ui.completion = TuiCompletion {}
+    if ui.surface != .Prompt || ui.editor.cursor == 0 || ui.editor.text.starts_with("!") ||
+        ui.editor.text.starts_with("！") { return }
+    let before = ui.editor.text[0..ui.editor.cursor].clone()
+    if tui_path_token(before) is .Some(at) {
+        let prefix = before[at + 1..].clone().trim_matches("\"")
+        if prefix == "" || prefix.ends_with("/") {
+            if tui_scan_paths(ui.work_dir, prefix, false) is .Some(entries) {
+                ui.completion = tui_file_completions(ui.work_dir, entries, before, at, true)
+                return
+            }
+        }
+        let hint = tui_file_hint(prefix)
+        if ui.files.root != ui.work_dir || now >= ui.files.expires || (ui.files.hint is .Some(dir) && dir != hint) {
+            ui.files = tui_file_index(ui.work_dir, now, hint)
+        }
+        ui.completion = tui_file_completions(ui.work_dir, ui.files.paths, before, at)
+    } else if before.contains("/") {
+        ui.completion = tui_slash_completions(before, json.array(ui.status, "skills"))
+    }
+}
+
+priv fn tui_submit(mut ui: Tui, follow: bool, now: u64) -> Action
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if ui.terminal.vscode && !follow && ui.editor.cursor > 0 && ui.editor.text.byte(ui.editor.cursor - 1) == 92 {
+        let cursor = ui.editor.cursor
+        tui_splice(mut ui.editor, cursor - 1, cursor, "\n")
+        ui.swallow_lf = true
+        return .None
+    }
+    if ui.editor.text.starts_with("！") { tui_splice(mut ui.editor, 0, 3, "!") }
+    if ui.editor.text.trim() == "!" { return .None }
+    if ui.editor.text.trim() == "" {
+        tui_insert(mut ui.editor, "\n")
+        return .None
+    }
+    let text = tui_drop(tui_expand_pastes(ui.store, ui.editor.text), ui.home, ui.work_dir, false)
+    let editing = ui.store.editing_queue
+    if (try tui_remember(mut ui.store, text)) is .Err(_) { tui_toast(mut ui, "Could not save input history", now) }
+    tui_set_input(mut ui.editor, "")
+    ui.store.editing_queue = false
+    if !tui_save(mut ui) { tui_toast(mut ui, "Could not clear input draft", now) }
+    ui.completion = TuiCompletion {}
+    ui.hint = DraftHint {}
+    let (name, args) = tui_command_line(text)
+    if name != "" { return tui_dispatch(mut ui, name, args, now) }
+    let images = tui_images(text, ui.home, ui.work_dir)
+    let parts: Vec<str> = if images.is_empty() { tui_split_queue(text, editing) } else { [text.clone()] }
+    for i in 0..parts.len() {
+        ui.actions.push_back(.Submit(Submission {
+            text: parts[i].clone(), follow_up: follow, images: images.clone(),
+            queued_edit: editing && parts.len() == 1, continuation: i > 0
+        }))
+    }
+    ui.actions.pop_front() ?? .None
+}
+
+priv fn tui_move_history(mut ui: Tui, key: TuiKey) -> Action {
+    let up = key is .Up | .AltUp | .Ctrl(16)
+    if up && (key is .AltUp || ui.editor.text == "") {
+        let draft = ui.editor.text.clone()
+        if tui_dequeue(mut ui) { return .Dequeue { draft } }
+    }
+    let width = ui.style.width.saturating_sub(2)
+    if key is .AltUp | .AltDown || !tui_vertical(mut ui.editor, width, up) {
+        tui_recall(mut ui.store, mut ui.editor, up)
+    }
+    .None
+}
+
+priv fn tui_prompt_key(mut ui: Tui, mut job: EditorJob, key: TuiKey, now: u64) -> Action
+    needs { KcTui, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let n = ui.completion.entries.len()
+    if n > 0 {
+        match key {
+            .Up | .Down | .Backtab => {
+                let step = if key is .Down { 1u64 } else { n - 1 }
+                ui.completion.selected = (ui.completion.selected + step) % n
+                return .None
+            }
+            .Tab | .Enter | .Follow => {
+                let submit = tui_accept_completion(mut ui.editor, ui.completion)
+                ui.completion = TuiCompletion {}
+                if key is .Enter && submit { return tui_submit(mut ui, false, now) }
+                return .None
+            }
+            .Esc => {
+                ui.completion = TuiCompletion {}
+                return .None
+            }
+            _ => ()
+        }
+    }
+    if key is .Tab | .Enter | .Follow {
+        let suggestion = tui_suggestion(ui)
+        if suggestion != "" {
+            tui_set_input(mut ui.editor, suggestion)
+            return .None
+        }
+    }
+    let interruptible = if json.has(ui.status, "can_interrupt") { json.bool(ui.status, "can_interrupt") } else { ui.busy }
+    let empty = ui.editor.text == ""
+    let armed = if now < ui.toast_until { ui.toast.clone() } else { "" }
+    if armed == "esc again to rewind" || armed == "ctrl-c again to exit" { ui.toast = "" }
+    let swallow = ui.swallow_lf
+    ui.swallow_lf = false
+    match key {
+        .Enter | .Follow => return tui_submit(mut ui, key is .Follow, now)
+        .Newline if swallow => ()
+        .Esc | .Ctrl(3) if interruptible => return .Interrupt
+        .Esc if empty && !ui.busy => {
+            if armed == "esc again to rewind" { return tui_dispatch(mut ui, "rewind", "", now) }
+            tui_toast(mut ui, "esc again to rewind", now)
+            ui.toast_until = now + 800
+        }
+        .Ctrl(3) if empty => {
+            if armed == "ctrl-c again to exit" { return tui_exit(mut ui) }
+            tui_toast(mut ui, "ctrl-c again to exit", now)
+        }
+        .Ctrl(4) if empty => return tui_exit(mut ui)
+        .Ctrl(3) | .Ctrl(24) if !empty => {
+            tui_edit(mut ui.editor, key)
+            tui_toast(mut ui, "Cleared input · ctrl-_ to undo", now)
+        }
+        .Ctrl(12) => return tui_model_command(mut ui, "")
+        .Ctrl(15) => {
+            ui.style.expanded = !ui.style.expanded
+            json.set(mut ui.status, "expanded", json.b(ui.style.expanded))
+            ui.screen.replay = true
+        }
+        .Ctrl(20) => {
+            ui.style.details = !ui.style.details
+            json.set(mut ui.status, "show_diffs", json.b(ui.style.details))
+            ui.screen.replay = true
+        }
+        .Ctrl(18) => {
+            let menu = tui_history_picker(ui.store)
+            if menu.items.len() > 0 { tui_menu(mut ui, menu) }
+            else { tui_toast(mut ui, "No input history", now) }
+        }
+        .Ctrl(7) => tui_external_editor(mut ui, mut job, now)
+        .Ctrl(26) => tui_insert(mut ui.editor, "\x1a")
+        .Ctrl(22) => {
+            let marker = tui_clipboard_image(ui.home)
+            if marker != "" { tui_insert(mut ui.editor, marker) }
+            else { tui_toast(mut ui, "No image in clipboard", now) }
+        }
+        .Text("?") if empty => ui.surface = .Shortcuts(0)
+        .Tab if ui.busy => {
+            let cursor = ui.editor.cursor
+            if ui.editor.text.starts_with("/btw ") {
+                tui_splice(mut ui.editor, 0, 5, "")
+                ui.editor.cursor = cursor.saturating_sub(5)
+            } else {
+                tui_splice(mut ui.editor, 0, 0, "/btw ")
+                ui.editor.cursor = cursor + 5
+            }
+        }
+        .Backtab => return .Command(.Model(.CycleEffort))
+        .Up | .Down | .AltUp | .AltDown | .Ctrl(16) | .Ctrl(14) => return tui_move_history(mut ui, key)
+        .Paste(data) => {
+            let shell = ui.editor.text.starts_with("!") || ui.editor.text.starts_with("！")
+            let text = tui_paste(mut ui.store, data, ui.home, ui.work_dir, shell)
+            tui_insert(mut ui.editor, text)
+        }
+        _ => tui_edit(mut ui.editor, key)
+    }
+    .None
+}
+
+priv fn tui_key(mut ui: Tui, mut job: EditorJob, key: TuiKey, now: u64) -> Action
+    needs { KcTui, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let revision = ui.editor.revision
+    let cursor = ui.editor.cursor
+    ui.screen.dirty = true
+    if !(key is .Eof | .Capabilities(_) | .Dark | .Light | .Ignore) { ui.activity += 1 }
+    if tui_view_key(mut ui, key, now) { return .None }
+    let action: Action = match key {
+        .Eof => .Exit { eof: true }
+        .Capabilities(reply) => {
+            ui.terminal.capabilities = reply.clone()
+            .None
+        }
+        .Dark | .Light => {
+            if tui_auto_theme(ui.style.theme, json.str(ui.status, "theme")) {
+                let theme: TuiTheme = if key is .Dark { .Dark } else { .Light }
+                if ui.style.theme != theme {
+                    ui.style.theme = theme
+                    ui.screen.replay = true
+                }
+            }
+            .None
+        }
+        .Ignore => .None
+        _ => match ui.surface {
+            .Prompt => tui_prompt_key(mut ui, mut job, key, now)
+            .Questions => tui_question_key(mut ui, key, now)
+            .Picker => tui_picker_key(mut ui, key, now)
+            .Task => tui_task_key(mut ui, key)
+            .Shortcuts(page) => {
+                let n = tui_max(1, ui.screen.size.rows.saturating_sub(5))
+                let last = (tui_shortcuts(ui).len() - 1) / n
+                if last == 0 || !(key is .PageUp | .PageDown) { tui_dismiss(mut ui) }
+                else if key is .PageUp { ui.surface = .Shortcuts(tui_min(page, last).saturating_sub(1)) }
+                else { ui.surface = .Shortcuts(tui_min(page + 1, last)) }
+                .None
+            }
+            .Exit(stop) => {
+                if key is .Down | .Up | .Tab | .Backtab | .Ctrl(14) | .Ctrl(16) {
+                    ui.surface = .Exit(!stop)
+                    return .None
+                }
+                tui_dismiss(mut ui)
+                if (key is .Enter && stop) || key is .Text("y") | .Text("Y") { .Exit { eof: false } } else { .None }
+            }
+        }
+    }
+    if revision != ui.editor.revision || cursor != ui.editor.cursor {
+        tui_complete(mut ui, now)
+        if ui.editor.revision != ui.store.saved { ui.store.save_at = now + 250 }
+    }
+    action
+}
+
+/// Reads only immediately available bytes, then returns at most one action.
+/// Unconsumed keys remain queued until the caller applies that action.
+pub fn poll(mut ui: Tui, mut job: EditorJob) -> Action
+    needs { KcTui, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    tui_editor_poll(mut ui, mut job)
+    if ui.actions.pop_front() is .Some(action) { return action }
+    if !ui.terminal.active { return .None }
+    tui_load(mut ui)
+    if ui.input.keys.is_empty() { tui_read(mut ui.input, 0) }
+    let now = KcTui.millis()
+    let result = Action.None
+    while ui.input.keys.pop_front() is .Some(key) {
+        result = tui_key(mut ui, mut job, key, now)
+        if !(result is .None) || !ui.terminal.active { break }
+    }
+    if ui.store.save_at > 0 && now >= ui.store.save_at && !tui_save(mut ui) {
+        tui_toast(mut ui, "Could not save input draft", now)
+    }
+    if result is .None { result = tui_task_refresh(mut ui, now) }
+    if ui.terminal.active { tui_draw(mut ui, now) }
+    result
+}

@@ -1,0 +1,28 @@
+namespace auth
+
+// Only catalog identifiers may be passed to a foreground login process.
+pub fn menu_provider(input: str, logout: bool) -> str {
+    match input.lower() {
+        "chatgpt" => "chatgpt"
+        "aws-bedrock" | "aws_bedrock" | "bedrock" => "aws-bedrock"
+        "github-copilot" | "copilot" if logout => "github-copilot"
+        _ => {
+            let key = auth_key_match(input) catch { AuthError { .. } => return "" }
+            key.names[0].clone()
+        }
+    }
+}
+
+/// Expose only provider identifiers and display text. Never pass the store to Tui.
+pub fn menu_rows(home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let store = auth_read(home) ?? json.obj([])
+    let result = json.obj([])
+    for logout in [false, true] {
+        let rows: Vec<std.json.Value> = []
+        for item in auth_choices(store, logout) {
+            rows.push(json.obj([("provider", json.s(item.provider)), ("title", json.s(item.title))]))
+        }
+        json.set(mut result, if logout { "logout_providers" } else { "login_providers" }, json.arr(rows))
+    }
+    result
+}

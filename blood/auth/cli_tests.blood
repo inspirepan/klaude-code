@@ -1,0 +1,88 @@
+namespace auth
+
+test "auth selector matches the original key catalog, aliases, and logout sources" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let empty = auth_choices(json.obj([]), false)
+        assert empty.len() == 13
+        assert empty[0].provider == "chatgpt" && empty[1].provider == "aws-bedrock"
+        assert auth_choices(json.obj([]), true).len() == 0
+        for entry in auth_api_keys() {
+            assert auth_key_match(entry.label)?.names[0] == entry.names[0]
+            for alias in entry.names { assert auth_key_match(alias.lower())?.label == entry.label }
+        }
+        for old in ["xai", "google-vertex", "MINIMAX_API_KEY", "", "copilot"] {
+            assert (try auth_key_match(old)).is_err()
+        }
+        assert auth_key_match("google-gemini")?.names[0] == "GEMINI_API_KEY"
+        assert auth_key_match("kimi")?.names[0] == "MOONSHOT_API_KEY"
+        assert auth_key_match("brave")?.names[0] == "BRAVE_API_KEY"
+        std.sys.Env.Test.set("GEMINI_API_KEY", "from-env")
+        let store = json.parse(r#"{"github-copilot":{},"env":{"OPENCODE_API_KEY":"saved"}}"#)
+        let choices = auth_choices(store, true)
+        assert choices.len() == 2
+        assert choices[0].title.contains("cleanup only")
+        assert choices[1].provider == "OPENCODE_GO_API_KEY" && choices[1].title.contains("configured")
+        let env = json.get(store, "env")
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "from-env")
+        assert auth_source(env, "OPENCODE_API_KEY") == "env"
+    }
+}
+
+test "auth CLI confirms edits, rejects blank keys and cleans both legacy fields" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture,
+        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess
+    } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let fixture = json.parse(r#"{"github-copilot":{},"copilot":{},"env":{"OPENCODE_API_KEY":"old"}}"#)
+        auth_update(home, "", fixture)?
+        let config = json.obj([])
+        std.sys.Stdio.Capture.feed_text("  dummy-key-value  \n")
+        assert cli("login", ["OPENCODE_API_KEY"], home, config) == 0
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert cli("login", ["opencode-go"], home, config) == 0
+        assert json.str(json.get(auth_read(home)?, "env"), "OPENCODE_GO_API_KEY") == "dummy-key-value"
+        std.sys.Stdio.Capture.feed_text("y\n   \n")
+        assert cli("login", ["opencode"], home, config) == 1
+        assert json.str(json.get(auth_read(home)?, "env"), "OPENCODE_GO_API_KEY") == "dummy-key-value"
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("dummy-key")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("dummy-key")
+        assert cli("logout", ["copilot"], home, config) == 0
+        assert !auth_legacy(auth_read(home)?)
+        std.sys.Stdio.Capture.feed_text("1\ny\n")
+        assert cli("logout", [], home, config) == 0
+        assert !std.sys.Fs.exists("$home/.klaude/klaude-auth.json")?
+        assert cli("login", ["unknown"], home, config) == 1
+        assert cli("logout", [], home, config) == 0
+        assert cli("login", ["openai", "extra"], home, config) == 2
+    }
+}
+
+test "auth Bedrock resolves only the configured profile, uses explicit keys first and fails closed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        let model = json.parse(r#"{"protocol":"bedrock","aws_profile":"work","aws_region":"eu-west-1"}"#)
+        assert (try prepare(home, model)).is_err()
+        std.sys.write_text("$home/.aws/credentials", "[default]\naws_access_key_id=irrelevant\n[work]\naws_access_key_id = chosen\naws_secret_access_key = opaque==\naws_session_token = session\n")?
+        let ready = prepare(home, model)?
+        assert json.str(ready, "aws_secret_key") == "opaque=="
+        assert json.str(ready, "aws_access_key") == "chosen"
+        assert json.str(ready, "aws_session_token") == "session"
+        std.sys.write_text("$home/.aws/config", "[profile work]\nrole_arn=ignored\n")?
+        assert (try prepare(home, model)).is_err()
+        json.set(mut model, "aws_access_key", json.s("explicit-key"))
+        assert (try prepare(home, model)).is_err()
+        json.set(mut model, "aws_secret_key", json.s("explicit-secret"))
+        assert json.str(prepare(home, model)?, "aws_access_key") == "explicit-key"
+        json.set(mut model, "aws_session_token", json.s("unsafe\nheader"))
+        let .Err(failed) = try prepare(home, model) else { assert false; return }
+        assert failed.message != "" && !failed.message.contains("explicit-secret")
+        json.remove(mut model, "aws_session_token")
+        json.set(mut model, "aws_region", json.s("us-east-1.example"))
+        assert (try prepare(home, model)).is_err()
+        json.remove(mut model, "aws_region")
+        assert (try prepare(home, model)).is_err()
+    }
+}

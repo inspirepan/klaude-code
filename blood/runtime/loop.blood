@@ -1,0 +1,101 @@
+namespace runtime
+
+pub fn Live.do_tool(mut live: Live, mut locks: sessions.Locks, i: u64) needs { Engine } {
+    if !live.chats[i].begin_call(live.settings.config) { return }
+    let first = live.chats[i].plan.batch.start
+    let cursor = live.chats[i].plan.cursor
+    for index in cursor..live.chats[i].plan.batch.end() {
+        let at = index - first
+        if live.chats[i].plan.batch.slots[at].after && index != cursor { continue }
+        if live.chats[i].plan.batch.slots[at].work is .Ready(_) { continue }
+        let work = std.mem.replace(mut live.chats[i].plan.batch.slots[at].work, .Released)
+        let next = live.advance_tool(mut locks, i, index, move work)
+        live.chats[i].plan.batch.slots[at].work = move next
+    }
+    live.chats[i].commit_tools()
+}
+
+priv fn Chat.poll_services(mut c: Chat) needs { Engine } {
+    c.reap()
+    c.poll_shells()
+    mcp.poll(mut c.acp.mcp)
+    if !c.acp.mcp_reported && mcp.ready(c.acp.mcp) {
+        for issue in mcp.errors(c.acp.mcp) { c.notify(issue, true) }
+        c.acp.mcp_reported = true
+    }
+}
+
+priv fn Chat.flush(mut c: Chat) needs { Engine } {
+    c.save()
+    if c.session.fault != "" && !c.closing {
+        if c.busy() { c.interrupt("save_error") }
+        c.notify(c.session.fault, true)
+        if c.surface == .Headless { kc.err("${c.session.fault}\n") }
+        c.shutdown()
+    }
+    c.drain_wire()
+}
+
+pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
+    net.KcIO.poll()
+    live.check_config(false)
+    live.inbox(mut locks)
+    live.manage_clients(mut locks)
+    live.stop_jobs()
+    for i in 0..live.chats.len() {
+        live.chats[i].poll_services()
+        if live.chats[i].turn.phase is .Idle | .Queued { live.apply_preferences(i) }
+        if live.chats[i].session.fault == "" {
+            if live.chats[i].run.purpose != .Compact { live.chats[i].poll_summary(live.settings.config) }
+            match live.chats[i].turn.phase {
+                .Idle => live.chats[i].schedule()
+                .Queued => live.chats[i].start_turn()
+                .Preparing => {
+                    if !live.chats[i].poll_local() && mcp.ready(live.chats[i].acp.mcp) {
+                        if live.chats[i].link.auth.is_none() { live.check_config(true) }
+                        live.chats[i].connect(live.settings.config)
+                    }
+                }
+                .Streaming if live.chats[i].run.purpose == .Compact => live.chats[i].poll_summary(live.settings.config)
+                .Streaming => {
+                    if live.chats[i].read_model() is .Some(reply) { live.chats[i].complete(live.settings.config, reply) }
+                }
+                .Backoff { until_ns } => {
+                    if std.sys.Clock.now() >= until_ns { let _ = live.chats[i].turn.accept(.NextStep) }
+                }
+                .Tools => live.do_tool(mut locks, i)
+                .Waiting(why) => {
+                    if why == .Question || why == .Permission { live.chats[i].resolve_question() }
+                    else if live.chats[i].turn.accept(.Wake(why)) { live.do_tool(mut locks, i) }
+                }
+                .Closed => ()
+            }
+        }
+        if live.chats[i].surface == .Terminal { live.chats[i].poll_side(live.settings.config) }
+        live.chats[i].poll_memory(live.settings.config)
+        live.chats[i].poll_cache_warm(live.settings.config)
+        live.chats[i].poll_hints(live.settings.config)
+        live.chats[i].flush()
+    }
+    live.collect(mut locks)
+    live.poll_sleep_guard()
+    live.publish()
+}
+
+pub fn Live.settled(live: Live) -> bool {
+    if !live.requests.is_empty() || peer.responding(live.peer) { return false }
+    for c in live.chats {
+        let work = c.work()
+        if c.busy() || work.agents > 0 || work.shells > 0 || !c.jobs.retired.is_empty() { return false }
+        if work.automatic() { return false }
+    }
+    true
+}
+
+// Stdin and peer sockets wake the host immediately. Only timers need an idle tick.
+pub fn Live.wait_for_input(live: Live, active_ms: u64, stdin: bool = true) needs { std.sys.Clock, peer.KcHost, net.KcIO } {
+    let active = !stdin || net.KcIO.pending() || !live.requests.is_empty() || live.chats.any { c =>
+        c.busy() || !c.jobs.retired.is_empty() || !mcp.ready(c.acp.mcp) || c.jobs.shells.any({ shell => shell.active() })
+    }
+    peer.wait(live.peer, if active { active_ms } else { 50 }, stdin)
+}

@@ -1,0 +1,56 @@
+namespace mcp
+
+test "MCP tools and results pass the actual session codec and offline LLM request builders" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "interop")], tmp.path())
+        mcp_test_ready(mut m)
+        let tools = tools(m)
+        assert tools.len() == 1
+        let args = mcp_test_args("interop-result")
+        let reply = mcp_test_call(mut m, MCP_TEST_TOOL, args)
+        json.set(mut reply, "call_id", json.s("call_1"))
+        assert sessions.valid_entry("ToolResultMessage", reply)
+        let row = json.obj([("type", json.s("ToolResultMessage")), ("data", reply.clone())])
+        let restored = sessions.decode_lines(row.encode()).get(0) ?? .Null
+        assert json.get(restored, "data") == reply
+        let call = json.obj([
+            ("type", json.s("tool_call")), ("tool_name", json.s(MCP_TEST_TOOL)),
+            ("call_id", json.s("call_1")), ("arguments_json", json.s(args.encode())),
+        ])
+        let messages: Vec<std.json.Value> = [
+            json.parse(r#"{"role":"user","parts":[{"type":"text","text":"run"}]}"#),
+            json.obj([("role", json.s("assistant")), ("parts", json.arr([move call]))]),
+            move reply,
+        ]
+        for protocol in ["openai", "openrouter", "responses", "chatgpt_oauth", "anthropic", "bedrock", "google"] {
+            let model = json.obj([
+                ("protocol", json.s(protocol)), ("model_id", json.s("fixture")), ("aws_region", json.s("us-west-2")),
+            ])
+            let request = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+                llm.request(model, "", messages, tools)
+            }
+            assert !json.has(request, "error")
+            let body = json.get(request, "body")
+            assert body.encode().contains("read.file") && !body.encode().contains(MCP_TEST_SECRET)
+            let declarations = json.array(body, "tools")
+            assert declarations.len() == 1
+            let first = declarations[0]
+            let spec = match protocol {
+                "openai" | "openrouter" => json.get(first, "function"),
+                "google" => json.array(first, "functionDeclarations")[0].clone(),
+                _ => first.clone(),
+            }
+            let field = match protocol {
+                "anthropic" | "bedrock" => "input_schema",
+                "google" => "parameters_json_schema",
+                _ => "parameters",
+            }
+            assert json.str(spec, "name") == MCP_TEST_TOOL && json.str(spec, "description") == "测试 interop"
+            assert json.get(json.get(spec, field), "required") == json.arr([json.s("query")])
+        }
+    }
+}

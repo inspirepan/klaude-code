@@ -1,0 +1,79 @@
+namespace worker
+
+priv fn spawn_file(path: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, value.encode())?
+}
+
+priv fn spawn_cleanup(input: str, ready: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(input) ?? ()
+    std.sys.Fs.remove(ready) ?? ()
+}
+
+priv fn spawn_wait(input: str, id: str, cwd: str, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, peer.KcHost } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let prefix = input.strip_suffix(".json") ?? input.clone()
+    let ready = "$prefix.ready"
+    let log = "$prefix.log"
+    spawn_file(input, payload)?
+    let pid = peer.spawn(exe, .{ input: input.clone(), log: log.clone(), cwd: cwd.clone() })
+    if pid < 0 {
+        spawn_cleanup(input, ready)
+        return rpc.failure("Agent process could not start; see $log")
+    }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 30_000_000_000 {
+        let exited = peer.spawn_exited(pid)
+        if std.sys.Fs.exists(ready)? {
+            let result = json.parse(std.sys.Fs.read_text(ready) ?? "")
+            spawn_cleanup(input, ready)
+            if json.has(result, "error") || json.str(result, "session_id") == id { return result }
+            return rpc.failure("Invalid startup response from agent; see $log")
+        }
+        if exited {
+            spawn_cleanup(input, ready)
+            return rpc.failure("Agent process exited during startup; see $log")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    rpc.failure("Agent startup timed out for $id; see $log")
+}
+
+pub fn spawn(home: str, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, peer.KcHost } {
+    let path = json.str(payload, "work_dir")
+    let cwd = std.sys.Fs.resolve(path) ?? path.clone()
+    if !kc.directory(cwd) { return rpc.failure("work_dir does not exist: $cwd") }
+    let agent = json.get(payload, "agent").as_str() ?? "main"
+    if prompts.profile(agent).is_null() { return rpc.failure("Unknown agent type: $agent") }
+    let config = cfg.load(home)
+    if json.has(config, "error") { return config }
+    let model = json.str(payload, "model")
+    if model != "" && cfg.candidates(config, model, agent).is_empty() {
+        return rpc.failure("Model is unavailable: $model")
+    }
+    let name = json.str(payload, "name")
+    if name != "" {
+        for meta in sessions.list(home) {
+            if !json.bool(meta, "archived") && json.str(meta, "name") == name {
+                return rpc.failure("Name is already used: $name")
+            }
+        }
+    }
+    prompts.sync(home)
+    let id = kc.id()
+    if id == "" { return rpc.failure("Could not create session ID") }
+    let dir = "$home/.klaude/run/spawn"
+    let job = payload.clone()
+    json.set(mut job, "work_dir", json.s(cwd))
+    json.set(mut job, "session_id", json.s(id))
+    try {
+        std.sys.Fs.make_dir_all("$home/.klaude/run")?
+        std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { kind: .Exists, .. } => if !kc.directory(dir) { fail std.sys.io(.NotDir, dir) }, _ => ? }
+        spawn_wait("$dir/$id.json", id, cwd, job)?
+    } catch {
+        std.sys.IoError { kind, path: file } => rpc.failure("Cannot start agent: $file: ${kind.message()}")
+    }
+}

@@ -1,0 +1,177 @@
+namespace files
+
+priv struct FileScalars {
+    chars: Vec<std.text.Char> = []
+    offsets: Vec<u64> = []
+}
+
+priv fn file_scalars(s: str) -> FileScalars {
+    let out = FileScalars {}
+    for pair in s.char_indices() {
+        out.offsets.push(pair.0)
+        out.chars.push(pair.1)
+    }
+    out.offsets.push(s.len)
+    out
+}
+
+priv fn file_edge_score(chars: [std.text.Char], at: u64, start: u64, end: u64) -> u64 {
+    if at == start || at == end { return 6 }
+    let a = chars[at - 1]
+    let b = chars[at]
+    if std.text.is_whitespace(b) && !std.text.is_alphanumeric(a) && !std.text.is_whitespace(a) { return 3 }
+    if std.text.is_whitespace(a) || std.text.is_whitespace(b) { return 2 }
+    if !std.text.is_alphanumeric(a) || !std.text.is_alphanumeric(b) { return 1 }
+    0
+}
+
+// Shift an insertion or deletion between two equal blocks to a word boundary.
+priv fn file_align_gap(chars: [std.text.Char], low: u64, start: u64, end: u64, high: u64) -> u64 {
+    let width = end - start
+    let pos = start
+    while pos > low && pos + width > start && chars[pos - 1] == chars[pos + width - 1] { pos -= 1 }
+    let best = pos
+    let score: u64 = 0
+    loop {
+        let value = file_edge_score(chars, pos, low, high) + file_edge_score(chars, pos + width, low, high)
+        if value >= score { best = pos; score = value }
+        if pos + width >= high || chars[pos] != chars[pos + width] { break }
+        pos += 1
+    }
+    best - low
+}
+
+priv fn file_overlap_len(a: [std.text.Char], b: [std.text.Char]) -> u64 {
+    let n = std.num.min(a.len, b.len)
+    while n > 0 && n * 2 >= std.num.min(a.len, b.len) {
+        let k: u64 = 0
+        while k < n && a[a.len - n + k] == b[k] { k += 1 }
+        if k == n { return n }
+        n -= 1
+    }
+    0
+}
+
+priv fn file_gap_size(left: FileWindow, right: FileWindow) -> u64 {
+    std.num.max(right.a - left.stop_a, right.b - left.stop_b)
+}
+
+priv fn file_common_run(chars: [std.text.Char], x: u64, y: u64, n: u64) -> bool {
+    for k in 0..n { if chars[x + k] != chars[y + k] { return false } }
+    true
+}
+
+priv fn file_extend(a: [std.text.Char], b: [std.text.Char], mut x: FileWindow, mut y: FileWindow) {
+    while x.stop_a < y.a && x.stop_b < y.b && a[x.stop_a] == b[x.stop_b] {
+        x.stop_a += 1; x.stop_b += 1
+    }
+    while x.stop_a < y.a && x.stop_b < y.b && a[y.a - 1] == b[y.b - 1] {
+        y.a -= 1; y.b -= 1
+    }
+}
+
+// Repeated substrings can move entirely across a single edit and join their neighbor.
+priv fn file_compact(a: [std.text.Char], b: [std.text.Char], from: u64, mut matches: Vec<FileWindow>) {
+    let pos = from + 1
+    while pos < matches.len() {
+        let x = matches[pos - 1]
+        let y = matches[pos]
+        file_extend(a, b, mut x, mut y)
+        matches[pos - 1] = x
+        matches[pos] = y
+        let del = x.stop_b == y.b
+        if !del && x.stop_a != y.a { pos += 1; continue }
+        let text = if del { a } else { b }
+        let start = if del { x.stop_a } else { x.stop_b }
+        let end = if del { y.a } else { y.b }
+        let left = x.stop_a - x.a
+        let right = y.stop_a - y.a
+        if end - start >= left && file_common_run(text, start - left, end - left, left) {
+            y.a -= left
+            y.b -= left
+            matches[pos - 1] = y
+        } else if start == end || (end - start >= right && file_common_run(text, start, end, right)) {
+            x.stop_a += right
+            x.stop_b += right
+            matches[pos - 1] = x
+        } else { pos += 1; continue }
+        let _ = matches.remove(pos) ?? break
+        if pos > from + 1 { pos -= 1 }
+    }
+}
+
+// Merge incidental matches, then recover word boundaries and sizeable overlaps.
+priv fn file_semantic(old: FileScalars, new: FileScalars) -> Vec<FileWindow> {
+    let a = old.chars.view_of()
+    let b = new.chars.view_of()
+    let blocks: Vec<FileWindow> = [FileWindow { a: 0, b: 0, stop_a: 0, stop_b: 0 }]
+    let matches: Vec<FileWindow> = []
+    file_char_matches(a, b, FileWindow { a: 0, b: 0, stop_a: a.len, stop_b: b.len }, mut matches)
+    matches.push(FileWindow { a: a.len, b: b.len, stop_a: a.len, stop_b: b.len })
+    for hit in matches {
+        while blocks.len() >= 2 {
+            let k = blocks.len() - 1
+            let mid = blocks[k]
+            let n = mid.stop_a - mid.a
+            if n > file_gap_size(blocks[k - 1], mid) || n > file_gap_size(mid, hit) { break }
+            let _ = blocks.pop() ?? break
+        }
+        blocks.push(hit)
+    }
+    for i in 1..blocks.len() {
+        let x = blocks[i - 1]
+        let y = blocks[i]
+        file_extend(a, b, mut x, mut y)
+        if x.a != x.stop_a && y.a != y.stop_a && (x.stop_a == y.a || x.stop_b == y.b) {
+            let n = if x.stop_a != y.a { file_align_gap(a, x.a, x.stop_a, y.a, y.stop_a) }
+                    else { file_align_gap(b, x.b, x.stop_b, y.b, y.stop_b) }
+            y.a = x.a + n + (y.a - x.stop_a)
+            y.b = x.b + n + (y.b - x.stop_b)
+            x.stop_a = x.a + n
+            x.stop_b = x.b + n
+        }
+        blocks[i - 1] = x
+        blocks[i] = y
+    }
+    let out: Vec<FileWindow> = []
+    for i in 0..blocks.len() {
+        let y = blocks[i]
+        if i > 0 {
+            let x = blocks[i - 1]
+            let left = a[x.stop_a..y.a]
+            let right = b[x.stop_b..y.b]
+            let fwd = file_overlap_len(left, right)
+            let rev = file_overlap_len(right, left)
+            if fwd > 0 && fwd >= rev {
+                out.push(FileWindow { a: y.a - fwd, b: x.stop_b, stop_a: y.a, stop_b: x.stop_b + fwd })
+            } else if rev > 0 {
+                out.push(FileWindow { a: x.stop_a, b: y.b - rev, stop_a: x.stop_a + rev, stop_b: y.b })
+            }
+        }
+        // A vanished equality still separates the adjacent edits.
+        out.push(y)
+    }
+    out
+}
+
+priv fn file_pair(old: str, new: str) -> FileSpans {
+    if old == new || old.char_count() > 2000 || new.char_count() > 2000 {
+        return FileSpans { remove: [file_span("equal", old)], add: [file_span("equal", new)] }
+    }
+    let a = file_scalars(old)
+    let b = file_scalars(new)
+    let out = FileSpans {}
+    let i: u64 = 0
+    let j: u64 = 0
+    for hit in file_semantic(a, b) {
+        if i < hit.a { out.remove.push(file_span("delete", old[a.offsets[i]..a.offsets[hit.a]].clone())) }
+        if j < hit.b { out.add.push(file_span("insert", new[b.offsets[j]..b.offsets[hit.b]].clone())) }
+        i = hit.stop_a
+        j = hit.stop_b
+        if hit.a == i { continue }
+        let equal = file_span("equal", old[a.offsets[hit.a]..a.offsets[i]].clone())
+        out.remove.push(equal.clone())
+        out.add.push(equal)
+    }
+    out
+}

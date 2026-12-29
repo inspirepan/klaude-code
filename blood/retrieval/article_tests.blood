@@ -1,0 +1,53 @@
+namespace retrieval
+
+test "retrieval removes scripts, styles and comments while retaining small document text" {
+    let raw = "<!-- comment --><head><STYLE>body{color:red}</style></head><script src='a'>\nalert('bad')\n</SCRIPT><p>tiny</p>"
+    let stripped = retrieval_strip_noise(raw)
+    assert stripped == "<!-- comment --><head></head><p>tiny</p>"
+    assert retrieval_html(raw) == "tiny"
+    assert retrieval_html("<html><body><h1>Title</h1><p>Paragraph text.</p></body></html>") == "Title\nParagraph text."
+    assert retrieval_html("<p>A &amp; B &lt; C &gt; D &quot;E&quot; &#39;F&#39;</p>") == "A & B < C > D \"E\" 'F'"
+    assert retrieval_html("<div>2 < 3 &amp; 7 > 4.</div>") == "2 < 3 & 7 > 4."
+    assert retrieval_fallback_html("<p>First</p><p></p><p></p><p>Second<br />New line</p>") == "First\n\nSecond\nNew line"
+    assert retrieval_fallback_html("<p>First</p><!-- <a> -->\n\n\n<p>Second&nbsp;&amp; third</p>") == "First\n\nSecond & third"
+}
+
+test "retrieval preserves meaningful Markdown inside a noisy article page" {
+    let body = "This article describes the system under test. It includes punctuation, a second clause, and a useful reference. ".repeat(3)
+    let raw = "<html><head><title>unrelated title</title></head><body><nav>menu</nav><div>other panel</div><article><h1>Heading</h1><p>$body</p><p>read <a title='a > b' href='https://a.test/?a=1&amp;b=2'>more</a></p><aside>promotion</aside></article><footer>footer</footer></body></html>"
+    let result = retrieval_html(raw)
+    assert result == "# Heading\n\n${body.trim()}\n\nread [more](https://a.test/?a=1&b=2)"
+    let rich = retrieval_html("<div id='js_content'><h2>中文 &amp; English</h2><p>$body</p><img data-src='/img.jpg' alt='picture'><p>with <b>bold</b> and <em>italics</em>.</p><ol><li>First</li><li>Second</li></ol><pre><code>line 1\nline 2</code></pre></div><div class='sidebar'>extra</div>")
+    assert rich.starts_with("## 中文 & English") && !rich.contains("extra")
+    assert rich.contains("![picture](/img.jpg)") && rich.contains("with **bold** and *italics*.")
+    assert rich.contains("- First\n- Second")
+    assert rich.contains("```\nline 1\nline 2\n```")
+}
+
+test "retrieval bypasses expensive extraction only above the stripped character limit" {
+    let body = "<h1>Keep this</h1><p>${"Important content here. ".repeat(100)}</p>"
+    let noise = "<!-- padding -->".repeat(187501)
+    let result = retrieval_html("$body$noise")
+    assert result.starts_with("Keep this\n\nImportant content here.") && !result.contains("padding")
+    let small = retrieval_html("<script>${"x".repeat(3000001)}</script><article>$body</article>")
+    assert small.starts_with("# Keep this")
+}
+
+test "retrieval suppresses linked navigation but keeps paragraph lists, headings and code whitespace" {
+    let prose = "The important material in this document contains several paragraphs and examples of formatted blocks. ".repeat(3)
+    let html_text = "<h1><img src='logo.jpg' alt=''> Title</h1><p>$prose</p><ul><li><a href='#one'>Section one</a><li><a href='#two'>Section two</a></ul><ul><li> <p>First topic</p><li><p>Second <a href='/docs'>topic</a></p></ul><pre>fn test() {\n    let x = 42\n\n    x\n}\n</pre>"
+    let output = retrieval_html(html_text)
+    assert output.starts_with("# Title\n\nThe important material")
+    assert !output.contains("logo.jpg") && !output.contains("Section one")
+    assert output.contains("- First topic") && output.contains("- Second [topic](/docs)")
+    assert output.ends_with("```\nfn test() {\n    let x = 42\n\n    x\n}\n```")
+}
+
+test "retrieval keeps an index when filtering links would remove the page" {
+    let entries = "<ul><li><a href='/one'>First guide</a></li><li><a href='/two'>Second guide</a></li></ul>"
+    let page = "<nav>Menu</nav><main><h2>Guides</h2>$entries</main><footer>Footer</footer>"
+    let output = retrieval_html(page)
+    assert output.contains("[First guide](/one)") && output.contains("[Second guide](/two)")
+    assert !output.contains("Menu") && !output.contains("Footer")
+    assert retrieval_html(entries).contains("[Second guide](/two)")
+}

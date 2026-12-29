@@ -1,0 +1,49 @@
+namespace auth
+
+test "auth merges sections, keeps the host UUID on logout, and removes an empty store" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let host = auth_device_id(home)?
+        assert std.Uuid.parse(host)?.version() == 4
+        assert auth_device_id(home)? == host
+        auth_update(home, "env", json.obj([("OPENAI_API_KEY", json.s("dummy"))]))?
+        auth_update(home, "", json.obj([("chatgpt", json.obj([("access_token", json.s("dummy"))]))]))?
+        auth_update(home, "", json.obj([("chatgpt", .Null)]))?
+        let data = auth_read(home)?
+        assert !json.has(data, "chatgpt")
+        assert json.str(data, "chatgpt_device_id") == host
+        assert json.str(json.get(data, "env"), "OPENAI_API_KEY") == "dummy"
+        auth_update(home, "env", json.obj([("OPENAI_API_KEY", .Null)]))?
+        assert !json.has(auth_read(home)?, "env")
+        auth_update(home, "", json.obj([("chatgpt_device_id", .Null)]))?
+        assert !std.sys.Fs.exists("$home/.klaude/klaude-auth.json")?
+    }
+}
+
+test "auth rejects a damaged store without overwriting unrelated credentials" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/fixture/.klaude")?
+        let path = "/fixture/.klaude/klaude-auth.json"
+        for raw in ["{", "[]", "null", r#"{"env":"bad"}"#] {
+            std.sys.write_text(path, raw)?
+            assert (try auth_update("/fixture", "env", json.obj([("K", json.s("dummy"))]))).is_err()
+            assert std.sys.Fs.read_text(path)? == raw
+        }
+        assert (try auth_read("")).is_err()
+    }
+}
+
+test "auth lock timeout fails without touching a concurrent writer's data" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let lock = auth_lock(home)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Clock.Test.set_step(std.time.seconds(60))
+        let result = try auth_update(home, "env", json.obj([("OPENAI_API_KEY", json.s("dummy"))]))
+        assert result.is_err()
+        if result is .Err(err) { assert err.timeout }
+        assert !std.sys.Fs.exists("$home/.klaude/klaude-auth.json")?
+    }
+}

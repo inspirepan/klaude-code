@@ -1,0 +1,363 @@
+namespace llm
+
+priv fn llm_test_stream(protocol: str, lines: Vec<str>) -> std.json.Value {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let stream = new_stream(llm_test_model(protocol, "requested"))
+        for line in lines { let _events = feed(mut stream, line) }
+        finish(mut stream)
+    }
+}
+
+test "LLM Chat keeps interleaved text, thinking and indexed parallel tool arguments in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let model = llm_test_model("openai", "deepseek-v4")
+        let stream = new_stream(model)
+        let deltas: Vec<Delta> = []
+        std.sys.Clock.Test.advance(std.time.millis(200))
+        for line in [
+            ": keepalive",
+            r#"data: {"id":"cmpl","model":"actual","choices":[{"delta":{"content":" "}}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning_content":"one"}}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning":"two","content":"A"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"{\"path\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"Read","arguments":"{}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"B","tool_calls":[{"index":0,"function":{"name":"tool_Edit_Ab1","arguments":"\"a\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"Edit"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":24,"completion_tokens":10,"total_tokens":34,"prompt_tokens_details":{"cached_tokens":12},"completion_tokens_details":{"reasoning_tokens":3}}}"#,
+            "data: [DONE]",
+        ] {
+            deltas.append_move(feed(mut stream, line))
+        }
+        let starts: Vec<str> = []
+        for delta in deltas {
+            if delta.change is .Tool { name, .. } { starts.push(name.clone()) }
+        }
+        assert std.text.join(starts, ",") == "Read,Edit"
+        let partial = partial(stream)
+        assert json.str(partial, "stop_reason") == "aborted"
+        assert json.array(partial, "parts").len() == 2 && llm_texts(json.array(partial, "parts"), "") == "AB"
+        let result = finish(mut stream)
+        assert json.str(result, "response_id") == "cmpl" && json.str(result, "stop_reason") == "tool_use"
+        let parts = json.array(result, "parts")
+        assert parts.len() == 5
+        assert json.str(parts[0], "text") == "onetwo" && json.str(parts[0], "reasoning_field") == "reasoning_content"
+        assert json.str(parts[2], "arguments_json") == r#"{"path":"a"}"#
+        assert json.str(parts[3], "call_id") == "b" && json.str(parts[4], "text") == "B"
+        let usage = json.get(result, "usage")
+        assert json.str(usage, "model_name") == "actual" && json.u64(usage, "cached_tokens") == 12
+        assert json.u64(usage, "reasoning_tokens") == 3 && json.u64(usage, "output_tokens") == 10
+        assert json.f64(usage, "first_token_latency_ms") >= 200.0 && json.f64(usage, "throughput_tps") > 0.0
+        assert feed(mut stream, "bad").len() == 0
+        assert finish(mut stream) == result
+    }
+}
+
+test "LLM OpenRouter suppresses duplicate plain reasoning and normalizes provider metadata" {
+    let result = llm_test_stream("openrouter", [
+        r#"{"provider":"route","choices":[{"delta":{"reasoning":"skip","reasoning_details":[{"type":"reasoning.text","text":"chain","format":"v1","signature":"signed"}]}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning":"skip too","content":"reply"},"finish_reason":"stop","usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}]}"#,
+    ])
+    let parts = json.array(result, "parts")
+    assert parts.len() == 3
+    assert json.str(parts[0], "text") == "chain" && json.str(parts[0], "format") == "v1"
+    assert json.str(parts[1], "signature") == "signed"
+    assert json.str(parts[2], "text") == "reply"
+    assert json.str(json.get(result, "usage"), "provider") == "openrouter/route"
+    assert json.u64(json.get(result, "usage"), "context_size") == 12
+}
+
+test "LLM Responses reconciles late phases, summaries and duplicate completion items" {
+    let result = llm_test_stream("responses", [
+        r#"data: {"type":"response.created","response":{"id":"r"}}"#,
+        r#"data: {"type":"response.reasoning_summary_part.added","output_index":0,"summary_index":0}"#,
+        r#"data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"first"}"#,
+        r#"data: {"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":0,"text":"first"}"#,
+        r#"data: {"type":"response.reasoning_summary_part.added","output_index":0,"summary_index":1}"#,
+        r#"data: {"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":1,"text":"second"}"#,
+        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"enc"}}"#,
+        r#"data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"A"}"#,
+        r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"A"}]}}"#,
+        r#"data: {"type":"response.output_item.added","output_index":2,"item":{"type":"custom_tool_call","call_id":"p","id":"ct","name":"apply_patch","input":""}}"#,
+        r#"data: {"type":"response.custom_tool_call_input.delta","output_index":2,"delta":"raw"}"#,
+        r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"custom_tool_call","call_id":"p","name":"apply_patch","input":"raw"}}"#,
+        r#"data: {"type":"response.completed","response":{"id":"r","status":"completed","end_turn":true,"output":[{"type":"reasoning","encrypted_content":"enc"},{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"A"}]},{"type":"custom_tool_call","call_id":"p","name":"apply_patch","input":"raw"},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"B"}]}],"usage":{"input_tokens":24,"output_tokens":12,"input_tokens_details":{"cached_tokens":20},"output_tokens_details":{"reasoning_tokens":3},"total_tokens":36}}}"#,
+    ])
+    let parts = json.array(result, "parts")
+    assert parts.len() == 6
+    assert json.str(parts[0], "text") == "first" && json.str(parts[1], "text") == "second"
+    assert json.str(parts[2], "signature") == "enc" && json.str(parts[2], "format") == "openai-responses"
+    assert json.str(parts[3], "phase") == "commentary" && json.str(parts[3], "text") == "A"
+    assert json.str(parts[4], "custom_input") == "raw" && json.str(parts[4], "id") == "ct"
+    assert json.str(json.parse(json.str(parts[4], "arguments_json")), "patch") == "raw"
+    assert json.str(parts[5], "text") == "B" && json.str(result, "phase") == "final_answer"
+    assert json.bool(result, "end_turn") && json.str(result, "response_id") == "r"
+    assert json.u64(json.get(result, "usage"), "cached_tokens") == 20
+}
+
+test "LLM Responses explicit empty tool input replaces deltas while omitted input preserves them" {
+    let result = llm_test_stream("responses", [
+        r#"{"type":"response.output_item.added","item":{"type":"custom_tool_call","call_id":"p","name":"apply_patch"}}"#,
+        r#"{"type":"response.custom_tool_call_input.delta","delta":"stale"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"custom_tool_call","call_id":"p","name":"apply_patch","input":""}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"l","name":"ListPeers"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"l","name":"ListPeers"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ])
+    let parts = json.array(result, "parts")
+    assert parts.len() == 2 && json.get(parts[0], "custom_input") == json.s("")
+    assert json.get(json.parse(json.str(parts[0], "arguments_json")), "patch") == json.s("")
+    assert json.str(parts[1], "arguments_json") == "{}"
+}
+
+test "LLM failure reasoning reflects delivered deltas, EOF parts or transport exception state" {
+    let signature = r#"{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"secret"}}"#
+    let failed = r#"{"type":"response.failed","response":{"error":{"message":"invalid"},"usage":{"output_tokens":4,"output_tokens_details":{"reasoning_tokens":3}}}}"#
+    for case in [
+        (signature.clone(), false, false),
+        (r#"{"type":"response.reasoning_summary_text.delta","delta":" "}"#, false, true),
+        (r#"{"type":"response.reasoning_summary_text.done","text":"done"}"#, false, true),
+        (r#"{"type":"response.reasoning_summary_text.delta","delta":"visible"}"#, true, true),
+    ] {
+        let error = llm_test_stream("responses", [case.0.clone(), failed.clone()])
+        let eof = llm_test_stream("responses", [case.0.clone()])
+        assert json.has(error, "error") && json.bool(error, "had_reasoning") == case.1
+        assert json.str(eof, "error_kind") == "premature_eof" && json.bool(eof, "had_reasoning") == case.2
+    }
+    let part = r#"{"candidates":[{"content":{"parts":[{"text":"answer","thoughtSignature":"Q1RseQ=="}]}}]}"#
+    for ending in ["", r#"{"candidates":[{"finishReason":"SAFETY"}]}"#] {
+        let error = llm_test_stream("google", [part.clone(), ending.clone()])
+        assert json.has(error, "error") && !json.bool(error, "had_reasoning")
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = new_stream(llm_test_model("responses", "requested"))
+        let _ = feed(mut s, signature)
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000))
+        let error = finish(mut s)
+        assert json.str(error, "error_kind") == "timeout" && json.bool(error, "had_reasoning")
+    }
+}
+
+test "LLM Responses cancellation retains only committed non-interrupted outputs" {
+    let aborted = llm_test_stream("chatgpt_oauth", [
+        r#"{"type":"response.output_text.delta","output_index":1,"delta":"temporary"}"#,
+        r#"{"type":"response.output_item.interrupted","output_index":1}"#,
+        r#"{"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"a","name":"Read"}}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"retained"}]},{"type":"message","content":[{"type":"output_text","text":"removed"}]},{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"uncommitted"}]}]}}"#,
+    ])
+    assert json.str(aborted, "stop_reason") == "aborted"
+    assert json.array(aborted, "parts") == [llm_text("retained")]
+    let length = llm_test_stream("responses", [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"a","name":"Read"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}"#,
+    ])
+    assert json.str(length, "stop_reason") == "length"
+    assert json.str(json.array(length, "parts")[0], "arguments_json") == "{"
+}
+
+test "LLM Anthropic keeps late signatures adjacent and normalizes cached tokens without double counting" {
+    let result = llm_test_stream("anthropic", [
+        "event: message_start",
+        r#"data: {"message":{"id":"a","usage":{"input_tokens":7,"cache_read_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":2,"ephemeral_5m_input_tokens":3}}}}"#,
+        "",
+        r#"{"type":"gateway_cost","total":0.4}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"chain"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"result"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"Edit","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":8,"cache_read_input_tokens":0,"output_tokens":4}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+    assert json.str(result, "response_id") == "a" && json.str(result, "stop_reason") == "tool_use"
+    let parts = json.array(result, "parts")
+    assert parts.len() == 4
+    assert json.str(parts[0], "text") == "chain" && json.str(parts[1], "signature") == "sig"
+    assert json.str(parts[2], "text") == "result" && json.str(parts[3], "arguments_json") == "{}"
+    let usage = json.get(result, "usage")
+    assert json.u64(usage, "input_tokens") == 23 && json.u64(usage, "cached_tokens") == 10
+    assert json.u64(usage, "cache_write_tokens") == 5 && json.u64(usage, "cache_write_1h_tokens") == 2
+    assert json.u64(usage, "context_size") == 27
+}
+
+test "LLM Gemini combines partial arguments, trailing signatures and inclusive output counts" {
+    let result = llm_test_stream("google", [
+        r#"{"responseId":"g","modelVersion":"g4","candidates":[{"content":{"parts":[{"text":"idea","thought":true,"thoughtSignature":"QUJD"},{"text":"before"}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Edit","id":"t","partialArgs":[{"jsonPath":"$.path","stringValue":"a","willContinue":true},{"jsonPath":"$.nested[0]","boolValue":true}],"willContinue":true}}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"VGFpbA=="},{"functionCall":{"id":"t","partialArgs":[{"jsonPath":"$.path","stringValue":".txt","willContinue":false},{"jsonPath":"$.flag","boolValue":false}]},"thoughtSignature":"Y2FsbA=="}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":22,"candidatesTokenCount":7,"thoughtsTokenCount":4}}"#,
+    ])
+    let parts = json.array(result, "parts")
+    assert parts.len() == 6
+    assert json.str(parts[1], "signature") == "QUJD"
+    assert json.str(parts[3], "arguments_json") == r#"{"flag":false,"path":"a.txt"}"#
+    assert json.str(parts[4], "signature") == "Y2FsbA==" && json.bool(parts[5], "standalone")
+    let usage = json.get(result, "usage")
+    assert json.str(usage, "model_name") == "g4" && json.str(usage, "response_id") == "g"
+    assert json.u64(usage, "input_tokens") == 50 && json.u64(usage, "output_tokens") == 11
+    assert json.u64(usage, "reasoning_tokens") == 4 && json.u64(usage, "context_size") == 61
+}
+
+test "LLM Gemini anonymous tool fragments use one id, and an unfinished call cannot execute" {
+    let start = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","partialArgs":[{"jsonPath":"$.p","stringValue":"ab","willContinue":true}],"willContinue":true}}]}}]}"#
+    let complete = llm_test_stream("google", [
+        start.clone(),
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.p","stringValue":"cd"}],"willContinue":false}}]},"finishReason":"STOP"}]}"#,
+    ])
+    let parts = json.array(complete, "parts")
+    assert parts.len() == 1
+    assert json.str(parts[0], "call_id").len == 32 && json.str(parts[0], "tool_name") == "Read"
+    assert json.str(parts[0], "arguments_json") == r#"{"p":"abcd"}"#
+    let result = llm_test_stream("google", [start, r#"{"candidates":[{"finishReason":"STOP"}]}"#])
+    assert json.str(result, "error_kind") == "premature_eof" && json.bool(result, "retryable")
+    let safety = llm_test_stream("google", [r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#])
+    assert json.str(safety, "error").contains("SAFETY") && !json.bool(safety, "retryable")
+}
+
+test "LLM ordinary JSON and split SSE records share the same reducer" {
+    let chat = llm_test_stream("openai", [
+        r#"{"choices":[{"message":{"content":"answer","tool_calls":[{"id":"t","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+    ])
+    assert json.array(chat, "parts").len() == 2
+    let responses = llm_test_stream("responses", [
+        r#"{"object":"response","id":"r","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}"#,
+    ])
+    let anthropic = llm_test_stream("anthropic", [
+        r#"{"type":"message","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
+    ])
+    let google = llm_test_stream("google", [
+        r#"[{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]},{"candidates":[{"finishReason":"STOP"}]}]"#,
+    ])
+    let multi = llm_test_stream("openai", [
+        "event: message",
+        r#"data: {"choices":["#,
+        r#"data: {"delta":{"content":"answer"},"finish_reason":"stop"}]}"#,
+        "",
+    ])
+    for record in [responses, anthropic, google, multi] {
+        assert json.str(record, "stop_reason") == "stop"
+        assert json.array(record, "parts") == [llm_text("answer")]
+    }
+}
+
+test "LLM a marker, keepalive or partial message cannot stand in for a terminal frame" {
+    for case in [
+        ("openai", r#"{"choices":[{"delta":{"reasoning":"thinking"}}]}"#),
+        ("openrouter", r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"thinking"}]}}]}"#),
+        ("anthropic", r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thinking"}}"#),
+        ("bedrock", r#"{"contentBlockDelta":{"delta":{"reasoningContent":{"text":"thinking"}}}}"#),
+        ("google", r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking"}]}}]}"#),
+        ("responses", r#"{"type":"response.reasoning_text.delta","delta":"thinking"}"#),
+        ("chatgpt_oauth", r#"{"type":"response.reasoning_text.delta","delta":"thinking"}"#),
+    ] {
+        let result = llm_test_stream(case.0, [case.1.clone(), ": heartbeat", "data: [DONE]"])
+        assert json.str(result, "error_kind") == "premature_eof"
+        assert json.bool(result, "retryable") && json.bool(result, "had_reasoning")
+    }
+    let malformed = llm_test_stream("openai", ["data: {truncated", ""])
+    assert json.str(malformed, "error_kind") == "invalid_response"
+    let invalid = llm_test_stream("responses", [
+        r#"{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"quota"}}"#,
+    ])
+    assert json.str(invalid, "error_kind") == "quota" && !json.bool(invalid, "retryable")
+    assert json.str(invalid, "error").contains("https://chatgpt.com/settings/usage")
+}
+
+test "LLM partial cancellation removes incomplete tools, thought text and signatures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let stream = new_stream(llm_test_model("anthropic", "claude"))
+        let _a = feed(mut stream, r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}"#)
+        assert partial(stream) is .Null
+        let _b = feed(mut stream, r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"visible"}}"#)
+        let _c = feed(mut stream, r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"t","name":"Write"}}"#)
+        let _d = feed(mut stream, r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#)
+        let _e = feed(mut stream, r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#)
+        let failed = finish(mut stream)
+        assert json.str(failed, "error_kind") == "server" && json.bool(failed, "had_reasoning")
+        assert json.array(partial(stream), "parts") == [llm_text("visible")]
+    }
+}
+
+test "LLM Bedrock backoff contributes to latency without consuming the next idle timeout" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let stream = new_stream(llm_test_model("bedrock", "claude"))
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        stream.restart_timeout()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert !failed(mut stream)
+        let _ = feed(mut stream, r#"{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":8,"output_tokens":4}}"#)
+        let result = finish(mut stream)
+        assert json.f64(json.get(result, "usage"), "first_token_latency_ms") == 302_000.0
+    }
+}
+
+test "LLM keepalives cannot postpone idle timeout after reasoning" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let stream = new_stream(llm_test_model("openai", "deepseek-v4"))
+        let _ = feed(mut stream, r#"{"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#)
+        std.sys.Clock.Test.advance(std.time.millis(284_900))
+        let _ = feed(mut stream, ": ping")
+        assert !failed(mut stream)
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        assert failed(mut stream)
+        let timed = finish(mut stream)
+        assert json.str(timed, "error_kind") == "timeout" && json.bool(timed, "had_reasoning")
+        assert json.bool(timed, "retryable") && timed == finish(mut stream)
+        let slow = new_stream(llm_test_model("openrouter", "google/gemini-4-argon"))
+        std.sys.Clock.Test.advance(std.time.millis(1_199_000))
+        assert !failed(mut slow)
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert failed(mut slow)
+    }
+}
+
+test "LLM SSE preserves BOM, extensions and interleaved keepalives in multiline data" {
+    let reply = llm_test_stream("anthropic", [
+        "\u{feff}event: content_block_delta", "data:", "data: ping", "id: 1",
+        r#"data: {"delta":"#, ": ping", "data: ping", "retry: 3", "x-provider: ready",
+        r#"data: {"type":"text_delta","text":"你好"}}"#, "",
+        "event: message_delta", r#"data: {"delta":{"stop_reason":"end_turn"}}"#, "",
+        "event: message_stop", "data: {}", "data: [DONE]",
+    ])
+    assert json.str(reply, "stop_reason") == "stop" && llm_texts(json.array(reply, "parts"), "") == "你好"
+}
+
+test "LLM NDJSON and adjacent SSE data lines stream immediately without blank separators" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let first = r#"{"choices":[{"delta":{"content":"x"}}]}"#
+        let next = r#"{"choices":[{"delta":{"content":"y"},"finish_reason":"stop"}]}"#
+        for prefix in ["", "data:", "data: "] {
+            let stream = new_stream(llm_test_model("openai", "probe"))
+            let a = feed(mut stream, "$prefix$first")
+            assert a.len() == 1 && a[0].change is .Text { text: "x", .. }
+            let b = feed(mut stream, "$prefix$next")
+            assert b.len() == 1 && b[0].change is .Text { text: "y", .. }
+            assert json.str(finish(mut stream), "stop_reason") == "stop"
+        }
+        let pretty = llm_test_stream("openai", ["[", "$first,", next, "]"])
+        assert llm_texts(json.array(pretty, "parts"), "") == "xy"
+    }
+}
+
+test "LLM raw and SSE frames larger than one MiB preserve the full payload" {
+    let text = std.text.repeat("a", 1_048_596)
+    let item = "{\"message\":{\"content\":\"$text\"},\"finish_reason\":\"stop\"}"
+    let body = "{\"choices\":[$item]}"
+    let plain = llm_test_stream("openai", [body.clone()])
+    let line = llm_test_stream("openai", ["data: $body"])
+    let multi = llm_test_stream("openai", ["data: {\"choices\":[", "data: $item", "data: ]}"])
+    for reply in [plain, line, multi] {
+        assert json.str(reply, "stop_reason") == "stop" && llm_texts(json.array(reply, "parts"), "") == text
+    }
+}
+
+test "LLM malformed payloads remain invalid_response across SSE and plain records" {
+    for line in ["data: not-json", "null", "bad gateway", "upstream error: invalid request", "data: {"] {
+        let reply = llm_test_stream("openai", [line.clone(), ""])
+        assert json.str(reply, "error_kind") == "invalid_response" && json.bool(reply, "retryable")
+    }
+}

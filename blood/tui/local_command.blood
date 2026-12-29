@@ -1,0 +1,60 @@
+namespace tui
+
+priv fn tui_shell_begin(mut tape: TuiTape) {
+    tape.shell = ""
+    tape.shell_lines = 0
+}
+
+priv fn tui_shell_chunk(mut tape: TuiTape, chunk: str) {
+    tape.shell_lines += chunk.count("\n")
+    tape.shell.push(chunk)
+    if tape.shell.len() > 1_048_576 {
+        let at = tape.shell.floor_char_boundary(tape.shell.len() - 65_536)
+        tape.shell = tape.shell[at..].clone()
+    }
+}
+
+priv fn tui_shell_end(mut tape: TuiTape, result: kc.BashRecord) {
+    let text = result.output.clone()
+    tui_shell_begin(mut tape)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 10 { end -= 1 }
+    text = text[0..end].clone()
+    let code = result.code ?? 0
+    let suffix = if result.cancelled { "Command cancelled" }
+        else if code != 0 { "Command exited with code $code" } else { "" }
+    if suffix != "" {
+        if text != "" { text.push("\n") }
+        text.push(suffix)
+    }
+    if text != "" { tape.entries.push(TuiEntry { kind: .Shell, text }) }
+}
+
+// Sessions without child agents render the stored record directly.
+priv fn tui_shell_history(mut tape: TuiTape, text: str, raw: u64, data: std.json.Value) {
+    let cmd = kc.bash_input(text)
+    let command = if cmd == "" { text.strip_prefix("!") ?? text.clone() } else { cmd }
+    tape.users += 1
+    tape.entries.push(TuiEntry { kind: .User, text: "!$command", raw, data: data.clone() })
+    tui_shell_end(mut tape, kc.bash_result(text))
+}
+
+// The active preview includes five complete lines and the partial final line.
+priv fn tui_shell_rows(text: str, style: TuiStyle, completed: u64 = 0) -> Vec<str> {
+    let rows: Vec<str> = []
+    let pad = if style.width >= 24 { "            " } else { "  " }
+    let start = 0u64
+    if completed > 5 {
+        let end = text.len()
+        for _ in 0..6 {
+            let .Ok(at) = try text[0..end].rfind("\n") else { start = 0; break }
+            start = at + 1
+            end = at
+        }
+        rows.push(tui_paint(style.theme, .Dim, "$pad… (more ${completed - 5} lines)"))
+    }
+    for line in tui_clean(text[start..]).lines() {
+        rows.push(tui_paint(style.theme, .ToolResult, "$pad$line"))
+    }
+    rows
+}

@@ -1,0 +1,143 @@
+namespace peer
+
+pub extern service KcHost {
+    fn uid() -> u32 = "kc_peer_uid"
+    fn listen(path: [u8]) -> i32 = "kc_peer_listen"
+    fn connect(path: [u8]) -> i32 = "kc_peer_connect"
+    fn accept(listener: i32) -> i32 = "kc_peer_accept"
+    fn read(fd: i32, mut bytes: [u8]) -> i64 = "kc_peer_read"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "kc_peer_write"
+    fn wait(readers: [i32], writers: [i32], timeout_ms: i32) = "kc_peer_wait"
+    fn close(fd: i32) = "kc_peer_close"
+    fn spawn(exe: [u8], input: [u8], log: [u8], cwd: [u8]) -> i64 = "kc_peer_spawn"
+    fn exited(pid: i64) -> i32 = "kc_peer_exited"
+}
+
+pub struct SpawnOptions { pub input: str, pub log: str, pub cwd: str }
+
+pub fn spawn(exe: str, options: SpawnOptions) -> i64 needs { KcHost } {
+    KcHost.spawn(exe, options.input, options.log, options.cwd)
+}
+
+pub fn spawn_exited(pid: i64) -> bool needs { KcHost } { KcHost.exited(pid) != 0 }
+
+priv bundle PeerRuntime = { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, KcHost }
+priv const PEER_LIMIT: u64 = 64 * 1024 * 1024
+
+priv fn peer_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn peer_error(message: str) -> std.json.Value { json.obj([("error", json.s(message))]) }
+
+// One JSON line in each direction. Offsets count bytes, even within a UTF-8 character.
+priv struct PeerWire {
+    fd: i32 = -1,
+    input: Vec<u8> = [],
+    output: Vec<u8> = [],
+    sent: u64 = 0,
+    deadline: u64 = 0,
+    timeout: u64 = 35000,
+}
+
+priv struct PeerWait {
+    readers: Vec<i32> = [],
+    writers: Vec<i32> = [],
+    deadline: u64 = std.u64.MAX,
+}
+
+priv fn peer_watch(mut wait: PeerWait, wire: PeerWire) {
+    if wire.fd < 0 { wait.deadline = 0; return }
+    if wire.output.is_empty() { wait.readers.push(wire.fd) }
+    else { wait.writers.push(wire.fd) }
+    wait.deadline = std.num.min(wait.deadline, wire.deadline)
+}
+
+priv fn peer_block(wait: PeerWait) needs { std.sys.Clock, KcHost } {
+    let ms = wait.deadline.saturating_sub(peer_now())
+    if ms > 0 { KcHost.wait(wait.readers, wait.writers, std.num.min(ms, 2147483647u64).to_i32()) }
+}
+
+priv fn peer_disconnect(mut wire: PeerWire) needs { KcHost } {
+    if wire.fd >= 0 { KcHost.close(wire.fd) }
+    wire = PeerWire {}
+}
+
+priv fn peer_line(value: std.json.Value) -> Vec<u8> {
+    let line = value.encode()
+    line.push("\n")
+    std.text.into_bytes(move line).into_vec()
+}
+
+priv fn peer_flush(mut wire: PeerWire) -> bool needs { KcHost } {
+    while wire.sent < wire.output.len() {
+        let n = KcHost.write(wire.fd, wire.output[wire.sent..])
+        if n < 0 {
+            peer_disconnect(mut wire)
+            return false
+        }
+        if n == 0 { return false }
+        wire.sent += n.to_u64()
+    }
+    wire.output = []
+    wire.sent = 0
+    true
+}
+
+priv enum PeerFrame { Pending, Invalid(str), Ready(std.json.Value) }
+
+priv fn peer_read(mut wire: PeerWire) -> PeerFrame needs { KcHost } {
+    let buf = Vec.zeroed_u8(65536)
+    loop {
+        let n = KcHost.read(wire.fd, mut buf.view_of_mut())
+        if n < 0 { return .Invalid("Peer disconnected") }
+        if n == 0 { return .Pending }
+        let end = std.bytes.find_byte(buf, 0, n.to_u64(), '\n')
+        if wire.input.len() + end > PEER_LIMIT { return .Invalid("Peer frame is too large") }
+        wire.input.push_bytes(buf[0..end])
+        if end < n.to_u64() {
+            let parsed = std.json.Value.parse_bytes(wire.input) ?? return .Invalid("Invalid endpoint JSON")
+            wire.input = []
+            return .Ready(move parsed)
+        }
+    }
+}
+
+priv fn peer_timeout(request: std.json.Value) -> u64 {
+    if json.str(request, "method") != "tasks" { return 35000 }
+    let wait = json.u64(json.get(request, "request"), "wait_ms")
+    std.num.max(35000u64, std.num.min(wait, 300000u64) + 15000)
+}
+
+priv fn peer_connect(record: std.json.Value, request: std.json.Value) -> PeerWire needs { std.sys.Clock, KcHost } {
+    let data = request.clone()
+    json.set(mut data, "token", json.get(record, "token"))
+    let line = peer_line(data)
+    if line.len() > PEER_LIMIT + 1 { return PeerWire {} }
+    let fd = KcHost.connect(json.str(record, "socket_path"))
+    PeerWire { fd, output: move line, deadline: peer_now() + 5000, timeout: peer_timeout(request) }
+}
+
+// A null return is reserved for an outstanding call. Every endpoint returns an object.
+priv fn peer_advance(mut wire: PeerWire) -> std.json.Value needs { std.sys.Clock, KcHost } {
+    if wire.fd < 0 { return peer_error("Peer went offline") }
+    let now = peer_now()
+    if now >= wire.deadline {
+        peer_disconnect(mut wire)
+        return peer_error("Peer request timed out")
+    }
+    if !wire.output.is_empty() {
+        if !peer_flush(mut wire) {
+            if wire.fd < 0 { return peer_error("Peer went offline") }
+            return .Null
+        }
+        wire.deadline = now + wire.timeout
+    }
+    let frame = peer_read(mut wire)
+    if frame is .Pending { return .Null }
+    peer_disconnect(mut wire)
+    if frame is .Invalid(error) { return peer_error(error) }
+    if frame is .Ready(response) {
+        if json.get(response, "error").is_str() { return peer_error(json.str(response, "error")) }
+        let result = json.get(response, "result")
+        if result.is_object() { return result }
+    }
+    peer_error("Invalid endpoint response")
+}

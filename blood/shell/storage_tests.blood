@@ -1,0 +1,267 @@
+namespace shell
+
+test "Shell snapshots round-trip public fields and never restore a running worker" {
+    provide { std.sys.Clock.Fixed } {
+        let id = "a".repeat(32)
+        let fields = ["task_id", "session_id", "command", "description", "work_dir", "status", "background",
+                      "started_at", "ended_at", "exit_code", "output_path", "reason", "pid", "output_expired"]
+        for status in [Status.Running, .Stopping, .Completed, .Failed, .Stopped, .TimedOut, .Lost] {
+            let snapshot = Snapshot {
+                task_id: id.clone(), session_id: "owner", command: "echo one", description: "", work_dir: "/tmp",
+                status, background: true, started_at: 1.125, ended_at: .Some(2.25), exit_code: .Some(-15),
+                output_path: "/tmp/owner/shell_tasks/$id.log", reason: .Some(""), pid: .Some(42), output_expired: true,
+            }
+            let raw = snapshot_wire(snapshot)
+            assert json.keys(raw) == fields
+            assert snapshot_decode(json.parse(raw.encode())) == .Some(snapshot.clone())
+            let .Some(task) = restore(raw, "/tmp/owner") else { assert false; return }
+            assert task.recorded && task.released && !task.active()
+            if status is .Running | .Stopping {
+                assert task.recovered_active && task.snapshot.status == .Lost
+                assert task.snapshot.exit_code is .None && task.snapshot.reason == .Some(SHELL_LOST)
+            } else {
+                assert !task.recovered_active && task.snapshot == snapshot
+            }
+        }
+    }
+}
+
+test "A foreground shell round-trips through a disk snapshot with identical tool and page results" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let args = json.obj([("command", json.s("printf 'A🦋B'; exit 9")), ("description", .Null), ("timeout_ms", .Null)])
+        let task = start(args, tmp.path(), session)
+        shell_test_join(mut task)
+        let wire = snapshot(task)
+        let path = "$session/shell_tasks/${task.snapshot.task_id}.json"
+        std.sys.write_text(path, wire.encode())?
+        let saved = json.parse(std.sys.Fs.read_text(path)?)
+        let .Some(restored) = restore(saved, session) else { assert false; return }
+        assert snapshot(restored) == wire && restored.snapshot == task.snapshot
+        assert restored.snapshot.status == .Failed && restored.snapshot.description == ""
+        assert tool_result(restored) == tool_result(task)
+        let result = tool_result(restored) ?? .Null
+        assert json.str(result, "status") == "success" && json.str(result, "tool_name") == "Bash"
+        assert json.str(result, "output_text") == "Command exited with code 9\n[stdout]\nA🦋B"
+        assert json.get(result, "ui_extra") == json.parse(r#"{"type":"bash","exit_code":9}"#)
+        let read = restored.output(1, 1)
+        assert read == .Page(OutputPage { output: "🦋", next_offset: 5, truncated: true })
+        assert shell_output_wire(restored.snapshot, read) == json.obj([("task", wire), ("output", json.s("🦋")), ("next_offset", json.u(5)), ("truncated", json.b(true))])
+        json.remove(mut saved, "output_expired")
+        assert snapshot_decode(saved) == .Some(task.snapshot.clone())
+    }
+}
+
+test "A serialized live task carries no process authority or runtime bookkeeping" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let args = json.obj([("command", json.s("echo ready; while [ ! -f release ]; do sleep 0.01; done; echo done"))])
+        let task = start(args, tmp.path(), session)
+        shell_test_ready(task)
+        task.agent_task = "private-agent"
+        let raw = snapshot(task)
+        assert json.keys(raw).len() == 14 && !raw.encode().contains("private-agent")
+        assert json.get(raw, "exit_code").is_null() && json.get(raw, "reason").is_null() && json.get(raw, "ended_at").is_null()
+        let .Some(handle) = task.worker else { assert false; return }
+        json.set(mut raw, "_shell", json.u(handle.key))
+        json.set(mut raw, "_agent_task", json.s("forged"))
+        let .Some(restored) = restore(raw, session) else { assert false; return }
+        restored.stop()
+        assert restored.snapshot.status == .Lost && restored.agent_task == ""
+        std.sys.write_text(tmp.join("release")?, "go")?
+        shell_test_join(mut task)
+        assert task.snapshot.status == .Completed
+        assert json.str(tool_result(task) ?? .Null, "output_text") == "ready\ndone"
+    }
+}
+
+test "Restored shell tasks ignore untrusted PIDs and paths and never follow symlink output" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let task = start(json.obj([("command", json.s("echo own-output")), ("wait_ms", json.u(0))]), tmp.path(), session)
+        shell_test_join(mut task)
+        let actual = task.snapshot.output_path
+        let foreign = tmp.join("foreign.log")?
+        std.sys.write_text(foreign, "external-output")?
+        let record = snapshot(task)
+        json.set(mut record, "output_path", json.s(foreign))
+        json.set(mut record, "pid", json.u(std.sys.Process.pid().to_u64()))
+        json.set(mut record, "status", json.s("running"))
+        json.set(mut record, "_shell", json.u(999))
+        json.set(mut record, "api_key", json.s("fake-secret"))
+        let .Some(restored) = restore(json.parse(record.encode()), session) else { assert false; return }
+        assert !snapshot(restored).encode().contains("fake-secret")
+        assert restored.worker is .None && restored.recorded && restored.recovered_active
+        assert restored.snapshot.status == .Lost
+        assert restored.snapshot.exit_code is .None
+        assert restored.snapshot.output_path == actual
+        restored.stop()
+        assert restored.snapshot.status == .Lost
+        assert shell_test_page(restored, 0, 100).output == "own-output\n"
+        assert restore(record, tmp.join("other")?).is_none()
+        for key in ["description", "reason", "ended_at", "exit_code", "pid", "output_expired"] {
+            let malformed = record.clone()
+            json.set(mut malformed, key, json.obj([("api_key", json.s("fake-secret"))]))
+            assert restore(malformed, session).is_none()
+        }
+        json.set(mut record, "task_id", json.s("../../foreign"))
+        assert restore(record, session).is_none()
+        std.sys.Fs.rename(actual, "$actual.saved")?
+        std.sys.Fs.symlink(foreign, actual)?
+        let failed = restored.output(0, 100)
+        assert failed is .Error(_)
+        assert json.keys(shell_output_wire(restored.snapshot, failed)) == ["error"]
+        let tasks: Vec<Task> = [restored]
+        let request = shell_test_request("output", tasks[0])
+        let response = shell_manage(request, mut tasks)
+        assert json.str(response, "status") == "error"
+        assert !response.encode().contains("external-output")
+        let list = shell_manage(json.obj([("action", json.s("list"))]), mut tasks)
+        assert json.str(list, "output_text").contains("not a successful completion")
+        assert !json.str(list, "output_text").contains("session_id")
+    }
+}
+
+test "Foreground output preserves a full log while bounding Unicode, line and byte counts" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        for cmd in [r#"printf '开%45000s结' x"#, r#"for ((i=0; i<2300; i++)); do echo 你好; done"#,
+                    r#"printf 'first%1200000slast' y"#] {
+            let task = start(json.obj([("command", json.s(cmd))]), tmp.path(), session)
+            shell_test_join(mut task)
+            let result = tool_result(task) ?? .Null
+            let text = json.str(result, "output_text")
+            let link = "$session/tool_outputs/klaude-bash-${task.snapshot.task_id}.log"
+            assert json.str(result, "status") == "success"
+            assert text.contains("Full output saved to: $link </system-reminder>")
+            assert text.len < 25000
+            assert text.contains("omitted")
+            assert !text.contains("�")
+            assert (tool_result(task) ?? .Null) == result
+            let raw = std.sys.Fs.read_text(task.snapshot.output_path)?
+            assert std.sys.Fs.read_text(link)? == raw
+            if cmd.contains("1200000") {
+                assert raw.len == 1200009
+                assert text.contains("first") && text.ends_with("last")
+            } else if cmd.contains("45000") {
+                assert text.contains("45002 chars") && text.ends_with("结")
+            } else { assert text.contains("2300 lines") }
+        }
+    }
+}
+
+test "Bash strips terminal sequences from presentation while keeping disk byte offsets" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let command = r#"printf '\033[31mred\033[0m\033]0;notshown\007\n'"#
+        let task = start(json.obj([("command", json.s(command))]), tmp.path(), tmp.join("owner")?)
+        shell_test_join(mut task)
+        assert json.str(tool_result(task) ?? .Null, "output_text") == "red"
+        let page = shell_test_page(task, 0, 1000)
+        assert page.output == "red\n"
+        assert page.next_offset == std.sys.Fs.stat(task.snapshot.output_path)?.len
+        assert page.next_offset > 4
+    }
+}
+
+test "A bounded six-line tail accompanies a background receipt" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let command = "echo INITIAL-LINE; for ((i=0; i<800; i++)); do echo line; done; echo FINAL-LINE; : ${"长".repeat(250)}"
+        let task = start(json.obj([("command", json.s(command)), ("run_in_background", json.b(true))]), tmp.path(), tmp.join("owner")?)
+        shell_test_join(mut task)
+        let result = tool_result(task) ?? .Null
+        let text = json.str(result, "output_text")
+        let lines = text.lines()
+        assert lines[1].char_count() == 129
+        assert lines[1].ends_with("…")
+        assert lines[4] == "Output tail:"
+        assert lines.len() == 11
+        assert text.ends_with("FINAL-LINE")
+    }
+}
+
+test "Pruning keeps foreground results pinned until consumed and leaves preserved logs readable" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let tasks: Vec<Task> = []
+        for command in ["printf '%45000s' x", "echo second"] {
+            let task = start(json.obj([("command", json.s(command))]), tmp.path(), session)
+            shell_test_join(mut task)
+            tasks.push(task)
+        }
+        assert shell_prune_to(mut tasks, 1).expired.is_empty()
+        assert tasks.len() == 2
+        let first = tool_result(tasks[0]) ?? .Null
+        let saved = "$session/tool_outputs/klaude-bash-${tasks[0].snapshot.task_id}.log"
+        assert json.str(first, "output_text").contains(saved)
+        let path = tasks[0].snapshot.output_path.clone()
+        release(mut tasks[0])
+        let outcome = shell_prune_to(mut tasks, 1)
+        assert outcome.error is .None
+        assert outcome.expired.len() == 1
+        assert outcome.expired[0].output_expired
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(saved)?.len == 45_000
+        assert tasks.len() == 1
+        assert json.str(tool_result(tasks[0]) ?? .Null, "output_text") == "second"
+        assert prune(mut tasks).expired.is_empty()
+    }
+}
+
+test "Pruning reports completed deletions and retries the remaining logs after a partial failure" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let tasks: Vec<Task> = []
+        for order in [3u64, 1u64, 2u64] {
+            let args = json.obj([("command", json.s("echo $order")), ("wait_ms", json.u(0))])
+            let task = start(args, tmp.path(), session)
+            shell_test_join(mut task)
+            task.snapshot.ended_at = .Some(order.to_f64())
+            tasks.push(task)
+        }
+        let blocked = tasks[2].snapshot.output_path.clone()
+        tasks[2].snapshot.output_path = "/wrong/path.log"
+        let first = shell_prune_to(mut tasks, 0)
+        assert first.error is .Some(_) && first.expired.len() == 1
+        assert first.expired[0].command == "echo 1" && first.expired[0].output_expired
+        assert tasks.len() == 2 && tasks[1].snapshot.command == "echo 2"
+        assert std.sys.Fs.exists(blocked)?
+        tasks[1].snapshot.output_path = blocked
+        let last = shell_prune_to(mut tasks, 0)
+        assert last.error is .None && last.expired.len() == 2 && tasks.is_empty()
+        assert last.expired[0].command == "echo 2" && last.expired[1].command == "echo 3"
+    }
+}
+
+test "Shell stream windows keep complete Unicode even when either byte cut splits a code point" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-stream")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("raw")?
+        let body = "012中abc中文测试123456789abcdefghij-🦋-done"
+        std.sys.write_text(path, body)?
+        for cap in 0..body.len + 2 {
+            let result = shell_stream_text(path, cap)?
+            if cap >= body.len { assert result == body; continue }
+            let end = body.floor_char_boundary(cap / 2)
+            let start = body.len - (cap - cap / 2)
+            while !body.is_char_boundary(start) { start += 1 }
+            assert result == "${body[0..end]}\n... ${start - end} bytes omitted ...\n${body[start..]}"
+        }
+    }
+}

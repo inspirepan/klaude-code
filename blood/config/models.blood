@@ -1,0 +1,250 @@
+namespace cfg
+
+priv fn cfg_preference_value(v: std.json.Value) -> std.json.Value {
+    let text = format_preference(v)
+    if text == "" { .Null } else { json.s(text) }
+}
+
+priv fn cfg_model_enabled(p: std.json.Value, m: std.json.Value) -> bool {
+    !json.bool(m, "disabled") && provider_available(p)
+}
+
+priv fn cfg_base_selector(p: std.json.Value, m: std.json.Value) -> str {
+    "${json.str(m, "model_name")}@${json.str(p, "provider_name")}"
+}
+
+priv fn cfg_row_selector(row: std.json.Value) -> str {
+    "${json.str(row, "base_model_name")}@${json.str(row, "provider_name")}"
+}
+
+priv fn cfg_or(text: str, fallback: str) -> str {
+    if text == "" { fallback.clone() } else { text.clone() }
+}
+
+/// Public inventory deliberately projects model fields. Never dump an expanded provider.
+pub fn inventory(config: std.json.Value, show_all: bool) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for p in json.array(config, "provider_list") {
+        if !show_all && !provider_available(p) { continue }
+        for model in json.array(p, "model_list") {
+            let disabled = json.bool(p, "disabled") || json.bool(model, "disabled")
+            if !show_all && disabled { continue }
+            let params = json.obj([])
+            for key in ["effort", "supported_efforts", "verbosity", "thinking", "provider_routing", "fast_mode",
+                        "service_tier", "speeds", "cache_retention", "supports_vision"] {
+                let value = json.get(model, key)
+                if !value.is_null() { json.set(mut params, key, value) }
+            }
+            rows.push(json.obj([
+                ("selector", json.s(cfg_base_selector(p, model))),
+                ("model_name", json.get(model, "model_name")),
+                ("provider", json.get(p, "provider_name")),
+                ("model_id", json.get(model, "model_id")),
+                ("available", json.b(cfg_model_enabled(p, model))),
+                ("disabled", json.b(disabled)),
+                ("parameters", params),
+            ]))
+        }
+    }
+    let defaults = json.obj([])
+    for key in ["main_model", "fast_model", "compact_model"] {
+        json.set(mut defaults, key, cfg_preference_value(json.get(config, key)))
+    }
+    json.obj([("models", json.arr(rows)), ("defaults", defaults)])
+}
+
+priv fn cfg_add_role(mut roles: std.json.Value, name: str, role: str) {
+    let items = cfg_strings(json.get(roles, name))
+    if !items.contains(role) { items.push(role.clone()) }
+    json.set(mut roles, name, cfg_list(items))
+}
+
+priv fn cfg_display_roles(config: std.json.Value) -> std.json.Value {
+    let roles = json.obj([])
+    let main = preference_candidates(config, json.get(config, "main_model"))
+    let active = if main.is_empty() { "" } else { cfg_row_selector(main[0]) }
+    if active != "" { cfg_add_role(mut roles, active, "main") }
+    let sub = json.get(config, "sub_agent_models")
+    let assigned = json.obj([])
+    for role in model_roles() {
+        if !json.has(sub, role) { continue }
+        let matches = preference_candidates(config, json.get(sub, role))
+        if matches.is_empty() {
+            if active != "" { cfg_add_role(mut roles, active, "$role (fallback)") }
+        } else { json.set(mut assigned, role, json.s(cfg_row_selector(matches[0]))) }
+    }
+    for role in json.keys(sub) {
+        if json.has(assigned, role) { cfg_add_role(mut roles, json.str(assigned, role), role) }
+    }
+    roles
+}
+
+priv fn cfg_model_segments(model: std.json.Value, mut parts: Vec<str>) {
+    let effort = effective_effort(model)
+    let thinking = json.get(model, "thinking")
+    let mode = json.str(thinking, "reasoning_mode")
+    let levels = cfg_strings(json.get(model, "supported_efforts"))
+    if mode != "" { parts.push("$mode $effort".trim()) }
+    else if levels.len() > 1 { parts.push("effort ${std.text.join(levels, "/")}") }
+    else if effort != "" { parts.push(effort) }
+    if json.i64(thinking, "budget_tokens") != 0 { parts.push("thinking budget ${json.i64(thinking, "budget_tokens")}") }
+    let speeds = json.keys(json.get(model, "speeds"))
+    if !speeds.is_empty() { parts.push("speed ${std.text.join(speeds, "/")}") }
+    else if effective_speed(model) != "" { parts.push("${effective_speed(model)} mode") }
+    if json.str(model, "cache_retention") != "" { parts.push("cache retention ${json.str(model, "cache_retention")}") }
+    if json.get(model, "supports_vision").as_bool() == .Some(false) { parts.push("no vision") }
+}
+
+priv struct CfgDisplayRow {
+    label: str
+    id: str
+    segments: Vec<str>
+    selector: str
+}
+
+priv fn cfg_display_rows(p: std.json.Value, roles: std.json.Value, show_all: bool, palette: CfgPalette) -> Vec<CfgDisplayRow> {
+    let rows: Vec<CfgDisplayRow> = []
+    let enabled = provider_available(p)
+    for m in json.array(p, "model_list") {
+        if !show_all && json.bool(m, "disabled") { continue }
+        let name = json.str(m, "model_name")
+        let label = json.str(m, "model_label")
+        let id = json.str(m, "model_id")
+        let selector = cfg_base_selector(p, m)
+        let parts: Vec<str> = []
+        let active = enabled && !json.bool(m, "disabled")
+        if active {
+            for role in cfg_strings(json.get(roles, selector)) { parts.push(cfg_ink(palette, "33", role)) }
+        }
+        let color = if json.bool(p, "disabled") || (enabled && !active) { "2;9" } else if !enabled { "2" }
+            else if !parts.is_empty() { palette.primary } else { palette.name }
+        let display = cfg_ink(palette, color, cfg_or(label, name))
+        if enabled && !active { display.push(cfg_ink(palette, "2", " (disabled)")) }
+        let start = parts.len()
+        cfg_model_segments(m, mut parts)
+        for i in start..parts.len() {
+            parts[i] = cfg_ink(palette, if active { palette.params } else { "2" }, parts[i])
+        }
+        rows.push(CfgDisplayRow {
+            label: display,
+            id: if label == "" && id != name { cfg_ink(palette, if active { palette.id } else { "2" }, id) } else { "" },
+            segments: parts,
+            selector: if label != "" { cfg_ink(palette, "2", selector) } else { "" },
+        })
+    }
+    rows
+}
+
+priv fn cfg_pad(text: str, width: u64) -> str {
+    let len = cfg_width(text)
+    if len >= width { return text.clone() }
+    "$text${std.text.repeat(" ", width - len)}"
+}
+
+priv fn cfg_wrap(segments: Vec<str>, width: u64, sep: str) -> Vec<str> {
+    let wrapped: Vec<str> = []
+    let line = ""
+    for text in segments {
+        if text == "" { continue }
+        if line == "" { line = text.clone() }
+        else if cfg_width(line) + 3 + cfg_width(text) <= width { line.push("$sep$text") }
+        else {
+            wrapped.push(line)
+            line = text.clone()
+        }
+    }
+    if line != "" { wrapped.push(line) }
+    wrapped
+}
+
+priv fn cfg_provider_order(p: std.json.Value) -> str {
+    let disabled = if json.bool(p, "disabled") { "1" } else { "0" }
+    let missing = if cfg_missing_credentials(p) { "1" } else { "0" }
+    "$disabled$missing${json.str(p, "provider_name")}"
+}
+
+priv fn cfg_model_block(provider: std.json.Value, roles: std.json.Value, show_all: bool, width: u64, palette: CfgPalette) -> str {
+    let rows = cfg_display_rows(provider, roles, show_all, palette)
+    let label = json.str(provider, "provider_label")
+    let name = json.str(provider, "provider_name")
+    let heading = cfg_or(label, name)
+    let text = cfg_ink(palette, "1;${palette.name}", heading)
+    let sep = cfg_ink(palette, "2", " · ")
+    if heading != name && (rows.any { r => r.selector == "" }) { text.push("$sep${cfg_ink(palette, "2", name)}") }
+    text.push("$sep${cfg_ink(palette, "2", json.str(provider, "protocol"))}")
+    if json.bool(provider, "disabled") { text.push("$sep${cfg_ink(palette, "2", "disabled")}") }
+    else if !provider_available(provider) { text.push("$sep${cfg_ink(palette, palette.error, "unavailable")}") }
+    text.push("\n")
+    let arrow: u64 = 0
+    for row in rows {
+        if row.id != "" { arrow = std.num.max(arrow, cfg_width(row.label)) }
+    }
+    let column: u64 = 0
+    for row in mut rows {
+        if row.id != "" { row.label = "${cfg_pad(row.label, arrow)}${cfg_ink(palette, "2", " → ")}${row.id}" }
+        column = std.num.max(column, cfg_width(row.label))
+    }
+    let indent = column + 4
+    let inline = width >= indent + 32
+    let available = if inline { width - indent } else { std.num.max(width, 4) - 4 }
+    for row in mut rows {
+        let fits = row.selector != "" && cfg_width(row.selector) <= available
+        if fits { row.segments.push(row.selector.clone()) }
+        let wrapped = cfg_wrap(row.segments, if fits { available } else { std.num.max(20, available) }, sep)
+        if inline && !wrapped.is_empty() {
+            text.push("  ${cfg_pad(row.label, column)}  ${wrapped[0]}\n")
+            for i in 1..wrapped.len() { text.push("${std.text.repeat(" ", indent)}${wrapped[i]}\n") }
+        } else {
+            text.push("  ${row.label}\n")
+            for line in wrapped { text.push("    $line\n") }
+        }
+        if row.selector != "" && !fits { text.push("    ${row.selector}\n") }
+    }
+    text
+}
+
+priv fn cfg_render_models(config: std.json.Value, show_all: bool, width: u64, palette: CfgPalette) -> str {
+    let providers = json.array(config, "provider_list")
+    providers.sort_by_key { p => cfg_provider_order(p) }
+    let sections: Vec<str> = []
+    let roles = cfg_display_roles(config)
+    let any_model = false
+    for p in providers {
+        if !show_all && !provider_available(p) { continue }
+        for model in json.array(p, "model_list") {
+            if show_all || !json.bool(model, "disabled") { any_model = true }
+        }
+        sections.push(cfg_model_block(p, roles, show_all, width, palette))
+    }
+    if !any_model { return "no models available; use `klaude models --all` to inspect configured models\n" }
+    std.text.join(sections, "\n")
+}
+
+pub fn models_text(config: std.json.Value, show_all: bool, width: u64) -> str {
+    cfg_render_models(config, show_all, width, .{})
+}
+
+@derive(cli.Command)
+priv struct CfgModelsArgs {
+    opts: kc.Options,
+    all: bool,
+    json: bool,
+}
+
+pub fn models(args: Vec<str>, config: std.json.Value) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    let parsed = cli.parse<CfgModelsArgs>(args) catch { usage => return kc.cli_error("models", move usage) }
+    let page = "Usage: klaude models [OPTIONS]\n\nList configured models by provider, with parameters and agent-role bindings.\n\n  --json  Machine-readable models, parameters, and defaults\n  --all   Include disabled models and unavailable providers\n"
+    if kc.cli_info("models", parsed.opts, page) is .Some(code) { return code }
+    if json.has(config, "error") {
+        kc.err("error: ${json.str(config, "error")}\n")
+        return 1
+    }
+    for warning in cfg_strings(json.get(config, "warnings")) { kc.err("$warning\n") }
+    let show_all = parsed.all
+    if parsed.json { kc.out("${json.pretty(inventory(config, show_all))}\n") }
+    else {
+        kc.out(cfg_render_models(config, show_all, cfg_columns(), cfg_palette(json.str(config, "theme"))))
+    }
+    0
+}
+

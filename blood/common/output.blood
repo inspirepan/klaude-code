@@ -1,0 +1,104 @@
+namespace outputs
+
+pub fn commas(n: u64) -> str {
+    let digits = "$n"
+    let result = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { result.push(",") }
+        result.push(digits[i..i+1])
+    }
+    result
+}
+
+@derive(Copy)
+pub struct Limits {
+    max_chars: u64 = 40000
+    head_chars: u64 = 10000
+    tail_chars: u64 = 10000
+    max_lines: u64 = 2000
+    head_lines: u64 = 1000
+    tail_lines: u64 = 1000
+}
+
+// Python's splitlines also recognizes Unicode line separators and control separators.
+pub fn split_lines(text: str) -> Vec<view str> {
+    let lines: Vec<view str> = []
+    let start: u64 = 0
+    let prev_cr = false
+    for pair in text.char_indices() {
+        let c = pair.1
+        if c == 10 && prev_cr {
+            start = pair.0 + 1
+        } else if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            let line: view str = text[start..pair.0]
+            lines.push(line)
+            start = pair.0 + text.decode_char(pair.0).len
+        }
+        prev_cr = c == 13
+    }
+    if start < text.len { let line: view str = text[start..text.len]; lines.push(line) }
+    lines
+}
+
+priv struct OutputClip {
+    unit: str
+    total: u64
+    head: u64
+    tail: u64
+    hidden: u64
+    body: str
+}
+
+// Decide whether to preserve a full log before the caller touches the filesystem.
+pub fn clip(output: str, count: u64, opts: Limits) -> Option<OutputClip> {
+    let chars = count > opts.max_chars
+    if !chars && count <= opts.max_lines { return .None }
+    let lines: Vec<view str> = if chars { [] } else { split_lines(output) }
+    if !chars && lines.len() <= opts.max_lines { return .None }
+    let total = if chars { count } else { lines.len() }
+    let unit = if chars { "chars" } else { "lines" }
+    let head = std.num.min(total, if chars { opts.head_chars } else { opts.head_lines })
+    let tail = std.num.min(total - head, if chars { opts.tail_chars } else { opts.tail_lines })
+    let hidden = total - head - tail
+    let body = ""
+    if chars { body.push(output[0..strings.offset(output, head)]) }
+    else {
+        for i in 0..head { if i > 0 { body.push("\n") }; body.push(lines[i]) }
+    }
+    body.push("\n\n<...$hidden $unit omitted...>\n\n")
+    if chars { body.push(output[strings.offset(output, total - tail)..output.len]) }
+    else {
+        for i in total - tail..total { if i > total - tail { body.push("\n") }; body.push(lines[i]) }
+    }
+    .Some(OutputClip { unit, total, head, tail, hidden, body })
+}
+
+pub fn render(clip: OutputClip, path: str) -> str {
+    let text = "<system-reminder>Output truncated due to length. Showing first ${clip.head} and last ${clip.tail} ${clip.unit} of ${clip.total} ${clip.unit}."
+    if path != "" { text.push(" Use Read (with offset/limit) or rg to inspect specific sections. Full output saved to: $path ") }
+    text.push("</system-reminder>\n\n")
+    text.push(clip.body)
+    text
+}
+
+/// Let the runtime schedule pruning. Only remove expired fallback artifacts.
+pub fn prune(directory: str, now_seconds: f64) -> u64 needs { std.sys.Fs } {
+    if !std.path.is_abs(directory) { return 0 }
+    let entries = std.sys.Fs.list(directory) ?? return 0
+    let removed: u64 = 0
+    let cutoff = now_seconds - 604800.0
+    for entry in entries {
+        let name = entry.name
+        let log = name.starts_with("klaude-") && name.ends_with(".log")
+        let web = name.starts_with("klaude-webfetch-") &&
+            (name.ends_with(".txt") || name.ends_with(".pdf") || name.ends_with(".bin"))
+        if !log && !web { continue }
+        let path = std.path.join(directory, name)
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if st.kind == .File && st.modified.ns.to_f64() / 1_000_000_000.0 < cutoff {
+            std.sys.Fs.remove(path) ?? continue
+            removed += 1
+        }
+    }
+    removed
+}

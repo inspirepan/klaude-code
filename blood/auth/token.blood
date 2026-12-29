@@ -1,0 +1,140 @@
+namespace auth
+
+priv const AUTH_TOKEN_URL: str = "https://auth.openai.com/api/accounts/oauth/token"
+
+// In particular, keep provider keys and SSLKEYLOGFILE out of child environments.
+priv fn auth_child_env(names: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+    for name in names {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { env.push("$name=$value") }
+    }
+    env
+}
+
+priv fn auth_form(fields: Vec<(str, str)>) -> str {
+    let body = ""
+    for field in fields {
+        if body.len() > 0 { body.push("&") }
+        std.url.push_query(mut body, field.0, field.1)
+    }
+    body
+}
+
+priv fn auth_header_value(token: str) -> bool {
+    if token == "" { return false }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn auth_run(cmd: std.sys.Command, body: str, stop: std.tasks.CancelSource) -> std.sys.Output
+    needs { std.sys.Process } fails { AuthError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        _ => fail auth_error("Cannot start the system HTTP client."),
+    }
+    child.write_all(body) catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            fail auth_error("Failed to send the token request.")
+        },
+    }
+    child.close_stdin()
+    loop {
+        // On process shutdown, give a pending token rotation a short chance to finish.
+        let stopping = stop.is_cancelled()
+        let interval = if stopping { 250_000_000u64 } else { 25_000_000u64 }
+        match try child.wait_within(interval) {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) if !stopping => continue,
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail auth_error("The token request did not complete.")
+            },
+        }
+    }
+    std.sys.IoChild.close(move child) catch {
+        _ => fail auth_error("The token request did not complete."),
+    }
+}
+
+priv fn auth_retry_connect(code: u8, stats: Vec<str>) -> bool {
+    // A timeout after sending the authorization code must never replay the request.
+    (code == 5 || code == 6 || code == 7 || code == 28 || code == 35)
+        && stats.len() == 3 && stats[0] == "000" && stats[1] == "0" && stats[2] == "0"
+}
+
+priv fn auth_token_failure(action: str, status: u64, data: std.json.Value) -> AuthError {
+    // A provider can echo a submitted credential. Never print the response body.
+    let code = json.str(json.get(data, "error"), "code")
+    if code == "" { code = json.str(data, "error") }
+    let message = "$action failed (HTTP $status)"
+    if code == "invalid_grant" || code == "refresh_token_invalidated" || code == "refresh_token_reused" {
+        message.push(": $code")
+    }
+    if action == "Token refresh" && (status == 400 || status == 401) {
+        message.push("\nChatGPT session is no longer valid. Log in again with 'klaude login chatgpt'.")
+    }
+    auth_error(message)
+}
+
+priv fn auth_token_env() -> Vec<str> needs { std.sys.Env } {
+    auth_child_env([
+        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
+    ])
+}
+
+priv fn auth_post_token(url: str, body: str, action: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env } fails { AuthError } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    auth_exchange(url, body, action, auth_token_env(), stop)?
+}
+
+priv fn auth_exchange(url: str, body: str, action: str, env: Vec<str>, stop: std.tasks.CancelSource)
+    -> std.json.Value needs { std.sys.Process } fails { AuthError } {
+    for timeout in [5u64, 5u64, 30u64] {
+        if stop.is_cancelled() { fail auth_error("$action interrupted.") }
+        let cmd = std.sys.command("/usr/bin/curl")
+        cmd.env = .Some(env.clone())
+        // -q must be first. Ignore .curlrc and pass sensitive form data only over stdin.
+        cmd.args = [
+            "-q", "--silent", "--proto", "=https", "--connect-timeout", "$timeout",
+            "--max-time", "${timeout + 30}", "--max-filesize", "1048576",
+            "--data-binary", "@-", "--write-out", "\n%{response_code} %{size_request} %{size_upload}", url.clone(),
+        ]
+        cmd.timeout_ns = (timeout + 35) * 1_000_000_000
+        let output = auth_run(cmd, body, stop)?
+        let parts = output.stdout.rsplit_once("\n") catch {
+            _ => fail auth_error("$action failed. Check the network connection."),
+        }
+        let stats = parts.after.split_whitespace()
+        let .Code(code) = output.status else { fail auth_error("$action interrupted.") }
+        if code != 0 {
+            if timeout == 5 && auth_retry_connect(code, stats) { continue }
+            fail auth_error("$action failed (curl $code). Check the network connection.")
+        }
+        if stats.len() != 3 { fail auth_error("Invalid token response.") }
+        let status = std.num.parse_u64(stats[0]) ?? 0
+        let data = json.parse(parts.before)
+        if status != 200 { fail auth_token_failure(action, status, data) }
+        if !data.is_object() { fail auth_error("Token response must be a JSON object") }
+        return data
+    }
+    fail auth_error("$action failed.")
+}
+
+priv fn auth_access(data: std.json.Value) -> str fails { AuthError } {
+    let token = json.str(data, "access_token")
+    if !auth_header_value(token) { fail auth_error("Token response is missing access_token") }
+    token
+}
+
+priv fn auth_expiry(data: std.json.Value, now: i64) -> i64 fails { AuthError } {
+    let seconds = if json.has(data, "expires_in") { json.f64(data, "expires_in") } else { 3600.0 }
+    if !(seconds >= 1.0 && seconds <= 9_223_372_036.0 - now.to_f64()) {
+        fail auth_error("Token response has invalid expires_in")
+    }
+    now + seconds.to_i64()
+}

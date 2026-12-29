@@ -1,0 +1,84 @@
+namespace llm
+
+@derive(Copy, Eq, Show)
+pub enum Inference { Reply, Compact }
+
+@derive(Copy, Eq)
+priv enum Protocol { Chat, Router, Responses, ChatGPT, Anthropic, Bedrock, Google, Unknown }
+
+pub fn protocol_of(model: std.json.Value) -> Protocol {
+    match json.str(model, "protocol") {
+        "openai" => .Chat,
+        "openrouter" => .Router,
+        "responses" => .Responses,
+        "chatgpt_oauth" => .ChatGPT,
+        "anthropic" => .Anthropic,
+        "bedrock" => .Bedrock,
+        "google" => .Google,
+        _ => .Unknown
+    }
+}
+
+priv fn llm_option(mut obj: std.json.Value, key: str, value: std.json.Value) {
+    if !(value is .Null) { json.set(mut obj, key, value) }
+}
+
+priv fn llm_string(mut obj: std.json.Value, key: str, value: str) {
+    if value != "" { json.set(mut obj, key, json.s(value)) }
+}
+
+pub fn bare_id(id: str) -> str {
+    let lower = std.text.ascii_lower_str(id)
+    let pair = std.text.rsplit_once(lower, "/") ?? std.text.Pair { before: "", after: lower.clone() }
+    pair.after
+}
+
+priv fn llm_adaptive(id: str) -> bool {
+    strings.contains_any(std.text.ascii_lower_str(id).replace(".", "-"),
+        ["opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-4-6", "sonnet-5", "haiku-5", "fable-5"])
+}
+
+priv fn llm_temperature_supported(id: str) -> bool {
+    !strings.contains_any(std.text.ascii_lower_str(id).replace(".", "-"),
+        ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5", "gemini-4"])
+}
+
+pub fn gpt5(id: str) -> bool { strings.contains_any(std.text.ascii_lower_str(id), ["gpt-5", "gpt-6"]) }
+
+priv fn llm_max_tokens(model: std.json.Value) -> std.json.Value {
+    if json.get(model, "max_tokens") is .Null { json.u(32_000) } else { json.get(model, "max_tokens") }
+}
+
+priv fn llm_args(part: std.json.Value) -> std.json.Value {
+    let raw = json.str(part, "arguments_json")
+    if raw == "" { return json.obj([]) }
+    let parsed = std.json.Value.parse(raw) ?? json.obj([("_raw", json.s(raw))])
+    let value = json.canonical(parsed)
+    if value.is_object() { value } else { json.obj([("_value", value)]) }
+}
+
+priv fn llm_schema(tool: std.json.Value) -> std.json.Value {
+    json.canonical(kc.tool_parameters(tool))
+}
+
+priv fn llm_text(text: str) -> std.json.Value { json.obj([("type", json.s("text")), ("text", json.s(text))]) }
+
+priv fn llm_texts(parts: Vec<std.json.Value>, sep: str) -> str {
+    let texts: Vec<str> = []
+    for p in parts { if json.str(p, "type") == "text" { texts.push(json.str(p, "text")) } }
+    std.text.join(texts, sep)
+}
+
+priv fn llm_native(part: std.json.Value, id: str) -> bool {
+    let original = json.str(part, "model_id")
+    original == "" || id == "" || original == id
+}
+
+priv fn llm_foreign_thoughts(parts: Vec<std.json.Value>, id: str) -> str {
+    let texts: Vec<str> = []
+    for p in parts {
+        if json.str(p, "type") == "thinking_text" && !llm_native(p, id) { texts.push(json.str(p, "text")) }
+    }
+    let body = std.text.join(texts, "\n")
+    if texts.len() == 0 { "" } else { "<thinking>\n$body\n</thinking>" }
+}

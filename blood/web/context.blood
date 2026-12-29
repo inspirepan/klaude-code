@@ -1,0 +1,77 @@
+namespace web
+
+priv struct WebContext {
+    expires: u64, payload: str,
+}
+
+priv fn web_str(value: std.json.Value, key: str, allow_empty: bool = false) -> std.json.Value {
+    let .Some(v) = value.get_view(key) else { return .Null }
+    let .Some(s) = v.as_str() else { return .Null }
+    if allow_empty || !s.is_empty() { .Str(move s) } else { .Null }
+}
+
+// Only display fields recorded by the session belong in the inspector.
+priv fn web_thinking(thinking: std.json.Value) -> std.json.Value {
+    if !thinking.is_object() { return .Null }
+    let out = std.json.object()
+    for key in ["reasoning_effort", "reasoning_mode", "reasoning_context", "reasoning_summary", "type", "budget_tokens"] {
+        let .Some(value) = thinking.get_view(key) else { continue }
+        if value.is_null() || value.is_str() || (key == "budget_tokens" && value.is_number()) {
+            out.push(key, value)
+        }
+    }
+    out.finish()
+}
+
+priv fn web_cold_model(meta: std.json.Value) -> std.json.Value {
+    json.obj([
+        ("provider", .Null), ("protocol", .Null), ("model", web_str(meta, "model_name", true)),
+        ("model_config_name", web_str(meta, "model_config_name", true)),
+        ("effort", web_str(meta, "model_effort", true)), ("max_tokens", .Null),
+        ("context_limit", .Null), ("temperature", .Null), ("verbosity", .Null),
+        ("thinking", web_thinking(json.get(meta, "model_thinking"))), ("fast_mode", .Null),
+        ("cache_retention", .Null), ("supports_vision", .Null),
+    ])
+}
+
+priv fn web_rebuild(session: WebSession, home: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let meta = session.meta
+    let vanilla = json.bool(meta, "vanilla")
+    let agent = json.str(meta, "agent_type")
+    let name = json.str(meta, "model_name")
+    if name == "" { name = json.str(meta, "model_config_name") }
+    let profile = json.obj([("model_id", json.s(name)), ("unattended", json.b(sessions.unattended(meta)))])
+    let system = prompts.system_prompt(profile, agent, home, session.work, vanilla)
+    if system.is_empty() {
+        return json.obj([
+            ("available", json.b(false)), ("source", .Null), ("system_prompt", .Null),
+            ("tools", .Null), ("model", .Null),
+            ("reason", json.s("rebuild failed: KeyError: 'Unknown sub agent type: $agent'")),
+        ])
+    }
+    let tools: Vec<std.json.Value> = []
+    let config: std.json.Value = if !vanilla && prompts.tool_names(profile, agent, false).contains("Agent") { cfg.load(home) } else { .Null }
+    for tool in prompts.configured_tools(profile, agent, vanilla, config) {
+        tools.push(json.obj([
+            ("name", json.get(tool, "name")), ("description", json.get(tool, "description")), ("parameters", kc.tool_parameters(tool)),
+        ]))
+    }
+    json.obj([
+        ("available", json.b(true)), ("source", json.s("rebuilt")), ("system_prompt", json.s(system)),
+        ("tools", json.arr(tools)), ("model", web_cold_model(meta)), ("reason", .Null),
+    ])
+}
+
+priv fn web_context(mut cache: Map<str, WebContext>, session: WebSession, home: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    cache.retain { _, entry => entry.expires > now }
+    if cache.get_view(session.id) is .Some(hit) { return web_reply(200, WEB_JSON, hit.payload) }
+    let payload = web_rebuild(session, home).encode()
+    let response = web_reply(200, WEB_JSON, payload)
+    cache.insert(session.id.clone(), WebContext { expires: std.sys.Clock.now() + 30_000_000_000, payload: move payload })
+    response
+}

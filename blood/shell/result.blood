@@ -1,0 +1,146 @@
+namespace shell
+
+priv fn shell_message(tool: str, status: str, text: str, extra: std.json.Value) -> std.json.Value {
+    json.obj([("role", json.s("tool")), ("tool_name", json.s(tool)), ("call_id", json.s("")), ("status", json.s(status)),
+        ("output_text", json.s(text)), ("parts", json.arr([])), ("ui_extra", extra.clone()), ("side_effects", .Null)])
+}
+
+priv fn shell_oneline(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+priv fn shell_chomp(s: str) -> str {
+    let end = std.text.rskip_bytes(s, s.len, { c => c == 10 })
+    s[0..end].clone()
+}
+
+priv fn shell_preview(task: Task) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(task.snapshot.output_path) ?? return ""
+    let size = st.len
+    if size == 0 { return "" }
+    let page = shell_page(task, size.saturating_sub(512), 512) ?? return ""
+    let lines = page.output.lines()
+    std.text.join(lines.slice(lines.len().saturating_sub(6), lines.len()), "\n").trim_end()
+}
+
+priv fn shell_receipt(task: Task) -> std.json.Value needs { std.sys.Fs } {
+    let summary = shell_oneline(task.snapshot.command)
+    let cmd = if summary.char_count() > 120 { "${summary[0..strings.offset(summary, 119)]}…" } else { summary }
+    let id = task.snapshot.task_id
+    let text = "Shell task $id is ${status(task.snapshot.status)} in background.\nCommand: $cmd\nLog: ${task.snapshot.output_path}\nUse ManageShell with this task_id for output, wait, or stop."
+    let tail = shell_preview(task)
+    if tail != "" { text.push("\nOutput tail:\n$tail") }
+    shell_message("Bash", "success", text, .Null)
+}
+
+// Keep a bounded head and tail for large streams. The full merged file remains on disk.
+priv fn shell_stream_text(path: str, limit: u64 = SHELL_PAGE_MAX) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail std.sys.io(.Invalid, "shell stream") }
+    let data = std.bytes.Bytes.new()
+    if st.len <= limit {
+        let _ = std.sys.Fs.read_at(fd, 0, st.len, mut data)?
+        return shell_plain(data.view_of())
+    }
+    let half = limit / 2
+    let tail = limit - half
+    let _ = std.sys.Fs.read_at(fd, 0, half, mut data)?
+    let head_end = std.bytes.utf8_safe_prefix_len(data.view_of(), data.len())
+    let text = shell_plain(data.view_range(0, head_end))
+    data.clear()
+    let n = std.sys.Fs.read_at(fd, st.len - tail, tail, mut data)?
+    let at = 0u64
+    while at < n && (data.byte(at) & 0xc0) == 0x80 { at += 1 }
+    let omitted = st.len - head_end - (n - at)
+    text.push("\n... $omitted bytes omitted ...\n")
+    text.push(shell_plain(data.view_range(at, n)))
+    text
+}
+
+pub fn preserve(snapshot: Snapshot) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = snapshot.output_path
+    let dir = std.path.parent(std.path.parent(src) ?? "") ?? ""
+    let outputs = "$dir/tool_outputs"
+    std.sys.Fs.create_dir_mode(outputs, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => if !(std.sys.Fs.lstat(outputs)?.kind is .Dir) { fail std.sys.io(.NotDir, outputs) },
+        _ => ?,
+    }
+    let dest = "$outputs/klaude-bash-${snapshot.task_id}.log"
+    if !(std.sys.Fs.lstat(src)?.kind is .File) { fail std.sys.io(.Invalid, src) }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dest)) catch {
+        std.sys.IoError { kind: .Exists, .. } => if !(std.sys.Fs.lstat(dest)?.kind is .File) { fail std.sys.io(.Invalid, dest) },
+        _ => { let _ = std.sys.Fs.copy_file_with(src, dest, .{ overwrite: .FailIfExists })? },
+    }
+    dest
+}
+
+pub fn bounded_result(snapshot: Snapshot, output: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(clip) = outputs.clip(output, output.char_count(), outputs.Limits {}) else { return output.clone() }
+    outputs.render(clip, preserve(snapshot)?)
+}
+
+priv fn shell_interrupt_text(task: Task, out: str, err: str, elapsed: u64) -> str {
+    let seconds = ""
+    std.text.push_f64(mut seconds, elapsed.to_f64() / 1000.0, 2)
+    let text = "Interrupted by user after $seconds seconds running: ${task.snapshot.command}"
+    if shell_chomp(out) != "" { text.push("\n[stdout before interrupt]\n${shell_chomp(out)}") }
+    if shell_chomp(err) != "" { text.push("\n[stderr before interrupt]\n${shell_chomp(err)}") }
+    text
+}
+
+/// Capture the foreground output without blocking the event loop on process shutdown.
+pub fn interrupted_output(task: Task) -> str needs { std.sys.Fs, std.sys.Clock } {
+    // Wait only for pending pipe bytes, never for the process group's termination grace period.
+    if task.interrupted {
+        let deadline = shell_time_ms() + 40
+        while shell_time_ms() < deadline && shell_observe(task, false) is .Running {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let base = shell_log_base(task) ?? return "[Request interrupted by user for tool use]"
+    let out = shell_stream_text("$base.stdout") ?? ""
+    let err = shell_stream_text("$base.stderr") ?? ""
+    let elapsed = if task.worker is .Some(worker) { shell_time_ms().saturating_sub(worker.started) } else { task.elapsed_ms }
+    let text = shell_interrupt_text(task, out, err, elapsed)
+    bounded_result(task.snapshot, text) ?? text
+}
+
+priv fn shell_foreground(task: Task) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = shell_log_base(task)?
+    let out = shell_stream_text("$base.stdout")?
+    let err = shell_stream_text("$base.stderr")?
+    let reason = task.snapshot.reason.clone() ?? ""
+    let cancelled = task.interrupted && task.snapshot.status == .Stopped
+    if reason != "" || task.snapshot.exit_code is .None {
+        if cancelled {
+            let text = shell_interrupt_text(task, out, err, task.elapsed_ms)
+            return shell_message("Bash", "aborted", bounded_result(task.snapshot, text)?, .Null)
+        }
+        let text = if reason == "" { status(task.snapshot.status) } else { reason }
+        if out != "" { text.push("\n[stdout before timeout]\n${shell_chomp(out)}") }
+        if err != "" { text.push("\n[stderr before timeout]\n${shell_chomp(err)}") }
+        return shell_message("Bash", "error", bounded_result(task.snapshot, text)?, .Null)
+    }
+    let rc = task.snapshot.exit_code ?? 0
+    let text = ""
+    if rc == 0 {
+        text.push(out)
+        if err.trim_view() != "" {
+            if out != "" { text.push("\n") }
+            text.push("[stderr]\n$err")
+        }
+    } else {
+        text.push("Command exited with code $rc\n")
+        if out.trim_view() != "" { text.push("[stdout]\n$out\n") }
+        if err.trim_view() != "" { text.push("[stderr]\n$err") }
+    }
+    let extra = json.obj([("type", json.s("bash")), ("exit_code", json.i(rc))])
+    shell_message("Bash", "success", bounded_result(task.snapshot, shell_chomp(text))?, extra)
+}
+
+pub fn tool_result(task: Task) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if task.snapshot.task_id == "" { return .Some(shell_message("Bash", "error", task.snapshot.reason.clone() ?? "", .Null)) }
+    if task.snapshot.background { return .Some(shell_receipt(task)) }
+    if task.active() { return .None }
+    .Some(shell_foreground(task) catch { e => shell_message("Bash", "error", "Execution error: $e", .Null) })
+}

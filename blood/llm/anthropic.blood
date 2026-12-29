@@ -1,0 +1,305 @@
+namespace llm
+
+priv fn llm_anthropic_system(history: Vec<LlmInput>, system: str, retention: str) -> std.json.Value {
+    let identity = llm_text("You are Claude Code, Anthropic's official CLI for Claude.")
+    llm_cache(mut identity, retention)
+    let blocks: Vec<std.json.Value> = [identity]
+    for text in kc.llm_system_parts(system) {
+        if text.trim() == "" { continue }
+        let block = llm_text(text)
+        llm_cache(mut block, retention)
+        blocks.push(move block)
+    }
+    let explicit = blocks.len() > 1
+    for msg in history {
+        if msg.role != "system" { continue }
+        let text = llm_texts(msg.parts, "\n")
+        if text.trim() != "" { blocks.push(llm_text(text)) }
+    }
+    let n = blocks.len()
+    if !explicit && n > 1 { llm_cache(mut blocks[n - 1], retention) }
+    json.arr(blocks)
+}
+
+priv fn llm_anthropic_tools(tools: Vec<std.json.Value>, id: str) -> std.json.Value {
+    let schemas: Vec<std.json.Value> = []
+    let eager = llm_adaptive(id) && !std.text.ascii_lower_str(id).contains("fable-5")
+    for tool in tools {
+        let item = json.obj([
+            ("name", json.get(tool, "name")), ("description", json.get(tool, "description")),
+            ("input_schema", llm_schema(tool)),
+        ])
+        if eager { json.set(mut item, "eager_input_streaming", json.b(true)) }
+        schemas.push(move item)
+    }
+    json.arr(schemas)
+}
+
+priv fn llm_anthropic_content(msg: LlmInput, mut omit: u64) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    if msg.role == "tool" { blocks.push(llm_text(msg.output)) }
+    for p in msg.parts {
+        if json.str(p, "type") == "text" && msg.role == "user" {
+            blocks.push(llm_text(json.str(p, "text")))
+        } else if llm_is_image(p) {
+            if omit > 0 {
+                omit -= 1
+                blocks.push(llm_text("[image omitted from request: image count limit]"))
+                continue
+            }
+            let url = json.str(p, "url")
+            let source = if url.starts_with("data:") {
+                let data = llm_inline(url)
+                json.obj([("type", json.s("base64")), ("media_type", json.s(data.0)), ("data", json.s(data.1))])
+            } else { json.obj([("type", json.s("url")), ("url", json.s(url))]) }
+            blocks.push(json.obj([("type", json.s("image")), ("source", source)]))
+        }
+    }
+    if blocks.len() == 0 { blocks.push(llm_text("")) }
+    blocks
+}
+
+priv fn llm_claude_thought(mut blocks: Vec<std.json.Value>, text: str, signature: str, unsigned: bool) {
+    if signature != "" || unsigned {
+        let block = json.obj([("type", json.s("thinking")), ("thinking", json.s(text))])
+        llm_string(mut block, "signature", signature)
+        blocks.push(move block)
+    } else if text.trim() != "" {
+        blocks.push(llm_text("<thinking>\n${text.trim()}\n</thinking>"))
+    }
+}
+
+priv fn llm_anthropic_assistant(msg: LlmInput, id: str) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    let deepseek = id.starts_with("deepseek-")
+    let unsigned = deepseek || std.text.ascii_lower_str(id).contains("kimi")
+    let insert_empty = deepseek
+    if deepseek {
+        for part in msg.parts {
+            if json.str(part, "type") == "thinking_text" && llm_native(part, id) { insert_empty = false }
+        }
+    }
+    let pending: Option<str> = .None
+    for p in msg.parts {
+        let kind = json.str(p, "type")
+        if kind == "thinking_text" {
+            if llm_native(p, id) { pending = .Some(json.str(p, "text")) }
+            else { llm_claude_thought(mut blocks, json.str(p, "text"), "", false) }
+            continue
+        }
+        if kind == "thinking_signature" {
+            if !llm_native(p, id) || json.bool(p, "standalone") { continue }
+            let signature = json.str(p, "signature")
+            if signature != "" || unsigned {
+                let text = if pending is .Some(t) { t.clone() } else { "" }
+                llm_claude_thought(mut blocks, text, signature, unsigned)
+                pending = .None
+            }
+            continue
+        }
+        if pending is .Some(text) {
+            llm_claude_thought(mut blocks, text, "", unsigned)
+            pending = .None
+        }
+        if kind == "text" { blocks.push(llm_text(json.str(p, "text"))) }
+        else if kind == "tool_call" {
+            if insert_empty {
+                llm_claude_thought(mut blocks, "", "", true)
+                insert_empty = false
+            }
+            blocks.push(json.obj([
+                ("type", json.s("tool_use")), ("id", json.get(p, "call_id")),
+                ("name", json.get(p, "tool_name")), ("input", llm_args(p)),
+            ]))
+        }
+    }
+    if pending is .Some(text) { llm_claude_thought(mut blocks, text, "", unsigned) }
+    blocks
+}
+
+priv fn llm_anthropic_cache(mut messages: Vec<std.json.Value>, retention: str) {
+    if retention == "none" { return }
+    for offset in 0..messages.len() {
+        let i = messages.len() - offset - 1
+        let parts = json.array(messages[i], "content")
+        for k in 0..parts.len() {
+            let j = parts.len() - k - 1
+            let kind = json.str(parts[j], "type")
+            if kind == "text" && json.str(parts[j], "text").trim() == "" { continue }
+            if strings.one_of(kind, ["text", "image", "tool_use", "tool_result"]) {
+                llm_cache(mut parts[j], retention)
+                json.set(mut messages[i], "content", json.arr(parts))
+                return
+            }
+        }
+    }
+}
+
+priv fn llm_anthropic_history(history: Vec<LlmInput>, id: str, retention: str, mut count: u64) -> std.json.Value {
+    for msg in history {
+        if msg.role == "user" || msg.role == "tool" {
+            for p in msg.parts { if llm_is_image(p) { count += 1 } }
+        }
+    }
+    let omit: u64 = 0
+    if count > 100 {
+        omit = count - 100
+        count = 100
+    }
+    let messages: Vec<std.json.Value> = []
+    let tools: Vec<std.json.Value> = []
+    for msg in history {
+        if msg.role == "tool" {
+            tools.push(json.obj([
+                ("type", json.s("tool_result")), ("tool_use_id", json.s(msg.call_id)), ("is_error", json.b(msg.failed)),
+                ("content", json.arr(llm_anthropic_content(msg, mut omit))),
+            ]))
+            continue
+        }
+        if msg.role != "assistant" && msg.role != "user" { continue }
+        if tools.len() > 0 {
+            messages.push(llm_chat_message("user", json.arr(tools)))
+            tools = []
+        }
+        let blocks = if msg.role == "assistant" { llm_anthropic_assistant(msg, id) }
+            else { llm_anthropic_content(msg, mut omit) }
+        messages.push(llm_chat_message(msg.role, json.arr(blocks)))
+    }
+    if tools.len() > 0 { messages.push(llm_chat_message("user", json.arr(tools))) }
+    llm_anthropic_cache(mut messages, retention)
+    json.arr(messages)
+}
+
+priv fn llm_anthropic_options(mut body: std.json.Value, model: std.json.Value, first_party: bool) -> Vec<str> {
+    let id = json.str(model, "model_id")
+    let thinking = json.get(model, "thinking")
+    let kind = json.str(thinking, "type")
+    let adaptive = llm_adaptive(id) && kind == "adaptive"
+    let betas: Vec<str> = []
+    if !adaptive { betas.push("interleaved-thinking-2025-05-14") }
+    if llm_temperature_supported(id) {
+        let value = if json.f64(model, "temperature") != 0.0 { json.get(model, "temperature") } else { json.f(1.0) }
+        json.set(mut body, "temperature", value)
+    }
+    if strings.one_of(kind, ["enabled", "disabled", "adaptive"]) {
+        let config = json.obj([("type", json.s(kind))])
+        if adaptive {
+            if first_party && std.text.ascii_lower_str(id).contains("opus-5-5") {
+                json.set(mut config, "display", json.s("updates"))
+                betas.push("thinking-display-updates-2026-08-18")
+            } else { json.set(mut config, "display", json.s("summarized")) }
+        } else if kind == "enabled" {
+            let budget = json.i64(thinking, "budget_tokens")
+            json.set(mut config, "budget_tokens", json.i(if budget != 0 { budget } else { 2048 }))
+        }
+        json.set(mut body, "thinking", config)
+        if kind != "disabled" {
+            let edit = json.obj([("type", json.s("clear_thinking_20251015")), ("keep", json.s("all"))])
+            json.set(mut body, "context_management", json.obj([("edits", json.arr([edit]))]))
+            betas.push("context-management-2025-06-27")
+        }
+    }
+    if json.str(model, "effort") != "" {
+        json.set(mut body, "output_config", json.obj([("effort", json.get(model, "effort"))]))
+    }
+    if json.bool(model, "fast_mode") {
+        json.set(mut body, "speed", json.s("fast"))
+        betas.push("fast-mode-2026-02-01")
+    }
+    betas
+}
+
+@derive(Copy)
+priv struct LlmClaudeLimit { size: u64, count: u64, max_count: u64 }
+
+priv fn llm_trim_images(mut blocks: Vec<std.json.Value>, mut limit: LlmClaudeLimit) {
+    for block in mut blocks {
+        if limit.size <= 15 * 1024 * 1024 && limit.count <= limit.max_count { break }
+        if json.str(block, "type") == "tool_result" {
+            let nested = json.array(block, "content")
+            llm_trim_images(mut nested, mut limit)
+            json.set(mut block, "content", json.arr(nested))
+        } else if json.str(block, "type") == "image" && json.str(json.get(block, "source"), "type") == "base64" {
+            let note = llm_text("[image omitted from request: request size limit]")
+            llm_option(mut note, "cache_control", json.get(block, "cache_control"))
+            limit.size = limit.size - block.encode().len + note.encode().len
+            limit.count -= 1
+            block = move note
+        }
+    }
+}
+
+priv fn llm_anthropic(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>, mut headers: std.json.Value,
+                      first_party: bool, single: bool, mut retry_single: bool) -> std.json.Value {
+    let id = json.str(model, "model_id")
+    let retention = json.str(model, "cache_retention")
+    let choice = json.obj([("type", json.s("auto")), ("disable_parallel_tool_use", json.b(false))])
+    let count: u64 = 0
+    let bedrock = protocol_of(model) == .Bedrock
+    let maximum = if json.i64(model, "max_tokens") == 0 { json.u(32_000) } else { json.get(model, "max_tokens") }
+    let body = json.obj([("tool_choice", choice), ("max_tokens", maximum)])
+    let betas = llm_anthropic_options(mut body, model, first_party)
+    if betas.len() > 0 { json.set(mut headers, "anthropic-beta", json.s(std.text.join(betas, ","))) }
+    if bedrock {
+        json.set(mut body, "anthropic_version", json.s("bedrock-2023-05-31"))
+        let flags: Vec<std.json.Value> = []
+        for beta in betas { flags.push(json.s(beta)) }
+        if flags.len() > 0 { json.set(mut body, "anthropic_beta", json.arr(flags)) }
+    } else {
+        json.set(mut body, "model", json.s(id))
+        json.set(mut body, "stream", json.b(true))
+    }
+    json.set(mut body, "system", llm_anthropic_system(history, system, retention))
+    json.set(mut body, "tools", llm_anthropic_tools(tools, id))
+    json.set(mut body, "messages", llm_anthropic_history(history, id, retention, mut count))
+    let size = body.encode().len
+    if size <= 20_000_000 && !single { return body }
+    let limit = LlmClaudeLimit { size, count, max_count: if single { 20 } else { 100 } }
+    let messages = json.array(body, "messages")
+    for msg in mut messages {
+        if limit.size <= 15 * 1024 * 1024 && limit.count <= limit.max_count { break }
+        let blocks = json.array(msg, "content")
+        llm_trim_images(mut blocks, mut limit)
+        json.set(mut msg, "content", json.arr(blocks))
+    }
+    if limit.size > 20_000_000 {
+        let bytes = outputs.commas(limit.size)
+        return json.obj([("error", json.s("Anthropic request is $bytes UTF-8 JSON bytes after removing inline images (limit 20,000,000 bytes). Shorten the input or compact the conversation and try again."))])
+    }
+    retry_single = !single && count > 20 && limit.count <= 20
+    json.set(mut body, "messages", json.arr(messages))
+    body
+}
+
+// Hash the exact post-budget wire images, including images nested in tool results.
+priv fn llm_claude_hashes(content: std.json.Value, mut hashes: Vec<std.json.Value>) {
+    if content is .List { items } {
+        for i in 0..items.len() {
+            let kind = json.str(items.get(i), "type")
+            if kind == "tool_result" {
+                if items.get(i).get_view("content") is .Some(parts) { llm_claude_hashes(parts, mut hashes) }
+            } else if kind == "image" {
+                if items.get(i).get_view("source") is .Some(source) {
+                    let digest = std.crypto.Sha256.new()
+                    if json.str(source, "type") == "base64" {
+                        digest.update(json.str(source, "media_type"))
+                        digest.update(json.str(source, "data"))
+                    } else { digest.update(json.str(source, "url")) }
+                    hashes.push(json.s(std.enc.hex_32(digest.finish())))
+                }
+            }
+        }
+    }
+}
+
+priv fn llm_image_hashes(body: std.json.Value) -> std.json.Value {
+    let hashes: Vec<std.json.Value> = []
+    if body.get_view("messages") is .Some(messages) {
+        if messages is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).get_view("content") is .Some(content) { llm_claude_hashes(content, mut hashes) }
+            }
+        }
+    }
+    json.arr(hashes)
+}

@@ -1,0 +1,72 @@
+namespace retrieval
+
+priv const RETRIEVAL_SAVED: str = "[Full content saved to "
+
+// Keep the original spelling for file names and search titles, including spaces and IDNs.
+@derive(Copy)
+priv struct RetrievalRawUrl { netloc: view str = "", path: view str = "" }
+
+priv fn retrieval_raw_url(url: str) -> RetrievalRawUrl from { url } {
+    let start = if url.starts_with("//") { 2u64 } else { (url.find("://") ?? return RetrievalRawUrl {}) + 3 }
+    let slash = std.bytes.find_byte3(url, start, url.len, '/', '?', '#')
+    let end = std.bytes.find_byte2(url, slash, url.len, '?', '#')
+    let path: view str = url[slash..end]
+    RetrievalRawUrl { netloc: url[start..slash], path: path[0..retrieval_params(path)] }
+}
+
+priv fn retrieval_pdf_url(url: str) -> bool {
+    let path = retrieval_raw_url(url).path.to_owned().ascii_lower_str()
+    path.ends_with(".pdf") || path.contains("/pdf/")
+}
+
+priv fn retrieval_stem(url: str, nonce: str) -> str {
+    let raw = retrieval_raw_url(url)
+    let host = raw.netloc.to_owned()
+    let name = if (try host.rsplit_once("@")) is .Ok(pair) { pair.after.clone() } else { host }
+    let path = raw.path.to_owned().trim_matches("/")
+    if path != "" { name.push("_$path") }
+    let prefix = ""
+    for c in name.chars() {
+        if prefix.len == 60 { break }
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') {
+            prefix.push_char(c)
+        } else { prefix.push("_") }
+    }
+    let hash = std.enc.hex_str(std.crypto.sha256(url))
+    "${prefix}_${hash[0..10]}_${nonce[0..8]}"
+}
+
+pub fn prune(dir: str) needs { std.sys.Fs, std.sys.Clock, Cache } {
+    if !Cache.should_prune(std.sys.Clock.now()) { return }
+    let _ = outputs.prune(dir, kc.now())
+}
+
+priv fn retrieval_save(dir: str, url: str, bytes: [u8], ext: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Cache } {
+    let nonce = kc.id()
+    if nonce.len < 8 { return "" }
+    std.sys.Fs.make_dir_all(dir) ?? return ""
+    prune(dir)
+    let path = std.path.join(dir, "klaude-webfetch-${retrieval_stem(url, nonce)}$ext")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) ?? return ""
+    let written = try { std.sys.Fs.write_all(fd, bytes)? }
+    let closed = try { std.sys.Fs.close(move fd)? }
+    if written is .Err(_) || closed is .Err(_) {
+        std.sys.Fs.remove(path) ?? ()
+        return ""
+    }
+    path
+}
+
+/// The existing output path is runtime metadata, excluded from the serialized tool message.
+pub fn output_path(result: std.json.Value) -> str needs { std.sys.Fs } {
+    if json.str(result, "status") != "success" { return "" }
+    let .Some(output) = result.get_view("output_text") else { return "" }
+    let .Some(text) = output.as_str_view() else { return "" }
+    if !text.starts_with(RETRIEVAL_SAVED) { return "" }
+    let end = text.find("]\n") ?? return ""
+    if end <= RETRIEVAL_SAVED.len { return "" }
+    let path = text[RETRIEVAL_SAVED.len..end].clone()
+    let st = std.sys.Fs.stat(path) ?? return ""
+    if st.kind is .File { path } else { "" }
+}

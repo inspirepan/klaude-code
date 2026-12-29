@@ -1,0 +1,237 @@
+namespace ctx
+
+priv const CTX_COST_VERSION: u64 = 4
+// Python reads v4 rows and ignores this per-session calculation revision.
+priv const CTX_BILLING_REVISION: u64 = 1
+
+priv struct CtxBill {
+    date: str = "",
+    model: str = "",
+    provider: str = "",
+    input: u64 = 0,
+    output: u64 = 0,
+    cached: u64 = 0,
+    written: u64 = 0,
+    usd: f64 = 0.0,
+    cny: f64 = 0.0,
+}
+
+priv struct CtxLedger {
+    rows: Vec<CtxBill> = [],
+    index: Map<(str, str, str), u64> = Map<(str, str, str), u64>.new(),
+}
+
+priv fn ctx_sum_bill(mut total: CtxBill, item: CtxBill) {
+    total.input = total.input.saturating_add(item.input)
+    total.output = total.output.saturating_add(item.output)
+    total.cached = total.cached.saturating_add(item.cached)
+    total.written = total.written.saturating_add(item.written)
+    total.usd += item.usd
+    total.cny += item.cny
+}
+
+priv fn ctx_add_bill(mut ledger: CtxLedger, move bill: CtxBill) {
+    let key = (bill.date.clone(), bill.model.clone(), bill.provider.clone())
+    if (try ledger.index.get(key)) is .Ok(i) {
+        ctx_sum_bill(mut ledger.rows[i], bill)
+    } else {
+        ledger.index.insert(move key, ledger.rows.len())
+        ledger.rows.push(move bill)
+    }
+}
+
+priv fn ctx_bill_usage(mut ledger: CtxLedger, date: str, meta: std.json.Value, request: bool) {
+    let .Some(usage) = meta.get_view("usage") else { return }
+    if !usage.is_object() { return }
+    let model = if request { ctx_or(json.str(usage, "model_name"), json.str(meta, "model")) } else { json.str(meta, "model_name") }
+    if model.is_empty() { return }
+    let provider = if request { ctx_or(json.str(usage, "provider"), json.str(meta, "provider")) }
+        else { ctx_or(json.str(meta, "provider"), json.str(usage, "provider")) }
+    let amount = tokens.total_cost(usage).as_f64() ?? 0.0
+    let yuan = tokens.currency(usage) == "CNY"
+    let row = CtxBill {
+        date: date.clone(), model, provider,
+        input: tokens.net(usage).saturating_add(tokens.cached(usage)), output: json.u64(usage, "output_tokens"),
+        cached: json.u64(usage, "cached_tokens"), written: json.u64(usage, "cache_write_tokens"),
+        usd: if yuan { 0.0 } else { amount }, cny: if yuan { amount } else { 0.0 },
+    }
+    ctx_add_bill(mut ledger, move row)
+}
+
+// Pydantic keeps the written calendar date even if a UTC conversion would cross midnight.
+priv fn ctx_bill_iso(value: str) -> str {
+    let day = value[0..10]
+    if value.len() == 10 {
+        return if (try std.time.parse_date(day)) is .Ok(_) { day.clone() } else { "" }
+    }
+    if value.len() < 16 || !"Tt _".contains(value[10..11]) { return "" }
+    let iso = "${day}T${value[11..]}"
+    if iso.len() == 16 || iso[16..17] != ":" { iso = "${iso[0..16]}:00${iso[16..]}" }
+    let n = iso.len()
+    if n >= 24 && "+-".contains(iso[n - 5..n - 4]) { iso = "${iso[0..n - 2]}:${iso[n - 2..]}" }
+    if (try std.time.parse_rfc3339(iso)) is .Ok(_) || (try std.time.parse_rfc3339("${iso}Z")) is .Ok(_) {
+        return day.clone()
+    }
+    ""
+}
+
+priv fn ctx_bill_date(data: std.json.Value, today: str) -> str {
+    let .Some(stamp) = data.get_view("created_at") else { return today.clone() }
+    let value = stamp.as_str() ?? ""
+    if value.len() >= 10 && value.is_ascii() && value[4..5] == "-" { return ctx_bill_iso(value) }
+    // Numeric dates use UTC and switch from seconds to milliseconds outside ±2e10.
+    let epoch = stamp.as_f64() ?? (std.num.parse_f64(value) ?? return "")
+    if !epoch.is_finite() { return "" }
+    let seconds = if epoch.abs() > 20_000_000_000.0 { epoch / 1000.0 } else { epoch }
+    let days = (seconds / 86_400.0).floor().to_i64()
+    let date = std.time.add_days_checked(std.time.civil_from_days(0), days) ?? return ""
+    if date.year < 1 || date.year > 9999 { return "" }
+    std.time.format_date(date)
+}
+
+// A cross-currency fallback cannot store both prices in one task Usage. Recover
+// only a complete set of priced steps whose counters match that task exactly.
+priv fn ctx_bill_fallback(mut ledger: CtxLedger, date: str, main: std.json.Value,
+                          events: Vec<std.json.Value>, start: u64, end: u64) -> bool {
+    let expected = json.u64(main, "step_count")
+    let .Some(total) = main.get_view("usage") else { return false }
+    if expected < 2 || !total.is_object() { return false }
+    for key in tokens.CTX_COST_KEYS { if !json.get(total, key).is_null() { return false } }
+    let rows = CtxLedger {}
+    let count = 0u64
+    let counts = [0u64; 6]
+    let currencies = Set<str>.new()
+    for i in start..end {
+        if sessions.entry_kind(events[i]) != "AssistantMessage" { continue }
+        let .Some(data) = events[i].get_view("data") else { continue }
+        if json.str(data, "stop_reason") == "error" { continue }
+        let .Some(step) = data.get_view("usage") else { continue }
+        if !step.is_object() { continue }
+        if json.str(step, "model_name").is_empty() || tokens.total_cost(step).is_null() { return false }
+        count += 1
+        for k in 0..counts.len { counts[k] = counts[k].saturating_add(json.u64(step, CTX_TOKEN_KEYS[k])) }
+        currencies.insert(tokens.currency(step))
+        ctx_bill_usage(mut rows, date, data, true)
+    }
+    if count != expected || !currencies.contains("USD") || !currencies.contains("CNY") || currencies.len() != 2 { return false }
+    for k in 0..counts.len { if counts[k] != json.u64(total, CTX_TOKEN_KEYS[k]) { return false } }
+    for row in move rows.rows { ctx_add_bill(mut ledger, move row) }
+    true
+}
+
+// Billing reads the raw ledger. Main and sub-agent usage is already in TaskMetadataItem.
+priv fn ctx_session_bills(events: Vec<std.json.Value>, today: str) -> Vec<CtxBill> {
+    let ledger = CtxLedger {}
+    let start = 0u64
+    let switched = false
+    for i in 0..events.len() {
+        let kind = sessions.entry_kind(events[i])
+        if kind == "FallbackModelConfigWarnEntry" { switched = true; continue }
+        if kind != "TaskMetadataItem" && kind != "LLMRequestEntry" { continue }
+        let .Some(data) = events[i].get_view("data") else { continue }
+        let date = ctx_bill_date(data, today)
+        if kind == "TaskMetadataItem" {
+            let owner = json.get(data, "background_task_id").is_null()
+            let main = json.get(data, "main_agent")
+            let restored = owner && switched && !date.is_empty() && ctx_bill_fallback(mut ledger, date, main, events, start, i)
+            if owner { start = i + 1; switched = false }
+            if date.is_empty() { continue }
+            if !restored { ctx_bill_usage(mut ledger, date, main, false) }
+            for meta in json.array(data, "sub_agent_task_metadata") { ctx_bill_usage(mut ledger, date, meta, false) }
+        } else if !date.is_empty() && json.str(data, "kind") == "cache_warm" {
+            ctx_bill_usage(mut ledger, date, data, true)
+        }
+    }
+    ledger.rows
+}
+
+priv fn ctx_bill_json(row: CtxBill) -> std.json.Value {
+    json.obj([("date", json.s(row.date)), ("model_name", json.s(row.model)), ("provider", json.s(row.provider)),
+        ("input_tokens", json.u(row.input)), ("output_tokens", json.u(row.output)), ("cached_tokens", json.u(row.cached)),
+        ("cache_write_tokens", json.u(row.written)), ("cost_usd", json.f(row.usd)), ("cost_cny", json.f(row.cny))])
+}
+
+priv fn ctx_cache_hit(entry: std.json.Value, stat: std.sys.Stat) -> Option<Vec<CtxBill>> {
+    if json.u64(entry, "billing_revision") != CTX_BILLING_REVISION { return .None }
+    if json.get(entry, "mtime_ns").as_i64() != .Some(stat.modified.ns) || json.get(entry, "size").as_u64() != .Some(stat.len)
+        || !json.get(entry, "entries").is_array() { return .None }
+    let rows: Vec<CtxBill> = []
+    for v in json.array(entry, "entries") {
+        if !json.get(v, "date").is_str() || !json.get(v, "model_name").is_str() { return .None }
+        for k in ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens"] {
+            if json.get(v, k).as_u64().is_none() { return .None }
+        }
+        if !json.get(v, "cost_usd").is_number() || !json.get(v, "cost_cny").is_number() { return .None }
+        rows.push(CtxBill {
+            date: json.str(v, "date"), model: json.str(v, "model_name"), provider: json.str(v, "provider"),
+            input: json.u64(v, "input_tokens"), output: json.u64(v, "output_tokens"),
+            cached: json.u64(v, "cached_tokens"), written: json.u64(v, "cache_write_tokens"),
+            usd: json.f64(v, "cost_usd"), cny: json.f64(v, "cost_cny"),
+        })
+    }
+    .Some(move rows)
+}
+
+// The regular session index omits deleted or missing metadata. Their billed work still counts.
+priv fn ctx_billing_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let root = "$home/.klaude/projects"
+    for project in std.sys.Fs.list(root) ?? [] {
+        let directory = "${root}/${project.name}/sessions"
+        for item in std.sys.Fs.list(directory) ?? [] {
+            let dir = "$directory/${item.name}"
+            let meta = sessions.read_meta(dir)
+            if !json.get(meta, "sub_agent_state").is_null() || !json.str(meta, "parent_session_id").is_empty() { continue }
+            dirs.push(move dir)
+        }
+    }
+    dirs
+}
+
+priv fn ctx_load_bill_index(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let index = Map<str, std.json.Value>.new()
+    let old = json.parse(std.sys.Fs.read_text(path) ?? "")
+    if json.u64(old, "version") != CTX_COST_VERSION { return index }
+    let cached = json.get(old, "sessions")
+    if move cached is .Object { keys, values } {
+        while keys.len() > 0 { index.insert(keys.pop(), values.pop()) }
+    }
+    index
+}
+
+priv fn ctx_cost_ledger(home: str, today: str) -> Vec<CtxBill>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/.klaude/cache/cost_cache.json"
+    let cached = ctx_load_bill_index(path)
+    let fresh = std.json.object()
+    let ledger = CtxLedger {}
+    let changed = false
+    for dir in ctx_billing_dirs(home) {
+        let file = "$dir/events.jsonl"
+        let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) else { continue }
+        if !(stat.kind is .File) { continue }
+        let entry = cached.take_or(file, .Null)
+        if ctx_cache_hit(entry, stat) is .Some(rows) {
+            for row in move rows { ctx_add_bill(mut ledger, move row) }
+            fresh.push(file, entry)
+            continue
+        }
+        changed = true
+        let events = sessions.events(dir)
+        if stat.len > 0 && events.is_empty() { continue }
+        let rows = ctx_session_bills(events, today)
+        let encoded: Vec<std.json.Value> = []
+        for row in move rows {
+            encoded.push(ctx_bill_json(row))
+            ctx_add_bill(mut ledger, move row)
+        }
+        fresh.push(file, json.obj([("size", json.u(stat.len)), ("mtime_ns", json.i(stat.modified.ns)),
+                             ("billing_revision", json.u(CTX_BILLING_REVISION)), ("entries", json.arr(encoded))]))
+    }
+    if changed || !cached.is_empty() {
+        let cache = json.obj([("version", json.u(CTX_COST_VERSION)), ("sessions", fresh.finish())])
+        std.sys.Fs.make_dir_all("$home/.klaude/cache")?
+        std.sys.Fs.write_atomic(path, cache.encode())?
+    }
+    ledger.rows
+}

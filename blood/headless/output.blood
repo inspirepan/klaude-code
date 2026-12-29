@@ -1,0 +1,126 @@
+namespace headless
+
+// Python counts Unicode scalars. Blood string slices take UTF-8 byte offsets.
+priv fn head_short(id: str) -> str { id[0..strings.offset(id, 8)].clone() }
+
+priv fn head_pending(request: std.json.Value, target: str) -> Vec<str> {
+    let kind = head_or(json.str(request, "type"), "request")
+    let lines: Vec<str> = ["pending $kind: ${json.str(request, "prompt")}"]
+    let options = json.array(request, "options")
+    for option in options {
+        let description = json.str(option, "description")
+        let suffix = if description == "" { "" } else { " — $description" }
+        lines.push("  ${head_field(option, "index")}. ${head_field(option, "label")}$suffix")
+    }
+    let how = if options.len() > 0 { "--option N" } else { "--text '...'" }
+    lines.push("answer with: klaude respond $target $how")
+    lines
+}
+
+priv fn head_reason(reason: std.json.Value) -> str {
+    head_or(json.str(reason, "message"), json.str(reason, "code"))
+}
+
+priv fn head_attention(body: std.json.Value) needs { std.sys.Stdio } {
+    let id = head_short(json.str(body, "id"))
+    let pending = json.get(body, "pending_request")
+    if pending.is_object() { kc.out("${std.text.join(head_pending(pending, id), "\n")}\n") }
+    for reason in json.array(json.get(body, "status"), "attention") {
+        let kind = json.str(reason, "kind")
+        if kind != "needs_input" { kc.out("$kind: ${head_or(head_reason(reason), kind)}\n") }
+    }
+    if json.str(body, "state") == "needs_you" && !pending.is_object() {
+        kc.out("inspect with: klaude brief $id\n")
+    }
+}
+
+priv fn head_block(body: std.json.Value, header: bool) needs { std.sys.Stdio } {
+    if header { kc.out("== ${head_short(json.str(body, "id"))} ${head_or(json.str(body, "name"), "-")}\n") }
+    let output = json.str(body, "output")
+    if output != "" { kc.out("$output\n") }
+    head_attention(body)
+}
+
+priv fn head_results(move results: Vec<std.json.Value>, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        head_json(json.obj([("sessions", .List(results.items))]))
+    } else {
+        for body in results { head_block(body, results.len() > 1) }
+    }
+}
+
+priv fn head_exit(rows: Vec<std.json.Value>) -> u8 {
+    let code = 0u8
+    for row in rows {
+        if json.str(row, "state") != "needs_you" { continue }
+        code = 2
+        for reason in json.array(json.get(row, "status"), "attention") {
+            if json.str(reason, "kind") == "error" { return 3 }
+        }
+    }
+    code
+}
+
+priv fn head_follow(home: str, target: str) -> u8
+    needs { HeadRuntime, std.sys.Signals } fails { HeadFailure, std.sys.IoError } {
+    let initial = head_snapshot(home, target, .{})?
+    let state = json.str(initial, "state")
+    if state == "needs_you" {
+        head_attention(initial)
+        return head_exit([initial])
+    }
+    if state != "working" { return 0 }
+    let id = json.str(initial, "id")
+    let previous = json.str(initial, "output")
+    let watcher = std.sys.Signals.open([.Int])?
+    defer watcher.close()?
+    let printed = ""
+    loop {
+        let result = head_snapshot(home, id, .{})?
+        let done = json.str(result, "state") != "working"
+        let text = json.str(result, "streaming_output")
+        if done && text == "" {
+            let final = json.str(result, "output")
+            if final != previous { text = final }
+        }
+        if text.starts_with(printed) {
+            kc.out(text[printed.len..text.len])
+            printed = text
+        }
+        if done {
+            if printed != "" && !printed.ends_with("\n") { kc.out("\n") }
+            head_attention(result)
+            break head_exit([result])
+        }
+        if std.sys.Signals.wait(watcher, .Some(250_000_000))? is .Some(_) { break 0 }
+    }
+}
+
+priv fn head_output(home: str, args: HeadOutput) -> u8
+    needs { HeadRuntime, std.sys.Signals } fails { HeadFailure, std.sys.IoError } {
+    let ids = head_split(args.selection.targets)
+    let grouped = (args.selection.group ?? "") != ""
+    if args.follow {
+        if args.json { fail head_invalid("Invalid value: --follow and --json are mutually exclusive") }
+        if grouped || ids.len() != 1 {
+            fail head_invalid("Invalid value: --follow requires exactly one TARGET and cannot be used with --group")
+        }
+        if args.turns is .Some(_) || args.transcript {
+            fail head_invalid("Invalid value: --follow cannot be used with --turns or --transcript")
+        }
+        return head_follow(home, ids[0])?
+    }
+    if grouped {
+        let rows = head_rows(home, .{ targets: ids, group: args.selection.group.clone() })?
+        ids = rows.map { row => json.str(row, "id") }
+        if ids.len() == 0 { fail HeadFailure { message: "no matching sessions" } }
+    } else if ids.len() == 0 {
+        fail HeadFailure { message: "give TARGETs, --group, or both" }
+    }
+    let results: Vec<std.json.Value> = []
+    for id in ids {
+        results.push(head_snapshot(home, id, .{ turns: args.turns, transcript: args.transcript })?)
+    }
+    head_results(move results, args.json)
+    0
+}

@@ -1,0 +1,149 @@
+namespace retrieval
+
+priv const RETRIEVAL_NO_KEYS: str = "Search failed: no web search provider has an API key. Set PARALLEL_API_KEY, EXA_API_KEY, BRAVE_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY (or configure `web_search` in klaude-config.yaml)."
+
+// Input is the merged config. cfg_load resolves provider keys before dispatch.
+priv fn retrieval_search(args: std.json.Value, config: std.json.Value, send: RetrievalRequest -> RetrievalResponse)
+    -> std.json.Value needs { std.sys.Clock, Cache } {
+    let limit = retrieval_count(args)
+    let invalid = retrieval_validate_search(args, limit)
+    if invalid != "" { return retrieval_error(invalid) }
+    let query = retrieval_trim(json.str(args, "query"))
+    if query == "" { return retrieval_error("Query cannot be empty") }
+    if json.has(config, "error") {
+        return retrieval_error("Search failed: cannot load config: ${json.str(config, "error")}")
+    }
+    let errors: Vec<str> = []
+    for entry in json.array(json.get(config, "web_search"), "providers") {
+        let key = json.str(entry, "api_key")
+        if key == "" { continue }
+        let name = json.str(entry, "provider")
+        let cache_key = "search|$name|${query.lower()}|$limit"
+        if Cache.get(cache_key, std.sys.Clock.now()) is .Some(cached) {
+            return retrieval_result("success", cached, name)
+        }
+        if Cache.cancelled() { return retrieval_cancelled() }
+        let req = retrieval_search_request(entry, query, limit) catch {
+            RetrievalSearchError { message } => {
+                errors.push("$name: $message")
+                continue
+            }
+        }
+        let resp = send(req)
+        if resp.cancelled || Cache.cancelled() { return retrieval_cancelled() }
+        let outcome = retrieval_search_response(name, resp, limit) catch {
+            RetrievalSearchError { message } => {
+                errors.push("$name: ${message.replace(key, "[REDACTED]")}")
+                continue
+            }
+        }
+        // Do not retain an echoed request credential in the result or shared cache.
+        outcome.answer = outcome.answer.replace(key, "[REDACTED]")
+        for source in mut outcome.results {
+            source.title = source.title.replace(key, "[REDACTED]")
+            source.url = source.url.replace(key, "[REDACTED]")
+            source.snippet = source.snippet.replace(key, "[REDACTED]")
+            source.published = source.published.replace(key, "[REDACTED]")
+        }
+        let formatted = retrieval_format_search(outcome)
+        let wrapped = retrieval_wrap(formatted, false)
+        Cache.set(cache_key, wrapped, std.sys.Clock.now())
+        return retrieval_result("success", wrapped, name)
+    }
+    if errors.is_empty() { return retrieval_error(RETRIEVAL_NO_KEYS) }
+    retrieval_error("Search failed: ${std.text.join(errors, "; ")}")
+}
+
+priv fn retrieval_search_response(provider: str, resp: RetrievalResponse, count: u64)
+    -> RetrievalOutcome fails { RetrievalSearchError } {
+    if resp.timeout { fail RetrievalSearchError { message: "timed out" } }
+    if resp.error != "" { fail RetrievalSearchError { message: resp.error.clone() } }
+    if resp.status < 200 || resp.status >= 300 {
+        let data = std.json.Value.parse_bytes(resp.body) ?? .Null
+        let error = json.get(data, "error")
+        let detail = if error.is_object() { json.str(error, "message") }
+            else if error.is_null() { "" }
+            else { error.as_str() ?? error.encode() }
+        if detail == "" { detail = json.str(data, "message") }
+        let message = "HTTP ${resp.status}"
+        if detail != "" { message.push(": $detail") }
+        fail RetrievalSearchError { message }
+    }
+    let data = std.json.Value.parse_bytes(resp.body) ?? fail RetrievalSearchError {
+        message: "Expecting value: line 1 column 1 (char 0)",
+    }
+    retrieval_parse_search(provider, data, count)?
+}
+
+// Zero is reserved for validation errors. Pydantic also accepts integral floats and strings.
+priv fn retrieval_count(args: std.json.Value) -> u64 {
+    if !json.has(args, "max_results") { return 10 }
+    let value = json.get(args, "max_results")
+    if value.is_bool() { return 1 }
+    if value.as_f64() is .Some(n) {
+        if !n.is_finite() || n != n.trunc() { return 0 }
+        if retrieval_type(value) == "float" && (n >= 9223372036854775808.0 || n < -9223372036854775808.0) {
+            return 0
+        }
+        return std.num.clamp(n, 1.0, 20.0).to_u64()
+    }
+    let .Some(raw) = value.as_str() else { return 0 }
+    let s = raw.trim()
+    if s.len > 4300 { return 0 }
+    let negative = s.starts_with("-")
+    let start = if negative || s.starts_with("+") { 1u64 } else { 0u64 }
+    let stop = s.find(".") ?? s.len
+    if start >= stop || stop + 1 == s.len { return 0 }
+    let count = 0u64
+    for i in start..stop {
+        let c = s.byte(i)
+        if c == '_' && i > start && i + 1 < stop && std.text.is_ascii_digit(s.byte(i + 1)) { continue }
+        if !std.text.is_ascii_digit(c) { return 0 }
+        count = std.num.min(20u64, count * 10 + (c - '0').to_u64())
+    }
+    if stop < s.len {
+        for i in stop + 1..s.len { if s.byte(i) != '0' { return 0 } }
+    }
+    if negative { 1 } else { std.num.max(count, 1) }
+}
+
+priv fn retrieval_validation_issue(field: str, input: std.json.Value, kind: str, reason: str) -> str {
+    let ty = retrieval_type(input)
+    let repr = json.repr(input)
+    if repr.len > 50 {
+        let end = repr.floor_char_boundary(25)
+        let start = repr.len - 24
+        while !repr.is_char_boundary(start) { start += 1 }
+        repr = "${repr[0..end]}...${repr[start..repr.len]}"
+    }
+    let line = if field == "" { "" } else { "$field\n" }
+    line.push("  $reason [type=$kind, input_value=$repr, input_type=$ty]\n")
+    line.push("    For further information visit https://errors.pydantic.dev/2.12/v/$kind")
+    line
+}
+
+priv fn retrieval_validate_search(args: std.json.Value, count: u64) -> str {
+    let issues: Vec<str> = []
+    if !args.is_object() {
+        issues.push(retrieval_validation_issue("", args, "model_type", "Input should be an object"))
+    } else if !json.has(args, "query") {
+        issues.push(retrieval_validation_issue("query", args, "missing", "Field required"))
+    } else if !json.get(args, "query").is_str() {
+        issues.push(retrieval_validation_issue("query", json.get(args, "query"), "string_type", "Input should be a valid string"))
+    }
+    if count == 0 {
+        let value = json.get(args, "max_results")
+        let kind = if value.is_number() { "int_from_float" } else if value.is_str() { "int_parsing" } else { "int_type" }
+        let reason = "Input should be a valid integer"
+        if (value.as_f64() is .Some(n) && n == n.trunc())
+            || (value.as_str_view() is .Some(raw) && raw.trim().len > 4300) {
+            kind = "int_parsing_size"
+            reason = "Unable to parse input string as an integer, exceeded maximum size"
+        } else if value.is_number() { reason.push(", got a number with a fractional part") }
+        else if value.is_str() { reason.push(", unable to parse string as an integer") }
+        issues.push(retrieval_validation_issue("max_results", value, kind, reason))
+    }
+    if issues.is_empty() { return "" }
+    let suffix = if issues.len() == 1 { "" } else { "s" }
+    "Invalid arguments: ${issues.len()} validation error$suffix for WebSearchArguments\n${std.text.join(issues, "\n")}"
+}

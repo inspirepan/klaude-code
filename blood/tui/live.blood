@@ -1,0 +1,126 @@
+namespace tui
+
+@derive(Eq)
+pub struct Model {
+    pub selector: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub provider: str = ""
+    pub provider_label: str = ""
+    pub effort: str = ""
+    pub speed: str = ""
+}
+
+@derive(Eq)
+pub struct Work {
+    pub execution: flow.Execution = .None
+    pub attention: Vec<flow.Attention> = []
+    pub owned: bool = false
+    pub agents: u64 = 0
+    pub shells: u64 = 0
+}
+
+/// Values that can change each tick. Menus and replay events are loaded separately.
+@derive(Eq)
+pub struct Live {
+    pub work: Work = Work {}
+    pub model: Model = Model {}
+    pub steer: Vec<str> = []
+    pub follow: Vec<str> = []
+    pub side: Vec<str> = []
+    pub recapping: bool = false
+    pub title: str = ""
+    pub name: str = ""
+    pub has_messages: bool = false
+    pub vanilla: bool = false
+    pub usage: std.json.Value = .Null
+}
+
+pub fn live(mut ui: Tui, busy: bool, move state: Live) {
+    set_busy(mut ui, busy)
+    if ui.live == state { return }
+    if ui.live.model != state.model { ui.style.model = state.model.render(.Plain) }
+    ui.live = move state
+    ui.screen.dirty = true
+}
+
+pub fn session(mut ui: Tui, id: str, cwd: str) {
+    if id != ui.session_id {
+        ui.session_id = id.clone()
+        ui.live = Live {}
+        ui.tasks = []
+        ui.hint = DraftHint {}
+        ui.completion = TuiCompletion {}
+        ui.toast = ""
+        ui.tape.usage = TuiUsage {}
+        ui.prefill = .None
+        ui.alerts = TuiAlerts { enabled: ui.alerts.enabled }
+        ui.terminal.last_outcome = "idle"
+        ui.store_invalidated = true
+        ui.screen.replay = true
+        ui.question = TuiQuestion {}
+        tui_dismiss(mut ui)
+    }
+    if cwd != "" && cwd != ui.work_dir {
+        ui.work_dir = cwd.clone()
+        ui.style.work_dir = cwd.clone()
+        ui.store_invalidated = true
+        ui.screen.replay = true
+    }
+}
+
+// Persisted snapshots and external test drivers use the original sparse protocol.
+priv fn tui_work_snapshot(data: std.json.Value) -> Work {
+    let owned = json.get(data, "owned")
+    let work = Work {
+        owned: owned.is_object(), agents: json.u64(owned, "active_agents"), shells: json.u64(owned, "active_shells"),
+        execution: match json.str(data, "execution") {
+            "running" => .Running
+            "queued" => .Queued
+            "waiting_agents" => .WaitingAgents
+            _ => .None
+        }
+    }
+    for reason in json.array(data, "attention") {
+        let id = json.str(reason, "source_session_id")
+        match json.str(reason, "kind") {
+            "needs_input" => work.attention.push(.Input(.{ session_id: id, request_id: json.str(reason, "request_id") }))
+            "paused" => work.attention.push(.Paused { session_id: id, code: json.str(reason, "code") })
+            "error" => work.attention.push(.Error(id))
+            _ => ()
+        }
+    }
+    work
+}
+
+priv fn tui_live_patch(mut state: Live, key: str, value: std.json.Value) -> bool {
+    match key {
+        "session_status" => state.work = tui_work_snapshot(value)
+        "queue" => {
+            state.steer.clear()
+            state.follow.clear()
+            for item in json.items(value) {
+                let text = strings.or_else(json.str(item, "text"), tui_string(item))
+                if text == "" { continue }
+                if json.str(item, "delivery") == "follow_up" { state.follow.push(text) }
+                else { state.steer.push(text) }
+            }
+        }
+        "recapping" => state.recapping = value.as_bool() ?? false
+        "side_questions" => state.side = json.items(value).map { item => tui_string(item) }
+        "usage" => state.usage = value.clone()
+        "title" => state.title = tui_string(value)
+        "name" => state.name = tui_string(value)
+        "has_user_messages" => state.has_messages = value.as_bool() ?? false
+        "vanilla" => state.vanilla = value.as_bool() ?? false
+        "model" => state.model.selector = tui_string(value)
+        "model_name" => state.model.name = tui_string(value)
+        "model_label" => state.model.label = tui_string(value)
+        "provider_name" => state.model.provider = tui_string(value)
+        "provider_label" => state.model.provider_label = tui_string(value)
+        "effort" => state.model.effort = tui_string(value)
+        "speed" => state.model.speed = tui_string(value)
+        _ => return false
+    }
+    true
+}

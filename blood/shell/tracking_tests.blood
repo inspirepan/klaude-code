@@ -1,0 +1,89 @@
+namespace shell
+
+priv fn shell_test_completed(command: str, root: str) -> Task {
+    Task { snapshot: Snapshot { status: .Completed, command: command.clone(), work_dir: root.clone() } }
+}
+
+test "Shell tracking resolves explicit file operands and skips patterns, options, and listings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let sub = tmp.join("sub")?
+        std.sys.Fs.create_dir(sub)?
+        for name in ["target.txt", "1", "needle"] { std.sys.write_text("$sub/$name", "one\r\ntwo\r")? }
+        let expected = std.enc.hex_32(std.crypto.sha256("one\ntwo\n"))
+        for cmd in ["cat -n target.txt - | wc -l", "head -n 1 target.txt", "tail --bytes 1 -- target.txt",
+                    "rg -A 1 needle target.txt", "rg -ne needle --glob '*.txt' target.txt", "rg --regexp=needle target.txt",
+                    "sed -n '1p' target.txt", "sed -i 's/one/two/' target.txt", "cd - && cat target.txt"] {
+            let tracker = json.obj([])
+            track(shell_test_completed("cd sub && $cmd", root), mut tracker)
+            assert json.keys(tracker).len() == 1
+            let entry = json.get(tracker, "$sub/target.txt")
+            assert json.str(entry, "content_sha256") == expected
+            assert !json.bool(entry, "read_complete")
+        }
+        for cmd in ["rg --files target.txt", "rg --files-with-matches needle target.txt", "rg -il needle target.txt",
+                    "rg --files-without-match needle target.txt", "cat missing", "cat 'target.txt", "wc -l target.txt", "mv target.txt"] {
+            let tracker = json.obj([])
+            track(shell_test_completed("cd sub && $cmd", root), mut tracker)
+            assert json.keys(tracker).is_empty()
+        }
+    }
+}
+
+test "Only successful Bash reads update tracking and mv carries classification to its destination" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let work = std.sys.Fs.resolve(tmp.path())?
+        let session = tmp.join("owner")?
+        let file = "$work/a file"
+        std.sys.write_text(file, "hello\n")?
+        std.sys.Fs.create_dir("$work/sub")?
+        let tracker = json.obj([])
+        for cmd in ["cat 'a file' missing", "cat 'a file'", "mv -f -- 'a file' sub"] {
+            let task = start(json.obj([("command", json.s(cmd))]), work, session)
+            shell_test_join(mut task)
+            track(task, mut tracker)
+            if cmd.contains("missing") {
+                assert json.keys(tracker).is_empty()
+            } else if cmd.starts_with("cat") {
+                let entry = json.get(tracker, file)
+                assert json.str(entry, "content_sha256") == std.enc.hex_32(std.crypto.sha256("hello\n"))
+                json.set(mut entry, "is_memory", json.b(true))
+                json.set(mut entry, "is_skill", json.b(true))
+                json.set(mut tracker, file, entry)
+            } else {
+                assert !json.has(tracker, file)
+                let moved = json.get(tracker, "$work/sub/a file")
+                assert json.bool(moved, "is_skill") && json.bool(moved, "is_memory")
+            }
+        }
+    }
+}
+
+test "Shell file digests carry UTF-8, UTF-16 and CRLF across chunks and preserve raw image bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let tracker = json.obj([])
+        for utf16 in [false, true] {
+            for tail in ["🌺\r\nend\r", "\r\n🌺\r"] {
+                let prefix = if utf16 { "﻿${"a".repeat(32766)}" } else { "b".repeat(65535) }
+                let text = "$prefix$tail"
+                let bytes = std.bytes.Bytes.new()
+                if utf16 {
+                    for unit in std.utf16.utf8_to_utf16(text) { bytes.push_u16_le(unit) }
+                } else { bytes.push_str(text) }
+                let expected = std.enc.hex_32(std.crypto.sha256(text.replace("\r\n", "\n").replace("\r", "\n")))
+                std.sys.Fs.write_atomic("$root/data.txt", bytes.view_of())?
+                std.sys.Fs.write_atomic("$root/image.PNG", bytes.view_of())?
+                track(shell_test_completed("head data.txt image.PNG", root), mut tracker)
+                assert json.str(json.get(tracker, "$root/data.txt"), "content_sha256") == expected
+                assert json.str(json.get(tracker, "$root/image.PNG"), "content_sha256") == std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+            }
+        }
+    }
+}

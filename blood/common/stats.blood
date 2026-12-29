@@ -1,0 +1,76 @@
+namespace flow
+
+@derive(Copy, Eq)
+pub enum WarmMode { Off, Streaming, Always }
+
+pub fn warm_mode(raw: str) -> WarmMode {
+    match raw { "always" => .Always, "off" => .Off, _ => .Streaming }
+}
+
+pub fn WarmMode.label(mode: WarmMode) -> str {
+    match mode { .Off => "off", .Streaming => "streaming", .Always => "always" }
+}
+
+pub enum WarmActivity { Inactive(str), Scheduled(f64), Refreshing }
+
+pub struct WarmStatus {
+    pub mode: WarmMode
+    pub state: WarmActivity
+    pub idle: Option<bool> = .None
+    pub savings: Option<f64> = .None
+}
+
+pub fn warm_status(raw: std.json.Value) -> Option<WarmStatus> {
+    if !raw.is_object() { return .None }
+    let state: WarmActivity = match json.str(raw, "state") {
+        "scheduled" => .Scheduled(json.f64(raw, "next_warm_in_s"))
+        "refreshing" => .Refreshing
+        _ => .Inactive(json.str(raw, "reason"))
+    }
+    let idle: Option<bool> = match json.str(raw, "phase") {
+        "idle" => .Some(true)
+        "streaming" => .Some(false)
+        _ => .None
+    }
+    .Some(WarmStatus { mode: warm_mode(json.str(raw, "mode")), state, idle,
+                       savings: json.get(raw, "expected_savings").as_f64() })
+}
+
+/// Usage is the original ledger payload, including provider-specific counters.
+pub struct ModelStats {
+    pub model_name: str = ""
+    pub model_label: str = ""
+    pub provider: Option<str> = .None
+    pub provider_label: str = ""
+    pub agent: str = ""
+    pub description: str = ""
+    pub steps: u64 = 0
+    pub duration: Option<f64> = .None
+    pub usage: std.json.Value = .Null
+}
+
+pub fn model_stats(data: std.json.Value) -> ModelStats {
+    ModelStats {
+        model_name: json.first(data, ["model_name", "model_id"]), model_label: json.str(data, "model_label"),
+        provider: json.get(data, "provider").as_str(), provider_label: json.str(data, "provider_label"),
+        agent: json.str(data, "sub_agent_name"), description: json.str(data, "description"),
+        steps: json.get(data, "step_count").as_u64() ?? json.u64(data, "turn_count"),
+        duration: json.get(data, "task_duration_s").as_f64(), usage: json.get(data, "usage"),
+    }
+}
+
+pub struct SessionStats {
+    pub session_id: str = ""
+    pub events_path: str = ""
+    pub users: u64 = 0
+    pub assistants: u64 = 0
+    pub calls: u64 = 0
+    pub results: u64 = 0
+    pub tasks: u64 = 0
+    pub usage: std.json.Value = .Null
+    pub by_model: Vec<ModelStats> = []
+    pub main: Vec<ModelStats> = []
+    pub children: Vec<ModelStats> = []
+    pub warm_usage: Vec<std.json.Value> = []
+    pub warming: Option<WarmStatus> = .None
+}

@@ -1,0 +1,97 @@
+namespace sessions
+
+pub struct Flush {
+    pub line_count: u64 = 0,
+    pub user_lines: Map<str, u64> = Map<str, u64>.new(),
+    pub background_task_lines: Map<str, u64> = Map<str, u64>.new(),
+    priv sources: Map<str, std.json.Value> = Map<str, std.json.Value>.new(),
+}
+
+priv fn session_note_input(mut index: Flush, row: std.json.Value, line: u64) {
+    let .Some(data) = row.get_view("data") else { return }
+    match json.str(row, "type") {
+        "UserMessage" => {
+            if json.get(data, "id").as_str() is .Some(id) {
+                index.user_lines.insert(id.clone(), line)
+                index.sources.insert(move id, json.get(data, "source"))
+            }
+        },
+        "TaskMetadataItem" => {
+            if json.get(data, "background_task_id").as_str() is .Some(id) {
+                index.background_task_lines.insert(move id, line)
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn input_index(events: Vec<std.json.Value>) -> Flush {
+    let index = Flush { line_count: events.len() }
+    for i in 0..events.len() { session_note_input(mut index, events[i], i) }
+    index
+}
+
+priv fn session_duplicate(index: Flush, entry: std.json.Value, users: bool, tasks: bool) -> bool fails { std.sys.IoError } {
+    let .Some(data) = entry.get_view("data") else { return false }
+    match json.str(entry, "type") {
+        "UserMessage" if users => {
+            let .Some(id) = json.get(data, "id").as_str() else { return false }
+            let .Ok(source) = try index.sources.get(id) else { return false }
+            if source != json.get(data, "source") {
+                fail std.sys.io(.Invalid, "Input ID '$id' already belongs to a different source on disk")
+            }
+            true
+        },
+        "TaskMetadataItem" if tasks => {
+            let .Some(id) = json.get(data, "background_task_id").as_str() else { return false }
+            index.background_task_lines.contains(id)
+        },
+        _ => false,
+    }
+}
+
+// Retry against physical rows. A withdrawn input is still a delivered transport ID.
+priv fn session_flush_inputs(dir: str, entries: Vec<std.json.Value>, users: bool = true, tasks: bool = true) -> Flush needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = session_open_log(dir)?
+    defer std.sys.Fs.close(move fd)?
+    let offset = session_repair_tail(fd)?
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, offset)?
+    let index = input_index(decode_lines(bytes.view_of()))
+    let pending: Vec<u64> = []
+    for i in 0..entries.len() {
+        if session_duplicate(index, entries[i], users, tasks)? { continue }
+        let line = index.line_count
+        session_note_input(mut index, entries[i], line)
+        pending.push(i)
+        index.line_count += 1
+    }
+    for i in pending { offset = session_write_line(fd, offset, entries[i])? }
+    index
+}
+
+pub fn fork(home: str, meta: std.json.Value, events: Vec<std.json.Value>, new_id: str, until_index: i64, now: f64) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let work_dir = json.str(meta, "work_dir")
+    let dir = dir(home, work_dir, new_id)
+    if dir.is_empty() || new_id == json.str(meta, "id") || work_dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    let parent = std.path.parent(dir) ?? ""
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let forked = new(new_id, work_dir, now)
+    let title = json.str(meta, "title")
+    if !title.is_empty() {
+        if title.starts_with("Fork · ") { json.set(mut forked, "title", json.s(title)) }
+        else { json.set(mut forked, "title", json.s("Fork · $title")) }
+    }
+    if unattended(meta) { json.set(mut forked, "unattended", json.b(true)) }
+    let lineage = json.get(meta, "prompt_cache_key").as_str() ?? json.str(meta, "id")
+    json.set(mut forked, "prompt_cache_key", json.s(lineage))
+    for key in ["model_name", "model_config_name", "model_thinking", "model_effort",
+                "file_tracker", "file_change_summary", "todos"] {
+        if !json.get(meta, key).is_null() { json.set(mut forked, key, json.get(meta, key)) }
+    }
+    let copied = copy_prefix(events, until_index)
+    refresh(mut forked, copied, now)
+    append_many(dir, copied)?
+    save(dir, forked)?
+    forked
+}

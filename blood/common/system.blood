@@ -1,0 +1,62 @@
+namespace kc
+
+pub fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+pub fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(s) ?? ()
+}
+pub fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? ""
+}
+pub fn now() -> f64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_f64() / 1_000_000_000.0
+}
+pub fn iso() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let dt = std.time.local(t) ?? std.time.utc(t)
+    std.time.format_civil(dt, "%FT%T.%N")[0..26].clone()
+}
+pub fn id() -> str needs { std.sys.Random } {
+    let id = std.Uuid.v4() ?? return ""
+    id.text().replace("-", "")
+}
+pub fn asset_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("KLAUDE_ASSETS") is .Some(path) { return path }
+    for candidate in ["src/klaude_code", "../src/klaude_code"] {
+        if std.sys.Fs.exists("$candidate/config/assets/builtin_config.yaml") ?? false {
+            return std.path.resolve(candidate) ?? candidate.clone()
+        }
+    }
+    ""
+}
+pub fn asset(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = asset_root()
+    if root == "" { return "" }
+    std.sys.Fs.read_text(std.path.join(root, path)) ?? ""
+}
+
+pub fn version() -> str { "2.44.0" }
+
+pub fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .Dir
+}
+
+pub fn resolve(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) ?? std.path.normalize(path)
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .File
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .Dir
+}
+
+pub fn sha256(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(text))
+}

@@ -1,0 +1,19 @@
+namespace klaude
+
+test "resume reads changed previews and checks the live lease separately" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let file = HistoryFile { path: "/second.jsonl" }
+        let entry = runtime.envelope("AssistantMessage", sessions.text_message("assistant", "reply"))
+        std.sys.write_text(file.path, "${entry.encode()}\n")?
+        assert history_refresh("/home", "second", mut file, false).preview == .Some("reply")
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        assert sessions.lock(mut locks, "/home", "second")
+        let update = history_refresh("/home", "second", mut file, false)
+        assert update.active && (update.preview is .None)
+        std.sys.Fs.remove(file.path)?
+        sessions.unlock(mut locks, "second")
+        let next = history_refresh("/home", "second", mut file, false)
+        assert !next.active && next.preview == .Some("")
+    }
+}

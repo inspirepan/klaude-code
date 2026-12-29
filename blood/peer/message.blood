@@ -1,0 +1,74 @@
+namespace peer
+
+priv fn peer_optional_string(value: std.json.Value) -> bool { value.is_null() || value.is_str() }
+
+// Rebuild the wire model so arbitrary input fields never reach the runtime.
+priv fn peer_message(raw: std.json.Value) -> std.json.Value needs { std.sys.Random } {
+    let id = if json.has(raw, "id") { json.str(raw, "id") } else { kc.id() }
+    if id.starts_with("task-result:") {
+        return peer_error("Message ID prefix 'task-result:' is reserved for internal task delivery")
+    }
+    if id.is_empty() || std.text.char_count(id) > 256 {
+        return peer_error("Message ID must contain 1 to 256 characters")
+    }
+    let body = json.str(raw, "body")
+    if body.is_empty() || std.text.char_count(body) > 100000 {
+        return peer_error("Message body must contain 1 to 100000 characters")
+    }
+    let reply = json.get(raw, "reply_to")
+    if !peer_optional_string(reply) || std.text.char_count(json.str(raw, "reply_to")) > 256 {
+        return peer_error("reply_to must be a string of at most 256 characters")
+    }
+    if !json.get(raw, "recipient").is_str() || !peer_optional_string(json.get(raw, "sender_session_id"))
+        || (json.has(raw, "sender_label") && !json.get(raw, "sender_label").is_str()) {
+        return peer_error("Invalid peer message")
+    }
+    json.obj([
+        ("id", json.s(id)), ("sender_session_id", json.get(raw, "sender_session_id")),
+        ("sender_label", json.s(json.get(raw, "sender_label").as_str() ?? "external")),
+        ("recipient", json.get(raw, "recipient")), ("body", json.s(body)), ("reply_to", move reply),
+    ])
+}
+
+priv fn peer_resolved(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn peer_origin(home: str, origin: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id = json.str(origin, "endpoint")
+    for record in peer_registered(home) {
+        if json.str(record, "id") == id && std.crypto.ct_eq(json.str(record, "token"), json.str(origin, "token")) {
+            return record.clone()
+        }
+    }
+    .Null
+}
+
+priv fn peer_sender_error(local: PeerIdentity, message: std.json.Value, origin: std.json.Value) -> str needs { std.sys.Fs } {
+    let recipient = json.str(message, "recipient")
+    let own = peer_find(local.record, recipient)
+    if own.is_null() { return "Recipient is offline" }
+    let sender_id = json.str(message, "sender_session_id")
+    let sender = peer_find(origin, sender_id)
+    if sender.is_null() || peer_resolved(json.str(sender, "work_dir")) != peer_resolved(json.str(own, "work_dir")) {
+        return "Sender is outside the reachable scope"
+    }
+    if (local.parents.get(recipient) ?? "") == sender_id {
+        return "Parent identity requires an owned in-process sender"
+    }
+    ""
+}
+
+priv fn peer_receipt(result: std.json.Value) -> std.json.Value {
+    if json.get(result, "error").is_str() { return peer_error(json.str(result, "error")) }
+    let mode = if json.has(result, "mode") { json.str(result, "mode") } else { "queued" }
+    if !json.get(result, "message_id").is_str() || !json.get(result, "target").is_str()
+        || (json.has(result, "accepted") && !json.get(result, "accepted").is_bool())
+        || (mode != "queued" && mode != "started") {
+        return peer_error("Invalid peer receipt")
+    }
+    json.obj([
+        ("message_id", json.get(result, "message_id")), ("target", json.get(result, "target")),
+        ("accepted", json.b(json.get(result, "accepted").as_bool() ?? true)), ("mode", json.s(mode)),
+    ])
+}

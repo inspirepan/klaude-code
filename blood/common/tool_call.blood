@@ -1,0 +1,17 @@
+namespace flow
+
+/// Keep the original argument spelling for ACP and malformed input diagnostics.
+pub struct ToolCall {
+    priv id: str
+    priv name: str
+    priv raw: str
+    priv parsed: std.json.Value
+}
+
+pub fn ToolCall.new(id: str, name: str, raw: str) -> ToolCall {
+    ToolCall { id: id.clone(), name: name.clone(), raw: raw.clone(), parsed: json.parse(raw) }
+}
+
+pub fn ToolCall.from_part(part: std.json.Value) -> ToolCall {
+    ToolCall.new(json.str(part, "call_id"), json.str(part, "tool_name"), json.str(part, "arguments_json"))
+}

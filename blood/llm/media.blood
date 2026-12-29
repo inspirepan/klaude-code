@@ -1,0 +1,220 @@
+namespace llm
+
+// The request owns the hydrated bytes. Neither history nor stream data owns them.
+priv struct LlmPrepared {
+    messages: Vec<LlmInput>,
+    media: LlmMedia = LlmMedia {},
+}
+
+priv struct LlmMedia {
+    watermark: std.json.Value = .Null
+    cache_warning: str = ""
+}
+
+priv enum LlmImage { Url(str), Missing, Oversize, Dropped(u64) }
+
+priv fn llm_data_url(bytes: [u8], mime: str) -> str {
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    "data:$mime;base64,$b64"
+}
+
+priv fn llm_inline(url: str) -> (str, str) {
+    let offset = url.find(";base64,") ?? 0
+    if !url.starts_with("data:") || offset <= 5 || offset + 8 > url.len { return ("", "") }
+    (url[5..offset].clone(), url[offset + 8..url.len].clone())
+}
+
+// Reuse the Python session cache. Unrelated user files never acquire a sidecar.
+priv fn llm_snapshot_dir(path: str) -> str needs { std.sys.Fs } {
+    if !path.contains(".klaude/projects/") { return "" }
+    let resolved = std.sys.Fs.resolve(path) ?? return ""
+    let dir = std.path.parent(resolved) ?? return ""
+    let parts = std.text.split(dir, "/")
+    let n = parts.len()
+    if n < 6 || parts[n - 6] != ".klaude" || parts[n - 5] != "projects"
+        || parts[n - 3] != "sessions" || parts[n - 1] != "images" { return "" }
+    dir
+}
+
+priv fn llm_cached_variant(stem: str, limits: image.Limits) -> Option<str> needs { std.sys.Fs } {
+    for suffix in ["png", "jpg", "gif", "webp", "img"] {
+        let bytes = std.sys.Fs.read("$stem.$suffix") ?? continue
+        let header = image.probe(bytes, image.Caps {}) ?? continue
+        if image.normalize(bytes, limits) is .Unchanged {
+            return .Some(llm_data_url(bytes, header.format.mime()))
+        }
+    }
+    .None
+}
+
+priv fn llm_save_variant(stem: str, mime: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let suffix = if mime == "image/jpeg" { "jpg" } else { "png" }
+    let dir = std.path.parent(stem) ?? return
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)? }
+    std.sys.Fs.write_atomic("$stem.$suffix", data)?
+}
+
+priv fn llm_normalize(bytes: [u8], dimension: u32, frozen: bool, dir: str, mut media: LlmMedia) -> LlmImage
+    needs { std.sys.Fs } {
+    let .Some(header) = image.probe(bytes, image.Caps {}) else { return .Missing }
+    if !(header.format is .Png | .Jpeg | .Gif | .Webp) { return .Missing }
+    let fits = header.w <= dimension && header.h <= dimension && bytes.len() <= 3_932_160
+    let limits = image.Limits { max_width: dimension, max_height: dimension, auto_resize: false }
+    let stem = ""
+    if dir != "" && !fits {
+        let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+        stem = "$dir/.request-cache/v1-$digest-$dimension"
+        if llm_cached_variant(stem, limits) is .Some(url) { return .Url(url) }
+    }
+    limits.auto_resize = !fits || (!frozen && dir == "")
+    match image.normalize(bytes, limits) {
+        .Unchanged => .Url(llm_data_url(bytes, header.format.mime())),
+        .Content { bytes: resized, mime } => {
+            if stem != "" && (try llm_save_variant(stem, mime, resized)) is .Err(_) {
+                media.cache_warning = "Image request variant could not be cached."
+            }
+            .Url(llm_data_url(resized.view_of(), mime))
+        },
+        .SizeError { .. } => .Oversize,
+        .Unsupported | .DecodeError => .Missing
+    }
+}
+
+priv fn llm_read_image(part: std.json.Value, work_dir: str, dimension: u32, mut media: LlmMedia) -> LlmImage needs { std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    let snapshot = ""
+    if json.str(part, "type") == "image_file" {
+        let path = json.str(part, "file_path")
+        if path == "" { return .Missing }
+        if !std.path.is_abs(path) { path = std.path.join(work_dir, path) }
+        bytes = std.sys.Fs.read(path) ?? []
+        snapshot = llm_snapshot_dir(path)
+    } else {
+        let url = json.str(part, "url")
+        if url == "" { return .Missing }
+        if !url.starts_with("data:") { return .Url(url) }
+        let data = llm_inline(url)
+        if !data.0.starts_with("image/") { return .Missing }
+        bytes = std.enc.base64_decode_vec(data.1, .Standard) ?? []
+    }
+    if bytes.len() == 0 { return .Missing }
+    llm_normalize(bytes.view_of(), dimension, json.bool(part, "frozen"), snapshot, mut media)
+}
+
+priv fn llm_image_part(original: std.json.Value, prepared: LlmImage) -> std.json.Value {
+    if prepared is .Url(url) { return json.obj([("type", json.s("image_url")), ("url", json.s(url))]) }
+    let source = llm_image_path(original)
+    let note = if source == "" { "" } else { " source=$source" }
+    if prepared is .Missing {
+        return llm_text("[image unavailable: image data could not be read or decoded;$note]")
+    }
+    let reason = if prepared is .Oversize { "single image size limit exceeded" }
+        else { "inline image payload budget exceeded" }
+    let size = if json.str(original, "type") == "image_url" { json.str(original, "url").len }
+        else if json.has(original, "byte_size") { ((json.u64(original, "byte_size") + 2) / 3) * 4 }
+        else if prepared is .Dropped(n) { n }
+        else { 0 }
+    let kb = std.text.fmt_f64_fixed_ties_even(size.to_f64() / 1024.0, 1)
+    llm_text("[image omitted from request: $reason;$note size=${kb}KB]")
+}
+
+priv fn llm_watermark(images: Vec<std.json.Value>, start: u64, high: u64) -> std.json.Value {
+    if start == 0 || start >= images.len() { return .Null }
+    // Validate both anchors when history has been compacted or the model changes.
+    let first = std.hash.xxh64(std.bytes.of_str(images[0].encode()).view_of(), 0)
+    let anchor = std.hash.xxh64(std.bytes.of_str(images[start].encode()).view_of(), 0)
+    json.obj([("start", json.u(start)), ("high", json.u(high)), ("first", json.u(first)), ("anchor", json.u(anchor))])
+}
+
+priv fn llm_budget(images: Vec<std.json.Value>, work_dir: str, dimension: u32, high: u64, low: u64,
+                   mut media: LlmMedia) -> Vec<LlmImage> needs { std.sys.Fs } {
+    let active: Vec<LlmImage> = []
+    let kept: Vec<(u64, u64)> = []
+    let start = json.u64(media.watermark, "start")
+    if media.watermark != llm_watermark(images, start, high) { start = 0 }
+    let used: u64 = 0
+    let full = false
+    for offset in 0..images.len() {
+        let index = images.len() - offset - 1
+        let part = images[index]
+        let url = json.str(part, "url")
+        if url != "" && !url.starts_with("data:") {
+            active.push(.Url(url.clone()))
+        } else if full || index < start {
+            active.push(.Dropped(0))
+        } else {
+            let prepared = llm_read_image(part, work_dir, dimension, mut media)
+            if prepared is .Url(data) {
+                if data.len + used > high {
+                    full = true
+                    active.push(.Dropped(data.len))
+                    continue
+                }
+                used += data.len
+                kept.push((index, data.len))
+            }
+            active.push(move prepared)
+        }
+    }
+    active.reverse()
+    if full {
+        while kept.len() > 1 && used > low {
+            let item = kept.pop() ?? (0, 0)
+            active[item.0] = .Dropped(item.1)
+            used -= item.1
+        }
+        if kept.len() > 0 { start = kept[kept.len() - 1].0 }
+    }
+    media.watermark = llm_watermark(images, start, high)
+    active
+}
+
+priv fn llm_materialize(mut msg: LlmInput, active: Vec<LlmImage>, mut index: u64) {
+    let body: Vec<std.json.Value> = []
+    for p in msg.parts {
+        if !llm_is_image(p) {
+            body.push(p.clone())
+            continue
+        }
+        let part = llm_image_part(p, active[index])
+        index += 1
+        if msg.role == "tool" && !llm_is_image(part) { llm_join_line(mut msg.output, json.str(part, "text")) }
+        else { body.push(move part) }
+    }
+    msg.parts = move body
+    let attachments: Vec<std.json.Value> = []
+    for p in msg.attached {
+        let part = llm_image_part(p, active[index])
+        index += 1
+        if llm_is_image(part) { attachments.push(move part) }
+        else { llm_join_line(mut msg.suffix, json.str(part, "text")) }
+    }
+    msg.attached = move attachments
+}
+
+priv fn llm_prepare(model: std.json.Value, messages: Vec<std.json.Value>, single: bool) -> LlmPrepared needs { std.sys.Fs } {
+    let vision = json.get(model, "supports_vision").as_bool() ?? true
+    let prepared = LlmPrepared { messages: llm_attach(messages, vision) }
+    let images: Vec<std.json.Value> = []
+    for msg in prepared.messages {
+        if msg.role != "user" && msg.role != "tool" { continue }
+        for p in msg.parts { if llm_is_image(p) { images.push(p.clone()) } }
+        images.append_cloned(msg.attached)
+    }
+    let index: u64 = 0
+    let active: Vec<LlmImage> = []
+    if images.len() > 0 {
+        let anthropic = protocol_of(model) is .Anthropic | .Bedrock
+        let high: u64 = if anthropic { 32 * 1024 * 1024 } else { 25 * 1024 * 1024 }
+        let dimension: u32 = if anthropic && images.len() > 20 && !single { 2000 } else { 8000 }
+        prepared.media.watermark = json.get(model, "image_watermark")
+        active = llm_budget(images, json.str(model, "work_dir"), dimension, high, 15 * 1024 * 1024, mut prepared.media)
+    }
+    for msg in mut prepared.messages {
+        if msg.role == "user" || msg.role == "tool" {
+            if images.len() > 0 { llm_materialize(mut msg, active, mut index) }
+            llm_merge_attachments(mut msg)
+        }
+    }
+    prepared
+}

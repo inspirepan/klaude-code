@@ -1,0 +1,234 @@
+namespace runtime
+
+pub struct InputQueue {
+    pub steer: Vec<flow.QueuedInput> = []
+    pub follow: Vec<flow.QueuedInput> = []
+    pub recent: Vec<PeerStamp> = []
+}
+
+/// One foreground reply, including all model steps and tool calls.
+pub struct ReplyRun {
+    pub started: f64 = 0.0
+    pub first_line: u64 = 0
+    pub baseline: std.json.Value = .Null
+    pub purpose: llm.Inference = .Reply
+    pub prompt: flow.ModelPrompt = flow.ModelPrompt {}
+    pub recovery: llm.Recovery = llm.Recovery.new()
+    pub compacted: bool = false
+    pub skip_threshold: bool = false
+    pub visible: bool = false
+    pub read_repeat: ReadRepeatState = ReadRepeatState {}
+    pub handoff: Option<str> = .None
+    pub cache: ctx.PromptCache = ctx.PromptCache.new()
+}
+
+pub fn chat_text(text: str) -> flow.Input { .{ text: text.clone() } }
+
+// An interrupt permits steering, but the next reply must precede any saved follow-up.
+pub fn Chat.queue_ready(c: Chat) -> bool {
+    !c.inbox.steer.is_empty() || (!c.inbox.follow.is_empty() && !c.turn.interrupted())
+}
+
+pub fn Chat.schedule(mut c: Chat, direct_id: str = "") needs { std.sys.Clock } {
+    if c.busy() || c.closing || c.session.fault != "" { return }
+    if !c.queue_ready() {
+        if c.jobs.reports.schedule(mut c.turn, std.sys.Clock.now()) {
+            c.session.dirty = true
+        }
+        return
+    }
+    let id = if !c.inbox.steer.is_empty() { c.inbox.steer[0].id.clone() } else { c.inbox.follow[0].id.clone() }
+    let peer = peer_agent_batch(c.inbox.steer)
+    if c.turn.blocked() || (peer && c.work().peer_limited) { return }
+    let origin: flow.TurnOrigin = if peer { .AgentPeer } else if id == direct_id { .Operator } else { .Queue }
+    if c.turn.schedule(id, origin) { c.session.dirty = true }
+}
+
+pub enum InputEdit { Submit(flow.QueuedInput, bool), Resume, Dismiss, Cancel, Dequeue }
+
+// No turn can start until its queue receipt is durable. Keep the live stream intact on rejection.
+pub fn Chat.commit_input(mut c: Chat, move edit: InputEdit) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if c.session.fault != "" { return c.session.fault.clone() }
+    if c.closing || c.turn.phase == .Closed { return "Session is offline" }
+    let previous = c.turn.clone()
+    let dirty = c.session.dirty
+    let steer = c.inbox.steer.len()
+    let follow = c.inbox.follow.len()
+    let runtime = json.get(c.session.meta, "runtime")
+    let queued = json.get(c.session.meta, "headless_queued_turn")
+    let resume = edit is .Resume
+    let metadata_only = edit is .Dismiss | .Dequeue
+    let replace = edit is .Cancel | .Dequeue
+    let retained: Vec<flow.QueuedInput> = []
+    match move edit {
+        .Submit(row, later) => {
+            if row.input.from_user() { c.turn.resume() }
+            let direct = if c.surface != .Headless && !(row.input.source is .Peer { .. }) { row.id.clone() } else { "" }
+            if later { c.inbox.follow.push(move row) } else { c.inbox.steer.push(move row) }
+            c.schedule(direct)
+        }
+        .Resume => c.turn.resume()
+        .Dismiss => {
+            if c.turn.error.is_none() { return "" }
+            let work = c.work()
+            c.turn.dismiss(work.queued || work.has_report)
+        }
+        .Cancel => json.remove(mut c.session.meta, "headless_queued_turn")
+        .Dequeue => retained = c.inbox.steer.filter { row => !row.input.from_user() }
+    }
+    if replace { sessions.sync_inputs(mut c.session.meta, c.turn.facts(), retained, []) }
+    else { sessions.sync_inputs(mut c.session.meta, c.turn.facts(), c.inbox.steer, c.inbox.follow) }
+    let error = if metadata_only { c.session.write_meta() } else { c.session.prepare_action() }
+    if error != "" {
+        c.turn = move previous
+        c.session.dirty = dirty
+        c.inbox.steer.truncate(steer)
+        c.inbox.follow.truncate(follow)
+        if !queued.is_null() { json.set(mut c.session.meta, "headless_queued_turn", queued) }
+        sessions.sync_inputs(mut c.session.meta, runtime, c.inbox.steer, c.inbox.follow)
+        return error
+    }
+    c.session.dirty = c.session.refresh
+    if replace { c.inbox.steer = move retained; c.inbox.follow.clear() }
+    if resume {
+        c.jobs.reports.resume()
+        if !c.busy() { sessions.resume_queued(move queued, mut c.inbox.steer) }
+        c.schedule()
+    }
+    ""
+}
+
+pub fn Chat.offer(mut c: Chat, move input: flow.Input, follow: bool, id: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } {
+    if id == "" { return "Missing input ID" }
+    let row = flow.QueuedInput { id: id.clone(), input: move input, receipt: .Issued(kc.now()) }
+    let later = follow && c.busy()
+    c.commit_input(.Submit(move row, later))
+}
+
+priv fn Chat.acknowledge(mut c: Chat, id: str) {
+    if c.acp.held.is_empty() { return }
+    let waiting: Vec<HeldPrompt> = []
+    for p in move std.mem.take(mut c.acp.held) {
+        if p.input_id != id { waiting.push(move p); continue }
+        c.acp.frames.push(acp.ok(p.request, json.obj([("messageId", json.s(id))])))
+    }
+    c.acp.held = move waiting
+}
+
+pub fn Chat.reject_held(mut c: Chat, code: i64, reason: str) {
+    if c.acp.held.is_empty() { return }
+    // A rejected request must also leave the durable queue.
+    let retained: Vec<flow.QueuedInput> = []
+    for row in move std.mem.take(mut c.inbox.steer) {
+        if !c.acp.held.any({ prompt => prompt.input_id == row.id }) { retained.push(move row) }
+    }
+    c.inbox.steer = move retained
+    for p in c.acp.held { c.acp.frames.push(acp.acp_error(p.request, code, reason)) }
+    c.acp.held.clear()
+}
+
+priv fn input_message(c: Chat, row: flow.QueuedInput) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let parts = row.input.parts.clone()
+    if parts.is_empty() {
+        let text = row.input.text.clone()
+        if c.surface == .Terminal && row.input.source is .Local {
+            text = prompts.expand_template(text, c.session.home, c.session.cwd)
+        }
+        if text != "" { parts.push(acp.text_block(text)) }
+        for image in row.input.images {
+            if image.is_object() || image.is_str() { parts.push(files.freeze_input(image, c.session.cwd, c.session.id)) }
+        }
+    }
+    let msg = json.obj([("role", json.s("user")), ("id", json.s(row.id)), ("parts", json.arr(parts)), ("created_at", json.s(kc.iso()))])
+    sessions.input_metadata(mut msg, row)
+    msg
+}
+
+/// Steering joins the next step. At a completed reply, admit one follow-up at a time.
+pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    if admit_follow && c.inbox.steer.is_empty() && !c.inbox.follow.is_empty() {
+        let item = c.inbox.follow.remove(0) ?? return
+        c.inbox.steer.push(move item)
+    }
+    if c.inbox.steer.is_empty() { return }
+    let inputs: Vec<std.json.Value> = []
+    let previous = sessions.messages(c.session.history)
+    let seen = sessions.input_index(c.session.history)
+    let batch = move c.inbox.steer
+    c.inbox.steer = []
+    for row in batch {
+        let id = row.id.clone()
+        if seen.user_lines.contains(id) { continue }
+        let msg = input_message(c, row)
+        c.record("UserMessage", msg)
+        if c.session.fault != "" { return }
+        seen.user_lines.insert(id.clone(), c.session.history.len() - 1)
+        c.acknowledge(id)
+        inputs.push(msg)
+    }
+    if !c.session.vanilla && !inputs.is_empty() {
+        for note in prompts.attachments(mut c.session.meta, c.session.home, previous, inputs) { c.record("DeveloperMessage", note) }
+    }
+    c.session.dirty = true
+    c.save()
+}
+
+pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    if !c.turn.accept(.Begin) { return }
+    c.model.index = 0
+    let previous = sessions.last_usage(c.session.history)
+    c.run = ReplyRun {
+        started: kc.now(), first_line: c.session.history.len(), baseline: json.get(c.session.meta, "file_change_summary"),
+        cache: ctx.cache_restore(previous, sessions.replay_time(json.get(previous, "created_at"), -1.0))
+    }
+    c.step.text = ""
+    if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .Running)) }
+    c.inject_tasks()
+    c.insert(c.turn.origin == .Queue)
+    c.hints_begin()
+    c.session.dirty = true
+    c.save()
+}
+
+pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, policy: InterruptPolicy = .Pause)
+    needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    if !c.turn.finish(end) { return }
+    let event = end.event()
+    let reason = end.reason()
+    if event is .Interrupt && policy == .ResumeQueue { c.turn.resume() }
+    c.close_summary()
+    if c.surface == .Terminal && c.run.started > 0.0 {
+        let result = if event is .Interrupt { "Task cancelled" }
+            else if event is .Fail { reason.clone() }
+            else { sessions.last_assistant(c.session.history, sessions.scan(c.session.history).active) }
+        c.show(.Finished(move result))
+    }
+    if event is .Succeed { c.aux.warmer.settle() }
+    else if event is .Interrupt { c.aux.warmer.cancel("agent run interrupted") }
+    else { c.aux.warmer.cancel("inactive") }
+    c.hints_finish(event is .Succeed)
+    if c.surface == .Terminal && event is .Succeed {
+        c.aux.recap.after = std.sys.Clock.now().saturating_add(120_000_000_000)
+    }
+    c.turn_metadata(end)
+    c.task_activity(.Phase(.Finished))
+    if c.surface == .Acp {
+        if event is .Fail { c.reject_held(-32603, reason) }
+        if event is .Interrupt { c.reject_held(-32800, "Request cancelled") }
+        if !(event is .Succeed) || (c.inbox.follow.is_empty() && c.inbox.steer.is_empty() && !c.jobs.reports.pending()) {
+            c.acp.frames.push(acp.state(c.session.id, .Finished(end.clone())))
+        }
+    } else if event is .Fail { c.notify(reason, true) }
+    c.run.purpose = .Reply
+    c.run.read_repeat = ReadRepeatState {}
+    c.run.recovery = llm.Recovery.new()
+    c.plan = ToolPlan {}
+    c.run.handoff = .None
+    c.step.text = ""
+    c.session.dirty = true
+    // A pending delivery starts a scheduled turn even after a user resumed it in the terminal.
+    c.schedule()
+    c.save()
+}

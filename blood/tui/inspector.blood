@@ -1,0 +1,433 @@
+namespace tui
+
+// The command passes the content width after reserving the Notice margins.
+priv struct TuiInspector {
+    width: u64,
+    rows: Vec<str> = [],
+}
+
+priv fn tui_inspector(width: u64, title: str) -> TuiInspector {
+    let available = tui_max(2, width)
+    TuiInspector { width: available, rows: tui_wrap_line(title, available) }
+}
+
+priv fn tui_inspect_text(s: str) -> str { tui_clean(s).replace("\n", " ").trim() }
+
+priv fn tui_inspect_right(s: str, width: u64) -> str {
+    "${std.text.repeat(" ", width.saturating_sub(tui_width(s)))}$s"
+}
+
+// Prefer breaks between metrics, then words. Leave long paths to the grapheme wrapper.
+priv fn tui_inspect_join(parts: Vec<str>, separator: str, room: u64) -> str {
+    let gap = tui_width(separator)
+    let text = ""
+    let cells = 0u64
+    for part in parts {
+        if part == "" { continue }
+        let size = tui_width(part)
+        if cells > 0 {
+            if cells + gap + size > room { text.push("\n"); cells = 0 }
+            else { text.push(separator); cells += gap }
+        }
+        if size > room && separator != " " && part.contains(" ") {
+            text.push(tui_inspect_join(part.split(" "), " ", room))
+        } else { text.push(part) }
+        cells += size
+    }
+    text
+}
+
+priv fn TuiInspector.flow(mut out: TuiInspector, prefix: str, parts: Vec<str>, separator: str = " · ") {
+    let start = prefix.clone()
+    if tui_width(start) + 2 > out.width {
+        if start.trim() != "" { tui_append(mut out.rows, tui_wrap_line(start.trim(), out.width)) }
+        start = ""
+    }
+    let indent = tui_width(start)
+    let text = tui_inspect_join(parts, separator, out.width.saturating_sub(indent))
+    tui_append(mut out.rows, tui_hanging(text, out.width, start, std.text.repeat(" ", indent)))
+}
+
+priv fn TuiInspector.field(mut out: TuiInspector, label: str, value: str) {
+    let text = tui_inspect_text(value)
+    if text != "" { out.flow(label, [text], " ") }
+}
+
+priv fn tui_inspect_percent(n: u64, limit: u64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / limit.to_f64() * 100.0, 1)}%"
+}
+
+// Main groups have computed fields. Individual sub-agent runs can still be raw ledger rows.
+priv fn tui_inspect_cost(usage: std.json.Value) -> Option<f64> {
+    if json.get(usage, "total_cost").as_f64() is .Some(cost) { return .Some(cost) }
+    let sum = 0.0
+    let priced = false
+    for key in ["input_cost", "output_cost", "cache_read_cost", "cache_write_cost"] {
+        if json.get(usage, key).as_f64() is .Some(value) {
+            sum += value
+            priced = true
+        }
+    }
+    if !priced { return .None }
+    if sum != 0.0 { return .Some(sum) }
+    for key in ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"] {
+        if json.u64(usage, key) > 0 { return .Some(0.0) }
+    }
+    .None
+}
+
+priv struct TuiInspectorRun {
+    meta: flow.ModelStats,
+    currency: str,
+    cost: Option<f64>,
+    fee: str,
+}
+
+priv struct TuiInspectorBill {
+    amounts: Map<str, f64> = Map<str, f64>.new(),
+    unknown: u64 = 0,
+}
+
+priv fn TuiInspectorBill.add(mut bill: TuiInspectorBill, currency: str, cost: Option<f64>) {
+    let .Some(amount) = cost else { bill.unknown += 1; return }
+    let next = (bill.amounts.get(currency) ?? 0.0) + amount
+    bill.amounts.insert(currency.clone(), next)
+}
+
+priv fn TuiInspectorBill.summary(bill: TuiInspectorBill) -> Vec<str> {
+    let parts: Vec<str> = []
+    let currencies = bill.amounts.keys()
+    currencies.sort()
+    for code in currencies {
+        let amount = bill.amounts.get(code) ?? 0.0
+        if !parts.is_empty() { parts.push("+") }
+        parts.push("$code ${std.text.fmt_f64_fixed_ties_even(amount, 4)}")
+    }
+    if parts.is_empty() { parts.push("unavailable") }
+    if bill.unknown > 0 { parts.push("(${bill.unknown} unknown)") }
+    parts
+}
+
+priv fn tui_inspect_runs(move items: Vec<flow.ModelStats>, mut total: TuiInspectorBill) -> Vec<TuiInspectorRun> {
+    let runs: Vec<TuiInspectorRun> = []
+    for meta in move items {
+        let usage = meta.usage
+        let currency = strings.or_else(tui_inspect_text(json.str(usage, "currency")), "USD")
+        let cost = tui_inspect_cost(usage)
+        total.add(currency, cost)
+        let symbol = match currency { "USD" => "$$", "CNY" => "¥", _ => "$currency " }
+        let fee = if cost is .Some(amount) { "$symbol${std.text.fmt_f64_fixed_ties_even(amount, 4)}" } else { "—" }
+        runs.push(TuiInspectorRun { meta: move meta, currency, cost, fee })
+    }
+    runs
+}
+
+priv fn tui_inspect_identity(meta: flow.ModelStats) -> str {
+    let name = tui_inspect_text(strings.or_else(meta.model_label, meta.model_name))
+    let provider = tui_inspect_text(meta.provider ?? "")
+    let label = tui_inspect_text(meta.provider_label)
+    if label == "" {
+        if (try provider.rsplit_once("/")) is .Ok(parts) { label = parts.after.clone() }
+        else { label = provider.clone() }
+    } else if (try provider.strip_prefix("openrouter/")) is .Ok(upstream) && upstream != "" {
+        label.push(" / $upstream")
+    }
+    if label != "" { name.push(" via $label") }
+    let agent = tui_inspect_text(meta.agent)
+    if agent == "" { name.trim() } else { "$agent  $name".trim_end() }
+}
+
+priv fn tui_inspect_metrics(meta: flow.ModelStats, legacy: bool) -> Vec<str> {
+    let usage = meta.usage
+    let parts: Vec<str> = []
+    if usage.is_object() {
+        let input = json.u64(usage, "input_tokens")
+        let read = json.u64(usage, "cached_tokens")
+        let write = json.u64(usage, "cache_write_tokens")
+        let cached = read.saturating_add(write)
+        let reasoning = json.u64(usage, "reasoning_tokens")
+        let net = if input < cached { input } else { input - cached }
+        let output = json.u64(usage, "output_tokens").saturating_sub(reasoning)
+        parts.push("in ${tui_count(net)}")
+        if read > 0 {
+            let rate = json.get(usage, "cache_hit_rate").as_f64()
+            if input < cached { rate = .Some(read.to_f64() / input.saturating_add(cached).to_f64()) }
+            let suffix = if rate is .Some(r) { " (${std.text.fmt_f64_fixed_ties_even(r * 100.0, 0)}%)" } else { "" }
+            parts.push("cache ${tui_count(read)}$suffix")
+        }
+        if write > 0 { parts.push("cache write ${tui_count(write)}") }
+        parts.push("out ${tui_count(output)}")
+        if reasoning > 0 { parts.push("thought ${tui_count(reasoning)}") }
+        let reserved = json.u64(usage, "max_tokens")
+        let limit = json.u64(usage, "context_limit").saturating_sub(if reserved > 0 { reserved } else { 32000 })
+        if !legacy && limit > 0 && json.get(usage, "context_size").as_u64() is .Some(size) {
+            parts.push("ctx ${tui_count(size)}/${tui_count(limit)} (${tui_inspect_percent(size, limit)})")
+        }
+    }
+    if !legacy && meta.duration is .Some(elapsed) && elapsed >= 0.0 && elapsed < 1e9 {
+        parts.push(tui_duration(elapsed.to_u64()))
+    }
+    if json.get(usage, "throughput_tps").as_f64() is .Some(rate) {
+        parts.push("${std.text.fmt_f64_fixed_ties_even(rate, 1)} tok/s")
+    }
+    let steps = meta.steps
+    if !legacy && steps > 0 { parts.push(if steps == 1 { "1 step" } else { "$steps steps" }) }
+    if !usage.is_object() { parts.push("Usage unavailable") }
+    parts
+}
+
+@derive(Copy)
+priv enum TuiInspectorGroup { Main, Sub, Legacy }
+
+priv fn TuiInspector.agents(mut out: TuiInspector, kind: TuiInspectorGroup, runs: Vec<TuiInspectorRun>) {
+    let bill = TuiInspectorBill {}
+    let column = 0u64
+    for run in runs {
+        bill.add(run.currency, run.cost)
+        column = tui_max(column, tui_width(run.fee))
+    }
+    out.rows.push("")
+    let summary = std.text.join(bill.summary(), " ")
+    match kind {
+        .Main => out.flow("", ["Main agent", summary])
+        .Sub => {
+            let order = if runs.len() > 1 { "cost descending per currency" } else { "" }
+            out.flow("", ["Sub-agents · ${runs.len()} runs", summary, order])
+        }
+        .Legacy => out.flow("", ["Agent attribution unavailable (legacy)"])
+    }
+    if runs.is_empty() {
+        out.flow("", [if kind is .Main { "No settled usage" } else { "No settled runs" }])
+        return
+    }
+    let margin = std.text.repeat(" ", column + 2)
+    for run in runs {
+        let desc = tui_inspect_text(run.meta.description)
+        let identity = tui_inspect_identity(run.meta)
+        let fee = tui_inspect_right(run.fee, column)
+        out.flow("$fee  ", [desc, identity], "  ")
+        out.flow(margin, tui_inspect_metrics(run.meta, kind is .Legacy))
+    }
+}
+
+priv fn TuiInspector.warming(mut out: TuiInspector, status: flow.WarmStatus) {
+    let parts: Vec<str> = [status.mode.label()]
+    match status.state {
+        .Inactive(reason) => {
+            let detail = tui_inspect_text(reason)
+            parts.push(if detail == "" { "inactive" } else { "inactive ($detail)" })
+        }
+        .Refreshing => parts.push("refreshing")
+        .Scheduled(delay) => {
+            parts.push("scheduled")
+            if delay >= 0.0 && delay < 1e9 {
+                let seconds = delay.ceil().to_u64()
+                parts.push(if seconds < 60 { "in ${seconds}s" } else { "in ${seconds / 60}m ${tui_two(seconds % 60)}s" })
+            }
+        }
+    }
+    if !(status.state is .Inactive(_)) && status.savings is .Some(savings) {
+        parts.push("est. savings $$${std.text.fmt_f64_fixed_ties_even(savings, 3)}")
+    }
+    out.flow("Cache warming  ", parts)
+}
+
+pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
+    let out = tui_inspector(width, "Session status")
+    let main = stats.main.clone()
+    let children = stats.children.clone()
+    let legacy = false
+    if main.is_empty() && children.is_empty() {
+        main = stats.by_model.clone()
+        let usage = stats.usage
+        let tokens = json.get(usage, "total_tokens").as_u64()
+            ?? json.u64(usage, "input_tokens").saturating_add(json.u64(usage, "output_tokens"))
+        if main.is_empty() && stats.warm_usage.is_empty() && (tokens > 0 || tui_inspect_cost(usage).is_some()) {
+            main.push(.{ model_name: "All agents", usage: usage.clone() })
+        }
+        legacy = !main.is_empty()
+    }
+    let total = TuiInspectorBill {}
+    let primary = tui_inspect_runs(move main, mut total)
+    let runs = tui_inspect_runs(move children, mut total)
+    for usage in stats.warm_usage {
+        let code = strings.or_else(tui_inspect_text(json.str(usage, "currency")), "USD")
+        total.add(code, tui_inspect_cost(usage))
+    }
+    out.flow("Total cost  ", total.summary(), " ")
+    out.flow("", ["Settled usage only,", "running usage excluded."], " ")
+    out.rows.push("")
+    out.flow("Messages  ", ["${outputs.commas(stats.users)} user",
+        "${outputs.commas(stats.assistants)} assistant"])
+    out.flow("Tools     ", ["${outputs.commas(stats.calls)} calls",
+        "${outputs.commas(stats.results)} results"])
+    if stats.warming is .Some(status) { out.warming(status) }
+    if legacy {
+        out.agents(.Legacy, primary)
+    } else {
+        runs.sort_by { a, b =>
+            if a.cost is .Some(x) {
+                if b.cost is .Some(y) {
+                    if a.currency != b.currency { a.currency.cmp(b.currency) }
+                    else if x > y { .Less } else if x < y { .Greater } else { .Equal }
+                } else { .Less }
+            } else if b.cost.is_some() { .Greater } else { .Equal }
+        }
+        out.agents(.Main, primary)
+        out.agents(.Sub, runs)
+    }
+    out.rows.push("")
+    out.field("Session  ", stats.session_id)
+    out.field("Events   ", stats.events_path)
+    std.text.join(out.rows, "\n").trim_end()
+}
+
+// Eight rows match the header and seven categories at a known window size.
+priv const TUI_INSPECT_COLUMNS: u64 = 25
+priv const TUI_INSPECT_CELLS: u64 = 200
+
+priv fn tui_inspect_symbol(item: flow.Allocation) -> str {
+    match item.kind {
+        .System => "◆"
+        .Tools => "■"
+        .Memory => "●"
+        .Skills => "▲"
+        .Messages => "█"
+        .Reserve => "▒"
+        .Free => "·"
+    }
+}
+
+// Reserve occupies cells, but is not part of used_tokens. Distribute the occupied
+// cells by largest remainder so a tiny category does not inflate the overall bar.
+priv fn tui_inspect_cells(categories: Vec<flow.Allocation>, limit: u64, capacity: u64) -> str {
+    let total = 0u64
+    for c in categories {
+        if c.kind != .Free { total += c.tokens }
+    }
+    if total == 0 { return std.text.repeat("·", capacity) }
+    let budget = if limit == 0 || total >= limit { capacity }
+        else { (total.to_f64() / limit.to_f64() * capacity.to_f64()).round_ties_even().to_u64() }
+    let counts = Vec.filled(categories.len(), 0u64)
+    let remainders: Vec<(u64, u64)> = []
+    let left = budget
+    for i in 0..categories.len() {
+        let c = categories[i]
+        if c.kind == .Free { continue }
+        let product = c.tokens * budget
+        counts[i] = product / total
+        left -= counts[i]
+        remainders.push((product % total, i))
+    }
+    remainders.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..left { counts[remainders[i].1] += 1 }
+    let cells = ""
+    for i in 0..categories.len() {
+        cells.push(std.text.repeat(tui_inspect_symbol(categories[i]), counts[i]))
+    }
+    cells.push(std.text.repeat("·", capacity - budget))
+    cells
+}
+
+priv fn TuiInspector.categories(mut out: TuiInspector, usage: flow.ContextUsage, limit: u64) {
+    let categories = usage.categories
+    let title = if usage.calibrated { "Usage by category" } else { "Estimated usage by category" }
+    let label_width = 0u64
+    let fields: Vec<(str, str, str)> = []
+    let count_width = 0u64
+    let percent_width = 0u64
+    for c in categories {
+        let label = "${tui_inspect_symbol(c)} ${c.kind.label()}"
+        let tokens = c.tokens
+        let count = tui_count(tokens)
+        let percent = if limit == 0 { "" } else { tui_inspect_percent(tokens, limit) }
+        label_width = tui_max(label_width, tui_width(label))
+        count_width = tui_max(count_width, tui_width(count))
+        percent_width = tui_max(percent_width, tui_width(percent))
+        fields.push((label, count, percent))
+    }
+    let columns = label_width + 2 + count_width + if limit > 0 { 2 + percent_width } else { 0 }
+    let suffix = if limit > 0 { 9u64 } else { 7u64 } // " tokens" and optional parentheses
+    let full = out.width >= columns + suffix + TUI_INSPECT_COLUMNS + 3
+    let gap = if columns > out.width { " " } else { "  " }
+    let legend: Vec<str> = [title]
+    let widest = tui_width(legend[0])
+    for f in fields {
+        let name = if full { "${tui_pad("${f.0}:", label_width + 1)} " } else { "${tui_pad(f.0, label_width)}$gap" }
+        let line = "$name${tui_inspect_right(f.1, count_width)}"
+        if full { line.push(" tokens") }
+        if limit > 0 {
+            let percent = if full { "(${f.2})" } else { f.2.clone() }
+            line.push("$gap${tui_inspect_right(percent, if full { percent_width + 2 } else { percent_width })}")
+        }
+        widest = tui_max(widest, tui_width(line))
+        legend.push(line)
+    }
+    out.rows.push("")
+    let room = out.width.saturating_sub(widest + 3)
+    if room < TUI_INSPECT_COLUMNS {
+        out.rows.push(tui_inspect_cells(categories, limit, out.width))
+        for row in legend { tui_append(mut out.rows, tui_wrap_line(row, out.width)) }
+        return
+    }
+    let grid = tui_wrap_line(tui_inspect_cells(categories, limit, TUI_INSPECT_CELLS), TUI_INSPECT_COLUMNS)
+    for i in 0..tui_max(grid.len(), legend.len()) {
+        let left = grid.get(i) ?? ""
+        if room >= TUI_INSPECT_COLUMNS * 2 - 1 { left = std.text.join(tui_wrap_line(left, 1), " ") }
+        let right = legend.get(i) ?? ""
+        out.rows.push("$left   $right".trim_end())
+    }
+}
+
+priv fn TuiInspector.details(mut out: TuiInspector, section: flow.Allocation) {
+    let entries = section.entries
+    if entries.is_empty() { return }
+    let total = 0u64
+    let names = 20u64
+    let digits = 0u64
+    let data: Vec<(str, str)> = []
+    for entry in entries {
+        let name = tui_inspect_text(entry.0)
+        let tokens = entry.1
+        let count = tui_count(tokens)
+        total += tokens
+        names = tui_max(names, tui_width(name))
+        digits = tui_max(digits, tui_width(count))
+        data.push((name, count))
+    }
+    let label = section.kind.label()
+    let unit = section.kind.unit()
+    if entries.len() != 1 { unit.push("s") }
+    out.rows.push("")
+    let heading: Vec<str> = [label, "${entries.len()} $unit", "${tui_count(total)} tokens"]
+    let gap = if tui_width(std.text.join(heading, " · ")) > out.width { "  " } else { " · " }
+    out.flow("", heading, gap)
+    names = tui_min(names, out.width.saturating_sub(digits + 4))
+    for row in data {
+        if names < 2 { out.flow("", [row.0.clone(), row.1.clone()]); continue }
+        let lines = tui_wrap_line(row.0, names)
+        for i in 0..lines.len() {
+            if i + 1 == lines.len() {
+                out.rows.push("  ${tui_pad(lines[i], names)}  ${tui_inspect_right(row.1, digits)}")
+            } else { out.rows.push("  ${lines[i]}") }
+        }
+    }
+}
+
+pub fn context_usage(usage: flow.ContextUsage, width: u64) -> str {
+    let out = tui_inspector(width, "Context Usage")
+    out.field("", strings.or_else(usage.model_label, usage.model_name))
+    out.field("Model ID: ", usage.model_id)
+    let used = usage.used
+    let limit = usage.limit
+    if limit > 0 {
+        out.field("", "${tui_count(used)}/${tui_count(limit)} tokens (${tui_inspect_percent(used, limit)})")
+    } else { out.field("", "${tui_count(used)} tokens (limit unknown)") }
+    out.categories(usage, limit)
+    for section in usage.categories { out.details(section) }
+    if !usage.calibrated {
+        out.rows.push("")
+        out.flow("", ["Estimated locally. The next response", "will calibrate these counts."], " ")
+    }
+    std.text.join(out.rows, "\n")
+}

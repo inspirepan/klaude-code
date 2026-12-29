@@ -1,0 +1,143 @@
+namespace files
+
+// Diff trees can contain many nested lines. Transfer ownership once per node.
+priv fn file_object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for pair in move fields {
+        builder.keys.push(pair.0)
+        builder.values.push(pair.1)
+    }
+    builder.finish()
+}
+
+priv fn file_span(op: str, text: str) -> std.json.Value {
+    file_object([("op", json.s(op)), ("text", json.s(text))])
+}
+
+priv fn file_line(kind: str, old: u64, new: u64, move spans: Vec<std.json.Value>) -> std.json.Value {
+    if spans.is_empty() { spans.push(file_span("equal", "")) }
+    file_object([("kind", json.s(kind)), ("old_line_no", if old > 0 { json.u(old) } else { .Null }),
+        ("new_line_no", if new > 0 { json.u(new) } else { .Null }), ("spans", .List(spans.items))])
+}
+
+priv struct FileSpans {
+    remove: Vec<std.json.Value> = []
+    add: Vec<std.json.Value> = []
+}
+
+priv struct FileDiff {
+    added: u64 = 0
+    removed: u64 = 0
+    rows: Vec<std.json.Value> = []
+    raw: str = ""
+}
+
+priv struct FileDiffSet {
+    files: Vec<std.json.Value> = []
+    raw: str = ""
+}
+
+priv fn file_push_diff(mut set: FileDiffSet, path: str, target: str, kind: str, move delta: FileDiff) {
+    if delta.raw != "" {
+        if set.raw != "" { set.raw.push("\n") }
+        set.raw.push(delta.raw)
+    }
+    set.files.push(file_object([("file_path", json.s(path)), ("change_type", json.s(kind)),
+        ("move_path", if target != "" && path != target { json.s(target) } else { .Null }),
+        ("stats_add", json.u(delta.added)), ("stats_remove", json.u(delta.removed)),
+        ("lines", .List(delta.rows.items))]))
+}
+
+priv fn file_diff_ui(move set: FileDiffSet) -> std.json.Value {
+    file_object([("type", json.s("diff")), ("files", .List(set.files.items)), ("raw_unified_diff", .Str(set.raw))])
+}
+
+priv fn file_hunk_range(start: u64, count: u64) -> str {
+    if count == 1 { "$start" } else { "$start,$count" }
+}
+
+priv fn file_replacement(mut delta: FileDiff, old: Vec<view str>, new: Vec<view str>,
+                         a: u64, b: u64, removed: u64, added: u64) {
+    let pending: Vec<std.json.Value> = []
+    for k in 0..removed {
+        let left = old[a + k]
+        delta.raw.push("\n-")
+        delta.raw.push(left)
+        if k < added {
+            let pair = file_pair(left, new[b + k])
+            delta.rows.push(file_line("remove", a + k + 1, 0, pair.remove))
+            pending.push(file_line("add", 0, b + k + 1, pair.add))
+        } else {
+            delta.rows.push(file_line("remove", a + k + 1, 0, [file_span("equal", left)]))
+        }
+    }
+    for k in 0..added {
+        let right = new[b + k]
+        delta.raw.push("\n+")
+        delta.raw.push(right)
+        if k >= removed { pending.push(file_line("add", 0, b + k + 1, [file_span("equal", right)])) }
+    }
+    delta.rows.append_move(move pending)
+    delta.added += added
+    delta.removed += removed
+}
+
+priv fn file_hunk(mut delta: FileDiff, old: Vec<view str>, new: Vec<view str>, h: diff.Hunk) {
+    let lhs = file_hunk_range(h.a_start, h.a_count)
+    let rhs = file_hunk_range(h.b_start, h.b_count)
+    delta.raw.push("\n@@ -$lhs +$rhs @@")
+    let i: u64 = 0
+    while i < h.edits.len() {
+        let e = h.edits[i]
+        if e.op == .Equal {
+            for k in 0..e.a_len {
+                let line = old[e.a_start + k]
+                delta.rows.push(file_line("ctx", e.a_start + k + 1, e.b_start + k + 1, [file_span("equal", line)]))
+                delta.raw.push("\n ")
+                delta.raw.push(line)
+            }
+            i += 1
+        } else {
+            let removed: u64 = 0
+            let added: u64 = 0
+            while i < h.edits.len() && h.edits[i].op != .Equal {
+                removed += h.edits[i].a_len
+                added += h.edits[i].b_len
+                i += 1
+            }
+            file_replacement(mut delta, old, new, e.a_start, e.b_start, removed, added)
+        }
+    }
+}
+
+priv struct DiffPaths { source: str, target: str }
+
+priv fn file_diff(before: str, after: str, paths: DiffPaths) -> FileDiff {
+    if before == after { return FileDiff {} }
+    let old = outputs.split_lines(before)
+    let new = outputs.split_lines(after)
+    let delta = FileDiff { raw: "--- ${paths.source}\n+++ ${paths.target}" }
+    let old_nl = before.ends_with("\n")
+    let new_nl = after.ends_with("\n")
+    if old == new {
+        if old_nl == new_nl || old.is_empty() { return FileDiff {} }
+        let n = old.len()
+        let line = old[n - 1]
+        delta.rows.push(file_line("remove", n, 0, [file_span("equal", line)]))
+        delta.rows.push(file_line("add", 0, n, [file_span("equal", line)]))
+        delta.added = 1
+        delta.removed = 1
+        delta.raw.push("\n@@ -$n +$n @@\n-$line")
+        if !old_nl { delta.raw.push("\n\\ No newline at end of file") }
+        delta.raw.push("\n+$line")
+        if !new_nl { delta.raw.push("\n\\ No newline at end of file") }
+        return delta
+    }
+    let edits = file_opcodes(old, new, true)
+    let hunks = diff.group_hunks(edits.view_of(), 2)
+    for i in 0..hunks.len() {
+        if i > 0 { delta.rows.push(file_line("gap", 0, 0, [])) }
+        file_hunk(mut delta, old, new, hunks[i])
+    }
+    delta
+}

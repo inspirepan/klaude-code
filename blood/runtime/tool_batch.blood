@@ -1,0 +1,233 @@
+namespace runtime
+
+/// Calls belonging to a single model reply.
+pub struct ToolPlan {
+    pub calls: Vec<flow.ToolCall> = []
+    pub batch: ToolBatch = ToolBatch {}
+    pub cursor: u64 = 0
+    pub approved: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum ToolPolicy { Serial, Shared, Write }
+
+priv fn tool_policy(name: str) -> ToolPolicy {
+    match name {
+        "Read" | "LookAt" | "Agent" | "ManageTasks" | "ListPeers" | "MessagePeer" | "WebSearch" | "WebFetch" => .Shared
+        "Edit" | "Write" => .Write
+        _ => .Serial
+    }
+}
+
+priv struct VisionRequest {
+    client: AuxClient = AuxClient {}
+    started: u64
+    model: str
+    prefix: str
+    extra: std.json.Value
+}
+
+priv enum ToolWork {
+    Start(std.json.Value)
+    Bash(str)
+    Mcp
+    Question
+    Manage(tasks.Command)
+    Shell(shell.Command)
+    Vision(VisionRequest)
+    Search(retrieval.Task)
+    Ready(std.json.Value)
+    Released
+}
+
+priv struct ToolSlot {
+    probe: ReadProbe
+    after: bool
+    work: ToolWork
+    watch: Option<u64> = .None
+}
+
+/// The cursor advances only through a contiguous prefix of completed results.
+pub struct ToolBatch {
+    priv since: u64 = 0
+    priv start: u64 = 0
+    priv slots: Vec<ToolSlot> = []
+}
+
+pub fn ToolBatch.end(batch: ToolBatch) -> u64 { batch.start + batch.slots.len() }
+
+pub fn ToolBatch.take(mut batch: ToolBatch, index: u64) -> Option<std.json.Value> {
+    if index < batch.start || index >= batch.end() { return .None }
+    let at = index - batch.start
+    if !(batch.slots[at].work is .Ready(_)) { return .None }
+    let .Ready(value) = move std.mem.replace(mut batch.slots[at].work, .Released) else { return .None }
+    .Some(move value)
+}
+
+priv fn mcp_work(move response: Option<std.json.Value>) -> ToolWork {
+    match move response { .Some(value) => .Ready(move value), .None => .Mcp }
+}
+
+priv fn Chat.vision_request(c: Chat, args: std.json.Value, config: std.json.Value) -> ToolWork needs { Engine } {
+    let image = files.prepare_look_at(args, c.session.cwd, c.session.id)
+    if json.str(image, "status") != "success" { return .Ready(image) }
+    let model = std.json.Value.Null
+    for candidate in cfg.preference_candidates(config, json.get(config, "fast_model")) {
+        if json.bool(candidate, "supports_vision") { model = candidate.clone(); break }
+    }
+    if model.is_null() {
+        return .Ready(tool_error("<tool_use_error>No vision-capable fast model is available. Configure a multimodal model under \u{60}fast_model\u{60} in klaude-config.yaml.</tool_use_error>"))
+    }
+    let text = acp.text_block("Fully describe this image, then answer the following question:\n\n${json.str(args, "question")}")
+    let parts: Vec<std.json.Value> = [text]
+    parts.append_move(json.array(image, "parts"))
+    let user = json.obj([("role", json.s("user")), ("parts", json.arr(parts))])
+    let request = flow.ModelInput { max_tokens: 2000, messages: [user] }
+    let vision = VisionRequest {
+        started: std.sys.Clock.now(), model: json.str(model, "selector"),
+        prefix: json.str(image, "output_text"), extra: json.get(image, "ui_extra"),
+    }
+    vision.client.start(c.session.home, model, request, false)
+    .Vision(move vision)
+}
+
+priv fn VisionRequest.poll(mut vision: VisionRequest) -> Option<std.json.Value> needs { Engine } {
+    if std.sys.Clock.now() - vision.started >= 120_000_000_000u64 {
+        vision.client.close()
+        return .Some(tool_error("<tool_use_error>Vision model call timed out after 120s.</tool_use_error>"))
+    }
+    let .Some(answer) = vision.client.poll() else { return .None }
+    let error = json.str(answer, "error")
+    if error != "" { return .Some(tool_error("<tool_use_error>Vision model call failed (${vision.model}): $error</tool_use_error>")) }
+    let text = aux_text(answer).trim()
+    if text == "" { return .Some(tool_error("<tool_use_error>Vision model (${vision.model}) returned no text.</tool_use_error>")) }
+    let reply = tool_reply("${vision.prefix}$text")
+    json.set(mut reply, "ui_extra", vision.extra)
+    .Some(move reply)
+}
+
+pub fn ToolBatch.cancel(mut batch: ToolBatch, mut retired: Vec<retrieval.Task>) -> Option<str> needs { net.KcIO } {
+    let foreground: Option<str> = .None
+    for slot in mut batch.slots {
+        if slot.work is .Ready(_) { continue }
+        let work = std.mem.replace(mut slot.work, .Released)
+        match move work {
+            .Bash(id) => foreground = .Some(move id),
+            .Vision(vision) => vision.client.close(),
+            .Search(task) => {
+                retrieval.cancel(task)
+                retired.push(move task)
+            },
+            _ => (),
+        }
+    }
+    foreground
+}
+
+priv fn Live.manage_tool(mut live: Live, mut locks: sessions.Locks, i: u64, move cmd: tasks.Command) -> ToolWork needs { Engine } {
+    let start = live.chats[i].plan.batch.since
+    let interrupt = live.chats[i].pending_activity()
+    let action = live.manage(mut locks, i, cmd, start, interrupt)
+    if action is .Wait { return .Manage(move cmd) }
+    .Ready(tasks.tool_result(action, cmd.view == .Status && cmd.action != .List))
+}
+
+priv fn Chat.manage_shell(mut c: Chat, move cmd: shell.Command) -> ToolWork needs { std.sys.Clock, std.sys.Fs } {
+    let interrupt = c.pending_activity()
+    if cmd.advance(mut c.jobs.shells, interrupt) is .Some(reply) { .Ready(reply) }
+    else { .Shell(move cmd) }
+}
+
+priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index: u64, args: std.json.Value) -> ToolWork
+    needs { Engine } {
+    let name = live.chats[i].plan.calls[index].name.clone()
+    let at = index - live.chats[i].plan.batch.start
+    live.chats[i].plan.batch.slots[at].watch = .Some(std.sys.Clock.now())
+    let check = at == 0 || live.chats[i].plan.batch.slots[at].after
+    let probe = std.mem.replace(mut live.chats[i].plan.batch.slots[at].probe, .Other)
+    let blocked = live.chats[i].run.read_repeat.begin(mut probe, args, live.chats[i].session.cwd, check)
+    live.chats[i].plan.batch.slots[at].probe = move probe
+    if blocked is .Some(result) { return .Ready(result) }
+    if args.is_null() && live.chats[i].plan.calls[index].raw == "" {
+        return .Ready(tool_error("Invalid arguments:\n- arguments: Invalid JSON: EOF while parsing a value at line 1 column 0\nPlease fix the arguments and retry."))
+    }
+    if !args.is_object() { return .Ready(tool_error("Invalid arguments for $name: expected a JSON object")) }
+    let result = match name {
+        "Agent" => live.agent_tool(mut locks, i, args, index),
+        "ManageTasks" => {
+            let cmd = tasks.parse(args) catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
+            return live.manage_tool(mut locks, i, move cmd)
+        }
+        "ManageShell" => {
+            let cmd = shell.command(args) catch { err => return .Ready(err.reply()) }
+            return live.chats[i].manage_shell(move cmd)
+        }
+        "ListPeers" | "MessagePeer" => {
+            let sender = live.chats[i].session.id.clone()
+            live.peer_tool(sender, name, args)
+        },
+        "LookAt" => return live.chats[i].vision_request(args, live.settings.config),
+        "WebSearch" | "WebFetch" => return .Search(retrieval.start(name, args, live.settings.config, live.home)),
+        _ => return live.chats[i].local_tool(name, args),
+    }
+    .Ready(move result)
+}
+
+pub fn Live.advance_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index: u64, move work: ToolWork) -> ToolWork
+    needs { Engine } {
+    match move work {
+        .Manage(cmd) => live.manage_tool(mut locks, i, move cmd),
+        .Shell(cmd) => live.chats[i].manage_shell(move cmd),
+        .Search(task) => if retrieval.poll(mut task) { .Ready(task.result()) } else { .Search(move task) },
+        .Vision(vision) => {
+            if move vision.poll() is .Some(value) { .Ready(move value) } else { .Vision(move vision) }
+        },
+        .Start(args) => live.start_tool(mut locks, i, index, args),
+        .Bash(id) => live.chats[i].poll_bash(move id),
+        .Mcp => mcp_work(mcp.take_result(mut live.chats[i].acp.mcp)),
+        .Question => .Question,
+        .Ready(result) => .Ready(move result),
+        .Released => .Released,
+    }
+}
+
+priv const TOOL_NOTICE_NS: u64 = 300_000_000_000
+
+// A result waiting its turn is already done.
+pub fn Chat.warn_slow_tools(mut c: Chat, now: u64) {
+    if c.surface != .Terminal && c.jobs.child is .None { return }
+    if now.saturating_sub(c.plan.batch.since) < TOOL_NOTICE_NS { return }
+    for index in c.plan.cursor..c.plan.batch.end() {
+        let at = index - c.plan.batch.start
+        if c.plan.batch.slots[at].work is .Ready(_) { continue }
+        let start = c.plan.batch.slots[at].watch ?? continue
+        let elapsed = now.saturating_sub(start)
+        if elapsed < TOOL_NOTICE_NS { continue }
+        c.plan.batch.slots[at].watch = .None
+        let name = c.plan.calls[index].name.clone()
+        if name == "Agent" { continue }
+        c.task_activity(.Progress)
+        if c.terminal_feed() {
+            c.terminal.events.push(.SlowTool {
+                session_id: c.session.id.clone(), response_id: c.step.stream.response_id.clone(),
+                call_id: c.plan.calls[index].id.clone(), name, seconds: elapsed / 1_000_000_000,
+            })
+        }
+    }
+}
+
+pub fn Chat.commit_tools(mut c: Chat) needs { Engine } {
+    while c.turn.phase == .Tools && !c.plan.batch.slots.is_empty() {
+        let .Some(result) = c.plan.batch.take(c.plan.cursor) else { break }
+        c.finish_call(result)
+    }
+    if c.turn.phase != .Tools || c.plan.batch.slots.is_empty() { return }
+    c.warn_slow_tools(std.sys.Clock.now())
+    let wait: flow.WaitFor = match c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].work {
+        .Bash(_) | .Shell(_) => .Shell,
+        .Manage(_) => .TaskOutput,
+        .Mcp | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
+        .Question | .Ready(_) | .Released => return,
+    }
+    let _ = c.turn.accept(.Suspend(wait))
+}

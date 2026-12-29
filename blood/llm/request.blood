@@ -1,0 +1,188 @@
+namespace llm
+
+/// Apply per-call overrides to a resolved model. Null inherits. A text-only model stays text-only.
+pub fn configure(model: std.json.Value, overrides: std.json.Value) -> std.json.Value {
+    let result = model.clone()
+    for key in [
+        "model_id", "temperature", "max_tokens", "context_limit", "effort", "verbosity", "thinking",
+        "provider_routing", "service_tier", "speed", "cache_retention", "session_id", "prompt_cache_key",
+    ] {
+        llm_option(mut result, key, json.get(overrides, key))
+    }
+    if json.bool(overrides, "fast_mode") { json.set(mut result, "fast_mode", json.b(true)) }
+    if !(json.get(overrides, "supports_vision").as_bool() ?? true) { json.set(mut result, "supports_vision", json.b(false)) }
+    if json.get(result, "max_tokens") is .Null { json.set(mut result, "max_tokens", json.u(32_000)) }
+    result
+}
+
+pub fn call_model(model: std.json.Value, input: flow.ModelInput) -> std.json.Value {
+    let result = model.clone()
+    if input.max_tokens > 0 { json.set(mut result, "max_tokens", json.u(input.max_tokens)) }
+    else if json.get(result, "max_tokens") is .Null { json.set(mut result, "max_tokens", json.u(32_000)) }
+    if input.effort is .Some(effort) { json.set(mut result, "effort", json.s(effort)) }
+    if input.session_id is .Some(id) { json.set(mut result, "session_id", json.s(id)) }
+    if input.cache_key is .Some(key) { json.set(mut result, "prompt_cache_key", json.s(key)) }
+    llm_option(mut result, "thinking", input.thinking)
+    result
+}
+
+priv fn llm_invalid(message: str) -> std.json.Value {
+    json.obj([("error", json.s(message)), ("error_kind", json.s("invalid_request")), ("retryable", json.b(false))])
+}
+
+priv fn llm_header_value(value: str) -> bool {
+    for i in 0..value.len {
+        if value.byte(i) < 32u8 || value.byte(i) == 127u8 { return false }
+    }
+    true
+}
+
+priv fn llm_endpoint(model: std.json.Value, protocol: Protocol, id: str) -> str needs { std.sys.Env } {
+    let area = json.str(model, "aws_region")
+    let configured = json.str(model, "base_url")
+    // Never route credentials through an override the Python client ignored.
+    let base = match protocol {
+        .Router => "https://openrouter.ai/api/v1",
+        .Bedrock => std.sys.Env.var_non_empty("ANTHROPIC_BEDROCK_BASE_URL") ?? "https://bedrock-runtime.$area.amazonaws.com",
+        _ if protocol != .ChatGPT && configured != "" => configured,
+        .Anthropic => std.sys.Env.var_non_empty("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com",
+        .Google => {
+            let root = std.sys.Env.var_non_empty("GOOGLE_GEMINI_BASE_URL") ?? "https://generativelanguage.googleapis.com"
+            let end = std.text.rskip_bytes(root, root.len) { ch => ch == '/' }
+            "${root[0..end]}/v1beta"
+        },
+        _ => "https://api.openai.com/v1"
+    }
+    let query = if protocol is .Responses | .ChatGPT { base.find("?") ?? base.len } else { base.len }
+    let end = std.text.rskip_bytes(base, query) { ch => ch == '/' }
+    let url = base[0..end].clone()
+    match protocol {
+        .Chat | .Router => "$url/chat/completions",
+        .Responses | .ChatGPT => {
+            let root = if url.ends_with("/responses") { url.clone() } else { "$url/responses" }
+            "$root${base[query..base.len]}"
+        },
+        .Anthropic => "$url/v1/messages?beta=true",
+        .Bedrock => {
+            let model_path = ""
+            std.url.encode_component(mut model_path, id)
+            let path = model_path.replace("%3A", ":").replace("%3a", ":")
+            "$url/model/$path/invoke-with-response-stream"
+        },
+        .Google => {
+            let path = if id.starts_with("models/") || id.starts_with("tunedModels/") {
+                id.clone()
+            } else { "models/$id" }
+            "$url/$path:streamGenerateContent?alt=sse"
+        },
+        .Unknown => ""
+    }
+}
+
+priv fn llm_headers(model: std.json.Value, protocol: Protocol) -> std.json.Value needs { std.sys.Random } {
+    let key = json.str(model, "api_key")
+    let headers = json.obj([("Content-Type", json.s("application/json")), ("User-Agent", json.s("klaude-code/2"))])
+    if protocol == .Bedrock {
+        json.set(mut headers, "Accept", json.s("application/vnd.amazon.eventstream"))
+        json.set(mut headers, "X-Amzn-Bedrock-Accept", json.s("application/json"))
+        llm_string(mut headers, "X-Amz-Security-Token", json.str(model, "aws_session_token"))
+    } else {
+        json.set(mut headers, "Accept", json.s("text/event-stream"))
+        match protocol {
+            .Anthropic => {
+                json.set(mut headers, "x-api-key", json.s(key))
+                json.set(mut headers, "anthropic-version", json.s("2023-06-01"))
+            },
+            .Google => json.set(mut headers, "x-goog-api-key", json.s(key)),
+            _ => { if key != "" { json.set(mut headers, "Authorization", json.s("Bearer $key")) } }
+        }
+    }
+    if protocol == .ChatGPT {
+        let affinity = llm_affinity(model, true)
+        llm_string(mut headers, "session_id", affinity)
+        llm_string(mut headers, "x-client-request-id", affinity)
+    } else {
+        let session = json.str(model, "session_id")
+        llm_string(mut headers, "x-session-id", session)
+        if (protocol is .Chat | .Responses) && strings.one_of(json.str(model, "provider_name"), ["opencode-go", "opencode-go-responses"]) {
+            let affinity = if session == "" { kc.id() } else { session.clone() }
+            llm_string(mut headers, "x-opencode-session", affinity)
+        }
+    }
+    headers
+}
+
+priv fn llm_first_party(url: str) -> bool {
+    if url == "" { return true }
+    let parsed = std.url.parse(url) ?? std.url.Url {
+        text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None,
+    }
+    std.text.ascii_lower_str(parsed.host) == "api.anthropic.com"
+}
+
+priv fn llm_read_timeout(protocol: Protocol, id: str) -> u64 {
+    if (protocol is .Router | .Google) && std.text.ascii_lower_str(id).contains("gemini-4") { 1200 } else { 285 }
+}
+
+/// Build a single POST. Headers are process-local and must not be persisted or logged.
+pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let protocol = protocol_of(model)
+    if (protocol is .Responses | .Chat) && json.str(model, "base_url") == "" {
+        if std.sys.Env.var_non_empty("OPENAI_BASE_URL") is .Some(base) {
+            let custom = model.clone()
+            json.set(mut custom, "base_url", json.s(base))
+            return request(custom, system, messages, tools)
+        }
+    }
+    let id = json.str(model, "model_id")
+    if protocol == .Unknown { return llm_invalid("Unknown LLM protocol.") }
+    if id.trim() == "" { return llm_invalid("Missing model_id.") }
+    if protocol == .Bedrock && json.str(model, "aws_region") == "" {
+        return llm_invalid("AWS Bedrock requires aws_region.")
+    }
+    let url = llm_endpoint(model, protocol, id)
+    if !llm_header_value(url) || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return llm_invalid("Invalid model endpoint.")
+    }
+    let headers = llm_headers(model, protocol)
+    if protocol is .Responses | .Chat {
+        llm_string(mut headers, "OpenAI-Organization", std.sys.Env.var_non_empty("OPENAI_ORG_ID") ?? "")
+        llm_string(mut headers, "OpenAI-Project", std.sys.Env.var_non_empty("OPENAI_PROJECT_ID") ?? "")
+    }
+    for key in json.keys(headers) {
+        if !llm_header_value(json.str(headers, key)) { return llm_invalid("Invalid model request header.") }
+    }
+    let prepared = llm_prepare(model, messages, false)
+    let body: std.json.Value = match protocol {
+        .Chat | .Router => llm_chat(model, system, prepared.messages, tools, mut headers),
+        .Responses | .ChatGPT => llm_responses(model, system, prepared.messages, tools),
+        .Google => llm_google(model, system, prepared.messages, tools),
+        .Anthropic | .Bedrock => {
+            // Thinking options depend on the configured URL, before the SDK's environment override.
+            let direct = protocol == .Anthropic && llm_first_party(json.str(model, "base_url"))
+            let retry = false
+            let result = llm_anthropic(model, system, prepared.messages, tools, mut headers, direct, false, mut retry)
+            if retry {
+                prepared = llm_prepare(model, messages, true)
+                result = llm_anthropic(model, system, prepared.messages, tools, mut headers, direct, true, mut retry)
+            }
+            result
+        },
+        .Unknown => .Null
+    }
+    if json.has(body, "error") { return llm_invalid(json.str(body, "error")) }
+    let slow = llm_read_timeout(protocol, id) == 1200
+    let hashes: std.json.Value = if protocol is .Anthropic | .Bedrock {
+        llm_image_hashes(body)
+    } else { .Null }
+    let request = json.obj([
+        ("url", json.s(url)), ("headers", headers), ("body", body),
+        ("timeout_s", json.u(if slow { 1200 } else { 300 })),
+    ])
+    if protocol is .Responses | .ChatGPT { llm_transport(mut request, url) }
+    llm_option(mut request, "request_image_hashes", hashes)
+    llm_option(mut request, "image_watermark", prepared.media.watermark)
+    llm_string(mut request, "image_cache_warning", prepared.media.cache_warning)
+    request
+}

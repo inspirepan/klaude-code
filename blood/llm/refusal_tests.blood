@@ -1,0 +1,103 @@
+namespace llm
+
+test "LLM ACP ends explicit refusals while CLI still follows the empty answer budget" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [
+            ("openai", r#"{"choices":[{"delta":{"refusal":"private refusal"},"finish_reason":"stop"}]}"#, "", "stop"),
+            ("openrouter", r#"{"choices":[{"message":{"refusal":"private refusal"},"finish_reason":"stop"}]}"#, "", "stop"),
+            ("anthropic", r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#, r#"{"type":"message_stop"}"#, ""),
+            ("bedrock", r#"{"type":"message","content":[],"stop_details":{"type":"refusal","explanation":"private refusal"}}"#, "", ""),
+            ("responses", r#"{"type":"response.refusal.delta","delta":"private refusal"}"#, r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#, "stop"),
+            ("chatgpt_oauth", r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"private refusal"}]}]}}"#, "", "stop"),
+        ] {
+            let model = llm_test_model(case.0, "test")
+            let s = new_stream(model)
+            assert feed(mut s, case.1).is_empty()
+            assert !refused(s)
+            assert feed(mut s, case.2).is_empty()
+            let reply = finish(mut s)
+            assert refused(s) && json.str(reply, "stop_reason") == case.3
+            assert json.array(reply, "parts").is_empty() && !reply.encode().contains("private refusal")
+            let cli = Recovery {}
+            let acp = Recovery {}
+            let first = outcome(mut cli, model, reply, s, "", false)
+            let end = outcome(mut acp, model, reply, s, "", false, .Acp)
+            assert first.action == .Next && first.prompt == kc.LLM_CONTINUE_EMPTY && cli.empty == 1
+            assert end.action == .Deliver && end.prompt == "" && acp.empty == 0
+            assert first.assistant == end.assistant && end.results.is_empty()
+        }
+    }
+}
+
+test "LLM an ACP refusal yields to queued input and overrides the provider's end_turn hint" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "test")
+        let s = new_stream(model)
+        let _ = feed(mut s, r#"{"type":"response.refusal.done","refusal":"blocked"}"#)
+        let _ = feed(mut s, r#"{"type":"response.completed","response":{"status":"completed","end_turn":false}}"#)
+        let reply = finish(mut s)
+        let state = Recovery {}
+        for surface in [flow.Surface.Terminal, .Headless, .Child, .Acp] {
+            let queued = outcome(mut state, model, reply, s, "", true, surface)
+            assert queued.action == .Next && queued.prompt == ""
+            let plain = outcome(mut state, model, reply, s, "", false, surface)
+            assert (plain.action == .Deliver) == (surface == .Acp)
+            assert plain.prompt == "" && state.empty == 0
+        }
+    }
+}
+
+test "LLM refusals do not override filtering, failures, tool calls, cancellation or ordinary text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for case in [
+            ("openai", r#"{"choices":[{"delta":{"refusal":"partial"}}]}"#),
+            ("openai", r#"{"choices":[{"delta":{"content":"refusal"},"finish_reason":"stop"}]}"#),
+            ("openai", r#"{"choices":[{"delta":{"refusal":"blocked"},"finish_reason":"content_filter"}]}"#),
+            ("openai", r#"{"choices":[{"delta":{"refusal":"truncated"},"finish_reason":"length"}]}"#),
+            ("openai", r#"{"choices":[{"delta":{"refusal":"unused","tool_calls":[{"index":0,"id":"x","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"stop"}]}"#),
+            ("anthropic", r#"{"type":"message","stop_reason":"content_filter"}"#),
+            ("google", r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#),
+            ("responses", r#"{"type":"response.failed","response":{"error":{"message":"refusal"}}}"#),
+        ] {
+            let s = new_stream(llm_test_model(case.0, "test"))
+            let _ = feed(mut s, case.1)
+            let _ = finish(mut s)
+            assert !refused(s)
+        }
+        let s = new_stream(llm_test_model("responses", "test"))
+        for line in [
+            r#"{"type":"response.content_part.added","output_index":0,"part":{"type":"refusal"}}"#,
+            r#"{"type":"response.refusal.done","output_index":0,"refusal":"discarded"}"#,
+            r#"{"type":"response.output_item.interrupted","output_index":0}"#,
+            r#"{"type":"response.completed","output_index":0,"response":{"status":"completed","output":[]}}"#,
+        ] { let _ = feed(mut s, line) }
+        assert json.str(finish(mut s), "stop_reason") == "stop" && !refused(s)
+    }
+}
+
+test "LLM a tool announcement cannot authorize filtered or unidentifiable calls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [
+            ("anthropic", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"r","name":"Read"}}"#,
+             r#"{"type":"message_delta","delta":{"stop_reason":"content_filter"}}"#, r#"{"type":"message_stop"}"#),
+            ("openai", r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Read","arguments":"{}"}}]}}]}"#,
+             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#, "data: [DONE]"),
+        ] {
+            let model = llm_test_model(case.0, "test")
+            let s = new_stream(model)
+            let events = feed(mut s, case.1)
+            let _ = feed(mut s, case.2)
+            let _ = feed(mut s, case.3)
+            let reply = finish(mut s)
+            let recovery = Recovery {}
+            let out = outcome(mut recovery, model, reply, s, "", false, .Acp)
+            assert !refused(s) && out.results.is_empty() && json.array(out.assistant, "parts").is_empty()
+            if case.0 == "anthropic" {
+                assert events.len() == 1 && events[0].change is .Tool { .. }
+                assert json.str(reply, "stop_reason") == "error" && out.action == .Next
+            } else {
+                assert events.is_empty() && json.str(reply, "error_kind") == "premature_eof" && out.action == .Retry
+            }
+        }
+    }
+}

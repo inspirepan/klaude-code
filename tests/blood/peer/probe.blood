@@ -1,0 +1,120 @@
+namespace peer
+
+// Isolated host. The production scheduler owns these actions.
+priv fn peer_test_serve(home: str, params: std.json.Value) -> u8 needs { PeerRuntime, std.sys.Stdio } {
+    let server = start(home)
+    defer close(mut server)
+    if server.error != "" { kc.err(server.error); return 1 }
+    refresh(mut server, json.array(params, "sessions"))
+    if server.error != "" { kc.err(server.error); return 1 }
+    kc.out("ready\n")
+    let last: std.json.Value = .Null
+    let held: u64 = 0
+    loop {
+        let event = poll(mut server)
+        if event.is_null() {
+            wait(server, 10)
+            continue
+        }
+        let handle = json.u64(event, "handle")
+        let request = json.get(event, "request")
+        let method = json.str(request, "method")
+        let arg = json.get(request, "request")
+        let result = request.clone()
+        if method == "deliver" {
+            last = json.get(request, "message")
+            result = json.obj([
+                ("message_id", json.get(last, "id")), ("target", json.get(last, "recipient")),
+                ("accepted", json.b(true)), ("mode", json.s("queued")), ("request", request.clone()),
+            ])
+        } else if method == "locate-session" {
+            result = json.obj([("ok", json.b(true)), ("located", json.b(true))])
+        } else if method == "snapshot" {
+            if json.bool(params, "fail_snapshot") { result = peer_error("snapshot unavailable") }
+            else if json.bool(request, "summary") {
+                result = json.obj([("state", json.s("working")), ("pending", json.b(true)), ("updated_at", json.u(12345))])
+            } else {
+                json.set(mut result, "last", last)
+                json.set(mut result, "output", json.get(params, "output"))
+            }
+        } else if method == "tasks" {
+            match json.str(arg, "action") {
+                "refresh" => refresh(mut server, json.array(arg, "sessions")),
+                "shutdown" => { server.accepting_input = false },
+                "hold" => { held = handle; continue },
+                "release" => {
+                    reply(mut server, held, json.obj([("released", json.b(true))]))
+                    reply(mut server, held, peer_error("late"))
+                },
+                "large" => { result = json.obj([("output", json.s(std.text.repeat("测试", 250000)))]) },
+                _ => (),
+            }
+        }
+        reply(mut server, handle, result)
+        if method == "stop" || (!server.accepting_input && method == "snapshot") { break }
+    }
+    0
+}
+
+priv fn peer_test_worker(home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let input = std.sys.Env.arg(1) ?? ""
+    let inherited = std.sys.Env.var("KLAUDE_TEST_FD") ?? ""
+    let line = json.obj([
+        ("input", json.s(input)), ("pid", json.u(std.sys.Process.pid().to_u64())),
+        ("cwd", json.s(std.path.resolve(".") ?? "")), ("token", json.b(std.sys.Env.var("OSC7577_TOKEN").is_some())),
+        ("extra", json.s(std.sys.Env.var("KLAUDE_WORKER_TEST") ?? "")),
+        ("eof", json.b((std.sys.Stdio.read_all_bytes(32) ?? std.bytes.Bytes.new()).len() == 0)),
+        ("inherited", json.b(std.sys.Fs.exists("/dev/fd/$inherited") ?? false)),
+    ])
+    kc.out("${line.encode()}\n")
+    kc.err("stderr\n")
+    for _ in 0..500 {
+        if std.sys.Fs.exists("$home/release") ?? false { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, KcHost } {
+        let home = kc.home()
+        if !std.path.is_abs(home) { return 2 }
+        let mode = std.sys.Env.arg(0) ?? ""
+        if mode == "__worker" { return peer_test_worker(home) }
+        let bytes = std.sys.Stdio.read_all_bytes(4_194_304) ?? return 2
+        let params = std.json.Value.parse_bytes(bytes) ?? return 2
+        if mode == "serve" { return peer_test_serve(home, params) }
+        let result: std.json.Value = .Null
+        if mode == "locate" {
+            result = json.b(locate(home, json.str(params, "id")))
+        } else if mode == "spawn" {
+            if std.sys.Env.var("KLAUDE_TEST_FD") is .Some(fd) && !(std.sys.Fs.exists("/dev/fd/$fd") ?? false) {
+                return 2
+            }
+            let exe = json.get(params, "exe").as_str() ?? (std.sys.Process.self_path() ?? "")
+            let pid = spawn(exe, .{ input: json.str(params, "input"), log: json.str(params, "log"), cwd: json.str(params, "cwd") })
+            if json.bool(params, "wait") {
+                for _ in 0..200 {
+                    if spawn_exited(pid) { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                result = json.b(pid > 0 && spawn_exited(pid))
+            } else {
+                result = json.i(if pid > 0 && spawn_exited(pid) { -1 } else { pid })
+            }
+        } else if mode == "list" || mode == "send" {
+            let server = start(home)
+            defer close(mut server)
+            refresh(mut server, json.array(params, "sessions"))
+            if server.error != "" { kc.err(server.error); return 1 }
+            let sender = json.str(params, "sender")
+            result = if mode == "list" { list(mut server, sender) } else {
+                send(mut server, sender, json.str(params, "target"), json.str(params, "body"), json.get(params, "reply_to"))
+            }
+        } else {
+            result = query(home, json.str(params, "op"), json.get(params, "params"))
+        }
+        kc.out(result.encode())
+        0
+    }
+}

@@ -1,0 +1,134 @@
+namespace net
+
+pub extern service KcIO {
+    fn open(url: [u8], timeout_s: u64) -> u64 = "kc_http_open"
+    fn header(id: u64, value: [u8]) -> bool = "kc_http_header"
+    fn sigv4(id: u64, provider: [u8], user: [u8], secret: [u8]) -> bool = "kc_http_sigv4"
+    fn submit(id: u64, data: [u8]) -> bool = "kc_http_submit"
+    fn pending() -> bool = "kc_http_pending"
+    fn poll() = "kc_http_poll"
+    fn size(id: u64) -> u64 = "kc_http_size"
+    fn read(id: u64, mut data: [u8]) = "kc_http_read"
+    fn status(id: u64, mut status: u64, mut retry: u64, mut headers: u64) -> i32 = "kc_http_status"
+    fn retry_header(id: u64, index: u64, mut buf: [u8]) -> u64 = "kc_http_retry_header"
+    fn error(code: i32, mut buf: [u8]) = "kc_http_error"
+    fn close(id: u64) = "kc_http_close"
+    fn shutdown() = "kc_http_shutdown"
+    fn scrub() = "kc_io_scrub"
+    fn assets(path: [u8]) -> bool = "kc_io_assets"
+}
+
+pub struct HttpRetry {
+    pub directive: str = ""
+    pub after_ms: str = ""
+    pub after: str = ""
+}
+
+pub struct Http {
+    pub id: u64 = 0
+    pub status: u64 = 0
+    pub retry_after: u64 = 0
+    pub bedrock: Option<HttpRetry> = .None
+    pub done: bool = false
+    pub error: str = ""
+    pub pending: Vec<u8> = []
+}
+
+pub fn Http.close(mut transfer: Http) needs { KcIO } {
+    if transfer.id != 0 { KcIO.close(transfer.id) }
+    transfer.id = 0
+    transfer.done = true
+}
+
+priv fn http_setup(id: u64, req: std.json.Value, model: std.json.Value, data: [u8], zstd: bool) -> bool needs { KcIO } {
+    let headers = json.get(req, "headers")
+    let has_type = false
+    for key in json.keys(headers) {
+        let lower = std.text.ascii_lower_str(key)
+        if lower == "content-type" { has_type = true }
+        if key == "" || std.text.contains(key, ":") { return false }
+        let value = json.str(headers, key)
+        if !KcIO.header(id, "$key: $value") { return false }
+    }
+    if !has_type && !KcIO.header(id, "Content-Type: application/json") { return false }
+    if !KcIO.header(id, "Expect:") { return false }
+    if json.str(model, "protocol") == "bedrock" && json.str(model, "aws_access_key") != "" {
+        let aws_region = json.str(model, "aws_region")
+        if !KcIO.sigv4(id, "aws:amz:$aws_region:bedrock",
+            json.str(model, "aws_access_key"), json.str(model, "aws_secret_key")) { return false }
+    }
+    if zstd && !KcIO.header(id, "Content-Encoding: zstd") { return false }
+    KcIO.submit(id, data)
+}
+
+priv fn http_start(req: std.json.Value, model: std.json.Value) -> Http needs { KcIO } {
+    let body = json.get(req, "body")
+    http_post(req, model, body.as_str() ?? body.encode(), false)
+}
+
+pub fn http_post(req: std.json.Value, model: std.json.Value, data: [u8], zstd: bool) -> Http needs { KcIO } {
+    let url = json.str(req, "url")
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Http { error: "Expected an HTTP or HTTPS endpoint.", done: true }
+    }
+    let id = KcIO.open(url, json.u64(req, "timeout_s"))
+    if id == 0 || !http_setup(id, req, model, data, zstd) {
+        KcIO.close(id)
+        return Http { error: "Failed to prepare HTTP request.", done: true }
+    }
+    let transfer = Http { id }
+    if json.str(model, "protocol") == "bedrock" { transfer.bedrock = .Some(HttpRetry {}) }
+    transfer
+}
+
+priv fn http_retry_header(id: u64, index: u64) -> str needs { KcIO } {
+    let bytes = Vec.filled(64, 0u8)
+    let n = KcIO.retry_header(id, index, mut bytes)
+    std.text.from_utf8_lossy(bytes[..n])
+}
+
+pub fn Http.receive(mut t: Http) -> bool needs { KcIO } {
+    if t.done { return true }
+    let n = KcIO.size(t.id)
+    if n > 0 {
+        let bytes = Vec.filled(n, 0u8)
+        KcIO.read(t.id, mut bytes)
+        if t.pending.is_empty() { t.pending = move bytes } else { t.pending.push_bytes(bytes) }
+    }
+    let headers = 0u64
+    let code = KcIO.status(t.id, mut t.status, mut t.retry_after, mut headers)
+    if headers != 0 && t.status >= 400 {
+        t.bedrock = .Some(HttpRetry {
+            directive: http_retry_header(t.id, 0),
+            after_ms: http_retry_header(t.id, 1),
+            after: http_retry_header(t.id, 2),
+        })
+    } else if t.status >= 200 && t.status < 300 && (n != 0 || code >= 0) {
+        t.bedrock = .None
+    }
+    if code >= 0 {
+        if code != 0 {
+            let msg = Vec.filled(256, 0u8)
+            KcIO.error(code, mut msg)
+            t.error = std.text.from_utf8_lossy(msg[..std.bytes.find_byte(msg, 0, msg.len(), 0u8)])
+        }
+        t.close()
+    }
+    n != 0 || t.done || (headers != 0 && t.status >= 400)
+}
+
+/// Decode after framing so a multibyte character can span socket reads.
+pub fn wire_lines(mut bytes: Vec<u8>, eof: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from = 0u64
+    while from < bytes.len() {
+        let end = std.bytes.find_byte2(bytes, from, bytes.len(), 13u8, 10u8)
+        if !eof && (end == bytes.len() || (end + 1 == bytes.len() && bytes[end] == 13u8)) { break }
+        lines.push(std.text.from_utf8_lossy(bytes[from..end]))
+        from = end + 1
+        if from < bytes.len() && bytes[end] == 13u8 && bytes[from] == 10u8 { from += 1 }
+    }
+    if from >= bytes.len() { bytes.clear() }
+    else if from != 0 { bytes = bytes.slice(from, bytes.len()) }
+    lines
+}

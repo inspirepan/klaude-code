@@ -1,0 +1,211 @@
+namespace llm
+
+priv struct LlmResponsesInput {
+    items: Vec<std.json.Value> = [],
+    customs: Vec<str> = [],
+    volces: bool,
+    freeform: bool,
+    detail: str,
+}
+
+priv struct LlmResponsesTurn {
+    text: Vec<std.json.Value> = [],
+    phase: str = "",
+    thinking: bool = false,
+    summary: str = "",
+    signature: str = "",
+}
+
+priv fn llm_responses_text(kind: str, value: str) -> std.json.Value {
+    json.obj([("type", json.s(kind)), ("text", json.s(value))])
+}
+
+priv fn llm_responses_content(msg: LlmInput, detail: str) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    if msg.role == "tool" { items.push(llm_responses_text("input_text", msg.output)) }
+    for part in msg.parts {
+        if json.str(part, "type") == "text" && msg.role == "user" {
+            items.push(llm_responses_text("input_text", json.str(part, "text")))
+        } else if llm_is_image(part) {
+            items.push(json.obj([("type", json.s("input_image")), ("detail", json.s(detail)), ("image_url", json.get(part, "url"))]))
+        }
+    }
+    if items.len() == 0 { items.push(llm_responses_text("input_text", "")) }
+    json.arr(items)
+}
+
+priv fn llm_flush_text(mut input: LlmResponsesInput, mut turn: LlmResponsesTurn) {
+    if turn.text.len() == 0 { return }
+    let item = json.obj([("type", json.s("message")), ("role", json.s("assistant")), ("content", json.arr(turn.text))])
+    llm_string(mut item, "phase", turn.phase)
+    if input.volces { json.set(mut item, "status", json.s("completed")) }
+    input.items.push(move item)
+    turn.text = []
+    turn.phase = ""
+}
+
+priv fn llm_flush_reasoning(mut input: LlmResponsesInput, mut turn: LlmResponsesTurn) {
+    if !turn.thinking { return }
+    let summary = llm_responses_text("summary_text", turn.summary)
+    let item = json.obj([("type", json.s("reasoning")), ("summary", json.arr([summary]))])
+    llm_string(mut item, "encrypted_content", turn.signature)
+    if input.volces { json.set(mut item, "status", json.s("completed")) }
+    input.items.push(move item)
+    turn.thinking = false
+    turn.summary = ""
+    turn.signature = ""
+}
+
+priv fn llm_responses_assistant(mut input: LlmResponsesInput, msg: LlmInput, id: str) {
+    let turn = LlmResponsesTurn { phase: msg.phase.clone() }
+    let foreign = llm_foreign_thoughts(msg.parts, id)
+    if foreign != "" { turn.text.push(llm_responses_text("output_text", foreign)) }
+    for p in msg.parts {
+        let kind = json.str(p, "type")
+        if kind == "thinking_text" || kind == "thinking_signature" {
+            if !llm_native(p, id) || json.bool(p, "standalone") { continue }
+            if kind == "thinking_text" {
+                llm_flush_reasoning(mut input, mut turn)
+                turn.summary = json.str(p, "text")
+            } else { turn.signature = json.str(p, "signature") }
+            turn.thinking = true
+            continue
+        }
+        llm_flush_reasoning(mut input, mut turn)
+        if kind == "text" {
+            let phase = strings.or_else(json.str(p, "phase"), msg.phase)
+            if phase != turn.phase { llm_flush_text(mut input, mut turn) }
+            turn.phase = move phase
+            turn.text.push(llm_responses_text("output_text", json.str(p, "text")))
+        } else if kind == "tool_call" {
+            llm_flush_text(mut input, mut turn)
+            let call = json.obj([("name", json.get(p, "tool_name")), ("call_id", json.get(p, "call_id"))])
+            if input.freeform && !(json.get(p, "custom_input") is .Null) {
+                input.customs.push(json.str(p, "call_id"))
+                json.set(mut call, "type", json.s("custom_tool_call"))
+                json.set(mut call, "input", json.get(p, "custom_input"))
+                llm_option(mut call, "id", json.get(p, "id"))
+            } else {
+                json.set(mut call, "type", json.s("function_call"))
+                json.set(mut call, "arguments", json.get(p, "arguments_json"))
+                json.set(mut call, "id", json.get(p, "id"))
+            }
+            input.items.push(move call)
+        }
+    }
+    llm_flush_reasoning(mut input, mut turn)
+    llm_flush_text(mut input, mut turn)
+}
+
+priv fn llm_image_detail(id: str) -> str {
+    let name = bare_id(id)
+    for prefix in ["gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6"] {
+        if name.starts_with(prefix) { return "original" }
+    }
+    if gpt5(id) { "high" } else { "auto" }
+}
+
+priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, freeform: bool) -> std.json.Value {
+    let input = LlmResponsesInput { volces, freeform, detail: llm_image_detail(id) }
+    for msg in history {
+        match msg.role {
+            "user" => {
+                let blocks = llm_responses_content(msg, input.detail)
+                input.items.push(json.obj([("type", json.s("message")), ("role", json.s("user")), ("content", blocks)]))
+            },
+            "assistant" => llm_responses_assistant(mut input, msg, id),
+            "tool" => {
+                let custom = freeform && strings.one_of(msg.call_id, input.customs)
+                let kind = if custom { "custom_tool_call_output" } else { "function_call_output" }
+                let output = json.obj([("type", json.s(kind)), ("call_id", json.s(msg.call_id))])
+                if volces || (custom && msg.parts.len() == 0) {
+                    json.set(mut output, "output", json.s(msg.output))
+                    if volces { json.set(mut output, "status", json.s("completed")) }
+                } else { json.set(mut output, "output", llm_responses_content(msg, input.detail)) }
+                input.items.push(move output)
+            },
+            _ => ()
+        }
+    }
+    json.arr(input.items)
+}
+
+priv fn llm_affinity(model: std.json.Value, limit: bool) -> str {
+    let key = strings.or_else(json.str(model, "prompt_cache_key"), json.str(model, "session_id"))
+    if !limit || key.len <= 64 { return key }
+    let short = ""
+    let count: u64 = 0
+    for ch in key.chars() {
+        if count >= 64 { break }
+        short.push_char(ch)
+        count += 1
+    }
+    short
+}
+
+pub fn configure_cache(mut body: std.json.Value, id: str, retention: str) {
+    if retention == "none" || retention == "short" { return }
+    let name = bare_id(id)
+    if strings.one_of(name, [
+        "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol",
+        "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna",
+    ]) {
+        json.set(mut body, "prompt_cache_options", json.obj([("ttl", json.s("30m"))]))
+    } else if retention == "long" || strings.one_of(name, [
+        "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.2", "gpt-5.1-codex-max", "gpt-5.1",
+        "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-chat-latest", "gpt-5", "gpt-5-codex", "gpt-4.1",
+    ]) {
+        json.set(mut body, "prompt_cache_retention", json.s("24h"))
+    }
+}
+
+priv fn llm_chatgpt_effort(id: str, effort: str) -> str {
+    if (id.starts_with("gpt-5.2") || id.starts_with("gpt-5.3")) && effort == "minimal" { return "low" }
+    if id == "gpt-5.1" && effort == "xhigh" { return "high" }
+    if id == "gpt-5.1-codex-mini" {
+        if effort == "high" || effort == "xhigh" { return "high" }
+        if strings.one_of(effort, ["none", "minimal", "low"]) { return "medium" }
+    }
+    if id.starts_with("gpt-6") && (effort == "none" || effort == "minimal") { return "low" }
+    effort.clone()
+}
+
+priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Env } {
+    let chatgpt = protocol_of(model) == .ChatGPT
+    let id = json.str(model, "model_id")
+    let volces = !chatgpt && std.text.ascii_lower_str(json.str(model, "base_url")).contains("volces.com")
+    let freeform = !volces && gpt5(id) && (std.sys.Env.var_non_empty("KLAUDE_OPENAI_FREEFORM") ?? "1") != "0"
+    let body = llm_openai_base(id)
+    json.set(mut body, "store", json.b(false))
+    if !chatgpt { json.set(mut body, "max_output_tokens", llm_max_tokens(model)) }
+    let tier = json.str(model, "service_tier")
+    if tier != "" { json.set(mut body, "service_tier", json.s(tier)) }
+    else if json.bool(model, "fast_mode") { json.set(mut body, "service_tier", json.s("priority")) }
+    if !volces {
+        let affinity = llm_affinity(model, chatgpt)
+        if !chatgpt || affinity != "" { json.set(mut body, "prompt_cache_key", json.s(affinity)) }
+        if !chatgpt { configure_cache(mut body, id, json.str(model, "cache_retention")) }
+        json.set(mut body, "include", json.arr([json.s("reasoning.encrypted_content")]))
+    }
+    if !chatgpt { llm_option(mut body, "temperature", json.get(model, "temperature")) }
+    let thinking = json.get(model, "thinking")
+    let reasoning = llm_reasoning(thinking)
+    if json.keys(reasoning).len() > 0 {
+        let summary = json.str(thinking, "reasoning_summary")
+        if chatgpt {
+            summary = strings.or_else(summary, "auto")
+            llm_string(mut reasoning, "effort", llm_chatgpt_effort(id, json.str(reasoning, "effort")))
+        }
+        llm_string(mut reasoning, "summary", summary)
+        json.set(mut body, "reasoning", reasoning)
+    }
+    let verbosity = json.str(model, "verbosity")
+    if chatgpt { verbosity = if verbosity == "max" { "high" } else { strings.or_else(verbosity, "low") } }
+    if verbosity != "" { json.set(mut body, "text", json.obj([("verbosity", json.s(verbosity))])) }
+    let prompt = kc.llm_system(system)
+    if prompt != "" { json.set(mut body, "instructions", json.s(prompt)) }
+    else if !chatgpt { json.set(mut body, "instructions", .Null) }
+    if !chatgpt || tools.len() > 0 { json.set(mut body, "tools", llm_openai_tools(tools, false, freeform)) }
+    json.set(mut body, "input", llm_responses_history(history, id, volces, freeform))
+    body
+}

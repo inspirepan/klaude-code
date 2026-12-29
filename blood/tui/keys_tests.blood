@@ -1,0 +1,120 @@
+namespace tui
+
+test "CSI u releases and cursor reports never interrupt" {
+    let input = TuiInput {}
+    tui_decode(mut input, "\x1b[119;5u\x1b[119;5:3u\x1b[42;80R\x1b[9;2u\x1b[27;2;13~\x1b[13;3u", 1)
+    assert input.keys.pop_front() == .Some(.Ctrl(23))
+    assert input.keys.pop_front() == .Some(.Backtab)
+    assert input.keys.pop_front() == .Some(.Newline)
+    assert input.keys.pop_front() == .Some(.Follow)
+    assert input.keys.is_empty()
+}
+
+test "Rex reports Cmd-C separately from Ctrl-C, including split reads and key releases" {
+    let input = TuiInput {}
+    let bytes = std.bytes.of_str("\x1b[99;9u\x1b[99;9:3u\x1b[99;5u\x1b[93;5u\x1b[106;5u")
+    for i in 0..bytes.len() { tui_decode(mut input, bytes.view_range(i, i + 1), i) }
+    assert input.keys.pop_front() == .Some(.Copy)
+    assert input.keys.pop_front() == .Some(.Ctrl(3))
+    assert input.keys.pop_front() == .Some(.Ctrl(29))
+    assert input.keys.pop_front() == .Some(.Newline)
+    assert input.keys.is_empty()
+}
+
+test "the legacy Shift-Enter sequence inserts a newline even across reads" {
+    let s = "\x1b[13;2~"
+    for split in 0..s.len() {
+        let input = TuiInput {}
+        tui_decode(mut input, s[..split], 1)
+        tui_decode(mut input, s[split..], 2)
+        tui_decode(mut input, "\x1b[13~\x1b[1;2R", 3)
+        assert input.keys.pop_front() == .Some(.Newline)
+        assert input.keys.is_empty()
+    }
+}
+
+test "split UTF-8, control sequences, and standalone escape" {
+    let input = TuiInput {}
+    let bytes = std.bytes.of_str("中\x1b[A\x1b]7501;?:states=working\x07\x1b[?997;2n\x1b")
+    for i in 0..bytes.len() {
+        tui_decode(mut input, bytes.view_of()[i..i + 1], i)
+    }
+    assert input.keys.pop_front() == .Some(.Text("中"))
+    assert input.keys.pop_front() == .Some(.Up)
+    assert input.keys.pop_front() == .Some(.Capabilities("7501;?:states=working"))
+    assert input.keys.pop_front() == .Some(.Light)
+    assert input.keys.is_empty()
+    tui_decode(mut input, "", 120)
+    assert input.keys.pop_front() == .Some(.Esc)
+}
+
+test "bracketed paste never sends a line or maps Ctrl-C to an interrupt" {
+    let input = TuiInput {}
+    let paste = std.bytes.of_str("\x1b[200~你好\r\nhey\x03\x1b[201~\r")
+    for i in 0..paste.len() {
+        tui_decode(mut input, paste.view_of()[i..i + 1], i)
+    }
+    assert input.keys.pop_front() == .Some(.Paste("你好\nhey\x03"))
+    assert input.keys.pop_front() == .Some(.Enter)
+    assert input.pending.len() == 0
+}
+
+test "terminal decoder normalizes paste controls and legacy shortcut bytes" {
+    let input = TuiInput {}
+    tui_decode(mut input, "\x1b\x1b\x1d\x1f\x1b\r\r\x0a\x0d\x1b[1;3A\x1b[1;3B\x1b[1;5C\x1bb\x1bf", 1)
+    tui_decode(mut input, "", 120)
+    assert input.keys.pop_front() == .Some(.Esc)
+    assert input.keys.pop_front() == .Some(.Esc)
+    assert input.keys.pop_front() == .Some(.Ctrl(29))
+    assert input.keys.pop_front() == .Some(.Ctrl(31))
+    assert input.keys.pop_front() == .Some(.Follow)
+    assert input.keys.pop_front() == .Some(.Enter)
+    assert input.keys.pop_front() == .Some(.Newline)
+    assert input.keys.pop_front() == .Some(.Enter)
+    assert input.keys.pop_front() == .Some(.AltUp)
+    assert input.keys.pop_front() == .Some(.AltDown)
+    assert input.keys.pop_front() == .Some(.WordRight)
+    assert input.keys.pop_front() == .Some(.WordLeft)
+    assert input.keys.pop_front() == .Some(.WordRight)
+    assert input.keys.is_empty()
+}
+
+test "unbounded paste is not split at 1 MiB, ANSI controls and CJK survive arbitrary chunking" {
+    let input = TuiInput {}
+    let chunk = std.text.repeat("中a", 1024)
+    tui_decode(mut input, "\x1b[200~", 1)
+    for i in 0..300 { tui_decode(mut input, chunk, 1 + i) }
+    tui_decode(mut input, "\x1b[20", 320)
+    tui_decode(mut input, "1~", 330)
+    assert input.keys.pop_front() == .Some(.Paste(std.text.repeat(chunk, 300)))
+    assert input.pending.len() == 0 && input.keys.is_empty()
+}
+
+
+test "escape timing, input order and Kitty associated Chinese text" {
+    let input = TuiInput {}
+    tui_decode(mut input, "\x1b", 10)
+    tui_decode(mut input, "", 59)
+    assert input.keys.is_empty()
+    tui_decode(mut input, "", 60)
+    assert input.keys.pop_front() == .Some(.Esc)
+    tui_decode(mut input, "中文\x1b\x1b", 101)
+    tui_decode(mut input, "", 180)
+    assert input.keys.pop_front() == .Some(.Text("中文"))
+    assert input.keys.pop_front() == .Some(.Esc)
+    assert input.keys.pop_front() == .Some(.Esc)
+    tui_decode(mut input, "\x1b[0;1;20013:25991u\x1b[122;5u", 202)
+    assert input.keys.pop_front() == .Some(.Text("中文"))
+    assert input.keys.pop_front() == .Some(.Ctrl(26))
+    assert input.keys.is_empty()
+}
+
+test "terminal decoder keeps legacy escape-prefixed arrow navigation" {
+    let input = TuiInput {}
+    let bytes = std.bytes.of_str("\x1b\x1b[A\x1b\x1b[B")
+    for i in 0..bytes.len() { tui_decode(mut input, bytes.view_of()[i..i + 1], i) }
+    assert input.keys.pop_front() == .Some(.AltUp)
+    assert input.keys.pop_front() == .Some(.AltDown)
+    assert input.keys.is_empty()
+}
+

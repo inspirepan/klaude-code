@@ -1,0 +1,24 @@
+namespace klaude
+
+test "the location patch expires after five seconds and resets immediately on a workspace change" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cache = UiLocation {}
+        let cwd = "/repo/app"
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/config", "[remote \"origin\"]\n url = git@forge:org/repo.git\n")?
+        let first = ui_location(mut cache, cwd)
+        assert first == json.obj([("repo_display", json.s("org/repo")), ("branch", json.s("main"))])
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/topic/新\n")?
+        std.sys.Clock.Test.advance(std.time.millis(4999))
+        assert ui_location(mut cache, cwd).is_null()
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert json.str(ui_location(mut cache, cwd), "branch") == "topic/新"
+        let cleared = ui_location(mut cache, "/outside")
+        assert cleared == json.obj([("repo_display", json.s("")), ("branch", json.s(""))])
+        std.sys.write_text("/repo/.git/HEAD", "deadbeef\n")?
+        let detached = ui_location(mut cache, cwd)
+        assert detached == json.obj([("repo_display", json.s("org/repo")), ("branch", json.s(""))])
+    }
+}

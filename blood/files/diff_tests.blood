@@ -1,0 +1,104 @@
+namespace files
+
+priv fn file_test_spans(line: std.json.Value, op: str) -> str {
+    let out = ""
+    for span in json.array(line, "spans") {
+        if op == "" || json.str(span, "op") == op { out.push(json.str(span, "text")) }
+    }
+    out
+}
+
+test "file diff separates removal and addition blocks with scalar spans and two context lines" {
+    let d = file_diff("1\n2\n3\nhello world\n一二三\n6\n7\n8\n",
+                      "1\n2\n3\nhello there\n一🦋三\n6\n7\n8\n", .{ source: "file", target: "dest" })
+    assert d.added == 2 && d.removed == 2
+    assert d.rows.len() == 8
+    assert d.raw == "--- file\n+++ dest\n@@ -2,6 +2,6 @@\n 2\n 3\n-hello world\n-一二三\n+hello there\n+一🦋三\n 6\n 7"
+    assert json.str(d.rows[2], "kind") == "remove"
+    assert json.str(d.rows[3], "kind") == "remove"
+    assert json.str(d.rows[4], "kind") == "add"
+    assert json.str(d.rows[5], "kind") == "add"
+    assert json.u64(d.rows[2], "old_line_no") == 4
+    assert json.get(d.rows[2], "new_line_no").is_null()
+    assert file_test_spans(d.rows[2], "delete") == "world"
+    assert file_test_spans(d.rows[3], "delete") == "二"
+    assert file_test_spans(d.rows[4], "insert") == "there"
+    assert file_test_spans(d.rows[5], "insert") == "🦋"
+}
+
+test "file diff handles EOF, empty files and distant hunks" {
+    assert file_diff("a", "a\n", .{ source: "f", target: "f" }).raw == "--- f\n+++ f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a"
+    assert file_diff("a\n", "a", .{ source: "f", target: "f" }).raw.ends_with("+a\n\\ No newline at end of file")
+    assert file_diff("", "new", .{ source: "/dev/null", target: "f" }).raw == "--- /dev/null\n+++ f\n@@ -0,0 +1 @@\n+new"
+    assert file_diff("x", "", .{ source: "f", target: "f" }).raw == "--- f\n+++ f\n@@ -1 +0,0 @@\n-x"
+    assert file_diff("a", "a\nb", .{ source: "f", target: "f" }).raw == "--- f\n+++ f\n@@ -1 +1,2 @@\n a\n+b"
+    let d = file_diff("a\nb\nc\nd\ne\nf\ng\nh", "A\nb\nc\nd\ne\nf\ng\nH", .{ source: "f", target: "f" })
+    assert d.added == 2 && d.removed == 2
+    assert json.str(d.rows[4], "kind") == "gap"
+    assert json.u64(d.rows[5], "old_line_no") == 6
+}
+
+test "file diff all changed rows round trip to their source lines" (seed: u64, mut sample: std.Tape) {
+    let a = sample.utf8(200).replace("\r", "\n")
+    let b = sample.utf8(200).replace("\r", "\n")
+    let lhs = outputs.split_lines(a)
+    let rhs = outputs.split_lines(b)
+    let d = file_diff(a, b, .{ source: "a", target: "b" })
+    let added: u64 = 0
+    let removed: u64 = 0
+    for line in d.rows {
+        let text = file_test_spans(line, "")
+        if json.str(line, "kind") == "add" {
+            added += 1
+            assert text == rhs[json.u64(line, "new_line_no") - 1]
+        }
+        if json.str(line, "kind") == "remove" {
+            removed += 1
+            assert text == lhs[json.u64(line, "old_line_no") - 1]
+        }
+    }
+    assert added == d.added
+    assert removed == d.removed
+}
+
+test "file diff uses earliest longest anchor and excludes frequent anchors on long inputs" {
+    let swapped = file_diff("x\na\nb\na\na", "a\nb\nx\na\nb", .{ source: "f", target: "f" })
+    assert swapped.raw == "--- f\n+++ f\n@@ -1,5 +1,5 @@\n+a\n+b\n x\n a\n b\n-a\n-a"
+    let long = "x\n".repeat(200)
+    let popular = file_diff("before\n${long}last", "after\n${long}end", .{ source: "f", target: "f" })
+    assert popular.added == 202 && popular.removed == 202
+    let plain = file_diff("a\x0bline\x1e三\u{2028}last", "a\x0bline\x1e四\u{2028}last", .{ source: "f", target: "f" })
+    assert plain.raw == "--- f\n+++ f\n@@ -1,4 +1,4 @@\n a\n line\n-三\n+四\n last"
+    assert file_diff("one\x0btwo", "one\ntwo", .{ source: "a", target: "b" }).raw == ""
+}
+
+test "file diff aligns words, adjacent edits, and repeated Unicode characters" {
+    let words = file_pair("The cat came", "The bird cat came")
+    assert json.str(words.add[1], "text") == "bird "
+    let repeated = file_pair("abaaaaababbabaabbaababb", "babababbab")
+    assert repeated.remove.len() == 8 && repeated.add.len() == 4
+    assert json.str(repeated.remove[3], "text") == "baba"
+    assert json.str(repeated.remove[5], "text") == "bba"
+    let adjacent = file_pair("aaabbaabbaaaaaaaabaaaaabab", "aabbaaabaa")
+    assert json.str(adjacent.remove[3], "text") == "bbaaaaa"
+    assert json.str(adjacent.remove[4], "text") == "aa"
+    let pair = file_pair("left🙂middle文", "left🫱🏻middle章")
+    assert json.str(pair.add[1], "text") == "🫱🏻"
+    assert json.str(pair.remove[3], "text") == "文"
+    let too_long = file_pair("小".repeat(2001), "大")
+    assert json.str(too_long.add[0], "op") == "equal"
+}
+
+test "file diff character spans round trip on repeated tokens" (seed: u64, mut sample: std.Tape) {
+    let pieces = ["a", "b", "c", "中", "🧭", " ", "_", "—", "."]
+    let lhs = ""
+    let rhs = ""
+    for _ in 0..sample.pick(128) { lhs.push(pieces[sample.pick(pieces.len())]) }
+    for _ in 0..sample.pick(128) { rhs.push(pieces[sample.pick(pieces.len())]) }
+    let result = file_pair(lhs, rhs)
+    let removed = file_line("remove", 1, 0, result.remove)
+    let added = file_line("add", 0, 1, result.add)
+    assert file_test_spans(removed, "") == lhs
+    assert file_test_spans(added, "") == rhs
+    assert file_test_spans(removed, "equal") == file_test_spans(added, "equal")
+}

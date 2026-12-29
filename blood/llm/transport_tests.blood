@@ -1,0 +1,201 @@
+namespace llm
+
+test "LLM Bedrock binary frames preserve every byte split and support concatenation" {
+    // Independent fixture generated with struct.pack and zlib.crc32 over the prelude and full frame.
+    let wire = "AAAAZgAAACqo65RSDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcABWNodW5reyJieXRlcyI6ImV5SjBlWEJsSWpvaWJXVnpjMkZuWlY5emRHOXdJbjA9In3VY9w0"
+    let bytes = std.enc.base64_decode_vec(wire, .Standard)?
+    for i in 0..bytes.len() {
+        let prefix = bytes.slice(0, i)
+        assert bedrock_frames(mut prefix).len() == 0
+        assert prefix.len() == i
+        prefix.append_move(bytes.slice(i, bytes.len()))
+        let lines = bedrock_frames(mut prefix)
+        assert lines == [r#"{"type":"message_stop"}"#]
+        assert prefix.len() == 0
+    }
+    let combined = bytes.clone()
+    combined.append_copy(bytes)
+    combined.append_move(bytes.slice(0, 10))
+    let frames = bedrock_frames(mut combined)
+    assert frames.len() == 2 && combined.len() == 10
+    for location in [2u64, 8, 28, 99] {
+        let corrupt = bytes.clone()
+        corrupt[location] = corrupt[location] ^ 1u8
+        let errors = bedrock_frames(mut corrupt)
+        assert json.str(llm_test_stream("bedrock", errors), "error_kind") == "invalid_response"
+        assert corrupt.len() == 0
+    }
+}
+
+test "LLM Bedrock maps AWS exception headers to retryable events" {
+    let wire = "AAAAZwAAAEA47DWkDTptZXNzYWdlLXR5cGUHAAlleGNlcHRpb24POmV4Y2VwdGlvbi10eXBlBwATdGhyb3R0bGluZ0V4Y2VwdGlvbnsibWVzc2FnZSI6InNsb3cgZG93biJ9RvJD0g=="
+    let bytes = std.enc.base64_decode_vec(wire, .Standard)?
+    let result = llm_test_stream("bedrock", bedrock_frames(mut bytes))
+    assert json.str(result, "error") == "slow down"
+    assert json.str(result, "error_kind") == "rate_limit" && json.u64(result, "status_code") == 429
+    assert json.bool(result, "retryable")
+}
+
+test "LLM Bedrock Converse includes cached input and observes metadata after messageStop" {
+    let result = llm_test_stream("bedrock", [
+        r#"{"messageStart":{"role":"assistant"}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"x","signature":"sig"}}}}"#,
+        r#"{"contentBlockStart":{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"u","name":"Read"}}}}"#,
+        r#"{"contentBlockDelta":{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{}"}}}}"#,
+        r#"{"contentBlockStop":{"contentBlockIndex":1}}"#,
+        r#"{"messageStop":{"stopReason":"tool_use"}}"#,
+        r#"{"metadata":{"usage":{"inputTokens":4,"outputTokens":5,"cacheReadInputTokens":9,"cacheWriteInputTokens":2,"totalTokens":20}}}"#,
+    ])
+    assert json.str(result, "stop_reason") == "tool_use"
+    assert json.str(json.array(result, "parts")[2], "arguments_json") == "{}"
+    assert json.u64(json.get(result, "usage"), "input_tokens") == 15
+    assert json.u64(json.get(result, "usage"), "context_size") == 20
+}
+
+test "LLM errors respect explicit quota over 429, retry timing and transport failures" {
+    provide { std.sys.Clock.Fixed } {
+        let quota = response_error(429, r#"{"error":{"code":"insufficient_quota","message":"billing"}}"#, "")
+        assert json.str(quota, "error_kind") == "quota" && !json.bool(quota, "retryable")
+        let slow = response_error(429, "Try again in 125 milliseconds.", "not a number")
+        assert json.f64(slow, "retry_after_s") == 0.125
+        assert json.f64(response_error(429, "retry", "100"), "retry_after_s") == 60.0
+        assert json.f64(response_error(429, "try again in 8 sec", "1.5"), "retry_after_s") == 1.5
+        assert !json.has(response_error(429, "retry", "nan"), "retry_after_s")
+        let stamp = std.time.parse_rfc3339("2025-01-01T00:00:00Z")?
+        let now = stamp.ns.to_f64() / 1_000_000_000.0
+        assert llm_retry_header("Wed, 01 Jan 2025 00:00:15 GMT", now) == 15.0
+        assert llm_retry_header("Tue, 31 Dec 2024 23:59:59 GMT", now) == 0.0
+        assert json.str(response_error(0, "Operation timed out", ""), "error_kind") == "timeout"
+        assert json.str(response_error(0, "Connection reset", ""), "error_kind") == "connection"
+        assert json.str(response_error(500, "Internal", ""), "error_kind") == "server"
+        assert json.str(response_error(400, "invalid", ""), "error_kind") == "invalid_request"
+        let auth = response_error(403, r#"{"error":{"message":"Incorrect API key provided: secretXYZ"},"request_id":"req-1"}"#, "")
+        assert json.str(auth, "error_kind") == "auth" && !json.bool(auth, "retryable")
+        assert !auth.encode().contains("secretXYZ") && json.str(auth, "error").contains("req-1")
+    }
+}
+
+test "LLM pricing uses inclusive counts, a separate hourly write rate and peak at request start" {
+    let cost = json.parse(r#"{"input":2,"output":3,"cache_read":1,"cache_write":4,"cache_write_1h":5,"currency":"CNY","peak":{"windows":["22:00-02:00"],"timezone":"UTC","input":9,"cache_read":0}}"#)
+    provide { std.sys.MemFs } {
+        let start = std.time.parse_rfc3339("2025-03-02T22:00:00Z")?
+        let next = std.time.parse_rfc3339("2025-03-03T01:59:59Z")?
+        let end = std.time.parse_rfc3339("2025-03-03T02:00:00Z")?
+        let active = cost_at(cost, start)
+        assert json.f64(active, "input") == 9.0 && !json.has(active, "peak")
+        assert cost_at(active, end) == active
+        assert json.f64(cost_at(cost, next), "input") == 9.0
+        assert json.f64(cost_at(cost, end), "input") == 2.0
+        assert json.f64(cost_at(cost, start), "cache_read") == 1.0
+        let invalid = json.parse(r#"{"input":2,"peak":{"windows":["9:0-24:00","22:00-25:00"],"timezone":"UTC","input":9}}"#)
+        assert cost_at(invalid, start) == invalid
+        let usage = json.parse(r#"{"input_tokens":1000000,"cached_tokens":200000,"cache_write_tokens":300000,"cache_write_1h_tokens":100000,"output_tokens":500000,"reasoning_tokens":200000}"#)
+        tokens.bill(mut usage, cost)
+        assert json.str(usage, "currency") == "CNY"
+        assert json.f64(usage, "input_cost") == 1.0
+        assert json.f64(usage, "output_cost") == 1.5
+        assert json.f64(usage, "cache_read_cost") == 0.2
+        assert json.f64(usage, "cache_write_cost") == 1.3
+        assert json.f64(usage, "total_cost") == 4.0
+        let legacy = json.parse(r#"{"input_tokens":1,"cached_tokens":10,"cache_write_tokens":2,"cache_write_1h_tokens":9}"#)
+        tokens.bill(mut legacy, json.obj([("input", json.f(1.0))]))
+        assert json.f64(legacy, "input_cost") == 0.000001
+        assert json.f64(legacy, "cache_write_cost") == 0.000004
+        let empty = json.obj([])
+        tokens.bill(mut empty, cost)
+        assert !json.has(empty, "total_cost")
+    }
+}
+
+test "LLM stream crossing the peak boundary keeps its original cache prices" {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Test } {
+        let model = llm_test_model("anthropic", "probe")
+        let cost = json.parse(r#"{"input":4,"output":2,"cache_read":0.5,"cache_write":3,"peak":{"timezone":"UTC","windows":["00:00-00:01"],"input":6,"cache_write":5}}"#)
+        json.set(mut model, "cost", cost)
+        std.sys.Clock.Test.advance(std.time.seconds(59))
+        let stream = new_stream(model)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        for line in [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":500000,"cache_read_input_tokens":200000,"cache_creation":{"ephemeral_5m_input_tokens":100000,"ephemeral_1h_input_tokens":100000}}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":500000}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] { let _ = feed(mut stream, line) }
+        let result = finish(mut stream)
+        let usage = json.get(result, "usage")
+        assert json.u64(usage, "input_tokens") == 900000
+        assert json.f64(usage, "input_cost") == 3.0 && json.f64(usage, "output_cost") == 1.0
+        assert json.f64(usage, "cache_read_cost") == 0.1 && json.f64(usage, "cache_write_cost") == 1.7
+        assert (json.f64(usage, "total_cost") - 5.8).abs() < 0.000000000001
+        assert finish(mut stream) == result
+    }
+}
+
+test "LLM usage reserves the default context budget for a zero output limit" {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        let meter = llm_meter(json.parse(r#"{"context_limit":200000,"max_tokens":0}"#))
+        llm_meter_google(mut meter, json.parse(r#"{"promptTokenCount":80000,"candidatesTokenCount":3000,"thoughtsTokenCount":1000}"#))
+        let usage = llm_usage(meter, "")
+        assert json.get(usage, "max_tokens").as_u64() == .Some(0)
+        assert json.u64(usage, "context_size") == 84000 && json.f64(usage, "context_usage_percent") == 50.0
+        assert !json.has(usage, "effective_context_limit")
+    }
+}
+
+test "LLM diagnostics redact credentials in headers, quoted fields and query values" {
+    for line in [
+        "Authorization: Bearer fixture_token", "X-Amz-Security-Token: fixture_token",
+        "X-Api-Key: fixture_token", "x-goog-api-key: fixture_token", "Authorization: Basic fixture_token",
+        r#"{"access_token":"fixture_token"}"#, "https://proxy.test/?api_key=fixture_token",
+    ] {
+        let redacted = llm_error_text("before $line after")
+        assert !redacted.contains("fixture_token")
+        assert redacted.contains("before") && redacted.contains("after") && redacted.contains("[redacted]")
+    }
+}
+
+test "LLM HTTP diagnostics match the SDK while preserving the original classification" {
+    provide { std.sys.Clock.Fixed } {
+        let raw = r#"{"error":{"message":"fixture rejected the prompt","type":"invalid_request_error","code":"invalid_prompt"}}"#
+        let detail = "Error code: 400 - {'error': {'message': 'fixture rejected the prompt', 'type': 'invalid_request_error', 'code': 'invalid_prompt'}}"
+        for name in ["openai", "openrouter", "responses", "chatgpt_oauth"] {
+            let model = llm_test_model(name, "probe")
+            let error = http_error(model, 400, raw, "3")
+            let prefix = if name == "chatgpt_oauth" { "" } else { "BadRequestError " }
+            assert json.str(error, "error") == "$prefix$detail"
+            json.set(mut error, "error", json.s("fixture rejected the prompt"))
+            assert error == response_error(400, raw, "3")
+            assert http_error(model, 0, "Connection reset", "") == response_error(0, "Connection reset", "")
+        }
+        for name in ["anthropic", "bedrock", "google"] {
+            assert http_error(llm_test_model(name, "probe"), 400, raw, "") == response_error(400, raw, "")
+        }
+    }
+}
+
+test "LLM HTTP diagnostics never retain headers, nested payloads or echoed credentials" {
+    provide { std.sys.Clock.Fixed } {
+        let model = llm_test_model("openai", "probe")
+        let body = r#"{"headers":{"authorization":"hidden"},"error":{"message":"Incorrect API key provided: secretXYZ or test-only","request":"hidden","param":{"secret":"hidden"},"type":"Bearer unknown","code":"invalid_request"},"request_id":"hidden"}"#
+        let error = http_error(model, 401, body, "1")
+        let text = json.str(error, "error")
+        assert text.starts_with("AuthenticationError Error code: 401 - ")
+        assert text.contains("[redacted]") && !strings.contains_any(text, ["secretXYZ", "test-only", "hidden", "unknown", "param"])
+        let html = http_error(model, 503, "<html>hidden</html>", "")
+        assert json.str(html, "error") == "InternalServerError Error code: 503"
+        assert json.bool(html, "retryable")
+        assert allows_fallback(http_error(model, 404, "No allowed providers.", ""))
+    }
+}
+
+test "LLM plan limits use HTTP status but retain stream quota handling" {
+    provide { std.sys.Clock.Fixed } {
+        let model = llm_test_model("chatgpt_oauth", "probe")
+        let raw = r#"{"error":{"message":"busy","code":"subscription_sharing_usage_limit_exceeded"}}"#
+        let rate = http_error(model, 429, raw, "3")
+        assert json.str(rate, "error_kind") == "rate_limit" && json.bool(rate, "retryable")
+        assert json.str(rate, "error").starts_with("Error code: 429") && json.str(rate, "error").ends_with(LLM_PLAN_HELP)
+        assert json.f64(rate, "retry_after_s") == 3.0
+        let stream = llm_test_stream("chatgpt_oauth", [raw])
+        assert json.str(stream, "error_kind") == "quota" && !json.bool(stream, "retryable")
+    }
+}

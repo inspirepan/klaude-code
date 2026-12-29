@@ -1,0 +1,108 @@
+namespace web
+
+@derive(Copy, Eq)
+priv struct WebStamp {
+    dev: u64, inode: u64, changed: i64, modified: i64, size: u64,
+}
+
+priv fn web_stamp(path: str) -> Option<WebStamp> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .File) { return .None }
+    .Some(WebStamp {
+        dev: info.dev, inode: info.inode, changed: info.changed.ns, modified: info.modified.ns, size: info.len,
+    })
+}
+
+priv struct WebLedger {
+    dir: str = "",
+    stamp: Option<WebStamp> = .None,
+    events: Vec<std.json.Value> = [],
+    lines: Vec<sessions.Line> = [],
+    ordinals: Vec<sessions.Ordinal> = [],
+    turns: u64 = 0,
+}
+
+priv fn web_line_status(line: sessions.Line) -> str {
+    match line.status {
+        .Active => "active", .Sidecar => "sidecar", .Retracted => "retracted",
+        .Compacted => "compacted", .Rewound => "rewound", .Unknown => "unknown",
+    }
+}
+
+priv fn web_scan(move events: Vec<std.json.Value>) -> WebLedger {
+    for event in mut events { web_public_event(mut event) }
+    let ordinals = sessions.ordinals(events)
+    let turn = if ordinals.is_empty() { 0u64 } else { ordinals[ordinals.len()-1].turn_index }
+    let scan = sessions.scan(events)
+    WebLedger { events: move events, lines: move scan.lines, ordinals: move ordinals, turns: turn }
+}
+
+// The list poll never touches a ledger. Cache the open transcript across its 2s tail polls.
+priv fn web_refresh(mut ledger: WebLedger, dir: str) needs { std.sys.Fs } {
+    let stamp = web_stamp("$dir/events.jsonl")
+    if ledger.dir == dir && stamp == ledger.stamp { return }
+    ledger = WebLedger {}
+    if stamp.is_some() { ledger = web_scan(sessions.events(dir)) }
+    ledger.dir = dir.clone()
+    ledger.stamp = stamp
+}
+
+priv fn web_history(id: str, ledger: WebLedger, before: Option<i64>, after: Option<i64>, limit: u64) -> std.bytes.Bytes {
+    let count = ledger.events.len()
+    let start = 0u64
+    let end = count
+    let next: Option<u64> = .None
+    if after is .Some(anchor) {
+        start = if anchor < 0 { 0 } else { std.num.min(anchor.to_u64() + 1, count) }
+        end = std.num.min(start + limit, count)
+    } else {
+        if before is .Some(anchor) { end = std.num.min(std.num.max(0i64, anchor).to_u64(), count) }
+        start = end - std.num.min(end, limit)
+        if end > start { next = .Some(start) }
+    }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("session_id", id)
+    writer.field_u64("line_count", count)
+    writer.field_u64("turn_count", ledger.turns)
+    writer.key("rows")
+    writer.begin_array()
+    for i in start..end {
+        let ordinal = ledger.ordinals[i]
+        let line = ledger.lines[i]
+        writer.begin_object()
+        writer.field_u64("line_index", i)
+        writer.field_str("status", web_line_status(line))
+        writer.field("dropped_by", line.dropped_by)
+        writer.field_u64("turn_index", ordinal.turn_index)
+        writer.field("step_index", ordinal.step_index)
+        writer.field("auto", ordinal.auto)
+        writer.field("entry", ledger.events[i])
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.field_bool("has_more", if after.is_some() { end < count } else { start > 0 })
+    writer.field("next_before_line", next)
+    writer.end_object()
+    web_reply(200, WEB_JSON, writer.finish_bytes())
+}
+
+priv fn web_children(id: str, ledger: WebLedger) -> std.json.Value {
+    let seen = Set.new<str>()
+    let children: Vec<std.json.Value> = []
+    for i in 0..ledger.events.len() {
+        let row = ledger.events[i]
+        if json.str(row, "type") != "SpawnSubAgentEntry" { continue }
+        let .Some(data) = row.get_view("data") else { continue }
+        let child = json.str(data, "session_id")
+        if child.is_empty() || !seen.insert(child.clone()) { continue }
+        let when = json.str(data, "created_at")
+        if when.ends_with("Z") { when = "${when[0..when.len()-1]}+00:00" }
+        children.push(json.obj([
+            ("session_id", json.s(child)), ("sub_agent_type", json.get(data, "sub_agent_type")),
+            ("sub_agent_desc", json.get(data, "sub_agent_desc")), ("model", json.get(data, "model")),
+            ("created_at", json.s(when)), ("line_index", json.u(i)),
+        ]))
+    }
+    json.obj([("session_id", json.s(id)), ("children", json.arr(children))])
+}

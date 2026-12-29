@@ -1,0 +1,86 @@
+namespace cfg
+
+@derive(Copy, Eq)
+priv enum CfgMatchStage {
+    Name, QualifiedAlias, Alias, FoldedName, FoldedAlias, QualifiedQuery,
+    NormalizedName, NormalizedAlias, NormalizedPart, Part,
+}
+
+priv fn cfg_matches_query(value: str, query: str) -> bool {
+    if value.lower().contains(query.lower()) { return true }
+    let norm = cfg_normalize(query)
+    norm != "" && cfg_normalize(value).contains(norm)
+}
+
+priv fn cfg_search_hit(entry: std.json.Value, query: str, normalized: str, stage: CfgMatchStage) -> bool {
+    let name = json.str(entry, "model_name")
+    if stage == .Name { return name == query }
+    let provider = json.str(entry, "provider")
+    let aliases = cfg_strings(json.get(entry, "model_alias"))
+    let selector = json.str(entry, "selector")
+    let id = json.str(entry, "model_id")
+    match stage {
+        .Name => name == query,
+        .QualifiedAlias => aliases.any { alias => "$alias@$provider" == query },
+        .Alias => aliases.contains(query),
+        .FoldedName => std.text.eq_fold(name, query) || std.text.eq_fold(selector, query) || std.text.eq_fold(id, query),
+        .FoldedAlias => aliases.any { alias => std.text.eq_fold(alias, query) || std.text.eq_fold("$alias@$provider", query) },
+        .QualifiedQuery => {
+            let parts = cfg_split(query)
+            if parts.error != "" || parts.provider == "" || !cfg_matches_query(provider, parts.provider) { return false }
+            aliases.push(name)
+            aliases.push(id)
+            aliases.any { item => cfg_matches_query(item, parts.name) }
+        },
+        .NormalizedName => cfg_normalize(name) == normalized || cfg_normalize(selector) == normalized,
+        .NormalizedAlias => aliases.any { alias => cfg_normalize(alias) == normalized },
+        .NormalizedPart | .Part => {
+            aliases.push(selector)
+            aliases.push(name)
+            aliases.push(id)
+            if stage == .NormalizedPart { aliases.any { s => cfg_normalize(s).contains(normalized) } }
+            else { aliases.any { s => s.lower().contains(query.lower()) } }
+        },
+    }
+}
+
+priv fn cfg_match_result(name: str, models: Vec<std.json.Value>, hint: str, error: str) -> std.json.Value {
+    json.obj([("matched_model", cfg_optional(name)), ("filtered_models", json.arr(models)),
+        ("filter_hint", cfg_optional(hint)), ("error_message", cfg_optional(error))])
+}
+
+/// Fuzzy matching is for discovery only. A runtime selector always resolves strictly.
+pub fn match_model(config: std.json.Value, preferred: str) -> std.json.Value {
+    let models = cfg_catalog_rows(config)
+    if models.is_empty() { return cfg_match_result("", [], "", "No models available") }
+    let query = preferred.trim()
+    if query == "" { return cfg_match_result("", models, "", "") }
+    let exact = models.filter { m => json.str(m, "selector") == query }
+    if exact.len() == 1 { return cfg_match_result(query, models, "", "") }
+    if query.contains(":") {
+        let direct = preference_candidates(config, json.s(query))
+        if direct.len() == 1 { return cfg_match_result(json.str(direct[0], "selector"), models, "", "") }
+        if direct.len() > 1 {
+            let names: Vec<str> = []
+            for row in direct { names.push(cfg_row_selector(row)) }
+            let choices = models.filter { m => names.contains(json.str(m, "selector")) }
+            if !choices.is_empty() { return cfg_match_result("", choices, preferred, "") }
+        }
+    }
+    let stages: Vec<CfgMatchStage> = [
+        .Name, .QualifiedAlias, .Alias, .FoldedName, .FoldedAlias, .QualifiedQuery,
+        .NormalizedName, .NormalizedAlias, .NormalizedPart, .Part,
+    ]
+    let normalized = cfg_normalize(query)
+    for stage in stages {
+        if stage == .QualifiedQuery && !query.contains("@") { continue }
+        if (stage == .NormalizedName || stage == .NormalizedAlias) && normalized == "" { continue }
+        if stage == .NormalizedPart && normalized.char_count() < 4 { continue }
+        let choices = models.filter { m => cfg_search_hit(m, query, normalized, stage) }
+        if choices.len() == 1 { return cfg_match_result(json.str(choices[0], "selector"), models, "", "") }
+        if choices.is_empty() || stage == .QualifiedAlias || stage == .FoldedName || stage == .FoldedAlias { continue }
+        return cfg_match_result("", choices, preferred, "")
+    }
+    cfg_match_result("", [], preferred, "")
+}
+

@@ -1,0 +1,91 @@
+#!/bin/sh
+# Prepare the pinned compiler and verify dependencies without rewriting package.lock.
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+version=0.0.26
+fail() { echo "blood-bootstrap: $*" >&2; exit 1; }
+
+case $(uname -s)-$(uname -m) in
+    Darwin-arm64)
+        platform=macos-arm64
+        digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+    Linux-aarch64|Linux-arm64)
+        platform=linux-arm64
+        digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+    Linux-x86_64)
+        platform=linux-x86_64
+        digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+    *) fail "unsupported host: $(uname -sm)" ;;
+esac
+
+case ${1-} in
+    -h|--help)
+        echo "Usage: scripts/blood-bootstrap [--offline] [-- COMMAND ...]"
+        echo "       scripts/blood-bootstrap --platform"
+        echo "Set BLOOD to an existing compiler or BLOOD_ARCHIVE to its release tarball."
+        exit 0 ;;
+    --platform) echo "$platform"; exit 0 ;;
+    --offline) export BLOOD_OFFLINE=1; shift ;;
+esac
+if [ "$#" -gt 0 ]; then
+    [ "$1" = -- ] && [ "$#" -gt 1 ] || fail "expected -- COMMAND ... (see --help)"
+    shift
+fi
+
+install_compiler() (
+    dest="$root/build/toolchain"
+    [ ! -e "$dest" ] || fail "missing blood in $dest; point BLOOD to a complete toolchain"
+    archive=${BLOOD_ARCHIVE:-}
+    if [ -z "$archive" ] && [ "${BLOOD_OFFLINE:-0}" = 1 ]; then
+        fail "offline: set BLOOD or BLOOD_ARCHIVE, or run scripts/blood-bootstrap online first"
+    fi
+    mkdir -p "$root/build"
+    work=$(mktemp -d "$root/build/.blood-bootstrap.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    if [ -z "$archive" ]; then
+        name="blood-$version-$platform.tar.gz"
+        archive="$work/$name"
+        echo "Downloading $name..." >&2
+        curl -q -fsSL --proto '=https' --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$version/$name"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$archive")
+    else
+        actual=$(shasum -a 256 < "$archive")
+    fi
+    [ "${actual%% *}" = "$digest" ] || fail "SHA-256 mismatch for Blood $version ($platform)"
+    mkdir "$work/toolchain"
+    tar -xzf "$archive" -C "$work/toolchain"
+    [ -x "$work/toolchain/blood" ] && [ -s "$work/toolchain/std-store/sysroot.k2" ] ||
+        fail "incomplete Blood toolchain"
+    mv "$work/toolchain" "$dest"
+)
+
+[ -s "$root/blood/package.lock" ] || fail "missing blood/package.lock"
+pin=$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' "$root/blood/package.blood")
+[ "$pin" = "$version" ] || fail "expected toolchain $version in blood/package.blood"
+if [ -n "${BLOOD:-}" ]; then
+    compiler=$(command -v "$BLOOD") || fail "cannot find BLOOD=$BLOOD"
+    case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+else
+    compiler="$root/build/toolchain/blood"
+    [ -x "$compiler" ] || install_compiler
+fi
+
+# Never let a user-level override switch compilers or trigger an implicit download.
+export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
+cd "$root/blood"
+case $("$compiler" --version) in
+    "blood $version"|"blood $version "*) ;;
+    *) fail "expected Blood $version at $compiler" ;;
+esac
+if [ "${BLOOD_OFFLINE:-0}" = 1 ]; then
+    "$compiler" pkg fetch --frozen >&2
+else
+    "$compiler" pkg fetch >&2
+fi
+if [ "$#" -gt 0 ]; then
+    exec "$compiler" "$@" --frozen
+fi

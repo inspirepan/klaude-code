@@ -1,0 +1,114 @@
+namespace files
+
+priv fn file_same_prefix(x: [std.text.Char], y: [std.text.Char]) -> u64 {
+    let n: u64 = 0
+    while n < x.len && n < y.len && x[n] == y[n] { n += 1 }
+    n
+}
+
+// Containment wins outright. Otherwise test the two quarter-length seeds of a half match.
+priv fn file_middle_run(x: [std.text.Char], y: [std.text.Char]) -> Option<FileWindow> {
+    for i in 0..(x.len - y.len + 1) {
+        if file_same_prefix(x[i..x.len], y) == y.len {
+            return .Some(FileWindow { a: i, b: 0, stop_a: i + y.len, stop_b: y.len })
+        }
+    }
+    if x.len < 4 || y.len * 2 < x.len { return .None }
+    let best: Option<FileWindow> = .None
+    let length: u64 = 0
+    for i in [(x.len + 1) / 2, (x.len + 3) / 4] {
+        for j in 0..(y.len - x.len / 4 + 1) {
+            let after = file_same_prefix(x[i..x.len], y[j..y.len])
+            if after < x.len / 4 { continue }
+            let before: u64 = 0
+            while before < i && before < j && x[i - before - 1] == y[j - before - 1] { before += 1 }
+            if before + after > length && (before + after) * 2 >= x.len {
+                length = before + after
+                best = .Some(FileWindow { a: i - before, b: j - before, stop_a: i + after, stop_b: j + after })
+            }
+        }
+    }
+    best
+}
+
+// Meet the forward and backward Myers frontiers. Both share a single linear buffer.
+priv fn file_midpoint(a: [std.text.Char], b: [std.text.Char]) -> Option<(u64, u64)> {
+    let n = a.len.to_i64()
+    let m = b.len.to_i64()
+    let depth = (n + m + 1) / 2
+    let stride = 2 * depth + 3
+    let fronts = Vec.filled<i64>((2 * stride).to_u64(), -1)
+    let low = [0i64, 0i64]
+    let high = [0i64, 0i64]
+    for base in [depth + 1, depth + 1 + stride] { fronts[(base + 1).to_u64()] = 0 }
+    for d in 0i64..depth {
+        for side in 0..2u64 {
+            let origin = depth + 1 + side.to_i64() * stride
+            let k = -d + low[side]
+            while k <= d - high[side] {
+                let slot = (origin + k).to_u64()
+                let x = if k == -d || (k < d && fronts[slot - 1] < fronts[slot + 1]) {
+                    fronts[slot + 1]
+                } else { fronts[slot - 1] + 1 }
+                let y = x - k
+                while x < n && y < m {
+                    let i = if side == 0 { x } else { n - 1 - x }
+                    let j = if side == 0 { y } else { m - 1 - y }
+                    if a[i.to_u64()] != b[j.to_u64()] { break }
+                    x += 1; y += 1
+                }
+                fronts[slot] = x
+                if x > n { high[side] += 2 }
+                else if y > m { low[side] += 2 }
+                else if ((n + m) % 2 == 1) == (side == 0) {
+                    let opposite = n - m - k
+                    if opposite >= -d && opposite <= d {
+                        let other = depth + 1 + (1 - side.to_i64()) * stride + opposite
+                        let seen = fronts[other.to_u64()]
+                        if seen >= 0 && x + seen >= n {
+                            if side == 0 { return .Some((x.to_u64(), y.to_u64())) }
+                            return .Some((seen.to_u64(), (seen - opposite).to_u64()))
+                        }
+                    }
+                }
+                k += 2
+            }
+        }
+    }
+    .None
+}
+
+priv fn file_char_split(x: [std.text.Char], y: [std.text.Char]) -> Option<FileWindow> {
+    if x.len > y.len {
+        if file_middle_run(x, y) is .Some(hit) { return .Some(hit) }
+    } else if file_middle_run(y, x) is .Some(hit) {
+        return .Some(FileWindow { a: hit.b, b: hit.a, stop_a: hit.stop_b, stop_b: hit.stop_a })
+    }
+    if x.len < 2 || y.len < 2 { return .None }
+    let .Some((i, j)) = file_midpoint(x, y) else { return .None }
+    if (i == 0 && j == 0) || (i == x.len && j == y.len) { return .None }
+    .Some(FileWindow { a: i, b: j, stop_a: i, stop_b: j })
+}
+
+priv fn file_char_matches(a: [std.text.Char], b: [std.text.Char], w: FileWindow, mut hits: Vec<FileWindow>) {
+    if w.a == w.stop_a || w.b == w.stop_b { return }
+    let start = hits.len()
+    let prefix = file_same_prefix(a[w.a..w.stop_a], b[w.b..w.stop_b])
+    let x = w.a + prefix
+    let y = w.b + prefix
+    if prefix > 0 { hits.push(FileWindow { a: w.a, b: w.b, stop_a: x, stop_b: y }) }
+    let last = w.stop_a
+    let end = w.stop_b
+    while last > x && end > y && a[last - 1] == b[end - 1] { last -= 1; end -= 1 }
+    if last > x && end > y && file_char_split(a[x..last], b[y..end]) is .Some(mid) {
+        let left = FileWindow { a: x, b: y, stop_a: x + mid.a, stop_b: y + mid.b }
+        let right = FileWindow { a: x + mid.stop_a, b: y + mid.stop_b, stop_a: last, stop_b: end }
+        file_char_matches(a, b, left, mut hits)
+        if mid.stop_a > mid.a {
+            hits.push(FileWindow { a: left.stop_a, b: left.stop_b, stop_a: right.a, stop_b: right.b })
+        }
+        file_char_matches(a, b, right, mut hits)
+    }
+    if last < w.stop_a { hits.push(FileWindow { a: last, b: end, stop_a: w.stop_a, stop_b: w.stop_b }) }
+    file_compact(a, b, start, mut hits)
+}

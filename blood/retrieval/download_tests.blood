@@ -1,0 +1,152 @@
+namespace retrieval
+
+test "retrieval redirect chain rechecks DNS and scopes cookies to hosts, paths, and secure origins" {
+    provide { Cache.Memory, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        std.sys.DnsTable.set("my.feishu.test", ["93.184.216.34"])
+        std.sys.DnsTable.set("accounts.feishu.test", ["1.1.1.1"])
+        let history: Vec<RetrievalRequest> = []
+        let response = retrieval_download("https://my.feishu.test/wiki/doc") { request =>
+            history.push(request.clone())
+            match history.len() {
+                1 => RetrievalResponse { status: 302, headers: [
+                    "Location: //accounts.feishu.test/login?redirect_uri=https%3A%2F%2Fmy.feishu.test",
+                    "Set-Cookie: session=first; Path=/wiki; Secure; HttpOnly",
+                    "Set-Cookie: shared=yes; Domain=.feishu.test; Path=/; Secure",
+                ] },
+                2 => RetrievalResponse { status: 303, headers: [
+                    "location: https://my.feishu.test/wiki/doc", "Set-Cookie: id=login; Path=/",
+                    "Set-Cookie: ignored=no; Domain=unrelated.test",
+                ] },
+                3 => RetrievalResponse { status: 307, headers: [
+                    "Location: ../wiki/next", "Set-Cookie: session=last; Path=/wiki; Secure",
+                    "Set-Cookie: shared=expired; Domain=.feishu.test; Path=/; Max-Age=0",
+                ] },
+                4 => RetrievalResponse { status: 308, headers: ["Location: http://my.feishu.test/wiki/next"] },
+                _ => retrieval_test_json("ok"),
+            }
+        }?
+        assert response.status == 200 && history.len() == 5
+        assert history[0].resolve == "my.feishu.test:443:93.184.216.34"
+        assert history[1].resolve == "accounts.feishu.test:443:1.1.1.1"
+        assert history[1].url.ends_with("?redirect_uri=https%3A%2F%2Fmy.feishu.test")
+        assert retrieval_header(history[1].headers, "Cookie") == "shared=yes"
+        assert retrieval_header(history[2].headers, "Cookie") == "session=first; shared=yes"
+        assert retrieval_header(history[3].headers, "Cookie") == "session=last"
+        assert retrieval_header(history[4].headers, "Cookie") == ""
+        assert history[4].resolve == "my.feishu.test:80:93.184.216.34"
+    }
+}
+
+test "retrieval cookie dates use Python's moving fifty year boundary" {
+    provide { std.sys.Clock.Fixed } {
+        let now = std.time.parse_rfc3339("2026-07-01T00:00:00Z")?.ns / 1_000_000_000
+        assert retrieval_cookie_expiry("Thu, 01 Jan 1970 00:00:00 GMT", now) == .Some(0)
+        assert retrieval_cookie_expiry("01 Jan 1970 00:00 GMT", now) == .Some(0)
+        for (raw, utc) in [
+            ("Sunday, 06-Nov-94 08:49:37 GMT", "1994-11-06T08:49:37Z"),
+            ("31 Dec 76 23:59:59 GMT", "2076-12-31T23:59:59Z"),
+            ("01 Jan 77 00:00:00 GMT", "1977-01-01T00:00:00Z"),
+            ("Fri, 27 Dec 2024", "2024-12-27T00:00:00Z"),
+        ] {
+            assert retrieval_cookie_expiry(raw, now) == .Some(std.time.parse_rfc3339(utc)?.ns / 1_000_000_000)
+        }
+        assert retrieval_cookie_expiry("01 Jan 1969 00:00:00 GMT", now) is .None
+    }
+}
+
+test "retrieval keeps path priority and distinct host-only and domain cookies" {
+    provide { std.sys.Clock.Fixed } {
+        let cookies: Vec<RetrievalCookie> = []
+        let url = retrieval_parse_url("https://login.test/docs/start")?
+        retrieval_update_cookies(mut cookies, url, [
+            "Set-Cookie: sid=root; Path=/", "Set-Cookie: sid=domain; Domain=.login.test; Path=/",
+            "Set-Cookie: theme=dark; Path=/", "Set-Cookie: sid=docs; Path=/docs",
+            "Set-Cookie: sid=updated; Path=/",
+        ], 1)
+        assert retrieval_cookie_header(cookies, url, 2) == "sid=docs; sid=updated; theme=dark; sid=domain"
+        assert retrieval_cookie_header(cookies, url.resolve("//child.login.test/docs/start")?, 2) == "sid=domain"
+        retrieval_update_cookies(mut cookies, url, ["Set-Cookie: sid=remove; Path=/; Max-Age=0"], 3)
+        assert retrieval_cookie_header(cookies, url, 4) == "sid=docs; theme=dark; sid=domain"
+    }
+}
+
+test "retrieval preserves Python login cookies across HTTP upgrades without widening their scope" {
+    provide { std.sys.Clock.Fixed } {
+        let cookies: Vec<RetrievalCookie> = []
+        let plain = retrieval_parse_url("http://login.test/docs/start")?
+        let secure = retrieval_parse_url("https://login.test/docs/read")?
+        retrieval_update_cookies(mut cookies, plain, [
+            "Set-Cookie: session=a; Secure",
+            "Set-Cookie: legacy=b; SameSite=None",
+            "Set-Cookie: expired=c; Max-Age=invalid",
+            "Set-Cookie: scoped=d; Path=/private/${"x".repeat(1024)}",
+        ], 1)
+        assert retrieval_cookie_header(cookies, plain, 2) == "legacy=b"
+        assert retrieval_cookie_header(cookies, secure, 2) == "session=a; legacy=b"
+        retrieval_update_cookies(mut cookies, secure, ["Set-Cookie: __Host-id=c; Path=/docs; Secure"], 3)
+        assert retrieval_cookie_header(cookies, secure, 4) == "session=a; legacy=b; __Host-id=c"
+        assert retrieval_cookie_header(cookies, plain, 4) == "legacy=b"
+        assert retrieval_cookie_header(cookies, secure.resolve("/docs-other")?, 4) == ""
+        assert retrieval_cookie_header(cookies, secure.resolve("//other.test/docs/read")?, 4) == ""
+    }
+}
+
+test "retrieval redirects never issue requests for a blocked host or scheme" {
+    provide { Cache.Memory, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("test.example", ["93.184.216.34"])
+        std.sys.DnsTable.set("blocked.example", ["169.254.169.254"])
+        for target in ["http://127.1/x", "https://blocked.example", "file:///tmp/document", "https://x.local", ""] {
+            let calls = 0u64
+            let result = try {
+                retrieval_download("https://test.example/page") { _ =>
+                    calls += 1
+                    RetrievalResponse { status: 301, headers: ["Location: $target"] }
+                }?
+            }
+            assert result is .Err(_) && calls == 1
+        }
+        let calls = 0u64
+        let result = try {
+            retrieval_download("https://test.example/page") { _ =>
+                calls += 1
+                RetrievalResponse { status: 301, headers: ["Location: /loop"] }
+            }?
+        }
+        assert result is .Err(e) && e.message == "URL error: Too many redirects (max 10)"
+        assert calls == 11
+    }
+}
+
+test "retrieval retries timeouts and the four transient statuses only, starting with a fresh jar" {
+    provide { Cache.Memory, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        for code in [0u64, 500, 502, 503, 504, 401, 404, 429, 501] {
+            std.sys.Clock.Test.reset()
+            let calls = 0u64
+            let attempt = try {
+                retrieval_download("https://8.8.8.8/doc") { _ =>
+                    calls += 1
+                    if code == 0 { RetrievalResponse { timeout: true } }
+                    else { RetrievalResponse { status: code, reason: "problem" } }
+                }?
+            }
+            let retry = code == 0 || code == 500 || code == 502 || code == 503 || code == 504
+            assert attempt is .Err(_)
+            if code == 0 { assert attempt is .Err(e) && e.message == "Request timed out after 30 seconds" }
+            if retry {
+                assert calls == 3 && std.sys.Clock.Test.reading() == 3_000_000_000
+            } else {
+                assert calls == 1 && std.sys.Clock.Test.reading() == 0
+            }
+        }
+        let seen: Vec<str> = []
+        let ok = retrieval_download("https://8.8.8.8/doc") { req =>
+            seen.push(retrieval_header(req.headers, "Cookie"))
+            match seen.len() {
+                1 => RetrievalResponse { status: 302, headers: ["Location: /b", "Set-Cookie: hop=a"] },
+                2 => RetrievalResponse { status: 503 },
+                _ => RetrievalResponse { status: 200 },
+            }
+        }?
+        assert ok.status == 200 && seen == ["", "hop=a", ""]
+    }
+}

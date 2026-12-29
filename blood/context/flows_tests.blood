@@ -1,0 +1,191 @@
+namespace ctx
+
+test "context rewind matches the selected user verbatim and projects the prior summary only once" {
+    provide { std.sys.Clock.Fixed } {
+        let pivot = std.text.repeat("中", 401)
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user("old prefix"), ctx_test_assistant("safe to keep"), ctx_test_user(pivot),
+            ctx_test_row("ForkSummaryEntry", json.parse(r#"{"summary":"previous rewind notes","source_session_id":"before","source_pivot_index":-1,"source_message_count":3}"#)),
+            ctx_test_usage_row(r#"{"context_size":2456}"#),
+        ]
+        let model = ctx_test_model()
+        assert plan_summary(rows, ctx_test_source(model), .Rewind(-2)).is_none()
+        assert plan_summary(rows, ctx_test_source(model), .Rewind(1)).is_none()
+        assert plan_summary(rows, ctx_test_source(model), .Rewind(2), "changed").is_none()
+        assert plan_summary(rows, ctx_test_source(model), .Rewind(5)).is_none()
+        let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Rewind(2), pivot) else { assert false; return }
+        let prompt = ctx_test_prompt(plan)
+        assert plan.mode == .Rewind(2) && plan.request.label() == "fork"
+        assert plan.request.input.max_tokens == 16384
+        assert prompt.contains("${std.text.repeat("中", 400)}...(truncated)") && !prompt.contains(pivot)
+        assert plan.request.input.messages.len() == 6 && plan.request.input.cache_key == .Some("cache-key")
+        assert !ctx_test_payload(plan).contains("fake-only-never-copy")
+        let answer = ctx_test_answer("summarized tail")
+        json.set(mut answer, "request_id", json.s("request"))
+        json.set(mut answer, "usage", ctx_test_counts(10000, 7500))
+        let entry = ctx_test_complete(plan, answer, .Null)
+        let data = json.get(entry, "data")
+        assert sessions.entry_kind(entry) == "ForkSummaryEntry" && !json.has(data, "first_kept_index")
+        assert json.str(data, "source_session_id") == "parent" && json.i64(data, "source_pivot_index") == 2
+        assert json.str(data, "request_id") == "request" && json.u64(data, "source_message_count") == 3
+        assert json.u64(data, "tokens_before") == 2456 && json.f64(data, "cache_hit_rate") == 0.75
+        json.set(mut model, "force_standalone", json.b(true))
+        let .Some(standalone) = plan_summary(rows, ctx_test_source(model), .Rewind(2), pivot) else { assert false; return }
+        let text = ctx_test_prompt(standalone)
+        assert standalone.request.label() == "fallback" && !text.contains("old prefix")
+        assert text.contains("previous rewind notes") && text.contains("<conversation>")
+        assert !json.has(json.get(ctx_test_complete(standalone, answer, .Null), "data"), "cache_hit_rate")
+        let .Some(all) = plan_summary(rows, ctx_test_source(model), .Rewind(-1)) else { assert false; return }
+        assert ctx_test_prompt(all).contains("(session start)") && ctx_test_prompt(all).contains("old prefix")
+        assert all.source_count == 5
+        json.set(mut model, "pivot_text", json.s(""))
+        assert plan_summary(rows, ctx_test_source(model), .Rewind(2)).is_none()
+    }
+}
+
+test "context handoff keeps the requested goal and raw file operations after earlier compaction" {
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<std.json.Value> = [ctx_test_user("discarded")]
+        ctx_test_batch(mut rows, "r", "Read", json.parse(r#"{"file_path":"read"}"#), "contents", "success")
+        rows.push(ctx_test_row("ToolResultMessage", json.parse(r#"{"status":"success","output_text":"diff","ui_extra":{"type":"multi","items":[{"type":"diff","files":[{"file_path":"src"}]},{"type":"markdown_doc","file_path":"notes.md"}]}}"#)))
+        rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"prior summary","first_kept_index":4}"#)))
+        rows.push(ctx_test_user("new work"))
+        let model = ctx_test_model()
+        json.set(mut model, "file_tracker", json.parse(r#"{"notes.md":{},"tracked":{}}"#))
+        let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Handoff, "pass to team") else { assert false; return }
+        assert plan.request.label() == "fork" && ctx_test_prompt(plan).contains("pass to team")
+        assert plan.request.input.messages.len() == 3
+        let entry = ctx_test_finish(plan, "important")
+        let summary = json.str(json.get(entry, "data"), "summary")
+        assert summary.contains("<original-handoff-goal>\npass to team\n</original-handoff-goal>")
+        assert summary.contains("<read-files>\nread\ntracked\n</read-files>")
+        assert summary.contains("<modified-files>\nnotes.md\nsrc\n</modified-files>")
+        assert sessions.entry_kind(entry) == "CompactionEntry" && json.u64(json.get(entry, "data"), "first_kept_index") == 6
+        let compact = json.parse(r#"{"model_id":"different"}"#)
+        let .Some(fallback) = plan_summary(rows, ctx_test_source(model), .Handoff, "pass to team", compact) else { assert false; return }
+        assert fallback.request.fallback() && fallback.request.input.prompt.tools.is_empty()
+        assert ctx_test_prompt(fallback).contains("prior summary") && !ctx_test_prompt(fallback).contains("discarded")
+        let measured = Answer { text: "summary", cache_rate: .Some(0.75) }
+        assert ctx_fork_rate(plan, measured) == .Some(0.75)
+        assert ctx_fork_rate(fallback, measured).is_none()
+        rows.push(move entry)
+        assert sessions.messages(rows).len() == 1 && kc.session_text(sessions.messages(rows)[0]) == summary
+    }
+}
+
+test "context recaps use the last thirty messages once per turn and remain out of model input" {
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<std.json.Value> = [ctx_test_user("outside window")]
+        for i in 0..30 { rows.push(ctx_test_assistant("step-$i")) }
+        rows.push(ctx_test_row("DeveloperMessage", sessions.text_message("developer", "private attachment")))
+        let .Some(input) = recap_request(rows) else { assert false; return }
+        let prompt = kc.session_text(input.messages[0])
+        assert prompt.contains("step-0") && prompt.contains("step-29") && !prompt.contains("outside window")
+        assert !prompt.contains("private attachment") && input.max_tokens == 512
+        assert input.session_id.is_none() && input.prompt.tools.is_empty()
+        let entry = recap_entry(ctx_test_answer("“**回顾：** 已完成 \n\n   下一步”"), true)
+        assert sessions.entry_kind(entry) == "AwaySummaryEntry" && json.str(json.get(entry, "data"), "source") == "manual"
+        assert json.str(json.get(entry, "data"), "text") == "已完成\n下一步"
+        assert recap_entry(ctx_test_answer("Summary: "), true).is_null()
+        let before = sessions.messages(rows)
+        rows.push(move entry)
+        assert sessions.messages(rows) == before
+        rows.push(ctx_test_row("UserMessage", json.parse(r#"{"source":"bash_mode","parts":[]}"#)))
+        assert recap_request(rows).is_none()
+        rows.push(ctx_test_user("new work"))
+        assert recap_request(rows).is_some()
+        let auto = recap_entry(ctx_test_answer("Later"), false)
+        assert json.str(json.get(auto, "data"), "source") == "auto"
+    }
+}
+
+test "context precompaction stays usable across appends but not a changed model, edit, or compaction" {
+    let rows: Vec<std.json.Value> = [ctx_test_user("old"), ctx_test_user(std.text.repeat("tail", 5800))]
+    let model = ctx_test_model()
+    let threshold = measure_budget(model, 0).threshold
+    let count = threshold - 1
+    let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Precompact(count)) else { assert false; return }
+    let .Done(warm) = move ctx_test_step(plan, ctx_test_answer("short")) else { assert false; return }
+    assert warm.current(rows, model)
+    assert plan_summary(rows, ctx_test_source(model), .Auto(count)).is_none()
+    assert plan_summary(rows, ctx_test_source(model), .Overflow).is_some()
+    rows.push(ctx_test_assistant("later"))
+    count = threshold
+    assert warm.current(rows, model)
+    assert plan_summary(rows, ctx_test_source(model), .Auto(count)).is_some()
+    assert plan_summary(rows, ctx_test_source(model), .Precompact(count)).is_none()
+    let other = model.clone()
+    json.set(mut other, "model_id", json.s("changed"))
+    assert !warm.current(rows, other)
+    let edited = rows.clone()
+    edited[1] = ctx_test_user("edited")
+    assert !warm.current(edited, model)
+    assert !warm.current([rows[0].clone()], model)
+    json.set(mut model, "sub_agent_state", json.obj([]))
+    assert plan_summary(rows, ctx_test_source(model), .Auto(count)).is_none()
+    count = threshold - 1
+    assert plan_summary(rows, ctx_test_source(model), .Precompact(count)).is_none()
+    rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"other","first_kept_index":1}"#)))
+    assert !warm.current(rows, model)
+}
+
+test "context retry can shrink just the overflowing task prefix" {
+    let rows: Vec<std.json.Value> = [
+        ctx_test_user("done"), ctx_test_assistant("okay"), ctx_test_user(std.text.repeat("用户", 5000)),
+        ctx_test_assistant(std.text.repeat("tail", 2400)),
+    ]
+    let model = ctx_test_model()
+    let compact = json.parse(r#"{"model_id":"other","context_limit":5700,"max_tokens":2048}"#)
+    let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Manual, "focus", compact) else { assert false; return }
+    let .Next(task) = move ctx_test_step(plan, ctx_test_answer("history")) else { assert false; return }
+    assert task.request.label() == "task_prefix"
+    let before = ctx_prompt_length(task.request)
+    assert task.retry(rows, compact, "error", "context window exceeded")
+    assert task.request.label() == "task_prefix" && task.request.attempt == 1
+    assert ctx_prompt_length(task.request) < before
+    assert ctx_test_prompt(task).contains("用户") && task.parts is .Completing(_)
+    assert ctx_test_prompt(plan).contains("done") && !ctx_test_prompt(plan).contains("用户")
+    let .Done(done) = move ctx_test_step(task, ctx_test_answer("second")) else { assert false; return }
+    let summary = json.str(json.get(done.entry, "data"), "summary")
+    assert summary.contains("history") && summary.contains("second")
+    let tiny = json.parse(r#"{"model_id":"too small","context_limit":100}"#)
+    assert plan_summary(rows, ctx_test_source(model), .Manual, "", tiny).is_none()
+}
+
+test "context fork compatibility requires all cache-affecting settings and defaults to short retention" {
+    let parent = ctx_test_model()
+    let child = parent.clone()
+    json.set(mut child, "cache_retention", json.s("short"))
+    json.set(mut child, "max_tokens", json.u(4096))
+    assert shares_cache(parent, child)
+    for key in ["model_id", "provider_name", "protocol", "base_url", "provider_routing", "thinking",
+                "effort", "verbosity", "fast_mode", "supports_vision", "cache_retention"] {
+        let changed = child.clone()
+        json.set(mut changed, key, json.s("different"))
+        assert !shares_cache(parent, changed)
+    }
+}
+
+test "context retries keep the original cut and details when the compact client replaces the main model" {
+    let rows: Vec<std.json.Value> = [
+        ctx_test_user(std.text.repeat("中", 30000)), ctx_test_user(std.text.repeat("retained", 8000)),
+        ctx_test_user(std.text.repeat("tail", 5000)),
+    ]
+    let model = ctx_test_model()
+    json.set(mut model, "context_limit", json.u(200000))
+    json.set(mut model, "max_tokens", json.u(32000))
+    json.set(mut model, "file_tracker", json.parse(r#"{"important":{}}"#))
+    let other = json.parse(r#"{"model_id":"other","context_limit":5700,"max_tokens":2048}"#)
+    let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Overflow, "", other) else { assert false; return }
+    assert plan.cut.index == 1
+    let .Some(separate) = plan_summary(rows, ctx_test_source(other), .Overflow) else { assert false; return }
+    assert separate.cut.index == 2
+    rows.push(ctx_test_row("LLMRequestEntry", json.parse(r#"{"kind":"compaction","label":"summary","status":"error"}"#)))
+    let revised = plan.clone()
+    assert revised.retry(rows, other, "error", "prompt is too long")
+    assert ctx_prompt_length(revised.request) < ctx_prompt_length(plan.request)
+    assert revised.request.input.session_id == plan.request.input.session_id
+    assert revised.request.input.max_tokens == plan.request.input.max_tokens
+    assert revised.cut == plan.cut && revised.tokens_before == plan.tokens_before
+    assert revised.details == plan.details && revised.kept == plan.kept
+}

@@ -1,0 +1,122 @@
+namespace tasks
+
+priv fn tasks_tool_summary(arguments: str, args: std.json.Value) -> str {
+    let summary = arguments.clone()
+    if args.is_object() {
+        summary = json.str(args, "command")
+        if summary.is_empty() {
+            let pieces: Vec<str> = []
+            for key in json.keys(args) {
+                let value = json.get(args, key)
+                let text = value.as_str() ?? json.repr(value)
+                pieces.push("$key=$text")
+            }
+            summary = std.text.join(pieces, "; ")
+        }
+    }
+    tasks_prefix(std.text.join(summary.split_whitespace(), " "), 300, "...")
+}
+
+@derive(Copy, Eq)
+pub enum ActivityPhase { WaitingModel, Thinking, Generating, ExecutingTools, BetweenSteps, Finished }
+
+@derive(Eq)
+pub struct ToolActivity {
+    pub call_id: str
+    pub name: str
+    pub summary: str
+    pub started_at: f64
+    pub ended_at: Option<f64> = .None
+    pub status: Option<str> = .None
+    pub output_preview: str = ""
+}
+
+@derive(Eq)
+pub struct Activity {
+    pub phase: ActivityPhase = .WaitingModel
+    pub phase_started_at: f64
+    pub last_event_at: f64
+    pub active_tools: Vec<ToolActivity> = []
+    pub last_tool: Option<ToolActivity> = .None
+}
+
+priv fn tasks_transition(mut activity: Activity, phase: ActivityPhase, now: f64) {
+    if activity.phase == phase { return }
+    activity.phase = phase
+    activity.phase_started_at = now
+}
+
+pub enum ActivityEvent {
+    Phase(ActivityPhase)
+    Start { id: str, name: str, summary: str }
+    End { id: str, status: Option<str>, preview: str }
+    Progress
+}
+
+pub fn tool_start(call: flow.ToolCall) -> ActivityEvent {
+    .Start { id: call.id.clone(), name: call.name.clone(), summary: tasks_tool_summary(call.raw, call.parsed) }
+}
+
+priv fn tasks_start_from_event(data: std.json.Value) -> ActivityEvent {
+    let id = json.get(data, "tool_call_id").as_str() ?? json.str(data, "call_id")
+    let args = json.get(data, "arguments").as_str() ?? json.str(data, "arguments_json")
+    tool_start(flow.ToolCall.new(id, json.str(data, "tool_name"), args))
+}
+
+pub fn tool_end(data: std.json.Value) -> ActivityEvent {
+    let id = json.get(data, "tool_call_id").as_str() ?? json.str(data, "call_id")
+    let output = json.get(data, "result").as_str() ?? json.str(data, "output_text")
+    .End { id, status: json.get(data, "status").as_str(), preview: tasks_prefix(output, 600, "...") }
+}
+
+// Keep only phase and bounded tool facts, never private text deltas.
+priv fn tasks_activity_event(kind: str, data: std.json.Value = .Null) -> Option<ActivityEvent> {
+    match kind {
+        "StepStartEvent" | "ThinkingEndEvent" | "AssistantTextEndEvent" => .Some(.Phase(.WaitingModel)),
+        "ResponseCompleteEvent" => .Some(.Phase(.BetweenSteps)),
+        "ThinkingStartEvent" | "ThinkingDeltaEvent" => .Some(.Phase(.Thinking)),
+        "AssistantTextStartEvent" | "AssistantTextDeltaEvent" | "ToolCallStartEvent" => .Some(.Phase(.Generating)),
+        "ToolLongRunningEvent" | "ToolOutputDeltaEvent" => .Some(.Progress),
+        "TaskFinishEvent" => .Some(.Phase(.Finished)),
+        "ToolCallEvent" | "ToolResultEvent" => {
+            .Some(if kind == "ToolCallEvent" { tasks_start_from_event(data) } else { tool_end(data) })
+        }
+        _ => .None,
+    }
+}
+
+priv fn tasks_update_activity(mut task: Record, event: ActivityEvent, now: f64) {
+    if !task.active() { return }
+    let activity = task.activity.take() ?? Activity { phase_started_at: now, last_event_at: now }
+    activity.last_event_at = now
+    let phase: ActivityPhase = match event {
+        .Phase(next) => next,
+        .Start { id, name, summary } => {
+            activity.active_tools.push(ToolActivity {
+                call_id: id.clone(), name: name.clone(), summary: summary.clone(), started_at: now,
+            })
+            .ExecutingTools
+        }
+        .End { id, status, preview } => {
+            for i in 0..activity.active_tools.len() {
+                if activity.active_tools[i].call_id != id { continue }
+                let tool = activity.active_tools.remove(i) ?? break
+                tool.ended_at = .Some(now)
+                tool.status = status.clone()
+                tool.output_preview = preview.clone()
+                activity.last_tool = .Some(move tool)
+                break
+            }
+            .BetweenSteps
+        }
+        .Progress => activity.phase,
+    }
+    if phase == .Finished { activity.active_tools.clear() }
+    if !activity.active_tools.is_empty() { phase = .ExecutingTools }
+    tasks_transition(mut activity, phase, now)
+    task.activity = .Some(move activity)
+}
+
+pub fn apply_activity(mut task: Record, event: ActivityEvent) needs { std.sys.Clock } {
+    tasks_update_activity(mut task, event, kc.now())
+}

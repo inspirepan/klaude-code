@@ -1,0 +1,127 @@
+namespace prompts
+
+test "prompts memory obeys nearest git root, override priority, deduplication and reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let repo = tmp.join("repo")?
+        let work = "$repo/packages/app"
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all("$repo/.git")?
+        std.sys.Fs.make_dir_all("$work/.agents")?
+        std.sys.write_text("$home/.codex/AGENTS.md", "global\n")?
+        std.sys.write_text("$repo/AGENTS.md", "global\n")?
+        std.sys.write_text("$repo/packages/AGENT.md", "package rules\n")?
+        std.sys.write_text("$work/.agents/CLAUDE.md", "private project rules\n")?
+        std.sys.write_text("$work/AGENTS.md", "unused instructions\n")?
+        let path = "$work/AGENTS.override.md"
+        let rules = "# Rules\n"
+        for i in 0..40 { rules.push("- rule $i\n") }
+        std.sys.write_text(path, rules)?
+        let paths = memory_paths(home, work)
+        assert json.array(paths, "project").len() == 4
+        assert json.array(paths, "user").len() == 1
+        let tracker = json.obj([])
+        let first = memory(mut tracker, home, work, [])
+        let body = prompt_join_parts(first)
+        assert body.contains("package rules") && body.contains("private project rules")
+        assert body.count("global\n") == 1 && !body.contains("unused instructions")
+        assert body.contains("No auto memory file yet") && body.contains("rule 39")
+        assert memory(mut tracker, home, work, [first.clone()]).is_null()
+        std.sys.write_text(path, "$rules- new rule 40\n")?
+        let second = memory(mut tracker, home, work, [first.clone()])
+        assert prompt_join_parts(second).contains("(diff):")
+        assert prompt_join_parts(second).contains("+- new rule 40")
+        assert memory(mut tracker, home, work, [first.clone(), second.clone()]).is_null()
+        std.sys.write_text(path, "$rules- new rule 40\n- another change\n")?
+        let third = memory(mut tracker, home, work, [first, second])
+        assert prompt_join_parts(third).contains("+- another change")
+        std.sys.write_text("$work/.git", "gitdir: $repo/.git/worktrees/app\n")?
+        assert json.array(memory_paths(home, work), "project").len() == 2
+        std.sys.Fs.remove("$work/.git")?
+        std.sys.Fs.remove_tree("$repo/.git")?
+        assert json.array(memory_paths(home, work), "project").len() == 2
+    }
+}
+
+test "prompts nested memory follows only accessed project paths and keeps file limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        std.sys.Fs.make_dir_all("$work/src/pkg")?
+        std.sys.Fs.make_dir_all("$work/other")?
+        std.sys.Fs.make_dir_all("$work/src/.agents")?
+        std.sys.write_text("$work/AGENTS.md", "top-level")?
+        std.sys.write_text("$work/src/.agents/AGENTS.md", "scope")?
+        std.sys.write_text("$work/src/AGENTS.md", "module")?
+        std.sys.write_text("$work/other/AGENTS.md", "module")?
+        std.sys.write_text(tmp.join("AGENTS.md")?, "outside")?
+        let raw = ""
+        for i in 1..=250 { raw.push("rule $i\n") }
+        std.sys.write_text("$work/src/pkg/AGENTS.md", raw)?
+        let tracker = json.obj([])
+        let item = nearby_memory(mut tracker, ["src/pkg/example.py", "src", "other", "../test.py"], work)
+        let text = prompt_join_parts(item)
+        assert text.contains("module") && text.contains("rule 200")
+        assert !text.contains("rule 201") && text.contains("250 lines total")
+        assert !text.contains("top-level") && !text.contains("scope") && !text.contains("outside")
+        assert text.count("module") == 1
+        assert nearby_memory(mut tracker, ["src/pkg", "other"], work).is_null()
+        reset_attachments(mut tracker)
+        assert !nearby_memory(mut tracker, ["src/pkg"], work).is_null()
+    }
+}
+
+test "prompts preserve UTF-8 boundaries, line endings, summary and aggregate budgets" {
+    assert truncate_memory("a\nb\n", "/file") == "a\nb\n"
+    let text = ""
+    for _i in 0..12000 { text.push("测") }
+    let rendered = truncate_memory(text, "/file")
+    assert rendered.contains("测\n\n> This memory file was truncated at 32768 bytes")
+    assert rendered.ends_with("complete file at: /file")
+    let summary = prompt_trim_summary(text)
+    assert summary.ends_with("\n... (truncated)") && summary.char_count() < 3600
+    let loaded = json.obj([("type", json.s("memory_loaded")), ("files", json.arr([]))])
+    let history = prompt_developer("$text$text", "prepend", [loaded])
+    assert prompt_memory_budget([history]) == 0
+}
+
+test "prompts prefer valid memory summaries, isolate colliding projects and skip expired generated indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let a = tmp.join("a-b")?
+        let b = tmp.join("a/b")?
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let index = auto_memory_path(home, a)
+        assert index == auto_memory_path(home, b)
+        let dir = std.path.parent(index)?
+        std.sys.Fs.make_dir_all(dir)?
+        let state = json.obj([("work_dir", json.s(a)), ("last_phase2_fingerprint", json.s("")),
+            ("last_phase2_index_sha", json.s(kc.sha256("generated index")))])
+        std.sys.write_text("$dir/consolidation_state.json", state.encode())?
+        std.sys.write_text(index, "generated index")?
+        assert prompt_expired_index(dir, index)
+        assert auto_memory_path(home, b).contains("/ws_")
+        std.sys.write_text("$dir/memory_summary.md", "v1\nprivate fact")?
+        let claude = prompt_claude_memory(home, a)
+        std.sys.Fs.make_dir_all(std.path.parent(claude)?)?
+        std.sys.write_text(claude, "Claude Code memory")?
+        let tracker = json.obj([])
+        let first = memory(mut tracker, home, a, [])
+        let body = prompt_join_parts(first)
+        assert body.contains("private fact") && body.contains("Claude Code memory")
+        assert body.contains("cite used memories") && !body.contains("generated index")
+        let other = json.obj([])
+        let isolated = memory(mut other, home, b, [])
+        assert !prompt_join_parts(isolated).contains("private fact")
+        std.sys.write_text("$dir/memory_summary.md", "old summary")?
+        assert prompt_auto_sources(home, a, index).len() == 1
+        std.sys.write_text(index, "updated by user")?
+        assert prompt_auto_sources(home, a, index).len() == 2
+    }
+}

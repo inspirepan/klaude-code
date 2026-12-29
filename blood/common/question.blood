@@ -1,0 +1,31 @@
+namespace flow
+
+pub struct Choice {
+    pub id: str
+    pub label: str
+    pub description: str
+    pub markdown: Option<str> = .None
+}
+
+pub struct Question {
+    pub id: str
+    pub header: str
+    pub text: str
+    pub options: Vec<Choice>
+    pub multi: bool = false
+    pub placeholder: Option<str> = .None
+}
+
+pub struct FieldAnswer {
+    pub id: str
+    pub selected: Vec<str> = []
+    pub other: str = ""
+    pub markdown: str = ""
+}
+
+pub enum FormAnswer {
+    Decline
+    Option(u64)
+    Text(str)
+    Fields(Vec<FieldAnswer>)
+}

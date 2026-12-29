@@ -1,0 +1,158 @@
+namespace headless
+
+priv struct HeadTaskRequest {
+    owner: HeadTarget,
+    action: str,
+    task_id: str = "",
+    offset: i64 = 0,
+    limit: i64 = 16384,
+    timeout: Option<f64> = .None,
+}
+
+priv fn head_task_options(cmd: HeadTasks) -> HeadTaskRequest fails { HeadFailure } {
+    let req: HeadTaskRequest = match cmd {
+        .List(owner) => .{ owner: owner.clone(), action: "list" },
+        .Stop(task) => .{ owner: task.owner.clone(), action: "stop", task_id: task.task_id.clone() },
+        .Output(page) => .{
+            owner: page.task.owner.clone(), action: "output", task_id: page.task.task_id.clone(),
+            offset: page.offset, limit: page.limit,
+        },
+        .Wait { page, timeout } => .{
+            owner: page.task.owner.clone(), action: "wait", task_id: page.task.task_id.clone(),
+            offset: page.offset, limit: page.limit, timeout,
+        },
+    }
+    if req.offset < 0 {
+        fail head_invalid("Invalid value for '--offset': ${req.offset} is not in the range x>=0.")
+    }
+    if req.limit < 1 || req.limit > 1048576 {
+        fail head_invalid("Invalid value for '--limit': ${req.limit} is not in the range 1<=x<=1048576.")
+    }
+    if req.timeout is .Some(seconds) && seconds < 0.0 {
+        fail head_invalid("Invalid value for '--timeout': $seconds is not in the range x>=0.")
+    }
+    req
+}
+
+priv fn head_task_params(req: HeadTaskRequest, elapsed: f64) -> std.json.Value {
+    let wait_ms = 10000u64
+    if req.action == "wait" {
+        let remaining = if req.timeout is .Some(seconds) { seconds - elapsed } else { 300.0 }
+        wait_ms = std.num.min(300000u64, (remaining * 1000.0).to_u64())
+    }
+    let id: std.json.Value = if req.task_id.trim() == "" { .Null } else { json.s(req.task_id) }
+    let request = json.obj([
+        ("action", json.s(req.action)), ("task_id", id), ("message", .Null), ("view", json.s("result")),
+        ("status", .Null), ("offset", json.i(req.offset)), ("limit", json.i(req.limit)), ("wait_ms", json.u(wait_ms)),
+    ])
+    json.obj([("target", json.s(req.owner.target)), ("request", request)])
+}
+
+priv fn head_task_active(task: std.json.Value) -> bool {
+    match json.str(task, "status") {
+        "queued" | "running" | "stopping" => true,
+        _ => false,
+    }
+}
+
+// Fill fields omitted by older task owners before producing the public TaskResponse.
+priv fn head_task_defaults(mut item: std.json.Value, field: str) {
+    match field {
+        "result" => if !json.has(item, "error") { json.set(mut item, "error", json.b(false)) },
+        "shell" => if !json.has(item, "output_expired") { json.set(mut item, "output_expired", json.b(false)) },
+        "activity" => if !json.has(item, "active_tools") { json.set(mut item, "active_tools", json.arr([])) },
+        "active_tools" | "last_tool" => if !json.has(item, "output_preview") { json.set(mut item, "output_preview", json.s("")) },
+        "metadata" => {
+            if !json.has(item, "model_name") { json.set(mut item, "model_name", json.s("")) }
+            let steps = json.i64(item, "turn_count")
+            if !json.has(item, "step_count") { json.set(mut item, "step_count", json.i(steps)) }
+            json.remove(mut item, "turn_count")
+        },
+        "file_changes" => {
+            for key in ["added", "removed"] {
+                if !json.has(item, key) { json.set(mut item, key, json.i(0)) }
+            }
+            for key in ["created", "edited", "deleted"] {
+                if !json.has(item, key) { json.set(mut item, key, json.b(false)) }
+            }
+        },
+        _ => (),
+    }
+}
+
+// ps omits top-level nulls. TaskResponse excludes null fields in nested models too.
+priv fn head_nonnull(value: std.json.Value, field: str = "") -> std.json.Value {
+    if value is .Object { keys, values } {
+        let builder = std.json.object()
+        for i in 0..keys.len() {
+            if values.get(i).is_null() { continue }
+            if field != "" { builder.push(keys.get(i), head_nonnull(values.get(i), keys.get(i))) }
+            else { builder.push(keys.get(i), values.get(i)) }
+        }
+        let result = builder.finish()
+        if field != "" { head_task_defaults(mut result, field) }
+        return result
+    }
+    if field != "" && value.is_array() {
+        let items: Vec<std.json.Value> = []
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) { items.push(head_nonnull(item, field)) }
+        }
+        return .List(items.items)
+    }
+    value.clone()
+}
+
+priv fn head_task_json(body: std.json.Value, tasks: Vec<std.json.Value>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for task in tasks {
+        let item = head_nonnull(task, "task")
+        let notified = if json.has(task, "notification_delivered") {
+            json.bool(task, "notification_delivered")
+        } else { json.bool(task, "delivered") }
+        if !json.has(item, "description") { json.set(mut item, "description", json.s("")) }
+        json.set(mut item, "notification_delivered", json.b(notified))
+        json.set(mut item, "result_read", json.b(json.bool(task, "result_read")))
+        if !json.has(item, "result_read_ranges") { json.set(mut item, "result_read_ranges", json.arr([])) }
+        json.set(mut item, "expected_stop", json.b(json.bool(task, "expected_stop")))
+        json.set(mut item, "output_unavailable", json.b(json.bool(task, "output_unavailable")))
+        json.set(mut item, "delivered", json.b(notified || json.bool(task, "result_read")))
+        items.push(item)
+    }
+    let result = json.obj([
+        ("tasks", .List(items.items)), ("output", json.s(json.str(body, "output"))), ("summary", json.get(body, "summary")),
+        ("next_offset", json.u(json.u64(body, "next_offset"))), ("truncated", json.b(json.bool(body, "truncated"))),
+        ("interrupted_wait", json.b(json.bool(body, "interrupted_wait"))), ("delivery_id", json.get(body, "delivery_id")),
+        ("output_unavailable", json.b(json.bool(body, "output_unavailable"))),
+    ])
+    head_nonnull(result)
+}
+
+priv fn head_tasks(home: str, cmd: HeadTasks) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let req = head_task_options(cmd)?
+    let start = std.time.Timer.start()
+    loop {
+        // Each wait call blocks at the owner for at most five minutes.
+        let body = head_call(home, "tasks", head_task_params(req, head_elapsed(start)))?
+        let tasks = json.array(body, "tasks")
+        let waiting = req.action == "wait" && tasks.any { task => head_task_active(task) }
+        if waiting && !head_expired(start, req.timeout) { continue }
+        if req.owner.json {
+            head_json(head_task_json(body, tasks))
+        } else if req.action == "output" || req.action == "wait" {
+            let output = json.str(body, "output")
+            kc.out(output)
+            if !output.ends_with("\n") { kc.out("\n") }
+            if json.bool(body, "truncated") { kc.err("more output: --offset ${json.u64(body, "next_offset")}\n") }
+            if json.bool(body, "output_unavailable") { kc.err("output unavailable\n") }
+            if waiting { kc.err("timeout: task ${req.task_id} is still running; wait did not stop it\n") }
+        } else {
+            for task in tasks {
+                let reference = json.get(task, "ref")
+                let id = json.str(reference, "task_id")
+                kc.out("$id ${json.str(reference, "kind")} ${json.str(task, "status")} ${json.str(task, "description")}\n")
+            }
+        }
+        break if waiting { 124 } else { 0 }
+    }
+}

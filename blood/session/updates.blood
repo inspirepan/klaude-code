@@ -1,0 +1,97 @@
+namespace sessions
+
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } {
+    !dir.is_empty() && ((std.sys.Fs.exists("$dir/meta.json") ?? false) || (std.sys.Fs.exists("$dir/events.jsonl") ?? false))
+}
+
+priv fn session_ensure(dir: str, meta: std.json.Value) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = session_meta_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if std.sys.Fs.exists("$dir/meta.json")? { return false }
+    session_write_meta(dir, meta)?
+    true
+}
+
+priv fn session_check_update(meta: std.json.Value, expected_id: str) -> bool {
+    if !meta.is_object() { return false }
+    if expected_id.is_empty() { return true }
+    let queued = json.get(meta, "headless_queued_turn")
+    if queued.is_object() { json.str(queued, "id") == expected_id }
+    else { json.str(meta, "headless_queued_turn_id") == expected_id }
+}
+
+priv fn session_update(dir: str, updates: std.json.Value, expected_id: str = "") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !updates.is_object() { fail std.sys.io(.Invalid, dir) }
+    if dir.is_empty() || !std.sys.Fs.exists("$dir/meta.json")? { return false }
+    let lock = session_meta_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let meta = read_meta(dir)
+    if !session_check_update(meta, expected_id) { return false }
+    for key in json.keys(updates) {
+        let value = json.get(updates, key)
+        if value.is_null() { json.remove(mut meta, key) } else { json.set(mut meta, key, value) }
+    }
+    session_write_meta(dir, meta)?
+    true
+}
+
+// Clearing a queue must not change the status of a newer active turn.
+priv fn session_set_queued_turn(dir: str, turn: std.json.Value, expected_id: str = "") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || !std.sys.Fs.exists("$dir/meta.json")? { return false }
+    let lock = session_meta_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let meta = read_meta(dir)
+    if !session_check_update(meta, expected_id) { return false }
+    if turn.is_null() {
+        json.remove(mut meta, "headless_queued_turn")
+    } else {
+        let id = json.str(turn, "id")
+        if id.is_empty() || !json.get(json.get(turn, "input"), "text").is_str() { fail std.sys.io(.Invalid, dir) }
+        let runtime = runtime(meta)
+        json.set(mut runtime, "active_turn", json.obj([("id", json.s(id)), ("started", json.b(false))]))
+        json.set(mut meta, "runtime", runtime)
+        json.set(mut meta, "headless_queued_turn", turn)
+    }
+    for key in ["headless_queued_prompt", "headless_queued_turn_id", "headless_queued_at"] {
+        json.remove(mut meta, key)
+    }
+    session_write_meta(dir, meta)?
+    true
+}
+
+pub fn has_user_messages(dir: str) -> bool needs { std.sys.Fs } {
+    let meta = read_meta(dir)
+    if json.bool(meta, "user_messages_filtered") && json.get(meta, "user_messages").is_array() {
+        for text in json.array(meta, "user_messages") {
+            if !strings.trim(text.as_str() ?? "").is_empty() { return true }
+        }
+        return false
+    }
+    let events = events(dir)
+    let scan = scan(events)
+    !session_stats(events, scan.active).users.is_empty()
+}
+
+pub fn unused(dir: str) -> bool needs { std.sys.Fs } {
+    let meta = read_meta(dir)
+    if json.get(meta, "messages_count").as_i64() != .Some(0) || json.bool(meta, "archived") { return false }
+    for key in ["follow_up_queue", "pending_follow_ups", "headless_queued_turn", "headless_queued_prompt",
+                "user_messages", "background_task_ids", "title", "name", "todos", "file_tracker",
+                "file_change_summary", "spawn_kind", "parent_session_id", "sub_agent_state"] {
+        if meta.get_view(key) is .Some(value) {
+            if !value.is_null() && (value.len() > 0 || value.as_bool() == .Some(true)) { return false }
+        }
+    }
+    let .Ok(listing) = try std.sys.Fs.list_lossless(dir) else { return false }
+    if !listing.invalid.is_empty() { return false }
+    for entry in listing.entries {
+        if !(entry.kind is .File) { return false }
+        if entry.name == "meta.json" { continue }
+        if entry.name != "events.jsonl" { return false }
+        let .Ok(stat) = try std.sys.Fs.stat("$dir/events.jsonl") else { return false }
+        if stat.len != 0 { return false }
+    }
+    true
+}

@@ -1,0 +1,161 @@
+namespace ctx
+
+priv fn ctx_memory_weights(text: str, names: Vec<str>) -> Vec<u64> {
+    let offsets: Vec<(u64, u64)> = []
+    let weights: Vec<u64> = []
+    for i in 0..names.len() {
+        let start = std.text.find(text, "Contents of ${names[i]} (") ?? text.len()
+        offsets.push((start, i))
+        weights.push(1)
+    }
+    offsets.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..offsets.len() {
+        let start = offsets[i].0
+        let end = if i + 1 < offsets.len() { offsets[i + 1].0 } else { text.len() }
+        if start < end { weights[offsets[i].1] = text_tokens(text[start..end]) }
+    }
+    weights
+}
+
+priv fn ctx_skill_weights(text: str, names: Vec<str>) -> Vec<u64> {
+    let by_name = Map<str, u64>.new()
+    let weights: Vec<u64> = []
+    for line in std.text.lines(text) {
+        let .Ok(pos) = try std.text.find(line, "name=\"") else { continue }
+        let start = pos + 6
+        let .Ok(end) = try std.text.find_from(line, "\"", start) else { continue }
+        if end > start { by_name.insert(line[start..end].clone(), text_tokens(line)) }
+    }
+    for name in names { weights.push(by_name.get(name) ?? 1) }
+    weights
+}
+
+// Give leftover tokens to the largest fractional shares in source order.
+priv fn ctx_distribute(tokens: u64, weights: Vec<u64>) -> Vec<u64> {
+    let total: u64 = 0
+    for w in weights { total += w }
+    if total == 0 { return weights.clone() }
+    let result: Vec<u64> = []
+    let order: Vec<(u64, u64)> = []
+    let left = tokens
+    for i in 0..weights.len() {
+        let numerator = tokens * weights[i]
+        let share = numerator / total
+        result.push(share)
+        left -= share
+        order.push((numerator % total, i))
+    }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..std.num.min(left, order.len()) { result[order[i].1] += 1 }
+    result
+}
+
+priv fn ctx_developer_names(data: std.json.Value) -> (flow.ContextCategory, Vec<str>) {
+    let category = flow.ContextCategory.Messages
+    let names: Vec<str> = []
+    for item in json.array(json.get(data, "ui_extra"), "items") {
+        let kind = json.str(item, "type")
+        if category == .Messages {
+            category = match kind {
+                "memory_loaded" => .Memory,
+                "skill_listing" | "skill_activated" | "skill_discovered" => .Skills,
+                _ => continue,
+            }
+        }
+        if category == .Memory && kind == "memory_loaded" {
+            for file in json.array(item, "files") { names.push(json.str(file, "path")) }
+        } else if category == .Skills {
+            if kind == "skill_listing" {
+                for name in json.array(item, "names") { names.push(name.as_str() ?? "") }
+            } else if kind == "skill_activated" || kind == "skill_discovered" {
+                names.push(json.str(item, "name"))
+            }
+        }
+    }
+    (category, names)
+}
+
+priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.json.Value>, pending: bool) {
+    for msg in messages {
+        let tokens = ctx_message_tokens(msg, true)
+        if json.str(msg, "role") == "developer" {
+            let (category, names) = ctx_developer_names(msg)
+            if category != .Messages {
+                let index: u64 = if category == .Memory { 2 } else { 3 }
+                buckets[index].tokens += tokens
+                if names.is_empty() { continue }
+                let text = kc.session_text(msg)
+                let weights = if category == .Memory { ctx_memory_weights(text, names) } else { ctx_skill_weights(text, names) }
+                let shares = ctx_distribute(tokens, weights)
+                for i in 0..names.len() { buckets[index].entries.push((names[i].clone(), shares[i])) }
+                continue
+            }
+        }
+        if !pending { buckets[4].tokens += tokens }
+    }
+}
+
+priv fn ctx_scale(events: Vec<std.json.Value>, fixed: u64) -> Option<f64> {
+    let scan = sessions.scan(events)
+    let i = scan.active.len()
+    while i > 0 {
+        i -= 1
+        let row = events[scan.active[i]]
+        if sessions.entry_kind(row) == "CompactionEntry" { break }
+        let usage = ctx_successful_usage(row)
+        if !usage.is_object() { continue }
+        let actual = ctx_default(json.u64(usage, "context_size"), json.u64(usage, "input_tokens") + json.u64(usage, "output_tokens"))
+        if actual == 0 { continue }
+        let estimate = fixed + estimate(sessions.messages_until(events, (i + 1).to_i64()))
+        if estimate > 0 { return .Some(actual.to_f64() / estimate.to_f64()) }
+        break
+    }
+    .None
+}
+
+priv fn ctx_scaled(tokens: u64, scale: f64) -> u64 {
+    (tokens.to_f64() * scale).round_ties_even().to_u64()
+}
+
+/// Pending input contains only the unsent memory and skill developer messages.
+pub fn analyze(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
+               pending: Vec<std.json.Value> = []) -> flow.ContextUsage {
+    let system = text_tokens(prompt.system)
+    let buckets: Vec<flow.Allocation> = [
+        .{ kind: .System, tokens: system }, .{ kind: .Tools }, .{ kind: .Memory },
+        .{ kind: .Skills }, .{ kind: .Messages },
+    ]
+    let tools = prompt.tools.clone()
+    tools.sort_by { a, b => json.str(a, "name").cmp(json.str(b, "name")) }
+    for tool in tools {
+        let count = ctx_tool_tokens(tool)
+        buckets[1].tokens += count
+        buckets[1].entries.push((json.str(tool, "name"), count))
+    }
+    ctx_split_messages(mut buckets, sessions.messages(events), false)
+    ctx_split_messages(mut buckets, pending, true)
+    let calibration = ctx_scale(events, system + buckets[1].tokens)
+    let scale = calibration ?? 1.0
+    let used: u64 = 0
+    let categories: Vec<flow.Allocation> = []
+    for bucket in move buckets {
+        bucket.tokens = ctx_scaled(bucket.tokens, scale)
+        used += bucket.tokens
+        bucket.entries.sort_by { a, b => b.1.cmp(a.1) }
+        for i in 0..bucket.entries.len() { bucket.entries[i].1 = ctx_scaled(bucket.entries[i].1, scale) }
+        categories.push(move bucket)
+    }
+    let limit = json.u64(model, "context_limit")
+    if limit > 0 {
+        let out = ctx_default(json.u64(model, "max_tokens"), CTX_DEFAULT_OUTPUT)
+        let remaining = limit.saturating_sub(used)
+        let reserve = std.num.min(remaining, out.saturating_add(ctx_reserve(limit, out)))
+        categories.push(.{ kind: .Reserve, tokens: reserve })
+        categories.push(.{ kind: .Free, tokens: remaining - reserve })
+    }
+    let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
+    flow.ContextUsage {
+        model_label: json.str(model, "model_label"), model_id: ctx_or(json.str(model, "model_id"), name),
+        model_name: name, limit, used, calibrated: calibration.is_some(), categories,
+    }
+}

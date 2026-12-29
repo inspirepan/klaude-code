@@ -1,0 +1,172 @@
+namespace sessions
+
+priv fn session_strings(items: Vec<std.json.Value>) -> std.json.Value {
+    let strings: Vec<std.json.Value> = []
+    for item in items { if item.is_str() { strings.push(item.clone()) } }
+    json.arr(strings)
+}
+
+priv fn session_todos(meta: std.json.Value, strict: bool = false) -> std.json.Value {
+    let todos: Vec<std.json.Value> = []
+    for item in json.array(meta, "todos") {
+        if strict {
+            match json.str(item, "status") {
+                "pending" | "in_progress" | "completed" => (),
+                _ => continue,
+            }
+        }
+        if json.get(item, "content").is_str() && json.get(item, "status").is_str() {
+            todos.push(json.obj([("content", json.get(item, "content")), ("status", json.get(item, "status"))]))
+        }
+    }
+    json.arr(todos)
+}
+
+priv fn session_file_summary(meta: std.json.Value) -> std.json.Value {
+    let src = json.get(meta, "file_change_summary")
+    let diffs = json.get(src, "file_diffs")
+    let file_diffs = std.json.object()
+    for path in json.keys(diffs) {
+        let stats = json.get(diffs, path)
+        if !stats.is_object() { continue }
+        file_diffs.push(path, json.obj([
+            ("added", json.i(session_integer(json.get(stats, "added"), 0))),
+            ("removed", json.i(session_integer(json.get(stats, "removed"), 0))),
+        ]))
+    }
+    json.obj([
+        ("created_files", session_strings(json.array(src, "created_files"))),
+        ("edited_files", session_strings(json.array(src, "edited_files"))),
+        ("deleted_files", session_strings(json.array(src, "deleted_files"))),
+        ("diff_lines_added", json.i(session_integer(json.get(src, "diff_lines_added"), 0))),
+        ("diff_lines_removed", json.i(session_integer(json.get(src, "diff_lines_removed"), 0))),
+        ("file_diffs", file_diffs.finish()),
+    ])
+}
+
+pub fn summary(meta: std.json.Value, fallback_id: str, now: f64) -> std.json.Value {
+    if !meta.is_object() || !json.get(meta, "deleted_at").is_null() { return .Null }
+    if !json.get(meta, "sub_agent_state").is_null() && json.str(meta, "parent_session_id").is_empty() { return .Null }
+    let id = json.get(meta, "id").as_str() ?? fallback_id.clone()
+    let created = session_timestamp(json.get(meta, "created_at"), now)
+    let updated = session_timestamp(json.get(meta, "updated_at"), created)
+    let row = meta.clone()
+    json.set(mut row, "id", json.s(id))
+    json.set(mut row, "created_at", json.f(created))
+    json.set(mut row, "updated_at", json.f(updated))
+    json.set(mut row, "work_dir", json.s(json.str(meta, "work_dir")))
+    json.set(mut row, "archived", json.b(json.bool(meta, "archived")))
+    json.set(mut row, "unattended", json.b(unattended(meta)))
+    json.set(mut row, "messages_count", json.i(session_integer(json.get(meta, "messages_count"), -1)))
+    json.set(mut row, "user_messages", session_strings(json.array(meta, "user_messages")))
+    json.set(mut row, "todos", session_todos(meta))
+    json.set(mut row, "file_change_summary", session_file_summary(meta))
+    json.set(mut row, "runtime", runtime(meta))
+    for key in ["title", "model_name", "model_config_name", "name", "group", "agent_type", "spawn_kind", "parent_session_id"] {
+        if !json.get(row, key).is_str() { json.remove(mut row, key) }
+    }
+    row
+}
+
+// Never decode the history log to list sessions.
+pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let root = "$home/.klaude/projects"
+    let now = kc.now()
+    let rows: Vec<std.json.Value> = []
+    let by_id = Map<str, u64>.new()
+    for project in std.sys.Fs.list(root) ?? [] {
+        let base = std.path.join(std.path.join(root, project.name), "sessions")
+        for dir in std.sys.Fs.list(base) ?? [] {
+            let meta = read_meta(std.path.join(base, dir.name))
+            let row = summary(meta, dir.name, now)
+            if row.is_null() { continue }
+            let id = json.str(row, "id")
+            if (try by_id.get(id)) is .Ok(index) {
+                rows[index] = move row
+            } else {
+                by_id.insert(move id, rows.len())
+                rows.push(move row)
+            }
+        }
+    }
+    rows
+}
+
+priv fn session_target_error(kind: str, message: str, candidates: Vec<std.json.Value>) -> std.json.Value {
+    json.obj([("error", json.s(message)), ("kind", json.s(kind)), ("candidates", json.arr(candidates))])
+}
+
+pub fn resolve(rows: Vec<std.json.Value>, target: str) -> std.json.Value {
+    let needle = strings.trim(target)
+    if needle.is_empty() { return session_target_error("empty", "empty target", []) }
+    let lower = std.text.lower(needle)
+    let matches: Vec<std.json.Value> = []
+    let first: u64 = 0
+    let best: u64 = 0
+    for i in 0..rows.len() {
+        let id = json.str(rows[i], "id")
+        let priority: u64 = if id == needle { 3 } else if json.str(rows[i], "name") == needle { 2 }
+            else if std.text.lower(id).starts_with(lower) { 1 } else { 0 }
+        if priority == 0 || priority < best { continue }
+        if priority > best {
+            best = priority
+            first = i
+            matches.clear()
+        }
+        matches.push(json.s(id))
+    }
+    if matches.len() == 1 { return rows[first].clone() }
+    if matches.is_empty() { return session_target_error("not_found", "no session matches target '$target'", []) }
+    session_target_error("ambiguous", "ambiguous target '$target'", matches)
+}
+
+pub fn is_root(row: std.json.Value) -> bool {
+    json.str(row, "parent_session_id") == "" && json.get(row, "sub_agent_state").is_null()
+}
+
+pub fn browse(home: str, cwd: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = list(home)
+    rows.retain { row =>
+        let path = json.str(row, "work_dir")
+        std.path.is_abs(path) && !json.bool(row, "archived") && is_root(row)
+            && (cwd == "" || std.path.normalize(path) == cwd)
+    }
+    rows.sort_by { a, b =>
+        let left = json.f64(a, "updated_at")
+        let right = json.f64(b, "updated_at")
+        if left > right { .Less } else if left < right { .Greater } else { json.str(a, "id").cmp(json.str(b, "id")) }
+    }
+    rows
+}
+
+pub fn recent(rows: Vec<std.json.Value>, work_dir: str) -> std.json.Value {
+    let latest = -1.0
+    let selected: std.json.Value = .Null
+    for row in rows {
+        if !is_root(row) || json.str(row, "work_dir") != work_dir || json.bool(row, "archived") { continue }
+        let updated = json.f64(row, "updated_at")
+        if updated > latest {
+            latest = updated
+            selected = row.clone()
+        }
+    }
+    selected
+}
+
+pub fn short_id(rows: Vec<std.json.Value>, work_dir: str, id: str, min_length: u64 = 4) -> str {
+    let count = std.text.char_count(id)
+    if min_length >= count { return id.clone() }
+    for n in min_length..count {
+        let prefix = id[0..strings.offset(id, n)].clone()
+        let lower = std.text.lower(prefix)
+        let collision = for row in rows {
+            if !is_root(row) || json.str(row, "work_dir") != work_dir { continue }
+            let other = strings.trim(json.str(row, "id"))
+            if other != id && std.text.lower(other).starts_with(lower) {
+                break true
+            }
+        } else { false }
+        if !collision { return prefix }
+    }
+    id.clone()
+}

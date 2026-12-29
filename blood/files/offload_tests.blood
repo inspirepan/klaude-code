@@ -1,0 +1,59 @@
+namespace files
+
+test "file offload writes unique session logs, honors Read, and reuses existing tool logs" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-logs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        let middle = "🌸".repeat(45000)
+        let body = "HEAD$middle\nTAIL"
+        let log = Log { cwd: root, session_id: "session" }
+        assert offload(body, "Read", log) is .None
+        assert offload("unchanged", "Write", log) is .None
+        let .Some(a) = offload(body, "Tool/A", log) else { assert false; return }
+        let .Some(b) = offload(body, "Tool/A", log) else { assert false; return }
+        let path = a.path.clone()
+        assert path.contains("/sessions/session/tool_outputs/klaude-tool_a-")
+        assert path != b.path
+        assert std.sys.Fs.read_text(path)? == body
+        assert body.char_count() == 45009 && a.hidden == 25009
+        let out = a.text.clone()
+        assert out.contains("Full output saved to: $path </system-reminder>\n\nHEAD")
+        assert out.contains("<...25009 chars omitted...>") && out.ends_with("TAIL")
+        log.existing = path.clone()
+        let .Some(reused) = offload(body, "Bash", log) else { assert false; return }
+        assert reused.path == path
+    }
+}
+
+test "file offload line caps, fallback and unsuccessful saves never advertise a missing log" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        std.sys.Fs.write_atomic("$root/.klaude", "blocked")?
+        let opts = outputs.Limits { max_lines: 3, head_lines: 1, tail_lines: 1 }
+        let log = Log { cwd: root.clone(), session_id: "session", fallback: "$root/fallback" }
+        let body = "head\r\nbody\nbody\rtail\n"
+        let .Some(saved) = offload(body, "Test", log, opts) else { assert false; return }
+        let path = saved.path.clone()
+        assert path.starts_with("$root/fallback/klaude-test-")
+        assert std.sys.Fs.read_text(path)? == body
+        assert saved.text.ends_with("head\n\n<...2 lines omitted...>\n\ntail")
+        log.fallback = "$root/.klaude"
+        log.session_id = "../bad"
+        let .Some(failed) = offload(body, "Test", log, opts) else { assert false; return }
+        assert failed.path == ""
+        assert !failed.text.contains("Full output saved")
+        assert failed.text.contains("4 lines.</system-reminder>")
+        let dir = "$root/fallback"
+        std.sys.Fs.write_atomic("$dir/other.log", "")?
+        std.sys.Fs.write_atomic("$dir/klaude-webfetch-x.pdf", "")?
+        let ts = std.sys.Fs.stat(path)?.modified.ns.to_f64() / 1_000_000_000.0
+        assert outputs.prune(dir, ts + 100.0) == 0
+        assert outputs.prune(dir, ts + 700000.0) == 2
+        assert file_exists("$dir/other.log")
+    }
+}

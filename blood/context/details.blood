@@ -1,0 +1,150 @@
+namespace ctx
+
+priv fn ctx_json_strings(values: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for value in values { items.push(json.s(value)) }
+    json.arr(items)
+}
+
+priv fn ctx_strings(values: std.json.Value) -> Vec<str> {
+    let items: Vec<str> = []
+    for v in json.items(values) { if v.as_str() is .Some(s) { items.push(move s) } }
+    items
+}
+
+priv fn ctx_tool_modifies(args: std.json.Value) -> bool {
+    (json.has(args, "old") && json.has(args, "new")) || json.has(args, "content")
+    || json.str(args, "patch").contains("*** Begin Patch") || json.get(args, "edits").is_array()
+}
+
+priv fn ctx_diff_paths(mut paths: Set<str>, extra: std.json.Value) {
+    match json.str(extra, "type") {
+        "diff" => {
+            for file in json.array(extra, "files") {
+                if json.get(file, "file_path").as_str() is .Some(path) { paths.insert(move path) }
+            }
+        },
+        "markdown_doc" => {
+            if json.get(extra, "file_path").as_str() is .Some(path) { paths.insert(move path) }
+            ()
+        },
+        "multi" => {
+            for item in json.array(extra, "items") { ctx_diff_paths(mut paths, item) }
+        },
+        _ => (),
+    }
+}
+
+priv fn ctx_file_details(messages: Vec<std.json.Value>, tracker: std.json.Value, previous: std.json.Value)
+    -> std.json.Value {
+    let reads = Set<str>.new()
+    let writes = Set<str>.new()
+    for path in json.keys(tracker) { reads.insert(path.clone()) }
+    for path in ctx_strings(json.get(previous, "read_files")) { reads.insert(path.clone()) }
+    for path in ctx_strings(json.get(previous, "modified_files")) { writes.insert(path.clone()) }
+    for msg in messages {
+        if json.str(msg, "role") == "assistant" {
+            for call in json.array(msg, "parts") {
+                if json.str(call, "type") != "tool_call" { continue }
+                let args = json.parse(json.str(call, "arguments_json"))
+                let path = ctx_or(json.str(args, "file_path"), json.str(args, "path"))
+                if path.is_empty() { continue }
+                if ctx_tool_modifies(args) { writes.insert(move path) } else { reads.insert(move path) }
+            }
+        } else if json.str(msg, "role") == "tool" {
+            ctx_diff_paths(mut writes, json.get(msg, "ui_extra"))
+        }
+    }
+    let modified = writes.items()
+    let read = Set.difference(move reads, writes).items()
+    modified.sort()
+    read.sort()
+    json.obj([("read_files", ctx_json_strings(read)), ("modified_files", ctx_json_strings(modified))])
+}
+
+priv fn ctx_file_sections(details: std.json.Value) -> str {
+    let out = ""
+    for name in ["read_files", "modified_files"] {
+        let files = ctx_strings(json.get(details, name))
+        if files.is_empty() { continue }
+        let section = name.replace("_", "-")
+        let text = std.text.join(files, "\n")
+        out.push("\n\n<$section>\n$text\n</$section>")
+    }
+    out
+}
+
+priv fn ctx_preserve(messages: Vec<std.json.Value>) -> str {
+    let kept: Vec<str> = []
+    let used: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let msg = messages[i]
+        if !ctx_operator(msg) || !sessions.operator_input(msg) { continue }
+        let text = ctx_strip_reminders(ctx_omit_images(kc.session_text(msg)))
+        if text.is_empty() || text.starts_with("<summary>") || text.starts_with("The conversation history before this point was compacted")
+            || text.starts_with("The previous response reached its output token limit. Continue from where it stopped")
+            || text.starts_with("The messages above are kept verbatim from before a rewind.") { continue }
+        let tokens = text_tokens(text) + 4
+        if !kept.is_empty() && used + tokens > 4000 { break }
+        if tokens > 4000 {
+            text = ctx_trim_summary(text, 3996)
+            if text.is_empty() { continue }
+            tokens = text_tokens(text) + 4
+        }
+        kept.push("- $text")
+        used += tokens
+    }
+    if kept.is_empty() { return "" }
+    kept.reverse()
+    let body = std.text.join(kept, "\n\n")
+    "<user-messages>\n$body\n</user-messages>"
+}
+
+priv fn ctx_leak(line: str) -> bool {
+    let s = std.text.lower(line.trim())
+    if !s.starts_with("-") && !s.starts_with("*") { return false }
+    for phrase in [
+        "不要继续当前任务", "不要继续对话", "只输出结构化上下文摘要", "只输出结构化摘要", "只输出更新后的结构化摘要",
+        "do not continue the task", "do not continue the conversation", "only output the structured summary",
+        "only output the updated structured summary", "tool/continuation/output-format rules",
+    ] { if s.contains(phrase) { return true } }
+    if s.contains("不要调用任何工具") || s.contains("不要使用工具") || s.contains("do not call any tools") {
+        for phrase in ["摘要", "summary", "structured", "only output", "只输出"] {
+            if s.contains(phrase) { return true }
+        }
+    }
+    false
+}
+
+priv fn ctx_strip_continuation(summary: str) -> str {
+    let out = std.text.trim_end(summary)
+    while out.ends_with(CTX_COMPACTION_CONTINUATION_INSTRUCTION) {
+        let index = out.len() - CTX_COMPACTION_CONTINUATION_INSTRUCTION.len()
+        out = std.text.trim_end(out[0..index])
+    }
+    out
+}
+
+priv fn ctx_clean_summary(raw: str) -> str {
+    let text = ctx_strip_continuation(ctx_strip_reminders(ctx_omit_images(raw)))
+    if !text.contains("## Constraints & Preferences") { return text }
+    let lines = std.text.lines(text)
+    let cleaned: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        cleaned.push(line.clone())
+        if std.text.trim_end(line) != "## Constraints & Preferences" { continue }
+        let constraints: Vec<str> = []
+        while i < lines.len() && !lines[i].starts_with("## ") {
+            if !ctx_leak(lines[i]) { constraints.push(lines[i].clone()) }
+            i += 1
+        }
+        cleaned.push(ctx_or(std.text.join(constraints, "\n").trim(), "- (none)"))
+        if i < lines.len() { cleaned.push("") }
+    }
+    std.text.join(cleaned, "\n")
+}

@@ -1,0 +1,39 @@
+namespace sessions
+
+pub fn persisted_status(meta: std.json.Value) -> std.json.Value {
+    let facts = runtime(meta)
+    let activity = flow.Activity { running: json.bool(json.get(facts, "active_turn"), "started") }
+    flow.session_status_wire(json.str(meta, "id"), facts, activity)
+}
+
+pub fn offline_status(meta: std.json.Value) -> std.json.Value {
+    let facts = runtime(meta)
+    let id = json.str(meta, "id")
+    let active = json.get(facts, "active_turn")
+    let activity = flow.Activity { exited: !active.is_null() }
+    if !active.is_null() {
+        let last = json.obj([("id", json.get(active, "id")), ("result", json.s("interrupted")), ("reason", json.s("process_exit"))])
+        json.set(mut facts, "last_turn", last)
+        json.set(mut facts, "active_turn", .Null)
+    }
+    flow.session_status_wire(id, facts, activity)
+}
+
+pub fn pending_request(request: std.json.Value) -> std.json.Value {
+    let payload = json.get(request, "payload")
+    let multi = json.has(payload, "questions")
+    let questions = json.array(payload, "questions")
+    let first: std.json.Value = if !multi { payload.clone() } else if questions.is_empty() { .Null } else { questions[0].clone() }
+    let options: Vec<std.json.Value> = []
+    for item in json.array(first, "options") {
+        options.push(json.obj([
+            ("index", json.u(options.len() + 1)), ("label", json.get(item, "label")), ("description", json.get(item, "description")),
+        ]))
+    }
+    json.obj([
+        ("request_id", json.get(request, "request_id")), ("source_session_id", json.get(request, "session_id")),
+        ("type", json.s(if multi { "question" } else { "choice" })), ("prompt", json.s(json.str(first, "question"))),
+        ("options", json.arr(options)), ("multi_select", json.b(multi && json.bool(first, "multi_select"))),
+        ("question_count", json.u(if multi { questions.len() } else { 1 })),
+    ])
+}

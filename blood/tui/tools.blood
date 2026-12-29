@@ -1,0 +1,268 @@
+namespace tui
+
+priv fn tui_mark(name: str) -> (str, str) {
+    match name {
+        "Bash" => ("$$", "Bash")
+        "ManageShell" => ("$$", "Shell")
+        "ManageTasks" => ("◈", "Tasks")
+        "TodoWrite" => ("◈", "Update To-Dos")
+        "Agent" | "Task" => ("◈", "Agent")
+        "ListPeers" => ("◈", "Peers")
+        "MessagePeer" => ("›", "Message Peer")
+        "Read" => ("→", "Read")
+        "LookAt" => ("◎", "Look")
+        "Edit" => ("±", "Edit")
+        "Write" => ("+", "Write")
+        "ApplyPatch" | "apply_patch" => ("±", "Patch")
+        "WebFetch" => ("→", "Fetch")
+        "WebSearch" => ("✱", "Search")
+        "AskUserQuestion" => ("◉", "Agent has a question for you")
+        _ => ("⚒", tui_single(name))
+    }
+}
+
+priv fn tui_subject(entry: TuiEntry, style: TuiStyle) -> str {
+    let args = entry.args
+    let path = json.first(args, ["file_path", "path", "file"])
+    if path != "" {
+        let short = path.strip_prefix("${style.work_dir}/") ?? path.clone()
+        if entry.name == "Read" && (json.has(args, "offset") || json.has(args, "limit")) {
+            let start = tui_max(1, json.u64(args, "offset"))
+            let count = json.u64(args, "limit")
+            if count > 0 { return "$short $start:${start.saturating_add(count - 1)}" }
+            return "$short $start:-"
+        }
+        return short
+    }
+    if entry.name == "MessagePeer" {
+        let target = json.str(args, "target")
+        let first = json.str(args, "body").lines().get(0) ?? ""
+        return "→ $target: $first"
+    }
+    if entry.name == "ManageTasks" || entry.name == "ManageShell" {
+        let action = json.str(args, "action")
+        let task = json.str(args, "task_id")
+        let label = match action {
+            "wait" => "Wait"
+            "output" => "Output"
+            "list" => "List"
+            "stop" => "Stop"
+            _ => action.clone()
+        }
+        if task == "" || action == "list" { return label }
+        return "$label ${tui_clip(task, 9).trim_matches("…")}"
+    }
+    if entry.name == "AskUserQuestion" {
+        let titles: Vec<str> = []
+        for q in json.array(args, "questions") { titles.push(json.str(q, "header")) }
+        return std.text.join(titles, " / ")
+    }
+    json.first(args, ["description", "query", "url", "command", "target", "prompt"])
+}
+
+priv fn tui_tool_prefix(theme: TuiTheme, mark: str, label: str) -> str {
+    let prefix = "  ${tui_paint(theme, .Dim, mark)} ${tui_paint(theme, .BoldGrey, label)}"
+    tui_pad(prefix, tui_max(12, tui_width(prefix) + 1))
+}
+
+priv fn tui_tool_subject(entry: TuiEntry, style: TuiStyle) -> str {
+    let theme = style.theme
+    if entry.name != "Bash" {
+        let tone: TuiTone = if entry.name == "AskUserQuestion" { .DimGrey } else { .Green }
+        return tui_paint(theme, tone, tui_single(tui_subject(entry, style)))
+    }
+    let desc = json.str(entry.args, "description")
+    if style.expanded { return tui_paint(theme, .Grey, tui_single(desc)) }
+    let command = json.str(entry.args, "command")
+    if desc == "" { return tui_paint(theme, .BashArgument, tui_single(command.lines().get(0) ?? "")) }
+    let first = tui_single(command.split_whitespace().get(0) ?? "")
+    let body = tui_single(tui_pad(desc, tui_min(34, style.width.saturating_sub(24))))
+    "${tui_paint(theme, .Grey, body)}${tui_paint(theme, .BashArgument, first)}"
+}
+
+priv fn tui_todo(data: std.json.Value, style: TuiStyle) -> Vec<str> {
+    let rows: Vec<str> = []
+    let todos = json.array(data, "todos")
+    if todos.len() == 0 { return [] }
+    let completed = 0u64
+    for item in todos {
+        if json.str(item, "status") == "completed" { completed += 1 }
+    }
+    rows.push(tui_paint(style.theme, .Purple, "  ◈ Update To-Dos  $completed/${todos.len()}"))
+    for item in todos {
+        let status = json.str(item, "status")
+        let mark = if status == "completed" { "✓" } else if status == "in_progress" { "●" } else { "○" }
+        let text = tui_single(json.first(item, ["content", "title", "active_form", "description"]))
+        let tone: TuiTone = if status == "completed" { .Dim } else if status == "in_progress" { .Blue } else { .Normal }
+        rows.push(tui_paint(style.theme, tone, "    $mark $text"))
+    }
+    rows
+}
+
+priv fn tui_fold_limit(file: std.json.Value, fold: bool) -> u64 {
+    let lines = json.array(file, "lines").len()
+    if !fold { return lines }
+    let path = std.text.lower(json.str(file, "file_path"))
+    let doc = path.ends_with(".md") || path.ends_with(".markdown") || path.ends_with(".mdx")
+    let kind = json.str(file, "change_type")
+    if kind == "delete" || (kind == "add" && !doc) { return 0 }
+    let changes = json.u64(file, "stats_add").saturating_add(json.u64(file, "stats_remove"))
+    let cap = if doc { 30u64 } else { 10u64 }
+    if changes <= cap && kind != "add" { return lines }
+    tui_min(lines, cap / 2)
+}
+
+priv fn tui_diff(file: std.json.Value, style: TuiStyle) -> Vec<str> {
+    let lines = json.array(file, "lines")
+    let n = tui_fold_limit(file, !style.details)
+    let add = json.u64(file, "stats_add")
+    let removed = json.u64(file, "stats_remove")
+    let path = tui_paint(style.theme, .Blue, tui_single(json.str(file, "file_path")))
+    let stats = "${tui_paint(style.theme, .Green, "+$add")} ${tui_paint(style.theme, .Red, "-$removed")}"
+    let rows: Vec<str> = ["    $path $stats"]
+    for i in 0..n {
+        let line = lines[i]
+        let kind = json.str(line, "kind")
+        if kind == "gap" {
+            rows.push(tui_paint(style.theme, .Rule, "        …"))
+            continue
+        }
+        let num = if kind == "remove" { json.u64(line, "old_line_no") } else { json.u64(line, "new_line_no") }
+        let text = ""
+        for span in json.array(line, "spans") { text.push(tui_single(json.str(span, "text"))) }
+        if text == "" { text = tui_single(json.str(line, "content")) }
+        let sign = if kind == "remove" { "-" } else if kind == "add" { "+" } else { " " }
+        let tone: TuiTone = if kind == "remove" { .Removed } else if kind == "add" { .Added } else { .ToolResult }
+        let gutter = tui_pad("$num", 4)
+        rows.push("    ${tui_paint(style.theme, tone, "$gutter $sign $text")}")
+    }
+    if n < lines.len() {
+        rows.push(tui_paint(style.theme, .DimGrey, "    … ${lines.len() - n} more lines · ctrl-t"))
+    }
+    rows
+}
+
+priv fn tui_tool_extra(extra: std.json.Value, style: TuiStyle) -> Vec<str> {
+    let rows: Vec<str> = []
+    match json.str(extra, "type") {
+        "diff" => {
+            for file in json.array(extra, "files") { tui_append(mut rows, tui_diff(file, style)) }
+            if rows.len() == 0 && json.str(extra, "raw_unified_diff") != "" {
+                let lines = tui_clean(json.str(extra, "raw_unified_diff")).lines()
+                let n = if style.details || lines.len() <= 10 { lines.len() } else { 5 }
+                let visible = std.text.join(lines.slice(0, n), "\n")
+                for line in tui_highlight(visible, "diff", style.width.saturating_sub(4), style.theme) {
+                    rows.push("    $line")
+                }
+                if n < lines.len() { rows.push(tui_paint(style.theme, .DimGrey, "    … ${lines.len() - n} more lines · ctrl-t")) }
+            }
+        }
+        "todo_list" => return tui_todo(json.get(extra, "todo_list"), style)
+        "image" => rows.push("    [image ${tui_single(json.str(extra, "file_path"))}]")
+        "markdown_doc" => {
+            let content = json.str(extra, "content")
+            if style.details || style.expanded { return tui_markdown(content, style, " ") }
+            let lines = tui_clean(content).lines()
+            let n = tui_min(lines.len(), 15)
+            for i in 0..n {
+                let line = tui_clip(lines[i], style.width.saturating_sub(4))
+                rows.push(tui_paint(style.theme, .ToolResult, "    $line"))
+            }
+            if n < lines.len() { rows.push(tui_paint(style.theme, .DimGrey, "    … ${lines.len() - n} more lines · ctrl-t")) }
+        }
+        "read_preview" if style.expanded => {
+            let rail = tui_paint(style.theme, .Rule, "│")
+            for line in json.array(extra, "lines") {
+                let num = json.u64(line, "line_no")
+                let gutter = tui_paint(style.theme, .DimGrey, tui_pad("$num", 4))
+                let text = tui_paint(style.theme, .ToolResult, tui_single(json.str(line, "content")))
+                rows.push("      $gutter$rail $text")
+            }
+            let left = json.u64(extra, "remaining_lines")
+            if left > 0 { rows.push("          $rail ${tui_paint(style.theme, .DimGrey, "… $left more lines")}") }
+        }
+        "ask_user_question_summary" => {
+            for q in json.array(extra, "items") {
+                let question = tui_single(json.str(q, "question"))
+                let answer = tui_single(json.str(q, "summary"))
+                rows.push("    $question → $answer")
+            }
+        }
+        "multi" => {
+            for item in json.array(extra, "items") { tui_append(mut rows, tui_tool_extra(item, style)) }
+        }
+        _ => ()
+    }
+    rows
+}
+
+priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: Vec<TuiEntry> = []) -> Vec<str> {
+    let theme = style.theme
+    let extra = json.get(entry.data, "ui_extra")
+    if entry.name == "ManageTasks" || entry.name == "ManageShell" {
+        if active && !style.expanded && entry.name == "ManageShell" && json.str(entry.args, "action") == "wait" { return [] }
+        if json.str(entry.data, "status") == "success" && json.has(tui_report_data(entry), "tasks") {
+            return tui_report_rows(entry, style, history)
+        }
+    }
+    if !style.expanded && entry.name == "Agent" && (active || json.str(entry.data, "status") == "success") {
+        let kind = strings.or_else(json.str(entry.args, "type"), "general-purpose")
+        let title = tui_agent_title(kind)
+        let desc = tui_single(json.str(entry.args, "description"))
+        let text = tui_paint(theme, .BoldPurple, title)
+        if desc != "" { text.push(" ${tui_paint(theme, .Reference, desc)}") }
+        return ["${tui_tool_prefix(theme, "◈", "Launch")}$text${tui_paint(theme, .DimGrey, " · in background")}"]
+    }
+    if entry.name == "TodoWrite" && !active && json.str(entry.data, "status") != "error" {
+        if json.str(extra, "type") == "todo_list" { return tui_tool_extra(extra, style) }
+        return tui_todo(entry.args, style)
+    }
+    let rows: Vec<str> = []
+    let (mark, label) = tui_mark(entry.name)
+    if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "Skill" }
+    let status = json.str(entry.data, "status")
+    let exit_code = if json.has(extra, "exit_code") { json.i64(extra, "exit_code") } else { json.i64(entry.data, "exit_code") }
+    let failed = status == "error" || status == "aborted" || exit_code != 0
+    let start = tui_tool_prefix(theme, mark, label)
+    let subject = tui_tool_subject(entry, style)
+    let result = tui_clean(entry.text).trim_matches("\n")
+    let tail = if active { tui_paint(theme, .Blue, " …") }
+        else if status == "aborted" { tui_paint(theme, .Warning, " interrupted") }
+        else if failed {
+            let error = " ${tui_paint(theme, .BoldRed, "✘")}"
+            if exit_code != 0 { error.push(tui_paint(theme, .DimRed, " exit $exit_code")) }
+            error
+        } else if style.expanded { "" } else { " ${tui_paint(theme, .GreyGreen, "✓")}" }
+    if failed && !style.expanded && !active && exit_code == 0 && result != "" {
+        tail.push(tui_paint(theme, .DimGrey, " · "))
+        tail.push(tui_paint(theme, .Red, result.lines()[0]))
+    }
+    let width = style.width.saturating_sub(tui_width(start))
+    let suffix = tui_clip(tail, width)
+    let body = tui_clip(subject, width.saturating_sub(tui_width(suffix)))
+    rows.push("$start$body$suffix")
+    if entry.name == "Bash" && style.expanded {
+        let command = tui_clean(json.str(entry.args, "command"))
+        if command != "" {
+            for line in tui_highlight(command, "bash", style.width.saturating_sub(12), style.theme, true) {
+                rows.push("            $line")
+            }
+        }
+    }
+    let details = tui_tool_extra(extra, style)
+    if details.len() > 0 { tui_append(mut rows, details) }
+    else if (style.expanded || active) && result != "" {
+        let lines = result.lines()
+        let start_at = if active { lines.len().saturating_sub(3) } else { 0 }
+        let (tone, border) = match status {
+            "aborted" => (TuiTone.Warning, TuiTone.Warning)
+            "error" => (TuiTone.Red, TuiTone.DimRed)
+            _ => (TuiTone.ToolResult, TuiTone.Rule)
+        }
+        let rail = tui_paint(theme, border, "│")
+        for i in start_at..lines.len() {
+            rows.push("          $rail ${tui_paint(theme, tone, lines[i])}")
+        }
+    }
+    rows
+}

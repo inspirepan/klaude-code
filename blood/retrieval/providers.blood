@@ -1,0 +1,264 @@
+namespace retrieval
+
+priv struct RetrievalSearchError { message: str }
+priv struct RetrievalSource {
+    title: str
+    url: str
+    snippet: str
+    position: u64
+    published: str = ""
+}
+priv struct RetrievalOutcome {
+    results: Vec<RetrievalSource> = []
+    answer: str = ""
+}
+
+priv fn retrieval_rstrip(text: str, byte: u8) -> str {
+    let end = std.text.rskip_bytes(text, text.len) { b => b == byte }
+    text[0..end].clone()
+}
+
+priv fn retrieval_search_request(provider: std.json.Value, query: str, count: u64) -> RetrievalRequest
+    fails { RetrievalSearchError } {
+    let name = json.str(provider, "provider")
+    let key = json.str(provider, "api_key")
+    let request = RetrievalRequest { url: "", headers: ["Accept: application/json"] }
+    if name == "brave" {
+        let encoded = ""
+        std.url.encode_component(mut encoded, query)
+        request.url = "https://api.search.brave.com/res/v1/llm/context?q=${encoded.replace("%20", "+")}&count=$count"
+        request.headers.push("X-Subscription-Token: $key")
+        return request
+    }
+    request.headers.push("Content-Type: application/json")
+    if name == "parallel" || name == "exa" {
+        request.headers.push("x-api-key: $key")
+        request.headers.push("User-Agent: klaude-code/2")
+    } else {
+        request.headers.push("Authorization: Bearer $key")
+    }
+    let payload = match name {
+        "parallel" => {
+            request.url = "https://api.parallel.ai/v1/search"
+            json.obj([
+                ("mode", json.s("fast")), ("objective", json.s(query)), ("search_queries", json.arr([json.s(query)])),
+                ("advanced_settings", json.obj([("max_results", json.u(count))])),
+            ])
+        }
+        "exa" => {
+            request.url = "https://api.exa.ai/search"
+            json.obj([
+                ("query", json.s(query)), ("type", json.s("auto")), ("numResults", json.u(count)),
+                ("contents", json.obj([("highlights", json.obj([("maxCharacters", json.u(4000))]))])),
+            ])
+        }
+        "deepseek" => {
+            if query.char_count() > 128 {
+                fail RetrievalSearchError { message: "DeepSeek search query must contain at most 128 characters" }
+            }
+            let base = retrieval_rstrip(retrieval_or(json.str(provider, "base_url"), "https://api.deepseek.com"), '/')
+            if base.ends_with("/anthropic") { base = base[0..base.len - 10].clone() }
+            if base.ends_with("/v1") { base = base[0..base.len - 3].clone() }
+            request.url = "$base/v1/tools/search"
+            json.obj([("query", json.s(query)), ("count", json.u(count)), ("need_content", json.b(false))])
+        }
+        "openai" => {
+            if !json.get(provider, "base_url").is_str() || !json.get(provider, "model").is_str() {
+                fail RetrievalSearchError { message: "$name provider requires base_url and model in web_search config" }
+            }
+            let base = retrieval_rstrip(json.str(provider, "base_url"), '/')
+            request.url = "$base/responses"
+            request.timeout = 60
+            json.obj([
+                ("model", json.get(provider, "model")), ("tools", json.arr([json.obj([("type", json.s("web_search"))])])),
+                ("input", json.s("Perform a web search for the query: $query")),
+            ])
+        }
+        _ => fail RetrievalSearchError { message: "unknown web search provider" },
+    }
+    request.body = payload.encode()
+    request
+}
+
+priv fn retrieval_snippet(text: str) -> str {
+    if text.len <= RETRIEVAL_SNIPPET_LIMIT || text.char_count() <= RETRIEVAL_SNIPPET_LIMIT {
+        return text.clone()
+    }
+    "${retrieval_slice(text, 0, RETRIEVAL_SNIPPET_LIMIT - 1)}…"
+}
+
+priv fn retrieval_type(input: std.json.Value) -> str {
+    match input {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Number(n) => if n.text.contains(".") || n.text.lower().contains("e") { "float" } else { "int" },
+        .Str(_) => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn retrieval_require_object(data: std.json.Value) fails { RetrievalSearchError } {
+    if !data.is_object() {
+        fail RetrievalSearchError { message: "'${retrieval_type(data)}' object has no attribute 'get'" }
+    }
+}
+
+// A missing list and an explicit null have different fallback semantics in the original APIs.
+priv fn retrieval_items(data: std.json.Value, field: str, nullable: bool = false)
+    -> Vec<std.json.Value> fails { RetrievalSearchError } {
+    let .Some(value) = data.get_view(field) else { return [] }
+    if nullable && value.is_null() { return [] }
+    if !value.is_array() {
+        if value.is_str() || value.is_object() {
+            if value.len() == 0 { return [] }
+            fail RetrievalSearchError { message: "'str' object has no attribute 'get'" }
+        }
+        fail RetrievalSearchError { message: "'${retrieval_type(value)}' object is not iterable" }
+    }
+    let items = json.items(value)
+    for item in items { retrieval_require_object(item)? }
+    items
+}
+
+priv fn retrieval_join_strings(data: std.json.Value, key: str) -> str fails { RetrievalSearchError } {
+    let .Some(value) = data.get_view(key) else { return "" }
+    if key == "excerpts" && value.is_null() { return "" }
+    let lines: Vec<str> = []
+    if value is .Str(text) {
+        for c in text.chars() { lines.push(std.text.from_scalar(c)) }
+    } else if value.is_object() {
+        lines = json.keys(value)
+    } else if value.is_array() {
+        for item in json.items(value) {
+            if item is .Str(line) { lines.push(line.clone()) }
+            else if key == "snippets" {
+                fail RetrievalSearchError {
+                    message: "sequence item ${lines.len()}: expected str instance, ${retrieval_type(item)} found",
+                }
+            }
+        }
+    } else if key == "snippets" {
+        fail RetrievalSearchError { message: "can only join an iterable" }
+    } else {
+        fail RetrievalSearchError { message: "'${retrieval_type(value)}' object is not iterable" }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn retrieval_parse_openai(data: std.json.Value, count: u64) -> RetrievalOutcome
+    fails { RetrievalSearchError } {
+    let outcome = RetrievalOutcome {}
+    let seen: Vec<str> = []
+    let parts: Vec<str> = []
+    for item in retrieval_items(data, "output", true)? {
+        if json.str(item, "type") != "message" { continue }
+        for part in retrieval_items(item, "content", true)? {
+            if json.str(part, "type") != "output_text" { continue }
+            let text = json.str(part, "text")
+            if text != "" { parts.push(text.clone()) }
+            for citation in retrieval_items(part, "annotations", true)? {
+                if outcome.results.len() >= count { break }
+                if json.str(citation, "type") != "url_citation" { continue }
+                let url = json.str(citation, "url")
+                if url == "" || seen.contains(url) { continue }
+                seen.push(url.clone())
+                let snippet = ""
+                if json.get(citation, "start_index").as_u64() is .Some(start)
+                    && json.get(citation, "end_index").as_u64() is .Some(end) {
+                    snippet = retrieval_slice(text, start, end)
+                }
+                outcome.results.push(RetrievalSource {
+                    title: json.str(citation, "title"), url, snippet: retrieval_snippet(snippet), position: seen.len(),
+                })
+            }
+        }
+    }
+    if outcome.results.is_empty() {
+        fail RetrievalSearchError { message: "model returned no URL citations (it may not have searched)" }
+    }
+    outcome.answer = std.text.join(parts, "\n\n")
+    outcome
+}
+
+priv fn retrieval_parse_search(name: str, data: std.json.Value, count: u64) -> RetrievalOutcome
+    fails { RetrievalSearchError } {
+    retrieval_require_object(data)?
+    if name == "openai" { return retrieval_parse_openai(data, count)? }
+    if name == "deepseek" && !json.has(data, "results") { fail RetrievalSearchError { message: "'results'" } }
+    let items = if name == "brave" {
+        let grounding = data.get("grounding") ?? json.obj([])
+        retrieval_require_object(grounding)?
+        retrieval_items(grounding, "generic")?
+    } else {
+        retrieval_items(data, "results", name == "parallel")?
+    }
+    let outcome = RetrievalOutcome {}
+    let seen: Vec<str> = []
+    let index = 0u64
+    for item in items {
+        index += 1
+        let url = json.str(item, "url")
+        if url == "" { continue }
+        let title = json.str(item, "title")
+        let snippet = ""
+        let published = ""
+        let position = outcome.results.len() + 1
+        match name {
+            "parallel" => {
+                snippet = retrieval_snippet(retrieval_join_strings(item, "excerpts")?)
+                published = json.str(item, "publish_date")
+            }
+            "deepseek" => {
+                if seen.contains(url) { continue }
+                seen.push(url.clone())
+                snippet = retrieval_snippet(retrieval_or(json.str(item, "summary"), json.str(item, "snippet")))
+                published = json.str(item, "date")
+            }
+            "exa" => {
+                position = index
+                snippet = retrieval_or(retrieval_join_strings(item, "highlights")?, json.str(item, "summary"))
+            }
+            "brave" => {
+                position = index
+                if title == "" {
+                    if data.get_view("sources") is .Some(sources) {
+                        retrieval_require_object(sources)?
+                        if sources.get_view(url) is .Some(meta) {
+                            retrieval_require_object(meta)?
+                            title = json.str(meta, "title")
+                        }
+                    }
+                }
+                snippet = retrieval_join_strings(item, "snippets")?
+            }
+            _ => fail RetrievalSearchError { message: "unknown web search provider" },
+        }
+        outcome.results.push(RetrievalSource { title, url, snippet, position, published })
+        // Brave and Exa apply their limits server-side, keeping the source index.
+        if (name == "deepseek" || name == "parallel") && outcome.results.len() == count { break }
+    }
+    if name == "parallel" && outcome.results.is_empty() {
+        fail RetrievalSearchError { message: "search returned no results" }
+    }
+    outcome
+}
+
+priv fn retrieval_format_search(outcome: RetrievalOutcome) -> str {
+    let text = ""
+    if outcome.answer != "" { text.push("<answer>\n${outcome.answer}\n</answer>\n") }
+    if outcome.results.is_empty() {
+        text.push("No results were found for your search query. Please try rephrasing your search or using different keywords.")
+        return text
+    }
+    text.push("<search_results>\n")
+    for result in outcome.results {
+        let title = if result.title == "" { retrieval_raw_url(result.url).netloc.to_owned() } else { result.title.clone() }
+        text.push("<result position=\"${result.position}\">\n<title>$title</title>\n<url>${result.url}</url>\n")
+        if result.snippet != "" { text.push("<snippet>${result.snippet}</snippet>\n") }
+        if result.published != "" { text.push("<published>${result.published}</published>\n") }
+        text.push("</result>\n")
+    }
+    text.push("</search_results>")
+    text
+}

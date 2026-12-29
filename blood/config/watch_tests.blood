@@ -1,0 +1,54 @@
+namespace cfg
+
+test "config watcher coalesces local reads and reports model changes only once" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let path = path(home)
+        let watch = watch(home)
+        assert watch.revision == 1 && check_change(mut watch).is_null()
+        std.sys.Fs.make_dir_all("/fixture/.klaude")?
+        std.sys.write_text(path, "main_model: first\n")?
+        assert json.str(refresh(mut watch), "main_model") == "first"
+        std.sys.write_text(path, "main_model: [second, third]\ncompact_model: final\nsub_agent_models: {finder: b}\n")?
+        assert format_preference(json.get(refresh(mut watch), "main_model")) == "second > third"
+        let notice = check_change(mut watch)
+        assert json.u64(notice, "revision") == 3
+        assert json.str(notice, "summary") == "main model: none -> second > third; compact model: none -> final; finder model: main -> b"
+        assert check_change(mut watch).is_null()
+        std.sys.write_text(path, "main_model: [")?
+        assert check_change(mut watch).is_null() && watch.revision == 3
+        assert json.has(refresh(mut watch), "error")
+        std.sys.write_text(path, "main_model: recovered\n")?
+        let fixed = check_change(mut watch)
+        assert json.str(fixed, "summary").starts_with("main model: second > third -> recovered")
+        std.sys.Fs.remove(path)?
+        assert json.str(check_change(mut watch), "summary") == "main model: recovered -> none"
+        assert watch.revision == 5
+    }
+}
+
+test "config watcher separates own saves from external configuration and auth edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let watch = watch(home)
+        let saved = watch_update(mut watch, json.obj([("main_model", json.s("a"))]))
+        assert json.str(saved, "main_model") == "a" && check_change(mut watch).is_null()
+        assert watch.revision == 1
+        std.sys.write_text(path(home), "main_model: external\n")?
+        watch_update(mut watch, json.obj([("fast_model", json.s("b"))]))
+        let notice = check_change(mut watch)
+        assert json.u64(notice, "revision") == 2 && json.str(notice, "summary") == "main model: a -> external; fast model: a -> b"
+        assert check_change(mut watch).is_null()
+        std.sys.write_text(cfg_auth_path(home), r#"{"env":{"EXAMPLE_KEY":"fake-key"}}"#)?
+        let auth = check_change(mut watch)
+        assert json.u64(auth, "revision") == 3 && json.str(auth, "summary") == "no model changes"
+        assert provider_available(json.array(watch.config, "provider_list")[0])
+        watch_update(mut watch, json.obj([("main_model", json.s("c"))]))
+        std.sys.write_text(path(home), "main_model: newer-external-edit\n")?
+        let latest = check_change(mut watch)
+        assert json.u64(latest, "revision") == 4 && json.str(latest, "summary").contains("c -> newer-external-edit")
+    }
+}
+

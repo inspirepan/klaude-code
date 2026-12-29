@@ -1,0 +1,34 @@
+namespace auth
+
+test "runtime auth releases the file lock on spawn failure and on timeout" {
+    provide { std.sys.Host, std.sys.Threads.Denied, Refresh.Live } {
+        let root = std.r#test.TempDir.new_in("/tmp", "klaude-auth")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let home = root.path()
+        let profile = json.obj([("protocol", json.s("chatgpt_oauth"))])
+        let token = json.obj([("access_token", json.s("stale")), ("refresh_token", json.s("saved-only")), ("scope", json.s(AUTH_SCOPES))])
+        let stale = auth_new_state(token, "issued", .Null, auth_now() - 7200)?
+        auth_update(home, "", json.obj([("chatgpt", stale)]))?
+        let failed = Wait {}
+        let original = profile.clone()
+        let .Err(problem) = try poll(home, mut profile, mut failed) else { assert false; return }
+        assert problem.message.contains("Cannot start") && profile == original
+        let lock = auth_open_lock(home)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert auth_try_lock(lock)?
+        let wait = Wait {}
+        assert poll(home, mut profile, mut wait)? == .Pending && profile == original
+        wait.deadline = 1
+        wait.retry_at = 0
+        let .Err(timeout) = try poll(home, mut profile, mut wait) else { assert false; return }
+        assert timeout.message == auth_lock_timeout().message && profile == original
+        let back = Wait {}
+        assert poll(home, mut profile, mut back)? == .Pending && profile == original
+        json.set(mut token, "access_token", json.s("new"))
+        auth_write(home, json.obj([("chatgpt", auth_new_state(token, "issued", .Null, auth_now())?)]))?
+        back.deadline = 1
+        back.retry_at = 0
+        assert poll(home, mut profile, mut back)? == .Ready
+        assert json.str(profile, "api_key") == "new" && !profile.encode().contains("saved-only")
+    }
+}

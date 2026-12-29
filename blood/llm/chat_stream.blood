@@ -1,0 +1,90 @@
+namespace llm
+
+priv fn llm_tool_name(name: str) -> str {
+    if name.starts_with("tool_") {
+        let parts = std.text.split(name, "_")
+        if parts.len() == 3 && parts[1] != "" && parts[2] != "" {
+            for i in 0..parts[1].len { if !std.text.is_ascii_alpha(parts[1].byte(i)) { return name.clone() } }
+            for i in 0..parts[2].len { if !std.text.is_ascii_alnum(parts[2].byte(i)) { return name.clone() } }
+            return parts[1].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn llm_chat_thought(mut s: Stream, delta: std.json.Value) needs { std.sys.Clock } {
+    let details = json.array(delta, "reasoning_details")
+    let router = s.protocol == .Router
+    if details.len() > 0 {
+        s.details = true
+        let tags = json.obj([])
+        if !router { json.set(mut tags, "reasoning_field", json.s("reasoning_details")) }
+        for detail in details {
+            if json.str(detail, "type") == "" { continue }
+            llm_string(mut tags, "format", json.str(detail, "format"))
+            if !router { llm_string(mut tags, "id", json.str(detail, "id")) }
+        }
+        for detail in details {
+            let kind = json.str(detail, "type")
+            if kind == "" { continue }
+            for key in ["text", "summary"] { llm_emit(mut s, .Thought, json.str(detail, key), 0, "", tags, false) }
+            let signature = if kind == "reasoning.encrypted" && json.str(detail, "data") != "" { json.str(detail, "data") }
+                else { json.str(detail, "signature") }
+            llm_signature(mut s, signature, json.str(detail, "format"), json.str(detail, "id"), false)
+        }
+        return
+    }
+    if router || s.details { return }
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let content = json.str(delta, field)
+        if content == "" { continue }
+        if s.reasoning_field == "" { s.reasoning_field = field.clone() }
+        let tags = json.obj([("reasoning_field", json.s(s.reasoning_field))])
+        llm_emit(mut s, .Thought, content, 0, "", tags, false)
+        return
+    }
+}
+
+priv fn llm_chat_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    if s.response_id == "" { s.response_id = json.str(event, "id") }
+    if json.str(event, "model") != "" { s.meter.model = json.str(event, "model") }
+    let provider = json.str(event, "provider")
+    if provider != "" {
+        s.meter.provider = if s.protocol == .Router { "openrouter/$provider" } else { provider.clone() }
+    }
+    llm_meter_openai(mut s.meter, json.get(event, "usage"), true)
+    let choices = json.array(event, "choices")
+    if choices.len() == 0 { return }
+    let choice = choices[0]
+    llm_meter_openai(mut s.meter, json.get(choice, "usage"), true)
+    if s.life != .Reading { return }
+    let full = json.get(choice, "message").is_object()
+    let delta = if full { json.get(choice, "message") } else { json.get(choice, "delta") }
+    if json.str(delta, "refusal").trim() != "" { llm_refusal(mut s, 0) }
+    llm_chat_thought(mut s, delta)
+    let text = if json.get(delta, "content").is_array() { llm_texts(json.array(delta, "content"), "") }
+        else { json.str(delta, "content") }
+    let n = s.parts.len()
+    if text != "" && ((n > 0 && s.parts[n - 1].kind == .Text) || text.trim() != "") {
+        llm_emit_text(mut s, text)
+    }
+    let calls = json.array(delta, "tool_calls")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if !full && !(json.get(call, "index").as_u64() is .Some(_)) { continue }
+        let index = json.get(call, "index").as_u64() ?? i
+        let spec = json.get(call, "function")
+        let name = llm_tool_name(json.str(spec, "name"))
+        let id = json.str(call, "id")
+        let chunk = json.str(spec, "arguments")
+        if name == "" && id == "" && chunk == "" { continue }
+        let slot = llm_call_for_index(s, index)
+        llm_call(mut s, slot, index, id, name)
+        // Chat may return to an earlier tool index after emitting text for another one.
+        llm_commit_call(mut s, slot)
+        llm_call_delta(mut s, slot, chunk)
+    }
+    let finish = json.str(choice, "finish_reason")
+    if finish.trim() != "" { llm_terminal(mut s, llm_stop_reason(.Chat, finish)) }
+    else if full { llm_terminal(mut s, if calls.len() > 0 { "tool_use" } else { "stop" }) }
+}

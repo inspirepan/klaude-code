@@ -1,0 +1,162 @@
+namespace cfg
+
+priv fn cfg_example() -> str {
+    """
+    # Example configuration for klaude-code
+    # Copy this file to klaude-config.yaml and modify as needed.
+    # Run `klaude models` to see available models.
+    # Tip: you can pick a provider explicitly with `model@provider` (e.g. `sonnet@openrouter`).
+    # If you omit `@provider` (e.g. `sonnet`), klaude picks the first configured provider with credentials.
+    # Set cache_warming to "off", "streaming", or "always".
+    #
+    # Built-in providers (anthropic, openai, openrouter, deepseek) are available automatically.
+    # Just set the corresponding API key environment variable to use them.
+
+    main_model: opus
+    model_efforts: {}
+    fast_model:
+    - haiku
+    - gemini-flash
+    - gpt-5-nano
+    compact_model:
+    - gemini-flash
+    - haiku
+    sub_agent_models:
+      general-purpose: sonnet
+      finder: haiku
+    cache_warming: streaming
+    provider_list:
+    - provider_name: my-provider
+      protocol: openai
+      disabled: false
+      base_url: https://api.example.com/v1
+      api_key: $${MY_API_KEY}
+      model_list:
+      - model_id: model-id-from-provider
+        disabled: false
+        max_tokens: 16000
+        context_limit: 200000
+        supported_efforts: []
+        fast_mode: false
+        speeds: {}
+        supports_vision: true
+        cost:
+          input: 1.0
+          output: 10.0
+          cache_read: 0.1
+          cache_write: 0.0
+          currency: USD
+        model_name: my-model
+        model_alias:
+        - my-model-legacy
+
+    """
+}
+
+// Split EDITOR like shlex.split, without invoking a shell or expanding arguments.
+pub fn editor_words(editor: str) -> Vec<str> fails { Invalid } {
+    let argv: Vec<str> = []
+    let part = ""
+    let started = false
+    let escape = false
+    let quote: std.text.Char = std.text.Char(0u32)
+    for c in editor.chars() {
+        if escape {
+            if quote == 34 && c != 34 && c != 92 { part.push("\\") }
+            part.push_char(c)
+            escape = false
+        } else if c == 92 && quote != 39 {
+            escape = true
+            started = true
+        } else if quote != 0 {
+            if c == quote { quote = std.text.Char(0u32) }
+            else { part.push_char(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            started = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started {
+                argv.push(part)
+                part = ""
+                started = false
+            }
+        } else {
+            part.push_char(c)
+            started = true
+        }
+    }
+    if escape || quote != 0 { fail Invalid { detail: "Invalid quoting in $$EDITOR" } }
+    if started { argv.push(part) }
+    if argv.is_empty() || argv[0] == "" { fail Invalid { detail: "Empty $$EDITOR command" } }
+    argv
+}
+
+priv fn cfg_editor() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("EDITOR") is .Some(editor) { return editor }
+    for cmd in ["code", "nvim", "vim", "nano"] {
+        if std.sys.which(cmd, .BinaryOnly) is .Some(_) { return cmd.clone() }
+    }
+    match std.os.target() {
+        .MacOs => "open",
+        .Windows => "notepad",
+        _ => "xdg-open",
+    }
+}
+
+priv fn cfg_edit_target(home: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = path(home)
+    let example = std.path.join(home, ".klaude/klaude-config.example.yaml")
+    std.sys.Fs.make_dir_all(std.path.join(home, ".klaude"))?
+    if !std.sys.Fs.exists(example)? {
+        std.sys.write_text(example, cfg_example())?
+        kc.out("Created example config: $example\n")
+    }
+    if std.sys.Fs.exists(path)? { return path }
+    kc.out("Opening example config (copy to klaude-config.yaml to use)\n")
+    example
+}
+
+@derive(Copy)
+pub struct EditExit { pub code: u8 = 1 }
+
+/// Both the CLI and the TUI own the editor directly so it can be reaped on exit.
+pub fn edit_argv(args: Vec<str>, home: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EditExit } {
+    let opts = cli.parse<kc.Options>(args) catch { usage => fail EditExit { code: kc.cli_error("config", move usage) } }
+    if kc.cli_info("config", opts, "Usage: klaude config [OPTIONS]\n\nEdit config file\n") is .Some(code) {
+        fail EditExit { code }
+    }
+    if !std.path.is_abs(home) {
+        kc.err("Error: Cannot determine the home directory.\n")
+        fail EditExit {}
+    }
+    let target = cfg_edit_target(home) catch {
+        e => { kc.err("Error: Failed to prepare config: $e\n"); fail EditExit {} },
+    }
+    let argv = editor_words(cfg_editor()) catch {
+        Invalid { detail } => { kc.err("Error: $detail\n"); fail EditExit {} },
+    }
+    argv.push(target)
+    argv
+}
+
+pub fn edit(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let argv = edit_argv(args, home) catch { EditExit { code } => return code }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let editor = cfg_editor()
+            kc.err("Error: Editor '$editor' not found\nPlease install a text editor or set your $$EDITOR environment variable\n")
+            return 1
+        },
+        e => { kc.err("Error: Failed to open editor: $e\n"); return 1 },
+    }
+    let status = std.sys.IoChild.wait(move child) catch {
+        e => { kc.err("Error: Failed to open editor: $e\n"); return 1 },
+    }
+    if status is .Code(0) { return 0 }
+    kc.err("Error: Failed to open editor: $status\n")
+    1
+}
+

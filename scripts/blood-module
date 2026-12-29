@@ -1,0 +1,64 @@
+#!/bin/sh
+# Isolate selected modules, or build a test driver against the same locked dependencies.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+compiler=${BLOOD:-"$root/build/toolchain/blood"}
+compiler=$(command -v "$compiler") || { echo "Run scripts/blood-bootstrap first" >&2; exit 1; }
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+export BLOOD_TOOLCHAIN=local KLAUDE_ASSETS="$root/src/klaude_code"
+export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/blood"}
+export BLOOD_PKG_CACHE=${BLOOD_PKG_CACHE:-"$BLOOD_CACHE_DIR/v1/pkgs"}
+stage=$(mktemp -d "${TMPDIR:-/tmp}/klaude-module.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+export HOME="$stage/home"
+mkdir -p "$stage/src" "$HOME"
+profile=--dev
+driver=
+if [ "${1-}" = --release ]; then profile=--release; shift; fi
+if [ "${1-}" = --driver ]; then
+    driver=$2
+    output=$3
+    case "$output" in /*) ;; *) output="$PWD/$output" ;; esac
+    shift 3
+fi
+
+if [ -n "$driver" ] && [ "$#" = 0 ]; then
+    # Reuse the full program with the test's service wiring and entry point.
+    cp -R "$root/blood/." "$stage/src/"
+    cp "$driver" "$stage/src/driver.blood"
+else
+    cp "$root/blood/package.lock" "$stage/src/"
+    cp -R "$root/blood/common" "$stage/src/"
+    for part in "$@"; do
+        case "$part" in
+            common) continue ;;
+            *[!a-zA-Z0-9_-]*|'') echo "Invalid module: $part" >&2; exit 2 ;;
+        esac
+        cp -R "$root/blood/$part" "$stage/src/"
+    done
+    if [ -n "$driver" ]; then cp "$driver" "$stage/src/driver.blood"; fi
+    cd "$stage/src"
+    sources=""
+    for file in */*.c; do
+        [ -f "$file" ] || continue
+        sources="$sources \"$file\","
+    done
+    # The headless CLI probe substitutes the peer service with libc getpid.
+    extra=""
+    if [ -f driver.blood ] && grep -q '= "getpid"' driver.blood; then extra='"getpid", '; fi
+    sed -e "s|^        common: Link .*|        common: Link { c_sources: [$sources], libs: [\"curl\"] }|" \
+        -e "s|^        symbols: \\[|        symbols: [$extra|" "$root/blood/package.blood" > package.blood
+fi
+cd "$stage/src"
+if [ -n "$driver" ]; then
+    # Give the driver the same visibility as the module it exercises.
+    entry=$(awk '/^namespace / { ns=$2 } /^pub fn main\(/ { print ns ".main" }' driver.blood)
+    if [ "$entry" != "klaude.main" ]; then
+        sed "s/entry: \"klaude.main\"/entry: \"$entry\"/" package.blood > package.tmp
+        mv package.tmp package.blood
+    fi
+    "$compiler" build --frozen "$profile" -o "$output"
+else
+    "$compiler" check --frozen
+    "$compiler" test --frozen --engine native
+fi

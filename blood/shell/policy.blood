@@ -1,0 +1,114 @@
+namespace shell
+
+// Match the original shlex.split boundary. Punctuation is part of a word.
+priv fn shell_words(s: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote = 0u8
+    let escaped = false
+    let open = false
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if escaped {
+            if quote == 34 && c != 34 && c != 92 { word.push_byte(92) }
+            word.push_byte(c)
+            escaped = false
+        } else if c == 92 && quote != 39 {
+            escaped = true
+            open = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            open = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if open {
+                words.push(word.to_str() ?? "")
+                word.clear()
+                open = false
+            }
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+    }
+    if quote != 0 || escaped { return .None }
+    if open { words.push(word.into_str_lossy()) }
+    .Some(words)
+}
+
+priv fn shell_delete_operand(cmd: str, root: str, op: str, recursive: bool) -> str needs { std.sys.Fs } {
+    if op.starts_with("/") { return "$cmd: Absolute path not allowed: '$op'" }
+    if op.starts_with("~") || op.contains("~/") { return "$cmd: Tilde expansion not allowed: '$op'" }
+    if op.contains("*") || op.contains("?") || op.contains("[") { return "$cmd: Wildcards not allowed: '$op'" }
+    if op.ends_with("/") { return "$cmd: Trailing slash not allowed: '$op'" }
+    let path = std.path.join(root, op)
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    if resolved == "" { return "$cmd: Path resolution failed for '$op'" }
+    if root != "/" && resolved != root && !resolved.starts_with("$root/") {
+        return "$cmd: Path escapes workspace: '$op' -> '$resolved'"
+    }
+    if recursive {
+        if !(std.sys.Fs.exists(resolved) ?? false) { return "$cmd -r: Target does not exist: '$op'" }
+        let entry = std.sys.Fs.lstat(path) ?? return "$cmd -r: Cannot delete symlink recursively: '$op'"
+        if entry.kind is .Symlink { return "$cmd -r: Cannot delete symlink recursively: '$op'" }
+    }
+    ""
+}
+
+/// Empty means allowed. A syntax error is reported by Bash itself.
+pub fn rejection(command: str, work_dir: str) -> str needs { std.sys.Fs } {
+    if command.contains("\x00") { return "Command contains a NUL byte" }
+    let .Some(words) = shell_words(command) else { return "" }
+    if words.is_empty() { return "Empty command" }
+    let cmd = words[0]
+    if cmd != "rm" && cmd != "trash" { return "" }
+    let root = std.sys.Fs.resolve(work_dir) ?? ""
+    if root == "" { return "$cmd: Path resolution failed for workspace" }
+    let options = true
+    let recursive = false
+    let operands: Vec<str> = []
+    for i in 1..words.len() {
+        let arg = words[i]
+        if options && arg == "--" {
+            options = false
+        } else if options && arg.starts_with("-") && arg != "-" {
+            if cmd == "rm" && (arg == "--recursive" || (!arg.starts_with("--") && (arg.contains("r") || arg.contains("R")))) {
+                recursive = true
+            }
+        } else { operands.push(arg.clone()) }
+    }
+    for op in operands {
+        let reason = shell_delete_operand(cmd, root, op, recursive)
+        if reason != "" { return reason }
+    }
+    ""
+}
+
+pub fn safety(command: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let error = rejection(command, work_dir)
+    json.obj([("is_safe", json.b(error == "")), ("error_msg", json.s(error))])
+}
+
+priv fn shell_natural(args: std.json.Value, key: str, fallback: u64) -> Option<u64> {
+    if !json.has(args, key) { return .Some(fallback) }
+    json.get(args, key).as_u64()
+}
+
+priv fn shell_request(args: std.json.Value) -> Result<ShellLaunch, str> {
+    let command = json.get(args, "command").as_str() ?? return .Err("Invalid arguments: command must be a string")
+    let desc = json.get(args, "description")
+    if !desc.is_null() && !desc.is_str() { return .Err("Invalid arguments: description must be a string or null") }
+    if json.has(args, "run_in_background") && !json.get(args, "run_in_background").is_bool() {
+        return .Err("Invalid arguments: run_in_background must be a boolean")
+    }
+    let wait_ms = shell_natural(args, "wait_ms", SHELL_WAIT_MS) ?? return .Err("Invalid arguments: wait_ms must be a nonnegative integer")
+    let timeout_ms = shell_natural(args, "timeout_ms", SHELL_TIMEOUT_MS)
+    if timeout_ms is .None && !json.get(args, "timeout_ms").is_null() {
+        return .Err("Invalid arguments: timeout_ms must be a nonnegative integer or null")
+    }
+    .Ok(ShellLaunch {
+        command, description: desc.as_str() ?? "", wait_ms: .Some(wait_ms), timeout_ms,
+        background: json.bool(args, "run_in_background") || wait_ms == 0,
+    })
+}

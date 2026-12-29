@@ -1,0 +1,128 @@
+namespace klaude
+
+priv fn terminal_task_line(text: str) -> Option<tasks.Command> fails { tasks.ParseError } {
+    let words = text.split_whitespace()
+    if words.is_empty() { return .None }
+    if words[0] == "list" && words.len() == 1 { return .Some(.{ action: .List }) }
+    if words.len() < 2 { return .None }
+    let action: tasks.Operation = match words[0] {
+        "stop" if words.len() == 2 => .Stop
+        "output" if words.len() <= 4 => .Output
+        "wait" if words.len() <= 5 => .Wait
+        _ => return .None
+    }
+    let offset = if words.len() > 2 { words[2].parse_i64() ?? return .None } else { 0i64 }
+    let limit: Option<i64> = if words.len() > 3 { .Some(words[3].parse_i64() ?? return .None) } else { .None }
+    let wait = if words.len() > 4 { words[4].parse_i64() ?? return .None } else { 10000i64 }
+    .Some(tasks.command(action, words[1], offset, limit, wait)?)
+}
+
+priv fn queue_task_command(mut c: runtime.Chat, action: tui.TaskCommand) needs { std.sys.Clock } {
+    let target = runtime.TaskTarget.Panel
+    let command: tasks.Command = match action {
+        .Line(line) => {
+            target = .Transcript
+            let raw = terminal_task_line(line) catch {
+                err => {
+                    let op = line.split_whitespace().get(0) ?? ""
+                    c.notify("Tasks $op failed: ${err.message}", true)
+                    return
+                }
+            }
+            let .Some(parsed) = raw else {
+                c.notify("Usage: /tasks [list | output TASK_ID [OFFSET [LIMIT]] | wait TASK_ID [OFFSET [LIMIT [WAIT_MS]]] | stop TASK_ID]", true)
+                return
+            }
+            parsed
+        }
+        .Refresh => .{ action: .List }
+        .Output { task_id, offset, limit, preview } => {
+            if preview { target = .Preview }
+            .{ action: .Output, task_id: task_id.clone(), offset, limit: .Some(limit) }
+        }
+        .Stop(id) => .{ action: .Stop, task_id: id.clone() }
+        .Message { task_id, text } => .{ action: .Send, task_id: task_id.clone(), message: text.clone() }
+    }
+    c.terminal.queries.push(.{ command, target, since: std.sys.Clock.now() })
+}
+
+priv fn terminal_tool(tool: tasks.ToolActivity) -> tui.TaskTool {
+    tui.TaskTool { name: tool.name.clone(), summary: tool.summary.clone(), error: tool.status == .Some("error") }
+}
+
+priv fn terminal_task(task: tasks.Record) -> tui.Task {
+    let row = tui.Task {
+        task_id: tasks.id(task), kind: if task.reference.kind == .Agent { .Agent } else { .Shell },
+        session_id: task.reference.session_id.clone() ?? "", owner_session_id: task.reference.owner_session_id.clone(),
+        agent_type: task.agent_type.clone() ?? "", started_at: task.started_at, description: task.description.clone(),
+        status: tasks.status(task.status), preview: tasks.preview_text(task), output_unavailable: task.output_unavailable
+    }
+    if row.description == "" && task.shell is .Some(shell) { row.description = shell.command.clone() }
+    if task.activity is .Some(activity) {
+        row.phase = tasks.phase_name(activity.phase)
+        if activity.last_tool is .Some(tool) { row.tools.push(terminal_tool(tool)) }
+        for tool in activity.active_tools { row.tools.push(terminal_tool(tool)) }
+    }
+    row
+}
+
+priv fn display_tasks(live: runtime.Live, mut ui: tui.Tui, index: u64) {
+    let rows: Vec<tui.Task> = []
+    for task in live.chats[index].jobs.tasks {
+        let row = terminal_task(task)
+        if row.session_id != "" && live.index(row.session_id) is .Some(j) {
+            let model = live.chats[j].model.current
+            row.model_label = tui.task_model(json.first(model, ["model_label", "model_id"]), cfg.effective_effort(model))
+        }
+        rows.push(move row)
+    }
+    tui.tasks(mut ui, rows)
+}
+
+priv fn terminal_task_summary(command: tasks.Command, result: tasks.Response) -> str {
+    let lines: Vec<str> = []
+    if result.tasks.is_empty() { lines.push("No background tasks.") }
+    for group in 0..3 {
+        for task in result.tasks {
+            let priority = if task.status is .Failed | .Lost | .TimedOut { 0u64 } else if task.active() { 1u64 } else { 2u64 }
+            if priority != group { continue }
+            let row = terminal_task(task)
+            lines.push("${row.label()} · ${tasks.kind(task.reference.kind)} · ${row.task_id} · ${row.status}")
+        }
+    }
+    if result.interrupted_wait { lines.push("Wait interrupted; no task was stopped.") }
+    if result.output_unavailable { lines.push("Output expired or unavailable.") }
+    else if result.output != "" { lines.push(result.output.clone()) }
+    if result.truncated { lines.push("More output: /tasks output ${command.task_id} ${result.next_offset}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn poll_task_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui) needs { runtime.Engine } {
+    if live.chats[i].terminal.queries.is_empty() { return }
+    for query in move std.mem.take(mut live.chats[i].terminal.queries) {
+        let result = live.manage(mut locks, i, query.command, query.since, false)
+        if result is .Wait { live.chats[i].terminal.queries.push(move query); continue }
+        let id = query.command.task_id
+        if !(query.target is .Transcript) && query.command.action == .Output {
+            let page = tui.TaskOutput { task_id: id.clone(), offset: query.command.offset, preview: query.target is .Preview }
+            if result is .Reply(reply) {
+                page.output = reply.output.clone()
+                page.next_offset = reply.next_offset
+                page.truncated = reply.truncated
+                page.output_unavailable = reply.output_unavailable
+            } else if result is .Error(error) {
+                page.error = error.clone()
+                page.output = error.clone()
+            }
+            tui.task_output(mut ui, page)
+            continue
+        }
+        let message = match result {
+            .Reply(reply) => terminal_task_summary(query.command, reply)
+            .Error(error) => "Tasks ${tasks.operation(query.command.action)} failed: $error"
+            _ => continue
+        }
+        if query.target is .Transcript { live.chats[i].notify(message, result is .Error(_)) }
+        else { tui.task_notice(mut ui, id, message) }
+    }
+}

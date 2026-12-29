@@ -1,0 +1,283 @@
+namespace prompts
+
+priv struct PromptCatalog {
+    selected: Map<str, std.json.Value>,
+    user_warnings: Vec<str>,
+    project_warnings: Vec<str>,
+}
+
+priv fn prompt_catalog_new() -> PromptCatalog {
+    PromptCatalog { selected: Map.new(), user_warnings: [], project_warnings: [] }
+}
+
+priv fn prompt_warn(mut catalog: PromptCatalog, location: str, text: str) {
+    if location == "project" { catalog.project_warnings.push(text.clone()) }
+    else { catalog.user_warnings.push(text.clone()) }
+}
+
+// Quote only offending plain scalar values, preserving inline comments.
+priv fn prompt_repair_line(line: str) -> str {
+    let sep = line.find(":") ?? return line.clone()
+    if sep == 0 || sep + 1 >= line.len() || !std.text.is_ascii_space(line.byte(sep + 1)) { return line.clone() }
+    for i in 0..sep {
+        let b = line.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != ' ' { return line.clone() }
+    }
+    let rest = line[sep + 1..line.len()].trim()
+    let comment = rest.find(" #") ?? rest.len()
+    let value = rest[0..comment].trim()
+    // The config decoder requires quoted dates. Skill metadata treats them as text.
+    let date = value.len() >= 10 && value.byte(4) == '-' && value.byte(7) == '-'
+        && std.text.is_ascii_digit(value.byte(0))
+    if !date && (line.starts_with(" ") || !value.contains(": ")) { return line.clone() }
+    for prefix in ["\"", "'", "[", "{", "|", ">"] {
+        if value.starts_with(prefix) { return line.clone() }
+    }
+    "${line[0..sep]}: ${json.s(value).encode()}${rest[comment..rest.len()]}"
+}
+
+priv fn prompt_frontmatter(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 3
+    while (std.sys.Fs.read_some_max(fd, mut buffer, 4096) ?? 0) > 0 {
+        if buffer.len() < 3 { continue }
+        if buffer.byte(0) != '-' || buffer.byte(1) != '-' || buffer.byte(2) != '-' { return "" }
+        while at + 2 < buffer.len() {
+            if buffer.byte(at) == '-' && buffer.byte(at + 1) == '-' && buffer.byte(at + 2) == '-' {
+                return buffer.to_str_range(3, at) ?? ""
+            }
+            at += 1
+        }
+    }
+    ""
+}
+
+// PyYAML values become strings in skill metadata, including lists and maps.
+priv fn prompt_yaml_text(value: std.json.Value, nested: bool) -> str {
+    if value.is_null() { return "None" }
+    if value.as_bool() is .Some(flag) { return if flag { "True" } else { "False" } }
+    if value.as_str() is .Some(text) {
+        if !nested { return text }
+        let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+        let escaped = text.replace("\\", "\\\\").replace(quote, "\\$quote")
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        return "$quote$escaped$quote"
+    }
+    if value.is_array() {
+        let items = json.items(value).map { item => prompt_yaml_text(item, true) }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    if value.is_object() {
+        let fields: Vec<str> = []
+        for name in json.keys(value) {
+            fields.push("${prompt_yaml_text(json.s(name), true)}: ${prompt_yaml_text(json.get(value, name), true)}")
+        }
+        return "{${std.text.join(fields, ", ")}}"
+    }
+    value.encode()
+}
+
+priv fn prompt_metadata(raw: std.json.Value) -> std.json.Value {
+    if !raw.is_object() { return .Null }
+    let metadata = json.obj([])
+    for name in json.keys(raw) { json.set(mut metadata, name, json.s(prompt_yaml_text(json.get(raw, name), false))) }
+    metadata
+}
+
+priv fn prompt_allowed_tools(raw: std.json.Value) -> std.json.Value {
+    if !raw.is_array() { return .Null }
+    json.arr(json.items(raw).map { item => json.s(prompt_yaml_text(item, false)) })
+}
+
+priv fn prompt_no_invocation(value: std.json.Value) -> bool {
+    if value.as_bool() is .Some(flag) { return flag }
+    let text = (value.as_str() ?? "").trim().lower()
+    text == "true" || text == "yes" || text == "1"
+}
+
+pub fn load_skill(path: str, location: str) -> std.json.Value needs { std.sys.Fs } {
+    if !kc.is_file(path) { return .Null }
+    let yaml_text = prompt_frontmatter(path)
+    if yaml_text == "" { return .Null }
+    // Share YAML scalar and alias handling without applying the config schema.
+    let fields = cfg.read_yaml(yaml_text) catch {
+        cfg.Invalid { .. } => {
+            let repaired = std.text.join(yaml_text.lines().map { line => prompt_repair_line(line) }, "\n")
+            cfg.read_yaml(repaired) ?? return .Null
+        },
+    }
+    if !json.has(fields, "description") { return .Null }
+    let description = prompt_yaml_text(json.get(fields, "description"), false)
+    if description.is_empty() { return .Null }
+    let directory = std.path.parent(path) ?? ""
+    let raw_name = json.get(fields, "name")
+    let name = if raw_name.is_null() { "" } else { prompt_yaml_text(raw_name, false).trim() }
+    if name == "" { name = std.path.file_name(directory) ?? "" }
+    let license = json.get(fields, "license")
+    let metadata = prompt_metadata(json.get(fields, "metadata"))
+    let short = json.get(metadata, "short-description").as_str() ?? description.clone()
+    json.obj([
+        ("name", json.s(name)), ("description", json.s(description)), ("short_description", json.s(short)),
+        ("location", json.s(location)), ("skill_path", json.s(kc.resolve(path))), ("base_dir", json.s(kc.resolve(directory))),
+        ("license", if license.is_null() { .Null } else { json.s(prompt_yaml_text(license, false)) }),
+        ("allowed_tools", prompt_allowed_tools(json.get(fields, "allowed-tools"))), ("metadata", metadata),
+        ("disable_model_invocation", json.b(prompt_no_invocation(json.get(fields, "disable-model-invocation")))),
+    ])
+}
+
+priv fn prompt_collect_skill(mut catalog: PromptCatalog, path: str, location: str) needs { std.sys.Fs } {
+    let skill = load_skill(path, location)
+    if skill.is_null() { return }
+    let name = json.str(skill, "name")
+    let folder = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    if name != folder {
+        prompt_warn(mut catalog, location, "skill name \"$name\" should match directory name \"$folder\":\n- [$location] $path")
+    }
+    if catalog.selected.get_view(name) is .Some(old) {
+        let prev = json.str(old, "skill_path")
+        let new_path = json.str(skill, "skill_path")
+        if prev == new_path { return }
+        let prior = json.str(old, "location")
+        prompt_warn(mut catalog, location, "duplicate \"$name\" skill:\n- [$prior] $prev\n- [$location] $new_path (using this)")
+    }
+    catalog.selected.insert(move name, move skill)
+}
+
+priv fn prompt_scan_skills(mut catalog: PromptCatalog, root: str, location: str) needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    let visited = std.Set.new<str>()
+    while !pending.is_empty() {
+        let path = pending.pop() ?? ""
+        let real = std.path.resolve(path) ?? continue
+        if !visited.insert(move real) { continue }
+        let entries = std.sys.Fs.list(path) ?? continue
+        let nested: Vec<str> = []
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let child = std.path.join(path, entry.name)
+            if entry.kind is .Dir || (entry.kind is .Symlink && kc.is_dir(child)) {
+                nested.push(move child)
+            } else if entry.name == "SKILL.md" { prompt_collect_skill(mut catalog, child, location) }
+        }
+        nested.sort()
+        nested.reverse()
+        pending.append_move(move nested)
+    }
+}
+
+priv fn prompt_catalog(home: str, work_dir: str) -> PromptCatalog needs { std.sys.Fs } {
+    let catalog = prompt_catalog_new()
+    let seen = std.Set.new<str>()
+    for dir in [".claude", ".klaude", ".agents", ".config/agents"] {
+        let root = "$home/$dir/skills"
+        let _ = seen.insert(kc.resolve(root))
+        prompt_scan_skills(mut catalog, root, "user")
+    }
+    // Deduplicate symlinked roots at their highest priority before loading farthest first.
+    let roots: Vec<str> = []
+    for dir in prompt_parents(kc.resolve(work_dir), "") {
+        for scope in [".agents/skills", ".claude/skills"] {
+            let candidate = std.path.join(dir, scope)
+            if !kc.is_dir(candidate) { continue }
+            let resolved = kc.resolve(candidate)
+            if seen.insert(resolved.clone()) { roots.push(move resolved) }
+        }
+    }
+    roots.reverse()
+    for root in roots { prompt_scan_skills(mut catalog, root, "project") }
+    catalog
+}
+
+priv fn prompt_sort_skills(mut skills: Vec<std.json.Value>) {
+    skills.sort_by_key { skill => "${json.str(skill, "location")}/${json.str(skill, "name")}" }
+}
+
+priv fn PromptCatalog.skills(catalog: PromptCatalog) -> Vec<std.json.Value> {
+    let skills = catalog.selected.values()
+    prompt_sort_skills(mut skills)
+    skills
+}
+
+pub fn skills(home: str, work_dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    prompt_catalog(home, work_dir).skills()
+}
+
+priv fn PromptCatalog.warnings(mut catalog: PromptCatalog) -> std.json.Value {
+    if catalog.project_warnings.is_empty() && catalog.user_warnings.is_empty() { return json.obj([]) }
+    catalog.project_warnings.sort()
+    catalog.user_warnings.sort()
+    json.obj([("user", prompt_string_array(catalog.user_warnings)), ("project", prompt_string_array(catalog.project_warnings))])
+}
+
+pub fn skill_view(home: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let catalog = prompt_catalog(home, work_dir)
+    json.obj([("skills", json.arr(catalog.skills())), ("skill_warnings", catalog.warnings())])
+}
+
+priv fn prompt_anchor(path: str, work_dir: str) -> str needs { std.sys.Fs } {
+    let resolved = if std.path.is_abs(path) { kc.resolve(path) } else { kc.resolve(std.path.join(work_dir, path)) }
+    if kc.is_dir(resolved) { return resolved }
+    std.path.parent(resolved) ?? ""
+}
+
+priv fn prompt_under(path: str, dir: str) -> bool {
+    path == dir || path.starts_with("$dir/") || (dir == "/" && path.starts_with("/"))
+}
+
+pub fn skills_near(paths: Vec<str>, work_dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let base = kc.resolve(work_dir)
+    let anchors = std.Set.new<str>()
+    let roots = Map.new<str, u64>()
+    for path in paths {
+        if path.starts_with("klaude://") { continue }
+        let anchor = prompt_anchor(path, base)
+        if anchor == "" || !anchors.insert(anchor.clone()) { continue }
+        let inside = prompt_under(anchor, base)
+        let boundary = if inside { base.clone() } else { prompt_repo(anchor, ".git") }
+        if boundary == "" { boundary = anchor.clone() }
+        let dirs = prompt_parents(anchor, boundary)
+        for i in 0..dirs.len() {
+            if inside && dirs[i] == base { continue }
+            let depth = dirs.len() - i - 1
+            for scope in [".agents/skills", ".claude/skills"] {
+                let candidate = std.path.join(dirs[i], scope)
+                if !kc.is_dir(candidate) { continue }
+                let resolved = kc.resolve(candidate)
+                if !roots.contains(resolved) || (roots.get(resolved) ?? 0) < depth {
+                    roots.insert(move resolved, depth)
+                }
+            }
+        }
+    }
+    let sorted = roots.keys()
+    sorted.sort_by_key { path => roots.get(path) ?? 0 }
+    let selected = Map.new<str, std.json.Value>()
+    let depths = Map.new<str, u64>()
+    for root in sorted {
+        let catalog = prompt_catalog_new()
+        prompt_scan_skills(mut catalog, root, "project")
+        for skill in move catalog.selected.values() {
+            let name = json.str(skill, "name")
+            depths.insert(name.clone(), roots.get(root) ?? 0)
+            selected.insert(move name, move skill)
+        }
+    }
+    let result = selected.values()
+    result.sort_by_key { skill => std.Reverse.new(depths.get(json.str(skill, "name")) ?? 0) }
+    result
+}
+
+pub fn resolve_skill(name: str, skills: Vec<std.json.Value>, nested: Vec<std.json.Value>) -> std.json.Value {
+    let names: Vec<str> = [name.clone()]
+    if name.contains(":") {
+        let parts = name.split(":")
+        names.push(parts[parts.len() - 1].clone())
+    }
+    for key in names {
+        for group in nested { if json.str(group, "name") == key { return group.clone() } }
+        for group in skills { if json.str(group, "name") == key { return group.clone() } }
+    }
+    .Null
+}

@@ -1,0 +1,76 @@
+namespace tui
+
+test "foreground shell events, escaped raw envelopes and replay have the same transcript" {
+    let ui = new("", "/work", "s")
+    let events = json.items(json.parse(r#"[
+      {"type":"UserMessageEvent","data":{"content":"!printf '<hey> & hi'"}},
+      {"type":"BashCommandStartEvent","data":{"command":"printf '<hey> & hi'"}},
+      {"type":"BashCommandOutputDeltaEvent","data":{"content":"<hey> & "}},
+      {"type":"BashCommandOutputDeltaEvent","data":{"content":"hi\n"}},
+      {"type":"BashCommandEndEvent","data":{"exit_code":-15,"cancelled":false}}
+    ]"#))
+    for e in events { apply_event(mut ui, .Protocol(e.clone())) }
+    assert !ui.busy && ui.tape.users == 1 && ui.tape.entries.len() == 2
+    let style = TuiStyle { width: 80, theme: .Plain }
+    let group = TuiGroup.Empty
+    let user = tui_render_entry(ui.tape.entries[0], style, mut group)
+    let output = tui_render_entry(ui.tape.entries[1], style, mut group)
+    assert user[0].trim_end() == "❯ printf '<hey> & hi'"
+    assert output == ["", "            <hey> & hi", "            Command exited with code -15"]
+    let live = new("", "/work", "s")
+    apply_event(mut live, .LocalStart { command: "printf '<hey> & hi'", raw_index: 9 })
+    apply_event(mut live, .LocalOutput("<hey> & "))
+    apply_event(mut live, .LocalOutput("hi\n"))
+    assert live.busy && live.tape.shell_lines == 1 && live.tape.raw == 10
+    apply_event(mut live, .LocalEnd(kc.BashRecord { output: "<hey> & hi\n", code: .Some(-15) }))
+    assert !live.busy && live.tape.users == 1 && live.tape.entries.len() == 2
+    group = .Empty
+    assert live.tape.entries[0].raw == 9
+    assert tui_render_entry(live.tape.entries[0], style, mut group) == user
+    assert tui_render_entry(live.tape.entries[1], style, mut group) == output
+    history(mut ui, json.items(json.parse(r#"[
+        {"type":"UserMessage","data":{"source":"bash_mode","parts":[{"type":"text","text":"<bash-input>printf '&lt;hey&gt; &amp; hi'</bash-input>\n<bash-stdout>Command exited with code -15\n&lt;hey&gt; &amp; hi\n</bash-stdout>"}]}}
+    ]"#)))
+    assert ui.tape.users == 1 && ui.tape.entries.len() == 2
+    group = .Empty
+    assert tui_render_entry(ui.tape.entries[0], style, mut group) == user
+    assert tui_render_entry(ui.tape.entries[1], style, mut group) == output
+}
+
+test "shell output retains its five-line live tail, partial last line and cancellation result" {
+    let ui = new("", "/work", "main")
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandStartEvent","data":{"command":"echo output"}}"#)))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandOutputDeltaEvent","data":{"content":"a\nb\nc\nd\ne\nf\npartial"}}"#)))
+    assert ui.busy
+    let rows = tui_shell_rows(ui.tape.shell, TuiStyle { theme: .Plain }, ui.tape.shell_lines)
+    assert rows.len() == 7 && rows[0].contains("more 1 lines") && rows[6].contains("partial")
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandEndEvent","data":{"cancelled":true}}"#)))
+    assert !ui.busy && ui.tape.shell == ""
+    assert ui.tape.entries[0].text.ends_with("partial\nCommand cancelled")
+}
+
+test "long foreground commands keep a stable live tail and the final bounded result" {
+    let ui = new("", "/work", "main")
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandStartEvent","data":{"command":"long"}}"#)))
+    let chunk = std.text.repeat("1234567890\n", 100_000)
+    for text in [chunk, "a\nb\nc\nd\ne\nf\n", "中文"] {
+        let data = json.obj([("content", json.s(text))])
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("BashCommandOutputDeltaEvent")), ("data", data)])))
+    }
+    let rows = tui_shell_rows(ui.tape.shell, TuiStyle { theme: .Plain }, ui.tape.shell_lines)
+    assert rows.len() == 7 && rows[0].contains("more 100001 lines")
+    assert rows[1].trim() == "b" && rows[5].trim() == "f" && rows[6].trim() == "中文"
+    assert ui.tape.shell.len() < 100_000
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandEndEvent","data":{"exit_code":0,"output":"Saved to log"}}"#)))
+    assert ui.tape.entries[0].text == "Saved to log"
+    assert ui.tape.shell_lines == 0 && ui.tape.shell == ""
+}
+
+test "cancelled local commands keep partial output and reset the live stream" {
+    let ui = new("", "/work", "s")
+    apply_event(mut ui, .LocalStart { command: "echo partial", raw_index: 0 })
+    apply_event(mut ui, .LocalOutput("半截\n"))
+    apply_event(mut ui, .LocalEnd(kc.BashRecord { output: "", cancelled: true }))
+    assert !ui.busy && ui.tape.shell == "" && ui.tape.shell_lines == 0
+    assert ui.tape.entries[1].text == "半截\nCommand cancelled"
+}

@@ -1,0 +1,208 @@
+namespace ctx
+
+// Keep both coordinates without copying the entire event log.
+priv struct CtxHistory {
+    events: [std.json.Value],
+    lines: Vec<u64>,
+    start: u64,
+    previous: std.json.Value = .Null,
+    previous_index: i64 = -1,
+}
+
+priv fn ctx_history(events: Vec<std.json.Value>) -> CtxHistory {
+    let scan = sessions.scan(events)
+    let start = scan.first_kept ?? 0
+    let history = CtxHistory { events: events.view_of(), lines: scan.active, start }
+    let i = history.lines.len()
+    while i > 0 {
+        i -= 1
+        let row = events[history.lines[i]]
+        if sessions.entry_kind(row) != "CompactionEntry" { continue }
+        history.previous = json.get(row, "data")
+        history.previous_index = i.to_i64()
+        break
+    }
+    history
+}
+
+priv fn ctx_row(h: CtxHistory, i: u64) -> view std.json.Value from { h } { h.events[h.lines[i]] }
+priv fn ctx_kind(h: CtxHistory, i: u64) -> str { sessions.entry_kind(ctx_row(h, i)) }
+
+priv fn ctx_collect(h: CtxHistory, start: u64, end: u64) -> Vec<std.json.Value> {
+    let messages: Vec<std.json.Value> = []
+    if start >= end { return messages }
+    for i in start..end {
+        let row = ctx_row(h, i)
+        let kind = sessions.entry_kind(row)
+        match kind {
+            "UserMessage" | "DeveloperMessage" | "AssistantMessage" | "ToolResultMessage" => {
+                let data = json.get(row, "data")
+                if !json.has(data, "role") {
+                    let role = match kind {
+                        "UserMessage" => "user",
+                        "DeveloperMessage" => "developer",
+                        "AssistantMessage" => "assistant",
+                        _ => "tool",
+                    }
+                    json.set(mut data, "role", json.s(role))
+                }
+                messages.push(move data)
+            },
+            "ForkSummaryEntry" => messages.append_move(sessions.messages([row.to_owned()])),
+            _ => (),
+        }
+    }
+    messages
+}
+
+// The historical cut heuristic deliberately differs from request preflight.
+priv fn ctx_history_size(row: std.json.Value) -> u64 {
+    let kind = sessions.entry_kind(row)
+    if kind == "ForkSummaryEntry" {
+        let projected = sessions.messages([row.clone()])
+        return (std.text.char_count(kc.session_text(projected[0])) + 3) / 4
+    }
+    let .Some(data) = row.get_view("data") else { return 0 }
+    let chars: u64 = 0
+    match kind {
+        "UserMessage" | "DeveloperMessage" | "AssistantMessage" | "SystemMessage" => (),
+        "ToolResultMessage" => chars = std.text.char_count(json.str(data, "output_text")),
+        _ => return 0,
+    }
+    if data.get_view("parts") is .Some(parts) {
+        if parts is .List { items } {
+            for i in 0..items.len() {
+                let part = items.get(i)
+                match json.str(part, "type") {
+                    "text" if kind != "ToolResultMessage" => chars += std.text.char_count(json.str(part, "text")),
+                    "thinking_text" if kind == "AssistantMessage" => chars += std.text.char_count(json.str(part, "text")),
+                    "tool_call" if kind == "AssistantMessage" => {
+                        chars += std.text.char_count(json.str(part, "tool_name"))
+                        chars += std.text.char_count(json.str(part, "arguments_json"))
+                    },
+                    "image_url" | "image_file" if kind == "UserMessage" || kind == "ToolResultMessage" => chars += 1200,
+                    _ => (),
+                }
+            }
+        }
+    }
+    std.num.max(1u64, (chars + 3) / 4)
+}
+
+priv fn ctx_successful_usage(row: std.json.Value) -> std.json.Value {
+    if sessions.entry_kind(row) != "AssistantMessage" { return .Null }
+    let .Some(data) = row.get_view("data") else { return .Null }
+    let stop = json.str(data, "stop_reason")
+    if stop == "error" || stop == "aborted" { return .Null }
+    json.get(data, "usage")
+}
+
+priv fn ctx_tokens_before(h: CtxHistory, estimate: bool) -> Option<u64> {
+    let i = h.lines.len()
+    while i > 0 {
+        i -= 1
+        let usage = ctx_successful_usage(ctx_row(h, i))
+        if usage.is_object() {
+            return .Some(json.get(usage, "context_size").as_u64() ?? (json.u64(usage, "input_tokens") + json.u64(usage, "output_tokens")))
+        }
+    }
+    if !estimate { return .None }
+    let tokens: u64 = 0
+    for line in h.lines { tokens += ctx_history_size(h.events[line]) }
+    .Some(tokens)
+}
+
+priv fn ctx_anchor(h: CtxHistory, cut: u64) -> u64 {
+    if ctx_kind(h, cut) != "DeveloperMessage" { return cut }
+    for i in (cut + 1)..h.lines.len() {
+        let kind = ctx_kind(h, i)
+        if kind == "UserMessage" || kind == "AssistantMessage" { return i }
+    }
+    let i = cut
+    while i > h.start {
+        i -= 1
+        let kind = ctx_kind(h, i)
+        if kind == "UserMessage" || kind == "AssistantMessage" { return i }
+    }
+    h.start
+}
+
+priv fn ctx_keep_tool_step(h: CtxHistory, cut: u64) -> u64 {
+    let answered = Set<str>.new()
+    let i = cut
+    while i > h.start {
+        i -= 1
+        let row = ctx_row(h, i)
+        let .Some(data) = row.get_view("data") else { continue }
+        match sessions.entry_kind(row) {
+            "ToolResultMessage" => { answered.insert(json.str(data, "call_id")) },
+            "AssistantMessage" => {
+                for p in json.array(data, "parts") {
+                    if json.str(p, "type") == "tool_call" && !answered.contains(json.str(p, "call_id")) { return i }
+                }
+                return cut
+            },
+            _ => (),
+        }
+    }
+    cut
+}
+
+priv fn ctx_cut(h: CtxHistory, keep: u64) -> u64 {
+    let tokens: u64 = 0
+    let i = h.lines.len()
+    while i > h.start {
+        i -= 1
+        let size = ctx_history_size(ctx_row(h, i))
+        tokens += size
+        if tokens < keep || size == 0 { continue }
+        let kind = ctx_kind(h, i)
+        if kind == "ToolResultMessage" || kind == "ForkSummaryEntry" { continue }
+        return ctx_keep_tool_step(h, ctx_anchor(h, i))
+    }
+    h.start
+}
+
+priv fn ctx_task_start(h: CtxHistory, cut: u64) -> u64 {
+    if ctx_kind(h, cut) == "UserMessage" { return cut }
+    let i = cut
+    while i > h.start {
+        i -= 1
+        if ctx_kind(h, i) == "UserMessage" { return i }
+    }
+    cut
+}
+
+priv fn ctx_brief(kind: str, count: u64, preview: str) -> std.json.Value {
+    json.obj([("item_type", json.s(kind)), ("count", json.u(count)), ("preview", json.s(preview))])
+}
+
+priv fn ctx_flush_tools(mut counts: Map<str, u64>, mut out: Vec<std.json.Value>) {
+    for name in counts.keys_view() {
+        out.push(ctx_brief(name, counts.get(name) ?? 0, ""))
+    }
+    counts.clear()
+}
+
+priv fn ctx_kept(h: CtxHistory, cut: u64) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    let tools = Map<str, u64>.new()
+    for i in cut..h.lines.len() {
+        let row = ctx_row(h, i)
+        let .Some(data) = row.get_view("data") else { continue }
+        let kind = sessions.entry_kind(row)
+        if kind == "ToolResultMessage" {
+            let name = json.str(data, "tool_name").trim()
+            let count = tools.get(name) ?? 0
+            tools.insert(move name, count + 1)
+        } else if kind == "UserMessage" || kind == "AssistantMessage" {
+            ctx_flush_tools(mut tools, mut result)
+            let text = ctx_omit_images(kc.session_text(data)).trim().replace("\n", " ")
+            if text.is_empty() && kind == "AssistantMessage" { continue }
+            let label = if kind == "UserMessage" { "User" } else { "Assistant" }
+            result.push(ctx_brief(label, 1, strings.truncate(text, 30, "...")))
+        }
+    }
+    ctx_flush_tools(mut tools, mut result)
+    json.arr(result)
+}

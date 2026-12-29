@@ -1,0 +1,319 @@
+namespace tui
+
+// A tape contains display events, never provider request bodies or credentials.
+// Only completed blocks enter scrollback. Active streams belong to their session.
+@derive(Copy, Eq)
+priv enum TuiKind {
+    User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer, Error, Retry, Notice
+    Recap, Summary, RewindSummary, Metadata, Todo, Interrupt, SideQuestion, Child
+}
+
+priv enum TuiReport {
+    Stored { index: u64, calls: Vec<u64> }
+    Background(ShellReport)
+}
+
+priv struct TuiEntry {
+    kind: TuiKind
+    text: str = ""
+    child: str = ""
+    raw: u64 = 0
+    data: std.json.Value = .Null
+    name: str = ""
+    call_id: str = ""
+    args: std.json.Value = .Null
+    reports: Vec<TuiReport> = []
+    repeat_wait: bool = false
+}
+
+priv struct TuiStream {
+    child: str = ""
+    text: str = ""
+    thinking: str = ""
+    markdown: Option<TuiLiveMarkdown> = .None
+}
+
+priv struct TuiTape {
+    shell: str = ""
+    shell_lines: u64 = 0
+    reported: Set<str> = Set.new()
+    child_calls: Map<str, Vec<u64>> = Map.new()
+    entries: Vec<TuiEntry> = []
+    live: Vec<TuiStream> = [TuiStream {}]
+    calls: Vec<TuiEntry> = []
+    raw: u64 = 0
+    users: u64 = 0
+    usage: TuiUsage = TuiUsage {}
+    last_error: str = ""
+}
+
+priv fn tui_data(event: std.json.Value) -> std.json.Value {
+    if event.get_view("data") is .Some(v) && v is .Object { .. } { return v.to_owned() }
+    event.clone()
+}
+
+priv fn tui_event_kind(event: std.json.Value) -> str {
+    let kind = json.str(event, "type")
+    if kind != "" { return kind }
+    match json.str(event, "role") {
+        "user" => "UserMessage"
+        "assistant" => "AssistantMessage"
+        "tool" => "ToolResultMessage"
+        "developer" => "DeveloperMessage"
+        _ => ""
+    }
+}
+
+priv fn tui_content(data: std.json.Value) -> str {
+    let direct = json.first(data, ["content", "text", "message", "output_text"])
+    if direct != "" { return direct }
+    let s = ""
+    for part in json.array(data, "parts") {
+        if json.str(part, "type") == "text" { s.push(json.str(part, "text")) }
+        if json.str(part, "type") == "image_file" && s == "" { s.push("[image]") }
+    }
+    s
+}
+
+priv fn tui_live_index(mut tape: TuiTape, child: str) -> u64 {
+    if child == "" { return 0 }
+    for i in 1..tape.live.len() {
+        if tape.live[i].child == child { return i }
+    }
+    tape.live.push(TuiStream { child: child.clone() })
+    tape.live.len() - 1
+}
+
+priv fn tui_flush(mut tape: TuiTape, child: str) {
+    let i = tui_live_index(mut tape, child)
+    if i == 0 && tape.live[i].thinking == "" && tape.live[i].text == "" { return }
+    let stream = if i == 0 { std.mem.replace(mut tape.live[0], TuiStream {}) }
+        else { tape.live.try_remove(i) ?? return }
+    if stream.thinking.trim() != "" {
+        tape.entries.push(TuiEntry { kind: .Thinking, child: child.clone(), text: move stream.thinking })
+    }
+    if stream.text.trim() != "" {
+        tape.entries.push(TuiEntry { kind: .Assistant, child: child.clone(), text: move stream.text })
+    }
+}
+
+priv fn tui_call_index(tape: TuiTape, child: str, call: str) -> Option<u64> {
+    for i in 0..tape.calls.len() {
+        if tape.calls[i].child == child && tape.calls[i].call_id == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tui_call(mut tape: TuiTape, data: std.json.Value, child: str) {
+    let call = json.first(data, ["call_id", "tool_call_id", "id"])
+    let name = json.first(data, ["name", "tool_name"])
+    let args = json.get(data, "args")
+    if args is .Null { args = json.get(data, "arguments") }
+    if args is .Null { args = json.get(data, "arguments_json") }
+    if args.as_str() is .Some(text) { args = json.parse(text) }
+    tui_start_call(mut tape, TuiEntry { kind: .Tool, child: child.clone(), name, call_id: call, args })
+}
+
+priv fn tui_start_call(mut tape: TuiTape, move entry: TuiEntry) {
+    if entry.call_id != "" && tui_call_index(tape, entry.child, entry.call_id) is .Some(_) { return }
+    tape.calls.push(move entry)
+}
+
+priv fn tui_result(mut tape: TuiTape, data: std.json.Value, child: str) {
+    let call = json.first(data, ["call_id", "tool_call_id", "id"])
+    let name = json.first(data, ["name", "tool_name"])
+    let entry = TuiEntry { kind: .Tool, call_id: call.clone(), name, child: child.clone() }
+    if tui_call_index(tape, child, call) is .Some(i) {
+        if tape.calls.try_remove(i) is .Some(active) { entry = active }
+    }
+    if entry.name == "" { entry.name = json.first(data, ["name", "tool_name"]) }
+    if entry.args is .Null { entry.args = json.get(data, "args") }
+    let result = json.first(data, ["result", "output_text", "content", "text"])
+    if result != "" { entry.text = result }
+    entry.data = json.obj([
+        ("status", json.get(data, "status")), ("exit_code", json.get(data, "exit_code")),
+        ("ui_extra", json.get(data, "ui_extra")), ("task_metadata", json.get(data, "task_metadata"))
+    ])
+    tui_claim_reports(mut tape, mut entry)
+    tape.entries.push(entry)
+}
+
+priv fn tui_finish_calls(mut tape: TuiTape, child: str) {
+    let i = 0u64
+    while i < tape.calls.len() {
+        if tape.calls[i].child != child { i += 1 }
+        else if tape.calls.try_remove(i) is .Some(entry) {
+            entry.data = json.obj([("status", json.s("aborted"))])
+            tape.entries.push(entry)
+        }
+    }
+}
+
+priv fn tui_assistant(mut tape: TuiTape, data: std.json.Value, child: str) {
+    let index = tui_live_index(mut tape, child)
+    let parts = json.array(data, "parts")
+    let reasoning = ""
+    let answer = ""
+    for part in parts {
+        match json.str(part, "type") {
+            "thinking_text" | "thinking" | "reasoning" => reasoning.push(tui_content(part))
+            "text" => answer.push(json.str(part, "text"))
+            _ => ()
+        }
+    }
+    if answer == "" { answer = json.first(data, ["content", "text"]) }
+    // The final assistant body supersedes provisional deltas for this step.
+    if reasoning != "" { tape.live[index].thinking = reasoning }
+    if answer != "" { tape.live[index].text = answer }
+    tui_flush(mut tape, child)
+    for part in parts {
+        if json.str(part, "type") == "tool_call" { tui_call(mut tape, part, child) }
+    }
+    if child == "" && json.str(data, "stop_reason") != "error" { tui_add_usage(mut tape.usage, json.get(data, "usage")) }
+}
+
+priv fn tui_child(session: str, source: str) -> str {
+    if source != "" && session != "" && source != session { source.clone() } else { "" }
+}
+
+priv fn tui_delta(mut tape: TuiTape, child: str, text: str, thinking: bool) {
+    let i = tui_live_index(mut tape, child)
+    if thinking { tape.live[i].thinking.push(text) }
+    else { tape.live[i].text.push(text) }
+}
+
+priv fn tui_notice(mut tape: TuiTape, child: str, text: str, error: bool, retry: bool = false, extra: std.json.Value = .Null) {
+    tui_flush(mut tape, child)
+    let block: TuiKind = if retry { .Retry } else if error { .Error } else { .Notice }
+    if error && !retry && child == "" { tape.last_error = text.clone() }
+    tape.entries.push(TuiEntry { kind: block, text: text.clone(), child: child.clone(), data: extra.clone() })
+}
+
+priv fn tui_finish_stream(mut tape: TuiTape, child: str) {
+    tui_flush(mut tape, child)
+    tui_finish_calls(mut tape, child)
+}
+
+priv fn tui_slow_tool(mut tape: TuiTape, child: str, name: str, seconds: u64) {
+    if name == "Agent" { return }
+    tui_notice(mut tape, child, "Warning: $name has been running for ${tui_duration(seconds)}", false)
+}
+
+priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
+    let kind = tui_event_kind(event)
+    let data = tui_data(event)
+    let source = strings.or_else(json.str(data, "session_id"), json.str(event, "session_id"))
+    let child = tui_child(session, source)
+    let raw = if json.has(event, "raw_index") { json.u64(event, "raw_index") } else { tape.raw }
+    if child == "" && (json.has(event, "raw_index") || kind.ends_with("Message") || kind.ends_with("Entry") ||
+        kind.ends_with("Item")) { tape.raw = tui_max(tape.raw, raw + 1) }
+    match kind {
+        "text" | "assistant_delta" | "AssistantTextDeltaEvent" => tui_delta(mut tape, child, tui_content(data), false)
+        "thinking" | "thinking_delta" | "ThinkingDeltaEvent" => tui_delta(mut tape, child, tui_content(data), true)
+        "AssistantMessage" | "assistant" => tui_assistant(mut tape, data, child)
+        "UsageEvent" if child == "" => tui_add_usage(mut tape.usage, json.get(data, "usage"))
+        "CacheHitRateEntry" | "CacheHitRateEvent" if child == "" => {
+            if json.get(data, "cache_hit_rate").is_number() && tape.usage.total.is_object() {
+                json.set(mut tape.usage.total, "cache_hit_rate", json.get(data, "cache_hit_rate"))
+            }
+        }
+        "AssistantTextEndEvent" | "ThinkingEndEvent" | "StepStartEvent" | "StepEndEvent" | "text_end" => {
+            tui_flush(mut tape, child)
+        }
+        "TaskStartEvent" => {
+            if child == "" { tape.last_error = "" }
+            else if json.get(data, "sub_agent_state").is_object() || json.str(data, "parent_session_id") != "" {
+                let state = json.get(data, "sub_agent_state")
+                let desc = json.first(state, ["sub_agent_desc", "description"])
+                tape.entries.push(TuiEntry { kind: .Child, text: desc, child, name: json.str(state, "sub_agent_type") })
+            }
+        }
+        "TaskFinishEvent" | "done" => tui_finish_stream(mut tape, child)
+        "BashCommandStartEvent" if child == "" => tui_shell_begin(mut tape)
+        "BashCommandOutputDeltaEvent" if child == "" => tui_shell_chunk(mut tape, tui_content(data))
+        "BashCommandEndEvent" if child == "" => {
+            let result = kc.BashRecord {
+                output: if json.has(data, "output") { json.str(data, "output") } else { tape.shell.clone() },
+                code: json.get(data, "exit_code").as_i64(), cancelled: json.bool(data, "cancelled"),
+            }
+            tui_shell_end(mut tape, result)
+        }
+        "UserMessage" | "UserMessageEvent" | "user" => {
+            tui_flush(mut tape, child)
+            let text = tui_content(data)
+            let origin = json.str(data, "source")
+            if child != "" && origin != "peer_message" && origin != "task_completion" { return }
+            if origin == "bash_mode" && child == "" {
+                tui_shell_history(mut tape, text, raw, data)
+                return
+            }
+            let block: TuiKind = match origin {
+                "peer_message" => .Peer
+                "task_completion" | "shell_completion" => .Callback
+                _ => .User
+            }
+            if block == .User && child == "" { tape.users += 1 }
+            let entry = TuiEntry { kind: block, text, child, raw, data }
+            if block == .Callback { tui_claim_reports(mut tape, mut entry) }
+            tape.entries.push(entry)
+        }
+        "tool" | "tool_call" | "ToolCallEvent" => {
+            tui_flush(mut tape, child)
+            tui_call(mut tape, data, child)
+        }
+        "ToolOutputDeltaEvent" | "tool_output" => {
+            let call = json.first(data, ["call_id", "tool_call_id", "id"])
+            if tui_call_index(tape, child, call) is .Some(i) {
+                tape.calls[i].text.push(tui_content(data))
+            }
+        }
+        "ToolLongRunningEvent" => {
+            let seconds = std.num.max(0.0, json.f64(data, "elapsed_seconds")).to_u64()
+            tui_slow_tool(mut tape, child, json.str(data, "tool_name"), seconds)
+        }
+        "ToolResultMessage" | "ToolResultEvent" | "tool_result" => tui_result(mut tape, data, child)
+        "DeveloperMessage" | "DeveloperMessageEvent" => {
+            let item = if json.has(data, "item") { json.get(data, "item") } else { data.clone() }
+            tape.entries.push(TuiEntry { kind: .Developer, child, data: json.get(item, "ui_extra") })
+        }
+        "TaskMetadataItem" | "TaskMetadataEvent" => {
+            tui_flush(mut tape, child)
+            let item = if json.has(data, "metadata") { json.get(data, "metadata") } else { data.clone() }
+            if child == "" { tui_child_costs(mut tape.usage, item) }
+            tape.entries.push(TuiEntry { kind: .Metadata, child, data: item })
+        }
+        "error" | "ErrorEvent" | "StreamErrorItem" | "NoticeEvent" | "notice" => {
+            let retry = json.bool(data, "can_retry") || json.bool(data, "retryable")
+            let error = json.bool(data, "is_error") || (kind != "NoticeEvent" && kind != "notice")
+            let text = json.first(data, ["error_message", "error", "content", "text", "message"])
+            tui_notice(mut tape, child, text, error, retry, json.get(data, "ui_extra"))
+        }
+        "interrupt" | "InterruptEvent" | "InterruptEntry" => {
+            tui_flush(mut tape, child)
+            tui_finish_calls(mut tape, child)
+            if !json.has(data, "show_notice") || json.bool(data, "show_notice") {
+                tape.entries.push(TuiEntry { kind: .Interrupt, child, text: "Interrupted" })
+            }
+        }
+        "CompactionEntry" | "CompactionEndEvent" => {
+            if !json.bool(data, "aborted") {
+                if child == "" && json.str(data, "reason") != "handoff" { tape.usage.compactions += 1 }
+                tape.entries.push(TuiEntry { kind: .Summary, child, raw, text: json.str(data, "summary"), data })
+            }
+        }
+        "ForkSummaryEntry" | "ForkSummaryEvent" | "RewindEntry" | "RewindEvent" => {
+            let text = json.str(data, "summary")
+            tape.entries.push(TuiEntry { kind: .RewindSummary, child, raw, text, data })
+        }
+        "AwaySummaryEntry" | "AwaySummaryEvent" | "recap" => {
+            tape.entries.push(TuiEntry { kind: .Recap, child, text: tui_content(data) })
+        }
+        "TodoChangeEvent" | "todos" => tape.entries.push(TuiEntry { kind: .Todo, child, data })
+        "TaskFileChangeSummaryEntry" | "TaskFileChangeSummaryEvent" if child == "" => tui_flush(mut tape, child)
+        "SideQuestionEvent" | "SideQuestionEntry" | "btw" => {
+            let text = strings.or_else(json.str(data, "answer"), tui_content(data))
+            tape.entries.push(TuiEntry { kind: .SideQuestion, child, data, text })
+        }
+        _ => ()
+    }
+}

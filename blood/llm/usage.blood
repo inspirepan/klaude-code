@@ -1,0 +1,128 @@
+namespace llm
+
+// Internal token counts are inclusive. Only the provider-specific ingress may add cache or thought tokens.
+priv struct LlmMeter {
+    started: std.time.Timer,
+    created: str,
+    cost: std.json.Value,
+    model: str,
+    context_limit: std.json.Value,
+    max_tokens: std.json.Value,
+    provider: str = "",
+    first: Option<u64> = .None,
+    last: u64 = 0,
+    input: u64 = 0,
+    output: u64 = 0,
+    cached: u64 = 0,
+    written: u64 = 0,
+    hourly: u64 = 0,
+    reasoning: u64 = 0,
+    context: std.json.Value = .Null,
+    seen: bool = false,
+}
+
+pub fn cost_at(cost: std.json.Value, at: std.time.Timestamp) -> std.json.Value needs { std.sys.Fs } {
+    tokens.usage_cost_at(cost, at) { name =>
+        (try time.load_system(name)).ok().map { move zone => zone.date_time_at(at).time }
+    }
+}
+
+priv fn llm_meter(model: std.json.Value) -> LlmMeter needs { std.sys.Fs, std.sys.Clock } {
+    LlmMeter {
+        started: std.time.Timer.start(), created: kc.iso(),
+        cost: cost_at(json.get(model, "cost"), std.sys.Clock.wall()),
+        model: json.str(model, "model_id"),
+        context_limit: json.get(model, "context_limit"), max_tokens: llm_max_tokens(model),
+    }
+}
+
+priv fn llm_token(mut meter: LlmMeter) needs { std.sys.Clock } {
+    meter.last = meter.started.elapsed_ns()
+    if meter.first is .None { meter.first = .Some(meter.last) }
+}
+
+priv fn llm_meter_openai(mut meter: LlmMeter, usage: std.json.Value, chat: bool) {
+    if !usage.is_object() { return }
+    let input = if chat { "prompt_tokens" } else { "input_tokens" }
+    let output = if chat { "completion_tokens" } else { "output_tokens" }
+    if !json.has(usage, input) && !json.has(usage, output) { return }
+    let details = json.get(usage, "${input}_details")
+    meter.input = json.u64(usage, input)
+    meter.output = json.u64(usage, output)
+    meter.cached = json.u64(details, "cached_tokens")
+    meter.written = json.u64(details, "cache_write_tokens")
+    meter.reasoning = json.u64(json.get(usage, "${output}_details"), "reasoning_tokens")
+    meter.context = json.get(usage, "total_tokens")
+    meter.seen = true
+}
+
+priv fn llm_meter_anthropic(mut meter: LlmMeter, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    // Some proxies fill only message_delta. Zero in a later delta must not erase earlier counts.
+    let uncached = meter.input.saturating_sub(meter.cached).saturating_sub(meter.written)
+    if json.u64(usage, "input_tokens") > 0 { uncached = json.u64(usage, "input_tokens") }
+    if json.u64(usage, "cache_read_input_tokens") > 0 { meter.cached = json.u64(usage, "cache_read_input_tokens") }
+    let split = json.get(usage, "cache_creation")
+    let total = json.u64(usage, "cache_creation_input_tokens")
+    if split.is_object() {
+        meter.hourly = json.u64(split, "ephemeral_1h_input_tokens")
+        meter.written = if json.get(usage, "cache_creation_input_tokens") is .Null {
+            meter.hourly.saturating_add(json.u64(split, "ephemeral_5m_input_tokens"))
+        } else { total }
+    } else if total > 0 { meter.written = total }
+    meter.input = uncached.saturating_add(meter.cached).saturating_add(meter.written)
+    if json.has(usage, "output_tokens") { meter.output = json.u64(usage, "output_tokens") }
+    meter.seen = true
+}
+
+priv fn llm_meter_bedrock(mut meter: LlmMeter, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    meter.cached = json.u64(usage, "cacheReadInputTokens")
+    meter.written = json.u64(usage, "cacheWriteInputTokens")
+    meter.input = json.u64(usage, "inputTokens").saturating_add(meter.cached).saturating_add(meter.written)
+    meter.output = json.u64(usage, "outputTokens")
+    meter.context = json.get(usage, "totalTokens")
+    meter.seen = true
+}
+
+priv fn llm_either(obj: std.json.Value, wire: str, field: str) -> std.json.Value {
+    if json.has(obj, wire) { json.get(obj, wire) } else { json.get(obj, field) }
+}
+
+priv fn llm_meter_google(mut meter: LlmMeter, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    meter.input = llm_either(usage, "promptTokenCount", "prompt_token_count").as_u64() ?? 0
+    meter.cached = llm_either(usage, "cachedContentTokenCount", "cached_content_token_count").as_u64() ?? 0
+    meter.reasoning = llm_either(usage, "thoughtsTokenCount", "thoughts_token_count").as_u64() ?? 0
+    let text = llm_either(usage, "candidatesTokenCount", "candidates_token_count").as_u64() ?? 0
+    meter.output = text.saturating_add(meter.reasoning)
+    meter.context = llm_either(usage, "totalTokenCount", "total_token_count")
+    meter.seen = true
+}
+
+priv fn llm_usage(meter: LlmMeter, response_id: str) -> std.json.Value {
+    let total = meter.input.saturating_add(meter.output)
+    let usage = json.obj([
+        ("model_name", json.s(meter.model)), ("created_at", json.s(meter.created)), ("currency", json.s("USD")),
+        ("input_tokens", json.u(meter.input)), ("output_tokens", json.u(meter.output)), ("total_tokens", json.u(total)),
+        ("cached_tokens", json.u(meter.cached)), ("cache_write_tokens", json.u(meter.written)),
+        ("cache_write_1h_tokens", json.u(std.num.min(meter.hourly, meter.written))),
+        ("reasoning_tokens", json.u(meter.reasoning)),
+    ])
+    llm_string(mut usage, "provider", meter.provider)
+    llm_string(mut usage, "response_id", response_id)
+    if meter.seen {
+        json.set(mut usage, "context_size", json.u(meter.context.as_u64() ?? total))
+        json.set(mut usage, "max_tokens", meter.max_tokens)
+        llm_option(mut usage, "context_limit", meter.context_limit)
+        tokens.context(mut usage, false)
+    }
+    if meter.first is .Some(first) {
+        json.set(mut usage, "first_token_latency_ms", json.f(first.to_f64() / 1_000_000.0))
+        if meter.output > 0 && meter.last >= 150_000_000 {
+            json.set(mut usage, "throughput_tps", json.f(meter.output.to_f64() / (meter.last.to_f64() / 1_000_000_000.0)))
+        }
+    }
+    tokens.bill(mut usage, meter.cost)
+    usage
+}

@@ -1,0 +1,278 @@
+namespace cfg
+
+pub fn path(home: str) -> str { std.path.join(home, ".klaude/klaude-config.yaml") }
+
+priv fn cfg_auth_path(home: str) -> str { std.path.join(home, ".klaude/klaude-auth.json") }
+
+priv fn cfg_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b == '_' || std.text.is_ascii_alpha(b) || (i != 0 && std.text.is_ascii_digit(b))) { return false }
+    }
+    true
+}
+
+/// Only a complete expression is interpolated. Each name tries the process first.
+pub fn resolve_env(value: str, store: std.json.Value) -> std.json.Value needs { std.sys.Env } {
+    if !value.starts_with("$${") || !value.ends_with("}") { return json.s(value) }
+    let names = value[2..value.len() - 1].clone().split("|")
+    for name in names { if !cfg_env_name(name) { return json.s(value) } }
+    for name in names {
+        if std.sys.Env.var_non_empty(name) is .Some(s) { return json.s(s) }
+        let saved = json.get(json.get(store, "env"), name)
+        if !saved.is_null() { return json.s(cfg_text(saved)) }
+    }
+    .Null
+}
+
+priv fn cfg_chatgpt_signed_in(state: std.json.Value) -> bool {
+    for key in ["client_id", "access_token", "refresh_token"] {
+        if !json.get(state, key).is_str() { return false }
+    }
+    let expires: Option<i64> = try std.num.parse_i64(cfg_text(json.get(state, "expires_at")))
+    if expires is .None { return false }
+    let scopes = json.get(state, "scopes")
+    if json.has(state, "scopes") && !scopes.is_array() { return false }
+    for s in json.items(scopes) { if !s.is_str() { return false } }
+    let id = json.get(state, "id_token")
+    id.is_null() || id.is_str()
+}
+
+priv fn cfg_resolve_credentials(mut entry: std.json.Value, store: std.json.Value) needs { std.sys.Env } {
+    for field in ["api_key", "aws_access_key", "aws_secret_key", "aws_session_token", "aws_region", "aws_profile"] {
+        if json.get(entry, field).as_str() is .Some(raw) {
+            json.set(mut entry, field, resolve_env(raw, store))
+        }
+    }
+    if json.str(entry, "protocol") == "chatgpt_oauth" {
+        // Refresh and token access belong to the OAuth client.
+        json.set(mut entry, "authenticated", json.b(cfg_chatgpt_signed_in(json.get(store, "chatgpt"))))
+    }
+}
+
+priv fn cfg_missing_credentials(provider: std.json.Value) -> bool {
+    match json.str(provider, "protocol") {
+        "chatgpt_oauth" => !json.bool(provider, "authenticated"),
+        "bedrock" => json.get(provider, "aws_region").is_null() || (json.str(provider, "aws_profile") == "" &&
+            (json.get(provider, "aws_access_key").is_null() || json.get(provider, "aws_secret_key").is_null())),
+        _ => json.get(provider, "api_key").is_null(),
+    }
+}
+
+pub fn provider_available(provider: std.json.Value) -> bool {
+    !json.bool(provider, "disabled") && !cfg_missing_credentials(provider)
+}
+
+priv fn cfg_cost_defaults(mut value: std.json.Value, peak: bool) {
+    for key in ["input", "output", "cache_read", "cache_write"] {
+        if !json.has(value, key) { json.set(mut value, key, json.u(0)) }
+    }
+    if peak {
+        if !json.has(value, "windows") { json.set(mut value, "windows", json.arr([])) }
+        if !json.has(value, "timezone") { json.set(mut value, "timezone", json.s("Asia/Shanghai")) }
+    } else {
+        if !json.has(value, "currency") { json.set(mut value, "currency", json.s("USD")) }
+        if json.has(value, "peak") {
+            let p = json.get(value, "peak")
+            cfg_cost_defaults(mut p, true)
+            json.set(mut value, "peak", p)
+        }
+    }
+}
+
+priv fn cfg_parameter_defaults(mut row: std.json.Value) {
+    if !json.has(row, "fast_mode") { json.set(mut row, "fast_mode", json.b(false)) }
+    if json.has(row, "cost") {
+        let cost = json.get(row, "cost")
+        cfg_cost_defaults(mut cost, false)
+        json.set(mut row, "cost", cost)
+    }
+}
+
+priv fn cfg_model_defaults(mut model: std.json.Value) {
+    cfg_parameter_defaults(mut model)
+    if !json.has(model, "disabled") { json.set(mut model, "disabled", json.b(false)) }
+    if !json.has(model, "supports_vision") { json.set(mut model, "supports_vision", json.b(true)) }
+    if !json.has(model, "model_alias") { json.set(mut model, "model_alias", json.arr([])) }
+    if !json.has(model, "supported_efforts") { json.set(mut model, "supported_efforts", json.arr([])) }
+    let speeds = json.obj([])
+    let raw = json.get(model, "speeds")
+    for name in json.keys(raw) {
+        let tier = json.get(raw, name)
+        cfg_parameter_defaults(mut tier)
+        json.set(mut speeds, name, tier)
+    }
+    json.set(mut model, "speeds", speeds)
+}
+
+priv fn cfg_merge_model(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let merged = base.clone()
+    cfg_extend(mut merged, patch, true)
+    if json.has(patch, "speeds") && json.has(base, "speeds") {
+        let speeds = json.get(base, "speeds")
+        cfg_extend(mut speeds, json.get(patch, "speeds"), true)
+        json.set(mut merged, "speeds", speeds)
+    }
+    if json.str(base, "model_id") != json.str(merged, "model_id") && !json.has(patch, "model_label") {
+        json.remove(mut merged, "model_label")
+    }
+    merged
+}
+
+priv fn cfg_by_name(rows: Vec<std.json.Value>, key: str, name: str) -> std.json.Value {
+    for row in rows { if json.str(row, key) == name { return row.clone() } }
+    .Null
+}
+
+priv fn cfg_merge_provider(base: std.json.Value, patch: std.json.Value, path: str, mut warnings: Vec<str>) -> std.json.Value {
+    let merged = base.clone()
+    let models = json.array(base, "model_list")
+    let name = json.str(patch, "provider_name")
+    cfg_extend(mut merged, patch, true)
+    if !json.has(merged, "disabled") { json.set(mut merged, "disabled", json.b(false)) }
+    for m in json.array(patch, "model_list") {
+        let key = json.str(m, "model_name")
+        if base.is_null() { models.push(m.clone()) }
+        else if (models.find_index { row => json.str(row, "model_name") == key }) is .Some(i) {
+            let updated = cfg_merge_model(models[i], m)
+            models[i] = updated
+        } else if json.str(m, "model_id") != "" { models.push(m.clone()) }
+        else {
+            warnings.push("Warning: skipped model '$key@$name' in $path: not a builtin model and 'model_id' is not set. Remove the entry or add 'model_id'.")
+        }
+    }
+    for m in mut models { cfg_model_defaults(mut m) }
+    json.set(mut merged, "model_list", json.arr(models))
+    merged
+}
+
+priv fn cfg_merge_search(base: std.json.Value, patch: std.json.Value, store: std.json.Value) -> std.json.Value needs { std.sys.Env } {
+    let builtin = json.array(base, "providers")
+    let source = if json.has(patch, "providers") { json.array(patch, "providers") } else { builtin.clone() }
+    let providers: Vec<std.json.Value> = []
+    for item in source {
+        let row = cfg_by_name(builtin, "provider", json.str(item, "provider"))
+        cfg_extend(mut row, item, true)
+        cfg_resolve_credentials(mut row, store)
+        providers.push(row)
+    }
+    json.obj([("providers", json.arr(providers))])
+}
+
+/// Inputs are validated YAML objects. Keep secret expansion out of all save paths.
+priv fn cfg_merge(builtin: std.json.Value, user: std.json.Value, store: std.json.Value, path: str) -> std.json.Value
+    needs { std.sys.Env } {
+    let providers: Vec<std.json.Value> = []
+    let warnings: Vec<str> = []
+    let defaults = json.array(builtin, "provider_list")
+    let names: Vec<str> = []
+    for patch in json.array(user, "provider_list") {
+        let name = json.str(patch, "provider_name")
+        let base = cfg_by_name(defaults, "provider_name", name)
+        if base.is_null() && !json.has(patch, "protocol") {
+            warnings.push("Warning: skipped provider '$name' in $path: not a builtin provider and 'protocol' is not set. Remove the entry or add 'protocol'.")
+            continue
+        }
+        let row = cfg_merge_provider(base, patch, path, mut warnings)
+        if (try names.index_of(name)) is .Ok(i) { providers[i] = row }
+        else {
+            providers.push(row)
+            names.push(name.clone())
+        }
+    }
+    for base in defaults {
+        if !names.contains(json.str(base, "provider_name")) { providers.push(cfg_merge_provider(.Null, base, path, mut warnings)) }
+    }
+    for p in mut providers { cfg_resolve_credentials(mut p, store) }
+    let roles = json.get(builtin, "sub_agent_models")
+    if roles.is_null() { roles = json.obj([]) }
+    cfg_extend(mut roles, json.get(user, "sub_agent_models"), true)
+    let search = cfg_merge_search(json.get(builtin, "web_search"), json.get(user, "web_search"), store)
+    let result = json.obj([("provider_list", json.arr(providers)), ("sub_agent_models", roles), ("web_search", search),
+        ("warnings", cfg_list(warnings)), ("model_efforts", json.get(user, "model_efforts"))])
+    if !json.has(user, "model_efforts") { json.set(mut result, "model_efforts", json.obj([])) }
+    let fallback = json.obj([("sub_agent_models", json.get(builtin, "sub_agent_models"))])
+    for key in ["main_model", "fast_model", "compact_model", "sub_agent_model_decision_tree", "theme", "cache_warming"] {
+        let value = json.get(user, key)
+        if value.is_null() || value.as_str() == .Some("") { value = json.get(builtin, key) }
+        if value.is_null() && key == "cache_warming" { value = json.s("streaming") }
+        json.set(mut result, key, value)
+        if key.ends_with("_model") { json.set(mut fallback, key, json.get(builtin, key)) }
+    }
+    json.set(mut result, "_builtin", fallback)
+    result
+}
+
+priv fn cfg_load_builtin() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let path = "config/assets/builtin_config.yaml"
+    let raw = kc.asset(path)
+    if raw == "" { return cfg_error("Cannot read builtin model definitions: $path") }
+    let parsed = parse_yaml(raw, path)
+    if !json.has(parsed, "error") && json.array(parsed, "provider_list").is_empty() {
+        return cfg_error("Empty builtin model definitions: $path")
+    }
+    parsed
+}
+
+priv fn cfg_read_user(home: str) -> std.json.Value needs { std.sys.Fs } {
+    let path = path(home)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return json.obj([]),
+        std.sys.IoError { kind, .. } => return cfg_error("Cannot read $path: $kind"),
+        std.Malformed { .. } => return cfg_validation_error(path, "Invalid UTF-8"),
+    }
+    parse_yaml(raw, path)
+}
+
+priv fn cfg_read_store(home: str) -> std.json.Value needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(cfg_auth_path(home)) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.Malformed { .. } => return json.obj([]),
+        std.sys.IoError { kind, .. } => return cfg_error("Cannot read klaude-auth.json: $kind"),
+    }
+    let store = json.parse(raw)
+    json.obj([("env", json.get(store, "env")), ("chatgpt", json.get(store, "chatgpt"))])
+}
+
+priv fn cfg_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "-" }
+    "${st.modified.ns}/${st.len}"
+}
+
+pub fn fingerprint(home: str) -> str needs { std.sys.Fs } {
+    "$home/${cfg_stamp(path(home))}/${cfg_stamp(cfg_auth_path(home))}"
+}
+
+priv struct CfgFiles {
+    home: str,
+    builtin: std.json.Value,
+    user: std.json.Value,
+    store: std.json.Value,
+    stamp: str,
+}
+
+priv fn cfg_files(home: str) -> CfgFiles needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if !std.path.is_abs(home) { fail Invalid { detail: "Cannot determine the home directory." } }
+    let builtin = cfg_load_builtin()
+    if json.has(builtin, "error") { fail Invalid { detail: json.str(builtin, "error") } }
+    for attempt in 0..3 {
+        let before = fingerprint(home)
+        let user = cfg_read_user(home)
+        let store = cfg_read_store(home)
+        if attempt < 2 && before != fingerprint(home) { continue }
+        if json.has(user, "error") { fail Invalid { detail: json.str(user, "error") } }
+        if json.has(store, "error") { fail Invalid { detail: json.str(store, "error") } }
+        return CfgFiles { home: home.clone(), builtin: move builtin, user: move user, store: move store, stamp: move before }
+    }
+    fail Invalid { detail: "Cannot load configuration." }
+}
+
+priv fn cfg_combined(files: CfgFiles) -> std.json.Value needs { std.sys.Env } {
+    cfg_merge(files.builtin, files.user, files.store, path(files.home))
+}
+
+pub fn load(home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    cfg_combined(files)
+}
+

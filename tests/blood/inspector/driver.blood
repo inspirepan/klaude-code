@@ -1,0 +1,92 @@
+namespace tui
+
+// Drive the same plain Notice path used by the interactive terminal.
+priv fn inspector_notice(text: str, width: u64) -> str {
+    let ui = new("", "/work", "test")
+    apply_event(mut ui, .Notice { session_id: "", text: text.clone() })
+    let style = TuiStyle { theme: .Plain, width }
+    let previous = TuiGroup.Empty
+    let lines = tui_render_entry(ui.tape.entries[0], style, mut previous)
+    let original = text.split("\n")
+    assert lines.len() == original.len()
+    for i in 0..lines.len() {
+        assert lines[i] == "  ${original[i]}"
+        assert tui_width(lines[i]) <= width
+    }
+    std.text.join(lines, "\n")
+}
+
+// Only the Python comparison uses the historical UI event schema.
+priv fn inspector_context(usage: flow.ContextUsage) -> std.json.Value {
+    let categories: Vec<std.json.Value> = []
+    let details: Vec<std.json.Value> = []
+    for part in usage.categories {
+        let key = match part.kind {
+            .System => "system_prompt"
+            .Tools => "system_tools"
+            .Memory => "memory"
+            .Skills => "skills"
+            .Messages => "messages"
+            .Reserve => "autocompact_reserve"
+            .Free => "free"
+        }
+        let label = part.kind.label()
+        categories.push(json.obj([("key", json.s(key)), ("label", json.s(label)), ("tokens", json.u(part.tokens))]))
+        if part.entries.is_empty() { continue }
+        let rows: Vec<std.json.Value> = []
+        for pair in part.entries { rows.push(json.obj([("name", json.s(pair.0)), ("tokens", json.u(pair.1))])) }
+        details.push(json.obj([("key", json.s(key)), ("label", json.s(label)), ("hint", json.s(part.kind.unit())), ("entries", json.arr(rows))]))
+    }
+    json.obj([("model_name", json.s(usage.model_name)), ("model_label", json.s(usage.model_label)), ("model_id", json.s(usage.model_id)),
+        ("context_limit", json.u(usage.limit)), ("used_tokens", json.u(usage.used)), ("is_calibrated", json.b(usage.calibrated)),
+        ("categories", json.arr(categories)), ("details", json.arr(details))])
+}
+
+priv fn inspector_rows(rows: Vec<flow.ModelStats>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for row in rows {
+        let item = json.obj([
+            ("model_name", json.s(row.model_name)), ("model_label", json.s(row.model_label)),
+            ("provider_label", json.s(row.provider_label)), ("sub_agent_name", json.s(row.agent)),
+            ("description", json.s(row.description)), ("step_count", json.u(row.steps)), ("usage", row.usage.clone()),
+        ])
+        if row.provider is .Some(name) { json.set(mut item, "provider", json.s(name)) }
+        if row.duration is .Some(seconds) { json.set(mut item, "task_duration_s", json.f(seconds)) }
+        items.push(move item)
+    }
+    json.arr(items)
+}
+
+priv fn inspector_stats(stats: flow.SessionStats, meta: std.json.Value) -> std.json.Value {
+    json.obj([
+        ("session_id", json.s(stats.session_id)), ("events_file_path", json.s(stats.events_path)),
+        ("user_messages_count", json.u(stats.users)), ("assistant_messages_count", json.u(stats.assistants)),
+        ("tool_calls_count", json.u(stats.calls)), ("tool_results_count", json.u(stats.results)),
+        ("total_messages_count", json.u(stats.users + stats.assistants + stats.results)), ("task_count", json.u(stats.tasks)),
+        ("usage", stats.usage.clone()), ("by_model", inspector_rows(stats.by_model)),
+        ("main_agent_by_model", inspector_rows(stats.main)), ("sub_agent_runs", inspector_rows(stats.children)),
+        ("cache_warm_usage", json.arr(stats.warm_usage)), ("cache_warming", json.get(meta, "cache_warming")),
+    ])
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(4 * 1024 * 1024) ?? return 2
+    for request in json.items(json.parse(input.into_str() ?? return 2)) {
+        let events = json.array(request, "events")
+        let stats = ctx.session_stats(events, json.get(request, "meta"), "/isolated")
+        let model = json.get(request, "model")
+        let prompt = flow.ModelPrompt { system: json.first(model, ["system", "system_prompt"]), tools: json.array(model, "tools") }
+        let usage = ctx.analyze(events, model, prompt, json.array(model, "pending_attachments"))
+        let views = std.json.object()
+        for size in json.array(request, "widths") {
+            let width = size.as_u64() ?? return 2
+            let content = tui_max(20, width.saturating_sub(4))
+            let status = inspector_notice(session_stats(stats, content), width)
+            let context = inspector_notice(context_usage(usage, content), width)
+            views.push("$width", json.obj([("status", json.s(status)), ("context", json.s(context))]))
+        }
+        let answer = json.obj([("stats", inspector_stats(stats, json.get(request, "meta"))), ("usage", inspector_context(usage)), ("views", views.finish())])
+        kc.out("${answer.encode()}\n")
+    }
+    0
+}

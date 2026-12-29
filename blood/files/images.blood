@@ -1,0 +1,190 @@
+namespace files
+
+priv const FILE_BAD_IMAGE: str = "Failed to read image file: Invalid image data: expected a decodable JPEG, PNG, GIF, or WebP image"
+priv const FILE_INLINE_BYTES: u64 = 3_932_160
+
+priv fn file_image_bounds(size: u64, for_read: bool) -> u64 needs { std.sys.Env } fails { FileError } {
+    let limit = file_env_limit("KLAUDE_READ_MAX_IMAGE_BYTES", 67108864)
+    if size > limit {
+        let mb = file_decimal(size.to_f64() / 1048576.0, 2)
+        let cap = file_decimal(limit.to_f64() / 1048576.0, 2)
+        let tail = if for_read { " for inline transfer" } else { "" }
+        fail file_problem("Image size (${mb}MB) exceeds maximum supported size (${cap}MB)$tail.")
+    }
+    limit
+}
+
+priv fn file_image_header(bytes: [u8]) -> image.Header fails { FileError } {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    let header = image.inspect(bytes, caps) ?? fail file_problem(FILE_BAD_IMAGE)
+    if !(header.format is .Png | .Jpeg | .Gif | .Webp) { fail file_problem(FILE_BAD_IMAGE) }
+    if header.format == .Gif {
+        let reader = image.gif_open(bytes, caps) ?? fail file_problem(FILE_BAD_IMAGE)
+        while true {
+            let frame = image.gif_next(bytes, mut reader) ?? fail file_problem(FILE_BAD_IMAGE)
+            if frame is .None { break }
+        }
+    }
+    header
+}
+
+priv fn file_image_store(data: [u8], mime: str, root: str, session_id: str, for_read: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    let id = if session_id == "" { kc.id() } else { session_id.clone() }
+    let dir = file_session_dir(root, id)
+    let reason = if for_read { "failed to snapshot image for session history" } else { "failed to snapshot image" }
+    if dir == "" { fail file_problem("Failed to read image file: $reason") }
+    let ext = match mime { "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" }
+    let digest = file_sha(data)
+    let path = "$dir/images/$digest.$ext"
+    if !file_exists(path) {
+        file_ensure_dir("$dir/images")?
+        std.sys.Fs.write_atomic(path, data) ?? fail file_problem("Failed to read image file: $reason")
+    }
+    json.obj([("type", json.s("image_file")), ("file_path", json.s(path)), ("mime_type", json.s(mime)),
+        ("byte_size", json.u(data.len)), ("sha256", json.s(digest)), ("frozen", json.b(true))])
+}
+
+// Try the source format first. Retain animations and never enlarge an in-budget snapshot.
+priv fn file_image_normalize(data: [u8], header: image.Header) -> image.NormalizeResult fails { image.Error } {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    let large = header.w > 8000 || header.h > 8000
+    if header.format == .Gif && !large && data.len <= FILE_INLINE_BYTES { return .Unchanged }
+    let pixels = image.decode(data, caps)?
+    // RGBA8 re-encoding would discard the source palette, grayscale layout or 16-bit precision.
+    if !large && data.len <= FILE_INLINE_BYTES && header.format == .Png &&
+        (header.channels < 3 || data[24] != 8) { return .Unchanged }
+    let size = data.len
+    let factor = std.f64.min(1.0, 8000.0 / std.num.max(header.w, header.h).to_f64())
+    let rounds: u64 = 0
+    while true {
+        if factor < 1.0 {
+            let w = std.num.max(1u32, (pixels.w.to_f64() * factor).to_u32())
+            let h = std.num.max(1u32, (pixels.h.to_f64() * factor).to_u32())
+            pixels = image.resize_with_cap(pixels, w, h, caps.max_pixels)?
+        }
+        if factor < 1.0 || size <= FILE_INLINE_BYTES {
+            let candidate = match header.format {
+                .Jpeg => image.jpeg_encode_420(pixels, 85)?,
+                .Webp => image.webp_encode(pixels)?,
+                .Gif => image.gif_encode(pixels)?,
+                _ => image.png_encode(pixels)?,
+            }
+            if !large && rounds == 0 && candidate.len() >= size { return .Unchanged }
+            if candidate.len() <= FILE_INLINE_BYTES {
+                return .Content { bytes: move candidate, mime: header.format.mime() }
+            }
+            size = candidate.len()
+        }
+        if rounds == 5 { break }
+        factor = if rounds == 0 { std.f64.sqrt(FILE_INLINE_BYTES.to_f64() / size.to_f64()) * 0.9 } else { 0.8 }
+        rounds += 1
+    }
+    image.normalize(data, image.Limits { max_width: 8000, max_height: 8000, max_pixels: caps.max_pixels })
+}
+
+priv fn file_image_reply(data: [u8], root: str, session_id: str, prefix: str, for_read: bool) -> FileReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    let orig = file_image_header(data)?
+    let output = prefix.clone()
+    let encoded = file_image_normalize(data, orig) ?? fail file_problem(FILE_BAD_IMAGE)
+    let part = match move encoded {
+        .Unchanged => file_image_store(data, orig.format.mime(), root, session_id, for_read)?,
+        .Content { bytes, mime } => {
+            let display = file_image_header(bytes.view_of())?
+            if for_read && (orig.w > display.w || orig.h > display.h) {
+                let sx = orig.w.to_f64() / display.w.to_f64()
+                let sy = orig.h.to_f64() / display.h.to_f64()
+                let scale = file_decimal(std.f64.max(sx, sy), 2)
+                output.push("\n[Image: original ${orig.w}x${orig.h}, displayed at ${display.w}x${display.h}. Multiply coordinates by $scale to map to original image.]")
+            }
+            file_image_store(bytes.view_of(), mime, root, session_id, for_read)?
+        },
+        _ => fail file_problem(FILE_BAD_IMAGE),
+    }
+    let extra = json.obj([("type", json.s("image")), ("file_path", json.get(part, "file_path"))])
+    FileReply { output, parts: [part], extra }
+}
+
+// Freeze user attachments at insertion, before a later turn can read a changed file.
+pub fn freeze_input(image: std.json.Value, root: str, session_id: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let part = if image.is_str() { json.obj([("type", json.s("image_file")), ("file_path", image.clone())]) } else { image.clone() }
+    if json.str(part, "type") != "image_file" || json.bool(part, "frozen") { return part }
+    let path = json.str(part, "file_path")
+    if !std.path.is_abs(path) { path = std.path.join(root, path) }
+    let bytes = std.sys.Fs.read_regular_bounded(path, file_env_limit("KLAUDE_READ_MAX_IMAGE_BYTES", 67108864)) ?? return part
+    let reply = file_image_reply(bytes.view_of(), root, session_id, "", false) ?? return part
+    reply.parts.get(0) ?? part
+}
+
+priv fn file_read_image(path: str, st: std.sys.Stat, root: str, session_id: str, mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    let limit = file_image_bounds(st.len, true)?
+    let data = std.sys.Fs.read_regular_bounded(path, limit)?
+    let kb = file_decimal(st.len.to_f64() / 1024.0, 1)
+    let prefix = "[image] ${file_name(path)} (${kb}KB)"
+    let reply = file_image_reply(data.view_of(), root, session_id, prefix, true)?
+    file_record(mut tracker, path, st, file_sha(data.view_of()), true)
+    reply
+}
+
+// Crop before scaling, preserving the caller's original pixel coordinates.
+priv fn file_look_at_local(args: std.json.Value, root: str, session_id: str) -> FileReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    file_validate(args, ["file_path", "question"])?
+    let path = file_resolve(json.str(args, "file_path"), root, false)?
+    let .Some(st) = file_stat(path)? else { fail file_problem("File does not exist.") }
+    if st.kind == .Dir { fail file_problem("Illegal operation on a directory: LookAt") }
+    if !file_is_image(path) {
+        let suffix = if std.path.extension_view(path) is .Some(ext) { ".$ext" } else { "(none)" }
+        fail file_problem("Unsupported image file extension: $suffix. Supported: .png, .jpg, .jpeg, .gif, .webp")
+    }
+    let coords: Vec<i64> = []
+    if !json.get(args, "region").is_null() {
+        let values = json.array(args, "region")
+        let invalid = file_problem("region must be [x1, y1, x2, y2] (exactly 4 integers).")
+        if values.len() != 4 { fail invalid }
+        for value in values {
+            let .Some(n) = file_integer(value) else { fail invalid }
+            coords.push(n)
+        }
+    }
+    let limit = file_image_bounds(st.len, false)?
+    let data = std.sys.Fs.read_regular_bounded(path, limit)?
+    if coords.is_empty() { return file_image_reply(data.view_of(), root, session_id, "", false)? }
+    let header = file_image_header(data.view_of())?
+    let w = header.w.to_i64()
+    let h = header.h.to_i64()
+    let x1 = std.num.clamp(coords[0], 0i64, w)
+    let y1 = std.num.clamp(coords[1], 0i64, h)
+    let x2 = std.num.clamp(coords[2], 0i64, w)
+    let y2 = std.num.clamp(coords[3], 0i64, h)
+    if x2 <= x1 || y2 <= y1 {
+        let rect = "[${coords[0]}, ${coords[1]}, ${coords[2]}, ${coords[3]}]"
+        fail file_problem("Failed to read image file: region $rect is empty after clamping to image bounds ${w}x$h")
+    }
+    let source = image.decode(data.view_of(), image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) ?? fail file_problem(FILE_BAD_IMAGE)
+    let width = (x2 - x1).to_u64()
+    let height = (y2 - y1).to_u64()
+    let pixels = Vec.with_capacity<u8>(width * height * 4)
+    let src = source.pixels.view_of()
+    for y in y1.to_u64()..y2.to_u64() {
+        let start = (y * w.to_u64() + x1.to_u64()) * 4
+        pixels.push_bytes(src[start..start + width * 4])
+    }
+    let cropped = image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+    let png = image.png_encode(cropped) ?? fail file_problem(FILE_BAD_IMAGE)
+    let note = "[region $x1,$y1,$x2,$y2 of ${w}x$h] "
+    file_image_reply(png.view_of(), root, session_id, note, false)?
+}
+
+/// On success, send parts[0] with the question and prepend output_text to the model answer.
+pub fn prepare_look_at(args: std.json.Value, work_dir: str, session_id: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let reply = try { file_look_at_local(args, work_dir, session_id)? } catch {
+        FileError { message } => file_failure(message),
+        std.sys.IoError { kind, path } => file_failure("<tool_use_error>Failed to read image file: ${file_io_message(kind, path)}</tool_use_error>"),
+    }
+    file_result("LookAt", move reply)
+}

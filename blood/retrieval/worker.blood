@@ -1,0 +1,109 @@
+namespace retrieval
+
+priv layer Cache.Worker(state: std.sync.Shared<std.sync.Mutex<RetrievalStore>>, stop: std.tasks.CancelSource): Cache {
+    fn cancelled() -> bool { stop.is_cancelled() }
+    fn share() -> std.sync.Shared<std.sync.Mutex<RetrievalStore>> { state.share() }
+}
+
+priv struct RetrievalJob {
+    name: str
+    args: std.json.Value
+    config: std.json.Value
+    directory: str
+    cancel: std.tasks.CancelSource
+    cache: std.sync.Shared<std.sync.Mutex<RetrievalStore>>
+}
+
+priv struct RetrievalLive {
+    thread: std.sys.Thread<std.json.Value>
+    cancel: std.tasks.CancelSource
+}
+
+priv fn retrieval_worker(move job: RetrievalJob) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns } {
+    let RetrievalJob { name, args, config, directory, cancel, cache } = move job
+    defer std.tasks.CancelSource.close(move cancel)
+    defer retrieval_release_cache(move cache)
+    provide { Cache.Worker(cache, cancel) } {
+        retrieval_execute(name, args, config, directory)
+    }
+}
+
+priv fn retrieval_join(move handle: RetrievalLive) -> std.json.Value needs { std.sys.Clock } {
+    let RetrievalLive { thread, cancel } = move handle
+    defer std.tasks.CancelSource.close(move cancel)
+    let result = std.sys.Thread.join(move thread)
+    if cancel.is_cancelled() { return retrieval_cancelled() }
+    result
+}
+
+priv enum RetrievalState { Running(u64), Ready(std.json.Value) }
+
+/// The opaque key never crosses the worker API or enters a tool result.
+pub struct Task { priv state: RetrievalState }
+
+pub fn Task.result(task: Task) -> std.json.Value {
+    if task.state is .Ready(value) { value.clone() } else { .Null }
+}
+
+pub fn start(name: str, args: std.json.Value, config: std.json.Value, home: str)
+    -> Task needs {
+        std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Dns, Cache,
+    } {
+    let _ = home
+    let search: std.json.Value = if name != "WebSearch" { .Null } else if json.has(config, "error") {
+        json.obj([("error", json.get(config, "error"))])
+    } else { json.obj([("web_search", json.get(config, "web_search"))]) }
+    let cancel = std.tasks.CancelSource.new()
+    let job = RetrievalJob {
+        name: name.clone(), args: args.clone(), config: search, directory: directory(),
+        cancel: cancel.share(), cache: Cache.share(),
+    }
+    let spawned = std.sys.Thread.spawn(move job, retrieval_worker)
+    let thread = match move spawned {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let RetrievalJob { cancel: peer, cache, .. } = move arg
+            std.tasks.CancelSource.close(move peer)
+            retrieval_release_cache(move cache)
+            std.tasks.CancelSource.close(move cancel)
+            return .{ state: .Ready(retrieval_error("Could not start web tool worker")) }
+        }
+    }
+    let live = RetrievalLive { thread, cancel }
+    let boxed = std.hot.try_box_new_shared(move live)
+    match move boxed {
+        .Ok(id) => .{ state: .Running(id) },
+        .Err(handle) => {
+            handle.cancel.cancel()
+            let _ = retrieval_join(move handle)
+            Task { state: .Ready(retrieval_error("Could not register web tool worker")) }
+        }
+    }
+}
+
+/// Request cancellation without blocking. The owner must still poll to join the worker.
+pub fn cancel(task: Task) {
+    let .Running(id) = task.state else { return }
+    let _ = std.hot.try_with_box<RetrievalLive, bool>(id, { live =>
+        if !live.thread.is_finished() { live.cancel.cancel() }
+        true
+    })
+}
+
+/// A finished worker is joined exactly once, even when it was cancelled.
+pub fn poll(mut task: Task) -> bool needs { std.sys.Clock } {
+    let .Running(id) = task.state else { return true }
+    let finished = std.hot.try_with_box<RetrievalLive, bool>(id, { live => live.thread.is_finished() })
+    if finished is .Some(false) { return false }
+    if finished is .Some(true) {
+        let active = std.hot.try_box_into_inner<RetrievalLive>(id)
+        if move active is .Some(handle) {
+            task.state = .Ready(retrieval_join(move handle))
+            return true
+        }
+    }
+    task.state = .Ready(retrieval_error("Web tool worker is no longer available"))
+    true
+}

@@ -1,0 +1,172 @@
+namespace tasks
+
+pub fn kind(kind: Kind) -> str {
+    match kind { .Agent => "agent", .Shell => "shell" }
+}
+
+pub fn status(status: Status) -> str {
+    match status {
+        .Queued => "queued",
+        .Running => "running",
+        .Stopping => "stopping",
+        .Completed => "completed",
+        .Stopped => "stopped",
+        .Failed => "failed",
+        .TimedOut => "timed_out",
+        .Lost => "lost",
+    }
+}
+
+priv fn tasks_parse_status(status: str) -> Option<Status> {
+    match status {
+        "queued" => .Some(.Queued),
+        "running" => .Some(.Running),
+        "stopping" => .Some(.Stopping),
+        "completed" => .Some(.Completed),
+        "stopped" => .Some(.Stopped),
+        "failed" => .Some(.Failed),
+        "timed_out" => .Some(.TimedOut),
+        "lost" => .Some(.Lost),
+        _ => .None,
+    }
+}
+
+priv fn tasks_batch_field(batch: std.json.Value, field: str) -> std.json.Value {
+    let key = "parent_$field"
+    if json.has(batch, key) { json.get(batch, key) } else { json.get(batch, field) }
+}
+
+priv fn tasks_batch(args: std.json.Value) -> Batch {
+    Batch {
+        id: tasks_batch_field(args, "tool_batch_id").as_str(),
+        index: tasks_batch_field(args, "tool_batch_index").as_i64(),
+        size: tasks_batch_field(args, "tool_batch_size").as_i64(),
+    }
+}
+
+priv fn tasks_string(field: Option<str>) -> std.json.Value {
+    if field is .Some(s) { json.s(s) } else { .Null }
+}
+
+priv fn tasks_tree_wire(tree: Worktree) -> std.json.Value {
+    json.obj([
+        ("worktree_path", json.s(tree.worktree_path)), ("base_commit", json.s(tree.base_commit)),
+        ("git_status", tasks_string(tree.git_status)), ("cleanup_error", tasks_string(tree.cleanup_error)),
+    ])
+}
+
+priv fn tasks_result_wire(result: Result) -> std.json.Value {
+    json.obj([
+        ("text", json.s(result.text)), ("error", json.b(result.error)),
+        ("metadata", result.metadata.clone()),
+        ("file_changes", if result.file_changes is .Some(changes) { json.arr(changes) } else { .Null }),
+        ("worktree", if result.worktree is .Some(tree) { tasks_tree_wire(tree) } else { .Null }),
+        ("summary", tasks_string(result.summary)),
+    ])
+}
+
+priv fn tasks_decode_result(data: std.json.Value, error: bool = false) -> Option<Result> {
+    let text = json.get(data, "text").as_str() ?? return .None
+    if json.has(data, "error") && !json.get(data, "error").is_bool() { return .None }
+    let changes = json.get(data, "file_changes")
+    if !changes.is_null() && !changes.is_array() { return .None }
+    let result = Result {
+        text, error: json.get(data, "error").as_bool() ?? error, metadata: json.get(data, "metadata"),
+        file_changes: if changes.is_array() { .Some(json.items(changes)) } else { .None }, summary: json.get(data, "summary").as_str(),
+    }
+    let tree = json.get(data, "worktree")
+    if !tree.is_null() {
+        result.worktree = .Some(Worktree {
+            worktree_path: json.get(tree, "worktree_path").as_str() ?? return .None,
+            base_commit: json.get(tree, "base_commit").as_str() ?? return .None,
+            git_status: json.get(tree, "git_status").as_str(), cleanup_error: json.get(tree, "cleanup_error").as_str(),
+        })
+    }
+    .Some(move result)
+}
+
+// The legacy flag is derived. Live activity is never part of durable state.
+priv fn tasks_encode(task: Record, durable: bool = false) -> std.json.Value {
+    let reference = json.obj([
+        ("kind", json.s(kind(task.reference.kind))), ("owner_session_id", json.s(task.reference.owner_session_id)),
+        ("task_id", json.s(task.reference.task_id)), ("run_id", json.s(task.reference.run_id)),
+        ("session_id", tasks_string(task.reference.session_id)), ("operation_id", tasks_string(task.reference.operation_id)),
+    ])
+    let ranges = task.result_read_ranges.map { p => json.arr([json.i(p.start), json.i(p.end)]) }
+    json.obj([
+        ("ref", move reference), ("status", json.s(status(task.status))), ("description", json.s(task.description)),
+        ("agent_type", tasks_string(task.agent_type)), ("parent_tool_batch_id", tasks_string(task.parent_tool_batch_id)),
+        ("parent_tool_batch_index", if task.parent_tool_batch_index is .Some(n) { json.i(n) } else { .Null }),
+        ("parent_tool_batch_size", if task.parent_tool_batch_size is .Some(n) { json.i(n) } else { .Null }),
+        ("started_at", json.f(task.started_at)), ("ended_at", if task.ended_at is .Some(t) { json.f(t) } else { .Null }),
+        ("result", if task.result is .Some(result) { tasks_result_wire(result) } else { .Null }),
+        ("shell", if task.shell is .Some(state) { shell.snapshot_wire(state) } else { .Null }),
+        ("delivery_id", json.s(task.delivery_id)), ("notification_delivered", json.b(task.notification_delivered)),
+        ("result_read", json.b(task.result_read)), ("result_read_ranges", json.arr(ranges)),
+        ("expected_stop", json.b(task.expected_stop)), ("output_unavailable", json.b(task.output_unavailable)),
+        ("activity", if !durable && task.activity is .Some(activity) { tasks_activity_wire(activity) } else { .Null }),
+        ("delivered", json.b(tasks_delivered(task))),
+    ])
+}
+
+priv fn tasks_snapshot(task: Record) -> std.json.Value { tasks_encode(tasks_preview(task)) }
+
+priv fn tasks_decode(raw: std.json.Value, owner: str, id: str) -> Option<Record> {
+    let reference = json.get(raw, "ref")
+    let kind: Kind = match json.str(reference, "kind") {
+        "agent" => .Agent, "shell" => .Shell, _ => return .None,
+    }
+    if !tasks_valid_id(id) || json.str(reference, "owner_session_id") != owner || json.str(reference, "task_id") != id
+        || (json.has(raw, "description") && !json.get(raw, "description").is_str()) { return .None }
+    for key in ["session_id", "operation_id"] {
+        let value = json.get(reference, key)
+        if !value.is_null() && !value.is_str() { return .None }
+    }
+    for key in ["agent_type", "parent_tool_batch_id"] {
+        let value = json.get(raw, key)
+        if !value.is_null() && !value.is_str() { return .None }
+    }
+    for key in ["parent_tool_batch_index", "parent_tool_batch_size"] {
+        let value = json.get(raw, key)
+        if !value.is_null() && value.as_i64().is_none() { return .None }
+    }
+    for key in ["result_read", "notification_delivered", "expected_stop", "output_unavailable"] {
+        if raw.get_view(key) is .Some(field) && !field.is_bool() { return .None }
+    }
+    let ended = json.get(raw, "ended_at")
+    if !ended.is_null() && !ended.is_number() { return .None }
+    let task = Record {
+        reference: Ref {
+            kind, owner_session_id: owner.clone(), task_id: id.clone(),
+            run_id: json.get(reference, "run_id").as_str() ?? return .None,
+            session_id: json.get(reference, "session_id").as_str(), operation_id: json.get(reference, "operation_id").as_str(),
+        },
+        status: tasks_parse_status(json.str(raw, "status")) ?? return .None,
+        description: json.str(raw, "description"), agent_type: json.get(raw, "agent_type").as_str(),
+        parent_tool_batch_id: json.get(raw, "parent_tool_batch_id").as_str(),
+        parent_tool_batch_index: json.get(raw, "parent_tool_batch_index").as_i64(),
+        parent_tool_batch_size: json.get(raw, "parent_tool_batch_size").as_i64(),
+        started_at: json.get(raw, "started_at").as_f64() ?? return .None, ended_at: ended.as_f64(),
+        delivery_id: json.get(raw, "delivery_id").as_str() ?? return .None,
+        notification_delivered: json.get(raw, "notification_delivered").as_bool() ?? json.bool(raw, "delivered"),
+        result_read: json.bool(raw, "result_read"), expected_stop: json.bool(raw, "expected_stop"),
+        output_unavailable: json.bool(raw, "output_unavailable"),
+    }
+    if raw.get_view("result_read_ranges") is .Some(ranges) {
+        if !ranges.is_array() { return .None }
+        for pair in json.items(ranges) {
+            let values = json.items(pair)
+            if values.len() != 2 { return .None }
+            let start = values[0].as_i64() ?? return .None
+            let end = values[1].as_i64() ?? return .None
+            task.result_read_ranges.push(Range { start, end })
+        }
+    }
+    let result = json.get(raw, "result")
+    if !result.is_null() { task.result = .Some(tasks_decode_result(result) ?? return .None) }
+    let snapshot = json.get(raw, "shell")
+    if !snapshot.is_null() { task.shell = .Some(shell.snapshot_decode(snapshot) ?? return .None) }
+    let activity = json.get(raw, "activity")
+    if !activity.is_null() { task.activity = .Some(tasks_activity_decode(activity) ?? return .None) }
+    .Some(move task)
+}

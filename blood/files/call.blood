@@ -1,0 +1,25 @@
+namespace files
+
+/// ToolResultMessage data; the caller supplies call_id and persists tracker/summary.
+pub fn call_session(name: str, args: std.json.Value, work_dir: str, session_id: str,
+                         mut tracker: std.json.Value, mut summary: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let reply = try {
+        match name {
+            "Read" => file_read(args, work_dir, session_id, mut tracker)?,
+            "Write" | "Edit" => file_write(args, work_dir, name == "Edit", mut tracker, mut summary)?,
+            "apply_patch" => file_apply_patch(args, work_dir, mut tracker, mut summary)?,
+            _ => file_failure("Unknown tool: $name"),
+        }
+    } catch {
+        FileError { message } => file_failure(message),
+        std.sys.IoError { kind, path } => file_failure(file_problem(file_io_message(kind, path)).message),
+    }
+    file_result(name, move reply)
+}
+
+priv fn file_call(name: str, args: std.json.Value, work_dir: str, mut tracker: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let summary = empty_summary()
+    call_session(name, args, work_dir, "", mut tracker, mut summary)
+}

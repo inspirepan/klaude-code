@@ -1,0 +1,256 @@
+namespace tui
+
+pub extern service KcTui {
+    fn take_token(mut buf: [u8]) -> i32 = "kc_tui_take_token"
+    fn enter() -> bool = "kc_tui_enter"
+    fn leave() = "kc_tui_leave"
+    fn read(mut buf: [u8], timeout_ms: i32) -> i32 = "kc_tui_read"
+    fn size() -> u64 = "kc_tui_size"
+    fn millis() -> u64 = "kc_tui_millis"
+}
+
+@derive(Copy)
+priv struct TuiSize {
+    cols: u64 = 80
+    rows: u64 = 24
+}
+
+priv fn tui_size() -> TuiSize needs { KcTui } {
+    let size = KcTui.size()
+    TuiSize { cols: size >> 16, rows: size & 65535 }
+}
+
+priv fn tui_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn tui_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn tui_sanitize(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9 { out.push("    ") }
+        else if c == 10 || (c >= 32 && (c < 127 || c > 159)) { out.push_char(c) }
+    }
+    out
+}
+
+priv fn tui_single(s: str) -> str {
+    tui_sanitize(s).replace("\n", " ")
+}
+
+priv fn tui_env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+priv fn tui_theme(preference: str) -> TuiTheme needs { std.sys.Env } {
+    if std.sys.Env.var("NO_COLOR") is .Some(_) || tui_env("TERM") == "dumb" { return .Plain }
+    if preference == "light" { return .Light }
+    if preference == "dark" { return .Dark }
+    let color = tui_env("COLORFGBG")
+    let fields = color.split(";")
+    let bg = fields[fields.len() - 1].parse_u64() ?? 0
+    if bg == 7 || bg == 15 { .Light } else { .Dark }
+}
+
+priv fn tui_auto_theme(theme: TuiTheme, preference: str) -> bool {
+    theme != .Plain && preference != "light" && preference != "dark"
+}
+
+// The normal input decoder handles OSC 11 replies without delaying the first frame.
+priv fn tui_probe_background() needs { std.sys.Env, std.sys.Stdio } {
+    let term = tui_env("TERM")
+    if term == "" || term.starts_with("screen") || term.starts_with("tmux") ||
+        tui_env("TMUX") != "" || tui_env("SSH_TTY") != "" || tui_env("SSH_CONNECTION") != "" { return }
+    kc.out("\x1b]11;?\x1b\\")
+}
+
+priv fn tui_resume_token(bytes: [u8]) -> str {
+    if bytes.len() < 22 || bytes.len() > 64 { return "" }
+    for c in bytes {
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return "" }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn tui_resume_sequence(token: str, pid: u32, second: u64, target: str) -> str {
+    if token == "" || pid == 0 || second == 0 { return "" }
+    let payload = if target == "" { "clear=1" } else { target.clone() }
+    let body = "pid=$pid:time=$second:$payload"
+    let mac = std.enc.hex_str(std.crypto.sha256("$body:$token"))
+    "\x1b]7577;$body:mac=$mac\x1b\\"
+}
+
+priv fn tui_resume_target(ui: Tui) -> str {
+    let exe = ui.terminal.program
+    if exe == "" || tui_single(exe) != exe || !ui.work_dir.starts_with("/") || tui_single(ui.work_dir) != ui.work_dir {
+        return ""
+    }
+    let argv: Vec<str> = [std.enc.base64_str(exe, .Standard)]
+    if (ui.tape.users > 0 || ui.live.has_messages) && ui.session_id != "" {
+        if tui_single(ui.session_id) != ui.session_id { return "" }
+        argv.push(std.enc.base64_str("-r", .Standard))
+        argv.push(std.enc.base64_str(ui.session_id, .Standard))
+    }
+    if json.has(ui.status, "alt_screen") && !json.bool(ui.status, "alt_screen") {
+        argv.push(std.enc.base64_str("--no-alt-screen", .Standard))
+    }
+    if ui.live.vanilla { argv.push(std.enc.base64_str("--vanilla", .Standard)) }
+    if json.bool(ui.status, "debug") { argv.push(std.enc.base64_str("--debug", .Standard)) }
+    "argv=${std.text.join(argv, ",")}:cwd=${std.enc.base64_str(ui.work_dir, .Standard)}"
+}
+
+priv fn tui_resume(mut ui: Tui, clear: bool) -> str needs { std.sys.Clock } {
+    if ui.terminal.token == "" { return "" }
+    let target = if clear { "" } else { tui_resume_target(ui) }
+    if target == ui.terminal.resume_target { return "" }
+    let second = kc.now().to_u64()
+    let seq = tui_resume_sequence(ui.terminal.token, ui.terminal.pid, second, target)
+    if seq.len() > 2048 {
+        if ui.terminal.resume_target == "" { return "" }
+        ui.terminal.resume_target = ""
+        return tui_resume_sequence(ui.terminal.token, ui.terminal.pid, second, "")
+    }
+    ui.terminal.resume_target = target
+    seq
+}
+
+priv fn tui_supports(reply: str, field: str, value: str) -> bool {
+    for part in reply.split(":") {
+        let key = "$field="
+        if part.trim().starts_with(key) {
+            let body = part.trim().strip_prefix(key) ?? ""
+            for item in body.split(",") { if item.trim() == value { return true } }
+            return false
+        }
+    }
+    true
+}
+
+priv fn tui_program_status(ui: Tui) -> str {
+    let reply = ui.terminal.capabilities
+    if reply == "" { return "" }
+    let name = ui.terminal.last_outcome.clone()
+    let message = ""
+    let kind = ""
+    if ui.tape.last_error != "" {
+        name = "error"
+        message = ui.tape.last_error.clone()
+    } else if ui.surface == .Questions {
+        name = "blocked"
+        kind = "question"
+        let parts = ui.question.questions.map { q => q.text.clone() }
+        message = strings.or_else(std.text.join(parts, " "), "Input required")
+    } else if ui.busy { name = "working" }
+    if !tui_supports(reply, "states", name) { return "" }
+    let state = "state=$name:app=klaude"
+    if kind != "" && tui_supports(reply, "kinds", kind) { state.push(":kind=$kind") }
+    if message != "" {
+        let m = std.text.join(tui_single(message).split_whitespace(), " ")
+        let n = m.floor_char_boundary(tui_min(2048, m.len()))
+        state.push(":msg=${std.enc.base64_str(m[0..n], .Standard)}")
+    }
+    state
+}
+
+priv fn tui_controls(mut ui: Tui, now: u64) -> str needs { std.sys.Clock } {
+    let out = tui_resume(mut ui, false)
+    let state = tui_program_status(ui)
+    if state != "" && state != ui.terminal.last_status {
+        out.push("\x1b]7501;$state\x1b\\")
+        ui.terminal.last_status = state
+    }
+    let title = tui_title(mut ui, now)
+    if title != ui.terminal.last_title {
+        out.push("\x1b]0;$title\x07")
+        ui.terminal.last_title = title
+    }
+    out
+}
+
+priv fn tui_save(mut ui: Tui) -> bool needs { std.sys.Fs } {
+    if ui.editor.revision == ui.store.saved { return true }
+    ui.store.save_at = 0
+    if (try tui_save_draft(ui.store.draft, ui.editor.text)) is .Err(_) { return false }
+    ui.store.saved = ui.editor.revision
+    true
+}
+
+priv fn tui_load(mut ui: Tui) needs { std.sys.Fs, std.sys.Clock } {
+    if !ui.store_invalidated { return }
+    let saved = tui_save(mut ui)
+    tui_load_store(mut ui.store, mut ui.editor, ui.home, ui.work_dir, ui.session_id)
+    ui.store_invalidated = false
+    if std.mem.replace(mut ui.prefill, .None) is .Some(text) { prefill(mut ui, text) }
+    if !saved { ui.tape.entries.push(TuiEntry { kind: .Error, text: "Could not save the previous draft." }) }
+}
+
+priv fn tui_enable(ui: Tui, follow_theme: bool = true) needs { std.sys.Stdio } {
+    if ui.viewport.active {
+        kc.out("\x1b[?1049h\x1b[22;0t\x1b[2J\x1b[H")
+        if ui.viewport.mouse { kc.out(tui_mouse_mode(true)) }
+    }
+    // Rex sends Cmd+C as CSI 99;9u only with disambiguated keys enabled.
+    let keys = if ui.viewport.active && ui.terminal.rex { "\x1b[>1u" } else { "\x1b[=0;1u" }
+    let query = if follow_theme { "\x1b[?2031h\x1b[?996n" } else { "" }
+    kc.out("\x1b[?2004h$keys$query\x1b]7501;?\x1b\\")
+}
+
+priv fn tui_disable(mut ui: Tui) needs { KcTui, std.sys.Stdio } {
+    let row = tui_min(ui.screen.size.rows, ui.screen.occupied + 1)
+    kc.out("\x1b[?2026l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?2031l")
+    if ui.viewport.active {
+        if ui.terminal.rex { kc.out("\x1b[<u") }
+        kc.out("${tui_clear_images(mut ui.gallery)}${tui_mouse_mode(false)}\x1b[23;0t\x1b[?1049l\x1b[?25h")
+    } else { kc.out("\x1b[$row;1H\x1b[J") }
+    KcTui.leave()
+    ui.terminal.active = false
+}
+
+pub fn start(mut ui: Tui) -> bool
+    needs { KcTui, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if ui.terminal.active { return true }
+    let bytes = [0u8; 64]
+    let n = KcTui.take_token(mut bytes)
+    if n < 0 || !KcTui.enter() { return false }
+    ui.terminal.active = true
+    if n > 0 {
+        ui.terminal.token = tui_resume_token(bytes[0..n.to_u64()])
+        ui.terminal.pid = std.sys.Process.pid()
+        ui.terminal.program = std.sys.Process.self_path() ?? "klaude"
+    }
+    ui.alerts.enabled = tui_notify_enabled()
+    let program = std.text.lower(tui_env("TERM_PROGRAM"))
+    ui.terminal.vscode = program == "vscode"
+    ui.terminal.rex = program == "rex"
+    ui.gallery = TuiGallery { enabled: tui_graphics(), base: std.sys.Process.pid().to_u64() * 1024 }
+    let preference = json.str(ui.status, "theme")
+    ui.style.theme = tui_theme(preference)
+    ui.screen = TuiScreen { size: tui_size() }
+    ui.style.width = ui.screen.size.cols
+    tui_load(mut ui)
+    ui.viewport.active = tui_env("TERM") != "dumb" && (!json.has(ui.status, "alt_screen") || json.bool(ui.status, "alt_screen"))
+    let auto = tui_auto_theme(ui.style.theme, preference)
+    tui_enable(ui, auto)
+    if auto { tui_probe_background() }
+    true
+}
+
+/// Foreground commands inherit the restored TTY. The main loop keeps polling their jobs.
+pub fn pause(mut ui: Tui) needs { KcTui, std.sys.Stdio } {
+    if !ui.terminal.active { return }
+    tui_disable(mut ui)
+    ui.input = TuiInput {}
+    ui.terminal.last_title = ""
+    ui.terminal.last_status = ""
+}
+
+pub fn suspend(mut ui: Tui) needs { KcTui, std.sys.Stdio, std.sys.Fs } {
+    if !ui.terminal.active { return }
+    let saved = tui_save(mut ui)
+    if ui.terminal.last_status != "" { kc.out("\x1b]7501;state=clear\x1b\\") }
+    tui_disable(mut ui)
+    ui.terminal.token = ""
+    if !saved { kc.err("Could not save the input draft.\n") }
+}
+
+pub fn close(mut ui: Tui) needs { KcTui, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if !ui.terminal.active { return }
+    kc.out(tui_resume(mut ui, true))
+    suspend(mut ui)
+}

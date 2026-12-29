@@ -1,0 +1,91 @@
+namespace runtime
+
+priv fn Chat.store_shell(mut c: Chat, snapshot: shell.Snapshot) needs { std.sys.Fs } {
+    files.write_snapshot("${c.session.dir}/shell_tasks", snapshot.task_id, shell.snapshot_wire(snapshot).encode()) catch {
+        std.sys.IoError { kind, path } => { c.session.fault = "Cannot save shell task $path: ${kind.message()}" }
+    }
+    if tasks.record_shell(mut c.jobs.tasks, snapshot) is .Some(idx) { c.save_task(idx) }
+    c.session.dirty = true
+}
+
+pub fn Chat.shell_snapshot_at(mut c: Chat, index: u64) needs { std.sys.Fs } {
+    let snapshot = c.jobs.shells[index].snapshot.clone()
+    c.store_shell(snapshot)
+}
+
+pub fn Chat.load_shells(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
+    let base = "${c.session.dir}/shell_tasks"
+    let rows = std.sys.Fs.list(base) ?? []
+    for row in rows {
+        if !row.name.ends_with(".json") || row.kind != .File { continue }
+        let snapshot = json.parse(std.sys.Fs.read_text("$base/${row.name}") ?? "")
+        let .Some(task) = shell.restore(snapshot, c.session.dir) else { continue }
+        if "${task.snapshot.task_id}.json" != row.name { continue }
+        if task.recovered_active { c.store_shell(task.snapshot) }
+        else if tasks.record_shell(mut c.jobs.tasks, task.snapshot) is .Some(idx) { c.save_task(idx) }
+        c.jobs.shells.push(move task)
+    }
+}
+
+pub fn Chat.poll_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
+    let changed = false
+    for i in 0..c.jobs.shells.len() {
+        if c.jobs.shells[i].recorded { continue }
+        let bg = c.jobs.shells[i].snapshot.background
+        let done = c.jobs.shells[i].poll()
+        if done || bg != c.jobs.shells[i].snapshot.background { c.shell_snapshot_at(i) }
+        if !done { continue }
+        c.jobs.shells[i].recorded = true
+        if c.jobs.shells[i].interrupted { shell.release(mut c.jobs.shells[i]) }
+        let tracker = json.get(c.session.meta, "file_tracker")
+        shell.track(c.jobs.shells[i], mut tracker)
+        json.set(mut c.session.meta, "file_tracker", tracker)
+        if c.jobs.shells[i].snapshot.background && !c.closing {
+            let snapshot = c.jobs.shells[i].snapshot.clone()
+            if c.surface == .Terminal {
+                c.show(.BackgroundShell(move snapshot))
+            } else { c.notify("Background shell ${snapshot.description}: ${shell.status(snapshot.status)}") }
+        }
+        changed = true
+    }
+    if changed && c.jobs.shells.len() > 64 {
+        let pruned = shell.prune(mut c.jobs.shells)
+        if pruned.error is .Some(error) { c.notify(error, true) }
+        for expired in pruned.expired { c.store_shell(expired) }
+    }
+}
+
+pub fn Chat.start_bash(mut c: Chat, args: std.json.Value) -> ToolWork needs { Engine } {
+    let active = 0u64
+    for task in c.jobs.shells { if task.active() { active += 1 } }
+    if active >= 16 { return .Ready(tool_error("Too many running shell tasks")) }
+    let task = shell.start(args, c.session.cwd, c.session.dir)
+    let id = task.snapshot.task_id.clone()
+    if id == "" { return .Ready(shell.tool_result(task) ?? tool_error("Shell task not started")) }
+    if c.jobs.child is .Some(run) { task.agent_task = run.task.clone() }
+    c.jobs.shells.push(move task)
+    c.shell_snapshot_at(c.jobs.shells.len() - 1)
+    c.poll_bash(move id)
+}
+
+pub fn Chat.poll_bash(mut c: Chat, move id: str) -> ToolWork needs { std.sys.Fs } {
+    for task in mut c.jobs.shells {
+        if task.snapshot.task_id != id { continue }
+        let .Some(result) = shell.tool_result(task) else { return .Bash(move id) }
+        shell.release(mut task)
+        return .Ready(move result)
+    }
+    .Ready(tool_error("Shell task not found"))
+}
+
+// Only runtime-owned fields belong in a developer message.
+pub fn Chat.shell_context(mut c: Chat) needs { std.sys.Fs } {
+    let active: Vec<str> = []
+    for task in c.jobs.shells {
+        if !task.active() || !task.snapshot.background { continue }
+        active.push("- ${task.snapshot.task_id}: ${shell.status(task.snapshot.status)}; log: ${task.snapshot.output_path}")
+    }
+    if active.is_empty() { return }
+    let note = sessions.text_message("developer", "Active background shell tasks in this session:\n${std.text.join(active, "\n")}")
+    c.session.remember(envelope("DeveloperMessage", note))
+}

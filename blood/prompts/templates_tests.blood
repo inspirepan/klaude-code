@@ -1,0 +1,40 @@
+namespace prompts
+
+test "prompts template expansion honors project precedence and reads only the requested file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        let root = "$work/.klaude/prompts"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$home/.klaude/prompts")?
+        std.sys.write_text("$home/.klaude/prompts/test.md", "use user fallback")?
+        std.sys.write_text("$home/.klaude/prompts/review.md", "shadowed")?
+        std.sys.write_text("$root/test.md", "  \n")?
+        std.sys.write_text("$root/.secret.md", "hidden")?
+        std.sys.Fs.write("$root/broken.md", [0xffu8, 0xfeu8])?
+        std.sys.write_text("$root/review.md", r#"Review $1 focusing on ${2:-correctness}. Extra: ${@:3}"#)?
+        let templates = prompt_templates(home, work)
+        assert templates.len() == 2
+        assert json.str(json.get(templates, "review"), "location") == "project"
+        assert json.str(json.get(templates, "test"), "location") == "user"
+        assert expand_template("/test", home, work) == "use user fallback"
+        let output = expand_template(" /review src/app.py \"race conditions\" p1 p2 ", home, work)
+        assert output == "Review src/app.py focusing on race conditions. Extra: p1 p2"
+        assert expand_template("/review x", home, work) == "Review x focusing on correctness. Extra: "
+        for text in ["/skill:review foo", "//skill:review", "/../test", "/.secret", "/broken a", " /unknown "] {
+            assert expand_template(text, home, work) == text
+        }
+    }
+}
+
+test "prompts template arguments keep quoting, defaults, slices and literal placeholders" {
+    let args = prompt_template_args(r#"'one two' "" 三\ 四 "$1" "\q""#)
+    assert args.len() == 5 && args[1] == "" && args[2] == "三 四" && args[4] == "\\q"
+    assert prompt_substitute(r#"$1,${2:-two},${@:3:2},$0$9"#, args) == "one two,two,三 四 $$1,"
+    assert prompt_substitute(r#"${@:-default} $ARGUMENTS_x $ARGUMENTS $@ ${@:0:0}"#, []) == "default $$ARGUMENTS_x   "
+    assert prompt_substitute(r#"${@:0:1}/${@:2:0}/${0:-n}/$ARGUMENTS/$@"#, ["a", "b"]) == "a//n/a b/a b"
+    assert prompt_substitute(r#"${1:-fallback} ${@:-all}"#, [""]) == "fallback all"
+    assert prompt_template_args("one 'two three").len() == 3
+}

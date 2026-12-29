@@ -1,0 +1,257 @@
+namespace runtime
+
+/// Transport can survive a retry or a tool call.
+pub struct ModelLink {
+    pub auth: Option<ModelAuth> = .None
+    pub http: net.Http = net.Http {}
+    pub ws: llm.Ws = llm.Ws.new()
+}
+
+/// Replaced for each request, except a resumed Bedrock stream.
+pub struct ModelStep {
+    pub stream: llm.Stream
+    pub id: str = ""
+    pub request_id: str = ""
+    pub started: f64 = 0.0
+    pub sent_text: bool = false
+    pub sent_thought: bool = false
+    pub text: str = ""
+    pub cache_snapshot: Option<ctx.CacheSnapshot> = .None
+}
+
+pub fn message_text(msg: std.json.Value) -> str {
+    let text: Vec<str> = []
+    for part in json.array(msg, "parts") {
+        if json.str(part, "type") == "text" { text.push(json.str(part, "text")) }
+    }
+    std.text.join(text, "\n")
+}
+
+pub struct ModelUnavailable { pub message: str }
+
+pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value needs { Engine } fails { ModelUnavailable } {
+    if c.model.index >= c.model.candidates.len() {
+        fail ModelUnavailable { message: "No model is available. Run 'klaude models' or 'klaude login'." }
+    }
+    let model = c.model.candidates[c.model.index].clone()
+    if c.model.effort != "" || c.model.speed != "" {
+        let picked = cfg.candidates(config, model_variant(model, c.model.effort, c.model.speed), c.session.agent)
+        if !picked.is_empty() { model = picked[0].clone() }
+    }
+    json.set(mut model, "work_dir", json.s(c.session.cwd))
+    json.set(mut model, "session_id", json.s(c.session.id))
+    json.set(mut model, "prompt_cache_key", json.get(c.session.meta, "prompt_cache_key"))
+    json.set(mut model, "image_watermark", json.get(c.session.meta, "image_watermark"))
+    json.set(mut model, "unattended", json.b(json.bool(c.session.meta, "unattended")))
+    json.set(mut model, "allow_user_interaction", json.b(c.acp.sid == "" || c.acp.client.forms))
+    if c.run.prompt.system == "" {
+        json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
+        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd, c.session.vanilla)
+    }
+    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.session.vanilla, config)
+    if c.surface == .Acp { c.run.prompt.tools.append_cloned(mcp.tools(c.acp.mcp)) }
+    model
+}
+
+priv fn Chat.project(mut c: Chat, prune: bool) -> ctx.Projection needs { Engine } {
+    let projection = ctx.hygiene(c.session.history, c.session.cwd, prune)
+    if !projection.entries.is_empty() {
+        c.run.cache.reset()
+        c.aux.summary.clear()
+        c.aux.warmer.cancel("conversation context changed")
+        for entry in projection.entries { c.session.remember(entry) }
+    }
+    projection
+}
+
+priv enum ModelRequest {
+    Authorizing(ModelAuth)
+    Compact
+    Ready(std.json.Value)
+    Rejected(std.json.Value)
+}
+
+priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest needs { Engine } {
+    if c.run.purpose == .Compact { return .Compact }
+    c.model.current = c.prepared(config) catch { err => return .Rejected(rpc.failure(err.message)) }
+    let messages = c.project(false).messages
+    let count = ctx.input_tokens(messages, c.model.current, c.run.prompt)
+    let budget = ctx.measure_budget(c.model.current, count, .{ child: c.surface == .Child })
+    if !c.run.skip_threshold && budget.should_precompact {
+        let _ = c.context_plan(config, .Precompact(count))
+    }
+    if budget.should_compact {
+        let pruned = c.project(true)
+        if pruned.saved_chars > 0 {
+            messages = move pruned.messages
+            count = ctx.input_tokens(messages, c.model.current, c.run.prompt)
+            budget = ctx.measure_budget(c.model.current, count, .{ child: c.surface == .Child })
+        }
+        if !c.run.compacted && !c.run.skip_threshold && budget.should_compact {
+            if c.context_plan(config, .Auto(count)) { return .Compact }
+        }
+    }
+    if budget.output_error is .Some(message) { return .Rejected(rpc.failure(message)) }
+    if budget.max_tokens > 0 { json.set(mut c.model.current, "max_tokens", json.u(budget.max_tokens)) }
+    if c.session.fault != "" { return .Rejected(rpc.failure(c.session.fault)) }
+    let disabled = cfg.disabled_reason(config, json.str(c.model.current, "provider_name"), json.str(c.model.current, "model_name"))
+    if disabled != "" {
+        return .Rejected(rpc.failure("model_not_available: ${json.str(c.model.current, "selector")}: $disabled (see /manage-providers)"))
+    }
+    c.authorize(config, ModelAuth { messages })
+}
+
+pub struct ModelAuth {
+    priv wait: auth.Wait = auth.Wait.new()
+    priv messages: Vec<std.json.Value>
+}
+
+priv fn Chat.authorize(mut c: Chat, config: std.json.Value, move pending: ModelAuth) -> ModelRequest needs { Engine } {
+    let progress = auth.poll(c.session.home, mut c.model.current, mut pending.wait) catch {
+        e => return .Rejected(rpc.failure(e.message))
+    }
+    if progress == .Pending { return .Authorizing(move pending) }
+    let messages = move pending.messages
+    let request_model = llm.effort_override(c.model.current, c.run.recovery)
+    c.step.stream = llm.new_stream(c.model.current)
+    c.start_cache_warm(config, request_model, messages)
+    let req = llm.request(request_model, c.run.prompt.system, messages, c.run.prompt.tools)
+    if !json.has(req, "error") {
+        c.step.cache_snapshot = .Some(ctx.cache_snapshot(request_model, messages, json.get(req, "request_image_hashes"), c.run.prompt))
+        if json.str(req, "image_cache_warning") != "" { c.notify(json.str(req, "image_cache_warning"), true) }
+    }
+    if json.has(req, "image_watermark") { json.set(mut c.session.meta, "image_watermark", json.get(req, "image_watermark")) }
+    if json.has(req, "error") { .Rejected(move req) } else { .Ready(move req) }
+}
+
+priv fn Chat.begin_request(mut c: Chat) needs { std.sys.Clock, std.sys.Random, std.Log } {
+    c.step.id = kc.id()
+    c.step.request_id = kc.id()
+    c.step.started = kc.now()
+    diagnostics.request(c.step.request_id, c.model.current, c.run.purpose, c.model.index, c.run.recovery.attempts)
+    c.task_activity(.Phase(.WaitingModel))
+}
+
+pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if !c.run.recovery.bedrock_request.is_null() {
+        if c.turn.accept(.Connect) {
+            c.step.stream.restart_timeout()
+            c.link.http = model_http(c.run.recovery.bedrock_request, c.model.current)
+        }
+        return
+    }
+    if c.link.auth.is_none() && c.run.purpose == .Reply {
+        c.inject_tasks()
+        if c.run.recovery.attempts == 0 { c.shell_context() }
+    }
+    if c.session.fault != "" { return }
+    let plan = match move std.mem.replace(mut c.link.auth, .None) {
+        .Some(auth) => c.authorize(config, move auth),
+        .None => {
+            c.step = ModelStep { stream: llm.new_stream(.Null) }
+            c.model_request(config)
+        },
+    }
+    if !(plan is .Authorizing(_)) && !c.turn.accept(.Connect) { return }
+    let req = match move plan {
+        .Authorizing(auth) => { c.link.auth = .Some(move auth); return }
+        .Compact => return
+        .Ready(value) => move value
+        .Rejected(problem) => {
+            c.begin_request()
+            json.set(mut problem, "retryable", json.b(false))
+            c.complete(config, problem)
+            return
+        }
+    }
+    c.begin_request()
+    if !c.link.ws.start(req, false) { c.link.http = model_http(req, c.model.current) }
+    if json.str(c.model.current, "protocol") == "bedrock" { c.run.recovery.bedrock_request = move req }
+    json.set(mut c.session.meta, "model_name", json.get(c.model.current, "model_id"))
+    json.set(mut c.session.meta, "model_effort", json.s(cfg.effective_effort(c.model.current)))
+    json.set(mut c.session.meta, "model_effort_recorded", json.b(true))
+    c.session.dirty = true
+    c.save()
+}
+
+priv fn Chat.delta(mut c: Chat, move event: llm.Delta) {
+    let (text, thought) = match move event.change {
+        .Text { text, .. } => {
+            c.step.text.push(text)
+            c.step.sent_text = true
+            c.run.visible = true
+            (move text, false)
+        }
+        .Thinking(text) => {
+            c.step.sent_thought = true
+            (move text, true)
+        }
+        .Tool { .. } | .Arguments { .. } => return
+    }
+    if c.surface == .Acp {
+        let id = if thought { "${c.step.id}-thought" } else { c.step.id.clone() }
+        c.acp.frames.push(acp.chunk(c.session.id, id, thought, text))
+    }
+    if c.terminal_feed() {
+        if thought { c.terminal.events.push(.Thinking { session_id: c.session.id.clone(), text }) }
+        else { c.terminal.events.push(.Text { session_id: c.session.id.clone(), text }) }
+    }
+}
+
+priv fn model_http(req: std.json.Value, model: std.json.Value) -> net.Http needs { net.KcIO } {
+    let body = llm.http_body(req)
+    net.http_post(req, model, body.data, body.zstd)
+}
+
+pub fn Chat.read_model(mut c: Chat) -> Option<std.json.Value> needs { net.KcIO, llm.KcWs, std.sys.Clock, std.sys.Random } {
+    if llm.failed(mut c.step.stream) {
+        c.link.http.close()
+        if c.link.ws.active { c.link.ws.close() }
+        return .Some(llm.finish(mut c.step.stream))
+    }
+    if c.link.ws.active {
+        for line in c.link.ws.receive() {
+            for ev in move llm.feed(mut c.step.stream, line) { c.delta(move ev) }
+        }
+        if !c.link.ws.done { return .None }
+        if c.link.ws.fallback {
+            let req = c.link.ws.take_request()
+            c.link.http = model_http(req, c.model.current)
+            return .None
+        }
+        let error = c.link.ws.error.clone()
+        c.link.ws.release()
+        if error != "" {
+            let problem = llm.response_error(0, error, "")
+            json.set(mut problem, "had_reasoning", json.b(llm.has_reasoning(c.step.stream)))
+            return .Some(move problem)
+        }
+        return .Some(llm.finish(mut c.step.stream))
+    }
+    if !c.link.http.receive() { return .None }
+    if c.link.http.status >= 200 && c.link.http.status < 300 {
+        let lines = if json.str(c.model.current, "protocol") == "bedrock" {
+            c.run.recovery.bedrock_request = .Null
+            llm.bedrock_frames(mut c.link.http.pending)
+        } else { net.wire_lines(mut c.link.http.pending, c.link.http.done) }
+        for line in lines {
+            for ev in move llm.feed(mut c.step.stream, line) { c.delta(move ev) }
+        }
+    }
+    if c.link.http.bedrock is .Some(headers)
+        && c.run.recovery.bedrock_http(c.link.http.status, headers.directive, headers.after_ms, headers.after) {
+        c.link.http.close()
+    }
+    if !c.link.http.done { return .None }
+    if c.link.http.error != "" {
+        let problem = llm.response_error(0, c.link.http.error, "")
+        json.set(mut problem, "had_reasoning", json.b(llm.has_reasoning(c.step.stream)))
+        return .Some(move problem)
+    }
+    if c.link.http.status < 200 || c.link.http.status >= 300 {
+        let after = if c.link.http.retry_after > 0 { "${c.link.http.retry_after}" } else { "" }
+        if c.link.http.bedrock is .Some(headers) && headers.after != "" { after = headers.after.clone() }
+        return .Some(llm.http_error(c.model.current, c.link.http.status, std.text.from_utf8_lossy(c.link.http.pending), after))
+    }
+    .Some(llm.finish(mut c.step.stream))
+}

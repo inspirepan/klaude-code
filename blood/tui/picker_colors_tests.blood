@@ -1,0 +1,57 @@
+namespace tui
+
+test "model and session pickers preserve metadata and selection colors" {
+    let size = TuiSize {}
+    let rows = json.items(json.parse(r#"[{"selector":"demo","supported_efforts":["low","high"],"effort":"low"}]"#))
+    let models = tui_models(rows, "", "demo")
+    let sessions = provide { std.sys.Clock.Fixed } {
+        tui_sessions(json.items(json.parse(r#"[{"id":"saved","title":"历史","preview":"Last reply"}]"#)))
+    }
+    for theme in [TuiTheme.Dark, .Light] {
+        let frame = std.text.join(tui_picker_rows(mut models, theme, size), "\n")
+        assert frame.contains(tui_paint(theme, .ItalicGrey, "type to filter models"))
+        assert frame.contains(tui_paint(theme, .Green, " →   demo"))
+        assert frame.contains(tui_paint(theme, .Grey, " · (current)"))
+        assert frame.contains(tui_paint(theme, .BoldYellow, "low  "))
+        assert tui_plain(frame) == std.text.join(tui_picker_rows(mut models, .Plain, size), "\n")
+        let history = std.text.join(tui_picker_rows(mut sessions, theme, size), "\n")
+        let bg = if theme == .Dark { "\x1b[48;2;56;58;60m" } else { "\x1b[48;2;240;240;240m" }
+        assert history.contains("$bg${tui_paint(theme, .Bold, "历史")}")
+        assert history.contains("$bg${tui_paint(theme, .Grey, "Last reply")}")
+        assert tui_plain(history) == std.text.join(tui_picker_rows(mut sessions, .Plain, size), "\n")
+    }
+}
+
+test "completion selection overrides metadata while other badges and path prefixes keep their color" {
+    let skills = json.items(json.parse(r#"[{"name":"sample","location":"project","description":"说明"}]"#))
+    let menu = tui_slash_completions("//", skills)
+    menu.entries.push(TuiCandidate { text: "@x/y", display: "x/y" })
+    let size = TuiSize { cols: 38 }
+    let rows = tui_completion_rows(menu, .Dark, size)
+    assert rows[0].contains("\x1b[38;2;79;176;108m→ ✦ sample")
+    assert rows[0].contains(tui_paint(.Dark, .Green, "说明"))
+    assert rows[1].contains(tui_paint(.Dark, .Grey, "x/"))
+    menu.selected = 1
+    let other = tui_completion_rows(menu, .Light, size)
+    assert other[0].contains(tui_paint(.Light, .Magenta, "✦"))
+    assert other[0].contains(tui_paint(.Light, .Grey, "说明"))
+    assert tui_plain(std.text.join(other, "\n")) == std.text.join(tui_completion_rows(menu, .Plain, size), "\n")
+}
+
+test "question tabs use reverse video while the pointer and checked boxes are independently green" {
+    let ui = new("", "", "main")
+    ui.question = tui_question_new(json.parse(r#"{"questions":[{"header":"One","question":"Choose","multi_select":true,
+        "options":[{"label":"A","description":"说明"},{"label":"B"}]},{"header":"Two"}]}"#))
+    ui.question.drafts[0].checked = [1]
+    let size = TuiSize { cols: 36 }
+    ui.style.theme = .Light
+    let frame = std.text.join(tui_question_rows(ui, size), "\n")
+    assert frame.contains("\x1b[1;7;38;2;0;135;95mOne")
+    assert frame.contains(tui_paint(.Light, .ReverseGrey, "Two"))
+    assert frame.contains(tui_paint(.Light, .Bold, "Choose"))
+    assert frame.contains(tui_paint(.Light, .Green, "A"))
+    assert frame.contains(tui_paint(.Light, .Green, "[x] "))
+    assert frame.contains(tui_paint(.Light, .Grey, "     说明"))
+    ui.style.theme = .Plain
+    assert tui_plain(frame) == std.text.join(tui_question_rows(ui, size), "\n")
+}

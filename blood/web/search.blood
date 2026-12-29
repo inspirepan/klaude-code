@@ -1,0 +1,107 @@
+namespace web
+
+// The standard split_whitespace treats only ASCII spaces as separators.
+priv fn web_words(s: str) -> Vec<str> {
+    let normalized = ""
+    for ch in s.chars() {
+        if std.text.is_whitespace(ch) || (ch >= 28 && ch <= 31) { normalized.push(" ") }
+        else { normalized.push_char(ch) }
+    }
+    normalized.split_whitespace()
+}
+
+priv fn web_lower(s: str) -> str {
+    if s.contains("İ") { s.replace("İ", "i\u{307}").lower() } else { s.lower() }
+}
+
+// Search exactly the text the ledger renders, never base64, signatures or model settings.
+priv fn web_chunks(mut text: str, data: std.json.Value, keys: Vec<str>) {
+    for key in keys {
+        let .Some(value) = data.get_view(key) else { continue }
+        let .Some(chunk) = value.as_str_view() else { continue }
+        if chunk.is_empty() { continue }
+        text.push("\n")
+        text.push(chunk)
+    }
+}
+
+priv fn web_search_text(kind: str, data: std.json.Value) -> str {
+    let text = kind.clone()
+    match kind {
+        "SystemMessage" | "DeveloperMessage" | "UserMessage" | "AssistantMessage" => {
+            let .Some(parts) = data.get_view("parts") else { return text }
+            for i in 0..parts.len() {
+                let .Some(part) = parts.at_view(i) else { continue }
+                match json.str(part, "type") {
+                    "text" | "thinking_text" => web_chunks(mut text, part, ["text"]),
+                    "tool_call" => web_chunks(mut text, part, ["tool_name", "call_id", "arguments_json"]),
+                    _ => (),
+                }
+            }
+        },
+        "ToolResultMessage" => web_chunks(mut text, data, ["tool_name", "call_id", "output_text"]),
+        "StreamErrorItem" => web_chunks(mut text, data, ["error"]),
+        "CompactionEntry" | "ForkSummaryEntry" => web_chunks(mut text, data, ["summary"]),
+        "RewindEntry" => web_chunks(mut text, data, ["note", "rationale", "original_user_message"]),
+        "RetractEntry" => web_chunks(mut text, data, ["retracted_text"]),
+        "AwaySummaryEntry" | "PromptSuggestionEntry" => web_chunks(mut text, data, ["text"]),
+        "SideQuestionEntry" => web_chunks(mut text, data, ["question", "answer"]),
+        "SpawnSubAgentEntry" => web_chunks(mut text, data, ["sub_agent_type", "sub_agent_desc", "session_id"]),
+        "FallbackModelConfigWarnEntry" => web_chunks(mut text, data, ["from_model", "to_model", "reason"]),
+        "LLMRequestEntry" => web_chunks(mut text, data, ["request_id", "kind", "label", "provider", "model", "error"]),
+        "TaskFileChangeSummaryEntry" => {
+            for file in json.array(data, "files") { web_chunks(mut text, file, ["path"]) }
+        },
+        _ => (),
+    }
+    text
+}
+
+priv fn web_snippet(text: str, lower: str, hit: u64) -> str {
+    let length = lower.char_count()
+    let source = if text.char_count() == length { text } else { lower }
+    let at = lower[0..hit].char_count()
+    let begin = at - std.num.min(at, 53)
+    let prefix = if begin > 0 { "…" } else { "" }
+    let end = begin + (if begin > 0 { 159u64 } else { 160u64 })
+    let suffix = if end < length { "…" } else { "" }
+    let left = strings.offset(source, begin)
+    let right = left + strings.offset(source[left..], end - begin - (if end < length { 1u64 } else { 0u64 }))
+    let window = std.text.join(web_words(source[left..right]), " ")
+    if window == "" { "" } else { "$prefix$window$suffix" }
+}
+
+priv fn web_search(id: str, ledger: WebLedger, query: str, limit: u64) -> std.bytes.Bytes {
+    let terms = web_words(web_lower(query))
+    if terms.is_empty() { return web_error(422, "q must contain at least one search term") }
+    let hits: Vec<std.json.Value> = []
+    let total = 0u64
+    for i in 0..ledger.events.len() {
+        let row = ledger.events[i]
+        let .Some(data) = row.get_view("data") else { continue }
+        let kind = json.str(row, "type")
+        let text = web_search_text(kind, data)
+        let lower = web_lower(text)
+        let first = lower.len()
+        for term in terms {
+            let pos = lower.find(term) ?? lower.len()
+            if pos == lower.len() {
+                first = lower.len()
+                break
+            }
+            first = std.num.min(pos, first)
+        }
+        if first == lower.len() { continue }
+        total += 1
+        if total > limit { continue }
+        hits.push(json.obj([
+            ("line_index", json.u(i)), ("turn_index", json.u(ledger.ordinals[i].turn_index)),
+            ("kind", json.s(kind)), ("status", json.s(web_line_status(ledger.lines[i]))),
+            ("snippet", json.s(web_snippet(text, lower, first))),
+        ]))
+    }
+    web_json(json.obj([
+        ("session_id", json.s(id)), ("query", json.s(query)), ("terms", json.arr(terms.map { t => json.s(t) })),
+        ("matches", json.arr(hits)), ("total", json.u(total)), ("truncated", json.b(total > limit)),
+    ]))
+}

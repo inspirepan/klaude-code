@@ -1,0 +1,104 @@
+namespace tui
+
+/// One poll yields at most one request for the host.
+pub enum Action {
+    None
+    Exit { eof: bool }
+    Interrupt
+    Dequeue { draft: str }
+    Submit(Submission)
+    Respond(Answer)
+    Command(Command)
+}
+
+pub struct Submission {
+    pub text: str
+    pub follow_up: bool = false
+    pub images: Vec<str> = []
+    pub queued_edit: bool = false
+    pub continuation: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ChoiceKind { Deny, Option, Text }
+
+pub struct OperationChoice {
+    pub id: str
+    pub save: Option<bool> = .None
+    pub efforts: Map<str, str> = Map<str, str>.new()
+}
+
+pub enum Reply { Declined, Fields(Vec<flow.FieldAnswer>), Operation(OperationChoice) }
+
+pub struct Answer {
+    pub request_id: str
+    pub choice: ChoiceKind
+    pub option: u64
+    pub text: str
+    pub reply: Reply
+}
+
+pub enum Command {
+    New
+    Resume(str)
+    Rewind { index: i64, pivot_text: str }
+    Fork { index: i64, pivot_text: str }
+    Status
+    Context
+    Btw(str)
+    Recap
+    Tasks(TaskCommand)
+    Compact(str)
+    Grill { text: str, images: Vec<str> }
+    Continue
+    Stop
+    Model(ModelCommand)
+    Providers(Providers)
+    Subagent { target: str, selector: str }
+    Foreground(Foreground)
+}
+
+pub enum TaskCommand {
+    Line(str)
+    Refresh
+    Output { task_id: str, offset: u64, limit: u64, preview: bool }
+    Stop(str)
+    Message { task_id: str, text: str }
+}
+
+pub enum ModelCommand {
+    CycleEffort
+    Search(str)
+    Select(ModelSelection)
+}
+
+pub struct ModelSelection {
+    pub selector: str
+    pub save_default: bool = false
+    pub effort: str = ""
+    pub speed: str = ""
+    pub model_efforts: Map<str, str> = Map<str, str>.new()
+}
+
+pub struct Providers {
+    pub disabled_by_name: Map<str, bool> = Map<str, bool>.new()
+    // None leaves the search order unchanged. Some([]) disables every provider.
+    pub search_provider_names: Option<Vec<str>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Program { Config, Login, Logout }
+
+pub fn Program.name(program: Program) -> str {
+    match program {
+        .Config => "config"
+        .Login => "login"
+        .Logout => "logout"
+    }
+}
+
+pub struct Foreground {
+    pub program: Program
+    pub args: str = ""
+    pub exit_code: Option<u64> = .None
+}

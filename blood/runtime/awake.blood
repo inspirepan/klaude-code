@@ -1,0 +1,47 @@
+namespace runtime
+
+priv enum Assertion { Idle, Held { child: u64, renew_at: u64 } }
+
+/// One assertion covers all sessions owned by this process.
+pub struct SleepGuard {
+    priv check_at: u64 = 0
+    priv assertion: Assertion = .Idle
+}
+
+pub fn SleepGuard.stop(mut guard: SleepGuard) needs { std.sys.Process } {
+    let .Held { child, .. } = move std.mem.replace(mut guard.assertion, .Idle) else { return }
+    if move std.hot.try_box_into_inner<std.sys.IoChild>(child) is .Some(process) {
+        std.sys.IoChild.abort(move process)
+    }
+}
+
+priv fn Live.working(live: Live) -> bool {
+    for c in live.chats {
+        if c.busy() && c.turn.pending.is_none() { return true }
+        for job in c.jobs.shells { if job.active() { return true } }
+    }
+    false
+}
+
+pub fn Live.poll_sleep_guard(mut live: Live) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !std.os.macos() { return }
+    let now = std.sys.Clock.now()
+    if now < live.awake.check_at { return }
+    let first = live.awake.check_at == 0
+    live.awake.check_at = now.saturating_add(5_000_000_000)
+    if first { return }
+    if !live.working() { live.awake.stop(); return }
+    if live.awake.assertion is .Held { renew_at, .. } && now < renew_at { return }
+    live.awake.stop()
+    let .Some(path) = std.sys.which("caffeinate", .AllowScripts) else { return }
+    let cmd = std.sys.argv_command([path, "-i", "-s", "-t", "300"])
+    cmd.env = .Some([])
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else { return }
+    match move std.hot.try_box_new(move child) {
+        .Ok(id) => live.awake.assertion = .Held { child: id, renew_at: now.saturating_add(240_000_000_000) }
+        .Err(untracked) => std.sys.IoChild.abort(move untracked)
+    }
+}

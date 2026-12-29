@@ -1,0 +1,125 @@
+namespace shell
+
+pub shareable extern service KcShell {
+    fn group(leader: i32, signal_number: i32) -> i32 = "kc_shell_group"
+}
+
+priv const SHELL_TERM_MS: u64 = 1000
+priv const SHELL_CLEANUP_MS: u64 = SHELL_TERM_MS + 200
+
+priv const SHELL_RUNNING: u8 = 0
+priv const SHELL_STOP: u8 = 1
+priv const SHELL_CAPTURED: u8 = 2
+
+priv struct ShellJob {
+    child: std.sys.IoChild
+    files: ShellFiles
+    slot: std.sys.Fs.Lock
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>
+    started: u64
+    timeout_ms: Option<u64>
+    max_bytes: u64
+}
+
+@derive(Copy)
+priv enum ShellPhase { Running, Terminating(u64), Killing(u64) }
+priv enum ShellCause { Exit, Stop, Timeout(u64), Quota(u64), Storage, Escaped, Process(str) }
+
+priv struct ShellOutcome {
+    cause: ShellCause
+    code: Option<i64>
+    ended: f64
+    elapsed_ms: u64
+}
+
+priv fn shell_time_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn shell_code(rc: std.sys.Exit) -> Option<i64> {
+    match rc {
+        .Code(code) => .Some(if code == 141 { 0 } else { code.to_i64() }),
+        .Signal(sig) => .Some(-sig.to_i64()),
+        .Unknown => .None,
+    }
+}
+
+priv fn shell_worker(move job: ShellJob) -> ShellOutcome
+    needs { KcShell, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let ShellJob { child, files, slot, cancel, started, timeout_ms, max_bytes } = move job
+    defer std.sys.Fs.Lock.release(move slot)
+    defer std.sync.Shared.release_atomic(move cancel)
+    defer shell_close_files(move files)
+    // abort also closes pipe readers held open by descendants outside our group.
+    defer std.sys.IoChild.abort(move child)
+    let pid = child.pid().to_i32()
+    let out = ShellStream {}
+    let err = ShellStream {}
+    let quota = ShellQuota { limit: max_bytes }
+    let phase: ShellPhase = .Running
+    let cause: ShellCause = .Exit
+    let code: Option<i64> = .None
+    loop {
+        // Sample before draining so a stop cannot acknowledge an earlier, empty read.
+        let stop = cancel.with({ c => c.load(.Acquire) }) == SHELL_STOP
+        let progress = try {
+            let a = shell_drain(mut child, mut out, false, files, mut quota)?
+            let b = shell_drain(mut child, mut err, true, files, mut quota)?
+            a || b
+        } catch {
+            std.sys.IoError { .. } => { cause = .Storage; break }
+        }
+        if stop && !progress { cancel.with { c => c.store(SHELL_CAPTURED, .Release) } }
+        if code is .None {
+            let exit = child.try_wait() catch { e => { cause = .Process("wait: $e"); break } }
+            if exit is .Some(rc) {
+                code = shell_code(rc)
+                if code is .None { cause = .Process("Unknown process exit status."); break }
+            }
+        }
+        let now = shell_time_ms()
+        let drained = out.eof && err.eof
+        if quota.exceeded {
+            cause = .Quota(max_bytes)
+        } else if cause is .Exit {
+            if stop {
+                cause = .Stop
+            } else if timeout_ms is .Some(ms) {
+                if now - started >= ms && (code is .None || !drained) { cause = .Timeout(ms) }
+            }
+        }
+        if phase is .Running && (code is .Some(_) || !(cause is .Exit)) {
+            let term = KcShell.group(pid, 15)
+            if term < 0 { cause = .Process("SIGTERM failed (errno ${-term})."); break }
+            phase = .Terminating(now)
+        }
+        if phase is .Terminating(at) | .Killing(at) {
+            let alive = KcShell.group(pid, 0)
+            if alive < 0 { cause = .Process("Group check failed (errno ${-alive})."); break }
+            if code is .Some(_) && alive == 0 && (drained || (!(cause is .Exit) && !progress)) { break }
+            if phase is .Terminating(_) && now - at >= SHELL_TERM_MS {
+                if alive == 1 {
+                    let kill = KcShell.group(pid, 9)
+                    if kill < 0 { cause = .Process("SIGKILL failed (errno ${-kill})."); break }
+                }
+                phase = .Killing(at)
+            }
+            if now - at >= SHELL_CLEANUP_MS {
+                if cause is .Exit {
+                    cause = if !drained { .Escaped } else if code is .None { .Process("Process did not exit.") } else { .Exit }
+                }
+                break
+            }
+        }
+        if !progress { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    try {
+        shell_merge(mut out, files.log, mut quota, true)?
+        shell_merge(mut err, files.log, mut quota, true)?
+        shell_sync(files)?
+        if quota.exceeded { cause = .Quota(max_bytes) }
+    } catch {
+        std.sys.IoError { .. } => { cause = .Storage }
+    }
+    ShellOutcome { cause, code, ended: kc.now(), elapsed_ms: shell_time_ms() - started }
+}

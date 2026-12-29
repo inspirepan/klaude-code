@@ -1,0 +1,121 @@
+namespace prompts
+
+priv fn prompt_test_skill(root: str, folder: str, name: str, description: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$folder/SKILL.md"
+    std.sys.Fs.make_dir_all("$root/$folder")?
+    std.sys.write_text(path, "---\nname: $name\ndescription: $description\n---\nBody of $name\n")?
+    path
+}
+
+test "prompts user roots retain priority, project roots cross git and nearest agents wins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let repo = "$home/org/repo"
+        let work = "$repo/app"
+        std.sys.Fs.make_dir_all("$repo/.git")?
+        for scope in [".claude", ".klaude", ".agents", ".config/agents"] {
+            let _ = prompt_test_skill("$home/$scope/skills", "shared", "shared", scope)?
+        }
+        let _ = prompt_test_skill("$home/org/.agents/skills", "above", "above", "ancestor")?
+        let _ = prompt_test_skill("$repo/.agents/skills", "local", "local", "outer")?
+        let _ = prompt_test_skill("$work/.claude/skills", "local", "local", "inner")?
+        let local = prompt_test_skill("$work/.agents/skills", "local", "local", "chosen")?
+        let _ = prompt_test_skill("$work/.agents/skills/.system", "private", "private", "hidden")?
+        let _ = prompt_test_skill("$work/.agents/skills", "ignored", "ignored", "\"\"")?
+        std.sys.Fs.symlink("$work/.agents/skills", "$work/.agents/skills/local/cycle")?
+        std.sys.Fs.make_dir_all("$repo/.claude")?
+        std.sys.Fs.symlink("$work/.agents/skills", "$repo/.claude/skills")?
+        let view = skill_view(home, work)
+        let skills = json.array(view, "skills")
+        assert skills.len() == 3
+        assert json.str(skills[0], "name") == "above"
+        assert json.str(skills[1], "skill_path") == local
+        assert json.str(skills[2], "description") == ".config/agents"
+        assert json.str(skills[2], "location") == "user"
+        let warnings = json.get(view, "skill_warnings")
+        assert json.array(warnings, "user").len() == 3
+        assert json.array(warnings, "project").len() == 2
+        assert json.str(resolve_skill("pack:local", skills, []), "skill_path") == local
+    }
+}
+
+test "prompts symlinks preserve companion base and plain colon YAML with comments is repairable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let home = "$root/home"
+        let folder = "$home/.agents/skills/demo"
+        std.sys.Fs.make_dir_all("$folder/scripts")?
+        std.sys.write_text("$folder/scripts/run", "demo")?
+        std.sys.write_text("$root/real.md", "---\ndescription: Deploy: release helper\nlicense: MIT\nallowed-tools: [Read, Bash]\nmetadata:\n  short-description: Ship\ndisable-model-invocation: true # scope: manual\n---\nManual only\n")?
+        std.sys.Fs.symlink("$root/real.md", "$folder/SKILL.md")?
+        let skills = skills(home, root)
+        assert skills.len() == 1
+        let s = skills[0]
+        assert json.str(s, "name") == "demo"
+        assert json.str(s, "skill_path") == "$root/real.md"
+        assert json.str(s, "base_dir") == folder
+        assert json.str(s, "short_description") == "Ship"
+        assert json.str(s, "description") == "Deploy: release helper"
+        assert json.str(s, "license") == "MIT" && json.array(s, "allowed_tools").len() == 2
+        assert json.bool(s, "disable_model_invocation")
+        assert skills_xml(skills, 0) == ""
+        let block = prompt_render_skill(s, root)
+        assert block.contains("Manual only") && block.contains("- scripts/run")
+        assert !block.contains("- SKILL.md")
+        assert prompt_entry(s, true).contains("base_dir=\"$folder\"")
+    }
+}
+
+test "prompts nested scopes supersede shallow matches and honor external git boundaries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let work = "$root/repo"
+        let _ = prompt_test_skill("$work/.agents/skills", "root", "root", "static")?
+        let _ = prompt_test_skill("$work/.agents/skills", "local", "pack:edit", "namespaced")?
+        let _ = prompt_test_skill("$work/packages/.agents/skills", "edit", "edit", "package")?
+        let deep = prompt_test_skill("$work/packages/app/.claude/skills", "edit", "edit", "app")?
+        let _ = prompt_test_skill("$root/other/.agents/skills", "above", "above", "outside")?
+        let _ = prompt_test_skill("$root/other/repo/.agents/skills", "external", "external", "external")?
+        std.sys.Fs.make_dir_all("$root/other/repo/.git")?
+        let local = skills("$root/home", work)
+        let nested = skills_near(["packages/app/file", "packages/file", "$root/other/repo/folder/file"], work)
+        assert nested.len() == 2
+        assert json.str(nested[0], "skill_path") == deep
+        assert json.str(resolve_skill("edit", local, nested), "skill_path") == deep
+        assert json.str(resolve_skill("pack:edit", local, nested), "description") == "namespaced"
+        assert json.str(resolve_skill("external", local, nested), "location") == "project"
+        assert resolve_skill("root", [], nested).is_null()
+    }
+}
+
+test "prompts compact metadata uses character budgets and skill tokens have explicit boundaries" {
+    let visible = json.obj([
+        ("name", json.s("a")), ("skill_path", json.s("/a/SKILL.md")), ("location", json.s("project")),
+        ("description", json.s("line1\n<line2> & 中文")),
+    ])
+    assert skills_xml([visible], 0) == "  <skill name=\"a\" path=\"/a/SKILL.md\">line1 &lt;line2&gt; &amp; 中文</skill>"
+    let text = "x/skill:miss //skill:a /skill:pack:b /skill:a /skill:x/f /bogus $$skill /skill:"
+    let tokens = skill_names(text)
+    assert tokens.len() == 2 && tokens[0] == "a" && tokens[1] == "pack:b"
+    let long = ""
+    for _i in 0..1200 { long.push("技") }
+    let many: Vec<std.json.Value> = []
+    for i in 0..60 {
+        many.push(json.obj([
+            ("name", json.s("s$i")), ("location", json.s("user")), ("description", json.s(long)),
+            ("skill_path", json.s("/skills/s$i/SKILL.md")),
+        ]))
+    }
+    assert prompt_entry(many[0], true).contains("技…</skill>")
+    let compact = skills_xml(many, 60000)
+    assert !compact.contains("技") && compact.contains("name=\"s0\"") && !compact.contains("omitted")
+    let small = skills_xml(many, 1000)
+    assert small.contains("omitted due to context budget") && small.char_count() <= 512
+}

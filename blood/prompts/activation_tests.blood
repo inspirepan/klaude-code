@@ -1,0 +1,76 @@
+namespace prompts
+
+priv fn prompt_test_input(text: str, source: str) -> std.json.Value {
+    json.obj([("role", json.s("user")), ("source", json.s(source)),
+        ("parts", json.arr([json.obj([("type", json.s("text")), ("text", json.s(text))])]))])
+}
+
+test "prompts restore skill listings, announce only changes and re-list after compaction" {
+    provide { std.sys.Host } {
+        let tracker = json.obj([])
+        let work = "/tmp/klaude-sample"
+        let marker = kc.resolve("$work/$PROMPT_SKILL_MARKER")
+        let skill = json.obj([("name", json.s("review")), ("description", json.s("review & go")),
+            ("location", json.s("project")), ("skill_path", json.s("/review/SKILL.md"))])
+        let first = skill_listing(mut tracker, work, [skill.clone()], [], 0)
+        assert prompt_join_parts(first).contains("review &amp; go")
+        assert json.str(first, "attachment_position") == "prepend"
+        assert skill_listing(mut tracker, work, [skill.clone()], [], 0).is_null()
+        json.set(mut tracker, marker, json.obj([("is_skill_listing", json.b(true))]))
+        assert skill_listing(mut tracker, work, [skill.clone()], [first.clone()], 0).is_null()
+        json.set(mut skill, "description", json.s("new description"))
+        let update = skill_listing(mut tracker, work, [skill.clone()], [], 0)
+        assert prompt_join_parts(update).contains("Updated skills: review.")
+        json.set(mut skill, "skill_path", json.s("/new/review/SKILL.md"))
+        let changed = skill_listing(mut tracker, work, [skill.clone()], [], 0)
+        assert prompt_join_parts(changed).contains("Updated skills: review.")
+        let removed = skill_listing(mut tracker, work, [], [], 0)
+        assert prompt_join_parts(removed).contains("Removed skills: review.")
+        assert skill_listing(mut tracker, work, [], [], 0).is_null()
+        json.set(mut tracker, marker, json.obj([("is_skill_listing", json.b(true))]))
+        assert skill_listing(mut tracker, work, [], [first.clone(), update, removed], 0).is_null()
+        let addition = skill_listing(mut tracker, work, [skill.clone()], [], 0)
+        assert prompt_join_parts(addition).contains("Added skills: review.")
+        json.set(mut skill, "disable_model_invocation", json.b(true))
+        assert skill_listing(mut tracker, work, [skill.clone()], [], 0).is_null()
+        reset_attachments(mut tracker)
+        json.set(mut skill, "disable_model_invocation", json.b(false))
+        let reset = skill_listing(mut tracker, work, [skill.clone()], [first], 0)
+        assert prompt_join_parts(reset).contains("# Skills")
+        let legacy = prompt_parse_listing("<skill><name>review</name>\n<description>a &amp; b</description>\n<location>/file</location></skill>")
+        assert json.str(json.get(legacy, "review"), "description") == "a & b"
+    }
+}
+
+test "prompts dynamic listings never inline bodies, accept only operator activations and track untruncated hashes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = prompt_test_skill("$root/app/.agents/skills", "demo", "demo", "on demand")?
+        let nested = skills_near(["app"], root)
+        let tracker = json.obj([])
+        let discovered = nested_listing(mut tracker, nested)
+        assert prompt_join_parts(discovered).contains("on demand")
+        assert !prompt_join_parts(discovered).contains("Body of demo")
+        assert nested_listing(mut tracker, nested).is_null()
+        let peer = prompt_test_input("/skill:demo", "peer_message")
+        assert activate_skills(mut tracker, root, [peer], [], nested, false).is_null()
+        let input = prompt_test_input("do /skill:demo and //skill:pack:demo", "user")
+        let activated = activate_skills(mut tracker, root, [input.clone()], [], nested, false)
+        assert prompt_join_parts(activated).count("Body of demo") == 1
+        assert json.str(json.get(tracker, path), "skill_attachment_source") == "explicit"
+        let again = activate_skills(mut tracker, root, [input.clone()], [], nested, false)
+        assert prompt_join_parts(again).contains("already in context and unchanged")
+        let forced = activate_skills(mut tracker, root, [input.clone()], [], nested, true)
+        assert prompt_join_parts(forced).contains("Body of demo")
+        let raw = "---\ndescription: changed\n---\n"
+        for i in 0..600 { raw.push("line-$i\n") }
+        std.sys.write_text(path, raw)?
+        let update = activate_skills(mut tracker, root, [input.clone()], [], nested, false)
+        assert prompt_join_parts(update).contains("first 500 lines")
+        assert !prompt_join_parts(update).contains("line-599")
+        assert json.str(json.get(tracker, path), "content_sha256") == kc.sha256(raw)
+        assert nested_listing(mut tracker, nested).is_null()
+    }
+}

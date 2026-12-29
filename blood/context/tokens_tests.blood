@@ -1,0 +1,79 @@
+namespace ctx
+
+test "context preflight estimates CJK code tools and both image forms" {
+    assert text_tokens("") == 0
+    assert text_tokens("x") == 1
+    assert text_tokens(std.text.repeat("x", 19)) == 5
+    assert text_tokens("这是中文，包含标点。") == 7
+    assert text_tokens("😀🎉𠀀") == 1
+    assert text_tokens("星星星星星星星星星星星星星星星") == 10
+    let messages = json.items(json.parse(r#"[
+        {"role":"user","parts":[{"type":"text","text":"hi"},{"type":"image_file","file_path":"/abc"}]},
+        {"role":"assistant","parts":[{"type":"thinking_text","text":"think"},{"type":"tool_call","tool_name":"Bash","arguments_json":"{}"}]},
+        {"role":"tool","parts":[{"type":"image_url","url":"data:image/png;base64,aGVsbG8="}],"output_text":"ok"}
+    ]"#))
+    assert estimate(messages) == 3217
+    let model = json.parse(r#"{"system":"hello","tools":[{"name":"Bash","description":"cmd","parameters":{}}]}"#)
+    assert input_tokens(messages, model, ctx_test_prefix(model)) == 3221
+    json.set(mut model, "supports_vision", json.b(false))
+    assert input_tokens(messages, model, ctx_test_prefix(model)) < 1600
+    assert input_tokens(messages, model, ctx_test_prefix(model)) > 21
+}
+
+test "context reserve matches small large and unknown windows" {
+    for row in [
+        (0u64, 16384u64, 20000u64, 13107u64, 5000u64),
+        (4000, 1000, 3000, 1024, 2048), (8000, 2000, 4096, 1600, 2048),
+        (30000, 7500, 10500, 6000, 2625), (200000, 42000, 20000, 13107, 5000),
+        (524288, 123072, 20000, 13107, 5000), (524289, 246144, 20000, 13107, 5000),
+        (1000000, 484000, 20000, 13107, 5000),
+    ] {
+        let model = json.obj([("context_limit", json.u(row.0))])
+        let b = measure_budget(model, 0)
+        assert b.reserve_tokens == row.1
+        assert b.keep_recent_tokens == row.2
+        assert b.max_summary_tokens == row.3
+        assert measure_budget(model, 0, .{ manual: true }).keep_recent_tokens == row.4
+    }
+}
+
+test "context preflight clamps headroom detects warm window and validates fixed thinking" {
+    let model = json.parse(r#"{"context_limit":200000}"#)
+    assert !measure_budget(model, 125999).should_compact
+    assert measure_budget(model, 126000).should_compact
+    assert !measure_budget(model, 126000).should_precompact
+    assert measure_budget(model, 107100).should_precompact
+    assert !measure_budget(model, 107099).should_precompact
+    assert measure_budget(model, 199900).max_tokens == 100
+    let big = json.parse(r#"{"context_limit":1000000,"max_tokens":128000}"#)
+    assert !measure_budget(big, 435999).should_compact
+    assert measure_budget(big, 436000).should_compact
+    assert !measure_budget(.Null, 1000000).should_compact
+    let thinking = json.parse(r#"{"context_limit":4096,"max_tokens":2048,"protocol":"bedrock","thinking":{"type":"enabled"}}"#)
+    assert (measure_budget(thinking, 4096).output_error ?? "").contains("fixed thinking")
+    assert !measure_budget(thinking, 4096).should_compact
+    json.set(mut thinking, "max_tokens", json.u(2049))
+    assert (measure_budget(thinking, 2048).output_error ?? "").contains("no room")
+}
+
+test "context overflow classification separates errors from rate limits" {
+    for s in ["prompt is too long", "This exceeds the context window", "400 status code (no body)", "429 (no body)", "context length exceeded", "context_length_exceeded", "413 Request Entity Too Large", "input is too long", "maximum context length is 8192 tokens"] {
+        assert kc.ctx_overflow(s)
+    }
+    for s in ["", "rate limit reached", "insufficient_quota", "429 too many requests"] {
+        assert !kc.ctx_overflow(s)
+    }
+}
+
+test "preflight and context count the same tool schemas as the model request" {
+    let schema = json.parse(r#"{"type":"object","properties":{"path":{"type":"string","description":"file path"}},"required":["path"]}"#)
+    for field in ["parameters", "input_schema", "inputSchema"] {
+        let tool = json.obj([("name", json.s("Probe")), ("description", json.s("read")), (field.clone(), schema.clone())])
+        let model = json.obj([("tools", json.arr([tool])), ("context_limit", json.u(1032)), ("max_tokens", json.u(1000))])
+        let count = input_tokens([], model, ctx_test_prefix(model))
+        assert count == 29
+        let report = analyze([], model, ctx_test_prefix(model))
+        assert report.categories[1].tokens == count
+        assert measure_budget(model, count).should_compact
+    }
+}

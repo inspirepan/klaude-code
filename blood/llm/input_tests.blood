@@ -1,0 +1,198 @@
+namespace llm
+
+priv fn llm_png() -> str {
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII="
+}
+
+priv fn llm_test_image(url: str) -> std.json.Value {
+    json.obj([("type", json.s("image_url")), ("url", json.s(url)), ("frozen", json.b(true))])
+}
+
+priv fn llm_test_message(role: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    json.obj([("role", json.s(role)), ("parts", json.arr(parts))])
+}
+
+test "LLM keeps call and result together and attaches developer text inside the turn" {
+    let messages: Vec<std.json.Value> = [
+        llm_test_message("developer", [llm_text("ignored")]),
+        llm_test_message("user", [llm_text("ask")]),
+        llm_test_message("developer", [llm_text("after")]),
+        llm_test_message("assistant", [llm_text("ready")]),
+        json.parse(r#"{"role":"developer","attachment_position":"prepend","parts":[{"type":"text","text":"before"}]}"#),
+        json.parse(r#"{"role":"tool","output_text":"result","status":"success"}"#),
+        llm_test_message("assistant", [llm_text("done")]),
+        llm_test_message("developer", [llm_text("new turn")]),
+    ]
+    provide { std.sys.MemFs } {
+        let input = llm_prepare(json.obj([]), messages, false)
+        assert input.messages.len() == 5
+        assert llm_texts(input.messages[0].parts, "") == "askafter\n"
+        assert input.messages[2].output == "before\n\nresult"
+        assert input.messages[4].role == "user"
+        assert llm_texts(input.messages[4].parts, "") == "new turn"
+        assert json.str(messages[7], "role") == "developer"
+    }
+}
+
+test "LLM vision is per request and a frozen snapshot is sent unchanged" {
+    let img = json.parse(r#"{"type":"image_file","file_path":"snapshot.png","frozen":true}"#)
+    let history: Vec<std.json.Value> = [llm_test_message("user", [img.clone()]), llm_test_message("tool", [img.clone()])]
+    let model = json.obj([("work_dir", json.s("/")), ("supports_vision", json.b(false))])
+    provide { std.sys.MemFs } {
+        let stripped = llm_prepare(model, history, false)
+        assert llm_texts(stripped.messages[0].parts, "").contains("path=snapshot.png")
+        assert stripped.messages[1].output.contains("LookAt")
+        assert stripped.messages[1].parts.len() == 0
+        json.set(mut model, "supports_vision", json.b(true))
+        let missing = llm_prepare(model, history, false)
+        assert missing.messages[1].output.contains("image unavailable")
+        let bytes = std.enc.base64_decode_vec(llm_inline(llm_png()).1, .Standard)?
+        std.sys.Fs.write("/snapshot.png", bytes)?
+        let ready = llm_prepare(model, history, false)
+        assert json.str(ready.messages[0].parts[0], "url") == llm_png()
+        assert json.str(ready.messages[1].parts[0], "url") == llm_png()
+        assert json.array(history[0], "parts")[0] == img
+    }
+}
+
+test "LLM image budget keeps the latest suffix and remote URLs across turns" {
+    let good = llm_test_image(llm_png())
+    let refs: Vec<std.json.Value> = [good.clone(), llm_test_image("https://assets.test/a"), good.clone(), good.clone()]
+    let media = LlmMedia {}
+    provide { std.sys.MemFs } {
+        let budget = llm_png().len
+        let first = llm_budget(refs, "", 8000, budget * 2, budget, mut media)
+        assert first[0] is .Dropped(_)
+        assert first[1] is .Url(_)
+        assert first[2] is .Dropped(_)
+        assert first[3] is .Url(_)
+        assert json.u64(media.watermark, "start") == 3
+        refs.push(good.clone())
+        let second = llm_budget(refs, "", 8000, budget * 2, budget, mut media)
+        assert second[2] is .Dropped(_)
+        assert second[3] is .Url(_)
+        assert second[4] is .Url(_)
+        refs[0] = llm_test_image("https://assets.test/b")
+        let shifted = llm_budget(refs, "", 8000, budget * 4, budget, mut media)
+        assert shifted[2] is .Url(_)
+        assert media.watermark is .Null
+    }
+}
+
+test "LLM tool arguments preserve invalid JSON and canonicalize nested keys" {
+    assert llm_args(json.obj([("arguments_json", json.s("[1]"))])).encode() == r#"{"_value":[1]}"#
+    assert llm_args(json.obj([("arguments_json", json.s("{"))])).encode() == r#"{"_raw":"{"}"#
+    let obj = json.parse(r#"{"z":[{"b":1,"a":0}],"a":false}"#)
+    assert json.canonical(obj).encode() == r#"{"a":false,"z":[{"a":0,"b":1}]}"#
+    assert kc.llm_system("old\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\ncurrent") == "old\n\ncurrent"
+}
+
+
+test "LLM cache hashes cover only delivered Anthropic user and tool images" {
+    let png = llm_png()
+    let remote = "https://assets.test/img"
+    let expected = json.arr([json.s(std.enc.hex_32(std.crypto.sha256(remote))),
+                       json.s(std.enc.hex_32(std.crypto.sha256("image/png${png[22..png.len]}")))])
+    let history: Vec<std.json.Value> = [
+        llm_test_message("user", [llm_test_image(remote)]),
+        llm_test_message("assistant", [llm_test_call("Read", "r")]),
+        llm_test_result("Read", "r", [llm_test_image(png)]),
+    ]
+    for protocol in ["anthropic", "bedrock"] {
+        let model = llm_test_model(protocol, "claude")
+        let request = llm_test_request(model, "", history, [])
+        assert json.get(request, "request_image_hashes") == expected
+        json.set(mut model, "supports_vision", json.b(false))
+        assert json.get(llm_test_request(model, "", history, []), "request_image_hashes") == json.arr([])
+    }
+}
+
+test "LLM frozen images retain dimensions until Anthropic receives more than twenty images" {
+    let pixels = Vec.filled<u8>(3000 * 8 * 4, 148)
+    let original = image.png_encode(image.Image { w: 3000, h: 8, pixels })?
+    let url = llm_data_url(original, "image/png")
+    let images: Vec<std.json.Value> = [llm_test_image(url)]
+    for i in 1..20 { images.push(llm_test_image(llm_png())) }
+    let model = llm_test_model("anthropic", "claude")
+    provide { std.sys.MemFs } {
+        let small = llm_prepare(model, [llm_test_message("user", images)], false)
+        assert json.str(small.messages[0].parts[0], "url") == url
+        images.push(llm_test_image(llm_png()))
+        let many = llm_prepare(model, [llm_test_message("user", images)], false)
+        let encoded = llm_inline(json.str(many.messages[0].parts[0], "url"))
+        let bytes = std.enc.base64_decode_vec(encoded.1, .Standard)?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w <= 2000 && decoded.h > 0
+        let retried = llm_prepare(model, [llm_test_message("user", images)], true)
+        assert json.str(retried.messages[0].parts[0], "url") == url
+    }
+}
+
+test "LLM Anthropic image count evicts oldest nested tool image before hashing" {
+    let images: Vec<std.json.Value> = []
+    for i in 0..100 { images.push(llm_test_image("https://assets.test/$i")) }
+    let req = llm_test_request(llm_test_model("anthropic", "claude"), "", [
+        llm_test_message("assistant", [llm_test_call("Read", "r")]),
+        llm_test_result("Read", "r", [llm_test_image(llm_png())]),
+        llm_test_message("user", images),
+    ], [])
+    let messages = json.array(json.get(req, "body"), "messages")
+    let reply = json.array(messages[1], "content")[0]
+    assert json.str(json.array(reply, "content")[1], "text") == "[image omitted from request: image count limit]"
+    assert json.array(req, "request_image_hashes").len() == 100
+    assert json.array(req, "request_image_hashes")[0] == json.s(std.enc.hex_32(std.crypto.sha256("https://assets.test/0")))
+}
+
+test "LLM Anthropic byte eviction preserves the cache breakpoint and skips remote references" {
+    let source = json.obj([("type", json.s("base64")), ("data", json.s(std.text.repeat("x", 200)))])
+    let image_block = json.obj([("type", json.s("image")), ("source", source)])
+    llm_cache(mut image_block, "long")
+    let remote = json.parse(r#"{"type":"image","source":{"type":"url","url":"https://assets.test/"}}"#)
+    let content: Vec<std.json.Value> = [remote.clone(), image_block.clone(), image_block.clone()]
+    let limit = LlmClaudeLimit { size: 15 * 1024 * 1024 + 1, count: 3, max_count: 100 }
+    let before = json.arr(content).encode().len
+    llm_trim_images(mut content, mut limit)
+    assert content[0] == remote && content[2] == image_block
+    assert json.str(content[1], "text") == "[image omitted from request: request size limit]"
+    assert json.str(json.get(content[1], "cache_control"), "ttl") == "1h"
+    assert limit.count == 2 && limit.size == 15 * 1024 * 1024 + 1 - before + json.arr(content).encode().len
+}
+
+test "LLM session image variants reuse the existing v1 cache per digest and dimension" {
+    provide { std.sys.MemFs } {
+        let dir = "/home/test/.klaude/projects/project/sessions/s1/images"
+        std.sys.Fs.make_dir_all(dir)?
+        let pixels = Vec.filled<u8>(60 * 8 * 4, 148)
+        let original = image.png_encode(image.Image { w: 60, h: 8, pixels })?
+        let digest = std.enc.hex_32(std.crypto.sha256(original))
+        let file = "$dir/$digest.png"
+        std.sys.Fs.write(file, original)?
+        let part = json.obj([("type", json.s("image_file")), ("file_path", json.s(file)), ("sha256", json.s(digest)), ("frozen", json.b(true))])
+        let media = LlmMedia {}
+        let first = llm_read_image(part, "", 40, mut media)
+        assert media.cache_warning == "" && first is .Url(_)
+        let cache = "$dir/.request-cache"
+        let variants = std.sys.Fs.list(cache)?
+        assert variants.len() == 1 && variants[0].name == "v1-$digest-40.png"
+        let existing = std.enc.base64_decode_vec(llm_inline(llm_png()).1, .Standard)?
+        std.sys.Fs.write("$cache/v1-$digest-40.png", existing)?
+        let second = llm_read_image(part, "", 40, mut media)
+        let .Url(url) = second else { assert false; return }
+        assert url == llm_png()
+        assert llm_read_image(part, "", 30, mut media) is .Url(_)
+        assert std.sys.Fs.list(cache)?.len() == 2
+        assert std.sys.Fs.read(file)? == original
+        let ordinary = "/home/test/image.png"
+        std.sys.Fs.write(ordinary, original)?
+        json.set(mut part, "file_path", json.s(ordinary))
+        assert llm_read_image(part, "", 40, mut media) is .Url(_)
+        assert !std.sys.Fs.exists("/home/test/.request-cache")?
+        let blocked = "/home/test/.klaude/projects/project/sessions/s2/images"
+        std.sys.Fs.make_dir_all(blocked)?
+        std.sys.Fs.write("$blocked/.request-cache", existing)?
+        std.sys.Fs.write("$blocked/test.png", original)?
+        json.set(mut part, "file_path", json.s("$blocked/test.png"))
+        assert llm_read_image(part, "", 40, mut media) is .Url(_)
+        assert media.cache_warning != ""
+    }
+}

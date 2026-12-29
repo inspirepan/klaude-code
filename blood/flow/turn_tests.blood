@@ -1,0 +1,163 @@
+namespace flow
+
+test "only scheduler deliveries replace the durable input acknowledgement" {
+    let t = Turn {}
+    assert t.schedule("queued", .Queue)
+    assert t.accept(.Begin) && t.finish(.Completed)
+    assert t.completed_input == "queued"
+    for end in [TurnEnd.Completed, .Refused, .Interrupted("cancelled"), .Failed("error"), .MaxTokens("partial")] {
+        assert t.schedule("direct", .Operator)
+        assert t.accept(.Begin) && t.finish(end)
+        assert t.last is .Some(last) && last.id == "direct"
+        assert json.str(t.facts(), "completed_input_id") == "queued"
+    }
+    t.resume()
+    assert t.schedule("report", .TaskResult)
+    assert t.accept(.Begin) && t.finish(.Completed)
+    assert t.completed_input == "queued"
+    assert t.schedule("steer", .AgentPeer)
+    assert t.peer_turns == 1
+    assert t.accept(.Begin) && t.finish(.Interrupted("user_interrupt"))
+    assert t.completed_input == "steer"
+}
+
+test "a failed turn does not replay its backlog on dismiss" {
+    let t = Turn {}
+    assert t.schedule("first", .Operator)
+    assert t.accept(.Begin) && t.accept(.Connect)
+    assert t.finish(.Failed("bad response"))
+    let work = t.activity(true)
+    assert json.str(t.status("s", work), "category") == "needs_you"
+    t.dismiss(true)
+    assert !t.schedule("queued", .Queue)
+    assert json.str(t.control(), "reason") == "dismissed_error"
+    t.resume()
+    assert t.schedule("queued", .Queue)
+    assert json.str(t.status("s", t.activity()), "execution") == "queued"
+}
+
+test "an interrupt detaches inference but preserves owned tasks" {
+    let t = Turn {}
+    assert t.schedule("turn", .Operator)
+    assert t.accept(.Begin) && t.accept(.Connect) && t.accept(.ToolCalls)
+    assert t.suspend("check", .Permission)
+    assert !t.accept(.Wake(.Shell))
+    assert !t.accept(.NextStep)
+    assert t.finish(.Interrupted("user_interrupt"))
+    assert !t.accept(.Wake(.Permission))
+    assert !t.finish(.Completed)
+    let work = t.activity()
+    work.agents = 2
+    work.shells = 1
+    let status = t.status("session", work)
+    assert json.u64(json.get(status, "owned"), "active_agents") == 2
+    assert !json.bool(json.get(status, "continuation"), "automatic")
+    assert json.str(status, "category") == "needs_you"
+    t.resume()
+    work = t.activity()
+    work.agents = 2
+    work.shells = 1
+    assert json.str(t.status("session", work), "execution") == "waiting_agents"
+    assert json.str(t.status("session", Activity { shells: 1 }), "execution") == "none"
+}
+
+test "a started operation stays paused after restart" {
+    let t = Turn {}
+    assert t.schedule("turn", .Operator)
+    assert t.accept(.Begin)
+    let restored = turn_restore(t.facts())
+    assert restored.interrupted()
+    assert restored.pause_reason == "process_restart"
+    assert !restored.schedule("queued", .AgentPeer)
+    assert restored.schedule("operator", .Operator)
+}
+
+@derive(Copy)
+priv struct TurnModel {}
+
+priv fn turn_actions() -> Vec<TurnEvent> {
+    let all_actions: Vec<TurnEvent> = [.Schedule, .Begin, .Connect, .ToolCalls, .NextStep, .Succeed,
+        .Retry { until_ns: 1 }, .Interrupt, .Fail, .Close]
+    let waits: Vec<WaitFor> = [.Permission, .Question, .Shell, .Children, .TaskOutput, .Auxiliary]
+    for reason in waits {
+        all_actions.push(.Suspend(reason))
+        all_actions.push(.Wake(reason))
+    }
+    all_actions
+}
+
+impl verify.Model<Phase, TurnEvent> for TurnModel {
+    fn init(_m: Self, mut out: Vec<Phase>) { out.push(.Idle) }
+    fn actions(_m: Self, p: Phase, mut out: Vec<TurnEvent>) {
+        for event in turn_actions() {
+            if next_phase(p, event) is .Some(_) { out.push(event) }
+        }
+    }
+    fn step(_m: Self, p: Phase, event: TurnEvent) -> Option<Phase> {
+        next_phase(p, event)
+    }
+    fn check(_m: Self, p: Phase, mut broken: Vec<verify.FailureId>) {
+        if p.running() && next_phase(p, .Interrupt) != .Some(.Idle) {
+            broken.push(verify.FailureId.invariant("turn", .Custom("uninterruptible")))
+        }
+        for event in turn_actions() {
+            let .Some(to) = next_phase(p, event) else { continue }
+            if p is .Closed {
+                broken.push(verify.FailureId.invariant("turn", .Custom("reopened")))
+            }
+            if p is .Waiting(reason) && to.running() && event != .Wake(reason) {
+                broken.push(verify.FailureId.invariant("turn", .Custom("spurious wake")))
+            }
+            if p.running() && to is .Queued {
+                broken.push(verify.FailureId.invariant("turn", .Custom("overlap")))
+            }
+        }
+    }
+}
+
+test "the finite turn model covers every phase and all wait reasons" {
+    let spec = verify.spec<TurnModel, Phase, TurnEvent>(TurnModel {})
+    let report = spec.try_explore(.{ name: "turn" })
+    assert report.verdict is .Proved { .. }
+    assert report.verdict is .Proved { stats: .Graph { states: 13, .. } }
+}
+
+test "only the first reply for the current operation can resume a tool" {
+    let t = Turn.new()
+    assert !t.accept(.Schedule)
+    assert t.schedule("turn", .Operator) && t.accept(.Begin) && t.accept(.Connect) && t.accept(.ToolCalls)
+    assert !t.accept(.Suspend(.Permission))
+    assert t.suspend("one", .Permission)
+    assert !t.respond("one", .Form(.Decline))
+    assert !t.respond("other", .Permission(true))
+    assert t.respond("one", .Permission(false))
+    assert !t.respond("one", .Permission(true))
+    assert !t.accept(.Wake(.Permission))
+    assert t.resolve() is .Some(.Permission { id, allowed }) && id == "one" && !allowed
+    assert t.resolve().is_none() && t.phase == .Tools
+    assert t.suspend("two", .Questions([]))
+    assert !t.respond("one", .Permission(true))
+    assert !t.respond("two", .Permission(true))
+    assert t.respond("two", .Form(.Text("answer")))
+    assert t.finish(.Interrupted("user_interrupt"))
+    assert t.pending.is_none() && t.resolve().is_none()
+    assert !t.respond("two", .Form(.Decline))
+    assert t.phase == .Idle && t.blocked()
+}
+
+test "live status and wire continuation agree for all sources of pending work" {
+    let t = Turn.new()
+    for n in 0u64..64 {
+        let a = t.activity(n & 1 != 0)
+        a.agents = (n >> 1) & 1
+        a.shells = (n >> 2) & 1
+        a.has_report = n & 8 != 0
+        a.peer_limited = n & 16 != 0
+        if n & 32 != 0 { a.pause = "user_interrupt" }
+        let wire = t.status("s", a)
+        let next = json.get(wire, "continuation")
+        assert a.automatic() == (!json.array(next, "triggers").is_empty() && json.array(next, "blocked_by").is_empty())
+        assert a.category().name() == json.str(wire, "category")
+        assert a.automatic() == (a.execution(a.continuation()) != .None)
+    }
+}

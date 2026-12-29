@@ -1,0 +1,195 @@
+namespace cfg
+
+priv fn cfg_normalize(text: str) -> str {
+    let result = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) { result.push_char(std.text.fold_char(c)) }
+    }
+    result
+}
+
+priv fn cfg_chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+// SequenceMatcher chooses the earliest longest block, then repeats on either side.
+priv fn cfg_matching_size(a: [std.text.Char], b: [std.text.Char]) -> u64 {
+    if a.len() == 0 || b.len() == 0 { return 0 }
+    let left: u64 = 0
+    let right: u64 = 0
+    let size: u64 = 0
+    let runs: Vec<u64> = Vec.filled(b.len() + 1, 0u64)
+    for i in 0..a.len() {
+        let previous: u64 = 0
+        for j in 0..b.len() {
+            let n = if a[i] == b[j] { previous + 1 } else { 0 }
+            previous = runs[j + 1]
+            runs[j + 1] = n
+            if n > size {
+                left = i + 1 - n
+                right = j + 1 - n
+                size = n
+            }
+        }
+    }
+    if size == 0 { return 0 }
+    size + cfg_matching_size(a[0..left], b[0..right]) +
+        cfg_matching_size(a[left + size..a.len()], b[right + size..b.len()])
+}
+
+priv fn cfg_similarity(a: str, b: str) -> f64 {
+    if a == b { return 1.0 }
+    let x = cfg_chars(a)
+    let y = cfg_chars(b)
+    let n = cfg_matching_size(x.view_of(), y.view_of())
+    2.0 * n.to_f64() / (x.len() + y.len()).to_f64()
+}
+
+priv struct CfgSuggestion {
+    selector: str
+    score: f64
+}
+
+pub fn suggestions(config: std.json.Value, name: str, provider: str, limit: u64) -> Vec<str> {
+    let scored: Vec<CfgSuggestion> = []
+    let norm = cfg_normalize(name)
+    for p in json.array(config, "provider_list") {
+        if !provider_available(p) { continue }
+        let bonus: f64 = if provider != "" && cfg_provider_matches(p, provider) { 0.3 } else { 0.0 }
+        for m in json.array(p, "model_list") {
+            if json.bool(m, "disabled") { continue }
+            let score = 0.0f64
+            let names = cfg_strings(json.get(m, "model_alias"))
+            names.push(json.str(m, "model_name"))
+            for candidate in names {
+                let direct = cfg_similarity(name, candidate)
+                let normalized = cfg_similarity(norm, cfg_normalize(candidate))
+                if direct > score { score = direct }
+                if normalized > score { score = normalized }
+            }
+            score += bonus
+            if score >= 0.4 { scored.push(CfgSuggestion { selector: cfg_base_selector(p, m), score }) }
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    let result: Vec<str> = []
+    for entry in scored {
+        if result.len() >= limit { break }
+        if !result.contains(entry.selector) { result.push(entry.selector.clone()) }
+    }
+    result
+}
+
+priv fn cfg_diagnosis(status: str, detail: str, suggestions: Vec<str>) -> std.json.Value {
+    json.obj([("availability", json.s(status)), ("detail", json.s(detail)), ("suggestions", cfg_list(suggestions))])
+}
+
+pub fn diagnose(config: std.json.Value, selector: str) -> std.json.Value {
+    let query = cfg_split(selector)
+    if query.error != "" {
+        return cfg_diagnosis("invalid_selector", query.error, suggestions(config, selector, "", 3))
+    }
+    let matched = false
+    let status = "unknown"
+    let detail = "Unknown model: $selector"
+    for p in json.array(config, "provider_list") {
+        if !cfg_provider_matches(p, query.provider) { continue }
+        matched = true
+        let .Some(found) = cfg_resolve_in(p, query.name) else { continue }
+        let name = json.str(p, "provider_name")
+        if json.bool(p, "disabled") {
+            status = "provider_disabled"
+            detail = "Provider '$name' is disabled"
+        } else if cfg_missing_credentials(p) {
+            status = "missing_credentials"
+            detail = "Provider '$name' is missing credentials"
+        } else if json.bool(found.model, "disabled") {
+            status = "model_disabled"
+            detail = "Model '${query.name}' is disabled in provider '$name'"
+        } else { return cfg_diagnosis("available", "", []) }
+    }
+    if !matched && query.provider != "" {
+        status = "no_matching_provider"
+        detail = "Provider '${query.provider}' is not configured"
+    }
+    cfg_diagnosis(status, detail, suggestions(config, query.name, query.provider, 3))
+}
+
+/// An existing client keeps its snapshot unless a current entry explicitly disables it.
+pub fn disabled_reason(config: std.json.Value, provider: str, name: str) -> str {
+    let reason = ""
+    for p in json.array(config, "provider_list") {
+        if !cfg_provider_matches(p, provider) { continue }
+        let label = json.str(p, "provider_name")
+        if json.bool(p, "disabled") {
+            reason = "provider '$label' is disabled"
+            continue
+        }
+        if cfg_resolve_in(p, name) is .Some(found) && json.bool(found.model, "disabled") {
+            reason = "model '$name' is disabled in provider '$label'"
+            continue
+        }
+        return ""
+    }
+    reason
+}
+
+pub fn resolution_error(config: std.json.Value, pref: std.json.Value) -> str {
+    if cfg_has_removed(pref) { return cfg_removed_error() }
+    let selectors = cfg_strings(pref)
+    if selectors.is_empty() { return "No model specified. Set main_model in the config or pass --model." }
+    let detail = "no available candidates"
+    for selector in selectors {
+        let query = cfg_split(selector)
+        if query.error != "" { detail = query.error; continue }
+        if !preference_candidates(config, json.s(selector)).is_empty() { return "" }
+        detail = "Unknown model: $selector"
+        if query.provider == "" { continue }
+        for p in json.array(config, "provider_list") {
+            if !cfg_provider_matches(p, query.provider) { continue }
+            let name = json.str(p, "provider_name")
+            if json.bool(p, "disabled") { detail = "Provider '$name' is disabled for: $selector"; break }
+            if cfg_missing_credentials(p) { detail = "Provider '$name' is not available (missing credentials) for: $selector"; break }
+            if cfg_resolve_in(p, query.name) is .Some(found) && json.bool(found.model, "disabled") {
+                detail = "Model '${query.name}' is disabled in provider '$name' for: $selector"
+                break
+            }
+        }
+    }
+    detail
+}
+
+/// User-facing startup warnings. Missing builtin credentials are expected.
+pub fn model_warnings(config: std.json.Value) -> Vec<str> {
+    if json.has(config, "error") { return [json.str(config, "error")] }
+    let warnings: Vec<str> = []
+    let roles: Vec<str> = ["main_model", "fast_model", "compact_model"]
+    for role in model_roles() { roles.push("sub_agent_models.$role") }
+    for role in roles {
+        let pref = role_preference(config, role)
+        if pref.is_null() && role != "main_model" { continue }
+        if cfg_has_removed(pref) { return [cfg_removed_error()] }
+        let detail = resolution_error(config, pref)
+        if detail == "" { continue }
+        let name = format_preference(pref)
+        let fallback = "falling back to the main model"
+        if role == "main_model" {
+            if pref.is_null() { return [detail] }
+            let main = candidates(config, "", role)
+            if main.is_empty() { return ["main_model '$name' could not be resolved: $detail"] }
+            fallback = "using '${json.str(main[0], "selector")}'"
+        } else {
+            let builtin = role_preference(json.get(config, "_builtin"), role)
+            if pref == builtin { continue }
+            let candidates = preference_candidates(config, builtin)
+            if !candidates.is_empty() { fallback = "using builtin default '${json.str(candidates[0], "selector")}'" }
+        }
+        warnings.push("$role '$name' is unavailable ($detail); $fallback. Run `klaude config` to update it.")
+    }
+    warnings
+}
+

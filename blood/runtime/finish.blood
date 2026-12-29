@@ -1,0 +1,145 @@
+namespace runtime
+
+pub fn fallback_record(old: std.json.Value, next: std.json.Value, reason: str) -> std.json.Value needs { std.sys.Clock } {
+    json.obj([
+        ("from_model", json.get(old, "model_name")), ("from_provider", json.get(old, "provider_name")),
+        ("to_model", json.get(next, "model_name")), ("to_provider", json.get(next, "provider_name")),
+        ("reason", json.s(reason)), ("created_at", json.s(kc.iso()))
+    ])
+}
+
+priv fn Chat.fallback(mut c: Chat, reason: str) -> bool needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    if c.model.index + 1 >= c.model.candidates.len() || c.run.purpose != .Reply { return false }
+    let old = c.model.candidates[c.model.index].clone()
+    c.aux.warmer.cancel("model changed")
+    c.model.index += 1
+    let next = c.model.candidates[c.model.index].clone()
+    c.record("FallbackModelConfigWarnEntry", fallback_record(old, next, reason))
+    c.aux.summary.clear()
+    c.run.compacted = false
+    c.run.cache.reset()
+    c.run.prompt.system = ""
+    c.run.recovery = llm.Recovery.new()
+    c.notify("Switching to ${json.str(next, "selector")}: $reason")
+    c.turn.accept(.NextStep)
+}
+
+priv fn Chat.delay(mut c: Chat, ns: u64) needs { std.sys.Clock } {
+    let _ = c.turn.accept(.Retry { until_ns: std.sys.Clock.now().saturating_add(ns) })
+}
+
+priv fn Chat.usage(mut c: Chat, usage: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    c.aux.warmer.usage(usage)
+    let snapshot = std.mem.replace(mut c.step.cache_snapshot, .None)
+    if !usage.is_object() { return }
+    json.set(mut c.session.meta, "last_request_usage", usage)
+    let change = c.run.cache.observe(move snapshot, usage, kc.now())
+    if change.hit is .Some(hit) {
+        c.record("CacheHitRateEntry", json.obj([
+            ("cache_hit_rate", json.f(hit.rate)), ("cached_tokens", json.u(hit.cached)),
+            ("prev_step_input_tokens", json.u(hit.prior)), ("created_at", json.s(kc.iso()))
+        ]))
+    }
+    if change.report is .Some(report) {
+        let message = report.summary()
+        if (try ctx.save_cache_report(c.session.home, report)) is .Ok(path) { message.push("\nReport: $path") }
+        c.notify(message, true)
+    }
+    if c.surface != .Acp { return }
+    let tokens = ctx.display_usage(usage)
+    let used = json.get(tokens, "context_size").as_u64() ?? json.u64(tokens, "total_tokens")
+    let val = json.obj([("used", json.u(used))])
+    let size = json.u64(tokens, "context_limit")
+    // T3's v2 decoder requires both counters. An unknown context window is not zero.
+    if size == 0 { return }
+    json.set(mut val, "size", json.u(size))
+    if json.get(usage, "total_cost").is_number() {
+        json.set(mut val, "cost", json.obj([("amount", json.get(usage, "total_cost")), ("currency", json.get(usage, "currency"))]))
+    }
+    c.acp.frames.push(acp.update(c.session.id, "usage_update", val))
+}
+
+priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
+    if !outcome.failure.is_null() { c.session.remember(envelope("StreamErrorItem", outcome.failure)) }
+    if !outcome.assistant.is_null() {
+        let assistant = outcome.assistant.clone()
+        json.set(mut assistant, "id", json.s(c.step.id))
+        json.set(mut assistant, "created_at", json.s(kc.iso()))
+        c.record("AssistantMessage", assistant)
+        let reason = json.str(assistant, "stop_reason")
+        if reason != "error" { c.usage(json.get(assistant, "usage")) }
+        if reason != "error" && reason != "aborted" {
+            c.task_activity(.Phase(.BetweenSteps))
+            c.aux.memory.cite(kc.session_text(assistant))
+        }
+        c.plan = ToolPlan {}
+        for part in json.array(assistant, "parts") {
+            let kind = json.str(part, "type")
+            if kind == "tool_call" || (kind == "text" && json.str(part, "text") != "") { c.run.visible = true }
+            if kind == "tool_call" {
+                let call = flow.ToolCall.from_part(part)
+                if c.acp.sid != "" && (outcome.action is .Deliver || !outcome.results.is_empty()) {
+                    c.acp.frames.push(acp.update(c.acp.sid, "tool_call_update", acp.tool_call(call, "pending")))
+                }
+                if outcome.action is .Deliver { c.plan.calls.push(move call) }
+            }
+            if c.surface == .Acp {
+                if kind == "text" && !c.step.sent_text { c.acp.frames.push(acp.chunk(c.session.id, c.step.id, false, json.str(part, "text"))) }
+                if kind == "thinking_text" && !c.step.sent_thought {
+                    c.acp.frames.push(acp.chunk(c.session.id, "${c.step.id}-thought", true, json.str(part, "text")))
+                }
+            }
+        }
+    }
+    for item in outcome.results {
+        c.record("ToolResultMessage", item)
+        if c.acp.sid != "" { c.acp.frames.push(acp.tool_result(c.acp.sid, item)) }
+    }
+    if outcome.prompt != "" {
+        let prompt = sessions.text_message("user", outcome.prompt)
+        json.set(mut prompt, "created_at", json.s(kc.iso()))
+        c.session.remember(envelope("UserMessage", prompt))
+    }
+    c.step.text = ""
+}
+
+pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value) needs { Engine } {
+    diagnostics.response(c.step.request_id, c.step.started, reply)
+    let outcome = llm.outcome(mut c.run.recovery, c.model.current, reply, c.step.stream, c.step.text, !c.inbox.steer.is_empty(), c.surface)
+    c.persist_reply(outcome)
+    if c.session.fault != "" { return }
+    match outcome.action {
+        .Compact => {
+            let error = json.str(outcome.failure, "error")
+            if c.context_plan(config, .Overflow, "", error) { let _ = c.turn.accept(.NextStep) }
+            else { c.end_turn(.Failed("$error\nCompaction failed while recovering from context overflow: Nothing to compact (session too small)")) }
+        }
+        .Retry => {
+            if outcome.notice != "" { c.notify(outcome.notice, true) }
+            c.delay(outcome.delay_ns)
+        }
+        .Fallback => { if !c.fallback(outcome.notice) { c.end_turn(.Failed(outcome.notice)) } }
+        .Limit => c.end_turn(.MaxTokens(outcome.notice))
+        .Fail => c.end_turn(.Failed(outcome.notice))
+        .Interrupt => c.end_turn(.Interrupted("user_interrupt"))
+        .Next => {
+            if outcome.notice != "" { c.notify(outcome.notice) }
+            if !c.inbox.steer.is_empty() { c.insert(false) }
+            let _ = c.turn.accept(.NextStep)
+        }
+        .Deliver => {
+            c.run.compacted = false
+            if !c.plan.calls.is_empty() { let _ = c.turn.accept(.ToolCalls); return }
+            let before = c.session.history.len()
+            c.inject_tasks()
+            let injected = !c.inbox.steer.is_empty() || c.session.history.len() != before
+            if injected || !c.inbox.follow.is_empty() {
+                c.insert(!injected)
+                let _ = c.turn.accept(.NextStep)
+                return
+            }
+            let refused = (c.surface == .Acp && llm.refused(c.step.stream)) || json.str(reply, "stop_reason") == "refusal"
+            c.end_turn(if refused { .Refused } else { .Completed })
+        }
+    }
+}

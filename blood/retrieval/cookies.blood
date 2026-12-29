@@ -1,0 +1,116 @@
+namespace retrieval
+
+// Python accepts Secure on HTTP upgrades, SameSite=None without Secure and non-root
+// __Host- paths. http.CookieJar rejects those cookies before the next redirect.
+priv struct RetrievalCookie {
+    name: str
+    value: str
+    domain: str
+    path: str
+    host_only: bool = true
+    secure: bool = false
+    expires: Option<i64> = .None
+}
+
+priv fn retrieval_cookie_expiry(raw: str, now: i64) -> Option<i64> needs { std.sys.Clock } {
+    let fields = raw.replace("-", " ").split_whitespace()
+    if fields.len() < 3 { return .None }
+    let start = if fields[0].ends_with(",") { 1u64 } else { 0u64 }
+    if fields.len() < start + 3 { return .None }
+    let months: Vec<str> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    let month = (months.index_of(fields[start + 1].ascii_lower_str()) ?? return .None) + 1
+    let mm = if month < 10 { "0$month" } else { "$month" }
+    let day = fields[start].clone()
+    if day.len == 1 { day = "0$day" }
+    let year = fields[start + 2].parse_i64() ?? return .None
+    if year < 1000 {
+        // http.cookiejar chooses the nearest century, keeping ties in this century.
+        let t = std.time.Timestamp { ns: now * 1_000_000_000 }
+        let current = (std.time.local(t) ?? std.time.utc(t)).date.year.to_i64()
+        year += current - current % 100
+        if year > current + 50 { year -= 100 }
+        else if year < current - 50 { year += 100 }
+    }
+    if year < 1970 { return .None }
+    let time = if fields.len() > start + 3 { fields[start + 3].clone() } else { "00:00:00" }
+    if time == "GMT" || time == "UTC" { time = "00:00:00" }
+    if time.len == 5 { time.push(":00") }
+    let stamp = "$year-$mm-${day}T${time}Z"
+    let t = std.time.parse_rfc3339(stamp) ?? return .None
+    .Some(t.ns / 1_000_000_000)
+}
+
+priv fn retrieval_cookie_parse(header: str, url: std.url.Url, now: i64) -> Option<RetrievalCookie> needs { std.sys.Clock } {
+    let fields = header.split(";")
+    if fields.is_empty() { return .None }
+    let pair = fields[0].split_once("=") ?? return .None
+    let name = pair.before.trim()
+    if name == "" || name.contains("\r") || name.contains("\n") { return .None }
+    let slash = url.path.rfind("/") ?? 0
+    let path = if slash == 0 { "/" } else { url.path[0..slash].clone() }
+    let cookie = RetrievalCookie { name, value: pair.after.trim(), domain: url.host.clone(), path }
+    let age: Option<i64> = .None
+    for i in 1..fields.len() {
+        let f = fields[i].trim()
+        let eq = f.find("=") ?? f.len
+        let key = f[0..eq].trim().ascii_lower_str()
+        let value = if eq < f.len { f[eq + 1..f.len].trim() } else { "" }
+        match key {
+            "domain" => {
+                let domain = value.ascii_lower_str().trim_matches(".")
+                if !domain.contains(".") || (domain != url.host && !url.host.ends_with(".$domain")) {
+                    return .None
+                }
+                cookie.domain = domain.clone()
+                cookie.host_only = false
+            }
+            "path" => if value.starts_with("/") { cookie.path = value.clone() },
+            "secure" => { cookie.secure = true }
+            "max-age" => { age = .Some(value.parse_i64() ?? return .None) }
+            "expires" => { cookie.expires = retrieval_cookie_expiry(value, now) }
+            _ => (),
+        }
+    }
+    if age is .Some(seconds) {
+        let bounded = std.num.clamp(seconds, 0, 31_536_000_000)
+        cookie.expires = .Some(now + bounded)
+    }
+    .Some(cookie)
+}
+
+priv fn retrieval_update_cookies(mut cookies: Vec<RetrievalCookie>, url: std.url.Url, headers: Vec<str>, now: i64) needs { std.sys.Clock } {
+    for line in headers {
+        let kv = line.split_once(":") ?? continue
+        if !kv.before.eq_ignore_ascii_case("set-cookie") { continue }
+        let .Some(cookie) = retrieval_cookie_parse(kv.after.trim(), url, now) else { continue }
+        // Python groups by domain, then path, then name. Replacements keep their slot.
+        let at = cookies.len()
+        for i in 0..cookies.len() {
+            let old = cookies[i]
+            if old.domain != cookie.domain || old.host_only != cookie.host_only { continue }
+            if old.name == cookie.name && old.path == cookie.path {
+                let _ = cookies.remove(i) ?? break
+                at = i
+                break
+            }
+            at = i + 1
+        }
+        if cookie.expires is .Some(end) && end <= now { continue }
+        cookies.insert(at, move cookie) ?? ()
+    }
+}
+
+priv fn retrieval_cookie_header(cookies: Vec<RetrievalCookie>, url: std.url.Url, now: i64) -> str {
+    let matches: Vec<u64> = []
+    for i in 0..cookies.len() {
+        let cookie = cookies[i]
+        if cookie.secure && url.scheme != "https" { continue }
+        if cookie.expires is .Some(end) && end <= now { continue }
+        if url.host != cookie.domain && (cookie.host_only || !url.host.ends_with(".${cookie.domain}")) { continue }
+        if !url.path.starts_with(cookie.path) { continue }
+        if url.path.len > cookie.path.len && !cookie.path.ends_with("/") && url.path.byte(cookie.path.len) != '/' { continue }
+        matches.push(i)
+    }
+    matches.sort_by { a, b => cookies[b].path.len.cmp(cookies[a].path.len) }
+    std.text.join(matches.map { i => "${cookies[i].name}=${cookies[i].value}" }, "; ")
+}

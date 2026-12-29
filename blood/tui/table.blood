@@ -1,0 +1,90 @@
+namespace tui
+
+priv fn tui_table_widths(rows: Vec<Vec<str>>, width: u64, cols: u64) -> Vec<u64> {
+    let widths = Vec.filled(cols, 1u64)
+    for row in rows {
+        for c in 0..cols { widths[c] = tui_max(widths[c], tui_width(row[c])) }
+    }
+    let total = cols * 3 - 1
+    for n in widths { total += n }
+    while total > width {
+        let widest = 0u64
+        for c in 1..cols { if widths[c] > widths[widest] { widest = c } }
+        if widths[widest] <= 2 { break }
+        let reduction = tui_min(widths[widest] - 2, tui_max(1, (total - width) / cols))
+        widths[widest] -= reduction
+        total -= reduction
+    }
+    widths
+}
+
+priv fn tui_table(mut parser: md.Inlines, data: [u8], heads: [md.TableColumn], body: u64,
+    width: u64, theme: TuiTheme) -> Vec<str> {
+    let cols = heads.len()
+    if cols == 0 { return [] }
+    let rows: Vec<Vec<str>> = []
+    let title: Vec<str> = []
+    for column in heads { title.push(tui_table_cell(mut parser, column.cell.slice(data), theme)) }
+    rows.push(title)
+    let spans: Vec<md.Span> = []
+    let start = body
+    while start < data.len() {
+        let end = std.bytes.find(data, start, data.len(), "\n")
+        let line = data[start..end]
+        spans.clear()
+        md.split_table_row(line, mut spans)
+        let fields: Vec<str> = []
+        for c in 0..cols {
+            let field = if c < spans.len() { tui_table_cell(mut parser, spans[c].slice(line), theme) } else { "" }
+            fields.push(field)
+        }
+        rows.push(fields)
+        start = end + 1
+    }
+    let result: Vec<str> = []
+    if width + 1 < cols * 5 {
+        for i in 1..rows.len() {
+            if i > 1 { result.push("") }
+            for c in 0..cols {
+                let label = tui_plain(rows[0][c])
+                let value = tui_plain(rows[i][c])
+                tui_append(mut result, tui_wrap_line("$label: $value", width))
+            }
+        }
+        if result.is_empty() { tui_append(mut result, rows[0]) }
+        return result
+    }
+    let widths = tui_table_widths(rows, width, cols)
+    let divider = tui_paint(theme, .Rule, "│")
+    for i in 0..rows.len() {
+        let cells: Vec<Vec<str>> = []
+        let height = 1u64
+        for c in 0..cols {
+            let field = rows[i][c]
+            let lines: Vec<str> = if tui_width(field) <= widths[c] { [field.clone()] }
+                else { tui_wrap_line(tui_plain(field), widths[c]) }
+            height = tui_max(height, lines.len())
+            cells.push(lines)
+        }
+        for h in 0..height {
+            let fields: Vec<str> = []
+            for c in 0..cols {
+                let value = cells[c].get(h) ?? ""
+                let room = widths[c].saturating_sub(tui_width(value))
+                let before = match heads[c].align {
+                    .Right => room
+                    .Center => room / 2
+                    _ => 0
+                }
+                if i == 0 { value = tui_paint(theme, .Bold, value) }
+                fields.push("${std.text.repeat(" ", before + 1)}$value${std.text.repeat(" ", room - before + 1)}")
+            }
+            result.push(std.text.join(fields, divider).trim_end())
+        }
+        if i == 0 {
+            let bars = widths.map { w => std.text.repeat("─", w + 2) }
+            result.push(tui_paint(theme, .Rule, std.text.join(bars, "┼")))
+        }
+    }
+    result
+}

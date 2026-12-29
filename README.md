@@ -4,25 +4,53 @@ A coding agent for your terminal. Klaude reads and edits files, runs commands, a
 
 Use models from Anthropic, OpenAI, Google, OpenRouter, and other providers, or sign in with a ChatGPT subscription.
 
-## Get started
+## Run the native Blood CLI
 
-Install with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+Build from a checkout on Apple silicon or Linux (arm64 or x86-64). You need Clang, curl, libcurl development headers, Git, Node.js and pnpm or npm. The build downloads Blood 0.0.26 and checks its SHA-256.
+
+```bash
+make install
+klaude models
+klaude
+```
+
+`make install` builds the native CLI and web viewer. It installs `klaude` and `klaude-code` in `~/.local/bin`. Add that directory to `PATH` if needed. Both commands use your existing configuration and sessions. Restart Klaude after installing and run `klaude -r` to resume.
+
+To add credentials, run `klaude login` or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Pick a model on first use.
+
+Klaude restores your shell screen on exit. Run `klaude --no-alt-screen` to keep the conversation in scrollback. The TUI follows your terminal’s colors. Set `theme: light` or `theme: dark` in `~/.klaude/klaude-config.yaml` to pin a theme, or set `NO_COLOR=1` to disable colors.
+
+In the default alternate screen, scroll to review the conversation. Drag over the text and press `Ctrl+C` to copy it. In Rex on macOS, `⌘C` also works. Press `Esc` to clear the selection, or `Ctrl+]` to switch between Klaude scrolling and your terminal’s native selection.
+
+Installing over a uv tool replaces the two launchers and keeps the Python environment. To keep both versions on separate paths, choose a different prefix.
+
+```bash
+make install PREFIX="$HOME/.local/klaude-blood"
+"$HOME/.local/klaude-blood/bin/klaude"
+```
+
+The installed program runs without Python, Node.js or the Blood compiler. `make blood-package` creates a relocatable archive and SHA-256 file in `dist/`. See [installation](docs/tasks/blood-port/packaging.md) and [compatibility notes](docs/tasks/blood-port/progress.md).
+
+### Connect T3 Code over ACP v2
+
+1. In T3 Code, open **Settings → Providers → Add provider → Set up manually → Run a local command**.
+2. Set the executable to the absolute path printed by `command -v klaude` after installing the native CLI.
+3. Add `acp` as the only argument. Use the same home directory as the CLI to share credentials and sessions.
+
+Klaude speaks ACP v2 over stdio. It supports session replay, model selection, per-call permissions and questions. Built-in tools work without MCP. T3 can also pass stdio MCP servers when it opens or resumes a session. A v1-only client cannot connect.
+
+### Install the Python release
+
+Install the original Python CLI from [PyPI](https://pypi.org/project/klaude-code/) with [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```bash
 uv tool install klaude-code
-```
-
-Configure a provider, then start Klaude in your project directory:
-
-```bash
 klaude login
 cd your-project
 klaude
 ```
 
-You can also supply credentials through environment variables such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`. On first run, choose a model from the picker. Klaude saves your choice.
-
-To update, run `klaude upgrade` or `uv tool upgrade klaude-code`.
+Update the Python package with `klaude upgrade` or `uv tool upgrade klaude-code`. If uv manages the same launchers as the native install, upgrading or uninstalling the uv tool can replace or remove them. Run `make install` to restore the native commands.
 
 ## Work in the terminal
 
@@ -73,7 +101,7 @@ Type `/` to browse commands and installed skills. These commands cover common ta
 | `/context` | Inspect context usage |
 | `/compact` | Summarize older context |
 | `/status` | Show session usage and cost |
-| `/copy` | Copy the last assistant message |
+| `/copy` | Pick a code block or long reply. Use `/copy 1` for the latest reply or `/copy code` for the latest code block |
 | `/fork-session` | Branch the conversation |
 | `/rewind` | Branch from an earlier message with a summary |
 | `/new` | Start a new conversation |
@@ -89,11 +117,11 @@ Klaude compacts older context as the conversation approaches the model's limit. 
 | `alt-enter` | Queue a follow-up while the agent works |
 | `ctrl-j` | Insert a newline |
 | `shift-enter` | Insert a newline in supported terminals |
-| `ctrl-l` | Open the model picker |
+| `ctrl-l` | Open the model picker. Move with the arrow keys or scroll in the native alternate screen. Press `Enter` to switch models |
 | `ctrl-v` | Paste an image |
 | `ctrl-o` | Toggle compact and expanded transcript views |
 | `ctrl-t` | Expand or fold diffs and compaction summaries |
-| `esc` or `ctrl-c` | Interrupt the main agent |
+| `esc` or `ctrl-c` | Interrupt the main agent when no text is selected |
 
 ## Add project instructions and skills
 
@@ -141,18 +169,18 @@ klaude cost --all      # All recorded usage
 
 ## Develop Klaude
 
-Python 3.13 or later is required. Building the web viewer also requires Node.js and either pnpm or npm.
+The native build uses the [Blood toolchain](https://github.com/anomalyco/blood). To run from a checkout without installing, use `make blood` followed by `./build/klaude`. Run `make install` again to pick up source changes. Use `make blood-check test-blood` to check the package and test the native program. Run `make compare-blood` with Python 3.13+, uv and tmux to compare it with the original implementation.
+
+To switch the commands back to an editable Python checkout, use Python 3.13 or later and uv. Building the shared web viewer requires Node.js and either pnpm or npm.
 
 ```bash
 git clone https://github.com/inspirepan/klaude-code.git
 cd klaude-code
 uv sync
-make install
+make install-python
 ```
 
-`make install` builds the web viewer and installs the CLI as an editable package. Restart running Klaude processes after code changes to load the new version, then resume with `klaude -r`.
-
-To opt a source install into automatic upgrades, run this once in its clone:
+For automatic upgrades of an editable Python install, set the following option in its clone.
 
 ```bash
 git config --local klaude.autoUpgrade true
@@ -169,9 +197,10 @@ Use the following checks during development:
 ```bash
 make format      # Apply Python formatting and lint fixes
 make lint        # Run ruff, ty, and import-linter
-make test        # Run the non-network test suite
+make test        # Run the Python non-network test suite
 make build       # Build the web viewer and Python distributions
-make pre-push    # Run all required checks before pushing
+make verify-blood # Run native and comparison tests and create an archive
+make pre-push    # Check and build both implementations
 ```
 
 See [AGENTS.md](AGENTS.md) for repository conventions, [the model checklist](docs/add-model.md) to add or upgrade a model, and [CHANGELOG.md](CHANGELOG.md) for release history.

@@ -1,0 +1,18 @@
+namespace klaude
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let command = args.remove(0) ?? ""
+        if command == "--version" {
+            let exe = std.sys.Process.self_path() ?? return 10
+            let bin = std.path.parent(exe) ?? return 11
+            // The fixture can fail after installation while its staged probe still passes.
+            if std.sys.Fs.exists("$bin/reject-version") ?? true { return 12 }
+            kc.out("klaude-code ${kc.version()}\n")
+            return 0
+        }
+        if command == "upgrade" || command == "update" { return upgrade.cli(args) }
+        2
+    }
+}

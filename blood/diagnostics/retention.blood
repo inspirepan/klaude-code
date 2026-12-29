@@ -1,0 +1,39 @@
+namespace diagnostics
+
+priv struct DebugFile {
+    path: str
+    modified: i64
+    size: u64
+}
+
+// The logs directory also contains cache reports. Only prune per-process debug logs.
+priv fn debug_prune(root: str, active: str, limit: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let cutoff = std.sys.Clock.wall().ns - 3 * 86_400_000_000_000
+    let dates = regex.Matcher.compile(r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, .{}) ?? return
+    let files = regex.Matcher.compile(r#"^[0-9]{6}-[0-9]+\.log(\.[0-9]+)?$"#, .{}) ?? return
+    let remaining: Vec<DebugFile> = []
+    let total = 0u64
+    for day in std.sys.Fs.list(root) ?? [] {
+        if !(day.kind is .Dir) || !regex.is_match(dates, day.name) { continue }
+        let dir = "$root/${day.name}"
+        for entry in std.sys.Fs.list(dir) ?? [] {
+            if !(entry.kind is .File) || !regex.is_match(files, entry.name) { continue }
+            let path = "$dir/${entry.name}"
+            if path == active { continue }
+            let st = std.sys.Fs.stat(path) ?? continue
+            if st.modified.ns < cutoff {
+                std.sys.Fs.remove(path) ?? ()
+                continue
+            }
+            total += st.len
+            remaining.push(DebugFile { path, modified: st.modified.ns, size: st.len })
+        }
+    }
+    if total <= limit { return }
+    remaining.sort_by { a, b => a.modified.cmp(b.modified) }
+    for file in remaining {
+        if total <= limit { break }
+        std.sys.Fs.remove(file.path) ?? continue
+        total -= file.size
+    }
+}

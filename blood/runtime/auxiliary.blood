@@ -1,0 +1,19 @@
+namespace runtime
+
+pub struct AuxiliaryJobs {
+    pub hints: AssistantHints = AssistantHints {}
+    pub memory: MemoryConsolidation = MemoryConsolidation {}
+    pub warmer: CacheWarmer = CacheWarmer {}
+    pub questions: Vec<SideQuestion> = []
+    pub recap: Recap = Recap {}
+    pub summary: SummaryJob = SummaryJob {}
+}
+
+pub fn AuxiliaryJobs.close(mut aux: AuxiliaryJobs) needs { net.KcIO } {
+    aux.memory.close()
+    aux.warmer.close()
+    aux.hints.close()
+    aux.recap.client.close()
+    for q in mut aux.questions { q.client.close() }
+    aux.questions.clear()
+}

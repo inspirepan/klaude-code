@@ -1,0 +1,267 @@
+namespace tui
+
+// Model-facing callback text is a trust boundary, not a display label.
+priv fn tui_report_data(entry: TuiEntry) -> std.json.Value {
+    if entry.kind == .Callback {
+        if json.has(entry.data, "shell_tasks") && !json.array(entry.data, "shell_tasks").is_empty() {
+            return json.obj([("tasks", json.get(entry.data, "shell_tasks"))])
+        }
+        return json.get(entry.data, "task_response")
+    }
+    let extra = json.get(entry.data, "ui_extra")
+    if entry.name == "ManageShell" { return extra }
+    json.get(extra, "data")
+}
+
+// Compute compact ownership once. Reflow and Ctrl-O may render the same entry again.
+priv fn tui_claim_reports(mut tape: TuiTape, mut entry: TuiEntry) {
+    if entry.child != "" {
+        if entry.kind == .Tool {
+            let calls = tape.child_calls.take_or(entry.child, [])
+            calls.push(tape.entries.len())
+            tape.child_calls.insert(entry.child.clone(), move calls)
+        }
+        return
+    }
+    let tool = entry.kind == .Tool
+    let action = json.str(entry.args, "action")
+    if tool {
+        if !(entry.name == "ManageTasks" || entry.name == "ManageShell") || json.str(entry.data, "status") != "success" { return }
+        if action == "list" { return }
+        if action == "wait" && !tape.entries.is_empty() {
+            let last = tape.entries[tape.entries.len() - 1]
+            entry.repeat_wait = last.name == entry.name && json.str(last.args, "action") == "wait" &&
+                json.str(last.data, "status") == "success" && json.str(entry.args, "task_id") == json.str(last.args, "task_id")
+        }
+    }
+    let tasks = json.array(tui_report_data(entry), "tasks")
+    for i in 0..tasks.len() {
+        if tui_task_active(tasks[i]) { continue }
+        let id = tui_task_id(tasks[i])
+        if id != "" && !tape.reported.insert(id) { continue }
+        // A child session can be reused for a later follow-up.
+        let calls: Vec<u64> = if tui_task_kind(tasks[i]) == "agent" {
+            tape.child_calls.take_or(tui_task_field(tasks[i], "session_id"), [])
+        } else { [] }
+        entry.reports.push(.Stored { index: i, calls })
+    }
+}
+
+priv fn tui_report_title(task: std.json.Value) -> str {
+    let text = json.first(task, ["description", "title", "name", "command"])
+    let nested = json.first(json.get(task, "shell"), ["description", "command"])
+    tui_single(strings.or_else(text, strings.or_else(nested, tui_task_kind(task))))
+}
+
+priv struct ShellReport {
+    id: str
+    label: str
+    status: str
+    code: Option<i64>
+    reason: str
+    expired: bool
+    attention: bool = false
+}
+
+priv fn tui_background_shell(mut ui: Tui, snapshot: shell.Snapshot) {
+    if snapshot.session_id != "" && snapshot.session_id != ui.session_id { return }
+    if !snapshot.background || snapshot.status == .Running || snapshot.status == .Stopping { return }
+    if snapshot.task_id != "" && !ui.tape.reported.insert(snapshot.task_id.clone()) { return }
+    let label = strings.or_else(snapshot.description, strings.or_else(snapshot.command, "shell"))
+    let report = ShellReport {
+        id: snapshot.task_id.clone(), label: tui_single(label), status: shell.status(snapshot.status),
+        code: snapshot.exit_code, reason: snapshot.reason.clone() ?? "", expired: snapshot.output_expired,
+    }
+    ui.tape.entries.push(TuiEntry { kind: .Callback, reports: [.Background(move report)] })
+}
+
+priv fn tui_shell_report(task: std.json.Value, style: TuiStyle) -> Vec<str> {
+    let details = if json.get(task, "shell").is_object() { json.get(task, "shell") } else { task.clone() }
+    let report = ShellReport {
+        id: tui_task_id(task), label: tui_report_title(task),
+        status: tui_single(strings.or_else(json.str(details, "status"), json.str(task, "status"))),
+        code: json.get(details, "exit_code").as_i64(), reason: json.str(details, "reason"),
+        expired: json.bool(details, "output_expired"), attention: tui_attention(task),
+    }
+    tui_shell_summary(report, style)
+}
+
+priv fn tui_shell_summary(report: ShellReport, style: TuiStyle) -> Vec<str> {
+    let status = report.status.clone()
+    let label = report.label
+    if style.expanded { return ["    $label · $status · ${tui_single(report.id)}"] }
+    let failed = report.attention || tui_failed_status(status) || (report.code ?? 0) != 0
+    let tone: TuiTone = if failed { .Red } else if status == "completed" { .Green } else { .Grey }
+    if report.code is .Some(code) { status.push(" · exit $code") }
+    let reason = tui_single(report.reason)
+    if reason != "" { status.push(" · $reason") }
+    if report.expired { status.push(" · output expired") }
+    let prefix = "  › Shell   "
+    let width = tui_max(1, style.width.saturating_sub(tui_width(prefix)))
+    let tail = tui_clip(status, width)
+    let available = width.saturating_sub(tui_width(tail) + 2)
+    let styled = tui_paint(style.theme, tone, tail)
+    if available == 0 { return ["$prefix$styled"] }
+    if tui_width(label) <= available { return ["$prefix$label  $styled"] }
+    let first = tui_min(width, tui_width(label).saturating_sub(available))
+    let parts = tui_wrap_line(label, tui_max(1, first))
+    let rest = std.text.join(parts.slice(1, parts.len()), "")
+    ["$prefix${parts[0]}", "            ${tui_clip(rest, available)}  $styled"]
+}
+
+priv fn tui_report_line(source: str) -> str {
+    let line = ""
+    md.parse_events(source, .Gfm) { batch, mut parser =>
+        for block in batch.events {
+            let span = match block {
+                .Heading { text, .. } => text
+                .Para { text, .. } => text
+                _ => continue
+            }
+            parser.parse(span.slice(batch.text)) { token =>
+                match token {
+                    .Text { text } => line.push(std.text.from_utf8_lossy(text))
+                    .Code { text } => line.push(std.text.from_utf8_lossy(text))
+                    .Autolink { text, .. } => line.push(std.text.from_utf8_lossy(text))
+                    _ => ()
+                }
+            }
+        }
+    }
+    std.text.join(tui_single(strings.or_else(line, source)).split_whitespace(), " ")
+}
+
+priv fn tui_change_counts(added: u64, removed: u64, theme: TuiTheme) -> str {
+    let label = ""
+    if added > 0 { label.push(tui_paint(theme, .Green, "  +$added")) }
+    if removed > 0 { label.push(tui_paint(theme, .Red, "  -$removed")) }
+    label
+}
+
+priv fn tui_agent_changes(mut rows: Vec<str>, files: Vec<std.json.Value>, style: TuiStyle, marker: str) {
+    if files.is_empty() { return }
+    let added = 0u64
+    let removed = 0u64
+    for file in files {
+        added = added.saturating_add(json.u64(file, "added"))
+        removed = removed.saturating_add(json.u64(file, "removed"))
+    }
+    let label = if files.len() == 1 { "1 file" } else { "${files.len()} files" }
+    rows.push("$marker  ± $label${tui_change_counts(added, removed, style.theme)}")
+    let width = style.width.saturating_sub(6)
+    for file in files {
+        let path = tui_single(json.str(file, "path"))
+        if style.work_dir != "" && (try path.strip_prefix("${style.work_dir}/")) is .Ok(local) { path = local.clone() }
+        if !path.starts_with("/") && !path.starts_with(".") && !path.starts_with("~") { path = "./$path" }
+        let stats = tui_change_counts(json.u64(file, "added"), json.u64(file, "removed"), style.theme)
+        let parts = tui_wrap_line(path, width)
+        for i in 0..parts.len() {
+            let row = "$marker    ${parts[i]}"
+            if i + 1 == parts.len() && stats != "" {
+                if tui_width(parts[i]) + tui_width(stats) > width { rows.push(move row); row = "$marker    " }
+                row.push(stats)
+            }
+            rows.push(move row)
+        }
+    }
+}
+
+priv fn tui_agent_report(task: std.json.Value, response: std.json.Value, style: TuiStyle, calls: u64 = 0) -> Vec<str> {
+    let status = json.str(task, "status")
+    let end = if status == "completed" { tui_paint(style.theme, .Green, "✓") }
+        else if status == "stopped" { tui_paint(style.theme, .Yellow, "cancelled") }
+        else { tui_paint(style.theme, .Red, "✗") }
+    let title = tui_paint(style.theme, .BoldPurple, tui_agent_title(json.first(task, ["agent_type", "sub_agent_type"])))
+    let description = tui_single(json.str(task, "description"))
+    let line = "$title"
+    if description != "" { line.push(" ${tui_paint(style.theme, .Emphasis, description)}") }
+    line.push(" $end")
+    let data = json.get(task, "result")
+    let metadata = json.get(data, "metadata")
+    let model = tui_single(strings.or_else(tui_model_label(task), json.first(metadata, ["model_label", "model_name"])))
+    if model != "" { line.push(" · $model") }
+    let start = json.f64(task, "started_at")
+    let finish = json.f64(task, "ended_at")
+    if start > 0.0 && finish >= start { line.push(" · ${tui_duration((finish - start).to_u64())}") }
+    let count = tui_max(calls, json.u64(task, "tool_count"))
+    if count > 0 { line.push(if count == 1 { " · 1 tool" } else { " · $count tools" }) }
+    let marker = tui_paint(style.theme, .Purple, "▌ ")
+    let usage = json.get(metadata, "usage")
+    if usage.is_object() {
+        let amount = tokens.normalized(usage).saturating_add(json.u64(usage, "output_tokens"))
+        line.push(" · ${std.text.upper(tui_count(amount))} tokens")
+    }
+    let rows: Vec<str> = ["$marker$line"]
+    let result = json.first(data, ["text", "summary"])
+    if result == "" && json.array(response, "tasks").len() == 1 { result = json.first(response, ["output", "summary"]) }
+    let lines: Vec<str> = []
+    for raw in tui_clean(result).lines() {
+        let text = raw.trim()
+        if text == "" { continue }
+        if lines.len() == 3 { lines[2].push("…"); break }
+        lines.push(tui_report_line(text))
+    }
+    for i in 0..lines.len() {
+        let arrow = if i == 0 { "↳ " } else { "  " }
+        rows.push("$marker$arrow${tui_paint(style.theme, .Grey, lines[i])}")
+    }
+    tui_agent_changes(mut rows, json.array(data, "file_changes"), style, marker)
+    rows
+}
+
+priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> = []) -> Vec<str> {
+    let response = tui_report_data(entry)
+    let tasks = json.array(response, "tasks")
+    let rows: Vec<str> = []
+    let action = json.str(entry.args, "action")
+    let hidden = entry.repeat_wait || (action == "wait" && entry.name == "ManageShell")
+    if entry.kind == .Tool && (style.expanded || !hidden) {
+        let (mark, name) = tui_mark(entry.name)
+        let subject = tui_subject(entry, style)
+        if action != "list" && !tasks.is_empty() {
+            let verb = match action {
+                "wait" => "Waiting for"
+                "output" => "Output"
+                "send" => "Message"
+                "stop" => "Stop"
+                _ => tui_single(action)
+            }
+            subject = "$verb ${tui_report_title(tasks[0])}"
+        }
+        rows.push("  $mark ${tui_pad(name, 8)}${tui_single(subject)}")
+    }
+    if style.expanded || action == "list" {
+        for task in tasks {
+            let id = if style.expanded { " · ${tui_single(tui_task_id(task))}" } else { "" }
+            rows.push("    ${tui_report_title(task)} · ${tui_single(json.str(task, "status"))}$id")
+        }
+        let output = tui_clean(json.first(response, ["output", "summary"])).trim_matches("\n")
+        if output != "" {
+            for line in output.lines() { rows.push(tui_paint(style.theme, .Grey, "    $line")) }
+        }
+        if json.bool(response, "output_unavailable") { rows.push("    Output expired or unavailable.") }
+        if json.bool(response, "truncated") && !tasks.is_empty() {
+            rows.push("    More output: /tasks output ${tui_single(tui_task_id(tasks[0]))} ${json.u64(response, "next_offset")}")
+        }
+    } else {
+        for report in entry.reports {
+            let .Stored { index: i, calls } = report else { continue }
+            if i >= tasks.len() { continue }
+            if entry.name == "ManageShell" || tui_task_kind(tasks[i]) == "shell" {
+                tui_append(mut rows, tui_shell_report(tasks[i], style))
+                continue
+            }
+            tui_append(mut rows, tui_agent_report(tasks[i], response, style, calls.len()))
+            if !style.details { continue }
+            for index in calls {
+                if index >= history.len() { continue }
+                let call = history[index]
+                if json.str(call.data, "status") != "success" { continue }
+                if !(call.name == "Write" || call.name == "Edit" || call.name == "ApplyPatch" || call.name == "apply_patch") { continue }
+                let diff = tui_tool_extra(json.get(call.data, "ui_extra"), style)
+                tui_child_lines(mut rows, diff, style)
+            }
+        }
+    }
+    rows
+}

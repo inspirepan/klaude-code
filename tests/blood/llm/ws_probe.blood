@@ -1,0 +1,56 @@
+namespace llm
+
+// Local WebSocket fixture. Feed real adapter requests, route completed lines into the stream parser.
+priv fn llm_probe_turn(mut ws: Ws, row: std.json.Value) -> std.json.Value
+    needs { KcWs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let base = json.str(row, "base_url")
+    if !base.starts_with("http://127.0.0.1:") && !base.starts_with("https://127.0.0.1:") {
+        return json.s("invalid test origin")
+    }
+    let model = json.obj([("protocol", json.s("responses")), ("model_id", json.s("gpt-5")), ("api_key", json.s("test-only")),
+                    ("session_id", json.s(strings.or_else(json.str(row, "session_id"), "fixture"))), ("base_url", json.s(base))])
+    let req = request(model, "test", json.array(row, "messages"), [])
+    if !ws.start(req, json.bool(row, "prewarm")) { return json.obj([("started", json.b(false)), ("disabled", json.b(ws.disabled))]) }
+    let busy = !ws.start(req, false)
+    let timer = std.time.Timer.start()
+    let stream = new_stream(model)
+    let events: Vec<std.json.Value> = []
+    let sent = false
+    let polls = 0u64
+    while !ws.done && timer.elapsed_ms() < 4000 {
+        for line in ws.receive() {
+            for delta in feed(mut stream, line) { events.push(delta.wire()) }
+            if !sent && json.bool(row, "interrupt") && json.str(json.parse(line), "type") == "response.created" {
+                sent = ws.interrupt() && !ws.interrupt()
+            }
+        }
+        polls += 1
+        if !ws.done { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    let result = json.obj([
+        ("started", json.b(true)), ("done", json.b(ws.done)), ("busy", json.b(busy)), ("disabled", json.b(ws.disabled)),
+        ("sent", json.b(sent)), ("error", json.s(ws.error)), ("events", json.arr(events)), ("polls", json.u(polls)),
+        ("id", json.s(ws.history.id)), ("fallback", json.b(ws.fallback)),
+    ])
+    if ws.fallback {
+        json.set(mut result, "original", json.b(ws.take_request() == req))
+    } else {
+        if !json.bool(row, "prewarm") { json.set(mut result, "result", finish(mut stream)) }
+        ws.release()
+    }
+    result
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    provide { KcWs, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("KLAUDE_OPENAI_WEBSOCKET", "yes")
+        let ws = Ws {}
+        for line in std.text.lines(input) {
+            if line == "" { continue }
+            let result = llm_probe_turn(mut ws, json.parse(line))
+            kc.out("${result.encode()}\n")
+        }
+        ws.close()
+    }
+}

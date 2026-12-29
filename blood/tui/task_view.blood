@@ -1,0 +1,135 @@
+namespace tui
+
+@derive(Copy, Eq)
+pub enum TaskKind { Agent, Shell }
+
+@derive(Eq)
+pub struct TaskTool {
+    pub name: str
+    pub summary: str
+    pub error: bool = false
+}
+
+@derive(Eq)
+pub struct Task {
+    pub task_id: str
+    pub kind: TaskKind = .Agent
+    pub session_id: str = ""
+    pub owner_session_id: str = ""
+    pub status: str = ""
+    pub description: str = ""
+    pub agent_type: str = ""
+    pub started_at: f64 = 0.0
+    pub attention: str = ""
+    pub needs_attention: bool = false
+    pub model_label: str = ""
+    pub tool_count: u64 = 0
+    pub phase: str = ""
+    pub tools: Vec<TaskTool> = []
+    pub preview: str = ""
+    pub truncated: bool = false
+    pub output_unavailable: bool = false
+}
+
+pub struct TaskOutput {
+    pub task_id: str
+    pub offset: u64 = 0
+    pub preview: bool = false
+    pub output: str = ""
+    pub truncated: bool = false
+    pub next_offset: u64 = 0
+    pub output_unavailable: bool = false
+    pub error: str = ""
+}
+
+pub fn tasks(mut ui: Tui, tasks: Vec<Task>) {
+    if ui.tasks == tasks { return }
+    ui.tasks = tasks.clone()
+    ui.screen.dirty = true
+}
+
+priv fn tui_task_field(task: std.json.Value, key: str) -> str {
+    strings.or_else(json.str(task, key), json.str(json.get(task, "ref"), key))
+}
+
+priv fn tui_task_id(task: std.json.Value) -> str { strings.or_else(tui_task_field(task, "task_id"), json.str(task, "id")) }
+
+priv fn tui_task_kind(task: std.json.Value) -> str {
+    let kind = tui_task_field(task, "kind")
+    if kind == "shell" || kind == "bash" || json.has(task, "command") || json.get(task, "shell") is .Object { .. } {
+        return "shell"
+    }
+    "agent"
+}
+
+priv fn tui_active_status(status: str) -> bool {
+    match status {
+        "running" | "stopping" | "queued" | "active" | "pending" => true
+        _ => false
+    }
+}
+
+priv fn tui_task_active(task: std.json.Value) -> bool { tui_active_status(json.str(task, "status")) }
+
+priv fn tui_failed_status(status: str) -> bool {
+    status == "failed" || status == "lost" || status == "timed_out"
+}
+
+priv fn tui_attention(task: std.json.Value) -> bool {
+    json.bool(task, "needs_attention") || tui_failed_status(json.str(task, "status"))
+}
+
+pub fn Task.active(task: Task) -> bool { tui_active_status(task.status) }
+
+pub fn Task.alert(task: Task) -> bool {
+    task.needs_attention || tui_failed_status(task.status)
+}
+
+pub fn Task.label(task: Task) -> str {
+    tui_single(strings.or_else(task.description, task.task_id))
+}
+
+priv fn tui_task_status(ui: Tui) -> str {
+    let agents = ui.live.work.agents
+    let shells = ui.live.work.shells
+    if !ui.live.work.owned {
+        for task in ui.tasks {
+            if !task.active() { continue }
+            if task.kind == .Agent { agents += 1 } else { shells += 1 }
+        }
+    }
+    let tags: Vec<str> = []
+    if agents > 0 { tags.push(if agents == 1 { "1 agent running" } else { "$agents agents running" }) }
+    if shells > 0 { tags.push(if shells == 1 { "1 background shell running" } else { "$shells background shells running" }) }
+    std.text.join(tags, " · ")
+}
+
+priv fn tui_task_text(task: std.json.Value) -> str {
+    let result = json.first(task, ["output", "preview", "tail", "text", "result"])
+    let summary = json.first(json.get(task, "result"), ["text", "summary"])
+    let activity = json.first(json.get(task, "activity"), ["status", "summary", "text"])
+    strings.or_else(result, strings.or_else(summary, activity))
+}
+
+pub fn task_from_protocol(task: std.json.Value) -> Task {
+    let activity = json.get(task, "activity")
+    let tools: Vec<std.json.Value> = []
+    let last = json.get(activity, "last_tool")
+    if last.is_object() { tools.push(last) }
+    tools.append_move(json.array(activity, "active_tools"))
+    let label = json.first(task, ["description", "title", "name", "command"])
+    Task {
+        task_id: tui_task_id(task), kind: if tui_task_kind(task) == "shell" { .Shell } else { .Agent },
+        session_id: tui_task_field(task, "session_id"), owner_session_id: tui_task_field(task, "owner_session_id"),
+        status: json.str(task, "status"), started_at: json.f64(task, "started_at"),
+        description: strings.or_else(label, json.str(json.get(task, "shell"), "command")),
+        agent_type: json.first(task, ["agent_type", "sub_agent_type"]),
+        attention: json.str(task, "attention"), needs_attention: json.bool(task, "needs_attention"),
+        model_label: tui_model_label(task), tool_count: json.u64(task, "tool_count"), phase: json.str(activity, "phase"),
+        tools: tools.map { tool => TaskTool {
+            name: json.str(tool, "name"), summary: json.str(tool, "summary"), error: json.str(tool, "status") == "error"
+        } },
+        preview: tui_task_text(task), truncated: json.bool(task, "truncated"),
+        output_unavailable: json.bool(task, "output_unavailable") || json.bool(task, "output_expired")
+    }
+}

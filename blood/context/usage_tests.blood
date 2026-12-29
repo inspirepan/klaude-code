@@ -1,0 +1,90 @@
+namespace ctx
+
+test "context usage derived fields retain the provider counts" {
+    let a = display_usage(json.parse(r#"{"input_tokens":100,"cached_tokens":60,"cache_write_tokens":10,"output_tokens":50,"reasoning_tokens":15,"context_limit":200000,"max_tokens":16000,"context_size":92000,"total_tokens":33}"#))
+    assert json.u64(a, "normalized_input_tokens") == 100
+    assert json.u64(a, "net_input_tokens") == 30
+    assert json.u64(a, "net_output_tokens") == 35
+    assert json.u64(a, "total_tokens") == 150
+    assert json.u64(a, "effective_context_limit") == 184000
+    assert json.f64(a, "context_usage_percent") == 50.0
+    let old = display_usage(json.parse(r#"{"input_tokens":50,"cached_tokens":80,"cache_write_tokens":10,"output_tokens":20,"reasoning_tokens":21}"#))
+    assert json.u64(old, "normalized_input_tokens") == 90
+    assert json.u64(old, "net_input_tokens") == 50
+    assert json.u64(old, "net_output_tokens") == 0
+    assert json.u64(old, "total_tokens") == 70
+    assert json.get(old, "effective_context_limit").is_null()
+    assert json.get(old, "context_usage_percent").is_null()
+    assert display_usage(old) == old
+}
+
+test "context distinguishes unknown costs free usage and TTL writes" {
+    provide { std.sys.Fs.Empty } {
+        let u = json.parse(r#"{"input_tokens":100,"cached_tokens":20,"cache_write_tokens":30,"output_tokens":40}"#)
+        assert json.get(ctx_price(u, .Null, 0.0), "total_cost").is_null()
+        assert json.get(ctx_price(u, json.obj([]), 0.0), "total_cost").as_f64() == .Some(0.0)
+        assert json.get(display_usage(json.parse(r#"{"output_cost":0}"#)), "total_cost").is_null()
+        let prices = json.parse(r#"{"input":10,"output":20,"cache_read":1,"cache_write":2}"#)
+        let v = ctx_price(u, prices, 0.0)
+        assert json.f64(v, "input_cost") == 0.0005
+        assert json.f64(v, "cache_read_cost") == 0.00002
+        assert json.f64(v, "cache_write_cost") == 0.00006
+        assert json.f64(v, "output_cost") == 0.0008
+        assert (json.f64(v, "total_cost") - 0.00138).abs() < 0.000000000001
+        json.set(mut u, "cache_write_1h_tokens", json.u(10))
+        assert json.f64(ctx_price(u, prices, 0.0), "cache_write_cost") == 0.00024
+        json.set(mut prices, "cache_write_1h", json.f(5.0))
+        assert json.f64(ctx_price(u, prices, 0.0), "cache_write_cost") == 0.00009
+        json.set(mut u, "cache_write_1h_tokens", json.u(80))
+        assert json.f64(ctx_price(u, prices, 0.0), "cache_write_cost") == 0.00015
+        json.set(mut prices, "cache_write_1h", json.f(0.0))
+        assert json.f64(ctx_price(u, prices, 0.0), "cache_write_cost") == 0.0
+    }
+}
+
+test "context peak windows are half open include overnight and respect the request zone" {
+    let peak = json.parse(r#"{"windows":["9:00 - 12:00","22:00-02:00"],"input":3,"output":9,"cache_read":0.1}"#)
+    let prices = json.parse(r#"{"input":1.5,"output":4.5,"cache_read":0.05,"currency":"CNY"}"#)
+    json.set(mut prices, "peak", peak)
+    let u = json.parse(r#"{"input_tokens":1200000,"cached_tokens":200000,"output_tokens":1000000}"#)
+    provide { std.sys.Fs.Empty } {
+        assert json.f64(ctx_price(u, prices, 0.0), "input_cost") == 1.5
+        json.set(mut peak, "timezone", json.s("UTC"))
+        json.set(mut prices, "peak", peak)
+        for minute in [0u64, 119, 540, 719, 1320, 1439] {
+            let billed = ctx_price(u, prices, minute.to_f64() * 60.0)
+            assert json.str(billed, "currency") == "CNY"
+            assert json.f64(billed, "input_cost") == 3.0
+            assert json.f64(billed, "output_cost") == 9.0
+            assert (json.f64(billed, "cache_read_cost") - 0.02).abs() < 0.000000000001
+        }
+        for minute in [120u64, 539, 720, 1319] {
+            assert json.f64(ctx_price(u, prices, minute.to_f64() * 60.0), "input_cost") == 1.5
+        }
+    }
+}
+
+test "context reuses recorded charges for old Bedrock input and inclusive reasoning" {
+    provide { std.sys.Fs.Empty } {
+        let raw = json.parse(r#"{"input_tokens":50000,"cached_tokens":80000,"cache_write_tokens":10000,"output_tokens":20000,"reasoning_tokens":15000}"#)
+        let price = json.parse(r#"{"input":10,"output":20,"cache_read":1,"cache_write":2}"#)
+        let billed = ctx_price(raw, price, 0.0)
+        assert !json.has(raw, "input_cost")
+        assert json.u64(billed, "normalized_input_tokens") == 90000 && json.u64(billed, "net_input_tokens") == 50000
+        assert json.u64(billed, "net_output_tokens") == 5000 && json.u64(billed, "total_tokens") == 70000
+        assert json.f64(billed, "input_cost") == 0.5 && json.f64(billed, "output_cost") == 0.4
+        assert json.f64(billed, "cache_read_cost") == 0.08 && json.f64(billed, "cache_write_cost") == 0.02
+        assert json.f64(billed, "total_cost") == 1.0
+        assert display_usage(billed) == billed && ctx_price(billed, price, 0.0) == billed
+        assert json.f64(sum_usage([billed]), "total_cost") == 1.0
+    }
+}
+
+test "context cost and token formatting" {
+    assert format_cost(.Null, "CNY") == "-"
+    assert format_cost(json.f(0.001), "USD") == "$$0.0010"
+    assert format_cost(json.f(1.123), "CNY") == "¥1.12"
+    assert format_tokens(999) == "999"
+    assert format_tokens(20000) == "20.0K"
+    assert format_tokens(2200000) == "2.20M"
+}

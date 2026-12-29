@@ -1,0 +1,141 @@
+namespace auth
+
+priv const AUTH_LOCK_TIMEOUT_NS: u64 = 120_000_000_000
+priv const AUTH_LOCK_RETRY_NS: u64 = 50_000_000
+
+pub struct AuthError {
+    priv message: str
+    priv timeout: bool = false
+}
+
+priv fn auth_error(message: str) -> AuthError { AuthError { message: message.clone() } }
+
+priv fn auth_home(home: str) -> str fails { AuthError } {
+    if !std.path.is_abs(home) { fail auth_error("Cannot determine the home directory.") }
+    std.path.join(home, ".klaude")
+}
+
+priv fn auth_directory(home: str) -> str needs { std.sys.Fs } fails { AuthError } {
+    let dir = auth_home(home)?
+    std.sys.Fs.create_dir_mode(dir, 448u32) catch {
+        std.sys.IoError { kind: .Exists, .. } => return dir,
+        _ => fail auth_error("Cannot create the credential directory."),
+    }
+    dir
+}
+
+// Match Python FileLock's exact path. Fs.lock_path would add a leading dot.
+priv fn auth_open_lock(home: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { AuthError } {
+    let dir = auth_directory(home)?
+    let path = std.path.OsPath.from_str("$dir/klaude-auth.lock")
+    let lock = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384u32) catch {
+        _ => fail auth_error("Cannot open klaude-auth.lock."),
+    }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let stat = std.sys.Fs.stat_fd(lock) catch {
+        _ => fail auth_error("Cannot inspect klaude-auth.lock."),
+    }
+    if !(stat.kind is .File) { fail auth_error("Invalid klaude-auth.lock.") }
+    lock
+}
+
+priv fn auth_try_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { AuthError } {
+    match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) {
+        .Ok => true,
+        .Err(e) if e.kind is .WouldBlock => false,
+        .Err(_) => fail auth_error("Cannot lock klaude-auth.json."),
+    }
+}
+
+priv fn auth_lock_timeout() -> AuthError {
+    AuthError { message: "Timed out waiting for klaude-auth.lock.", timeout: true }
+}
+
+priv fn auth_lock(home: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
+    let lock = auth_open_lock(home)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let deadline = std.sys.Clock.now().saturating_add(AUTH_LOCK_TIMEOUT_NS)
+    while !auth_try_lock(lock)? {
+        if std.sys.Clock.now() >= deadline { fail auth_lock_timeout() }
+        std.sys.Clock.sleep(std.time.nanos(AUTH_LOCK_RETRY_NS))
+    }
+    lock
+}
+
+priv fn auth_read(home: str) -> std.json.Value needs { std.sys.Fs } fails { AuthError } {
+    let dir = auth_home(home)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/klaude-auth.json", 4_194_304) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return json.obj([]),
+        _ => fail auth_error("Cannot read klaude-auth.json."),
+    }
+    defer bytes.zeroize()
+    let store = std.json.Value.parse_bytes(bytes) ?? .Null
+    if !store.is_object() { fail auth_error("Invalid klaude-auth.json. The file was left unchanged.") }
+    store
+}
+
+// Caller holds klaude-auth.lock until the sibling file has been renamed.
+priv fn auth_write(home: str, store: std.json.Value) needs { std.sys.Fs } fails { AuthError } {
+    let dir = auth_home(home)?
+    let path = "$dir/klaude-auth.json"
+    if store.len() == 0 {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return,
+            _ => fail auth_error("Cannot remove klaude-auth.json."),
+        }
+        return
+    }
+    let payload = json.pretty(store)
+    if payload.len() > 4_194_304 { fail auth_error("Credential store is too large.") }
+    // AtomicFile creates the staging file with mode 0600 before any bytes are written.
+    let file = std.sys.AtomicFile.create(path, 384u32) catch {
+        _ => fail auth_error("Cannot create the credential file."),
+    }
+    std.sys.AtomicFile.write_all(file, payload) catch {
+        _ => {
+            std.sys.AtomicFile.abort(move file)
+            fail auth_error("Cannot write klaude-auth.json.")
+        },
+    }
+    std.sys.AtomicFile.commit(move file) catch {
+        _ => fail auth_error("Cannot replace klaude-auth.json."),
+    }
+}
+
+// Merge only edited keys into a fresh snapshot, after any interactive prompts.
+priv fn auth_update(home: str, section: str, edits: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
+    let lock = auth_lock(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let store = auth_read(home)?
+    let target = if section == "" { store.clone() } else { json.get(store, section) }
+    if target.is_null() { target = json.obj([]) }
+    if !target.is_object() { fail auth_error("Invalid credential section in klaude-auth.json.") }
+    for key in json.keys(edits) {
+        let value = json.get(edits, key)
+        if value.is_null() { json.remove(mut target, key) } else { json.set(mut target, key, value) }
+    }
+    if section == "" {
+        store = target
+    } else if target.len() == 0 {
+        json.remove(mut store, section)
+    } else {
+        json.set(mut store, section, target)
+    }
+    auth_write(home, store)?
+}
+
+priv fn auth_device_id(home: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let lock = auth_lock(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let store = auth_read(home)?
+    if (try std.Uuid.parse(json.str(store, "chatgpt_device_id"))) is .Ok(saved) { return saved.text() }
+    let id = std.Uuid.v4() catch { _ => fail auth_error("Cannot generate a device ID.") }
+    json.set(mut store, "chatgpt_device_id", json.s(id.text()))
+    auth_write(home, store)?
+    id.text()
+}
+
+priv fn auth_now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }

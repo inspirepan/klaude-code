@@ -1,0 +1,34 @@
+namespace rpc
+
+// The runtime queues JSON values. Encode only when writing the frame.
+priv fn rpc_envelope() -> std.json.ObjectBuilder {
+    let msg = std.json.object()
+    msg.push("jsonrpc", json.s("2.0"))
+    msg
+}
+
+pub fn call(method: str, params: std.json.Value = .Null, id: std.json.Value = .Null) -> std.json.Value {
+    let msg = rpc_envelope()
+    msg.push("method", json.s(method))
+    if !params.is_null() { msg.push("params", params) }
+    if !id.is_null() { msg.push("id", id) }
+    msg.finish()
+}
+
+pub fn ok(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let msg = rpc_envelope()
+    msg.push("id", id)
+    msg.push("result", result)
+    msg.finish()
+}
+
+pub fn fail_response(id: std.json.Value, code: i64, message: str, data: std.json.Value = .Null) -> std.json.Value {
+    let error = json.obj([("code", json.i(code)), ("message", json.s(message))])
+    if !data.is_null() { json.set(mut error, "data", data) }
+    let msg = rpc_envelope()
+    msg.push("id", id)
+    msg.push("error", error)
+    msg.finish()
+}
+
+pub fn failure(message: str) -> std.json.Value { json.obj([("error", json.s(message))]) }

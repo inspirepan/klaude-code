@@ -1,0 +1,242 @@
+namespace acp
+
+pub enum State { Idle, Running, RequiresAction, Finished(flow.TurnEnd) }
+
+pub fn state(sid: str, state: State) -> std.json.Value {
+    let body = match state {
+        .Running => json.obj([("state", json.s("running"))])
+        .RequiresAction => json.obj([("state", json.s("requires_action"))])
+        .Idle => json.obj([("state", json.s("idle"))])
+        .Finished(end) => {
+            let reason = match end {
+                .Completed => "end_turn"
+                .Refused => "refusal"
+                .Interrupted(_) => "cancelled"
+                .MaxTokens(_) => "max_tokens"
+                .Failed(_) => "error"
+            }
+            let idle = json.obj([("state", json.s("idle")), ("stopReason", json.s(reason))])
+            if end is .Failed(error) {
+                json.set(mut idle, "error", json.obj([("code", json.i(-32603)), ("message", json.s(error))]))
+            }
+            idle
+        }
+    }
+    update(sid, "state_update", body)
+}
+
+@derive(Copy, Eq)
+pub enum Severity { Info, Error }
+
+pub fn notice(sid: str, title: str, level: Severity = .Info, description: str = "") -> std.json.Value {
+    let severity = match level { .Info => "info", .Error => "error" }
+    let body = json.obj([("severity", json.s(severity)), ("title", json.s(title))])
+    if description != "" { json.set(mut body, "description", json.s(description)) }
+    update(sid, "notice", body)
+}
+
+priv fn acp_tool_kind(name: str) -> str {
+    match name {
+        "Read" | "LookAt" | "ListPeers" => "read"
+        "Edit" | "Write" | "apply_patch" => "edit"
+        "Bash" | "ManageShell" => "execute"
+        "WebSearch" => "search"
+        "WebFetch" => "fetch"
+        "TodoWrite" => "think"
+        _ => "other"
+    }
+}
+
+pub fn tool_call(call: flow.ToolCall, status: str) -> std.json.Value {
+    let name = call.name.clone()
+    let args = if call.parsed.is_null() { json.s(call.raw) } else { call.parsed.clone() }
+    let tool = json.obj([
+        ("toolCallId", json.s(call.id)), ("title", json.s(name)),
+        ("name", json.s(name)), ("kind", json.s(acp_tool_kind(name))), ("status", json.s(status)), ("rawInput", args.clone())
+    ])
+    let path = json.str(args, "file_path")
+    if std.path.is_abs(path) { json.set(mut tool, "locations", json.arr([json.obj([("path", json.s(path))])])) }
+    tool
+}
+
+pub fn tool_result(sid: str, data: std.json.Value) -> std.json.Value {
+    let status = match json.str(data, "status") {
+        "success" => "completed"
+        "aborted" | "cancelled" | "interrupted" => "cancelled"
+        _ => "failed"
+    }
+    let blocks: Vec<std.json.Value> = []
+    let text = json.str(data, "output_text")
+    if text != "" { blocks.push(json.obj([("type", json.s("content")), ("content", text_block(text))])) }
+    for part in json.array(data, "parts") {
+        let block = part_block(part)
+        if !block.is_null() { blocks.push(json.obj([("type", json.s("content")), ("content", block)])) }
+    }
+    update(sid, "tool_call_update", json.obj([
+        ("toolCallId", json.get(data, "call_id")), ("status", json.s(status)), ("content", json.arr(blocks))
+    ]))
+}
+
+pub fn plan(sid: str, todos: Vec<std.json.Value>) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    for item in todos {
+        entries.push(json.obj([("content", json.get(item, "content")), ("priority", json.s("medium")), ("status", json.get(item, "status"))]))
+    }
+    let plan = json.obj([("type", json.s("items")), ("planId", json.s("todos")), ("entries", json.arr(entries))])
+    update(sid, "plan_update", json.obj([("plan", plan)]))
+}
+
+pub fn permission(sid: str, request: str, call: flow.ToolCall, cwd: str) -> std.json.Value {
+    let name = call.name.clone()
+    let command = json.str(call.parsed, "command")
+    let subject = if name == "Bash" && command != "" {
+        json.obj([("type", json.s("command")), ("command", json.s(command)), ("cwd", json.s(cwd)), ("toolCallId", json.s(call.id))])
+    } else { json.obj([("type", json.s("tool_call")), ("toolCall", tool_call(call, "pending"))]) }
+    let choices = json.arr([
+        json.obj([("optionId", json.s("allow")), ("name", json.s("Allow once")), ("kind", json.s("allow_once"))]),
+        json.obj([("optionId", json.s("deny")), ("name", json.s("Reject")), ("kind", json.s("reject_once"))])
+    ])
+    rpc("session/request_permission", json.obj([("sessionId", json.s(sid)), ("title", json.s("Allow $name?")),
+        ("subject", subject), ("options", choices)]), json.s(request))
+}
+
+pub fn approved(response: std.json.Value) -> bool {
+    if json.has(response, "error") { return false }
+    let outcome = json.get(json.get(response, "result"), "outcome")
+    json.str(outcome, "outcome") == "selected" && json.str(outcome, "optionId") == "allow"
+}
+
+pub fn answer(message: std.json.Value) -> flow.FormAnswer {
+    let result = json.get(message, "result")
+    if json.has(message, "error") || json.str(result, "action") != "accept" { return .Decline }
+    let fields = json.get(result, "content")
+    let answers: Vec<flow.FieldAnswer> = []
+    for key in json.keys(fields) {
+        let value = json.get(fields, key)
+        let ids: Vec<str> = []
+        if value.as_str() is .Some(id) { ids.push(id) }
+        for item in json.items(value) { if item.as_str() is .Some(id) { ids.push(id) } }
+        answers.push(.{ id: key.clone(), selected: move ids })
+    }
+    .Fields(move answers)
+}
+
+pub fn elicit(sid: str, request: str, call: flow.ToolCall, questions: Vec<flow.Question>) -> std.json.Value {
+    let fields = json.obj([])
+    let required: Vec<std.json.Value> = []
+    for q in questions {
+        let options: Vec<std.json.Value> = []
+        for choice in q.options {
+            let label = choice.label.clone()
+            if choice.description != "" { label.push(" — ${choice.description}") }
+            options.push(json.obj([("const", json.s(choice.id)), ("title", json.s(label))]))
+        }
+        let field = json.obj([("type", json.s("string")), ("title", json.s(q.text))])
+        if q.multi {
+            json.set(mut field, "type", json.s("array"))
+            json.set(mut field, "items", json.obj([("anyOf", json.arr(options))]))
+        } else { json.set(mut field, "oneOf", json.arr(options)) }
+        json.set(mut fields, q.id, field)
+        required.push(json.s(q.id))
+    }
+    let schema = json.obj([("type", json.s("object")), ("properties", fields), ("required", json.arr(required))])
+    rpc("elicitation/create", json.obj([("mode", json.s("form")), ("sessionId", json.s(sid)),
+        ("toolCallId", json.s(call.id)), ("message", json.s("Klaude has a question")),
+        ("requestedSchema", schema)]), json.s(request))
+}
+
+// Session messages carry display content only. The model also receives routing guidance.
+priv fn acp_incoming(sid: str, id: str, data: std.json.Value, inbox: Inbox) -> Vec<std.json.Value> {
+    let source = json.str(data, "source")
+    let sender = ""
+    let body = ""
+    if source == "peer_message" {
+        let peer = json.get(data, "peer_message")
+        sender = json.str(peer, "sender_session_id")
+        body = json.str(peer, "body")
+    } else if source == "task_completion" {
+        let report = json.get(data, "task_response")
+        let tasks = json.array(report, "tasks")
+        if tasks.len() != 1 { return [] }
+        let ref = json.get(tasks[0], "ref")
+        if json.str(ref, "kind") != "agent" { return [] }
+        sender = json.str(ref, "session_id")
+        body = json.str(report, "output")
+        if body == "" { body = json.str(report, "summary") }
+    }
+    if body == "" { return [] }
+    if inbox == .Notice {
+        let title = if source == "peer_message" { "Peer message" } else { "Subagent result" }
+        return [notice(sid, title, .Info, body)]
+    }
+    let message = json.obj([("messageId", json.s(id)), ("recipientSessionId", json.s(sid)), ("content", json.arr([text_block(body)]))])
+    if sender != "" && sender != sid { json.set(mut message, "senderSessionId", json.s(sender)) }
+    [update(sid, "session_message", message)]
+}
+
+priv fn acp_local(sid: str, id: str, text: str) -> Vec<std.json.Value> {
+    let command = kc.bash_input(text)
+    if command == "" { return [] }
+    let result = kc.bash_result(text)
+    let code = result.code ?? 0
+    let status = if result.cancelled { "cancelled" } else if code != 0 { "failed" } else { "completed" }
+    let output = if code != 0 { "Command exited with code $code\n${result.output}" } else { result.output }
+    let call = json.obj([
+        ("toolCallId", json.s("shell-$id")), ("kind", json.s("execute")), ("title", json.s("Local command")),
+        ("name", json.s("Bash")), ("status", json.s(status)), ("rawInput", json.obj([("command", json.s(command))])),
+    ])
+    if output != "" {
+        json.set(mut call, "content", json.arr([json.obj([("type", json.s("content")), ("content", text_block(output))])]))
+    }
+    [message(sid, id, "user_message", [text_block("!$command")]), update(sid, "tool_call_update", call)]
+}
+
+// Live notices never replace the typed message in history.
+pub fn entry(sid: str, entry: std.json.Value, index: u64, inbox: Inbox = .SessionMessage) -> Vec<std.json.Value> {
+    let data = json.get(entry, "data")
+    let kind = json.str(entry, "type")
+    if kind == "ToolResultMessage" { return [tool_result(sid, data)] }
+    if kind != "UserMessage" && kind != "AssistantMessage" { return [] }
+    let id = json.get(data, "id").as_str() ?? "$sid-$index"
+    if kind == "UserMessage" {
+        match json.str(data, "source") {
+            "bash_mode" => return acp_local(sid, id, kc.session_text(data))
+            "peer_message" | "task_completion" => return acp_incoming(sid, id, data, inbox)
+            "shell_completion" | "system_continuation" => return []
+            "" if json.get(data, "id").is_null() => {
+                // Inserted recovery prompts have no ID. Typed text can be identical.
+                let parts = json.array(data, "parts")
+                if parts.len() == 1 {
+                    let text = json.str(parts[0], "text")
+                    if text == kc.LLM_CONTINUE_LIMIT || kc.llm_recovery_prompt(text) { return [] }
+                }
+            }
+            _ => ()
+        }
+    }
+    let output: Vec<std.json.Value> = []
+    let answers: Vec<std.json.Value> = []
+    let thoughts: Vec<std.json.Value> = []
+    let tools: Vec<std.json.Value> = []
+    let parts = json.array(data, "parts")
+    let originals = json.get(data, "acp_blocks")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let name = json.str(part, "type")
+        if name == "tool_call" {
+            tools.push(update(sid, "tool_call_update", tool_call(flow.ToolCall.from_part(part), "in_progress")))
+            continue
+        }
+        let block = originals.get("$i") ?? part_block(part)
+        if block.is_null() { continue }
+        if name == "thinking_text" { thoughts.push(block) }
+        else { answers.push(block) }
+    }
+    if !thoughts.is_empty() { output.push(message(sid, "$id-thought", "agent_thought", thoughts)) }
+    if !answers.is_empty() {
+        let what = if kind == "UserMessage" { "user_message" } else { "agent_message" }
+        output.push(message(sid, id, what, answers))
+    }
+    for msg in tools { output.push(msg.clone()) }
+    output
+}

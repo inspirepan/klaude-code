@@ -1,0 +1,131 @@
+namespace tokens
+
+pub const CTX_COST_KEYS: [str; 4] = ["input_cost", "output_cost", "cache_read_cost", "cache_write_cost"]
+
+pub fn merge(mut total: std.json.Value, usage: std.json.Value) {
+    for key in ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens"] {
+        let count = json.u64(total, key).saturating_add(json.u64(usage, key))
+        json.set(mut total, key, json.u(count))
+    }
+    for key in CTX_COST_KEYS {
+        if json.get(usage, key).as_f64() is .Some(value) {
+            let amount = json.f64(total, key) + value
+            json.set(mut total, key, json.f(amount))
+        }
+    }
+}
+
+pub fn currency(usage: std.json.Value) -> str {
+    let currency = json.str(usage, "currency")
+    if currency.is_empty() { "USD" } else { currency }
+}
+
+pub fn cached(usage: std.json.Value) -> u64 {
+    json.u64(usage, "cached_tokens").saturating_add(json.u64(usage, "cache_write_tokens"))
+}
+
+pub fn normalized(usage: std.json.Value) -> u64 {
+    std.num.max(json.u64(usage, "input_tokens"), cached(usage))
+}
+
+// Legacy Bedrock logs store only the uncached portion in input_tokens.
+pub fn net(usage: std.json.Value) -> u64 {
+    let input = json.u64(usage, "input_tokens")
+    let cached = cached(usage)
+    if input < cached { input } else { input - cached }
+}
+
+// Usage reserves the default output budget even when max_tokens is explicitly zero.
+pub fn context(mut usage: std.json.Value, include_limit: bool) {
+    let reserved = json.u64(usage, "max_tokens")
+    let limit = json.u64(usage, "context_limit").saturating_sub(if reserved == 0 { 32_000 } else { reserved })
+    let percent: std.json.Value = .Null
+    if limit > 0 {
+        if json.get(usage, "context_size").as_u64() is .Some(size) {
+            percent = json.f(size.to_f64() / limit.to_f64() * 100.0)
+        }
+    }
+    if include_limit { json.set(mut usage, "effective_context_limit", if limit > 0 { json.u(limit) } else { .Null }) }
+    if include_limit || !percent.is_null() { json.set(mut usage, "context_usage_percent", percent) }
+}
+
+pub fn total_cost(usage: std.json.Value) -> std.json.Value {
+    let known = false
+    let sum = 0.0
+    for key in CTX_COST_KEYS {
+        if json.get(usage, key).as_f64() is .Some(cost) {
+            known = true
+            sum += cost
+        }
+    }
+    if !known || (sum == 0.0 && normalized(usage) == 0 && json.u64(usage, "output_tokens") == 0
+        && json.u64(usage, "reasoning_tokens") == 0) { return .Null }
+    json.f(sum)
+}
+
+priv fn usage_minutes(value: str) -> Option<u64> {
+    let parts = value.trim().split(":")
+    if parts.len() != 2 || parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+    let hour = std.num.parse_u64(parts[0]) ?? return .None
+    let minute = std.num.parse_u64(parts[1]) ?? return .None
+    if hour > 24 || minute > 59 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+priv fn usage_in_peak(windows: Vec<std.json.Value>, minute: u64) -> bool {
+    for window in windows {
+        let parts = (window.as_str() ?? "").split("-")
+        if parts.len() != 2 { continue }
+        let .Some(start) = usage_minutes(parts[0]) else { continue }
+        let .Some(end) = usage_minutes(parts[1]) else { continue }
+        if start <= end {
+            if start <= minute && minute < end { return true }
+        } else if minute >= start || minute < end { return true }
+    }
+    false
+}
+
+// Only callers with zoneinfo support need the external time package.
+@inline
+pub fn usage_cost_at(cost: std.json.Value, at: std.time.Timestamp, local: (str) -> Option<std.time.TimeOfDay>) -> std.json.Value {
+    let peak = json.get(cost, "peak")
+    let windows = json.array(peak, "windows")
+    if windows.is_empty() { return cost.clone() }
+    let zone = json.get(peak, "timezone").as_str() ?? "Asia/Shanghai"
+    let clock = std.time.utc(at).time
+    if zone != "UTC" {
+        let .Some(zoned) = local(zone) else { return cost.clone() }
+        clock = zoned
+    }
+    if !usage_in_peak(windows, clock.hour.to_u64() * 60 + clock.minute.to_u64()) { return cost.clone() }
+    let effective = cost.clone()
+    for key in ["input", "output", "cache_read", "cache_write"] {
+        if json.f64(peak, key) > 0.0 { json.set(mut effective, key, json.get(peak, key)) }
+    }
+    json.remove(mut effective, "peak")
+    effective
+}
+
+// Use the table selected at request start. Output already includes reasoning.
+pub fn bill(mut usage: std.json.Value, cost: std.json.Value) {
+    if !cost.is_object() || (normalized(usage) == 0 && json.u64(usage, "output_tokens") == 0) { return }
+    let base = json.f64(cost, "input")
+    let read = json.f64(cost, "cache_read")
+    let write = json.f64(cost, "cache_write")
+    let hour = json.get(cost, "cache_write_1h").as_f64() ?? (base * 2.0)
+    if read == 0.0 { read = base }
+    if write == 0.0 { write = base }
+    let written = json.u64(usage, "cache_write_tokens")
+    let hourly = std.num.min(written, json.u64(usage, "cache_write_1h_tokens"))
+    let write_cost = (written - hourly).to_f64() * write + hourly.to_f64() * hour
+    let input_cost = net(usage).to_f64() / 1_000_000.0 * base
+    let output_cost = json.u64(usage, "output_tokens").to_f64() / 1_000_000.0 * json.f64(cost, "output")
+    let read_cost = json.u64(usage, "cached_tokens").to_f64() / 1_000_000.0 * read
+    json.set(mut usage, "input_cost", json.f(input_cost))
+    json.set(mut usage, "output_cost", json.f(output_cost))
+    json.set(mut usage, "cache_read_cost", json.f(read_cost))
+    json.set(mut usage, "cache_write_cost", json.f(write_cost / 1_000_000.0))
+    let total = total_cost(usage)
+    json.set(mut usage, "total_cost", total)
+    json.set(mut usage, "currency", json.s(currency(cost)))
+}

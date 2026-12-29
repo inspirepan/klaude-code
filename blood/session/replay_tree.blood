@@ -1,0 +1,133 @@
+namespace sessions
+
+// A forked child owns only the suffix starting at its last identity reminder.
+priv fn session_child_start(events: Vec<std.json.Value>, lines: Vec<u64>) -> u64 {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if json.str(events[lines[i]], "type") != "UserMessage" { continue }
+        if fork_context(json.get(events[lines[i]], "data")) { return i }
+    }
+    0
+}
+
+priv fn session_first_prompt(events: Vec<std.json.Value>, lines: Vec<u64>, start: u64) -> str {
+    for i in start..lines.len() {
+        if json.str(events[lines[i]], "type") != "UserMessage" { continue }
+        let text = kc.session_text(json.get(events[lines[i]], "data"))
+        let trimmed = strings.trim(text)
+        if !trimmed.is_empty() && !trimmed.starts_with("<system-reminder>") { return text }
+    }
+    ""
+}
+
+priv fn session_child_state(entry: std.json.Value, prompt: str) -> std.json.Value {
+    json.obj([
+        ("sub_agent_type", json.get(entry, "sub_agent_type")), ("sub_agent_desc", json.get(entry, "sub_agent_desc")),
+        ("sub_agent_prompt", json.s(prompt)), ("model", json.get(entry, "model")), ("work_dir", json.get(entry, "work_dir")),
+        ("isolation", .Null), ("fork_context", json.b(json.bool(entry, "fork_context"))),
+        ("parent_tool_batch_id", json.get(entry, "parent_tool_batch_id")),
+        ("parent_tool_batch_index", json.get(entry, "parent_tool_batch_index")),
+        ("parent_tool_batch_size", json.get(entry, "parent_tool_batch_size")),
+    ])
+}
+
+priv fn session_task_finished(events: Vec<std.json.Value>, lines: Vec<u64>) -> bool {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i]
+        match entry_kind(events[line]) {
+            "TaskMetadataItem" => {
+                let .Some(data) = events[line].get_view("data") else { continue }
+                if json.get(data, "background_task_id").is_null() { return !json.bool(data, "is_partial") }
+            },
+            "InterruptEntry" => return true,
+            "UserMessage" | "AssistantMessage" | "ToolResultMessage" => return false,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn session_replay_child(mut tape: SessionReplay, home: str, meta: std.json.Value, id: str, spawn: std.json.Value, ancestors: Set<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if !session_id_valid(id) || id == tape.id || ancestors.contains(id) || !tape.children.insert(id.clone()) { return }
+    let work = json.str(spawn, "work_dir")
+    if work.is_empty() { work = json.str(meta, "work_dir") }
+    let dir = dir(home, work, id)
+    let child = read_meta(dir)
+    let parent = json.str(child, "parent_session_id")
+    if !json.str(meta, "parent_session_id").is_empty() && !parent.is_empty() && parent != tape.id { return }
+    let events = events(dir)
+    let scan = scan(events)
+    if scan.active.is_empty() { return }
+    json.set(mut child, "id", json.s(id))
+    if json.str(child, "work_dir").is_empty() { json.set(mut child, "work_dir", json.s(work)) }
+    if json.get(child, "sub_agent_state").is_null() && !spawn.is_null() {
+        let start = session_child_start(events, scan.active)
+        let state = session_child_state(spawn, session_first_prompt(events, scan.active, start))
+        json.set(mut child, "sub_agent_state", state)
+    }
+    let chain = ancestors.clone()
+    chain.insert(tape.id.clone())
+    let finish = session_task_finished(events, scan.active)
+    let frames = session_replay_frames(home, child, events, scan.active, finish, json.s(tape.id), tape.floor, chain)
+    tape.frames.append_move(move frames)
+}
+
+priv fn session_replay_frames(home: str, meta: std.json.Value, events: Vec<std.json.Value>, lines: Vec<u64>, emit_finish: bool, parent: std.json.Value, floor: f64, ancestors: Set<str>) -> Vec<SessionFrame> needs { std.sys.Fs, std.sys.Clock } {
+    if lines.is_empty() { return [] }
+    let child = !json.str(meta, "parent_session_id").is_empty() || !json.get(meta, "sub_agent_state").is_null()
+    let start = if child { session_child_start(events, lines) } else { 0 }
+    let created = session_timestamp(json.get(meta, "created_at"), 0.0)
+    let time = if created > 0.0 { created } else { kc.now() }
+    let tape = SessionReplay {
+        id: json.str(meta, "id"), parent: parent.clone(), time, floor, index: start, line: lines[start],
+    }
+    let spawns = session_spawns(events, lines, start)
+    let previous = ""
+    session_start(mut tape, meta)
+    for i in start..lines.len() {
+        let line = lines[i]
+        let kind = entry_kind(events[line])
+        let .Some(data) = events[line].get_view("data") else { continue }
+        tape.time = replay_time(json.get(data, "created_at"), tape.time)
+        tape.index = i
+        tape.line = line
+        if !tape.waiting.is_empty() && kind != "ToolResultMessage" { session_flush_calls(mut tape) }
+        match kind {
+            "UserMessage" => {
+                session_replay_turn(mut tape, meta, data)
+                session_replay_user(mut tape, data)
+            },
+            "AssistantMessage" => {
+                if session_step_start(previous) { session_emit(mut tape, "StepStartEvent", []) }
+                session_replay_assistant(mut tape, data, spawns)
+            },
+            "ToolResultMessage" => {
+                let last = i + 1 == lines.len() || entry_kind(events[lines[i+1]]) != "ToolResultMessage"
+                session_replay_result(mut tape, data, last)
+                let id = result_child(data)
+                if !id.is_empty() { session_replay_child(mut tape, home, meta, id, .Null, ancestors) }
+            },
+            "SpawnSubAgentEntry" => session_replay_child(mut tape, home, meta, json.str(data, "session_id"), data, ancestors),
+            _ => session_replay_sidecar(mut tape, kind, data),
+        }
+        if kind == "TaskMetadataItem" && !json.get(data, "background_task_id").is_null() { continue }
+        previous = move kind
+    }
+    session_flush_calls(mut tape)
+    if emit_finish && tape.had_step { session_finish(mut tape) }
+    if !tape.children.is_empty() {
+        tape.frames.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    }
+    tape.frames
+}
+
+pub fn replay(home: str, meta: std.json.Value, events: Vec<std.json.Value>, emit_finish: bool = true) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let scan = scan(events)
+    let frames = session_replay_frames(home, meta, events, scan.active, emit_finish, .Null, 0.0, Set<str>.new())
+    let output: Vec<std.json.Value> = []
+    for frame in move frames { output.push(move frame.event) }
+    output
+}

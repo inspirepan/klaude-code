@@ -1,0 +1,70 @@
+namespace sessions
+
+test "recovery acknowledges only the completed head and leaves subsequent deliveries intact" {
+    let done = json.parse(r#"{"id":"done","input":{"text":"ok"}}"#)
+    let later = json.parse(r#"{"id":"next","input":{"text":"next"}}"#)
+    let meta = json.obj([
+        ("runtime", json.parse(r#"{"completed_input_id":"done"}"#)),
+        ("headless_queued_turn", done.clone()),
+        ("follow_up_queue", json.arr([done.clone(), done.clone(), later.clone(), done.clone()])),
+        ("pending_follow_ups", json.arr([later.clone()])),
+    ])
+    recover_inputs(mut meta)
+    assert !json.has(meta, "headless_queued_turn")
+    assert json.array(meta, "follow_up_queue") == [later.clone(), done.clone()]
+    assert json.array(meta, "pending_follow_ups") == [later.clone()]
+    recover_inputs(mut meta)
+    assert json.array(meta, "follow_up_queue") == [later.clone(), done.clone()]
+}
+
+test "an unstarted turn is retained across idle saves and promoted exactly once on explicit resume" {
+    let queued = json.parse(r#"{"id":"a","input":{"text":"first"}}"#)
+    let next = json.parse(r#"{"id":"b","input":{"text":"second"}}"#)
+    let reserved = json.parse(r#"{"active_turn":{"id":"a","started":false}}"#)
+    let meta = json.obj([("runtime", reserved.clone()), ("headless_queued_turn", queued.clone())])
+    recover_inputs(mut meta)
+    sync_inputs(mut meta, json.obj([]), [], [])
+    assert json.get(meta, "runtime") == reserved
+    let steer: Vec<flow.QueuedInput> = [decode_input(next.clone())]
+    resume_queued(queued.clone(), mut steer)
+    resume_queued(queued.clone(), mut steer)
+    assert steer.len() == 2 && steer[0].id == "a" && steer[1].id == "b"
+    sync_inputs(mut meta, reserved, steer, [])
+    assert json.array(meta, "follow_up_queue") == [next.clone()]
+    let begun = json.parse(r#"{"active_turn":{"id":"a","started":true}}"#)
+    sync_inputs(mut meta, begun, [], [])
+    assert json.get(meta, "headless_queued_turn") == queued
+    assert !json.has(meta, "follow_up_queue")
+    sync_inputs(mut meta, json.parse(r#"{"completed_input_id":"a"}"#), [], [])
+    assert !json.has(meta, "headless_queued_turn")
+}
+
+test "an unknown queued turn pauses without overriding an explicit pause or an interrupted run" {
+    let queued = json.parse(r#"{"id":"a","input":{"text":"first"}}"#)
+    let meta = json.obj([("runtime", json.obj([])), ("headless_queued_turn", queued.clone())])
+    recover_inputs(mut meta)
+    assert json.str(json.get(json.get(meta, "runtime"), "control"), "reason") == "execution_state_unknown"
+    for state in [
+        json.parse(r#"{"control":{"paused":true,"reason":"user_interrupt"}}"#),
+        json.parse(r#"{"active_turn":{"id":"a","started":true}}"#),
+    ] {
+        json.set(mut meta, "runtime", state)
+        recover_inputs(mut meta)
+        assert json.get(meta, "runtime") == state
+    }
+}
+
+test "queue receipts keep unknown fields without reclassifying peer messages" {
+    let receipt = json.parse(r#"{"id":"q","input":{"text":"hello","source":"peer_message","peer_message":{"sender_session_id":"p"},"future_flag":1},"unknown":["v2"]}"#)
+    let input = decode_input(receipt.clone())
+    assert !input.input.from_user()
+    assert input.input.source is .Peer { agent: true, .. }
+    assert input_wire(input) == receipt
+    let row = flow.QueuedInput {
+        id: "terminal", receipt: .Issued(5.0),
+        input: .{ text: "later", submission: .Some(.{ follow_up: true, queued_edit: true, continuation: true }) }
+    }
+    let saved = input_wire(row)
+    assert json.get(saved, "input") == json.parse(r#"{"text":"later","type":"submit","delivery":"follow_up","queued_edit":true,"continuation":true,"images":[]}"#)
+    assert decode_input(saved).input.from_user()
+}

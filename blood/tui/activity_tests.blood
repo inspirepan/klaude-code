@@ -1,0 +1,181 @@
+namespace tui
+
+test "session status outlives transcript reloads but never leaks into another chat" {
+    let ui = new("", "/work", "s")
+    let snapshot = json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"s","status":{
+        "category":"needs_you","execution":"waiting_agents",
+        "owned":{"active_agents":3,"active_shells":2},
+        "attention":[{"kind":"needs_input","source_session_id":"child"},{"kind":"needs_input"},{"kind":"paused"}]}}}"#)
+    apply_event(mut ui, .Protocol(snapshot.clone()))
+    let expected = "◈ Needs input · Paused · 3 agents running · 2 background shells running  /tasks"
+    assert tui_task_footer(ui) == expected
+    let old = json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"s","status":{"owned":{"active_shells":99}}}}"#)
+    history(mut ui, [old])
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"other","status":{}}}"#)))
+    assert tui_task_footer(ui) == expected
+    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "Waiting for agents"
+    status(mut ui, json.parse(r#"{"session_id":"new","session_status":{"execution":"queued","attention":[{"kind":"error"}]}}"#))
+    assert tui_task_footer(ui) == "◈ Error  /tasks"
+    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "Queued"
+    assert tui_exit(mut ui) is .Exit { eof: false }
+    status(mut ui, json.parse(r#"{"session_id":"last"}"#))
+    assert tui_task_footer(ui) == ""
+}
+
+test "attention comes first in the child groups and each task stays in the footer budget" {
+    let ui = new("", "/work", "main")
+    ui.style.theme = .Plain
+    status(mut ui, json.parse(r#"{"busy":true, "session_status":{"attention":[{"source_session_id":"b","kind":"needs_input"}],
+      "owned":{"active_agents":3}}, "tasks":[
+        {"status":"running","agent_type":"general","description":"Update files","ref":{"session_id":"a"}},
+        {"status":"running","agent_type":"code_review","description":"Inspect","model_label":"Local","effort":"low","tool_count":3,
+         "ref":{"session_id":"b","task_id":"B"},"activity":{
+            "last_tool":{"name":"Bash","summary":"ls","status":"success"},
+            "active_tools":[{"name":"Read","summary":"notes.md"}]}},
+        {"status":"running","agent_type":"finder","description":"Identify","ref":{"session_id":"c"}},
+        {"status":"completed","agent_type":"hidden","description":"Omitted"}]}"#))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ThinkingDeltaEvent","data":{"content":"What next?"}}"#)))
+    let lines = tui_activity_rows(ui, 3000, 30)
+    assert lines.len() == 9 && lines[0] == "" && lines[1].contains("esc to interrupt") && lines[2].contains("What next?")
+    assert lines[3].contains("CodeReview Inspect · Local low · 3 tools · Needs input")
+    assert lines[4].contains("Bash  ls") && lines[5].contains("Read  notes.md")
+    assert lines[6].contains("General Update files") && lines[7].contains("Finder Identify")
+    assert lines[8] == "◈ Needs input · 3 agents running  /tasks"
+    let narrow = tui_activity_rows(ui, 3000, 5)
+    assert narrow.len() == 5 && narrow[2].contains("CodeReview") && narrow[3].contains("2 more agents")
+    ui.browser.tab = 2
+    assert tui_task_list(ui).items.len() == 1 && tui_task_list(ui).items[0].id == "B"
+}
+
+test "footer location drops workspace branch and organization in display-cell order" {
+    let ui = new("/home", "/work/中文", "main")
+    status(mut ui, json.parse(r#"{"repo_display":"org/repo","branch":"main"}"#))
+    let full = "org/repo [中文] (main)"
+    assert tui_location(ui, tui_width(full)) == full
+    assert tui_location(ui, tui_width(full) - 1) == "org/repo (main)"
+    assert tui_location(ui, 14) == "org/repo"
+    assert tui_location(ui, 7) == "repo"
+    assert tui_location(ui, 3) == "re…"
+    assert tui_location(ui, 1) == ""
+    status(mut ui, json.parse(r#"{"work_dir":"/work/repo"}"#))
+    assert tui_location(ui, 100) == "org/repo (main)"
+    status(mut ui, json.parse(r#"{"repo_display":"","branch":""}"#))
+    assert tui_location(ui, 100) == "repo"
+}
+
+test "welcome preserves both memory scopes and expands skill conflicts in override order" {
+    let ui = new("/home", "/work", "main")
+    ui.style.theme = .Plain
+    ui.style.width = 120
+    status(mut ui, json.parse(r#"{
+        "skills":[{"name":"draft","location":"user"},{"name":"playwright","location":"user"},{"name":"pdf","location":"project"}],
+        "memory":{"user":["/home/.klaude/user.md"],"project":["/work/AGENTS.md"]},
+        "skill_warnings":{"user":["duplicate \"pdf\" skill:\n- [user] /legacy-user/pdf/SKILL.md\n- [user] /home/pdf/SKILL.md (using this)"],
+          "project":["duplicate \"pdf\" skill:\n- [user] /home/pdf/SKILL.md\n- [project] /work/pdf/SKILL.md (using this)",
+                     "skill name \"two\" should match directory name \"three\":\n- [project] /work/three/SKILL.md"]}
+    }"#))
+    let compact = std.text.join(tui_welcome(ui), "\n")
+    assert compact.contains("~/.klaude/user.md") && compact.contains("AGENTS.md") && !compact.contains("/work/")
+    assert compact.contains("├── user skills  2 · ctrl-o to expand")
+    assert compact.contains("╰── project skills  1 · ctrl-o to expand")
+    assert compact.contains("2 skill warnings · ctrl-o to expand") && !compact.contains("draft")
+    ui.style.expanded = true
+    let full = std.text.join(tui_welcome(ui), "\n")
+    assert full.contains("draft | playwright") && !full.contains("ctrl-o to expand")
+    assert full.contains("pdf  [user] /legacy-user/pdf → [user] ~/pdf → [project] pdf")
+    assert full.contains("two ≠ three  [project] three")
+    assert tui_context_columns(["a","b","c","d","e"], 120) == ["a | b | c | d","e"]
+    assert tui_context_columns(["中文","多","ok"], 7) == ["中文","多 | ok"]
+}
+
+test "compact thinking bounds Unicode wrapping and the full trace scrolls with events" {
+    let ui = new("", "/work", "main")
+    ui.style.theme = .Plain
+    ui.style.width = 12
+    let old = std.text.repeat("旧", 1210)
+    ui.tape.live[0].thinking = "$old\n\nA     B\n  中文文字\n  内容\n\n"
+    let compact = tui_activity_rows(ui, 1, 24)
+    assert compact == ["  A B", "  中文文字", "  内容"]
+    assert tui_live_content(mut ui) == []
+    ui.style.expanded = true
+    let expanded = tui_live_content(mut ui)
+    assert expanded.len() > 240 && expanded[0] == "∵ 旧旧旧旧旧"
+    assert tui_activity_rows(ui, 1, 24) == []
+    apply_event(mut ui, .Protocol(json.obj([("type", json.s("ThinkingEndEvent"))])))
+    assert tui_live_content(mut ui) == []
+    assert tui_entry_body(ui.tape.entries[0], ui.style) == expanded
+}
+
+test "session changes drop draft suggestions and retain the selected terminal mode in resume targets" {
+    let ui = new("", "/work", "main")
+    ui.terminal.program = "/bin/klaude"
+    let flag = std.enc.base64_str("--no-alt-screen", .Standard)
+    assert !tui_resume_target(ui).contains(flag)
+    status(mut ui, json.parse(r#"{"alt_screen":false,"suggestion":"old","prompt_suggestion":"older","side_questions":["one","two"],"recapping":true}"#))
+    assert tui_resume_target(ui).contains(flag) && tui_suggestion(ui) == "old"
+    let lines = tui_activity_rows(ui, 0, 30)
+    assert lines.len() == 3 && lines[0].contains("Recapping") && lines[1].contains("one") && lines[2].contains("two")
+    status(mut ui, json.parse(r#"{"session_id":"new"}"#))
+    assert tui_suggestion(ui) == "" && tui_activity_rows(ui, 0, 30).is_empty()
+    assert tui_resume_target(ui).contains(flag)
+}
+
+test "work status, prompt and footer keep independent colors and identical cell positions" {
+    let ui = new("/home", "/work/repo", "main")
+    ui.screen.size = TuiSize { cols: 110, rows: 20 }
+    status(mut ui, json.parse(r#"{"repo_display":"org/repo","model_label":"GPT 6.3 Astra","effort":"low","provider_label":"ChatGPT","busy":true}"#))
+    ui.style.theme = .Plain
+    let plain = tui_prompt(mut ui)
+    assert plain.lines[3] == "  org/repo > GPT 6.3 Astra low via ChatGPT"
+    assert plain.lines[4] == "  alt-enter task end · tab side question"
+    assert !std.text.join(plain.lines, "").contains("\x1b")
+    let status = tui_activity_rows(ui, 2000, 8)[1]
+    assert status.ends_with(" Working…  2s · esc to interrupt")
+    for theme in [TuiTheme.Light, .Dark] {
+        ui.style.theme = theme
+        let frame = tui_prompt(mut ui)
+        assert frame.col == plain.col && frame.row == plain.row && frame.lines.len() == plain.lines.len()
+        for i in 0..frame.lines.len() { assert tui_plain(frame.lines[i]) == plain.lines[i] }
+        assert tui_activity_rows(ui, 2000, 8) == ["", tui_paint(theme, .Grey, status)]
+        assert frame.lines[1] == tui_paint(theme, .BoldCyan, "❯ ")
+        assert frame.lines[3].contains(tui_paint(theme, .Context, "org/repo"))
+        assert frame.lines[3].contains(tui_paint(theme, .Blue, "GPT 6.3 Astra low"))
+        assert frame.lines[3].contains(tui_paint(theme, .Context, " via ChatGPT"))
+        assert frame.lines[4].contains(tui_paint(theme, .Cyan, "alt-enter"))
+        assert frame.lines[4].contains(tui_paint(theme, .Context, "side question"))
+    }
+    tui_set_input(mut ui.editor, "/btw ")
+    let question = tui_prompt(mut ui)
+    assert question.lines[0].starts_with(tui_sgr(.Dark, .Magenta))
+    assert question.lines[1].starts_with(tui_sgr(.Dark, .BoldMagenta))
+    tui_set_input(mut ui.editor, "")
+    set_busy(mut ui, false)
+    assert tui_prompt(mut ui).lines[1] == tui_paint(.Dark, .BoldMagenta, "❯ ")
+}
+
+test "background reports select the unpinned palette without inventing keystrokes" {
+    assert tui_auto_theme(.Light, "") && tui_auto_theme(.Dark, "")
+    assert !tui_auto_theme(.Plain, "") && !tui_auto_theme(.Dark, "dark") && !tui_auto_theme(.Light, "light")
+    let input = TuiInput {}
+    tui_decode(mut input, "\x1b]11;rgb:ffff/ffff/", 1)
+    tui_decode(mut input, "ffff\x1b\\字\x1b]11;rgb:11/11/11\x07", 2)
+    assert input.keys.pop_front() == .Some(.Light)
+    assert input.keys.pop_front() == .Some(.Text("字"))
+    assert input.keys.pop_front() == .Some(.Dark)
+    assert input.keys.is_empty()
+}
+
+test "legacy suggestion patches do not mask current hints or change terminal options" {
+    let ui = new("", "/work", "main")
+    status(mut ui, json.parse(r#"{"alt_screen":false,"theme":"dark","suggestion":"first"}"#))
+    status(mut ui, json.parse(r#"{"prompt_suggestion":"legacy"}"#))
+    assert tui_suggestion(ui) == "first"
+    apply_event(mut ui, .Suggestion("live"))
+    status(mut ui, json.parse(r#"{"alt_screen":true,"theme":"light"}"#))
+    assert tui_suggestion(ui) == "live" && json.bool(ui.status, "alt_screen")
+    assert json.str(ui.status, "theme") == "light"
+    apply_event(mut ui, .Suggestion(""))
+    assert tui_suggestion(ui) == "legacy"
+    session(mut ui, "new", "/work")
+    assert tui_suggestion(ui) == ""
+}

@@ -1,0 +1,127 @@
+namespace ctx
+
+priv fn ctx_test_row(kind: str, data: std.json.Value) -> std.json.Value {
+    json.obj([("type", json.s(kind)), ("data", data.clone())])
+}
+
+priv fn ctx_test_user(text: str) -> std.json.Value { ctx_test_row("UserMessage", sessions.text_message("user", text)) }
+priv fn ctx_test_assistant(text: str) -> std.json.Value { ctx_test_row("AssistantMessage", sessions.text_message("assistant", text)) }
+
+priv fn ctx_test_batch(mut rows: Vec<std.json.Value>, id: str, name: str, args: std.json.Value, output: str, status: str) {
+    let call = json.obj([("type", json.s("tool_call")), ("tool_name", json.s(name)), ("arguments_json", json.s(args.encode())), ("call_id", json.s(id))])
+    rows.push(ctx_test_row("AssistantMessage", json.obj([("role", json.s("assistant")), ("parts", json.arr([move call]))])))
+    rows.push(ctx_test_row("ToolResultMessage", json.obj([("role", json.s("tool")), ("tool_name", json.s(name)), ("call_id", json.s(id)),
+                                                     ("status", json.s(status)), ("output_text", json.s(output)), ("parts", json.arr([]))])))
+}
+
+priv fn ctx_test_write(mut rows: Vec<std.json.Value>, id: str, path: str, size: u64, status: str) {
+    ctx_test_batch(mut rows, id, "Write", json.obj([("file_path", json.s(path)), ("content", json.s(std.text.repeat("字", size)))]), "written", status)
+}
+
+priv fn ctx_test_written(msg: std.json.Value) -> str {
+    json.str(json.parse(json.str(json.array(msg, "parts")[0], "arguments_json")), "content")
+}
+
+test "context dead length turns disappear only from unsigned input" {
+    let rows = json.items(json.parse(r#"[
+        {"type":"AssistantMessage","data":{"parts":[],"stop_reason":"length"}},
+        {"type":"AssistantMessage","data":{"parts":[{"type":"thinking_text","text":"plan"},{"type":"text","text":" "}],"stop_reason":"length"}},
+        {"type":"AssistantMessage","data":{"parts":[{"type":"text","text":"partial"}],"stop_reason":"length"}},
+        {"type":"AssistantMessage","data":{"parts":[],"stop_reason":"stop"}}
+    ]"#))
+    let view = project(rows, -1)
+    assert view.len() == 2
+    assert kc.session_text(view[0]) == "partial"
+    assert sessions.messages(rows).len() == 4
+    rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[{"type":"thinking_signature","signature":"ok","format":"anthropic"}]}"#)))
+    assert project(rows, -1).len() == 5
+    rows.push(rows[0].clone())
+    assert project(rows, -1).len() == 5
+}
+
+test "context folds only overwritten successful writes at the batch threshold and restores its projection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.symlink("a", "/repo/alias")?
+        let rows: Vec<std.json.Value> = []
+        ctx_test_write(mut rows, "a", "alias", 22000, "success")
+        ctx_test_write(mut rows, "b", "./b", 18000, "success")
+        ctx_test_write(mut rows, "small", "small", 1999, "success")
+        ctx_test_write(mut rows, "a2", "/repo/a", 10, "success")
+        ctx_test_write(mut rows, "failed", "b", 1, "error")
+        ctx_test_write(mut rows, "small2", "small", 2, "success")
+        assert hygiene(rows, "/repo", false).entries.is_empty()
+        ctx_test_write(mut rows, "b2", "b", 1, "success")
+        let result = hygiene(rows, "/repo", false)
+        let edit = result.entries
+        assert edit.len() == 1
+        assert sessions.entry_kind(edit[0]) == "ContextEditEntry"
+        let view = result.messages
+        assert ctx_test_written(view[0]).contains("omitted")
+        assert ctx_test_written(view[2]).contains("omitted")
+        assert std.text.char_count(ctx_test_written(view[4])) == 1999
+        assert std.text.char_count(ctx_test_written(sessions.messages(rows)[0])) == 22000
+        rows.append_cloned(edit)
+        assert project(rows, -1) == view
+        assert hygiene(rows, "/repo", false).entries.is_empty()
+        rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"s","first_kept_index":2}"#)))
+        let after = project(rows, -1)
+        assert kc.session_text(after[0]) == "s"
+        assert std.text.char_count(ctx_test_written(after[1])) == 18000
+    }
+}
+
+test "context preserves signed writes and ignores unsigned non-Anthropic signatures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let rows: Vec<std.json.Value> = []
+        ctx_test_write(mut rows, "a", "f", 40000, "success")
+        rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[{"type":"thinking_signature","signature":"s","model_id":"CLAUDE-4","format":"legacy"}]}"#)))
+        ctx_test_write(mut rows, "b", "f", 1, "success")
+        assert hygiene(rows, "/", false).entries.is_empty()
+        rows[2] = ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[{"type":"thinking_signature","signature":"s","format":"gemini"}]}"#))
+        assert hygiene(rows, "/", false).entries.len() == 1
+    }
+}
+
+test "context offload pruning requires an existing file and protects skills Read and two batches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        let output = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n"
+        output.push(std.text.repeat("x", 9000))
+        let rows: Vec<std.json.Value> = []
+        ctx_test_batch(mut rows, "s", "Bash", json.parse(r#"{"command":"cat SKILL.md"}"#), output, "success")
+        ctx_test_batch(mut rows, "r", "Read", json.obj([]), output, "success")
+        ctx_test_batch(mut rows, "m", "Bash", json.obj([]), output.replace("/out", "/gone"), "success")
+        for id in ["a", "b", "c"] { ctx_test_batch(mut rows, id, "Bash", json.obj([]), output, "success") }
+        assert hygiene(rows, "/", true).saved_chars == 0
+        ctx_test_batch(mut rows, "d", "Bash", json.obj([]), output, "success")
+        assert hygiene(rows, "/", false).saved_chars == 0
+        let result = hygiene(rows, "/", true)
+        assert result.saved_chars >= 16000
+        let view = result.messages
+        for i in [1u64, 3, 5, 11, 13] { assert json.str(view[i], "output_text").len() > 9000 }
+        assert json.str(view[7], "output_text") == "[Full tool output saved to: /out]"
+        assert json.str(view[9], "output_text") == json.str(view[7], "output_text")
+        rows.append_cloned(result.entries)
+        assert project(rows, -1) == view
+        for id in ["e", "f"] { ctx_test_batch(mut rows, id, "Bash", json.obj([]), output, "success") }
+        assert hygiene(rows, "/", true).saved_chars == 0
+    }
+}
+
+test "context protects a skill result whose call sits on the signed boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        let header = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n"
+        let rows: Vec<std.json.Value> = []
+        ctx_test_batch(mut rows, "s", "Bash", json.parse(r#"{"command":"cat SKILL.md"}"#),
+                       "$header${std.text.repeat("s", 17000)}", "success")
+        let data = json.get(rows[0], "data")
+        let parts = json.array(data, "parts")
+        parts.push(json.parse(r#"{"type":"thinking_signature","signature":"sig","format":"anthropic"}"#))
+        json.set(mut data, "parts", json.arr(parts))
+        rows[0] = ctx_test_row("AssistantMessage", data)
+        for id in ["recent", "latest"] { ctx_test_batch(mut rows, id, "Bash", json.obj([]), "output", "success") }
+        assert hygiene(rows, "/", true).saved_chars == 0
+    }
+}

@@ -1,0 +1,44 @@
+namespace kc
+
+pub const PROMPT_BOUNDARY: str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+
+// Keep continuation prompts identical on request creation and historical replay.
+pub const LLM_CONTINUE_LIMIT: str = "The previous response reached its output token limit. Continue from where it stopped without repeating the answer. Re-emit any tool calls that were truncated, with complete arguments."
+pub const LLM_CONTINUE_EMPTY: str = "The previous model response was empty, likely due to a transient network or provider issue. Continue the task from the current conversation state. Do not treat this reminder as a reason to stop; only provide a final response if the task is genuinely complete."
+pub const LLM_CONTINUE_ERROR: str = "<system-reminder>Your previous response was interrupted due to a transient error (often network-related). Please continue from where it left off without repeating content you've already provided.</system-reminder>"
+
+pub fn llm_recovery_prompt(text: str) -> bool {
+    text == LLM_CONTINUE_EMPTY || (text.starts_with("<assistant>") && text.ends_with(LLM_CONTINUE_ERROR))
+}
+
+// Cache-aware protocols keep both halves. Other protocols flatten them once.
+pub fn llm_system_parts(system: str) -> Vec<str> {
+    let chunks = std.text.splitn(system, PROMPT_BOUNDARY, 2)
+    if chunks.len() < 2 { return if system == "" { [] } else { [system.clone()] } }
+    let left = chunks[0]
+    let right = chunks[1]
+    let a = std.text.rskip_bytes(left, left.len) { c => c == 10u8 }
+    let b = std.text.skip_bytes(right, 0) { c => c == 10u8 }
+    let parts: Vec<str> = []
+    if a > 0 { parts.push(left[0..a].clone()) }
+    if b < right.len { parts.push(right[b..right.len].clone()) }
+    parts
+}
+
+pub fn llm_system(system: str) -> str { std.text.join(llm_system_parts(system), "\n\n") }
+
+// Built-in tools, MCP and saved request snapshots use different field names.
+pub fn tool_parameters(tool: std.json.Value) -> std.json.Value {
+    for key in ["parameters", "input_schema", "inputSchema"] {
+        let schema = json.get(tool, key)
+        if schema.is_object() { return schema }
+    }
+    json.obj([("type", json.s("object")), ("properties", json.obj([]))])
+}
+
+pub fn ctx_overflow(error: str) -> bool {
+    if error.is_empty() { return false }
+    let pattern = r#"(?i)^4(00|13|29)\s*(status code)?\s*\(no body\)|prompt is too long|exceeds the context window|input token count.*exceeds the maximum|maximum prompt length is \d+|reduce the length of the messages|maximum context length is \d+ tokens|exceeds the limit of \d+|exceeds the available context size|greater than the context length|context (length|window) exceeded|\bcontext_length_exceeded\b|input length.*exceeds.*context|request (body|entity|payload) too large|input is too long|too many tokens|token limit exceeded"#
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return false }
+    regex.is_match(matcher, error)
+}

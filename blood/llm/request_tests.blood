@@ -1,0 +1,252 @@
+namespace llm
+
+priv fn llm_test_model(protocol: str, id: str) -> std.json.Value {
+    json.obj([
+        ("protocol", json.s(protocol)), ("model_id", json.s(id)), ("provider_name", json.s("unit")),
+        ("api_key", json.s("test-only")), ("session_id", json.s("session")), ("aws_region", json.s("us-west-2")),
+    ])
+}
+
+priv fn llm_test_call(name: str, id: str) -> std.json.Value {
+    json.obj([
+        ("type", json.s("tool_call")), ("tool_name", json.s(name)), ("call_id", json.s(id)),
+        ("arguments_json", json.s(r#"{"path":"a"}"#)),
+    ])
+}
+
+priv fn llm_test_result(name: str, id: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    json.obj([
+        ("role", json.s("tool")), ("tool_name", json.s(name)), ("call_id", json.s(id)),
+        ("output_text", json.s("ok")), ("status", json.s("success")), ("parts", json.arr(parts)),
+    ])
+}
+
+priv fn llm_test_request(model: std.json.Value, system: str, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>) -> std.json.Value {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        request(model, system, messages, tools)
+    }
+}
+
+test "LLM routes all seven transports and keeps authentication outside the body" {
+    for case in [
+        ("openai", "https://api.openai.com/v1/chat/completions", "Authorization", "Bearer test-only"),
+        ("openrouter", "https://openrouter.ai/api/v1/chat/completions", "Authorization", "Bearer test-only"),
+        ("responses", "https://api.openai.com/v1/responses", "Authorization", "Bearer test-only"),
+        ("chatgpt_oauth", "https://api.openai.com/v1/responses", "Authorization", "Bearer test-only"),
+        ("anthropic", "https://api.anthropic.com/v1/messages?beta=true", "x-api-key", "test-only"),
+        ("bedrock", "https://bedrock-runtime.us-west-2.amazonaws.com/model/test/invoke-with-response-stream", "Accept", "application/vnd.amazon.eventstream"),
+        ("google", "https://generativelanguage.googleapis.com/v1beta/models/test:streamGenerateContent?alt=sse", "x-goog-api-key", "test-only"),
+    ] {
+        let request = llm_test_request(llm_test_model(case.0, "test"), "system", [llm_test_message("user", [llm_text("ask")])], [])
+        assert json.str(request, "url") == case.1
+        let headers = json.get(request, "headers")
+        assert json.str(headers, case.2) == case.3
+        let session = if case.0 == "chatgpt_oauth" { "session_id" } else { "x-session-id" }
+        assert json.str(headers, session) == "session"
+        let body = json.get(request, "body")
+        assert !body.encode().contains("test-only")
+        if case.0 == "bedrock" {
+            assert !json.has(body, "model") && !json.has(body, "stream")
+            assert json.str(body, "anthropic_version") == "bedrock-2023-05-31"
+        }
+    }
+}
+
+test "LLM provider endpoint overrides cannot redirect pinned credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "https://o.test/v1/")
+        std.sys.Env.Test.set("ANTHROPIC_BASE_URL", "https://a.test/")
+        std.sys.Env.Test.set("ANTHROPIC_BEDROCK_BASE_URL", "https://b.test/")
+        std.sys.Env.Test.set("GOOGLE_GEMINI_BASE_URL", "https://g.test/")
+        for endpoints in [
+            ("openai", "https://o.test/v1/chat/completions", "https://config.test/v2/chat/completions"),
+            ("responses", "https://o.test/v1/responses", "https://config.test/v2/responses"),
+            ("anthropic", "https://a.test/v1/messages?beta=true", "https://config.test/v2/v1/messages?beta=true"),
+            ("google", "https://g.test/v1beta/models/m:streamGenerateContent?alt=sse", "https://config.test/v2/models/m:streamGenerateContent?alt=sse"),
+            ("bedrock", "https://b.test/model/m/invoke-with-response-stream", "https://b.test/model/m/invoke-with-response-stream"),
+            ("openrouter", "https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/chat/completions"),
+            ("chatgpt_oauth", "https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses"),
+        ] {
+            let model = llm_test_model(endpoints.0, "m")
+            let messages: Vec<std.json.Value> = [llm_test_message("user", [llm_text("ask")])]
+            assert json.str(request(model, "", messages, []), "url") == endpoints.1
+            json.set(mut model, "base_url", json.s("https://config.test/v2/"))
+            assert json.str(request(model, "", messages, []), "url") == endpoints.2
+        }
+    }
+}
+
+test "LLM rejects invalid model headers without printing secret values" {
+    let model = llm_test_model("openai", "test")
+    json.set(mut model, "api_key", json.s("internal\r\nattack"))
+    let invalid = llm_test_request(model, "", [], [])
+    assert json.str(invalid, "error_kind") == "invalid_request"
+    assert !invalid.encode().contains("internal")
+    assert !json.bool(invalid, "retryable")
+    assert json.has(llm_test_request(json.obj([]), "", [], []), "error")
+}
+
+test "LLM call overrides inherit null and do not turn on unsupported features" {
+    let model = json.parse(r#"{"max_tokens":1234,"temperature":0.9,"fast_mode":true,"supports_vision":false}"#)
+    let call = json.parse(r#"{"max_tokens":null,"temperature":0,"fast_mode":false,"supports_vision":true}"#)
+    let result = configure(model, call)
+    assert json.u64(result, "max_tokens") == 1234
+    assert json.get(result, "temperature") == json.u(0)
+    assert json.bool(result, "fast_mode")
+    assert !json.bool(result, "supports_vision")
+    assert json.f64(model, "temperature") == 0.9
+}
+
+test "LLM chat defers tool images until parallel calls have all received results" {
+    let model = llm_test_model("openai", "vendor/deepseek-v4")
+    let messages: Vec<std.json.Value> = [
+        llm_test_message("assistant", [json.parse(r#"{"type":"thinking_text","text":"unused"}"#)]),
+        llm_test_message("assistant", [llm_test_call("Read", "a"), llm_test_call("Read", "b")]),
+        llm_test_result("Read", "a", [llm_test_image("https://files.test/s.jpg")]),
+        llm_test_result("Read", "b", []),
+        llm_test_message("user", [llm_text("last")]),
+    ]
+    let body = json.get(llm_test_request(model, "", messages, []), "body")
+    let items = json.array(body, "messages")
+    assert items.len() == 5 && json.has(items[0], "reasoning_content")
+    assert json.str(items[1], "tool_call_id") == "a"
+    assert json.str(items[2], "tool_call_id") == "b"
+    assert json.str(items[3], "role") == "user"
+    assert json.str(json.array(items[3], "content")[1], "type") == "image_url"
+    assert !json.has(body, "temperature") && !json.has(body, "reasoning_effort")
+}
+
+test "LLM Router uses model-specific reasoning, provider routing and cache markers" {
+    let model = llm_test_model("openrouter", "anthropic/claude-opus-4.7")
+    json.set(mut model, "effort", json.s("xhigh"))
+    json.set(mut model, "thinking", json.obj([("type", json.s("adaptive"))]))
+    json.set(mut model, "provider_routing", json.parse(r#"{"only":["a"],"order":null}"#))
+    let request = llm_test_request(model, "one__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__two", [llm_test_result("Read", "a", [])], [])
+    let body = json.get(request, "body")
+    assert !json.has(json.get(request, "headers"), "x-anthropic-beta")
+    assert json.bool(json.get(body, "reasoning"), "enabled")
+    assert !json.has(body, "temperature") && json.str(body, "verbosity") == "xhigh"
+    assert json.get(body, "provider") == json.parse(r#"{"only":["a"]}"#)
+    let items = json.array(body, "messages")
+    assert items.len() == 3
+    for item in items { assert json.has(json.array(item, "content")[0], "cache_control") }
+}
+
+test "LLM Responses preserves phases, custom-call identity and native encrypted reasoning" {
+    let model = llm_test_model("responses", "gpt-6.3-astra")
+    let call = llm_test_call("Patch", "p")
+    json.set(mut call, "custom_input", json.s("raw\npatch"))
+    let history: Vec<std.json.Value> = [
+        llm_test_message("assistant", [
+            json.parse(r#"{"type":"thinking_text","text":"think"}"#),
+            json.parse(r#"{"type":"thinking_signature","signature":"opaque"}"#),
+            json.parse(r#"{"type":"text","text":"first","phase":"commentary"}"#),
+            json.parse(r#"{"type":"text","text":"last","phase":"final_answer"}"#),
+            call,
+        ]),
+        llm_test_result("Patch", "p", []),
+    ]
+    let schema = json.parse(r#"{"name":"Patch","description":"apply","freeform_format":{"type":"grammar","syntax":"lark","definition":"x"}}"#)
+    let body = json.get(llm_test_request(model, "", history, [schema]), "body")
+    let items = json.array(body, "input")
+    assert items.len() == 5
+    assert json.str(items[0], "encrypted_content") == "opaque"
+    assert json.str(items[1], "phase") == "commentary" && json.str(items[2], "phase") == "final_answer"
+    assert json.str(items[3], "type") == "custom_tool_call" && !json.has(items[3], "id")
+    assert json.str(items[4], "type") == "custom_tool_call_output" && json.str(items[4], "output") == "ok"
+    assert json.str(json.array(body, "tools")[0], "type") == "custom"
+    assert json.str(json.get(body, "prompt_cache_options"), "ttl") == "30m"
+    json.set(mut model, "base_url", json.s("https://ark.cn-beijing.volces.com/api/v3"))
+    let proxy = json.get(llm_test_request(model, "", history, []), "body")
+    assert !json.has(proxy, "include") && !json.has(proxy, "prompt_cache_key")
+    assert json.str(json.array(proxy, "input")[3], "type") == "function_call"
+    assert json.str(json.array(proxy, "input")[4], "status") == "completed"
+}
+
+test "LLM ChatGPT affinity truncates by characters and verbosity has subscription defaults" {
+    let model = llm_test_model("chatgpt_oauth", "gpt-6-sol")
+    json.set(mut model, "prompt_cache_key", json.s(std.text.repeat("猫", 65)))
+    json.set(mut model, "temperature", json.f(0.3))
+    json.set(mut model, "fast_mode", json.b(true))
+    json.set(mut model, "thinking", json.obj([("reasoning_effort", json.s("minimal"))]))
+    let request = llm_test_request(model, "", [], [])
+    let body = json.get(request, "body")
+    assert !json.has(body, "temperature") && !json.has(body, "max_output_tokens")
+    assert !json.has(body, "instructions") && !json.has(body, "tools")
+    assert json.str(body, "prompt_cache_key") == std.text.repeat("猫", 64)
+    assert json.str(json.get(request, "headers"), "x-client-request-id") == json.str(body, "prompt_cache_key")
+    assert json.str(body, "service_tier") == "priority"
+    assert json.str(json.get(body, "reasoning"), "effort") == "low"
+    assert json.str(json.get(body, "text"), "verbosity") == "low"
+}
+
+test "LLM Anthropic combines tool replies and preserves only compatible signed thinking" {
+    let model = llm_test_model("anthropic", "claude-opus-5-5")
+    json.set(mut model, "thinking", json.obj([("type", json.s("adaptive"))]))
+    json.set(mut model, "cache_retention", json.s("long"))
+    let history: Vec<std.json.Value> = [
+        llm_test_message("assistant", [
+            json.parse(r#"{"type":"thinking_text","text":"old","model_id":"foreign"}"#),
+            json.parse(r#"{"type":"thinking_signature","signature":"foreign","model_id":"foreign"}"#),
+            json.parse(r#"{"type":"thinking_text","text":"native"}"#),
+            json.parse(r#"{"type":"thinking_signature","signature":"opaque"}"#),
+            llm_test_call("Read", "a"), llm_test_call("Read", "b"),
+        ]),
+        llm_test_result("Read", "a", [llm_test_image(llm_png())]),
+        llm_test_result("Read", "b", []),
+    ]
+    let request = llm_test_request(model, "system", history, [])
+    let body = json.get(request, "body")
+    assert json.str(json.get(body, "thinking"), "display") == "updates"
+    assert json.str(json.get(request, "headers"), "anthropic-beta").contains("context-management")
+    let messages = json.array(body, "messages")
+    assert messages.len() == 2
+    let assistant = json.array(messages[0], "content")
+    assert json.str(assistant[0], "text") == "<thinking>\nold\n</thinking>"
+    assert json.str(assistant[1], "signature") == "opaque"
+    let replies = json.array(messages[1], "content")
+    assert replies.len() == 2
+    assert json.str(json.get(replies[1], "cache_control"), "ttl") == "1h"
+    assert json.str(json.get(json.array(replies[0], "content")[1], "source"), "media_type") == "image/png"
+    json.set(mut model, "base_url", json.s("https://proxy.test/api"))
+    let proxy = json.get(llm_test_request(model, "", [], []), "body")
+    assert json.str(json.get(proxy, "thinking"), "display") == "summarized"
+}
+
+test "LLM Google groups tools and applies Gemini generation and media capabilities" {
+    let model = llm_test_model("google", "gemini-4-neon")
+    json.set(mut model, "thinking", json.obj([("reasoning_effort", json.s("xhigh"))]))
+    json.set(mut model, "temperature", json.f(0.5))
+    let history: Vec<std.json.Value> = [
+        llm_test_result("Read", "a", [llm_test_image(llm_png())]), llm_test_result("Read", "b", []),
+    ]
+    let request = llm_test_request(model, "", history, [])
+    let body = json.get(request, "body")
+    let config = json.get(body, "generationConfig")
+    assert !json.has(config, "temperature") && json.u64(request, "timeout_s") == 1200
+    assert json.str(json.get(config, "thinkingConfig"), "thinking_level") == "XHIGH"
+    let contents = json.array(body, "contents")
+    assert contents.len() == 1
+    let replies = json.array(contents[0], "parts")
+    assert replies.len() == 2
+    assert json.has(json.array(json.get(replies[0], "functionResponse"), "parts")[0], "inline_data")
+    json.set(mut model, "model_id", json.s("gemini-2.5-pro"))
+    let legacy = json.get(llm_test_request(model, "", history, []), "body")
+    assert json.array(legacy, "contents").len() == 2
+}
+
+test "LLM preserves negative thinking budgets and distinguishes zero from automatic" {
+    let claude = llm_test_model("anthropic", "claude-3")
+    let gemini = llm_test_model("google", "gemini-2.5-pro")
+    for budget in [-1i64, 0i64, 256i64] {
+        let thinking = json.obj([("type", json.s("enabled")), ("budget_tokens", json.i(budget))])
+        json.set(mut claude, "thinking", thinking)
+        json.set(mut gemini, "thinking", thinking)
+        let first = json.get(llm_test_request(claude, "", [], []), "body")
+        let second = json.get(llm_test_request(gemini, "", [llm_test_message("user", [llm_text("hi")])], []), "body")
+        assert json.i64(json.get(first, "thinking"), "budget_tokens") == if budget == 0 { 2048i64 } else { budget }
+        let cfg = json.get(json.get(second, "generationConfig"), "thinkingConfig")
+        assert json.i64(cfg, "thinking_budget") == budget
+        assert json.has(cfg, "thinking_budget") == (budget != 0)
+    }
+}

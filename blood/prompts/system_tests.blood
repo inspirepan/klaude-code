@@ -1,0 +1,93 @@
+namespace prompts
+
+test "prompts route editing, vision, delegation and unattended roles" {
+    let gpt = json.obj([("model_id", json.s("openai/GPT-4.1"))])
+    let main = tool_names(gpt, "", false)
+    assert main.contains("Edit") && main.contains("Write") && main.contains("Agent")
+    let child = tool_names(gpt, "general-purpose", false)
+    assert child.contains("apply_patch") && !child.contains("Agent") && !child.contains("Edit")
+    let forked = tool_names(gpt, "general-purpose-fork-context", false)
+    assert forked.contains("apply_patch") && forked.contains("Agent")
+    json.set(mut gpt, "model_id", json.s("gpt-6.3-astra"))
+    json.set(mut gpt, "supports_vision", json.b(false))
+    json.set(mut gpt, "allow_user_interaction", json.b(false))
+    let modern = tool_names(gpt, "main", false)
+    assert modern.contains("apply_patch") && !modern.contains("Write")
+    assert modern.contains("LookAt") && !modern.contains("AskUserQuestion")
+    json.set(mut gpt, "allow_user_interaction", json.b(true))
+    json.set(mut gpt, "unattended", json.b(true))
+    assert !tool_names(gpt, "main", false).contains("AskUserQuestion")
+    assert !tool_names(gpt, "general-purpose-fork-context", false).contains("AskUserQuestion")
+    let reviewer = tool_names(gpt, "code-reviewer", false)
+    assert reviewer.contains("LookAt") && !reviewer.contains("apply_patch")
+    let vanilla = tool_names(gpt, "main", true)
+    assert vanilla.len() == 8 && vanilla.contains("Edit") && !vanilla.contains("LookAt")
+    assert tool_names(gpt, "no-such-agent", false).is_empty()
+    assert profiles().len() == 5
+}
+
+test "prompts gate delegation and review advice on available tools" {
+    assert !tool_strategy(["Read"]).contains(PROMPT_AGENT_FINDER_INST)
+    assert !tool_strategy(["Read", "Agent"]).contains(PROMPT_AGENT_REVIEW_INST)
+    assert tool_strategy(["apply_patch", "Agent"]).contains(PROMPT_AGENT_REVIEW_INST)
+    assert kc.llm_system("static\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\n\ndynamic") == "static\n\ndynamic"
+}
+
+test "prompts expose only available selectors and explain role fallback" {
+    let config = json.parse(r#"{
+        "main_model":"sonnet",
+        "sub_agent_models":{"finder":"flash","code-reviewer":["gone:max","opus"]},
+        "provider_list":[
+          {"provider_name":"test","api_key":"secret","model_list":[
+            {"model_name":"sonnet"},{"model_name":"flash"},{"model_name":"removed","disabled":true}]},
+          {"provider_name":"other","api_key":"secret","model_list":[{"model_name":"flash"}]},
+          {"provider_name":"offline","model_list":[{"model_name":"hidden"}]}
+        ]
+    }"#)
+    let text = guide(config)
+    assert text.starts_with("# Driving klaude from another agent")
+    assert text.contains("model: flash)")
+    assert text.contains("model: sonnet; configured 'gone:max > opus' is unavailable")
+    assert text.contains("- `sonnet@test`") && !text.contains("removed@test")
+    assert !text.contains("hidden@offline") && !text.contains("secret")
+    let selection = prompt_model_guide(config)
+    assert selection.contains("Available models: `flash`, `sonnet`")
+    assert selection.contains("`flash` (other, test)")
+}
+
+test "prompts load Markdown resources and substitute all placeholders" {
+    provide { std.sys.Host } {
+        let model = json.obj([("model_id", json.s("gpt-5.4")), ("baseline_date", json.s("2026-01-02"))])
+        let schemas = prompt_tools(model, "", false)
+        assert schemas.len() == 12
+        for schema in schemas {
+            assert json.get(schema, "input_schema").is_object()
+            let description = json.str(schema, "description")
+            assert description != "" && !description.contains(r#"${types_section}"#)
+            assert !description.contains(r#"${line_cap}"#)
+            if json.str(schema, "name") == "apply_patch" {
+                assert json.str(json.get(schema, "freeform_format"), "definition").contains("*** Begin Patch")
+            }
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("user")?
+        let work = dir.join("project/nested")?
+        std.sys.Fs.make_dir_all("$work/.klaude")?
+        std.sys.Fs.make_dir_all("$home/.klaude")?
+        std.sys.Fs.make_dir_all(dir.join("project/.git")?)?
+        std.sys.Fs.make_dir_all(dir.join("project/.jj")?)?
+        std.sys.write_text("$home/.klaude/APPEND_SYSTEM.md", "user addendum")?
+        std.sys.write_text("$work/.klaude/APPEND_SYSTEM.md", "project addendum")?
+        let system = system_prompt(model, "main", home, work, false)
+        assert system.starts_with(kc.asset("prompts/system/base-system-prompt-gpt.md").trim())
+        assert system.contains("project addendum\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__")
+        assert !system.contains("user addendum")
+        assert system.contains("Today's Date: 2026-01-02")
+        assert system.contains("Current directory is a jj repo")
+        let finder = system_prompt(model, "finder", home, work, false)
+        assert finder.contains("Workspace root: ") && finder.contains(PROMPT_SUB_AGENT_RESULT_PROMPT)
+        assert !finder.contains("project addendum") && !finder.contains(kc.PROMPT_BOUNDARY)
+        assert system_prompt(model, "", home, work, true) == PROMPT_VANILLA_SYSTEM
+    }
+}

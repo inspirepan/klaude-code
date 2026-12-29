@@ -1,0 +1,95 @@
+namespace tasks
+
+priv fn tasks_response_wire(response: Response) -> std.json.Value {
+    json.obj([
+        ("tasks", json.arr(response.tasks.map { task => tasks_encode(task) })), ("output", json.s(response.output)),
+        ("summary", tasks_string(response.summary)), ("next_offset", json.u(response.next_offset)),
+        ("truncated", json.b(response.truncated)), ("interrupted_wait", json.b(response.interrupted_wait)),
+        ("delivery_id", tasks_string(response.delivery_id)), ("output_unavailable", json.b(response.output_unavailable)),
+    ])
+}
+
+pub fn wire(action: Action) -> std.json.Value {
+    match action {
+        .Reply(response) => tasks_response_wire(response),
+        .Error(error) => json.obj([("error", json.s(error))]),
+        .Wait | .Send(_) | .Shell(_) => .Null,
+    }
+}
+
+pub fn agent_result(task: Record) -> std.json.Value {
+    let id = id(task)
+    let child = task.reference.session_id ?? ""
+    let status = status(task.status)
+    let text = "Agent task_id=$id; session_id=$child; status=$status. Use ManageTasks wait/output for the final report."
+    json.obj([
+        ("role", json.s("tool")), ("tool_name", json.s("Agent")), ("call_id", json.s("")), ("parts", json.arr([])),
+        ("status", json.s("success")), ("output_text", json.s(text)),
+        ("ui_extra", json.obj([("type", json.s("session_id")), ("session_id", json.s(child))])),
+    ])
+}
+
+priv fn tasks_tool(args: std.json.Value, action: Action) -> std.json.Value needs { std.sys.Clock } {
+    let compact = json.str(args, "view") == "status" && json.str(args, "action") != "list"
+    tool_result(action, compact)
+}
+
+pub fn tool_result(action: Action, compact: bool = false) -> std.json.Value needs { std.sys.Clock } {
+    let text = match action {
+        .Reply(response) => tasks_render(response, kc.now(), false, compact),
+        .Error(error) => "ManageTasks error: $error",
+        .Wait | .Send(_) | .Shell(_) => return .Null,
+    }
+    let data = json.obj([
+        ("role", json.s("tool")), ("tool_name", json.s("ManageTasks")), ("call_id", json.s("")), ("parts", json.arr([])),
+        ("status", json.s(if action is .Error(_) { "error" } else { "success" })), ("output_text", json.s(text)),
+    ])
+    if action is .Reply(response) {
+        json.set(mut data, "ui_extra", json.obj([("type", json.s("control")), ("data", tasks_response_wire(response))]))
+        if response.delivery_id is .Some(id) { json.set(mut data, "task_delivery_id", json.s(id)) }
+        if response.result_page is .Some(page) {
+            json.set(mut data, "task_result_page", json.obj([
+                ("delivery_id", json.s(page.delivery_id)), ("start", json.u(page.start)), ("end", json.u(page.end)),
+            ]))
+        }
+    }
+    data
+}
+
+pub enum Report { Skip, Shell(Page), Message(std.json.Value) }
+
+priv fn tasks_receipt(task: Record, shell_page: Option<shell.OutputPage>) -> Response {
+    let response = tasks_output(task, 0, 6000, shell_page)
+    if response.truncated || response.output.char_count() > 1500 {
+        response.summary = .Some(tasks_prefix(response.output, 300).trim().clone())
+        response.output = ""
+        response.next_offset = 0
+        response.truncated = true
+        response.delivery_id = .None
+        response.result_page = .None
+    }
+    response
+}
+
+priv fn tasks_message(task: Record, shell_page: Option<shell.OutputPage>) -> std.json.Value needs { std.sys.Clock } {
+    let receipt = tasks_receipt(task, shell_page)
+    let text = tasks_render(receipt, kc.now(), true, true)
+    let part = json.obj([("type", json.s("text")), ("text", json.s(text))])
+    json.obj([
+        ("role", json.s("user")), ("id", json.s(task.delivery_id)), ("source", json.s("task_completion")),
+        ("parts", json.arr([move part])), ("task_response", tasks_response_wire(receipt)), ("created_at", json.s(kc.iso())),
+    ])
+}
+
+pub fn report(task: Record) -> Report needs { std.sys.Clock } {
+    if !tasks_deliverable(task) { return .Skip }
+    if task.shell.is_some() { return .Shell(Page { task_id: id(task), offset: 0, limit: 6000 }) }
+    .Message(tasks_message(task, .None))
+}
+
+pub fn shell_report(mut task: Record, page: shell.Read) -> std.json.Value needs { std.sys.Clock } {
+    if task.reference.kind != .Shell { return .Null }
+    let .Page(output) = page else { tasks_expire_shell(mut task); return .Null }
+    if !tasks_deliverable(task) { return .Null }
+    tasks_message(task, .Some(output.clone()))
+}

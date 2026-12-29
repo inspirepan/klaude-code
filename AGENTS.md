@@ -1,13 +1,19 @@
 # Repository Guidelines
 
-Python CLI coding agent (`src/klaude_code/`).
+Klaude is a terminal coding agent. The native Blood CLI lives in `blood/`.
+The Python application in `src/klaude_code/` provides the behavior reference
+and shared assets. Both use the same web viewer.
 
 Module-level `AGENTS.md` files are loaded automatically when you touch files near them, so
 there is no index to maintain here — put area-specific rules next to the code they govern.
 
 ## Commands
 
-- `make lint` / `make format` / `make test` — lint, format, and test.
+- `make install` — install the native Blood CLI and viewer under `~/.local` or `PREFIX`. Use `make install-python` for the editable Python tool.
+- `make blood` — build the native CLI and viewer. Run `build/klaude` or `build/klaude acp`.
+- `make blood-check test-blood` — check and test the native program.
+- `make compare-blood` — compare both implementations using isolated fixtures.
+- `make lint` / `make format` / `make test` — lint, format, and test Python.
 - `uv run pytest tests/<area>/test_foo.py -x -q --tb=short` — single file.
 - Bundle `klaude-config` and `klaude-session-logs` with the application and sync them to
   `~/.klaude/skills/`, respecting manifest-based protection for local edits and deletions.

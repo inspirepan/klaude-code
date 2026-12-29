@@ -1,0 +1,165 @@
+namespace sessions
+
+@derive(Copy, Eq)
+priv enum SessionBlock { Closed, Thinking, Text }
+
+priv struct SessionBlocks {
+    open: SessionBlock = .Closed,
+    response: std.json.Value,
+    had_text: bool = false,
+    duration: Option<f64> = .None,
+}
+
+priv fn session_end_block(mut tape: SessionReplay, mut blocks: SessionBlocks) {
+    match blocks.open {
+        .Text => session_emit(mut tape, "AssistantTextEndEvent", [("response_id", blocks.response.clone()), ("stop_reason", .Null)]),
+        .Thinking => {
+            let duration: std.json.Value = if blocks.duration is .Some(n) { json.f(n) } else { .Null }
+            session_emit(mut tape, "ThinkingEndEvent", [("response_id", blocks.response.clone()), ("duration_s", move duration)])
+        },
+        .Closed => (),
+    }
+    blocks.open = .Closed
+    blocks.duration = .None
+    blocks.had_text = false
+}
+
+priv fn session_delta(mut tape: SessionReplay, mut blocks: SessionBlocks, part: std.json.Value) {
+    let kind = json.str(part, "type")
+    let text = json.str(part, "text")
+    if kind == "thinking_text" {
+        if blocks.open != .Thinking {
+            session_end_block(mut tape, mut blocks)
+            blocks.open = .Thinking
+            session_emit(mut tape, "ThinkingStartEvent", [("response_id", blocks.response.clone())])
+        }
+        if !text.is_empty() {
+            if blocks.had_text {
+                session_emit(mut tape, "ThinkingDeltaEvent", [("response_id", blocks.response.clone()), ("content", json.s("  \n  \n"))])
+            }
+            session_emit(mut tape, "ThinkingDeltaEvent", [("response_id", blocks.response.clone()), ("content", json.s(text))])
+            blocks.had_text = true
+        }
+        if json.get(part, "duration_s").as_f64() is .Some(n) {
+            blocks.duration = .Some((blocks.duration ?? 0.0) + n)
+        }
+        return
+    }
+    if blocks.open == .Thinking { session_end_block(mut tape, mut blocks) }
+    if kind == "text" {
+        if blocks.open != .Text {
+            blocks.open = .Text
+            session_emit(mut tape, "AssistantTextStartEvent", [("response_id", blocks.response.clone())])
+        }
+        if !text.is_empty() {
+            session_emit(mut tape, "AssistantTextDeltaEvent", [("response_id", blocks.response.clone()), ("content", json.s(text))])
+        }
+    }
+}
+
+priv struct SessionSpawns {
+    by_id: Map<str, std.json.Value> = Map<str, std.json.Value>.new(),
+    by_call: Map<str, str> = Map<str, str>.new(),
+    by_batch: Map<(str, u64), str> = Map<(str, u64), str>.new(),
+}
+
+pub fn result_child(data: std.json.Value) -> str {
+    let .Some(extra) = data.get_view("ui_extra") else { return "" }
+    if json.str(extra, "type") == "session_id" { json.str(extra, "session_id") } else { "" }
+}
+
+priv fn session_spawns(events: Vec<std.json.Value>, lines: Vec<u64>, start: u64) -> SessionSpawns {
+    let spawns = SessionSpawns {}
+    for i in start..lines.len() {
+        let line = lines[i]
+        let .Some(data) = events[line].get_view("data") else { continue }
+        match entry_kind(events[line]) {
+            "SpawnSubAgentEntry" => {
+                let id = json.str(data, "session_id")
+                let batch_id = json.str(data, "parent_tool_batch_id")
+                if !batch_id.is_empty() && !json.get(data, "parent_tool_batch_index").is_null() {
+                    spawns.by_batch.insert((move batch_id, json.u64(data, "parent_tool_batch_index")), id.clone())
+                }
+                spawns.by_id.insert(move id, data.to_owned())
+            },
+            "ToolResultMessage" => {
+                let child = result_child(data)
+                if !child.is_empty() { spawns.by_call.insert(json.str(data, "call_id"), move child) }
+            },
+            _ => (),
+        }
+    }
+    spawns
+}
+
+priv fn session_match_spawn(spawns: SessionSpawns, call_id: str, batch: str, index: u64) -> std.json.Value {
+    let direct = spawns.by_call.get(call_id) ?? ""
+    if (try spawns.by_id.get(direct)) is .Ok(spawn) { return spawn }
+    let child = spawns.by_batch.get((batch.clone(), index)) ?? ""
+    spawns.by_id.get(child) ?? .Null
+}
+
+priv fn session_queue_call(mut tape: SessionReplay, part: std.json.Value, response: std.json.Value, spawn: std.json.Value) {
+    let record = session_record(tape, "ToolCallEvent", [
+        ("response_id", response.clone()), ("tool_call_id", json.get(part, "call_id")),
+        ("tool_name", json.get(part, "tool_name")), ("arguments", json.get(part, "arguments_json")),
+        ("tool_batch_id", json.get(spawn, "parent_tool_batch_id")), ("tool_batch_index", json.get(spawn, "parent_tool_batch_index")),
+        ("tool_batch_size", json.get(spawn, "parent_tool_batch_size")), ("shell_task", .Null),
+    ])
+    tape.waiting.push(move record)
+}
+
+priv fn session_flush_calls(mut tape: SessionReplay) {
+    let pending = move tape.waiting
+    tape.waiting = []
+    for record in move pending { session_push_record(mut tape, move record) }
+}
+
+priv fn session_replay_assistant(mut tape: SessionReplay, data: std.json.Value, spawns: SessionSpawns) {
+    tape.had_step = true
+    tape.turn = if tape.turn == .Cancelled || tape.turn == .Interrupted { .Interrupted } else { .Pending }
+    tape.last_answer = kc.session_text(data)
+    let blocks = SessionBlocks { response: json.get(data, "response_id") }
+    let batch = json.str(data, "response_id")
+    let index: u64 = 0
+    if data.get_view("parts") is .Some(parts) {
+        for i in 0..parts.len() {
+            let .Some(part) = parts.at_view(i) else { continue }
+            session_delta(mut tape, mut blocks, part)
+            if json.str(part, "type") != "tool_call" { continue }
+            let spawn: std.json.Value = .Null
+            if json.str(part, "tool_name") == "Agent" {
+                let call_id = json.str(part, "call_id")
+                if batch.is_empty() { batch = "tool-step:$call_id" }
+                spawn = session_match_spawn(spawns, call_id, batch, index)
+                index += 1
+            }
+            session_queue_call(mut tape, part, blocks.response, spawn)
+        }
+    }
+    session_end_block(mut tape, mut blocks)
+    let reason = json.str(data, "stop_reason")
+    if reason == "aborted" { session_interrupt(mut tape, true) }
+    let usage = json.get(data, "usage")
+    if reason != "error" && usage.is_object() {
+        session_emit(mut tape, "UsageEvent", [("response_id", blocks.response.clone()), ("usage", session_usage_view(usage))])
+    }
+}
+
+priv fn session_replay_result(mut tape: SessionReplay, data: std.json.Value, last: bool) {
+    let call_id = json.str(data, "call_id")
+    let response: std.json.Value = .Null
+    for i in 0..tape.waiting.len() {
+        if json.str(json.get(tape.waiting[i], "data"), "tool_call_id") != call_id { continue }
+        let record = tape.waiting.remove(i) ?? .Null
+        response = json.get(json.get(record, "data"), "response_id")
+        session_push_record(mut tape, move record)
+        break
+    }
+    let status = if json.str(data, "status") == "success" { "success" } else { "error" }
+    session_emit(mut tape, "ToolResultEvent", [
+        ("tool_call_id", json.s(call_id)), ("tool_name", json.s(json.str(data, "tool_name"))), ("response_id", move response),
+        ("result", json.get(data, "output_text")), ("ui_extra", json.get(data, "ui_extra")),
+        ("status", json.s(status)), ("task_metadata", json.get(data, "task_metadata")), ("is_last_in_step", json.b(last)),
+    ])
+}

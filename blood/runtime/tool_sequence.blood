@@ -1,0 +1,63 @@
+namespace runtime
+
+@derive(Eq)
+priv struct ReadIdentity {
+    name: str
+    arguments: str
+    stamp: Option<(i64, i64, u64)> = .None
+}
+
+priv struct ReadSample {
+    key: ReadIdentity
+    digest: [u8; 32]
+    repeated: bool
+}
+
+@derive(Eq)
+priv enum ReadProbe { Other, Reading(ReadIdentity), Blocked }
+
+/// Owned by one user task and shared by its successive model steps.
+pub struct ReadRepeatState {
+    priv last: Option<ReadSample> = .None
+}
+
+priv fn read_probe(call: flow.ToolCall, args: std.json.Value) -> ReadProbe {
+    let name = call.name.clone()
+    if name != "Read" && name != "LookAt" { return .Other }
+    let raw = call.raw.trim()
+    if raw == "" || (args.is_null() && raw != "null") { return .Other }
+    .Reading(ReadIdentity { name, arguments: json.canonical(args).encode() })
+}
+
+priv fn read_repeat_stamp(args: std.json.Value, cwd: str) -> Option<(i64, i64, u64)> needs { std.sys.Fs, std.sys.Env } {
+    let raw = json.get(args, "file_path").as_str() ?? return .None
+    let path = files.read_path(raw, cwd) ?? return .None
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some((stat.modified.ns, stat.changed.ns, stat.len))
+}
+
+/// Only identical neighbors must wait for the previous result before sampling the file.
+pub fn ReadRepeatState.begin(state: ReadRepeatState, mut probe: ReadProbe, args: std.json.Value, cwd: str, check: bool = true)
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let .Reading(key) = move std.mem.replace(mut probe, .Other) else { return .None }
+    key.stamp = read_repeat_stamp(args, cwd)
+    if check && state.last is .Some(last) && last.repeated && last.key == key {
+        probe = .Blocked
+        let change = if key.name == "Read" { "change offset or limit, or inspect another file" }
+            else { "change the question or region, or inspect another image" }
+        return .Some(tool_error("Stop repeating this identical ${key.name} call. Use the result already in context, or $change."))
+    }
+    probe = .Reading(move key)
+    .None
+}
+
+/// Commit in call order, using the raw output before offloading changes it.
+pub fn ReadRepeatState.observe(mut state: ReadRepeatState, move probe: ReadProbe, result: std.json.Value) {
+    if probe is .Blocked { return }
+    let .Reading(key) = move probe else { state.last = .None; return }
+    let status = json.str(result, "status")
+    if status == "aborted" { state.last = .None; return }
+    let digest = std.crypto.sha256("$status\0${json.str(result, "output_text")}")
+    let repeated = state.last is .Some(last) && last.key == key && last.digest == digest
+    state.last = .Some(ReadSample { key, digest, repeated })
+}

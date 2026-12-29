@@ -1,0 +1,129 @@
+namespace tasks
+
+pub struct Page { pub task_id: str, pub offset: u64, pub limit: u64 }
+
+pub struct Send {
+    pub task_id: str
+    pub session_id: str
+    pub message: str
+    pub follow_up: bool
+    pub description: str
+    pub agent_type: str
+}
+
+pub struct ResultPage { pub delivery_id: str, pub start: u64, pub end: u64 }
+
+pub struct Response {
+    pub tasks: Vec<Record>
+    pub output: str = ""
+    pub summary: Option<str> = .None
+    pub next_offset: u64 = 0
+    pub truncated: bool = false
+    pub interrupted_wait: bool = false
+    pub delivery_id: Option<str> = .None
+    pub result_page: Option<ResultPage> = .None
+    pub output_unavailable: bool = false
+}
+
+pub enum Action { Wait, Error(str), Reply(Response), Send(Send), Shell(Page) }
+
+priv fn tasks_single(task: Record) -> Response {
+    Response { tasks: [tasks_preview(task)], output_unavailable: task.output_unavailable }
+}
+
+pub fn sent(task: Record, note: str = "", follow_up: bool = false) -> Action {
+    let response = tasks_single(task)
+    let id = id(task)
+    let session = task.reference.session_id ?? ""
+    response.output = if !note.is_empty() { note.clone() }
+        else if follow_up { "Started follow-up agent task $id (reusing session $session). Use ManageTasks(action='wait', task_id='$id') to wait for its result." }
+        else { "Steered running agent task $id." }
+    .Reply(move response)
+}
+
+// Offsets are bytes. Extend the right boundary over a split UTF-8 scalar.
+priv fn tasks_page(mut response: Response, task: Record, data: [u8], offset: u64, limit: u64) {
+    let end = std.num.min(data.len(), offset.saturating_add(limit))
+    while end < data.len() && (data[end] & 0xc0u8) == 0x80u8 { end += 1 }
+    let start = std.num.min(offset, end)
+    response.output = std.text.from_utf8_lossy(data[start..end])
+    response.next_offset = end
+    response.truncated = end < data.len()
+    if !task.active() && !task.result_read && offset < end && (offset > 0 || response.truncated) {
+        response.result_page = .Some(ResultPage { delivery_id: task.delivery_id.clone(), start: offset, end })
+    }
+}
+
+priv fn tasks_output(task: Record, offset: u64, limit: u64, shell_page: Option<shell.OutputPage>) -> Response {
+    let response = tasks_single(task)
+    if task.output_unavailable {
+        response.output = "Output expired or unavailable."
+        return response
+    }
+    if shell_page is .Some(page) {
+        response.output = page.output.clone()
+        response.next_offset = page.next_offset
+        response.truncated = page.truncated
+    } else if task.result is .Some(result) {
+        tasks_page(mut response, task, result.text, offset, limit)
+    }
+    if !task.active() && offset == 0 && !response.truncated {
+        response.delivery_id = .Some(task.delivery_id.clone())
+    }
+    response
+}
+
+priv fn tasks_send(task: Record, message: str) -> Action {
+    let id = id(task)
+    if task.reference.kind != .Agent { return .Error("action=send is only supported for Agent tasks") }
+    if tasks_blank(message) { return .Error("message is required for action=send") }
+    if task.status == .Stopping { return .Error("Agent task $id is stopping and cannot accept messages.") }
+    let session = task.reference.session_id ?? ""
+    if session.is_empty() { return .Error("Agent task cannot accept messages right now") }
+    .Send(Send {
+        task_id: id, session_id: session.clone(), message: message.clone(), follow_up: !task.active(),
+        description: task.description.clone(), agent_type: task.agent_type.clone() ?? "",
+    })
+}
+
+// The caller retains each waiting request and owns its start time.
+pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: u64 = 0,
+                    interrupted: bool = false, shell_page: Option<shell.Read> = .None) -> Action {
+    if command.action == .List {
+        let records: Vec<Record> = []
+        for task in tasks {
+            if task.reference.owner_session_id != owner { continue }
+            if command.status is .Some(status) && task.status != status { continue }
+            records.push(tasks_preview(task))
+            if command.limit is .Some(limit) && records.len() >= limit { break }
+        }
+        return .Reply(Response { tasks: records })
+    }
+    if tasks_blank(command.task_id) { return .Error("task_id is required except for list") }
+    for i in 0..tasks.len() {
+        if tasks[i].reference.task_id != command.task_id || tasks[i].reference.owner_session_id != owner { continue }
+        if command.action == .Send { return tasks_send(tasks[i], command.message) }
+        let active = tasks[i].active()
+        if command.action == .Stop && active {
+            tasks[i].stop()
+            return .Wait
+        }
+        let waiting = active && command.action == .Wait
+        if waiting && !interrupted && elapsed_ms < command.wait_ms { return .Wait }
+        let response = if (command.action is .Wait | .Output) && command.view == .Result {
+            let limit = command.limit ?? 16384
+            let page: Option<shell.OutputPage> = .None
+            if tasks[i].shell.is_some() && !tasks[i].output_unavailable {
+                match shell_page {
+                    .None => return .Shell(Page { task_id: command.task_id.clone(), offset: command.offset, limit }),
+                    .Some(.Error(_)) => tasks_expire_shell(mut tasks[i]),
+                    .Some(.Page(result)) => { page = .Some(result.clone()) }
+                }
+            }
+            tasks_output(tasks[i], command.offset, limit, page)
+        } else { tasks_single(tasks[i]) }
+        response.interrupted_wait = waiting && interrupted
+        return .Reply(move response)
+    }
+    .Error("Task not found in this owner session")
+}

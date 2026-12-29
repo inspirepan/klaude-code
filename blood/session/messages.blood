@@ -1,0 +1,140 @@
+namespace sessions
+
+pub fn text_message(role: str, text: str) -> std.json.Value {
+    let part = json.obj([("type", json.s("text")), ("text", json.s(text))])
+    let data = json.obj([("role", json.s(role)), ("parts", json.arr([move part]))])
+    if role == "developer" { json.set(mut data, "attachment_position", json.s("append")) }
+    data
+}
+
+priv fn session_project_message(kind: str, data: std.json.Value) -> std.json.Value {
+    if kind == "RewindEntry" {
+        let rationale = json.str(data, "rationale")
+        let note = json.str(data, "note")
+        return text_message("developer", "<system-reminder>After this, some operations were performed and context was refined via Rewind. Rationale: $rationale. Summary: $note. Please continue.</system-reminder>")
+    }
+    if kind == "ForkSummaryEntry" {
+        let summary = json.str(data, "summary")
+        return text_message("user", "The messages above are kept verbatim from before a rewind. The notes below summarize everything that happened after them in the original session. Continue the work from where the notes leave off; do not redo completed work.\n\n$summary")
+    }
+    let role = session_role(kind)
+    if role.is_empty() { return .Null }
+    let result = data.clone()
+    if !json.has(result, "role") { json.set(mut result, "role", json.s(role)) }
+    if role == "developer" && !json.has(result, "attachment_position") { json.set(mut result, "attachment_position", json.s("append")) }
+    if role == "tool" {
+        if !json.has(result, "parts") { json.set(mut result, "parts", json.arr([])) }
+        if !json.has(result, "call_id") { json.set(mut result, "call_id", json.s("")) }
+        if !json.has(result, "tool_name") { json.set(mut result, "tool_name", json.s("")) }
+    }
+    result
+}
+
+priv fn session_patch_calls(mut messages: Vec<std.json.Value>, data: std.json.Value, answered: Set<str>) {
+    let .Some(parts) = data.get_view("parts") else { return }
+    let .List { items } = parts else { return }
+    for i in 0..items.len() {
+        let part = items.get(i)
+        if json.str(part, "type") != "tool_call" { continue }
+        let call_id = json.str(part, "call_id")
+        if answered.contains(call_id) { continue }
+        messages.push(json.obj([
+            ("role", json.s("tool")), ("status", json.s("error")), ("call_id", json.s(call_id)),
+            ("tool_name", json.s(json.str(part, "tool_name"))), ("parts", json.arr([])),
+            ("output_text", json.s("Tool call was interrupted before completing (session was interrupted or restarted).")),
+        ]))
+    }
+}
+
+priv fn session_prefix_lines(events: Vec<std.json.Value>, until_index: i64) -> Vec<u64> {
+    let scan = scan(events)
+    if until_index >= 0 && until_index.to_u64() < scan.active.len() {
+        scan.active.truncate(until_index.to_u64())
+    }
+    scan.active
+}
+
+// Only model input replaces the compacted prefix and repairs interrupted calls.
+pub fn messages_until(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.json.Value> {
+    let lines = session_prefix_lines(events, until_index)
+    let messages: Vec<std.json.Value> = []
+    let start: u64 = 0
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if json.str(events[lines[i]], "type") != "CompactionEntry" { continue }
+        let data = json.get(events[lines[i]], "data")
+        messages.push(text_message("user", json.str(data, "summary")))
+        start = session_cut(lines, data)
+        if json.get(data, "first_kept_line").is_null() && json.u64(data, "first_kept_index") > lines.len() {
+            start = i + 1
+        }
+        while start < lines.len() {
+            let kind = entry_kind(events[lines[start]])
+            if kind != "CompactionEntry" && kind != "ToolResultMessage" { break }
+            start += 1
+        }
+        break
+    }
+    let answered = Set<str>.new()
+    for pos in start..lines.len() {
+        let line = lines[pos]
+        if entry_kind(events[line]) != "ToolResultMessage" { continue }
+        if events[line].get_view("data") is .Some(data) { answered.insert(json.str(data, "call_id")) }
+    }
+    for pos in start..lines.len() {
+        let line = lines[pos]
+        let kind = entry_kind(events[line])
+        let .Some(data) = events[line].get_view("data") else { continue }
+        let msg = session_project_message(kind, data)
+        if msg.is_null() { continue }
+        messages.push(move msg)
+        if kind == "AssistantMessage" { session_patch_calls(mut messages, data, answered) }
+    }
+    messages
+}
+
+pub fn messages(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    messages_until(events, -1)
+}
+
+pub fn copy_prefix(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.json.Value> {
+    let lines = session_prefix_lines(events, until_index)
+    let rows: Vec<std.json.Value> = []
+    for line in lines {
+        let row = events[line].clone()
+        if json.str(row, "type") == "CompactionEntry" {
+            let data = json.get(row, "data")
+            if !json.get(data, "first_kept_line").is_null() {
+                let kept = session_cut(lines, data)
+                json.set(mut data, "first_kept_line", json.u(kept))
+                json.set(mut data, "first_kept_index", json.u(kept))
+                json.set(mut row, "data", data)
+            }
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub fn last_usage(events: Vec<std.json.Value>) -> std.json.Value {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        match entry_kind(events[i]) {
+            "CompactionEntry" | "RetractEntry" | "RewindEntry" => return .Null,
+            "AssistantMessage" => {
+                let .Some(data) = events[i].get_view("data") else { continue }
+                let reason = json.str(data, "stop_reason")
+                if reason == "aborted" || reason == "error" { return .Null }
+                let usage = json.get(data, "usage")
+                if json.u64(usage, "input_tokens") > 0 || json.u64(usage, "cached_tokens") > 0 || json.u64(usage, "cache_write_tokens") > 0 {
+                    return usage
+                }
+                return .Null
+            },
+            _ => (),
+        }
+    }
+    .Null
+}

@@ -1,0 +1,45 @@
+namespace ctx
+
+priv const CTX_TOKEN_KEYS: [str; 6] = [
+    "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens",
+]
+
+pub fn display_usage(usage: std.json.Value) -> std.json.Value {
+    let out = usage.clone()
+    for k in CTX_TOKEN_KEYS {
+        if !json.has(out, k) { json.set(mut out, k, json.u(0)) }
+    }
+    let output = json.u64(usage, "output_tokens")
+    json.set(mut out, "currency", json.s(tokens.currency(usage)))
+    json.set(mut out, "normalized_input_tokens", json.u(tokens.normalized(usage)))
+    json.set(mut out, "net_input_tokens", json.u(tokens.net(usage)))
+    json.set(mut out, "net_output_tokens", json.u(output.saturating_sub(json.u64(usage, "reasoning_tokens"))))
+    json.set(mut out, "total_tokens", json.u(json.u64(usage, "input_tokens").saturating_add(output)))
+    tokens.context(mut out, true)
+    json.set(mut out, "total_cost", tokens.total_cost(usage))
+    out
+}
+
+// Offline probes accept the request start in Unix seconds. Live usage is already priced.
+priv fn ctx_price(usage: std.json.Value, cost: std.json.Value, started_at: f64) -> std.json.Value needs { std.sys.Fs } {
+    let out = display_usage(usage)
+    let at = std.time.Timestamp { ns: (started_at * 1_000_000_000.0).to_i64() }
+    let rates = tokens.usage_cost_at(cost, at) { name =>
+        (try time.load_system(name)).ok().map { move zone => zone.date_time_at(at).time }
+    }
+    tokens.bill(mut out, rates)
+    out
+}
+
+pub fn format_tokens(n: u64) -> str {
+    if n >= 1_000_000 { return "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1_000_000.0, 2)}M" }
+    if n >= 1000 { return "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1000.0, 1)}K" }
+    "$n"
+}
+
+pub fn format_cost(cost: std.json.Value, currency: str) -> str {
+    let .Some(amount) = cost.as_f64() else { return "-" }
+    let symbol = if currency == "CNY" { "¥" } else { "$$" }
+    let decimals: u64 = if amount < 0.01 { 4 } else { 2 }
+    "$symbol${std.text.fmt_f64_fixed_ties_even(amount, decimals)}"
+}

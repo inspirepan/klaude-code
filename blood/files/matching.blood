@@ -1,0 +1,136 @@
+namespace files
+
+priv fn file_punctuation(text: str) -> str {
+    let bytes = diff.normalize_copy(text)
+    bytes.into_str_lossy()
+}
+
+priv fn file_trim_end(text: str, horizontal: bool) -> str {
+    let end = text.len
+    while end > 0 {
+        let prev = text.floor_char_boundary(end - 1)
+        let c = text.decode_char(prev).c
+        if horizontal {
+            if c != 32 && c != 9 { break }
+        } else if !std.text.is_whitespace(c) && (c < 28 || c > 31) { break }
+        end = prev
+    }
+    text[0..end].clone()
+}
+
+priv fn file_edit_key(line: str, unicode: bool) -> str {
+    let trimmed = file_trim_end(line, true)
+    if unicode { file_punctuation(trimmed) } else { trimmed }
+}
+
+// Unlike Edit's substring pass, a whitespace-tolerant match covers whole lines.
+priv fn file_whitespace_matches(before: str, search: str, unicode: bool) -> Vec<diff.MatchSpan> {
+    let lines = before.lines_views()
+    let wanted: Vec<str> = []
+    for s in search.lines_views() { wanted.push(file_edit_key(s, unicode)) }
+    let count = wanted.len()
+    let out: Vec<diff.MatchSpan> = []
+    if count == 0 || count > lines.len() { return out }
+    let i: u64 = 0
+    let offset: u64 = 0
+    while i + count <= lines.len() {
+        let matched = true
+        let end = offset
+        for k in 0..count {
+            let part = lines[i + k]
+            if file_edit_key(part, unicode) != wanted[k] {
+                matched = false
+                break
+            }
+            end += part.len + 1
+        }
+        if matched {
+            let stop = if search.ends_with("\n") { std.num.min(end, before.len) } else { end - 1 }
+            if stop > offset {
+                out.push(diff.MatchSpan { start: offset, end: stop })
+                offset = end
+                i += count
+                continue
+            }
+        }
+        offset += lines[i].len + 1
+        i += 1
+    }
+    out
+}
+
+priv fn file_matches(before: str, old: str) -> Vec<diff.MatchSpan> {
+    if old == "" { return [] }
+    let exact = diff.find_all(before, old)
+    if !exact.is_empty() { return exact }
+    let trailing = file_whitespace_matches(before, old, false)
+    if !trailing.is_empty() { return trailing }
+    if !diff.has_mappable(before) && !diff.has_mappable(old) { return [] }
+    let normalized = diff.find_normalized(before, file_punctuation(old))
+    if !normalized.is_empty() { return normalized }
+    file_whitespace_matches(before, old, true)
+}
+
+priv fn file_hint_tokens(text: str) -> Set<str> {
+    let result = Set.new<str>()
+    let i: u64 = 0
+    while i < text.len {
+        let start = i
+        while i < text.len && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == 95) { i += 1 }
+        if start < i { let _ = result.insert_str_view(text[start..i]) }
+        i += 1
+    }
+    result
+}
+
+priv fn file_overlap(a: Set<str>, b: Set<str>) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let count: u64 = 0
+    for item in a.items_view() { if b.contains(item) { count += 1 } }
+    count.to_f64() / std.num.max(a.len(), b.len()).to_f64()
+}
+
+priv fn file_miss_hint(lines: Vec<view str>, query: str, for_patch: bool) -> str {
+    let raw: Vec<str> = []
+    for line in query.lines_views() {
+        let trimmed = strings.trim(line)
+        if trimmed != "" { raw.push(trimmed) }
+        if for_patch && raw.len() == 12 { break }
+    }
+    if raw.is_empty() || lines.is_empty() { return "" }
+    let questions: Vec<str> = []
+    let tokens: Vec<Set<str>> = []
+    for i in 0..raw.len() {
+        if i >= 12 && i + 12 < raw.len() { continue }
+        questions.push(raw[i].clone())
+        if !for_patch { tokens.push(file_hint_tokens(raw[i])) }
+    }
+    let best: f64 = 0.0
+    let center: u64 = 0
+    for i in 0..std.num.min(4000u64, lines.len()) {
+        let line = strings.trim(lines[i])
+        if line == "" { continue }
+        let words = if for_patch { Set.new<str>() } else { file_hint_tokens(line) }
+        for k in 0..questions.len() {
+            let q = questions[k]
+            let score = if line == q { 3.0 } else if line.contains(q) || q.contains(line) { 2.0 }
+                        else if for_patch { 0.0 } else { file_overlap(tokens[k], words) }
+            if score >= 0.4 && score > best {
+                best = score
+                center = i
+            }
+        }
+        if best == 3.0 { break }
+    }
+    if best == 0.0 { return "" }
+    let count: u64 = if for_patch { 8 } else { 12 }
+    let start = std.num.max(center, count / 2) - count / 2
+    let end = std.num.min(lines.len(), start + count)
+    start = std.num.max(end, count) - count
+    let out = "\nClosest lines in file:"
+    for i in start..end {
+        out.push("\n")
+        out.push(file_numbered(i + 1, lines[i]))
+    }
+    out
+}

@@ -1,0 +1,164 @@
+namespace llm
+
+priv fn llm_claude_signature(mut s: Stream, index: u64, signature: str) {
+    if signature == "" { return }
+    let n = s.parts.len()
+    let at = n
+    for offset in 0..n {
+        let i = n - offset - 1
+        if s.parts[i].kind != .Thought { continue }
+        if at == n { at = i }
+        if s.parts[i].index == index {
+            at = i
+            break
+        }
+    }
+    if at == n { return }
+    if at + 1 < n && s.parts[at + 1].kind == .Signature {
+        if s.parts[at + 1].text != signature { s.parts[at + 1].text.push(signature) }
+    } else {
+        let tags = json.obj([("format", json.s("anthropic"))])
+        let piece = LlmPiece { kind: .Signature, text: signature.clone(), index, tags }
+        s.parts.insert(at + 1, move piece) ?? ()
+    }
+}
+
+priv fn llm_claude_block(mut s: Stream, block: std.json.Value, index: u64, full: bool) needs { std.sys.Clock } {
+    match json.str(block, "type") {
+        "thinking" => {
+            s.parts.push(LlmPiece { kind: .Thought, index })
+            if full {
+                llm_emit(mut s, .Thought, json.str(block, "thinking"), index, "", .Null, false)
+                llm_claude_signature(mut s, index, json.str(block, "signature"))
+            }
+        },
+        "tool_use" => {
+            let slot = llm_call_for_index(s, index)
+            llm_call(mut s, slot, index, json.str(block, "id"), json.str(block, "name"))
+            if full {
+                s.calls[slot].arguments = json.get(block, "input").encode()
+                llm_commit_call(mut s, slot)
+            }
+        },
+        "text" if full => llm_emit_text(mut s, json.str(block, "text")),
+        _ => ()
+    }
+}
+
+priv fn llm_claude_delta(mut s: Stream, delta: std.json.Value, index: u64) needs { std.sys.Clock } {
+    match json.str(delta, "type") {
+        "thinking_delta" => llm_emit(mut s, .Thought, json.str(delta, "thinking"), index, "", .Null, false),
+        "signature_delta" => llm_claude_signature(mut s, index, json.str(delta, "signature")),
+        "text_delta" => llm_emit_text(mut s, json.str(delta, "text")),
+        "input_json_delta" => {
+            let slot = llm_call_for_index(s, index)
+            llm_call_delta(mut s, slot, json.str(delta, "partial_json"))
+        },
+        _ => ()
+    }
+}
+
+priv fn llm_claude_end(mut s: Stream, reason: str) {
+    for slot in 0..s.calls.len() { llm_commit_call(mut s, slot) }
+    llm_terminal(mut s, reason)
+}
+
+priv fn llm_bedrock_exception(code: str) -> u64 {
+    match code {
+        "throttlingException" | "serviceQuotaExceededException" => 429,
+        "validationException" | "modelErrorException" => 400,
+        "accessDeniedException" => 403,
+        "modelTimeoutException" => 408,
+        "serviceUnavailableException" => 503,
+        _ => 500
+    }
+}
+
+priv fn llm_converse_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    if json.has(event, "metadata") {
+        llm_meter_bedrock(mut s.meter, json.get(json.get(event, "metadata"), "usage"))
+        return
+    }
+    if s.life != .Reading { return }
+    if json.has(event, "contentBlockStart") {
+        let block = json.get(event, "contentBlockStart")
+        let tool = json.get(json.get(block, "start"), "toolUse")
+        if tool.is_object() {
+            let index = json.u64(block, "contentBlockIndex")
+            let slot = llm_call_for_index(s, index)
+            llm_call(mut s, slot, index, json.str(tool, "toolUseId"), json.str(tool, "name"))
+        }
+    } else if json.has(event, "contentBlockDelta") {
+        let block = json.get(event, "contentBlockDelta")
+        let index = json.u64(block, "contentBlockIndex")
+        let delta = json.get(block, "delta")
+        let reasoning = json.get(delta, "reasoningContent")
+        if reasoning.is_object() {
+            llm_emit(mut s, .Thought, json.str(reasoning, "text"), index, "", .Null, false)
+            llm_claude_signature(mut s, index, json.str(reasoning, "signature"))
+        } else if json.has(delta, "toolUse") {
+            let slot = llm_call_for_index(s, index)
+            llm_call_delta(mut s, slot, json.str(json.get(delta, "toolUse"), "input"))
+        } else { llm_emit_text(mut s, json.str(delta, "text")) }
+    } else if json.has(event, "contentBlockStop") {
+        let slot = llm_call_for_index(s, json.u64(json.get(event, "contentBlockStop"), "contentBlockIndex"))
+        llm_commit_call(mut s, slot)
+    } else if json.has(event, "messageStop") {
+        let reason = json.str(json.get(event, "messageStop"), "stopReason")
+        llm_claude_end(mut s, llm_stop_reason(.Bedrock, reason))
+    } else {
+        for code in json.keys(event) {
+            if !code.ends_with("Exception") { continue }
+            let message = strings.or_else(json.str(json.get(event, code), "message"), code)
+            llm_fail(mut s, llm_failure(llm_bedrock_exception(code), code, message, "", false))
+            return
+        }
+    }
+}
+
+priv fn llm_claude_stop(mut s: Stream, delta: std.json.Value) {
+    let stop = json.str(delta, "stop_reason")
+    if stop == "refusal" || json.str(json.get(delta, "stop_details"), "type") == "refusal" { llm_refusal(mut s, 0) }
+    if stop != "" { s.stop = llm_stop_reason(.Anthropic, stop) }
+}
+
+priv fn llm_claude_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    let kind = json.str(event, "type")
+    if s.protocol == .Bedrock && kind == "" {
+        llm_converse_chunk(mut s, event)
+        return
+    }
+    if s.life != .Reading { return }
+    let index = json.u64(event, "index")
+    match kind {
+        "message_start" => {
+            let message = json.get(event, "message")
+            if message.is_object() {
+                s.response_id = json.str(message, "id")
+                s.initial_usage = json.get(message, "usage")
+            }
+        },
+        "content_block_start" => llm_claude_block(mut s, json.get(event, "content_block"), index, false),
+        "content_block_delta" => llm_claude_delta(mut s, json.get(event, "delta"), index),
+        "content_block_stop" => {
+            let slot = llm_call_for_index(s, index)
+            llm_commit_call(mut s, slot)
+        },
+        "message_delta" => {
+            llm_meter_anthropic(mut s.meter, s.initial_usage)
+            s.initial_usage = .Null
+            llm_meter_anthropic(mut s.meter, json.get(event, "usage"))
+            llm_claude_stop(mut s, json.get(event, "delta"))
+        },
+        "message_stop" => llm_claude_end(mut s, ""),
+        "message" => {
+            s.response_id = json.str(event, "id")
+            llm_meter_anthropic(mut s.meter, json.get(event, "usage"))
+            let blocks = json.array(event, "content")
+            for i in 0..blocks.len() { llm_claude_block(mut s, blocks[i], i, true) }
+            llm_claude_stop(mut s, event)
+            llm_claude_end(mut s, "")
+        },
+        _ => ()
+    }
+}

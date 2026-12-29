@@ -1,0 +1,125 @@
+namespace web
+
+priv struct WebQuery {
+    values: Map<str, str> = Map.new(),
+    errors: Vec<std.json.Value> = [],
+}
+
+priv fn web_params(query: str) -> WebQuery fails { std.Malformed } {
+    let params = WebQuery {}
+    let at = 0u64
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) catch { NotFound {} => break, _ => ? }
+        match pair.key {
+            "limit" | "before_line" | "after_line" | "include_children" | "include_archived"
+            | "session_id" | "path" | "q" => params.values.insert(move pair.key, move pair.value),
+            _ => (),
+        }
+    }
+    params
+}
+
+priv fn web_bad_param(mut query: WebQuery, key: str, kind: str, message: str, ctx: std.json.Value = .Null) {
+    let input: std.json.Value = if query.values.lookup(key) is .Some(text) { json.s(text) } else { .Null }
+    let error = json.obj([("type", json.s(kind)), ("loc", json.arr([json.s("query"), json.s(key)])),
+                    ("msg", json.s(message)), ("input", move input)])
+    if !ctx.is_null() { json.set(mut error, "ctx", ctx) }
+    query.errors.push(move error)
+}
+
+priv fn web_required(mut query: WebQuery, key: str) -> str {
+    if query.values.lookup(key) is .Some(text) { return text }
+    web_bad_param(mut query, key, "missing", "Field required")
+    ""
+}
+
+priv fn web_bool(mut query: WebQuery, key: str) -> bool {
+    let .Some(text) = query.values.lookup(key) else { return false }
+    match text.lower() {
+        "1" | "true" | "yes" | "on" | "t" | "y" => true,
+        "0" | "false" | "no" | "off" | "f" | "n" => false,
+        _ => {
+            web_bad_param(mut query, key, "bool_parsing", "Input should be a valid boolean, unable to interpret input")
+            false
+        },
+    }
+}
+
+priv fn web_int(mut query: WebQuery, key: str) -> Option<i64> {
+    let .Some(raw) = query.values.lookup(key) else { return .None }
+    let input = raw.trim()
+    let digits = input.strip_prefix("+") ?? input.clone()
+    if (try digits.split_once(".")) is .Ok(pair) && !pair.after.is_empty() && pair.after.trim_matches("0") == "" {
+        digits = move pair.before
+    }
+    let n = std.num.parse_i64(digits) catch {
+        std.Malformed {} | std.Overflow {} => {
+            web_bad_param(mut query, key, "int_parsing", "Input should be a valid integer, unable to parse string as an integer")
+            return .None
+        },
+    }
+    .Some(n)
+}
+
+priv fn web_invalid(query: WebQuery) -> std.bytes.Bytes {
+    web_reply(422, WEB_JSON, json.obj([("detail", json.arr(query.errors))]).encode())
+}
+
+priv fn web_api(mut state: WebState, endpoint: str, sid: str, raw: str, headers: WebHeaders) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let query = web_params(raw) catch { std.Malformed {} => return web_error(400, "invalid path") }
+    if endpoint == "sessions" {
+        let limit = web_int(mut query, "limit") ?? 200
+        let children = web_bool(mut query, "include_children")
+        let archived = web_bool(mut query, "include_archived")
+        if !query.errors.is_empty() { return web_invalid(query) }
+        return web_json(web_list(mut state.index, state.home, children, archived, limit))
+    }
+    let id = sid.clone()
+    let path = ""
+    let q = ""
+    let before: Option<i64> = .None
+    let after: Option<i64> = .None
+    let limit = 0i64
+    match endpoint {
+        "file" => {
+            id = web_required(mut query, "session_id")
+            path = web_required(mut query, "path")
+        },
+        "history" => {
+            before = web_int(mut query, "before_line")
+            after = web_int(mut query, "after_line")
+            limit = web_int(mut query, "limit") ?? 500
+        },
+        "search" => {
+            q = web_required(mut query, "q")
+            if q.is_empty() && query.errors.is_empty() {
+                web_bad_param(mut query, "q", "string_too_short", "String should have at least 1 character", json.obj([("min_length", json.u(1))]))
+            } else if q.char_count() > 500 {
+                web_bad_param(mut query, "q", "string_too_long", "String should have at most 500 characters", json.obj([("max_length", json.u(500))]))
+            }
+            limit = web_int(mut query, "limit") ?? 200
+        },
+        _ => (),
+    }
+    if !query.errors.is_empty() { return web_invalid(query) }
+    if before.is_some() && after.is_some() {
+        return web_error(400, "before_line and after_line are mutually exclusive")
+    }
+    let .Some(session) = web_session(mut state.index, state.home, id) else {
+        return web_error(404, "session not found")
+    }
+    if endpoint == "file" { return web_image(session, state.home, path, headers) }
+    if endpoint == "system-context" { return web_context(mut state.contexts, session, state.home) }
+
+    web_refresh(mut state.ledger, session.dir)
+    let clamped = std.num.clamp(limit, 1, 2000).to_u64()
+    match endpoint {
+        "meta" => web_json(web_meta(session, state.ledger.events.len())),
+        "history" => web_history(id, state.ledger, before, after, clamped),
+        "children" => web_json(web_children(id, state.ledger)),
+        "search" => web_search(id, state.ledger, q, clamped),
+        _ => web_error(404, "Not Found"),
+    }
+}

@@ -1,0 +1,159 @@
+namespace tasks
+
+pub fn probe_record(task: Record) -> std.json.Value { tasks_encode(task) }
+
+namespace runtime
+
+// Feed deterministic assistant replies into the real turn and tool dispatcher.
+priv fn test_drive(mut live: Live, mut locks: sessions.Locks, i: u64, replies: Vec<std.json.Value>) needs { Engine } {
+    if live.chats[i].turn.phase is .Queued { live.chats[i].start_turn() }
+    for reply in replies {
+        if !live.chats[i].turn.accept(.Connect) { return }
+        live.chats[i].inject_tasks()
+        live.chats[i].step.id = kc.id()
+        live.chats[i].run.prompt.tools.clear()
+        for part in json.array(reply, "parts") {
+            if json.str(part, "type") == "tool_call" {
+                live.chats[i].run.prompt.tools.push(json.obj([("name", json.get(part, "tool_name"))]))
+            }
+        }
+        live.chats[i].complete(live.settings.config, reply)
+        let calls = live.chats[i].plan.calls.len()
+        for _ in 0..(calls + 1) {
+            if live.chats[i].turn.phase != .Tools { break }
+            live.do_tool(mut locks, i)
+        }
+    }
+}
+
+priv fn test_follow_up(mut live: Live, mut locks: sessions.Locks, replies: Vec<std.json.Value>, stop: bool) -> std.json.Value needs { Engine } {
+    let task = live.chats[0].jobs.tasks[0]
+    let id = task.reference.session_id.clone() ?? ""
+    let .Some(j) = live.index(id) else { return rpc.failure("Child session was released") }
+    if sessions.lock(mut locks, live.home, id) { return rpc.failure("Child lease was released") }
+    // Forms are negotiated in memory, so reopening the child would reset this flag.
+    live.chats[j].acp.client.forms = true
+    let request = tasks.Command { action: .Send, task_id: tasks.id(task), message: "follow up" }
+    let response = live.manage(mut locks, 0, request, std.sys.Clock.now(), false)
+    if response is .Error(_) { return tasks.wire(response) }
+    let busy = live.manage(mut locks, 0, request, std.sys.Clock.now(), false)
+    let kept = live.chats[j].acp.client.forms && live.chats[j].session.id == id
+    test_drive(mut live, mut locks, j, replies)
+    if stop { live.stop_branch(0, false) }
+    live.collect(mut locks)
+    let start = std.sys.Clock.now()
+    while stop && live.chats[j].jobs.child is .Some(_) && std.sys.Clock.now() - start < 2_000_000_000 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        live.chats[j].poll_shells()
+        live.collect(mut locks)
+    }
+    let shells: Vec<std.json.Value> = []
+    for job in live.chats[j].jobs.shells { shells.push(shell.snapshot(job)) }
+    json.obj([("response", tasks.wire(response)), ("busy", tasks.wire(busy)), ("kept", json.b(kept)), ("shells", json.arr(shells))])
+}
+
+priv fn test_branch(mut live: Live, mut locks: sessions.Locks, mode: str) -> std.json.Value needs { Engine } {
+    let _ = live.chats[0].offer(chat_text("owner input"), false, kc.id())
+    let _ = live.chats[1].offer(chat_text("direct input"), false, kc.id())
+    let request = tasks.Command { action: .Stop, task_id: live.chats[1].jobs.shells[0].snapshot.task_id.clone() }
+    if mode == "shell" {
+        let response = live.manage(mut locks, 1, request, std.sys.Clock.now(), false)
+        if !(response is .Wait) { return tasks.wire(response) }
+        live.stop_jobs()
+    } else if mode == "acp" { live.cancel_branch(0) }
+    else { live.stop_branch(0, mode == "all") }
+    let start = std.sys.Clock.now()
+    while mode != "children" && live.chats[1].work().shells > 0 && std.sys.Clock.now() - start < 2_000_000_000 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        live.chats[1].poll_shells()
+    }
+    if mode == "shell" {
+        let response = live.manage(mut locks, 1, request, start, false)
+        if !(response is .Reply(_)) { return tasks.wire(response) }
+    }
+    json.obj([("owner", json.b(live.chats[0].busy() || live.chats[0].work().queued)),
+        ("child", json.b(live.chats[1].busy() || live.chats[1].work().queued)),
+        ("shell", json.s(shell.status(live.chats[1].jobs.shells[0].snapshot.status)))])
+}
+
+priv fn test_owner(mut live: Live, mut locks: sessions.Locks, input: std.json.Value) -> std.json.Value needs { Engine } {
+    let meta = sessions.new(json.str(input, "owner"), json.str(input, "work_dir"), kc.now())
+    json.set(mut meta, "unattended", json.b(true))
+    json.set(mut meta, "vanilla", json.b(true))
+    json.set(mut meta, "prompt_cache_key", json.s("lineage"))
+    let error = live.open(mut locks, meta, .Headless)
+    if error != "" { return rpc.failure(error) }
+    let result = json.obj([("paused", json.s(live.chats[0].turn.pause_reason)),
+                     ("wake", json.s(if live.chats[0].jobs.reports is .Pending { id, .. } { id.clone() } else { "" }))])
+    if json.has(input, "prompt") {
+        let _ = live.chats[0].offer(chat_text(json.str(input, "prompt")), false, kc.id())
+    }
+    if json.bool(input, "resume") {
+        live.chats[0].turn.resume()
+        live.chats[0].schedule()
+    }
+    test_drive(mut live, mut locks, 0, json.array(input, "owner_replies"))
+    if json.has(input, "args") {
+        let launch = live.agent_tool(mut locks, 0, json.get(input, "args"))
+        json.set(mut result, "launch", launch)
+    }
+    if json.has(input, "request") {
+        let response: tasks.Action = match try tasks.parse(json.get(input, "request")) {
+            .Ok(request) => live.manage(mut locks, 0, request, std.sys.Clock.now(), false),
+            .Err(error) => .Error(error.message.clone()),
+        }
+        json.set(mut result, "response", tasks.wire(response))
+    }
+    if json.bool(input, "stop_children") { live.stop_branch(0, false) }
+    let children: Vec<std.json.Value> = []
+    for i in 1..live.chats.len() {
+        if json.has(input, "steer") || json.bool(input, "stop") {
+            let .Some(run) = live.chats[i].jobs.child else { continue }
+            let args = tasks.Command {
+                action: if json.bool(input, "stop") { .Stop } else { .Send }, task_id: run.task.clone(), message: json.str(input, "steer"),
+            }
+            let response = live.manage(mut locks, 0, args, std.sys.Clock.now(), false)
+            json.set(mut result, "management", tasks.wire(response))
+            live.stop_jobs()
+        }
+        test_drive(mut live, mut locks, i, json.array(input, "child_replies"))
+        let selectors: Vec<std.json.Value> = []
+        for model in live.chats[i].model.candidates { selectors.push(json.get(model, "selector")) }
+        children.push(json.obj([("id", json.s(live.chats[i].session.id)), ("models", json.arr(selectors)),
+                          ("fault", json.s(live.chats[i].session.fault)), ("dir", json.s(live.chats[i].session.cwd))]))
+    }
+    live.collect(mut locks)
+    if json.has(input, "stop_branch") {
+        let branch = test_branch(mut live, mut locks, json.str(input, "stop_branch"))
+        json.set(mut result, "branch", branch)
+    }
+    if json.has(input, "follow_up") {
+        let follow = test_follow_up(mut live, mut locks, json.array(input, "follow_up"), json.bool(input, "stop_follow_up"))
+        json.set(mut result, "follow", follow)
+    }
+    let running = 0u64
+    for chat in live.chats { if chat.jobs.child is .Some(_) { running += 1 } }
+    json.set(mut result, "remaining", json.u(running))
+    live.chats[0].save()
+    json.set(mut result, "fault", json.s(live.chats[0].session.fault))
+    json.set(mut result, "children", json.arr(children))
+    json.set(mut result, "tasks", json.arr(live.chats[0].jobs.tasks.map { task => tasks.probe_record(task) }))
+    result
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+        let bytes = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024) ?? return 2
+        let input = std.json.Value.parse_bytes(bytes.view_of()) ?? return 2
+        let home = kc.home()
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        let live = Live { home: home.clone(), settings: cfg.watch(home), peer: peer.start(home), vanilla: true }
+        cfg.saved(mut live.settings, json.get(input, "config"))
+        live.default_model = json.str(input, "default_model")
+        let result = test_owner(mut live, mut locks, input)
+        live.close(mut locks)
+        kc.out(result.encode())
+        0
+    }
+}

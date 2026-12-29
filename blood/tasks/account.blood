@@ -1,0 +1,50 @@
+namespace tasks
+
+// The metadata file and the append-only ledger can be persisted independently.
+// Recover whichever half is missing without adding file statistics twice.
+pub fn account(mut meta: std.json.Value, tasks: Vec<Record>, events: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let batch: Vec<std.json.Value> = []
+    if tasks.is_empty() { return batch }
+    let accounted = Set<str>.new()
+    let logged = Set<str>.new()
+    for value in json.array(meta, "background_task_ids") {
+        if value.as_str() is .Some(id) { let _ = accounted.insert(move id) }
+    }
+    for row in events {
+        if json.str(row, "type") != "TaskMetadataItem" { continue }
+        let id = json.str(json.get(row, "data"), "background_task_id")
+        if !id.is_empty() { let _ = logged.insert(move id) }
+    }
+    let owner = json.str(meta, "id")
+    let summary = json.get(meta, "file_change_summary")
+    let before = accounted.len()
+    for task in tasks {
+        if task.reference.kind != .Agent || task.reference.owner_session_id != owner || task.active() { continue }
+        let .Some(result) = task.result else { continue }
+        let id = id(task)
+        if accounted.insert(id.clone()) {
+            if result.file_changes is .Some(changes) && !changes.is_empty() {
+                if !json.has(summary, "created_files") { json.set(mut summary, "created_files", json.arr([])) }
+                files.merge_changes(mut summary, changes)
+            }
+        }
+        if !logged.insert(id.clone()) { continue }
+        let children: Vec<std.json.Value> = []
+        if result.metadata.is_object() { children.push(result.metadata.clone()) }
+        let data = json.obj([
+            ("background_task_id", json.s(id)),
+            ("main_agent", json.obj([("model_name", json.s("")), ("step_count", json.u(0))])),
+            ("sub_agent_task_metadata", json.arr(children)), ("is_partial", json.b(false)), ("created_at", json.s(kc.iso())),
+        ])
+        batch.push(json.obj([("type", json.s("TaskMetadataItem")), ("data", move data)]))
+    }
+    if accounted.len() != before {
+        let ids = accounted.items()
+        ids.sort()
+        let encoded: Vec<std.json.Value> = []
+        for id in ids { encoded.push(json.s(id)) }
+        json.set(mut meta, "background_task_ids", json.arr(encoded))
+        if summary.is_object() { json.set(mut meta, "file_change_summary", summary) }
+    }
+    batch
+}

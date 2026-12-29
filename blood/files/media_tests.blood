@@ -1,0 +1,146 @@
+namespace files
+
+priv const FILE_TINY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII="
+priv const FILE_BAD_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
+
+test "file Read snapshots verified image bytes and detects MIME mismatches without trusting a suffix" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-image")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        let png = std.enc.base64_decode_vec(FILE_TINY_PNG, .Standard)?
+        let path = "$root/tiny.jpg"
+        std.sys.Fs.write(path, png)?
+        let tracker = json.obj([])
+        let args = json.obj([("file_path", json.s("tiny.jpg"))])
+        let reply = file_read(args, root, "test", mut tracker)?
+        assert reply.output == "[image] tiny.jpg (0.1KB)"
+        assert reply.parts.len() == 1
+        let part = reply.parts[0]
+        assert json.str(part, "mime_type") == "image/png"
+        assert json.str(part, "type") == "image_file"
+        assert json.bool(part, "frozen")
+        let saved = json.str(part, "file_path")
+        assert saved.contains("/sessions/test/images/")
+        assert saved.ends_with(".png")
+        assert saved == json.str(reply.extra, "file_path")
+        assert json.str(json.get(tracker, path), "content_sha256") == file_sha(png.view_of())
+        std.sys.Fs.rename(path, "$root/elsewhere")?
+        assert std.sys.Fs.read(saved)? == png
+        assert json.str(part, "sha256") == file_sha(png.view_of())
+        assert json.u64(part, "byte_size") == png.len()
+    }
+}
+
+test "file Read rejects HTML, incomplete or damaged PNG, and image size overflow before tracking" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-bad-image")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        let data = std.enc.base64_decode_vec(FILE_TINY_PNG, .Standard)?
+        let damaged = std.enc.base64_decode_vec(FILE_BAD_PNG, .Standard)?
+        let tracker = json.obj([])
+        let path = "$root/broken.png"
+        let args = json.obj([("file_path", json.s(path))])
+        for input in [damaged, data.slice(0, 45), std.text.into_bytes("<html>Access denied</html>").into_vec()] {
+            std.sys.Fs.write(path, input)?
+            assert try {
+                let _ = file_read(args, root, "test", mut tracker)?
+                false
+            } catch { FileError { message } => message.contains("Invalid image data"), _ => ? }
+            assert !json.has(tracker, path)
+        }
+        std.sys.Env.Test.set("KLAUDE_READ_MAX_IMAGE_BYTES", "10")
+        assert try {
+            let _ = file_read(args, root, "test", mut tracker)?
+            false
+        } catch { FileError { message } => message.contains("maximum supported size"), _ => ? }
+    }
+}
+
+test "file LookAt crops original pixels, clamps coordinates, and rejects empty regions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        let pixels = Vec.filled<u8>(100 * 50 * 4, 255)
+        pixels[(10 * 100 + 10) * 4] = 45u8
+        let source = image.Image { w: 100, h: 50, pixels }
+        std.sys.Fs.write("$root/test.png", image.png_encode(source)?)?
+        let args = json.parse(r#"{"file_path":"test.png","question":"zoom","region":[10,10,30,40]}"#)
+        let reply = prepare_look_at(args, root, "sid")
+        assert json.str(reply, "status") == "success"
+        assert json.str(reply, "output_text") == "[region 10,10,30,40 of 100x50] "
+        let part = json.array(reply, "parts")
+        let saved = std.sys.Fs.read(json.str(part[0], "file_path"))?
+        let crop = image.decode(saved, image.Caps.default())?
+        assert crop.w == 20 && crop.h == 30
+        assert crop.pixels[0] == 45
+        json.set(mut args, "region", json.parse("[-1,30,101,99]"))
+        let clipped = prepare_look_at(args, root, "sid")
+        assert json.str(clipped, "output_text") == "[region 0,30,100,50 of 100x50] "
+        json.set(mut args, "region", json.parse("[200,1,400,30]"))
+        let empty = prepare_look_at(args, root, "sid")
+        assert json.str(empty, "status") == "error"
+        assert json.str(empty, "output_text").contains("empty")
+    }
+}
+
+test "file Read notebook keeps cell order and only plain text outputs" {
+    let text = r#"{"cells":[{"cell_type":"markdown","source":["Title","\n"]},{"cell_type":"code","source":"print(1)","outputs":[{"text":["1","\n"]},{"data":{"text/plain":["2"],"image/png":"omit"}}]}]}"#
+    assert file_notebook(text)? == "--- Cell 1 [markdown] ---\nTitle\n\n\n--- Cell 2 [code] ---\nprint(1)\n\n[output]\n1\n\n\n[output]\n2"
+    assert (try file_notebook("not JSON")) is .Err(_)
+}
+
+priv fn file_test_pdf() -> str {
+    let first = "BT /F1 12 Tf 16 42 Td (First page) Tj ET"
+    let last = "BT /F1 12 Tf 16 42 Td (Last page) Tj ET"
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 100 100] /Resources << /Font << /F1 6 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${first.len} >>\nstream\n$first\nendstream",
+        "<< /Length ${last.len} >>\nstream\n$last\nendstream",
+    ]
+    let data = "%PDF-1.4\n"
+    let table = "xref\n0 9\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        table.push_u64_pad_start(data.len, 10, std.text.Char(48u32))
+        table.push(" 00000 n \n")
+        data.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = data.len
+    data.push(table)
+    data.push("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    data
+}
+
+test "file Read PDF keeps page breaks and empty pages, and reports invalid documents" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-pdf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let path = "$root/book.pdf"
+        let raw = file_test_pdf()
+        std.sys.Fs.write_atomic(path, raw)?
+        let tracker = json.obj([])
+        let args = json.obj([("file_path", json.s("book.pdf"))])
+        let result = file_call("Read", args, root, mut tracker)
+        assert json.str(result, "status") == "success"
+        assert json.str(result, "output_text") == "[PDF] book.pdf\n\n--- Page 1 ---\nFirst page\n\n--- Page 2 ---\n\n\n--- Page 3 ---\nLast page"
+        assert json.has(tracker, path) && json.get(json.get(tracker, path), "content_sha256").is_null()
+        std.sys.Env.Test.set("KLAUDE_READ_MAX_CHARS", "14")
+        let short = file_call("Read", args, root, mut tracker)
+        assert json.str(short, "output_text") == "[PDF] book.pdf\n\n--- Page 1 ---\n\n... (content truncated due to size limit)"
+        std.sys.Fs.write_atomic(path, "not a PDF")?
+        let invalid = file_call("Read", args, root, mut tracker)
+        assert json.str(invalid, "status") == "error"
+        assert json.str(invalid, "output_text").contains("Failed to read PDF")
+    }
+}

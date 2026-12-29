@@ -1,0 +1,165 @@
+namespace headless
+
+test "headless run parses a single optional prompt and keeps model and directory aliases" {
+    let .Run(args) = cli.parse<HeadCommand>([
+        "run", "-C", "~/project", "-msonnet", "--name", "review", "--group=batch",
+        "--agent", "code-reviewer", "--wait", "--timeout=1.5", "--json", "--", "--help",
+    ])? else { assert false; return }
+    assert args.prompt == .Some("--help") && args.agent == "code-reviewer" && args.model == .Some("sonnet")
+    assert args.dir == .Some("~/project") && args.name == .Some("review") && args.group == .Some("batch")
+    assert args.wait && args.timeout == .Some(1.5) && args.json
+    let .Run(input) = cli.parse<HeadCommand>(["run", "--session", "target"])? else { assert false; return }
+    assert input.prompt is .None && input.agent == "main" && input.session == .Some("target")
+    let argv: Vec<str> = ["run", "-m", "--wait", "hello"]
+    head_run_options(mut argv)
+    assert argv[1] == "--model-select"
+}
+
+test "headless ps keeps typed options and expands targets in order" {
+    let command = cli.parse<HeadCommand>([
+        "ps", "one, two ,", "three", "-n3", "--tree", "--state", "needs_you", "--group=batch",
+        "--state=working", "--all", "--json", "--dir", "~/project/../w",
+    ])?
+    let .Ps(args) = command else { assert false; return }
+    provide { std.sys.MemFs } {
+        let params = head_list_params(head_ps_list(args, "/home", "/work"))
+        assert json.get(params, "targets") == json.parse(r#"["one","two","three"]"#)
+        assert json.str(params, "group") == "batch"
+        assert json.str(params, "dir_") == "/home/w"
+        assert json.get(params, "states") == json.parse(r#"["needs_you","working"]"#)
+        assert json.i64(params, "limit") == 0
+        assert json.bool(params, "include_archived") && json.bool(params, "include_history")
+        assert json.bool(params, "include_children") && !json.bool(params, "include_model_source")
+    }
+}
+
+test "headless default ps requests online rows and wait can see saved history" {
+    let .Ps(args) = cli.parse<HeadCommand>(["ps"])? else { assert false; return }
+    provide { std.sys.MemFs } {
+        let query = head_ps_list(args, "/home", "/work")
+        assert !query.archived && !query.children && !query.history && query.model_source
+        assert query.limit == 20
+        let params = head_list_params(.{ targets: ["id"] })
+        assert json.bool(params, "include_history") && json.get(params, "states").is_null()
+    }
+}
+
+test "headless control compatibility aliases and double dash preserve literal messages" {
+    let .Send(args) = cli.parse<HeadCommand>(["send", "--steer", "--from", "name", "one", "--", "--json", "ok"])?
+        else { assert false; return }
+    assert args.sender == .Some("name") && args.steer && !args.session.json
+    assert std.text.join(args.text, " ") == "--json ok"
+    let .Stop { children, args: stop } = cli.parse<HeadCommand>(["stop", "one", "--children", "--json"])?
+        else { assert false; return }
+    assert children && stop.json
+    assert (try cli.parse<HeadCommand>(["interrupt", "one", "--children"])) is .Err(_)
+    assert (try cli.parse<HeadCommand>(["respond", "one", "--approve"])) is .Err(_)
+}
+
+test "headless tree nests descendants and keeps original sibling and orphan order" {
+    let rows = json.items(json.parse(r#"[{"id":"g","parent_session_id":"c"},{"id":"c","parent_session_id":"p"},{"id":"p"},{"id":"x","parent_session_id":"missing"},{"id":"b","parent_session_id":"p"}]"#))
+    let tree = head_tree(rows)
+    let ids = tree.map { row => json.str(row, "id") }
+    assert std.text.join(ids, ",") == "p,c,g,b,x"
+}
+
+test "headless session lists and task snapshots have different null rules" {
+    let input = json.parse(r#"{"id":"a","name":null,"status":{"last_turn":null},"online":false}"#)
+    assert head_nonnull(input) == json.parse(r#"{"id":"a","status":{"last_turn":null},"online":false}"#)
+    assert head_nonnull(input, "task") == json.parse(r#"{"id":"a","status":{},"online":false}"#)
+}
+
+test "headless only current attention affects exit status" {
+    let idle = json.parse(r#"{"state":"idle","pending":true,"status":{"last_turn":{"result":"failed"}}}"#)
+    let ask = json.parse(r#"{"state":"needs_you","status":{"execution":"running","attention":[{"kind":"needs_input"}]}}"#)
+    let paused = json.parse(r#"{"state":"needs_you","status":{"attention":[{"kind":"paused"}]}}"#)
+    let failed = json.parse(r#"{"state":"needs_you","status":{"attention":[{"kind":"error"}]}}"#)
+    assert head_exit([idle.clone()]) == 0
+    assert head_exit([idle, ask.clone(), paused.clone()]) == 2
+    assert head_exit([ask.clone(), failed]) == 3
+    assert head_interruptible(ask)
+    assert !head_interruptible(paused)
+    assert head_interruptible(json.parse(r#"{"status":{"attention":[{"kind":"needs_input"}]}}"#))
+}
+
+test "headless state table keeps attention counts and hides private messages" {
+    let row = json.parse(r#"{"id":"abcdef123456","name":"fix-tests","title":"修复测试 修复测试 修复测试","model":"test-model","work_dir":"/home/code/project","updated_at":10,"status":{"category":"needs_you","attention":[{"kind":"needs_input","code":"question","message":"secret"},{"kind":"needs_input","code":"question"},{"kind":"error","code":"execution_failed"},{"kind":"paused","code":"user_paused"}],"execution":"running","owned":{"active_agents":2,"active_shells":1}}}"#)
+    for width in [80u64, 100, 120] {
+        let table = head_table([row.clone()], "/home", .Null, 310.0, .{ width })
+        for expected in ["abcdef12", "fix-tests", "Needs you", "Input (2)", "Error:", "Paused:", "Running",
+                         "2 agents", "1 shells", "test-model", "~/code", "5m ago"] {
+            assert table.contains(expected)
+        }
+        assert !table.contains("secret")
+        for line in table.split("\n") {
+            assert line == "" || std.text.str_width(line) == width
+        }
+    }
+    assert head_ps_text("\x1b[31mfix-tests\x1b[0m\nsecond\t line", 40) == "fix-tests second line"
+    assert head_ps_text("文中文中", 4) == "文 …"
+    assert head_relative(100.0, 99.0) == "0s ago"
+}
+
+test "headless model labels distinguish API identifiers and explicit selectors" {
+    let config = json.parse(r#"{"provider_list":[{"provider_name":"a","provider_label":"A","model_list":[{"model_name":"shared","model_id":"one","model_label":"First","supported_efforts":["high"]}]},{"provider_name":"b","model_list":[{"model_name":"other","model_id":"shared","model_label":"Second","speeds":{"fast":{"model_id":"turbo"}}}]}]}"#)
+    let row = json.obj([("model", json.s("shared"))])
+    assert head_model(row, config) == "shared"
+    json.set(mut row, "_model_source", json.s("selector"))
+    assert head_model(row, config) == "First"
+    json.set(mut row, "model", json.s("shared:high@a"))
+    assert head_model(row, config) == "First:high (A)"
+    json.set(mut row, "_model_source", json.s("api_id"))
+    json.set(mut row, "model", json.s("shared"))
+    assert head_model(row, config) == "Second"
+    assert head_model(json.obj([("model", json.s("turbo"))]), config) == "Second"
+    assert head_model(row, .Null) == "shared"
+}
+
+test "headless brief reserves metadata and latest Unicode text before previews" {
+    let latest = "开头${"界".repeat(800)}结尾"
+    let earlier = "earlier${"文".repeat(1000)}tail"
+    let body = json.obj([
+        ("id", json.s("abcdef123456")), ("state", json.s("working")), ("work_dir", json.s("/home/code")),
+        ("assistant_streaming", json.b(true)), ("last_assistant_message", json.s(latest)),
+        ("recent_assistant_messages", json.arr([json.s(earlier), json.s(latest)])),
+    ])
+    let .Brief(args) = cli.parse<HeadCommand>(["brief", "foo", "--max-chars", "1400"])?
+        else { assert false; return }
+    let summary = head_summary(body, "/home", args, "Test")
+    assert summary.contains("dir: ~/code") && summary.contains("last message (streaming):")
+    assert summary.contains("earlier") && summary.contains("tail") && summary.contains("middle truncated")
+    assert summary.count(latest) == 1 && summary.char_count() < 1400
+    let short = head_summary(body, "/home", HeadBrief { max_chars: 500, ..args.clone() }, "Test")
+    assert short.contains("开头") && short.ends_with("结尾") && short.char_count() == 499
+    let full = head_summary(body, "/home", HeadBrief { max_chars: 500, full_last: true, ..args }, "Test")
+    assert full.ends_with(latest) && !full.contains("earlier messages:")
+    assert head_truncate("测试测试测试", 3) == "测试…"
+}
+
+test "headless task pagination and wait budget belong to the owner request" {
+    let .Tasks(cmd) = cli.parse<HeadCommand>(["tasks", "wait", "owner", "task", "--offset", "5", "--limit", "99", "--timeout", "2.5"])?
+        else { assert false; return }
+    let req = head_task_options(cmd)?
+    let params = head_task_params(req, 1.5)
+    assert json.str(params, "target") == "owner"
+    let request = json.get(params, "request")
+    assert json.str(request, "action") == "wait" && json.str(request, "task_id") == "task"
+    assert json.u64(request, "offset") == 5 && json.u64(request, "limit") == 99
+    assert json.u64(request, "wait_ms") == 1000
+    assert json.u64(json.get(head_task_params(req, 3.0), "request"), "wait_ms") == 0
+    let unbounded = HeadTaskRequest { timeout: .None, ..req }
+    assert json.u64(json.get(head_task_params(unbounded, 1000.0), "request"), "wait_ms") == 300000
+    for state in ["queued", "running", "stopping"] {
+        assert head_task_active(json.obj([("status", json.s(state))]))
+    }
+    assert !head_task_active(json.obj([("status", json.s("completed"))]))
+}
+
+test "headless tasks retain legacy delivery fields and omit result pages" {
+    let body = json.parse(r#"{"tasks":[{"delivered":true,"ref":{"task_id":"legacy","session_id":null}},{"result_read":true,"notification_delivered":false}],"result_page":{"start":0,"end":1}}"#)
+    let response = head_task_json(body, json.array(body, "tasks"))
+    let tasks = json.array(response, "tasks")
+    assert !json.has(response, "result_page") && !json.has(json.get(tasks[0], "ref"), "session_id")
+    assert json.bool(tasks[0], "notification_delivered") && json.bool(tasks[0], "delivered")
+    assert !json.bool(tasks[1], "notification_delivered") && json.bool(tasks[1], "delivered")
+}

@@ -1,0 +1,160 @@
+namespace cfg
+
+priv fn cfg_compact_user(mut user: std.json.Value, builtin: std.json.Value) {
+    for key in ["main_model", "fast_model", "compact_model", "theme", "sub_agent_model_decision_tree", "cache_warming", "web_search"] {
+        let default_value = json.get(builtin, key)
+        if key == "cache_warming" && default_value.is_null() { default_value = json.s("streaming") }
+        if json.get(user, key) == default_value { json.remove(mut user, key) }
+    }
+    let roles = json.get(user, "sub_agent_models")
+    for role in json.keys(roles) {
+        if json.get(roles, role) == json.get(json.get(builtin, "sub_agent_models"), role) {
+            json.remove(mut roles, role)
+        }
+    }
+    if roles.len() > 0 { json.set(mut user, "sub_agent_models", roles) }
+    else { json.remove(mut user, "sub_agent_models") }
+    for key in ["provider_list", "model_efforts"] {
+        if json.get(user, key).len() == 0 { json.remove(mut user, key) }
+    }
+}
+
+priv fn cfg_write_user(files: CfgFiles, draft: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } {
+    let path = path(files.home)
+    let user = cfg_validate(draft, "config", "") catch {
+        Invalid { detail } => return cfg_validation_error(path, detail),
+    }
+    cfg_compact_user(mut user, files.builtin)
+    let target = path.clone()
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if stat.kind is .Symlink {
+            target = std.path.resolve(path) catch { std.sys.IoError { .. } => return cfg_error("Cannot resolve config symlink: $path") }
+        }
+    }
+    let parent = std.path.parent(target) ?? ""
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => return cfg_error("Cannot create config directory: $e"),
+    }
+    // SystemFs.write stages a private sibling, preserves the target mode, then renames.
+    std.sys.write_text(target, cfg_yaml_dump(user)) catch {
+        e => return cfg_error("Cannot save $path: $e"),
+    }
+    cfg_merge(files.builtin, user, files.store, path)
+}
+
+priv fn cfg_patch_keys(mut target: std.json.Value, edits: std.json.Value, canonical_roles: bool) {
+    for raw in json.keys(edits) {
+        let key = if canonical_roles { raw.trim().lower() } else { raw.clone() }
+        let value = json.get(edits, raw)
+        if value.is_null() { json.remove(mut target, key) }
+        else { json.set(mut target, key, value) }
+    }
+}
+
+priv fn cfg_apply(files: CfgFiles, patch: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if !patch.is_object() || json.has(patch, "_builtin") || json.has(patch, "error") {
+        return cfg_error("Expected a user configuration patch.")
+    }
+    let user = files.user.clone()
+    for key in json.keys(patch) {
+        if !cfg_fields("config").contains(key) { return cfg_error("Unknown config field: $key") }
+        let value = json.get(patch, key)
+        if value.is_null() { json.remove(mut user, key) }
+        else if (key == "sub_agent_models" || key == "model_efforts") && value.is_object() {
+            let current = json.get(user, key)
+            if !current.is_object() { current = json.obj([]) }
+            cfg_patch_keys(mut current, value, key == "sub_agent_models")
+            json.set(mut user, key, current)
+        } else { json.set(mut user, key, value) }
+    }
+    if user == files.user { return cfg_combined(files) }
+    cfg_write_user(files, user)
+}
+
+/// Apply a user-level patch to a fresh disk read. Never serialize the merged config.
+pub fn update(home: str, patch: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    cfg_apply(files, patch)
+}
+
+/// Persist the picker default and its per-selector efforts in a single write.
+pub fn save_preferences(home: str, default_model: str, efforts: Map<str, str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    let config = cfg_combined(files)
+    let patch = json.obj([])
+    let name = default_model.trim()
+    if name != "" {
+        let previous = json.get(config, "main_model")
+        let chosen = prioritize(previous, name)
+        let detail = resolution_error(config, json.s(name))
+        if detail != "" { return cfg_error(detail) }
+        if chosen != previous { json.set(mut patch, "main_model", chosen) }
+    }
+    if !efforts.is_empty() { json.set(mut patch, "model_efforts", json.string_map(efforts)) }
+    if patch.len() == 0 { return config }
+    cfg_apply(files, patch)
+}
+
+pub fn set_model(home: str, agent: str, selector: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let role = cfg_role(agent)
+    let name = selector.trim()
+    let clear = name == "" || name == "__default__"
+    if !clear && role == "main_model" { return save_preferences(home, name, Map<str, str>.new()) }
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    let value: std.json.Value = .Null
+    if !clear {
+        let current = cfg_combined(files)
+        let detail = resolution_error(current, json.s(name))
+        if detail != "" { return cfg_error(detail) }
+        value = json.s(name)
+    }
+    if model_roles().contains(role) {
+        return cfg_apply(files, json.obj([("sub_agent_models", json.obj([(role, value)]))]))
+    }
+    if !cfg_in(role, ["main_model", "fast_model", "compact_model"]) { return cfg_error("Unknown model role: $agent") }
+    cfg_apply(files, json.obj([(role, value)]))
+}
+
+priv fn cfg_unique_provider(config: std.json.Value, name: str) -> Option<str> {
+    let matches: Vec<str> = []
+    for p in json.array(config, "provider_list") {
+        let candidate = json.str(p, "provider_name")
+        if name == candidate { return .Some(candidate) }
+        if std.text.eq_fold(name, candidate) { matches.push(candidate) }
+    }
+    if matches.len() == 1 { .Some(matches[0].clone()) } else { .None }
+}
+
+priv fn cfg_set_provider_disabled(home: str, name: str, disabled: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    let config = cfg_combined(files)
+    let .Some(key) = cfg_unique_provider(config, name) else { return cfg_error("Unknown provider: $name") }
+    let providers = json.array(files.user, "provider_list")
+    let seen = false
+    for p in mut providers {
+        if json.str(p, "provider_name") == key {
+            json.set(mut p, "disabled", json.b(disabled))
+            seen = true
+        }
+    }
+    if !seen { providers.push(json.obj([("provider_name", json.s(key)), ("disabled", json.b(disabled))])) }
+    cfg_apply(files, json.obj([("provider_list", json.arr(providers))]))
+}
+
+pub fn reload_summary(before: std.json.Value, after: std.json.Value) -> str {
+    let changes: Vec<str> = []
+    for label in ["main", "fast", "compact"] {
+        let a = format_preference(json.get(before, "${label}_model"))
+        let b = format_preference(json.get(after, "${label}_model"))
+        if a != b { changes.push("$label model: ${cfg_or(a, "none")} -> ${cfg_or(b, "none")}") }
+    }
+    let roles = model_roles()
+    roles.sort()
+    for role in roles {
+        let a = format_preference(role_preference(before, role))
+        let b = format_preference(role_preference(after, role))
+        if a != b { changes.push("$role model: ${cfg_or(a, "main")} -> ${cfg_or(b, "main")}") }
+    }
+    if changes.is_empty() { "no model changes" } else { std.text.join(changes, "; ") }
+}

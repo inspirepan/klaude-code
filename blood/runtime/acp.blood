@@ -1,0 +1,320 @@
+namespace runtime
+
+pub struct AcpChannel {
+    pub client: acp.Client = acp.Client {}
+    pub sid: str = ""
+    pub held: Vec<HeldPrompt> = []
+    pub frames: Vec<std.json.Value> = []
+    pub mcp: mcp.Mcp = mcp.Mcp.new()
+    pub mcp_reported: bool = false
+}
+
+/// A prompt is acknowledged at insertion, not on receipt or at end of generation.
+pub struct HeldPrompt {
+    pub input_id: str
+    pub request: std.json.Value
+}
+
+priv fn acp_not_found(id: std.json.Value, sid: str) -> std.json.Value {
+    acp.acp_error(id, -32002, "Session not found", json.obj([("sessionId", json.s(sid))]))
+}
+
+priv fn acp_stored(dir: str, sid: str) -> std.json.Value needs { std.sys.Fs } {
+    let meta = sessions.read_meta(dir)
+    if json.str(meta, "id") != sid || !sessions.is_root(meta) || !json.get(meta, "deleted_at").is_null() { return .Null }
+    meta
+}
+
+// Keep the current title on a rejected write, even during an active turn.
+priv fn acp_store_title(dir: str, mut meta: std.json.Value, title: str) -> str needs { std.sys.Fs } {
+    let next = meta.clone()
+    json.set(mut next, "title", json.s(title))
+    json.set(mut next, "title_pinned", json.b(true))
+    let error = save_session_meta(dir, next)
+    if error != "" { return error }
+    meta = move next
+    ""
+}
+
+priv fn Live.acp_title(mut live: Live, id: std.json.Value, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    let sid = json.str(p, "sessionId")
+    let title = std.text.join(json.str(p, "title").split_whitespace(), " ")
+    if title == "" { return acp.invalid(id, "Expected a non-empty title") }
+    let value = json.obj([("title", json.s(title))])
+    if live.index(sid) is .Some(i) {
+        if live.chats[i].surface != .Acp { return acp_not_found(id, sid) }
+        if live.chats[i].session.fault != "" { return acp.acp_error(id, -32603, live.chats[i].session.fault) }
+        let dir = live.chats[i].session.dir.clone()
+        let error = acp_store_title(dir, mut live.chats[i].session.meta, title)
+        if error != "" { return acp.acp_error(id, -32603, error) }
+        acp.write(acp.update(sid, "session_info_update", value))
+    } else {
+        // Renaming from history must not resume a turn or run startup hooks.
+        let .Some(dir) = sessions.locate(live.home, sid) else { return acp_not_found(id, sid) }
+        let lease = sessions.acquire(live.home, sid) catch {
+            std.sys.IoError { kind, .. } => return acp.acp_error(id, -32603, "Cannot lock session: ${kind.message()}")
+        }
+        defer std.sys.Fs.close_quiet(move lease)
+        let meta = acp_stored(dir, sid)
+        if meta.is_null() { return acp_not_found(id, sid) }
+        let error = acp_store_title(dir, mut meta, title)
+        if error != "" { return acp.acp_error(id, -32603, error) }
+    }
+    acp.ok(id, value)
+}
+
+priv fn acp_session_info(meta: std.json.Value) -> std.json.Value {
+    let info = json.obj([])
+    let title = json.get(meta, "title").as_str() ?? json.str(meta, "name")
+    if title != "" { json.set(mut info, "title", json.s(title)) }
+    let at = json.f64(meta, "updated_at")
+    if at > 0.0 && at < 9_223_372_036.0 {
+        let t = std.time.Timestamp { ns: (at * 1_000_000_000.0).to_i64() }
+        json.set(mut info, "updatedAt", json.s(std.time.format_rfc3339(t)))
+    }
+    info
+}
+
+priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let cwd = json.str(p, "cwd")
+    if !json.get(p, "cwd").is_null() {
+        if !std.path.is_abs(cwd) { return acp.invalid(id, "Expected an absolute cwd") }
+        cwd = std.sys.Fs.resolve(cwd) ?? std.path.normalize(cwd)
+    }
+    let token = json.get(p, "cursor")
+    if !token.is_null() && !token.is_str() { return acp.invalid(id, "Invalid cursor") }
+    let cursor = token.as_str() ?? ""
+    let from = if cursor == "" { 0u64 } else { std.num.parse_u64(cursor) ?? return acp.invalid(id, "Invalid cursor") }
+    let rows: Vec<std.json.Value> = []
+    let result = json.obj([])
+    let history = sessions.browse(home, cwd)
+    let until = std.num.min(history.len(), from.saturating_add(50))
+    if until < history.len() { json.set(mut result, "nextCursor", json.s("$until")) }
+    for i in from..until {
+        let meta = history[i]
+        let row = acp_session_info(meta)
+        json.set(mut row, "sessionId", json.get(meta, "id"))
+        json.set(mut row, "cwd", json.get(meta, "work_dir"))
+        rows.push(row)
+    }
+    json.set(mut result, "sessions", json.arr(rows))
+    acp.ok(id, result)
+}
+
+priv fn acp_session_options(config: std.json.Value, model: std.json.Value) -> std.json.Value {
+    json.obj([("configOptions", acp_config_options(config, model)), ("availableCommands", json.arr([]))])
+}
+
+priv fn acp_snapshot(c: Chat, replay: bool) needs { std.sys.Stdio } {
+    if replay {
+        for line in sessions.scan(c.session.history).active {
+            for msg in acp.entry(c.session.id, c.session.history[line], line) { acp.write(msg) }
+        }
+        // The active step is persisted only after the stream ends.
+        if c.turn.phase == .Streaming && c.run.purpose == .Reply {
+            if c.step.sent_thought {
+                let thought = c.step.stream.thought_text()
+                if thought != "" { acp.write(acp.message(c.session.id, "${c.step.id}-thought", "agent_thought", [acp.text_block(thought)])) }
+            }
+            if c.step.text != "" { acp.write(acp.message(c.session.id, c.step.id, "agent_message", [acp.text_block(c.step.text)])) }
+        }
+        acp.write(acp.update(c.session.id, "replay_complete"))
+    }
+    acp.write(acp.update(c.session.id, "session_info_update", acp_session_info(c.session.meta)))
+    let state: acp.State = if c.turn.pending.is_some() { .RequiresAction } else if c.busy() { .Running } else { .Idle }
+    acp.write(acp.state(c.session.id, state))
+}
+
+priv fn acp_preview(live: Live, cwd: str, id: std.json.Value, p: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let sid = json.str(p, "sessionId")
+    let selector = live.default_model.clone()
+    if !json.get(p, "sessionId").is_null() {
+        if live.index(sid) is .Some(i) {
+            if live.chats[i].surface != .Acp || live.chats[i].session.cwd != cwd { return acp.invalid(id, "Session workspace mismatch") }
+            return acp.ok(id, acp_session_options(live.settings.config, live.chats[i].chosen(live.settings.config)))
+        }
+        let meta = acp_stored(sessions.dir(live.home, cwd, sid), sid)
+        if meta.is_null() { return acp_not_found(id, sid) }
+        if std.path.normalize(json.str(meta, "work_dir")) != cwd { return acp.invalid(id, "Session workspace mismatch") }
+        if selector == "" { selector = json.str(meta, "model_config_name") }
+    }
+    let models = cfg.candidates(live.settings.config, selector, "main")
+    let selected = if models.is_empty() { std.json.Value.Null } else { models[0].clone() }
+    return acp.ok(id, acp_session_options(live.settings.config, selected))
+}
+
+priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id: std.json.Value, p: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    let path = json.str(p, "cwd")
+    if !std.path.is_abs(path) || !kc.directory(path) { return acp.invalid(id, "Expected an existing absolute working directory") }
+    // We do not advertise additionalDirectories, so only cwd is a workspace root.
+    if !json.get(p, "systemPrompt").is_null() { return acp.invalid(id, "Unsupported system prompt") }
+    let cwd = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+    if op == .Options { return acp_preview(live, cwd, id, p) }
+    if json.has(p, "mcpServers") && !json.get(p, "mcpServers").is_array() { return acp.invalid(id, "Invalid mcpServers") }
+    if json.has(p, "configOptions") && !json.get(p, "configOptions").is_array() { return acp.invalid(id, "Invalid configOptions") }
+    let options = json.array(p, "configOptions")
+    let invalid_config = acp_validate_initial(options)
+    if invalid_config != "" { return acp.invalid(id, invalid_config) }
+    let servers = json.array(p, "mcpServers")
+    let invalid = mcp.validate(servers)
+    if invalid != "" { return acp.invalid(id, invalid) }
+    let replay = json.get(p, "replayFrom")
+    if !replay.is_null() && (op != .Resume || json.str(replay, "type") != "start") {
+        return acp.invalid(id, "Expected a replay from the start")
+    }
+    let sid = if op == .New { kc.id() } else { json.str(p, "sessionId") }
+    if sid == "" { return acp.invalid(id, "Missing session id") }
+    let existing = live.index(sid)
+    let index = live.chats.len()
+    if existing is .Some(i) {
+        index = i
+        if live.chats[i].session.cwd != cwd || live.chats[i].surface != .Acp { return acp.invalid(id, "Session workspace mismatch") }
+        if !options.is_empty() {
+            let error = live.chats[i].session.write_meta()
+            if error != "" { return acp.acp_error(id, -32603, error) }
+        }
+    } else {
+        let meta = if op == .New { sessions.new(sid, cwd, kc.now()) } else { acp_stored(sessions.dir(live.home, cwd, sid), sid) }
+        if meta.is_null() { return acp_not_found(id, sid) }
+        if std.path.normalize(json.str(meta, "work_dir")) != std.path.normalize(cwd) {
+            return acp.invalid(id, "Session workspace mismatch")
+        }
+        let error = live.open(mut locks, meta, .Acp)
+        if error != "" { return acp.acp_error(id, -32603, error) }
+    }
+    for change in options { let _ = live.chats[index].configure(live.settings.config, change) }
+    live.chats[index].save()
+    if live.chats[index].session.fault != "" { return acp.acp_error(id, -32603, live.chats[index].session.fault) }
+    // A stdio server needs a home and PATH even when the client supplies only its bridge variables.
+    for server in mut servers {
+        let env = json.array(server, "env")
+        for key in ["HOME", "PATH", "TMPDIR", "LANG"] {
+            if env.any({ entry => json.str(entry, "name") == key }) { continue }
+            if std.sys.Env.var_non_empty(key) is .Some(value) {
+                env.push(json.obj([("name", json.s(key)), ("value", json.s(value))]))
+            }
+        }
+        json.set(mut server, "env", json.arr(env))
+    }
+    mcp.start(mut live.chats[index].acp.mcp, servers, cwd)
+    live.chats[index].acp.mcp_reported = false
+    let result = acp_session_options(live.settings.config, live.chats[index].chosen(live.settings.config))
+    if op == .New { json.set(mut result, "sessionId", json.s(sid)) }
+    else { acp_snapshot(live.chats[index], !replay.is_null()) }
+    acp.ok(id, result)
+}
+
+priv fn acp_submit(mut c: Chat, id: std.json.Value, p: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(input) = acp.input(p) else { return acp.invalid(id, "Expected a non-empty supported prompt") }
+    let key = input.acp_key.clone()
+    if key != "" {
+        let prior = acp.prior(c.session.history, key)
+        if prior != "" { return acp.ok(id, json.obj([("messageId", json.s(prior))])) }
+        for item in c.inbox.steer {
+            if item.input.acp_key == key {
+                c.acp.held.push(HeldPrompt { input_id: item.id.clone(), request: id.clone() })
+                return .Null
+            }
+        }
+    }
+    let mid = kc.id()
+    let error = c.offer(move input, false, mid)
+    if error != "" { return acp.acp_error(id, -32603, error) }
+    c.acp.held.push(HeldPrompt { input_id: mid, request: id.clone() })
+    .Null
+}
+
+priv fn acp_cancel_submission(mut live: Live, request: std.json.Value) needs { Engine } {
+    if request.is_null() { return }
+    for i in 0..live.chats.len() {
+        for j in 0..live.chats[i].acp.held.len() {
+            if live.chats[i].acp.held[j].request != request { continue }
+            let removed = live.chats[i].acp.held.remove(j) ?? return
+            acp.write(acp.acp_error(request, -32800, "Request cancelled"))
+            for other in live.chats[i].acp.held { if other.input_id == removed.input_id { return } }
+            for k in 0..live.chats[i].inbox.steer.len() {
+                if live.chats[i].inbox.steer[k].id == removed.input_id {
+                    let _ = live.chats[i].inbox.steer.remove(k) ?? return
+                    break
+                }
+            }
+            if live.chats[i].turn.phase == .Queued && live.chats[i].turn.id == removed.input_id {
+                let _ = live.chats[i].turn.finish(.Interrupted("cancelled"))
+                live.chats[i].turn.resume()
+                live.chats[i].schedule()
+            }
+            live.chats[i].session.dirty = true
+            live.chats[i].save()
+            return
+        }
+    }
+}
+
+priv fn acp_dispatch(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id: std.json.Value, p: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    let sid = json.str(p, "sessionId")
+    let required = !(op is .New | .List | .CancelRequest | .Options)
+    if sid == "" && (required || op == .Options && !json.get(p, "sessionId").is_null()) {
+        if id.is_null() { return .Null }
+        return acp.invalid(id, "Expected a session id")
+    }
+    if op is .New | .Resume | .Options | .Configure { live.check_config(true) }
+    match op {
+        .New | .Resume | .Options => return acp_setup(mut live, mut locks, op, id, p)
+        .List => return acp_list(live.home, p, id)
+        .Title => return live.acp_title(id, p)
+        .CancelRequest => { acp_cancel_submission(mut live, json.get(p, "requestId")); return .Null }
+        _ => ()
+    }
+    let .Some(i) = live.index(sid) else {
+        if op == .Close { return acp.ok(id, json.obj([])) }
+        if id.is_null() { return .Null }
+        return acp_not_found(id, sid)
+    }
+    if live.chats[i].surface != .Acp {
+        if id.is_null() { return .Null }
+        return acp_not_found(id, sid)
+    }
+    if op == .Configure {
+        let error = live.chats[i].session.write_meta()
+        if error != "" { return acp.acp_error(id, -32603, error) }
+    }
+    match op {
+        .Close => { live.close_branch(mut locks, i); acp.ok(id, json.obj([])) }
+        .Cancel => { live.cancel_branch(i); .Null }
+        .Prompt => acp_submit(mut live.chats[i], id, p)
+        .Configure => {
+            let error = live.chats[i].configure(live.settings.config, p)
+            if error != "" { return acp.invalid(id, error) }
+            live.chats[i].save()
+            if live.chats[i].session.fault != "" { return acp.acp_error(id, -32603, live.chats[i].session.fault) }
+            let options = acp_config_options(live.settings.config, live.chats[i].chosen(live.settings.config))
+            acp.ok(id, json.obj([("configOptions", options)]))
+        }
+        _ => acp.acp_error(id, -32601, "Method not found")
+    }
+}
+
+pub fn Live.receive(mut live: Live, mut locks: sessions.Locks, line: str) needs { Engine } {
+    match acp.decode(mut live.acp, line) {
+        .Ignore => ()
+        .Send(msg) => acp.write(msg)
+        .Call { op, id, params } => acp.write(acp_dispatch(mut live, mut locks, op, id, params))
+        .Response(msg) => {
+            let .Some(id) = json.get(msg, "id").as_str() else { return }
+            for c in mut live.chats {
+                if c.acp.sid == "" { continue }
+                let .Some(pending) = c.turn.pending else { continue }
+                if pending.id != id { continue }
+                let answer: flow.Answer = match pending.prompt {
+                    .Permission => .Permission(acp.approved(msg))
+                    .Questions(_) => .Form(acp.answer(msg))
+                }
+                let _ = c.turn.respond(id, move answer)
+                break
+            }
+        }
+    }
+}

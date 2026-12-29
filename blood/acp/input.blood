@@ -1,0 +1,102 @@
+namespace acp
+
+pub fn text_block(text: str) -> std.json.Value {
+    json.obj([("type", json.s("text")), ("text", json.s(text))])
+}
+
+priv fn acp_image(mime: str, data: str) -> std.json.Value {
+    if !mime.starts_with("image/") || data == "" { return .Null }
+    if (std.enc.base64_decode_vec(data, .Standard) ?? []).is_empty() { return .Null }
+    json.obj([("type", json.s("image_url")), ("url", json.s("data:$mime;base64,$data"))])
+}
+
+// A link supplies context, never permission to read a file or fetch a URL.
+priv fn acp_part(block: std.json.Value) -> std.json.Value {
+    match json.str(block, "type") {
+        "text" => if json.get(block, "text").is_str() { text_block(json.str(block, "text")) } else { .Null }
+        "image" => acp_image(json.str(block, "mimeType"), json.str(block, "data"))
+        "resource_link" => {
+            let name = json.str(block, "name")
+            let uri = json.str(block, "uri")
+            if uri == "" || name == "" { return .Null }
+            text_block("[$name]($uri)")
+        }
+        "resource" => {
+            let resource = json.get(block, "resource")
+            let uri = json.str(resource, "uri")
+            if uri == "" { return .Null }
+            if json.get(resource, "text").is_str() {
+                let text = json.str(resource, "text")
+                return text_block("$uri\n$text")
+            }
+            let blob = json.str(resource, "blob")
+            let mime = json.str(resource, "mimeType")
+            if mime.starts_with("image/") { return acp_image(mime, blob) }
+            if blob == "" { return .Null }
+            let bytes = std.enc.base64_decode_vec(blob, .Standard) ?? return .Null
+            let text = bytes.to_str() ?? return .Null
+            text_block("$uri\n$text")
+        }
+        _ => .Null
+    }
+}
+
+pub fn input(params: std.json.Value) -> Option<flow.Input> {
+    let blocks = json.array(params, "prompt")
+    if blocks.is_empty() { return .None }
+    let key = json.get(params, "idempotencyKey")
+    if !key.is_null() {
+        let value = key.as_str() ?? ""
+        if value == "" || std.text.char_count(value) > 255 { return .None }
+    }
+    let parts: Vec<std.json.Value> = []
+    let text: Vec<str> = []
+    let originals = json.obj([])
+    for block in blocks {
+        let part = acp_part(block)
+        if part.is_null() { return .None }
+        if json.str(part, "type") == "text" { text.push(json.str(part, "text")) }
+        // Resource links, embedded context and annotations lose structure in model messages.
+        let kind = json.str(block, "type")
+        if !(kind == "text" && block.len() == 2 || kind == "image" && block.len() == 3) {
+            json.set(mut originals, "${parts.len()}", block)
+        }
+        parts.push(part)
+    }
+    .Some(.{
+        text: std.text.join(text, "\n"), parts: move parts, acp_key: key.as_str() ?? "",
+        acp_blocks: if originals.len() > 0 { move originals } else { .Null }
+    })
+}
+
+pub fn prior(events: Vec<std.json.Value>, key: str) -> str {
+    if key == "" { return "" }
+    for item in events {
+        if json.str(item, "type") != "UserMessage" { continue }
+        if item.get_view("data") is .Some(d) && json.str(d, "acp_key") == key { return json.str(d, "id") }
+    }
+    ""
+}
+
+pub fn message(sid: str, id: str, kind: str, blocks: Vec<std.json.Value>) -> std.json.Value {
+    update(sid, kind, json.obj([("messageId", json.s(id)), ("content", json.arr(blocks))]))
+}
+
+pub fn chunk(sid: str, id: str, thought: bool, text: str) -> std.json.Value {
+    let kind = if thought { "agent_thought_chunk" } else { "agent_message_chunk" }
+    update(sid, kind, json.obj([("messageId", json.s(id)), ("content", text_block(text))]))
+}
+
+pub fn part_block(part: std.json.Value) -> std.json.Value {
+    match json.str(part, "type") {
+        "text" | "thinking_text" => text_block(json.str(part, "text"))
+        "image_url" => {
+            let url = json.str(part, "url")
+            let offset = url.find(";base64,") ?? 0
+            if !url.starts_with("data:image/") || offset < 6 { return text_block("[image]") }
+            json.obj([("type", json.s("image")), ("mimeType", json.s(url[5..offset].clone())), ("data", json.s(url[offset + 8..].clone()))])
+        }
+        "image_file" => text_block("[image: ${json.str(part, "file_path")}]")
+        _ => .Null
+    }
+}

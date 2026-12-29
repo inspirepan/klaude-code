@@ -1,0 +1,160 @@
+namespace runtime
+
+pub struct TerminalFeed {
+    pub events: Vec<flow.TerminalEvent> = []
+    pub menu_dirty: bool = false
+    pub queries: Vec<TaskQuery> = []
+    pub destination: Option<std.json.Value> = .None
+}
+
+pub bundle Engine = {
+    std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio,
+    std.sys.Threads, std.sys.Dns, peer.KcHost, net.KcIO, shell.KcShell, mcp.KcMcp, llm.KcWs, retrieval.Cache, auth.Refresh
+}
+
+pub struct Chat {
+    pub session: SessionLog
+    pub surface: flow.Surface
+    pub turn: flow.Turn = flow.Turn.new()
+    pub inbox: InputQueue = InputQueue {}
+    pub terminal: TerminalFeed = TerminalFeed {}
+    pub acp: AcpChannel = AcpChannel {}
+    pub model: ModelChoice = ModelChoice {}
+    pub link: ModelLink = ModelLink {}
+    pub run: ReplyRun = ReplyRun {}
+    pub step: ModelStep
+    pub plan: ToolPlan = ToolPlan {}
+    pub jobs: SessionJobs = SessionJobs {}
+    pub aux: AuxiliaryJobs = AuxiliaryJobs {}
+    pub closing: bool = false
+}
+
+pub struct Live {
+    pub home: str
+    pub settings: cfg.Watch
+    pub check_config_at: u64 = 0
+    pub awake: SleepGuard = SleepGuard {}
+    pub peer: peer.Server
+    pub chats: Vec<Chat> = []
+    pub acp: acp.Wire = acp.Wire {}
+    pub active: str = ""
+    pub created_sessions: Vec<std.json.Value> = []
+    pub exit_dir: str = ""
+    pub default_model: str = ""
+    pub vanilla: bool = false
+    pub stopping: bool = false
+    pub requests: Vec<PeerQuery> = []
+}
+
+pub fn Live.index(live: Live, id: str) -> Option<u64> {
+    for i in 0..live.chats.len() {
+        if live.chats[i].session.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn envelope(kind: str, data: std.json.Value) -> std.json.Value {
+    json.obj([("type", json.s(kind)), ("data", data.clone())])
+}
+
+pub fn Chat.terminal_feed(c: Chat) -> bool {
+    c.surface == .Terminal || (c.jobs.child is .Some(run) && run.terminal)
+}
+
+pub fn Chat.show(mut c: Chat, move event: flow.TerminalEvent) {
+    if c.surface == .Terminal { c.terminal.events.push(move event) }
+}
+
+pub fn Chat.notify(mut c: Chat, text: str, error: bool = false) {
+    if c.surface == .Acp {
+        c.acp.frames.push(acp.notice(c.session.id, text, if error { .Error } else { .Info }))
+    } else if c.terminal_feed() {
+        if error { c.terminal.events.push(.Error { session_id: c.session.id.clone(), text: text.clone() }) }
+        else { c.terminal.events.push(.Notice { session_id: c.session.id.clone(), text: text.clone() }) }
+    }
+}
+
+pub fn Chat.record(mut c: Chat, kind: str, data: std.json.Value) needs { std.sys.Fs } {
+    c.record_row(envelope(kind, data))
+}
+
+pub fn Chat.record_row(mut c: Chat, move row: std.json.Value) needs { std.sys.Fs } {
+    c.session.remember(row)
+    if c.session.fault != "" { return }
+    let kind = json.str(row, "type")
+    if c.surface == .Acp && kind == "UserMessage" {
+        c.acp.frames.append_move(acp.entry(c.session.id, row, c.session.history.len() - 1, c.acp.client.inbox))
+    }
+    if !c.terminal_feed() { return }
+    if kind == "DeveloperMessage" {
+        let .Some(data) = row.get_view("data") else { return }
+        let extra = json.get(data, "ui_extra")
+        if extra.is_null() { return }
+        row = envelope(kind, json.obj([("ui_extra", move extra)]))
+    }
+    if c.surface == .Terminal { json.set(mut row, "raw_index", json.u(c.session.history.len() - 1)) }
+    else {
+        if kind == "UserMessage" && row.get_view("data") is .Some(input) && json.str(input, "source") == "" { return }
+        if kind == "TaskMetadataItem" || kind == "TaskFileChangeSummaryEntry" || kind == "CacheHitRateEntry" { return }
+        json.set(mut row, "session_id", json.s(c.session.id))
+    }
+    c.terminal.events.push(.Protocol(move row))
+}
+
+pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config: std.json.Value,
+    vanilla: bool, parent_provider: str = "") -> Chat
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = json.str(meta, "id")
+    let cwd = json.str(meta, "work_dir")
+    let dir = sessions.dir(home, cwd, id)
+    let agent = json.get(meta, "agent_type").as_str() ?? "main"
+    let record = sessions.restore(meta, id, cwd, kc.now())
+    sessions.recover_inputs(mut record)
+    let chat = Chat {
+        surface, turn: flow.turn_restore(sessions.runtime(record)),
+        inbox: .{ steer: sessions.inputs(record, "follow_up_queue"), follow: sessions.inputs(record, "pending_follow_ups") },
+        session: .{ home: home.clone(), id, cwd, agent, vanilla, dir: dir.clone(), meta: record, history: sessions.events(dir) },
+        step: .{ stream: llm.new_stream(.Null) }
+    }
+    let usage = sessions.last_usage(chat.session.history)
+    if usage.is_null() { json.remove(mut chat.session.meta, "last_request_usage") }
+    else { json.set(mut chat.session.meta, "last_request_usage", usage) }
+    let selector = json.str(meta, "model_config_name")
+    let chain = json.bool(meta, "model_from_role") && cfg.role_preference(config, chat.session.agent).is_array()
+    chat.model.candidates = cfg.candidates(config, if chain { "" } else { selector }, chat.session.agent)
+    if surface == .Child && chat.model.candidates.is_empty() {
+        // Explicit overrides are validated before spawn. A stale role uses the global default.
+        chat.model.candidates = cfg.candidates(config, "", "main")
+    } else if parent_provider != "" && !selector.contains("@") && chat.model.candidates.len() > 1 {
+        // Preserve the role's model order and each provider's fallback position.
+        let leading = json.str(chat.model.candidates[0], "model_name")
+        chat.model.candidates.sort_by_key { item =>
+            if json.str(item, "model_name") != leading { 2u64 }
+            else if json.str(item, "provider_name") == parent_provider { 0u64 }
+            else { 1u64 }
+        }
+    }
+    if !chat.model.candidates.is_empty() { chat.model.current = chat.model.candidates[0].clone() }
+    chat.model.effort = json.str(chat.session.meta, "model_effort")
+    chat.model.speed = json.str(meta, "model_speed")
+    chat
+}
+
+pub fn Chat.work(c: Chat) -> flow.Activity {
+    let info = c.turn.activity(c.queue_ready())
+    for task in c.jobs.tasks {
+        if task.active() && task.reference.kind == .Agent { info.agents += 1 }
+    }
+    info.has_report = c.jobs.reports.pending()
+    if c.turn.pause_reason != "" && !info.has_report && info.agents == 0 && json.has(c.session.meta, "headless_queued_turn") {
+        info.queued = true
+    }
+    for shell in c.jobs.shells {
+        if shell.active() { info.shells += 1 }
+    }
+    if c.turn.pending is .Some(waiting) { info.pending.push(.{ session_id: c.session.id.clone(), request_id: waiting.id.clone() }) }
+    info.peer_limited = c.turn.peer_turns >= 3 && peer_agent_batch(c.inbox.steer)
+    info
+}
+
+pub fn Chat.busy(c: Chat) -> bool { c.turn.phase != .Idle && c.turn.phase != .Closed }

@@ -1,0 +1,372 @@
+namespace shell
+
+priv fn shell_test_ready(task: Task) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } {
+    let deadline = shell_time_ms() + 2000
+    while !shell_test_page(task, 0, 1024).output.contains("ready") {
+        shell_test_tick(deadline)
+    }
+}
+
+priv fn shell_test_group_gone(task: Task) needs { KcShell, std.sys.Clock, std.test.Asserts } {
+    let leader = (task.snapshot.pid ?? 0).to_i32()
+    assert leader > 1
+    let deadline = shell_time_ms() + 500
+    while KcShell.group(leader, 0) != 0 {
+        shell_test_tick(deadline)
+    }
+}
+
+test "Bash hard timeout still runs while the host does not poll, including after handoff" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s("(sleep 0.45; echo leaked > leaked) & echo ready; wait")),
+                       ("wait_ms", json.u(10)), ("timeout_ms", json.u(150))])
+        let task = start(args, tmp.path(), tmp.join("owner")?)
+        let until = shell_time_ms() + 2000
+        while shell_observe(task, false) is .Running { shell_test_tick(until) }
+        shell_test_join(mut task)
+        assert !std.sys.Fs.exists(tmp.join("leaked")?)?
+        assert task.snapshot.background
+        assert task.snapshot.status == .TimedOut
+        assert (task.snapshot.reason.clone() ?? "").contains("150 ms")
+        assert shell_test_page(task, 0, 1024).output == "ready\n"
+        shell_test_group_gone(task)
+    }
+}
+
+test "Bash timeout and foreground cancellation preserve partial output and return distinct results" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        for interrupt in [true, false] {
+            let args = json.obj([("command", json.s("printf warning >&2; echo ready; sleep 4")),
+                           ("timeout_ms", if interrupt { .Null } else { json.u(180) })])
+            let task = start(args, tmp.path(), tmp.join("owner")?)
+            shell_test_ready(task)
+            if interrupt {
+                task.cancel()
+                let partial = interrupted_output(task)
+                assert partial.contains("[stdout before interrupt]\nready")
+                assert partial.contains("[stderr before interrupt]\nwarning")
+            }
+            shell_test_join(mut task)
+            shell_test_group_gone(task)
+            let reply = tool_result(task) ?? .Null
+            let text = json.str(reply, "output_text")
+            if interrupt {
+                assert json.str(reply, "status") == "aborted"
+                assert text.starts_with("Interrupted by user after ")
+                assert text.contains("[stdout before interrupt]\nready")
+                assert text.contains("[stderr before interrupt]\nwarning")
+            } else {
+                assert json.str(reply, "status") == "error"
+                assert text.starts_with("Timeout after 180 ms running: ")
+                assert text.contains("[stdout before timeout]\nready")
+                assert text.contains("[stderr before timeout]\nwarning")
+            }
+        }
+    }
+}
+
+test "Bash reaps group members retaining pipe writers after successful leader exit" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s("sleep 4 & echo finished"))])
+        let task = start(args, tmp.path(), tmp.join("owner")?)
+        shell_test_join(mut task)
+        assert task.snapshot.status == .Completed
+        assert json.str(tool_result(task) ?? .Null, "output_text") == "finished"
+        shell_test_group_gone(task)
+    }
+}
+
+test "Shell close requests all stops before waiting and escalates descendants that ignore TERM" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let tasks: Vec<Task> = []
+        for background in [false, true] {
+            let args = json.obj([("command", json.s("trap '' TERM; (sleep 5) & echo ready; wait")),
+                           ("timeout_ms", .Null), ("run_in_background", json.b(background))])
+            let task = start(args, tmp.path(), tmp.join("owner")?)
+            shell_test_ready(task)
+            tasks.push(task)
+        }
+        let before = shell_time_ms()
+        assert !close(mut tasks)
+        assert shell_time_ms() - before < 500
+        for task in tasks { assert task.snapshot.status == .Stopping }
+        while !close(mut tasks) {
+            shell_test_tick(before + 2500)
+        }
+        assert close(mut tasks)
+        for task in tasks {
+            assert (task.snapshot.reason.clone() ?? "") == "Stopped by user."
+            assert task.snapshot.status == .Stopped
+            assert task.snapshot.exit_code == .Some(-9)
+            assert shell_test_page(task, 0, 1024).output == "ready\n"
+            shell_test_group_gone(task)
+        }
+    }
+}
+
+test "Bash enforces both raw and UTF-8 output quotas without splitting codepoints" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        for command in [r#"printf '%1000s' x; sleep 4"#, r#"printf '你你你你你你你你你你'; sleep 4"#,
+                        r#"printf '\377\377\377\377\377\377\377\377\377\377' >&2; sleep 4"#] {
+            let task = shell_launch(ShellLaunch { command: command.clone(), max_bytes: 17 }, tmp.path(), tmp.join("owner")?)
+            shell_test_join(mut task)
+            shell_test_group_gone(task)
+            assert task.snapshot.status == .Failed
+            assert (task.snapshot.reason.clone() ?? "") == "Output quota exceeded (17 bytes)."
+            let log = std.sys.Fs.read_text(task.snapshot.output_path)?
+            assert log.len <= 17
+            assert log.len > 0
+        }
+    }
+}
+
+test "Bash inherits exports and startup hooks but keeps the terminal resume token private" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let work = tmp.join("with space")?
+        std.sys.Fs.create_dir(work)?
+        let hook = tmp.join("hook")?
+        std.sys.write_text(hook, "export HOOK_STATUS=loaded\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("BASH_ENV", hook)
+            std.sys.Env.Test.set("OSC7577_TOKEN", "resume-only")
+            std.sys.Env.Test.set("GITHUB_TOKEN", "fake-sensitive-value")
+            std.sys.Env.Test.set("KLAUDE_SESSION_ID", "parent")
+            std.sys.Env.Test.set("PAGER", "less")
+            std.sys.Env.Test.set("PROJECT_DIR", "$work/a=b")
+            std.sys.Env.Test.set("PROJECT_EMPTY", "")
+            let command = r#"test -n "$GITHUB_TOKEN" && test -z "${OSC7577_TOKEN+x}" && printf '%s|%s|%s|%s|%s' "$KLAUDE_SESSION_ID" "$TERM" "$PYTHONUNBUFFERED" "$PAGER" "$HOOK_STATUS"; echo ok > result; cd /"#
+            let task = start(json.obj([("command", json.s(command))]), work, tmp.join("owner")?)
+            shell_test_join(mut task)
+            assert json.str(tool_result(task) ?? .Null, "output_text") == "owner|dumb|1|cat|loaded"
+            assert std.sys.Fs.read_text("$work/result")? == "ok\n"
+            let probe = r#"cat result; if read line; then echo unexpected; fi; printf '%s|%s' "$PROJECT_DIR" "${PROJECT_EMPTY-unset}""#
+            let next = start(json.obj([("command", json.s(probe)), ("run_in_background", json.b(true))]), work, tmp.join("owner")?)
+            shell_test_join(mut next)
+            assert shell_test_page(next, 0, 1024).output == "ok\n$work/a=b|"
+            assert !snapshot(task).encode().contains("fake-sensitive-value")
+            assert !std.sys.Fs.read_text(task.snapshot.output_path)?.contains("fake-sensitive-value")
+        }
+    }
+}
+
+test "Only terminal commands can use interactive login and merged stderr" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("SHELL", "/bin/bash")
+            std.sys.Env.Test.set("KLAUDE_SESSION_ID", "parent")
+            std.sys.Env.Test.set("PYTHONUNBUFFERED", "parent")
+            std.sys.Env.Test.set("OSC7577_TOKEN", "resume-only")
+            std.sys.Env.Test.set("GITHUB_TOKEN", "fake-sensitive-value")
+            let command = r#"
+                shopt -q login_shell || exit 4
+                test -n "$GITHUB_TOKEN" && test -z "${OSC7577_TOKEN+x}" || exit 5
+                case "$-" in *i*) printf interactive;; *) printf tool;; esac
+                printf '|%s|%s|' "$KLAUDE_SESSION_ID" "$PYTHONUNBUFFERED"
+                printf diagnostic >&2
+            "#
+            let local = start_local(command, tmp.path(), session)
+            shell_test_join(mut local)
+            assert local.snapshot.status == .Completed && !local.snapshot.background
+            let base = shell_log_base(local)?
+            assert std.sys.Fs.read_text("$base.stdout")?.contains("interactive|parent|parent|diagnostic")
+            assert std.sys.Fs.read_text("$base.stderr")? == ""
+            assert !snapshot(local).encode().contains("fake-sensitive-value")
+            let args = json.obj([("command", json.s(command)), ("local", json.b(true)), ("mode", json.s("local"))])
+            let tool = start(args, tmp.path(), session)
+            shell_test_join(mut tool)
+            assert tool.snapshot.status == .Completed
+            assert json.str(tool_result(tool) ?? .Null, "output_text") == "tool|owner|1|\n[stderr]\ndiagnostic"
+        }
+    }
+}
+
+test "A cancelled local command keeps logs until the worker exits and releases its process group" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let task = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("SHELL", "/bin/bash")
+            start_local("echo ready; sleep 5; echo leaked > leaked", tmp.path(), session)
+        }
+        let tasks: Vec<Task> = [task]
+        shell_test_ready(tasks[0])
+        tasks[0].cancel()
+        release(mut tasks[0])
+        assert shell_prune_to(mut tasks, 0).expired.is_empty()
+        assert std.sys.Fs.exists(tasks[0].snapshot.output_path)?
+        shell_test_join(mut tasks[0])
+        shell_test_group_gone(tasks[0])
+        assert tasks[0].snapshot.status == .Stopped && !tasks[0].snapshot.background
+        assert !std.sys.Fs.exists(tmp.join("leaked")?)?
+        let result = shell_prune_to(mut tasks, 0)
+        assert result.expired.len() == 1 && result.error is .None && tasks.is_empty()
+        assert !std.sys.Fs.exists(result.expired[0].output_path)?
+    }
+}
+
+priv layer ShellFailSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "injected sync failure")
+    }
+    ..
+}
+
+priv layer ShellFailWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "injected write failure")
+    }
+    ..
+}
+
+test "Bash final storage errors take precedence over a successful command" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let first = provide { ShellFailSync } {
+            start(json.obj([("command", json.s("printf hello"))]), tmp.path(), session)
+        }
+        let second = provide { ShellFailWrite } {
+            start(json.obj([("command", json.s("printf problem; sleep 4"))]), tmp.path(), session)
+        }
+        let tasks: Vec<Task> = [first, second]
+        for task in mut tasks {
+            shell_test_join(mut task)
+            assert task.snapshot.status == .Failed
+            assert (task.snapshot.reason.clone() ?? "") == "Could not write shell output to persistent storage."
+            assert json.str(tool_result(task) ?? .Null, "status") == "error"
+            shell_test_group_gone(task)
+        }
+    }
+}
+
+test "Bash rejects invalid arguments and failed launches without command side effects" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let session = tmp.join("owner")?
+        for raw in [r#"{}"#, r#"{"command":123}"#, r#"{"command":"  "}"#,
+                    r#"{"command":"touch nope","wait_ms":-1}"#, r#"{"command":"touch nope","timeout_ms":false}"#,
+                    r#"{"command":"touch nope","run_in_background":"false"}"#,
+                    r#"{"command":"rm -rf missing"}"#, r#"{"command":"touch nope\u0000"}"#] {
+            let task = start(json.parse(raw), root, session)
+            assert task.poll()
+            assert task.snapshot.task_id == ""
+            assert json.str(tool_result(task) ?? .Null, "status") == "error"
+        }
+        let args = json.obj([("command", json.s("touch nope"))])
+        let no_dir = start(args, tmp.join("missing")?, session)
+        assert no_dir.snapshot.status == .Failed
+        std.sys.Fs.create_dir(session)?
+        std.sys.Fs.symlink(root, "$session/shell_tasks")?
+        let bad_log = start(args, root, session)
+        assert bad_log.snapshot.status == .Failed
+        assert !std.sys.Fs.exists(tmp.join("nope")?)?
+    }
+}
+
+test "Bash caps running tasks per session and releases all slots on close" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let args = json.obj([("command", json.s("sleep 5")), ("run_in_background", json.b(true))])
+        let tasks: Vec<Task> = []
+        for _ in 0..16 { tasks.push(start(args, tmp.path(), session)) }
+        let refused = start(args, tmp.path(), session)
+        let other = start(args, tmp.path(), tmp.join("other")?)
+        assert (refused.snapshot.reason.clone() ?? "").contains("limit reached")
+        assert other.active()
+        tasks.push(other)
+        let deadline = shell_time_ms() + 4000
+        while !close(mut tasks) {
+            shell_test_tick(deadline)
+        }
+        for task in tasks {
+            assert task.snapshot.status == .Stopped
+            shell_test_group_gone(task)
+        }
+        let retry = start(json.obj([("command", json.s("true"))]), tmp.path(), session)
+        shell_test_join(mut retry)
+        assert retry.snapshot.status == .Completed
+    }
+}
+
+// A leaked child writes after 150 ms. Observe the entire window on the real clock.
+priv fn shell_test_no_late_write(path: str) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let until = shell_time_ms() + 250
+    while shell_time_ms() < until {
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert !std.sys.Fs.exists(path)?
+}
+
+test "A failed Bash launch releases the process, file descriptors, logs and session slot" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let args = json.obj([("command", json.s("sleep 0.15; echo late > leaked"))])
+        let fds = if std.os.linux() { "/proc/self/fd" } else { "/dev/fd" }
+        let before = std.sys.Fs.list(fds)?.len()
+        for _ in 0..4 {
+            let no_process = provide { std.sys.Process.Test } { start(args, tmp.path(), session) }
+            let no_thread = provide { std.sys.Threads.Denied } { start(args, tmp.path(), session) }
+            for task in [no_process, no_thread] {
+                assert task.snapshot.status == .Failed
+                assert task.snapshot.task_id == ""
+                assert json.str(tool_result(task) ?? .Null, "status") == "error"
+            }
+        }
+        let entries = std.sys.Fs.list("$session/shell_tasks")?
+        assert entries.len() == 1
+        let first_slot = std.sys.Fs.try_lock_path("$session/shell_tasks/slot-0")?
+        if move first_slot is .Some(slot) { std.sys.Fs.Lock.release(move slot) } else { assert false }
+        let task = start(json.obj([("command", json.s("true"))]), tmp.path(), session)
+        shell_test_join(mut task)
+        assert task.snapshot.status == .Completed
+        assert std.sys.Fs.list(fds)?.len() == before
+        shell_test_no_late_write(tmp.join("leaked")?)?
+    }
+}
+
+test "A shell stream creation conflict only removes files created by the failed attempt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.join("task")?
+        std.sys.write_text("$base.stderr", "original")?
+        let result = try shell_create_files(base)
+        if move result is .Ok(files) {
+            shell_close_files(move files)
+            assert false
+        }
+        assert !std.sys.Fs.exists("$base.log")?
+        assert !std.sys.Fs.exists("$base.stdout")?
+        assert std.sys.Fs.read_text("$base.stderr")? == "original"
+    }
+}

@@ -1,0 +1,438 @@
+namespace llm
+
+priv fn llm_test_reply(stop: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    let reply = llm_test_message("assistant", parts)
+    json.set(mut reply, "stop_reason", json.s(stop))
+    json.set(mut reply, "response_id", json.s("r"))
+    reply
+}
+
+test "LLM truncation balances all named calls without ever authorizing execution" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "gpt-5")
+        let s = new_stream(model)
+        let state = Recovery {}
+        let incomplete = llm_test_call("Edit", "t")
+        json.set(mut incomplete, "arguments_json", json.s("{"))
+        let invalid = llm_test_call("Write", "q")
+        json.set(mut invalid, "arguments_json", json.s("[1]"))
+        let reply = llm_test_reply("length", [
+            llm_text("first "), llm_test_call("Read", "r"), incomplete.clone(), llm_test_call("Skip", ""),
+            incomplete.clone(), invalid.clone(),
+        ])
+        let out = outcome(mut state, model, reply, s, "", false)
+        assert out.action == .Next && out.results.len() == 3 && out.prompt == kc.LLM_CONTINUE_LIMIT
+        assert state.continuations == 1 && out.text == "first "
+        let parts = json.array(out.assistant, "parts")
+        assert parts.len() == 5 && json.str(parts[1], "arguments_json") == r#"{"path":"a"}"#
+        assert json.str(parts[2], "arguments_json") == "{}" && json.str(parts[4], "arguments_json") == "{}"
+        assert json.str(json.array(reply, "parts")[2], "arguments_json") == "{"
+        assert json.str(out.results[0], "call_id") == "r" && json.str(out.results[1], "call_id") == "t"
+        assert json.str(out.results[2], "tool_name") == "Write"
+        for result in out.results {
+            assert json.str(result, "response_id") == "r" && json.str(result, "status") == "error"
+            assert json.str(result, "output_text") == LLM_TRUNCATED_TOOL && json.str(result, "created_at") != ""
+            assert json.str(result, "role") == "tool" && json.array(result, "parts").is_empty()
+        }
+        let next = outcome(mut state, model, llm_test_reply("length", [llm_text("second")]), s, "", false)
+        assert next.action == .Next && next.text == "first second" && state.continuations == 2
+        let last = outcome(mut state, model, llm_test_reply("length", [llm_text("!")]), s, "", false)
+        assert last.action == .Limit && last.notice.contains("Partial completion") && last.prompt == ""
+        assert last.text == "first second!" && !last.assistant.is_null()
+    }
+}
+
+test "LLM continuation handles a real incomplete Responses turn and later a complete answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "gpt-5")
+        let s = new_stream(model)
+        let state = Recovery {}
+        for line in [
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"a "}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"a","name":"Edit"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}"#,
+        ] { let _ = feed(mut s, line) }
+        let first = finish(mut s)
+        let result = outcome(mut state, model, first, s, "a ", true)
+        assert result.action == .Next && result.results.len() == 1
+        assert json.str(json.array(result.assistant, "parts")[1], "arguments_json") == "{}"
+        let clean = new_stream(model)
+        let end = outcome(mut state, model, llm_test_reply("stop", [llm_text("b")]), clean, "", false)
+        assert end.action == .Deliver && end.text == "a b"
+    }
+}
+
+test "LLM dropped stream persists one sanitized error and a text-only continuation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("openai", "gpt")
+        let stream = new_stream(model)
+        let state = Recovery {}
+        for line in [
+            r#"{"choices":[{"delta":{"content":"  A"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"not for history"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"B \n"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"Write","arguments":"do not persist"}}]}}]}"#,
+        ] { let _ = feed(mut stream, line) }
+        let failure = response_error(0, "Connection reset by peer, Bearer fake-credential", "")
+        json.set(mut failure, "headers", json.s("secret"))
+        assert received_output(stream)
+        let out = outcome(mut state, model, failure, stream, "fallback", false)
+        assert out.action == .Retry && out.delay_ns >= 900_000_000 && out.delay_ns <= 1_000_000_000
+        assert state.attempts == 1 && state.offline == 0
+        assert out.assistant.is_null() && out.results.is_empty()
+        assert out.prompt == "<assistant>\nAB\n</assistant>\n\n${kc.LLM_CONTINUE_ERROR}"
+        assert json.bool(out.failure, "had_reasoning") && json.str(out.failure, "created_at") != ""
+        assert !json.has(out.failure, "headers") && !out.failure.encode().contains("fake-credential")
+        assert json.str(out.failure, "error_kind") == "connection" && json.bool(out.failure, "retryable")
+        assert !out.notice.contains("fake-credential")
+        for i in 1..5 {
+            let retry = outcome(mut state, model, failure, stream, "", false)
+            assert retry.action == .Retry && state.attempts == i + 1
+        }
+        let abort = outcome(mut state, model, failure, stream, "", false)
+        assert abort.action == .Fail && abort.notice.contains("5 retries")
+        assert abort.prompt == out.prompt
+    }
+}
+
+test "LLM connectivity uses one monotonic 30-minute window and independent bounded retries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let model = llm_test_model("anthropic", "claude")
+        let stream = new_stream(model)
+        let state = Recovery {}
+        let offline = response_error(0, "Connection refused", "")
+        for i in 0..8 {
+            let out = outcome(mut state, model, offline, stream, "", false)
+            assert out.action == .Retry && out.prompt == "" && state.attempts == 0
+            assert state.offline == i + 1 && out.delay_ns <= 30_000_000_000
+            if i >= 5 { assert out.delay_ns >= 27_000_000_000 }
+        }
+        std.sys.Clock.Test.advance(std.time.millis(1_799_000))
+        let out = outcome(mut state, model, offline, stream, "", false)
+        assert out.action == .Retry
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let failed = outcome(mut state, model, offline, stream, "", false)
+        assert failed.action == .Fail && failed.notice.contains("30 minutes")
+        let server = response_error(503, "busy", "120")
+        let back = outcome(mut state, model, server, stream, "", false)
+        assert back.action == .Retry && back.delay_ns == 60_000_000_000 && state.offline == 0
+        let limited = outcome(mut state, model, response_error(429, "rate", "12"), stream, "", false)
+        assert limited.delay_ns == 12_000_000_000 && state.attempts == 2
+        let again = outcome(mut state, model, offline, stream, "", false)
+        assert again.action == .Retry && state.offline == 1 && state.attempts == 2
+        let ok = outcome(mut state, model, llm_test_reply("stop", [llm_text("done")]), stream, "", false)
+        assert ok.action == .Deliver && state.offline == 0 && state.attempts == 0
+    }
+}
+
+test "LLM Bedrock retries the same request twice before consuming an outer attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("bedrock", "claude")
+        let stream = new_stream(model)
+        let state = Recovery { bedrock_request: json.obj([("body", json.s("original"))]) }
+        let failure = response_error(503, "busy", "")
+        for i in 0..2 {
+            assert state.bedrock_http(503, "", "", "")
+            let out = outcome(mut state, model, failure, stream, "", false)
+            assert out.action == .Retry && out.failure.is_null() && out.notice == "" && out.prompt == ""
+            assert state.attempts == 0 && state.bedrock_attempts == i + 1 && json.str(state.bedrock_request, "body") == "original"
+            assert out.delay_ns >= (375_000_000u64 << i) && out.delay_ns <= (500_000_000u64 << i)
+        }
+        assert !state.bedrock_http(503, "", "12", "")
+        let outer = outcome(mut state, model, failure, stream, "", false)
+        assert outer.action == .Retry && !outer.failure.is_null() && state.attempts == 1
+        assert state.bedrock_request.is_null() && state.bedrock_attempts == 0
+        state.bedrock_request = json.obj([])
+        assert state.bedrock_http(409, "", "125", "10")
+        let retried = outcome(mut state, model, response_error(409, "conflict", ""), stream, "", false)
+        assert retried.delay_ns == 125_000_000 && state.attempts == 1
+        let ok = outcome(mut state, model, llm_test_reply("stop", [llm_text("done")]), stream, "", false)
+        assert ok.action == .Deliver && state.bedrock_request.is_null() && state.bedrock_attempts == 0
+    }
+}
+
+test "LLM Bedrock respects response headers and never replays a started stream" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("bedrock", "claude")
+        let stream = new_stream(model)
+        for status in [0u64, 408u64, 409u64, 429u64, 500u64, 503u64] {
+            let state = Recovery { bedrock_request: json.obj([]) }
+            assert state.bedrock_http(status, "", "invalid", "1.25")
+            let out = outcome(mut state, model, response_error(status, "busy", ""), stream, "", false)
+            assert out.delay_ns == 1_250_000_000 && out.failure.is_null()
+        }
+        let state = Recovery { bedrock_request: json.obj([]) }
+        assert state.bedrock_http(400, "true", "", "9999999")
+        let forced = outcome(mut state, model, response_error(400, "bad", ""), stream, "", false)
+        assert forced.delay_ns == 4_294_967_000_000_000 && forced.failure.is_null()
+        assert !state.bedrock_http(503, "false", "", "")
+        assert !outcome(mut state, model, response_error(503, "busy", ""), stream, "", false).failure.is_null()
+        state.bedrock_request = json.obj([])
+        assert !state.bedrock_http(200, "true", "", "")
+        let disconnected = response_error(0, "connection closed", "")
+        assert !outcome(mut state, model, disconnected, stream, "", false).failure.is_null()
+        state.bedrock_request = json.obj([])
+        assert state.bedrock_http(0, "", "", "")
+        let partial = outcome(mut state, model, disconnected, stream, "prefix", false)
+        assert !partial.failure.is_null() && partial.prompt.contains("prefix") && state.bedrock_request.is_null()
+    }
+}
+
+test "LLM protocol errors distinguish unclassified, permanent, and fallback failures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("openrouter", "x")
+        let stream = new_stream(model)
+        let state = Recovery {}
+        let unknown = json.obj([("error", json.s("unknown error"))])
+        let out = outcome(mut state, model, unknown, stream, "", false)
+        assert out.action == .Retry && !json.has(out.failure, "retryable")
+        let auth = outcome(mut state, model, response_error(401, "Unauthorized", ""), stream, "", false)
+        assert auth.action == .Fail && json.u64(auth.failure, "status_code") == 401
+        let bad = json.obj([("error", json.s("Invalid assistant message: content or tool_calls must be set"))])
+        assert outcome(mut state, model, bad, stream, "", false).action == .Fail
+        let quota = response_error(429, r#"{"error":{"code":"insufficient_quota","message":"unavailable"}}"#, "")
+        let moved = outcome(mut state, model, quota, stream, "", false)
+        assert moved.action == .Fallback && !json.has(moved.failure, "fallback") && state.attempts == 0
+        let routing = response_error(404, "No allowed providers.\nprovider details", "")
+        let next = outcome(mut state, model, routing, stream, "", false)
+        assert next.action == .Fallback && next.notice == "No allowed providers."
+    }
+}
+
+test "LLM usage-only reasoning lowers effort transiently, then returns to profile defaults" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "gpt-5")
+        json.set(mut model, "effort", json.s("xhigh"))
+        let state = Recovery {}
+        let s = new_stream(model)
+        let _ = feed(mut s, r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"output_tokens":128,"output_tokens_details":{"reasoning_tokens":128}}}}"#)
+        let reply = finish(mut s)
+        assert received_output(s) && json.array(reply, "parts").is_empty()
+        let lowered = outcome(mut state, model, reply, s, "", false)
+        assert lowered.action == .Next && lowered.assistant.is_null() && lowered.prompt == ""
+        assert state.effort == "high" && state.continuations == 0 && state.attempts == 0
+        let transient = effort_override(model, state)
+        assert json.str(transient, "effort") == "high" && json.str(json.get(transient, "thinking"), "reasoning_effort") == "high"
+        assert !json.has(model, "thinking") && json.str(model, "effort") == "xhigh"
+        let timeout = response_error(408, "Request timeout", "")
+        let retry = outcome(mut state, transient, timeout, s, "", false)
+        assert retry.action == .Next && json.bool(retry.failure, "had_reasoning")
+        assert state.effort == "medium" && retry.delay_ns == 0 && state.attempts == 0
+        let capped = outcome(mut state, model, timeout, s, "", false)
+        assert capped.action == .Retry && state.attempts == 1 && state.effort == "medium"
+        let done = outcome(mut state, model, llm_test_reply("stop", [llm_text("ok")]), s, "", false)
+        assert done.action == .Deliver && state.effort == "" && effort_override(model, state) == model
+    }
+}
+
+test "LLM hidden signatures trigger effort reduction only until output is visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "gpt-5")
+        json.set(mut model, "thinking", json.obj([("reasoning_effort", json.s("high")), ("budget_tokens", json.u(2048))]))
+        let state = Recovery {}
+        let stream = new_stream(model)
+        let signature = json.parse(r#"{"type":"thinking_signature","signature":"encrypted"}"#)
+        let reply = llm_test_reply("length", [signature.clone()])
+        let lower = outcome(mut state, model, reply, stream, "", false)
+        assert lower.action == .Next && lower.prompt == "" && state.effort == "medium"
+        assert json.u64(json.get(effort_override(model, state), "thinking"), "budget_tokens") == 2048
+        let floor = outcome(mut state, model, reply, stream, "", false)
+        assert floor.action == .Next && floor.assistant.is_null() && floor.prompt == kc.LLM_CONTINUE_LIMIT
+        assert state.continuations == 1 && state.effort == ""
+        let visible = outcome(mut state, model, llm_test_reply("length", [signature.clone(), llm_text("part")]), stream, "", false)
+        assert visible.action == .Next && visible.prompt == kc.LLM_CONTINUE_LIMIT && !visible.assistant.is_null()
+        let _ = feed(mut stream, r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"a","name":"Read"}}"#)
+        let timeout = response_error(408, "timeout", "")
+        json.set(mut timeout, "had_reasoning", json.b(true))
+        let announced = outcome(mut state, model, timeout, stream, "", false)
+        assert announced.action == .Retry && state.effort == "" && received_output(stream)
+    }
+}
+
+test "LLM empty, intermediate, interrupted and pending turns remain distinct" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("responses", "gpt-5")
+        let s = new_stream(model)
+        let state = Recovery {}
+        let empty = llm_test_reply("stop", [])
+        let thought = llm_test_reply("stop", [json.parse(r#"{"type":"thinking_text","text":"only a thought"}"#)])
+        for reply in [empty.clone(), thought.clone(), llm_test_reply("stop", [llm_text("  ")])] {
+            let out = outcome(mut state, model, reply, s, "", false)
+            assert out.action == .Next && out.prompt == kc.LLM_CONTINUE_EMPTY && out.assistant == reply
+        }
+        let exhausted = outcome(mut state, model, empty, s, "", false)
+        assert exhausted.action == .Deliver && exhausted.prompt == "" && state.empty == 0
+        let pending = outcome(mut state, model, thought, s, "", true)
+        assert pending.action == .Deliver && pending.prompt == "" && state.empty == 0
+        let intermediate = llm_test_reply("stop", [llm_text("progress")])
+        json.set(mut intermediate, "end_turn", json.b(false))
+        let next = outcome(mut state, model, intermediate, s, "", false)
+        assert next.action == .Next && next.prompt == "" && next.assistant == intermediate
+        let calls = llm_test_reply("tool_use", [llm_test_call("Edit", "t")])
+        json.set(mut calls, "end_turn", json.b(false))
+        assert outcome(mut state, model, calls, s, "", false).action == .Deliver
+        json.set(mut calls, "stop_reason", json.s("aborted"))
+        let aborted = outcome(mut state, model, calls, s, "", false)
+        assert aborted.action == .Interrupt && aborted.assistant == calls && aborted.results.is_empty()
+        let steered = outcome(mut state, model, calls, s, "", true)
+        assert steered.action == .Next && steered.prompt == ""
+        let blank = outcome(mut state, model, llm_test_reply("aborted", []), s, "", false)
+        assert blank.action == .Interrupt && blank.assistant.is_null()
+    }
+}
+
+test "LLM auxiliary retry is limited to one pre-output attempt" {
+    provide { std.sys.Clock.Fixed } {
+        let rate = response_error(429, "limited", "10")
+        assert aux_retry(rate, false, 0) == 1_000_000_000
+        assert aux_retry(rate, true, 0) == 0 && aux_retry(rate, false, 1) == 0
+        json.set(mut rate, "had_reasoning", json.b(true))
+        assert aux_retry(rate, false, 0) == 0
+        assert aux_retry(response_error(401, "unauthorized", ""), false, 0) == 0
+        assert aux_retry(response_error(503, "busy", ""), false, 0) == 250_000_000
+        assert aux_retry(json.obj([("error", json.s("RemoteProtocolError"))]), false, 0) == 250_000_000
+        assert aux_retry(json.obj([("error", json.s("unknown"))]), false, 0) == 0
+    }
+}
+
+test "LLM DeepSeek emits a single empty thought only for enabled tool-use turns" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tool = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"r","name":"Read"}}"#
+        let delta = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#
+        for mode in ["enabled", "disabled", "absent", "other", "existing", "stop"] {
+            let model = llm_test_model("anthropic", if mode == "other" { "claude" } else { "deepseek-v4-pro" })
+            if mode != "absent" {
+                let kind = if mode == "disabled" { "disabled" } else { "enabled" }
+                json.set(mut model, "thinking", json.obj([("type", json.s(kind))]))
+            }
+            let stream = new_stream(model)
+            if mode == "existing" {
+                let _ = feed(mut stream, r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#)
+                let _ = feed(mut stream, r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"check"}}"#)
+            }
+            let stop = if mode == "stop" { "end_turn" } else { "tool_use" }
+            let terminal = json.obj([("type", json.s("message_delta")), ("delta", json.obj([("stop_reason", json.s(stop))]))])
+            for line in [tool.clone(), delta.clone(), terminal.encode(), r#"{"type":"message_stop"}"#] { let _ = feed(mut stream, line) }
+            let reply = finish(mut stream)
+            let parts = json.array(reply, "parts")
+            if mode == "enabled" || mode == "existing" {
+                assert parts.len() == 2 && json.str(parts[0], "type") == "thinking_text"
+                assert json.str(parts[0], "model_id") == "deepseek-v4-pro"
+                assert json.str(parts[0], "text") == (if mode == "enabled" { "" } else { "check" })
+                assert has_reasoning(stream) == (mode == "existing")
+            } else { assert parts.len() == 1 }
+            assert json.str(parts[parts.len() - 1], "type") == "tool_call"
+            let state = Recovery {}
+            assert outcome(mut state, model, reply, stream, "", false).action == .Deliver
+        }
+    }
+}
+
+test "LLM hard cancel persists a single trimmed text without reasoning or open tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let stream = new_stream(llm_test_model("openai", "gpt"))
+        assert interrupted(stream, " \n") is .Null
+        assert json.array(interrupted(stream, " x "), "parts") == [llm_text("x")]
+        for raw in [
+            r#"{"id":"r","choices":[{"delta":{"content":" hi"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"hidden"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"!\n"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"t","function":{"name":"Write","arguments":"{"}}]}}]}"#,
+        ] { let _ = feed(mut stream, raw) }
+        let part = interrupted(stream, "ignored")
+        assert json.str(part, "stop_reason") == "aborted" && json.str(part, "response_id") == "r"
+        assert json.array(part, "parts") == [llm_text("hi!")] && !json.has(part, "usage")
+    }
+}
+
+test "LLM providers persist the same bounded error shape after a visible delta" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let chat = r#"{"choices":[{"delta":{"content":"shown"}}]}"#
+        let claude = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"shown"}}"#
+        let response = r#"{"type":"response.output_text.delta","output_index":0,"delta":"shown"}"#
+        let gemini = r#"{"candidates":[{"content":{"parts":[{"text":"shown"}]}}]}"#
+        let rate = r#"{"error":{"code":"rate_limit_exceeded","message":"rate limited"}}"#
+        for case in [
+            ("openai", chat.clone(), rate.clone()), ("openrouter", chat, rate),
+            ("responses", response.clone(), r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"rate limited"}}}"#),
+            ("chatgpt_oauth", response, r#"{"type":"error","code":"rate_limit_exceeded","message":"rate limited"}"#),
+            ("anthropic", claude.clone(), r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#),
+            ("bedrock", claude, r#"{"throttlingException":{"message":"rate limited"}}"#),
+            ("google", gemini, r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"rate limited"}}"#),
+        ] {
+            let model = llm_test_model(case.0, "unit")
+            let stream = new_stream(model)
+            let state = Recovery {}
+            let _ = feed(mut stream, case.1)
+            let _ = feed(mut stream, case.2)
+            assert failed(mut stream)
+            let failure = finish(mut stream)
+            let out = outcome(mut state, model, failure, stream, "", false)
+            assert out.action == .Retry && !json.bool(out.failure, "had_reasoning")
+            assert json.str(out.failure, "error_kind") == "rate_limit" && json.bool(out.failure, "retryable")
+            assert json.str(out.failure, "created_at") != "" && out.assistant.is_null() && out.results.is_empty()
+            assert out.prompt.starts_with("<assistant>\nshown\n</assistant>\n\n")
+        }
+    }
+}
+
+test "LLM persistence fills missing usage identity without replacing a routed provider" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("openrouter", "model")
+        let stream = new_stream(model)
+        let state = Recovery {}
+        let reply = llm_test_reply("stop", [llm_text("ok")])
+        json.set(mut reply, "usage", json.obj([]))
+        let out = outcome(mut state, model, reply, stream, "", false)
+        let usage = json.get(out.assistant, "usage")
+        assert json.str(usage, "provider") == "unit" && json.str(usage, "response_id") == "r"
+        assert json.str(usage, "model_name") == "model" && json.get(reply, "usage") == json.obj([])
+        json.set(mut reply, "usage", json.obj([("provider", json.s("openrouter/actual"))]))
+        let routed = outcome(mut state, model, reply, stream, "", false)
+        assert json.str(json.get(routed.assistant, "usage"), "provider") == "openrouter/actual"
+    }
+}
+
+test "LLM throughput needs at least 150ms from request to final token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let model = llm_test_model("openai", "local")
+        json.set(mut model, "provider_name", json.s("fixture"))
+        for ms in [0u64, 149, 150, 200] {
+            let stream = new_stream(model)
+            let state = Recovery {}
+            std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+            let _ = feed(mut stream, r#"data: {"id":"local","choices":[{"delta":{"content":"done"}}]}"#)
+            let _ = feed(mut stream, r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":24,"total_tokens":144}}"#)
+            let reply = finish(mut stream)
+            let out = outcome(mut state, model, reply, stream, "done", false)
+            let usage = json.get(out.assistant, "usage")
+            assert json.str(usage, "provider") == "fixture" && json.u64(usage, "total_tokens") == 144
+            assert json.f64(usage, "first_token_latency_ms") == ms.to_f64()
+            if ms < 150 { assert !json.has(usage, "throughput_tps") }
+            else { assert json.f64(usage, "throughput_tps") == (if ms == 150 { 160.0 } else { 120.0 }) }
+        }
+    }
+}
+
+test "LLM overflow and normal step errors draw from one retry budget" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let model = llm_test_model("openai", "gpt")
+        let stream = new_stream(model)
+        let state = Recovery {}
+        let busy = response_error(500, "fixture error", "")
+        let too_long = response_error(400, "prompt is too long", "")
+        let first = outcome(mut state, model, too_long, stream, "", false)
+        assert first.action == .Compact && state.attempts == 0
+        assert state.retry_step(first.notice) is .None
+        for i in 2..6 {
+            let next = outcome(mut state, model, busy, stream, "", false)
+            assert next.action == .Retry && state.attempts == i
+        }
+        let last = outcome(mut state, model, too_long, stream, "", false)
+        assert last.action == .Compact && state.attempts == 5
+        let error = state.retry_step(last.notice) ?? ""
+        assert error.contains("prompt is too long") && error.ends_with("Step failed after 5 retries.")
+        assert outcome(mut state, model, busy, stream, "", false).action == .Fail
+    }
+}

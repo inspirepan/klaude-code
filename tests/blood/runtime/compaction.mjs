@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { test } from "node:test";
+import { fixture } from "../acp/harness.mjs";
+
+const fork = (request) => JSON.stringify(request.body.messages.at(-1)).includes("meta-instruction for context compaction");
+const summaries = (c, id) => c.ledger(id).filter((e) => e.type === "CompactionEntry" || e.type === "LLMRequestEntry");
+const reject = (request, message, code = 400) => {
+  request.response.writeHead(code, { "Content-Type": "application/json" });
+  request.response.end(JSON.stringify({ error: { type: code === 400 ? "invalid_request_error" : "server_error", message } }));
+};
+
+async function history(t, size, configure) {
+  const c = await fixture(t);
+  if (configure) writeFileSync(c.configPath, configure(readFileSync(c.configPath, "utf8")));
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "earlier " + "E".repeat(31000)));
+  (await c.model()).finish("past answer");
+  await c.idle(sid);
+  const start = c.frames.length;
+  await c.reply(c.prompt(sid, "current " + "C".repeat(size)));
+  return { c, sid, start };
+}
+
+async function parallel(t) {
+  const state = await history(t, 83000);
+  const { c } = state;
+  const a = await c.model();
+  const b = await c.model();
+  assert.notEqual(fork(a), fork(b));
+  return { ...state, main: fork(a) ? b : a, summary: fork(a) ? a : b };
+}
+
+function crossThreshold(main) {
+  main.chunk({ content: "tool step " + "x".repeat(26000) });
+  main.tools({ id: "update", name: "TodoWrite", args: { todos: [] } });
+}
+
+test("early compaction runs alongside the agent and commits once on crossing the threshold", async (t) => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  summary.finish("## Ready\nbackground summary");
+  // A second live protocol exchange lets the HTTP pump finish the response.
+  await c.call("session/list", {});
+  await c.call("session/list", {});
+  assert.deepEqual(summaries(c, sid), []);
+  crossThreshold(main);
+  const next = await c.model();
+  assert.equal(fork(next), false);
+  const body = JSON.stringify(next.body.messages);
+  assert.match(body, /background summary/);
+  assert.match(body, /current C{200}/);
+  assert.doesNotMatch(body, /past answer/);
+  assert.equal(next.body.messages.at(-1).role, "tool");
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+  const log = summaries(c, sid);
+  assert.deepEqual(log.map((e) => e.type), ["LLMRequestEntry", "CompactionEntry"]);
+  assert.equal(log[0].data.request_id, log[1].data.request_id);
+  assert.equal(log[0].data.model, "offline-main");
+  assert.equal(log[0].data.label, "fork");
+  assert.doesNotMatch(JSON.stringify(log[0]), /fake-acp-only|C{100}|E{100}/);
+  assert.equal(c.ledger(sid)[log[1].data.first_kept_line].type, "UserMessage");
+});
+
+test("unfinished precompaction is discarded at the threshold, never delaying the foreground summary", async (t) => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  crossThreshold(main);
+  const retry = await c.model();
+  assert.equal(fork(retry), true);
+  retry.finish("## Actual\nforeground answer");
+  const next = await c.model();
+  assert.match(JSON.stringify(next.body.messages), /foreground answer/);
+  assert.ok(summary.response.destroyed);
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+  assert.equal(summaries(c, sid).length, 2);
+});
+
+test("a finished turn discards its unused speculative log and summary", async (t) => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  summary.finish("## Discarded");
+  main.finish("all done");
+  await c.idle(sid, "end_turn", start);
+  assert.deepEqual(summaries(c, sid), []);
+});
+
+test("cancelling the foreground while a speculative summary reads closes both streams", async (t) => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled", start);
+  await c.call("session/list", {});
+  assert.ok(main.response.destroyed && summary.response.destroyed);
+  assert.deepEqual(summaries(c, sid), []);
+});
+
+for (const fix of ["accept", "bad format", "error"]) {
+  test("a long unstructured summary gets one optional formatting pass: " + fix, async (t) => {
+    const { c, sid, start } = await history(t, 105000);
+    const first = await c.model();
+    assert.ok(fork(first));
+    first.finish("original answer ".repeat(20));
+    const nudge = await c.model();
+    assert.match(JSON.stringify(nudge.body.messages.at(-1)), /Reformat your summary/);
+    assert.equal(nudge.body.messages.at(-2).role, "assistant");
+    if (fix === "error") reject(nudge, "fixture format error");
+    else nudge.finish(fix === "accept" ? "## Fixed\nformatted correctly" : "invalid repeat ".repeat(25));
+    const main = await c.model();
+    assert.match(JSON.stringify(main.body.messages), fix === "accept" ? /formatted correctly/ : /original answer/);
+    main.finish("done");
+    await c.idle(sid, "end_turn", start);
+    const log = summaries(c, sid);
+    assert.deepEqual(log.map((e) => e.data.label), ["fork", "fork_nudge", undefined]);
+    assert.equal(log[1].data.status, fix === "error" ? "error" : "completed");
+    assert.equal(log[0].data.request_id, log[2].data.request_id);
+  });
+}
+
+test("a failed threshold summary keeps the live turn and original uncompressed history", async (t) => {
+  const { c, sid, start } = await history(t, 105000);
+  const summary = await c.model();
+  assert.ok(fork(summary));
+  reject(summary, "summary request failed");
+  const main = await c.model();
+  assert.match(JSON.stringify(main.body.messages), /past answer/);
+  main.tools({ id: "update", name: "TodoWrite", args: { todos: [] } });
+  const next = await c.model();
+  assert.equal(next.body.messages.at(-1).role, "tool");
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+  const log = summaries(c, sid);
+  assert.equal(log.length, 1);
+  assert.equal(log[0].data.status, "error");
+});
+
+test("a truncated cache-sharing fork retries as a standalone summary", async (t) => {
+  const { c, sid, start } = await history(t, 105000);
+  const summary = await c.model();
+  assert.ok(fork(summary));
+  summary.finish("do not retain this", "length");
+  const standalone = await c.model();
+  assert.ok(!standalone.body.tools?.length);
+  assert.match(JSON.stringify(standalone.body.messages), /summarization assistant/);
+  standalone.finish("## Retried\nstandalone answer");
+  const main = await c.model();
+  assert.match(JSON.stringify(main.body.messages), /standalone answer/);
+  assert.doesNotMatch(JSON.stringify(main.body.messages), /do not retain this/);
+  main.finish("done");
+  await c.idle(sid, "end_turn", start);
+  const log = summaries(c, sid);
+  assert.deepEqual(log.map((e) => e.data.label), ["fork", "summary", undefined]);
+  assert.equal(log[1].data.request_id, log[2].data.request_id);
+});
+
+
+// Keep the newest input above the 20k-token retention target and below local precompaction.
+const beforeThreshold = (t, size) => history(t, size, s => s.replace("context_limit: 64000", "context_limit: 128000"));
+
+test("a provider overflow below the local threshold compacts and resumes the same input", async t => {
+  const { c, sid, start } = await beforeThreshold(t, 84000);
+  const main = await c.model();
+  assert.ok(!fork(main));
+  reject(main, "maximum context length is 32000 tokens");
+  const summary = await c.model();
+  assert.ok(fork(summary));
+  summary.finish("## Earlier work\nRecovered compact history");
+  const retry = await c.model();
+  const text = JSON.stringify(retry.body.messages);
+  assert.match(text, /Recovered compact history/);
+  assert.doesNotMatch(text, /past answer|maximum context length/);
+  assert.equal(text.match(/current C{200}/g)?.length, 1);
+  retry.finish("reply after overflow");
+  await c.idle(sid, "end_turn", start);
+  const log = summaries(c, sid);
+  assert.deepEqual(log.map(e => e.type), ["LLMRequestEntry", "CompactionEntry"]);
+  assert.equal(log[0].data.request_id, log[1].data.request_id);
+  const errors = c.ledger(sid).filter(e => e.type === "StreamErrorItem");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].data.error, /maximum context length/);
+});
+
+for (const size of [20, 84000]) {
+  test("an unrecoverable overflow leaves the source messages available, input length " + size, async t => {
+    const { c, sid, start } = await beforeThreshold(t, size);
+    reject(await c.model(), "prompt is too long");
+    if (size > 20) {
+      const summary = await c.model();
+      assert.ok(fork(summary));
+      reject(summary, "cannot summarize this conversation");
+    }
+    const state = await c.idle(sid, "error", start);
+    assert.match(state.error.message, /prompt is too long/);
+    assert.match(state.error.message, /Compaction failed while recovering from context overflow/);
+    assert.match(state.error.message, size > 20 ? /cannot summarize/ : /Nothing to compact/);
+    assert.ok(!summaries(c, sid).some(e => e.type === "CompactionEntry"));
+    const next = c.frames.length;
+    await c.reply(c.prompt(sid, "try this instead"));
+    const retry = await c.model();
+    const text = JSON.stringify(retry.body.messages);
+    assert.match(text, /past answer/);
+    assert.match(text, /try this instead/);
+    assert.doesNotMatch(text, /prompt is too long|cannot summarize/);
+    retry.finish("recovered");
+    await c.idle(sid, "end_turn", next);
+  });
+}
+
+for (const code of [400, 429]) {
+  test("overflow recovery uses one step retry even for HTTP " + code, async t => {
+    const { c, sid, start } = await beforeThreshold(t, 84000);
+    reject(await c.model(), "maximum context length is 32000 tokens", code);
+    const summary = await c.model();
+    assert.ok(fork(summary));
+    summary.finish("## Earlier work\nRecovered compact history");
+    reject(await c.model(), "fixture server failure", 500);
+    const retry = await c.wait("step retry", () =>
+      c.updates(sid, "notice", start).find(n => n.title.includes("Retrying")));
+    assert.match(retry.title, /^Retrying 2\/5 /);
+    c.send({ method: "session/cancel", params: { sessionId: sid } });
+    await c.idle(sid, "cancelled", start);
+  });
+}

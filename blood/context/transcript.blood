@@ -1,0 +1,248 @@
+namespace ctx
+
+priv fn ctx_omit_images(s: str) -> str {
+    if (std.text.find_fold_from(s, "data:image/", 0) ?? s.len()) == s.len() { return s.clone() }
+    strings.substitute(r#"(?i)data:image/[^\s,"'<>]*;base64,[a-z0-9+/=_%-]*"#, s, "[image omitted]")
+}
+
+priv fn ctx_strip_reminders(s: str) -> str {
+    if !s.contains("<system-reminder>") { return s.trim() }
+    strings.substitute("(?s)<system-reminder>.*?</system-reminder>", s, "").trim()
+}
+
+priv fn ctx_tool_ref(call: std.json.Value) -> str {
+    let name = json.str(call, "tool_name")
+    let args = json.parse(json.str(call, "arguments_json"))
+    for key in ["file_path", "path", "work_dir", "url"] {
+        let path = json.str(args, key)
+        if !path.is_empty() {
+            let short = strings.truncate(ctx_omit_images(path), 240, "...(truncated)")
+            return "$name $short"
+        }
+    }
+    name
+}
+
+priv fn ctx_images(msg: std.json.Value) -> str {
+    let images: Vec<str> = []
+    for part in json.array(msg, "parts") {
+        match json.str(part, "type") {
+            "image_url" => {
+                let url = json.str(part, "url")
+                if std.text.lower(url[0..std.text.floor_char_boundary(url, std.num.min(url.len(), 5u64))]) == "data:" {
+                    images.push("[image omitted]")
+                } else { images.push(move url) }
+            },
+            "image_file" => images.push(json.str(part, "file_path")),
+            _ => (),
+        }
+    }
+    if images.is_empty() { return "" }
+    let joined = std.text.join(images, ", ")
+    "image: $joined"
+}
+
+priv fn ctx_assistant(msg: std.json.Value, compact: bool) -> str {
+    let texts: Vec<str> = []
+    let thoughts: Vec<str> = []
+    let calls: Vec<str> = []
+    for part in json.array(msg, "parts") {
+        match json.str(part, "type") {
+            "text" => texts.push(ctx_omit_images(json.str(part, "text"))),
+            "thinking_text" if !compact => thoughts.push(ctx_omit_images(json.str(part, "text"))),
+            "tool_call" => {
+                if compact {
+                    let ref = ctx_tool_ref(part)
+                    calls.push("[$ref input omitted]")
+                } else {
+                    let name = json.str(part, "tool_name")
+                    let args = strings.truncate(ctx_omit_images(json.str(part, "arguments_json")), 2000, "...(truncated)")
+                    calls.push("$name($args)")
+                }
+            },
+            _ => (),
+        }
+    }
+    let blocks: Vec<str> = []
+    if !thoughts.is_empty() {
+        let thought = std.text.join(thoughts, "\n")
+        blocks.push("[Assistant thinking]: $thought")
+    }
+    if !texts.is_empty() {
+        let text = std.text.join(texts, "\n")
+        blocks.push("[Assistant]: $text")
+    }
+    if !calls.is_empty() {
+        let called = std.text.join(calls, "; ")
+        blocks.push("[Assistant tool calls]: $called")
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+priv fn ctx_serialize_message(msg: std.json.Value, compact: bool, include_images: bool) -> str {
+    let role = json.str(msg, "role")
+    if role == "assistant" { return ctx_assistant(msg, compact) }
+    if role == "tool" {
+        let output = strings.truncate(ctx_omit_images(json.str(msg, "output_text")), 4000, "...(truncated)")
+        return if output.is_empty() { "" } else { "[Tool result]: $output" }
+    }
+    let text = ctx_omit_images(kc.session_text(msg))
+    if role == "user" || role == "developer" { text = ctx_strip_reminders(text) }
+    if role == "user" && (text.is_empty() || include_images) {
+        let images = ctx_images(msg)
+        if !images.is_empty() {
+            if !text.is_empty() { text.push("\n") }
+            text.push(images)
+        }
+    }
+    if text.is_empty() { return "" }
+    match role {
+        "user" => "[User]: $text",
+        "developer" => "[Developer]: $text",
+        "system" => "[System]: $text",
+        _ => "",
+    }
+}
+
+pub fn serialize(messages: Vec<std.json.Value>) -> str {
+    let blocks: Vec<str> = []
+    for msg in messages {
+        let text = ctx_serialize_message(msg, false, false)
+        if !text.is_empty() { blocks.push(move text) }
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+priv fn ctx_trim_summary(text: str, budget: u64) -> str {
+    let marker = "\n[... omitted ...]\n"
+    if text.is_empty() || budget <= text_tokens(marker) { return "" }
+    let size = std.text.char_count(text)
+    let lo: u64 = 0
+    let hi = size
+    let retained = ""
+    while lo < hi {
+        let mid = lo + (hi - lo - 1) / 2
+        let head = strings.offset(text, mid / 2)
+        let tail = strings.offset(text, size - (mid - mid / 2))
+        let candidate = text[0..head].clone()
+        candidate.push(marker)
+        candidate.push(text[tail..text.len()])
+        if text_tokens(candidate) <= budget {
+            retained = move candidate
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    retained
+}
+
+priv struct CtxBlock {
+    text: str,
+    priority: u64,
+    tokens: u64,
+    compact: Option<str> = .None,
+    recent: bool = false,
+}
+
+priv fn ctx_block_size(text: str) -> u64 {
+    if text.is_empty() { 0 } else { text_tokens(text) + 2 }
+}
+
+// Keep the checkpoint and latest operator input until after tool chatter.
+priv fn ctx_fit_blocks(mut blocks: Vec<CtxBlock>, budget: u64) {
+    let used: u64 = 0
+    for block in blocks { used += block.tokens }
+    for recent in [false, true] {
+        for block in mut blocks {
+            if used <= budget { return }
+            if block.recent != recent { continue }
+            let .Some(short) = block.compact else { continue }
+            let reduced = ctx_block_size(short)
+            if reduced < block.tokens {
+                used -= block.tokens - reduced
+                block.tokens = reduced
+                block.text = short.clone()
+            }
+        }
+    }
+    for priority in 1..=5 {
+        for block in mut blocks {
+            if used <= budget { return }
+            if block.priority != priority { continue }
+            let wanted = block.tokens.saturating_sub(used - budget).saturating_sub(2)
+            used -= block.tokens
+            block.text = ctx_trim_summary(block.text, wanted)
+            block.tokens = ctx_block_size(block.text)
+            used += block.tokens
+        }
+    }
+}
+
+priv fn ctx_operator(msg: std.json.Value) -> bool {
+    let source = json.str(msg, "source")
+    json.str(msg, "role") == "user" && (source == "" || source == "user")
+}
+
+priv fn ctx_blocks(messages: Vec<std.json.Value>) -> Vec<CtxBlock> {
+    let blocks: Vec<CtxBlock> = []
+    let refs = Map<str, str>.new()
+    let last_user = messages.len()
+    for i in 0..messages.len() { if ctx_operator(messages[i]) { last_user = i } }
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if ctx_dead_length(msg) { continue }
+        let recent = i + 8 >= messages.len()
+        let priority: u64 = if recent { 2 } else { 1 }
+        let compact: Option<str> = .None
+        let role = json.str(msg, "role")
+        if ctx_operator(msg) {
+            priority = if i == last_user { 5 } else { 3 }
+        } else if role == "assistant" {
+            for call in json.array(msg, "parts") {
+                if json.str(call, "type") != "tool_call" { continue }
+                let ref = ctx_tool_ref(call)
+                if recent && ref != json.str(call, "tool_name") { priority = 3 }
+                refs.insert(json.str(call, "call_id"), move ref)
+            }
+            compact = .Some(ctx_assistant(msg, true))
+        } else if role == "tool" {
+            let ref = refs.get(json.str(msg, "call_id")) ?? ctx_or(json.str(msg, "tool_name"), "Tool result")
+            compact = .Some("[$ref output omitted]")
+            priority = 1
+        }
+        let text = ctx_serialize_message(msg, false, true)
+        if text.is_empty() { continue }
+        let tokens = ctx_block_size(text)
+        blocks.push(CtxBlock { text, priority, tokens, compact, recent })
+    }
+    blocks
+}
+
+priv fn ctx_fit_prompt(messages: Vec<std.json.Value>, instructions: str, previous: str,
+                       context_limit: u64, max_tokens: u64, scale: f64) -> str {
+    let limit = ctx_default(context_limit, 32768)
+    let safety = std.num.min(2048u64, std.num.max(128u64, limit / 20))
+    let prompt = ctx_omit_images(instructions)
+    let fixed = text_tokens("<conversation>\n\n</conversation>\n\n$prompt")
+    let overhead = max_tokens + safety + text_tokens(CTX_SUMMARIZATION_SYSTEM_PROMPT) + fixed + 8
+    if limit < overhead { return "" }
+    let budget = limit - overhead
+    if scale < 1.0 { budget = std.num.max(256u64, (budget.to_f64() * scale).to_u64()) }
+    let blocks = ctx_blocks(messages)
+    let checkpoint = ctx_omit_images(previous)
+    if !checkpoint.is_empty() {
+        budget = budget.saturating_sub(text_tokens("<previous-summary>\n\n</previous-summary>\n\n"))
+    }
+    let tokens = ctx_block_size(checkpoint)
+    blocks.push(CtxBlock { text: checkpoint, priority: 4, tokens })
+    ctx_fit_blocks(mut blocks, budget)
+    let saved = blocks[blocks.len() - 1].text
+    let lines: Vec<str> = []
+    for i in 0..(blocks.len() - 1) {
+        if !blocks[i].text.is_empty() { lines.push(blocks[i].text.clone()) }
+    }
+    let transcript = std.text.join(lines, "\n\n")
+    let out = "<conversation>\n$transcript\n</conversation>\n\n"
+    if !saved.is_empty() { out.push("<previous-summary>\n$saved\n</previous-summary>\n\n") }
+    out.push(prompt)
+    out
+}

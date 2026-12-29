@@ -1,0 +1,58 @@
+namespace cfg
+
+test "config YAML keeps explicit fields and resolves anchors, aliases and merge sequences" {
+    let doc = read_yaml("""
+        base: &base { label: "off", temperature: 0.25, enabled: yes }
+        second: &other { label: two, count: 42 }
+        row:
+          temperature: 0
+          <<: [*base, *other]
+          flag: off
+        list: [*other, null, 'true', "a: b", '中文']
+        text: |
+          first line
+          second line
+        """)?
+    let row = json.get(doc, "row")
+    assert json.str(row, "label") == "off"
+    assert !json.bool(row, "flag") && json.bool(row, "enabled")
+    assert json.u64(row, "count") == 42 && json.u64(row, "temperature") == 0
+    let yaml = cfg_yaml_dump(doc)
+    assert read_yaml(yaml)?.encode() == doc.encode()
+    assert read_yaml("# nothing\n")?.len() == 0
+}
+
+test "config YAML rejects invalid syntax, missing anchors and cycles" {
+    for source in ["a: [", "a: *missing", "a: &loop [*loop]", "a: {<<: 1}", "[not, object]"] {
+        let ok = try { read_yaml(source)?.is_object() } catch { Invalid { .. } => false }
+        assert !ok
+    }
+}
+
+test "config YAML parses the full builtin model asset" {
+    let source = provide { std.sys.SystemFs, std.sys.SystemEnv } { kc.asset("config/assets/builtin_config.yaml") }
+    assert source.len() > 0
+    let doc = read_yaml(source)?
+    let providers = json.array(doc, "provider_list")
+    assert providers.len() >= 10
+    assert json.str(providers[0], "provider_name") == "youtu-anthropic"
+    assert json.str(providers[2], "protocol") == "bedrock"
+    let models = json.array(providers[2], "model_list")
+    assert json.str(models[2], "model_name") == "opus"
+    assert json.str(models[2], "model_id").starts_with("global.anthropic")
+    assert json.get(models[2], "speeds").len() == 0
+    assert json.str(doc, "sub_agent_model_decision_tree").contains("specialized agents")
+}
+
+test "config YAML preserves YAML 1.1 numbers, quoted scalars, booleans and tagged strings" {
+    let doc = read_yaml("""
+        numbers: [012, -0xA, 0b101, 1:23, 2_000, 1.0e+3, !!int '9']
+        strings: [1e3, 09, 0o11, 1.0e3, !!str 01, "false", !!str on]
+        flags: [ON, yes, No, off, !!bool 'FALSE']
+        """)?
+    assert json.get(doc, "numbers") == json.parse("[10,-10,5,83,2000,1000.0,9]")
+    assert json.get(doc, "strings") == json.parse(r#"["1e3","09","0o11","1.0e3","01","false","on"]"#)
+    assert json.get(doc, "flags") == json.parse("[true,true,false,false,false]")
+    assert read_yaml(cfg_yaml_dump(doc))? == doc
+}
+

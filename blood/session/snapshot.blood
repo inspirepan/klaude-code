@@ -1,0 +1,58 @@
+namespace sessions
+
+// The wire view restores optional fields omitted by the on-disk codec.
+priv fn session_usage_view(raw: std.json.Value) -> std.json.Value {
+    if !raw.is_object() { return .Null }
+    let usage = std.json.object()
+    for key in ["input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens", "output_tokens"] {
+        usage.push(key, json.u(json.u64(raw, key)))
+    }
+    for key in ["context_size", "context_limit", "max_tokens", "throughput_tps", "first_token_latency_ms",
+                "cache_hit_rate", "input_cost", "output_cost", "cache_read_cost", "cache_write_cost", "response_id",
+                "provider", "task_duration_s", "created_at", "total_cost", "context_usage_percent"] {
+        usage.push(key, json.get(raw, key))
+    }
+    usage.push("currency", json.s(json.get(raw, "currency").as_str() ?? "USD"))
+    usage.push("model_name", json.s(json.str(raw, "model_name")))
+    usage.push("total_tokens", json.u(json.u64(raw, "input_tokens").saturating_add(json.u64(raw, "output_tokens"))))
+    usage.finish()
+}
+
+// Turns uses the same convention as the CLI: zero for latest, negative for the entire transcript.
+@derive(Copy)
+pub enum Output { Summary, Turns(i64) }
+
+pub fn snapshot_live(meta: std.json.Value, events: Vec<std.json.Value>, view: Output,
+    status: std.json.Value, pending: bool) -> std.json.Value {
+    let scan = scan(events)
+    let stats = session_stats(events, scan.active)
+    let state = if status.is_object() { status.clone() } else { offline_status(meta) }
+    let model = if json.str(meta, "model_config_name").is_empty() { json.get(meta, "model_name") } else { json.get(meta, "model_config_name") }
+    let result = json.obj([
+        ("id", json.get(meta, "id")), ("session_id", json.get(meta, "id")),
+        ("name", json.get(meta, "name")), ("group", json.get(meta, "group")),
+        ("agent_type", json.get(meta, "agent_type")), ("spawn_kind", json.get(meta, "spawn_kind")),
+        ("parent_session_id", json.get(meta, "parent_session_id")), ("state", json.get(state, "category")),
+        ("status", state.clone()), ("model", move model), ("work_dir", json.get(meta, "work_dir")),
+        ("title", json.get(meta, "title")), ("messages_count", json.u(stats.count)),
+        ("created_at", json.get(meta, "created_at")), ("updated_at", json.get(meta, "updated_at")),
+        ("archived", json.b(json.bool(meta, "archived"))), ("activity", json.get(state, "execution")), ("pending", json.b(pending)),
+        ("todos", session_todos(meta)), ("file_change_summary", session_file_summary(meta)),
+    ])
+    let .Turns(turns) = view else { return result }
+    let last = last_assistant(events, scan.active)
+    let output = if turns != 0 { session_transcript_from(events, scan.active, turns) } else { last.clone() }
+    json.set(mut result, "output", json.s(output))
+    let activity = session_activity(events, scan.active, "")
+    for key in json.keys(activity) { json.set(mut result, key, json.get(activity, key)) }
+    json.set(mut result, "last_assistant_message", json.s(last))
+    json.set(mut result, "current_tool_call", .Null)
+    json.set(mut result, "usage", session_usage_view(last_usage(events)))
+    json.set(mut result, "user_messages", json.arr(stats.users))
+    json.set(mut result, "user_message_count", json.u(stats.users.len()))
+    result
+}
+
+pub fn snapshot(meta: std.json.Value, events: Vec<std.json.Value>, turns: i64, transcript: bool) -> std.json.Value {
+    snapshot_live(meta, events, .Turns(if transcript { -1 } else { turns }), .Null, false)
+}

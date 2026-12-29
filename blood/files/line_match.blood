@@ -1,0 +1,92 @@
+namespace files
+
+@derive(Copy)
+priv struct FileWindow { a: u64, b: u64, stop_a: u64, stop_b: u64 }
+
+// Anchor on the longest contiguous match, with the earliest old, then new, start.
+// Frequent lines can extend an anchor, but cannot start one in a long file.
+priv fn file_anchor(a: Vec<view str>, b: Vec<view str>, index: Map<str, Vec<u64>>,
+                    window: FileWindow, cutoff: u64) -> FileWindow {
+    let ba = window.a
+    let bb = window.b
+    let length: u64 = 0
+    let row = Vec.filled<(u64, u64)>(window.stop_b - window.b + 1, (0, 0))
+    for i in window.a..window.stop_a {
+        let .Some(slot) = index.index_of_str_opt(a[i]) else { continue }
+        let hits = index.values_view()[slot].view_of()
+        if hits.len > cutoff { continue }
+        // Descending columns keep the preceding row available in the same buffer.
+        let p = std.slice.partition_point(hits) { j => j < window.stop_b }
+        while p > 0 {
+            p -= 1
+            let j = hits[p]
+            if j < window.b { break }
+            let col = j - window.b
+            let previous = row[col]
+            let n = if previous.0 == i { previous.1 + 1 } else { 1 }
+            row[col + 1] = (i + 1, n)
+            if n > length || (n == length && ba + n == i + 1) {
+                ba = i + 1 - n
+                bb = j + 1 - n
+                length = n
+            }
+        }
+    }
+    let ea = ba + length
+    let eb = bb + length
+    while ba > window.a && bb > window.b && a[ba - 1] == b[bb - 1] { ba -= 1; bb -= 1 }
+    while ea < window.stop_a && eb < window.stop_b && a[ea] == b[eb] { ea += 1; eb += 1 }
+    FileWindow { a: ba, b: bb, stop_a: ea, stop_b: eb }
+}
+
+priv fn file_opcodes(old: Vec<view str>, new: Vec<view str>, autojunk: bool) -> Vec<diff.Edit> {
+    let index = Map.new<str, Vec<u64>>()
+    let cutoff = if autojunk && new.len() >= 200 { new.len() / 100 + 1 } else { new.len() }
+    let pending: Vec<FileWindow> = []
+    if !old.is_empty() && !new.is_empty() {
+        for j in 0..new.len() {
+            let slot = index.ensure_str(new[j], [])
+            if index.values_view()[slot].len() <= cutoff { index.push_at(slot, j) }
+        }
+        pending.push(FileWindow { a: 0, b: 0, stop_a: old.len(), stop_b: new.len() })
+    }
+    let blocks: Vec<FileWindow> = []
+    while !pending.is_empty() {
+        let w = pending.pop() ?? break
+        let hit = file_anchor(old, new, index, w, cutoff)
+        if hit.a == hit.stop_a { continue }
+        blocks.push(hit)
+        if hit.a > w.a && hit.b > w.b {
+            pending.push(FileWindow { a: w.a, b: w.b, stop_a: hit.a, stop_b: hit.b })
+        }
+        if hit.stop_a < w.stop_a && hit.stop_b < w.stop_b {
+            pending.push(FileWindow { a: hit.stop_a, b: hit.stop_b, stop_a: w.stop_a, stop_b: w.stop_b })
+        }
+    }
+    blocks.sort_by_key { hit => hit.a }
+    blocks.push(FileWindow { a: old.len(), b: new.len(), stop_a: old.len(), stop_b: new.len() })
+    let edits: Vec<diff.Edit> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    for hit in blocks {
+        if hit.a > a {
+            edits.push(diff.Edit { op: .Delete, a_start: a, b_start: b, a_len: hit.a - a, b_len: 0 })
+        }
+        if hit.b > b {
+            edits.push(diff.Edit { op: .Insert, a_start: hit.a, b_start: b, a_len: 0, b_len: hit.b - b })
+        }
+        if hit.stop_a > hit.a {
+            let n = hit.stop_a - hit.a
+            if !edits.is_empty() && edits[edits.len() - 1].op == .Equal {
+                let i = edits.len() - 1
+                edits[i].a_len += n
+                edits[i].b_len += n
+            } else {
+                edits.push(diff.Edit { op: .Equal, a_start: hit.a, b_start: hit.b, a_len: n, b_len: n })
+            }
+        }
+        a = hit.stop_a
+        b = hit.stop_b
+    }
+    edits
+}

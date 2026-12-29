@@ -1,0 +1,54 @@
+namespace sessions
+
+priv fn session_store_queue(mut meta: std.json.Value, key: str, rows: Vec<std.json.Value>) {
+    if rows.is_empty() { json.remove(mut meta, key) }
+    else { json.set(mut meta, key, json.arr(rows)) }
+}
+
+// A completed input can still be on disk if the process exited before acknowledging its queue.
+pub fn recover_inputs(mut meta: std.json.Value) {
+    let facts = json.get(meta, "runtime")
+    let completed = json.str(facts, "completed_input_id")
+    let queued = json.str(json.get(meta, "headless_queued_turn"), "id")
+    if completed != "" {
+        let steer = json.array(meta, "follow_up_queue")
+        let start = 0u64
+        while start < steer.len() && json.str(steer[start], "id") == completed { start += 1 }
+        if start > 0 { session_store_queue(mut meta, "follow_up_queue", steer.slice(start, steer.len())) }
+        if queued == completed { json.remove(mut meta, "headless_queued_turn"); return }
+    }
+    if queued == "" || json.bool(json.get(facts, "control"), "paused") { return }
+    let active = json.get(facts, "active_turn")
+    // turn_restore handles started turns. A known, unstarted one can wait for unpause.
+    if json.bool(active, "started") || json.str(active, "id") == queued { return }
+    json.set(mut facts, "control", json.obj([("paused", json.b(true)), ("reason", json.s("execution_state_unknown"))]))
+    json.set(mut meta, "runtime", facts)
+}
+
+// Keep the receipt until the turn finishes, including when its user row was already appended.
+pub fn resume_queued(move queued: std.json.Value, mut steer: Vec<flow.QueuedInput>) {
+    let id = json.str(queued, "id")
+    if id == "" || steer.any({ item => item.id == id }) { return }
+    steer.insert(0, decode_input(move queued)) ?? ()
+}
+
+pub fn sync_inputs(mut meta: std.json.Value, facts: std.json.Value,
+    steer: Vec<flow.QueuedInput>, follow: Vec<flow.QueuedInput>) {
+    let id = json.str(json.get(meta, "headless_queued_turn"), "id")
+    let state = facts.clone()
+    if id != "" {
+        let old = json.get(json.get(meta, "runtime"), "active_turn")
+        if json.str(facts, "completed_input_id") == id {
+            json.remove(mut meta, "headless_queued_turn")
+        } else if json.get(facts, "active_turn").is_null() && json.str(old, "id") == id && !json.bool(old, "started") {
+            json.set(mut state, "active_turn", old)
+        }
+    }
+    json.set(mut meta, "runtime", state)
+    let rows: Vec<std.json.Value> = []
+    for item in steer {
+        if id == "" || item.id != id { rows.push(input_wire(item)) }
+    }
+    session_store_queue(mut meta, "follow_up_queue", rows)
+    session_store_queue(mut meta, "pending_follow_ups", follow.map { item => input_wire(item) })
+}

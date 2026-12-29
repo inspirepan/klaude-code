@@ -1,0 +1,179 @@
+namespace tui
+
+// Parse shell-quoted paths and VISUAL/EDITOR without evaluating shell code.
+priv fn tui_words(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let current = ""
+    let escaped = false
+    let quote = 0u32
+    for c in text.chars() {
+        if escaped {
+            current.push_char(c)
+            escaped = false
+        } else if c == 92 && quote != 39 { escaped = true }
+        else if quote == c { quote = 0 }
+        else if quote == 0 && (c == 34 || c == 39) { quote = if c == 34 { 34 } else { 39 } }
+        else if quote == 0 && std.text.is_whitespace(c) {
+            if current != "" {
+                result.push(current)
+                current = ""
+            }
+        } else { current.push_char(c) }
+    }
+    if quote != 0 || escaped { return [] }
+    if current != "" { result.push(current) }
+    result
+}
+
+priv fn tui_path(home: str, cwd: str, path: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.normalize("$home${path[1..]}") }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn tui_quote(path: str) -> str {
+    for c in path.chars() {
+        if std.text.is_whitespace(c) { return "\"$path\"" }
+    }
+    path.clone()
+}
+
+priv fn tui_is_image(path: str) -> bool {
+    let suffix = std.text.lower(std.path.extension(path) ?? "").trim_matches(".")
+    suffix == "png" || suffix == "jpg" || suffix == "jpeg" || suffix == "webp" || suffix == "gif"
+}
+
+// Classify the target while preserving the link name in the prompt.
+priv fn tui_path_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+}
+
+priv fn tui_path_marker(cwd: str, path: str, existing: bool) -> str needs { std.sys.Fs } {
+    let display = path.strip_prefix("$cwd/") ?? path.clone()
+    if tui_path_stat(path) is .Some(info) {
+        if info.kind is .Dir && !display.ends_with("/") { display.push("/") }
+        if info.kind is .File && tui_is_image(path) { return "[image ${tui_quote(display)}]" }
+    } else if existing { return "" }
+    "@${tui_quote(display)}"
+}
+
+priv fn tui_drop(text: str, home: str, cwd: str, paths: bool) -> str needs { std.sys.Fs } {
+    if text.contains("file://") {
+        let output = ""
+        let at = 0u64
+        loop {
+            let start = text.find_from("file://", at) ?? text.len()
+            output.push(text[at..start])
+            if start == text.len() { break }
+            let end = start + 7
+            loop {
+                if end == text.len() || std.text.is_ascii_space(text.byte(end)) { break }
+                end += 1
+            }
+            let stop = end
+            while stop > start + 7 && text.byte(stop - 1) < 128 && ")],.;:!?".contains(text[stop - 1..stop]) {
+                stop -= 1
+            }
+            let path = ""
+            let uri = text[start..stop]
+            if (uri.starts_with("file:///") || uri.starts_with("file://localhost/")) &&
+                (try std.url.parse_view(uri)) is .Ok(url) {
+                std.enc.push_percent_decode_lossy(mut path, url.path)
+            }
+            if path.starts_with("/") && tui_single(path) == path {
+                output.push(tui_path_marker(cwd, path, false))
+                output.push(text[stop..end])
+            } else { output.push(text[start..end]) }
+            at = end
+        }
+        return output.strip_suffix("\n") ?? output.clone()
+    }
+    if !paths || text.contains("@") || text.contains("[image ") { return text.clone() }
+    let result: Vec<str> = []
+    for word in tui_words(text) {
+        let token = tui_path_marker(cwd, tui_path(home, cwd, word), true)
+        if token == "" { return text.clone() }
+        result.push(token)
+    }
+    if result.len() == 0 { text.clone() } else { std.text.join(result, " ") }
+}
+
+priv fn tui_paste(mut store: TuiStore, data: str, home: str, cwd: str, shell: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock } {
+    let text = tui_sanitize(data)
+    let lines = text.lines().len()
+    let count = text.char_count()
+    if lines >= 20 || count >= 2000 {
+        let dir = "$home/.klaude/tmp"
+        let path = tui_temp(dir, "paste-", ".txt")
+        if (try tui_protect_dir(dir)) is .Ok(_) && (try tui_write_private(path, text, false)) is .Ok(_) {
+            tui_prune(dir, "paste-")
+            let meta = if lines >= 20 { "+$lines lines" } else { "$count chars" }
+            store.paste_id += 1
+            let marker = "[paste #${store.paste_id} $meta: $path]"
+            store.pastes.push((marker.clone(), path))
+            return "$marker "
+        }
+    }
+    let converted = tui_drop(text, home, cwd, !shell)
+    if text != converted && !converted.ends_with(" ") && !converted.ends_with("\n") { return "$converted " }
+    converted
+}
+
+// Rebuild only references to existing paste files in this home. Typed or
+// externally pasted markers must not become references by number alone.
+priv fn tui_restore_pastes(mut store: TuiStore, text: str, home: str) needs { std.sys.Fs } {
+    store.pastes.clear()
+    let at = 0u64
+    loop {
+        let start = text.find_from("[paste #", at) ?? break
+        at = start + 8
+        let end = tui_marker_end(text, start)
+        if end <= at { continue }
+        let parts = text[at..end - 1].clone().splitn(": ", 2)
+        at = end
+        if parts.len() != 2 { continue }
+        let id = std.num.parse_u32(parts[0].splitn(" ", 2)[0]) ?? 0
+        if id == 0 { continue }
+        let file = parts[1].strip_prefix("$home/.klaude/tmp/paste-") ?? ""
+        if file.contains("/") || !file.ends_with(".txt") { continue }
+        if (try std.sys.Fs.stat(parts[1])) is .Ok(info) && info.kind is .File {
+            store.paste_id = tui_max(store.paste_id, id.to_u64())
+            store.pastes.push((text[start..end].clone(), parts[1].clone()))
+        }
+    }
+}
+
+priv fn tui_expand_pastes(store: TuiStore, s: str) -> str {
+    let text = s.clone()
+    if !s.contains("[paste #") { return text }
+    for p in store.pastes {
+        if text.contains(p.0) {
+            let ref = "\n<system-reminder>The user pasted a large text block. It was saved to ${p.1}. Use the Read tool to inspect it.</system-reminder>\n"
+            text = text.replace(p.0, ref)
+        }
+    }
+    text
+}
+
+priv fn tui_images(text: str, home: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let images: Vec<str> = []
+    let i = 0u64
+    loop {
+        let start = text.find_from("[image ", i) ?? text.len()
+        if start == text.len() { break }
+        let end = tui_marker_end(text, start)
+        if end <= start {
+            i = start + 7
+            continue
+        }
+        let raw = text[start + 7..end - 1].clone().trim_matches("\"")
+        let path = tui_path(home, cwd, raw)
+        if tui_is_image(path) && tui_path_stat(path) is .Some(info) && info.kind is .File {
+            images.push(path)
+        }
+        i = end
+    }
+    images
+}

@@ -1,0 +1,207 @@
+namespace files
+
+priv struct FileStep {
+    kind: str
+    after: str = ""
+    target: str = ""
+}
+
+priv struct FilePlan {
+    path: str
+    original: FileText
+    steps: Vec<FileStep> = []
+}
+
+priv struct FileReport {
+    applied: Vec<str> = []
+    failures: Vec<str> = []
+    diff: FileDiffSet = FileDiffSet {}
+    io_failed: bool = false
+}
+
+priv fn file_patch_open(path: str, root: str) -> FileText
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    let source = file_resolve(path, root, true)?
+    let .Some(st) = file_stat(source)? else { fail FileError { message: "Missing File: $path" } }
+    if st.kind == .Dir { fail FileError { message: "Cannot apply patch to directory: $path" } }
+    file_load(source, true) catch {
+        FileError { message } => fail FileError { message: "Failed to read $path: $message" },
+        std.sys.IoError { kind, path: p } => fail FileError { message: "Failed to read $path: ${file_io_message(kind, p)}" },
+    }
+}
+
+priv fn file_step(section: FileSection, before: str) -> FileStep fails { FileError } {
+    if section.action == "Add" {
+        return FileStep { kind: "add", after: file_patch_add(section.body)? }
+    }
+    if section.action == "Delete" {
+        if !section.body.is_empty() { fail FileError { message: "Unknown Line: ${section.body[0]}" } }
+        return FileStep { kind: "delete" }
+    }
+    let moved = !section.body.is_empty() && section.body[0].starts_with("*** Move to: ")
+    let target = if moved { section.body[0].strip_prefix("*** Move to: ") ?? "" } else { "" }
+    let after = file_patch_update(before, section.body, if moved { 1 } else { 0 })?
+    FileStep { kind: "update", target, after }
+}
+
+// Validate all sections for one path in memory. A failed group publishes nothing.
+priv fn file_plan_group(group: FileGroup, root: str, mut moved: Map<str, FileText>) -> FilePlan
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    let add = group.sections[0].action == "Add"
+    let original = if moved.contains(group.path) { moved.take_or(group.path, FileText {}) }
+                   else if add { FileText {} } else { file_patch_open(group.path, root)? }
+    if add {
+        original.content = ""
+        if group.path == "" {
+            let body = group.sections[0].body
+            let line = if body.is_empty() { "*** End Patch" } else { body[0].clone() }
+            fail FileError { message: "Unknown Line: $line" }
+        }
+    }
+    let plan = FilePlan { path: group.path.clone(), original }
+    for i in 0..group.sections.len() {
+        let op = if i == 0 || plan.steps[i - 1].kind == "delete" || plan.steps[i - 1].target != "" {
+            file_step(group.sections[i], plan.original.content)?
+        } else { file_step(group.sections[i], plan.steps[i - 1].after)? }
+        if op.target == group.path { op.target = "" }
+        plan.steps.push(op)
+    }
+    for op in plan.steps {
+        if op.target != "" {
+            let _ = moved.put(op.target.clone(), FileText { content: op.after.clone(), format: plan.original.format })
+        }
+    }
+    plan
+}
+
+priv fn file_report_change(mut report: FileReport, mut summary: std.json.Value, path: str, resolved: str,
+                           before: str, step: FileStep, repeated: bool) {
+    let kind = if repeated { "update" } else { step.kind.clone() }
+    let target = if step.target == "" { path.clone() } else { step.target.clone() }
+    let delta = if kind == "delete" {
+        FileDiff { removed: outputs.split_lines(before).len() }
+    } else {
+        let source = if kind == "add" { "/dev/null" } else { path.clone() }
+        file_diff(before, step.after, .{ source, target: target.clone() })
+    }
+    let description = if kind == "delete" { "deleted $path" }
+                      else if target != path { "$path -> $target" } else { path.clone() }
+    report.applied.push(description)
+    file_summarize(mut summary, resolved, kind, delta.added, delta.removed)
+    file_push_diff(mut report.diff, path, target, kind, move delta)
+}
+
+priv fn file_patch_remove(raw: str, resolved: str, mut tracker: std.json.Value, destination: str = "")
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
+    let .Some(st) = file_stat(resolved)? else { fail FileError { message: "Missing File: $raw" } }
+    if st.kind == .Dir { fail FileError { message: "Cannot delete directory: $raw" } }
+    // After replacement, only filesystem aliases still refer to the new destination.
+    if destination == "" {
+        std.sys.Fs.remove(resolved)?
+    } else {
+        let saved = std.sys.Fs.stat(destination)?
+        if !file_same(st, saved) { std.sys.Fs.remove(resolved)? }
+    }
+    json.remove(mut tracker, resolved)
+}
+
+priv struct FileLandedMove { path: str, resolved: str, before: str, existed: bool }
+
+priv fn file_persist_step(plan: FilePlan, step: FileStep, source: str, root: str,
+                          mut tracker: std.json.Value, mut pending: Option<FileLandedMove>) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    if step.kind == "delete" {
+        file_patch_remove(plan.path, source, mut tracker)?
+        return source.clone()
+    }
+    let move_file = step.target != ""
+    let raw = if move_file { step.target.clone() } else { plan.path.clone() }
+    let path = if move_file { file_resolve(raw, root, true)? } else { source.clone() }
+    if file_is_dir(path) { fail FileError { message: "Cannot overwrite directory: $raw" } }
+    let existed = move_file && file_exists(path)
+    let old = if existed { file_load(path, false) ?? FileText {} } else { FileText {} }
+    file_save(path, step.after, plan.original.format)?
+    file_track_saved(mut tracker, path, step.after, plan.original.format)
+    if move_file && path != source {
+        // A failed source unlink leaves a real, separately reportable destination.
+        pending = .Some(FileLandedMove { path: raw, resolved: path.clone(), before: old.content, existed })
+        file_patch_remove(plan.path, source, mut tracker, path)?
+        pending = .None
+    }
+    path
+}
+
+priv fn file_persist_group(plan: FilePlan, root: str, mut tracker: std.json.Value,
+                           mut summary: std.json.Value, mut report: FileReport)
+    needs { std.sys.Fs, std.sys.Env } {
+    let count: u64 = 0
+    let resolved = ""
+    let pending: Option<FileLandedMove> = .None
+    let problem = try {
+        let source = file_resolve(plan.path, root, true)?
+        for step in plan.steps {
+            resolved = file_persist_step(plan, step, source, root, mut tracker, mut pending)?
+            count += 1
+        }
+        ""
+    } catch {
+        FileError { message } => message,
+        std.sys.IoError { kind, path } => file_io_message(kind, path),
+    }
+    if problem != "" {
+        report.io_failed = true
+        report.failures.push("- ${plan.path}: $problem")
+    }
+    if count > 0 {
+        file_report_change(mut report, mut summary, plan.path, resolved, plan.original.content,
+                           plan.steps[count - 1], count > 1)
+    }
+    if pending is .Some(landed) {
+        let kind = if landed.existed { "update" } else { "add" }
+        let dest = FileStep { kind, after: plan.steps[count].after.clone() }
+        file_report_change(mut report, mut summary, landed.path, landed.resolved, landed.before, dest, false)
+    }
+}
+
+priv fn file_patch_result(move report: FileReport) -> FileReply {
+    let failed = report.applied.is_empty() || report.io_failed
+    let output = "Done!"
+    if !report.failures.is_empty() {
+        output = ""
+        if !report.applied.is_empty() {
+            output.push("Applied changes:\n")
+            for name in report.applied { output.push("- $name\n") }
+        }
+        output.push("Failed changes:\n")
+        output.push(std.text.join(report.failures, "\n"))
+    }
+    let extra: std.json.Value = if report.diff.files.is_empty() { .Null } else { file_diff_ui(report.diff) }
+    FileReply { output, extra, failed }
+}
+
+priv fn file_apply_patch(args: std.json.Value, root: str, mut tracker: std.json.Value,
+                         mut summary: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env } fails { FileError } {
+    let text = if args.as_str() is .Some(s) { s.clone() } else {
+        file_validate(args, ["patch"])?
+        json.str(args, "patch")
+    }
+    let groups = file_patch_groups(text)?
+    let moved = Map.new<str, FileText>()
+    let plans: Vec<FilePlan> = []
+    let report = FileReport {}
+    for group in groups {
+        try {
+            let plan = file_plan_group(group, root, mut moved)?
+            plans.push(plan)
+        } catch {
+            FileError { message } => report.failures.push("- ${group.path}: $message"),
+            std.sys.IoError { kind, path } => report.failures.push("- ${group.path}: ${file_io_message(kind, path)}"),
+        }
+    }
+    for plan in plans {
+        file_persist_group(plan, root, mut tracker, mut summary, mut report)
+        if report.io_failed { break }
+    }
+    file_patch_result(move report)
+}

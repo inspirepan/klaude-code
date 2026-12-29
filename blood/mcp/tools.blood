@@ -1,0 +1,127 @@
+namespace mcp
+
+priv struct McpTool {
+    name: str,
+    alias: str = "",
+    description: str,
+    schema: std.json.Value,
+}
+
+priv fn mcp_normalize(name: str, limit: u64) -> str {
+    let result = ""
+    for ch in name.chars() {
+        if result.len == limit { break }
+        if ch < 128 && std.text.is_ascii_alnum(ch.to_u8()) { result.push_char(ch) }
+        else { result.push("_") }
+    }
+    result
+}
+
+// Assign once in ACP order, independent of process timing and subsequent disconnects.
+priv fn mcp_publish(mut m: Mcp) {
+    if m.published { return }
+    for s in m.servers { if s.phase is .Initializing | .Listing { return } }
+    let used = std.Set.new<str>()
+    for s in mut m.servers {
+        let prefix = "mcp__${s.label}__"
+        for tool in mut s.tools {
+            let stem = "$prefix${mcp_normalize(tool.name, 64 - prefix.len)}"
+            let alias = stem.clone()
+            let n = 1u64
+            while !used.insert_str_view(alias) {
+                n += 1
+                let tail = "_$n"
+                let end = std.num.min(stem.len, 64 - tail.len)
+                alias = "${stem[0..end]}$tail"
+            }
+            tool.alias = move alias
+        }
+    }
+    m.published = true
+}
+
+pub fn tools(m: Mcp) -> Vec<std.json.Value> {
+    let tools: Vec<std.json.Value> = []
+    if !m.published { return tools }
+    for s in m.servers {
+        for tool in s.tools {
+            tools.push(json.obj([
+                ("name", json.s(tool.alias)), ("type", json.s("function")),
+                ("description", json.s(tool.description)), ("input_schema", tool.schema.clone()),
+            ]))
+        }
+    }
+    tools
+}
+
+priv fn mcp_add_tools(mut s: McpServer, result: std.json.Value) -> bool {
+    let .Some(tools) = result.get_view("tools") else { return false }
+    if !tools.is_array() { return false }
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { return false }
+        let name = json.str(tool, "name")
+        let schema = json.get(tool, "inputSchema")
+        if name.trim() == "" || name.contains("\0") || !schema.is_object() { return false }
+        if json.has(schema, "type") && json.str(schema, "type") != "object" { return false }
+        if !s.names.insert_str_view(name) { return false }
+        s.tools.push(McpTool { name: move name, description: json.str(tool, "description"), schema: move schema })
+    }
+    true
+}
+
+priv fn mcp_message(name: str, failed: bool, text: str, move parts: Vec<std.json.Value>) -> std.json.Value {
+    json.obj([
+        ("role", json.s("tool")), ("tool_name", json.s(name)),
+        ("status", json.s(if failed { "error" } else { "success" })),
+        ("output_text", json.s(text)), ("parts", .List(parts.items)),
+        ("side_effects", .Null), ("ui_extra", .Null),
+    ])
+}
+
+priv fn mcp_error(name: str, message: str) -> std.json.Value { mcp_message(name, true, message, []) }
+
+priv fn mcp_image(block: std.json.Value) -> std.json.Value {
+    let mime = json.str(block, "mimeType")
+    match mime {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => (),
+        _ => return .Null,
+    }
+    let data = json.str(block, "data")
+    if data == "" || (try std.enc.base64_decode_vec(data, .Standard)) is .Err(_) { return .Null }
+    json.obj([("type", json.s("image_url")), ("url", json.s("data:$mime;base64,$data"))])
+}
+
+priv fn mcp_result(name: str, result: std.json.Value) -> std.json.Value {
+    let invalid = "Invalid MCP tool result."
+    let texts: Vec<str> = []
+    let parts: Vec<std.json.Value> = []
+    let failed = json.bool(result, "isError")
+    if json.has(result, "isError") && !json.get(result, "isError").is_bool() { return mcp_error(name, invalid) }
+    let structured = result.get_view("structuredContent")
+    if structured is .Some(value) && !value.is_object() { return mcp_error(name, invalid) }
+    if result.get_view("content") is .Some(content) {
+        if !content.is_array() { return mcp_error(name, invalid) }
+        for i in 0..content.len() {
+            let .Some(block) = content.at_view(i) else { return mcp_error(name, invalid) }
+            match json.str(block, "type") {
+                "text" => {
+                    let .Some(text) = block.get_view("text") else { return mcp_error(name, invalid) }
+                    texts.push(text.as_str() ?? return mcp_error(name, invalid))
+                },
+                "image" => {
+                    let image = mcp_image(block)
+                    if image.is_null() { return mcp_error(name, "Unsupported or invalid MCP image.") }
+                    parts.push(move image)
+                },
+                "resource" | "resource_link" | "audio" => texts.push("[Unsupported MCP content omitted]"),
+                _ => return mcp_error(name, invalid),
+            }
+        }
+    } else if structured is .None { return mcp_error(name, invalid) }
+    if structured is .Some(data) {
+        // Many servers include the same JSON in both text and structuredContent.
+        if texts.len() != 1 || json.parse(texts[0]) != data { texts.push(data.encode()) }
+    }
+    if failed && texts.is_empty() { texts.push("MCP tool failed.") }
+    mcp_message(name, failed, std.text.join(texts, "\n"), move parts)
+}

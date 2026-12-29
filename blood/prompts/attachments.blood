@@ -1,0 +1,96 @@
+namespace prompts
+
+priv const PROMPT_AUTONOMY_KEY: str = "klaude://autonomy-reminder"
+
+pub fn baseline_date(meta: std.json.Value) -> str needs { std.sys.Clock } {
+    let baseline = json.str(meta, "baseline_date")
+    if baseline != "" { return baseline }
+    if !json.get(meta, "created_at").is_number() { return kc.iso()[0..10].clone() }
+    let stamp = std.time.Timestamp { ns: (json.f64(meta, "created_at") * 1_000_000_000.0).to_i64() }
+    let date = std.time.local(stamp) ?? std.time.utc(stamp)
+    std.time.format_civil(date, "%F")
+}
+
+priv fn prompt_last_date(history: Vec<std.json.Value>, baseline: str) -> str {
+    for n in 0..history.len() {
+        let item = history[history.len() - 1 - n]
+        if json.str(item, "role") != "developer" { continue }
+        let .Some(parts) = item.get_view("parts") else { continue }
+        for i in 0..parts.len() {
+            let .Some(part) = parts.at_view(i) else { continue }
+            if json.str(part, "type") != "text" { continue }
+            let text = json.str(part, "text")
+            if !text.contains("Current date is now ") { continue }
+            let re = regex.Matcher.compile(r#"Current date is now (\d{4}-\d{2}-\d{2})\."#, .{}) catch {
+                regex.Refused { .. } => continue,
+            }
+            if re.captures(text) is .Some(groups) { return groups.text(text, 1) ?? baseline.clone() }
+        }
+    }
+    baseline.clone()
+}
+
+priv fn prompt_images(messages: Vec<std.json.Value>) -> std.json.Value {
+    for n in 0..messages.len() {
+        let item = messages[messages.len() - 1 - n]
+        if json.str(item, "role") == "tool" { break }
+        if json.str(item, "role") != "user" { continue }
+        let paths: Vec<str> = []
+        for part in json.array(item, "parts") {
+            let path = match json.str(part, "type") {
+                "image_file" => json.str(part, "file_path"),
+                "image_url" => json.str(part, "source_file_path"),
+                _ => "",
+            }
+            if path != "" { paths.push(move path) }
+        }
+        if paths.is_empty() { break }
+        let ui = json.obj([("type", json.s("user_images")), ("count", json.u(paths.len())), ("paths", prompt_string_array(paths))])
+        let message = prompt_developer("", "append", [ui])
+        json.set(mut message, "parts", json.arr([]))
+        return message
+    }
+    .Null
+}
+
+priv fn prompt_add_attachment(mut messages: Vec<std.json.Value>, move item: std.json.Value) {
+    if !item.is_null() { messages.push(move item) }
+}
+
+// Inputs are the current operator batch. History must only include LLM-visible messages.
+pub fn attachments(mut meta: std.json.Value, home: str, history: Vec<std.json.Value>,
+    inputs: Vec<std.json.Value>) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let work = json.str(meta, "work_dir")
+    if json.bool(meta, "vanilla") || work == "" { return [] }
+    let refresh = json.bool(meta, "refresh_attachments")
+    let tracker = json.get(meta, "file_tracker")
+    if !tracker.is_object() { tracker = json.obj([]) }
+    let messages: Vec<std.json.Value> = []
+    prompt_add_attachment(mut messages, references(mut tracker, home, work, json.str(meta, "id"), inputs, refresh))
+    let paths = json.keys(tracker)
+    prompt_add_attachment(mut messages, nearby_memory(mut tracker, paths, work))
+    let nested = skills_near(json.keys(tracker), work)
+    prompt_add_attachment(mut messages, nested_listing(mut tracker, nested))
+    let unattended = json.get(meta, "unattended").as_bool() ?? (json.str(meta, "spawn_kind") == "headless")
+    if unattended && !json.has(tracker, PROMPT_AUTONOMY_KEY) {
+        json.set(mut tracker, PROMPT_AUTONOMY_KEY, json.obj([
+            ("mtime", json.f(0.0)), ("content_sha256", .Null), ("is_memory", json.b(true)),
+        ]))
+        messages.push(prompt_developer(PROMPT_AUTONOMY, "append", []))
+    }
+    let today = kc.iso()[0..10].clone()
+    if today != prompt_last_date(history, baseline_date(meta)) {
+        messages.push(prompt_developer("<system-reminder>Current date is now $today.</system-reminder>", "append", []))
+    }
+    prompt_add_attachment(mut messages, memory(mut tracker, home, work, history))
+    let skills = skills(home, work)
+    let limit = json.u64(meta, "context_limit")
+    if limit == 0 { limit = json.u64(json.get(meta, "last_request_usage"), "context_limit") }
+    prompt_add_attachment(mut messages, skill_listing(mut tracker, work, skills, history, limit))
+    if inputs.is_empty() { prompt_add_attachment(mut messages, prompt_images(history)) }
+    else { prompt_add_attachment(mut messages, prompt_images(inputs)) }
+    prompt_add_attachment(mut messages, activate_skills(mut tracker, work, inputs, skills, nested, refresh))
+    json.set(mut meta, "file_tracker", tracker)
+    messages
+}

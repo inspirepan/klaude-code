@@ -1,0 +1,65 @@
+namespace flow
+
+pub fn Turn.control(t: Turn) -> std.json.Value {
+    let result = json.obj([("paused", json.b(t.pause_reason != ""))])
+    if t.pause_reason != "" { json.set(mut result, "reason", json.s(t.pause_reason)) }
+    result
+}
+
+priv fn LastTurn.wire(last: LastTurn) -> std.json.Value {
+    let result = match last.result {
+        .Succeeded => "succeeded"
+        .Interrupted => "interrupted"
+        .Failed => "failed"
+    }
+    let value = json.obj([("id", json.s(last.id)), ("result", json.s(result))])
+    if last.reason != "" { json.set(mut value, "reason", json.s(last.reason)) }
+    else if last.result == .Failed { json.set(mut value, "reason", .Null) }
+    value
+}
+
+pub fn Turn.facts(t: Turn) -> std.json.Value {
+    let facts = json.obj([("control", t.control()), ("peer_turns", json.u(t.peer_turns))])
+    if t.error is .Some(error) {
+        json.set(mut facts, "error", json.obj([("code", json.s(error.code)), ("message", json.s(error.message))]))
+    }
+    if t.last is .Some(last) { json.set(mut facts, "last_turn", last.wire()) }
+    if t.id != "" {
+        json.set(mut facts, "active_turn", json.obj([("id", json.s(t.id)), ("started", json.b(t.phase.running()))]))
+    }
+    if t.completed_input != "" { json.set(mut facts, "completed_input_id", json.s(t.completed_input)) }
+    facts
+}
+
+pub fn Turn.status(t: Turn, session_id: str, activity: Activity) -> std.json.Value {
+    session_status_wire(session_id, t.facts(), activity)
+}
+
+pub fn turn_restore(facts: std.json.Value) -> Turn {
+    let ctl = json.get(facts, "control")
+    let turn = Turn {
+        completed_input: json.str(facts, "completed_input_id"), peer_turns: json.u64(facts, "peer_turns")
+    }
+    let problem = json.get(facts, "error")
+    if problem.is_object() {
+        turn.error = .Some(.{ code: json.str(problem, "code"), message: json.str(problem, "message") })
+    }
+    if json.bool(ctl, "paused") {
+        turn.pause_reason = json.get(ctl, "reason").as_str() ?? "user_interrupt"
+    }
+    let active = json.get(facts, "active_turn")
+    let last = json.get(facts, "last_turn")
+    if json.bool(active, "started") {
+        turn.last = .Some(.{ id: json.str(active, "id"), result: .Interrupted, reason: "process_restart" })
+        turn.pause_reason = "process_restart"
+    } else if last.is_object() {
+        let result: Outcome = match json.str(last, "result") {
+            "succeeded" => .Succeeded
+            "failed" => .Failed
+            "interrupted" => .Interrupted
+            _ => return turn
+        }
+        turn.last = .Some(.{ id: json.str(last, "id"), result, reason: json.str(last, "reason") })
+    }
+    turn
+}

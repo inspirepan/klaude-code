@@ -1,0 +1,189 @@
+namespace ctx
+
+priv fn ctx_test_bill(day: str, id: str, provider: str, input: u64, cached: u64, price: f64, currency: str)
+    -> std.json.Value {
+    let usage = json.obj([("input_tokens", json.u(input)), ("cached_tokens", json.u(cached)),
+                    ("input_cost", json.f(price)), ("currency", json.s(currency))])
+    let meta = json.obj([("model_name", json.s(id)), ("provider", json.s(provider)), ("usage", move usage)])
+    ctx_test_row("TaskMetadataItem", json.obj([("created_at", json.s("${day}T21:00:00")), ("main_agent", move meta)]))
+}
+
+test "context cost ledger combines inclusive and legacy prompts, child work and independent warming once" {
+    let events: Vec<std.json.Value> = [
+        ctx_test_bill("2026-08-17", "claude", "bedrock", 20, 100, 1.0, "USD"),
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"created_at":"2026-08-17T20:00:00","main_agent":{"model_name":"claude","usage":{"provider":"bedrock","input_tokens":400,"cached_tokens":100,"cache_write_tokens":50,"output_tokens":25,"reasoning_tokens":10,"cache_write_cost":0.3}},"sub_agent_task_metadata":[{"model_name":"child","provider":"gateway","usage":{"input_tokens":20,"currency":"CNY","input_cost":0.4}}]}}"#),
+        json.parse(r#"{"type":"AssistantMessage","data":{"parts":[],"usage":{"input_tokens":99999999,"input_cost":999}}}"#),
+        json.parse(r#"{"type":"LLMRequestEntry","data":{"kind":"compaction","model":"claude","usage":{"input_tokens":3000}}}"#),
+        json.parse(r#"{"type":"LLMRequestEntry","data":{"kind":"cache_warm","model":"warm","provider":"router","created_at":"2026-08-18T00:00:00","usage":{"input_tokens":200,"cache_write_tokens":100,"output_tokens":1,"cache_write_cost":0.1}}}"#),
+        ctx_test_bill("bad-date", "broken", "broken", 10, 0, 1.0, "USD"),
+    ]
+    let bills = ctx_session_bills(events, "2026-08-18")
+    assert bills.len() == 3
+    assert bills[0].date == "2026-08-17" && bills[0].input == 520
+    assert bills[0].cached == 200 && bills[0].written == 50 && bills[0].output == 25
+    assert bills[0].usd == 1.3 && bills[1].cny == 0.4
+    assert bills[2].model == "warm" && bills[2].provider == "router"
+    assert ctx_bill_cells(bills[0], "claude")[1] == "270"
+    let rendered = ctx_render_bills(move bills, .Null, 100)
+    assert rendered.contains("2026 8-17 MON") && rendered.contains("2026 8-18 TUE")
+    assert rendered.contains("$$1.40") && rendered.contains("¥0.40")
+    assert rendered.contains("(total)") && rendered.contains("766")
+}
+
+test "context cost display resolves model labels without conflating providers or mutating cached identities" {
+    let config = json.parse(r#"{"provider_list":[
+        {"provider_name":"openrouter","model_list":[{"model_id":"v1","model_label":"Shared Label"},{"model_id":"v2","model_label":"Shared Label"},{"model_id":"collision-id","model_label":"Router Label"}]},
+        {"provider_name":"openrouter/OpenAI","model_list":[{"model_id":"collision-id","model_label":"Custom Label"}]},
+        {"provider_name":"gateway","model_list":[{"model_id":"gateway-id","model_label":"Gateway Label"}]},
+        {"provider_name":"gateway/subteam","model_list":[{"model_id":"v1","model_label":"Subteam Label"}]}]}"#)
+    let bills: Vec<CtxBill> = []
+    for pair in [("v1", "openrouter/Vendor"), ("v2", "openrouter/Vendor"), ("collision-id", "openrouter/OpenAI"),
+                 ("v1", "gateway/subteam"), ("gateway-id", "gateway/external"), ("unknown", "direct")] {
+        bills.push(CtxBill { provider: pair.1.clone(), model: pair.0.clone(), date: "2026-08-17", input: 100 })
+    }
+    let text = ctx_render_bills(bills.clone(), config, 120)
+    assert std.text.count(text, "Shared Label") == 4
+    assert std.text.count(text, "Subteam Label") == 2
+    assert std.text.count(text, "collision-id") == 2
+    assert std.text.count(text, "gateway-id") == 2
+    assert !text.contains("Gateway Label") && !text.contains("Custom Label") && !text.contains("Router Label")
+    assert !text.contains("gateway/subteam")
+    assert bills[0].model == "v1" && bills[0].provider == "openrouter/Vendor"
+    let first = CtxBill { model: "same", provider: "router/a", input: 100, usd: 0.1 }
+    let second = CtxBill { model: "same", provider: "router/b", input: 300, cny: 1.1 }
+    let groups = ctx_providers([first.clone(), second.clone(), CtxBill { provider: "direct", model: "test", usd: 5.0 }])
+    assert groups[0].total.model == "direct" && groups[1].models.len() == 1
+    assert groups[1].total.input == 400 && groups[1].models[0].cny == 1.1
+    let table: Vec<Vec<str>> = []
+    ctx_bill_group(mut table, [first, second], .Null, "(subtotal)")
+    assert table.len() == 3 && table[2][1] == "400" && table[2][5] == "$$0.10" && table[2][6] == "¥1.10"
+}
+
+test "context billing keeps ISO dates and assigns numeric seconds and milliseconds to their UTC day" {
+    for at in [json.u(1_787_004_367), json.f(1_787_004_367.125), json.u(1_787_004_367_125), json.s("1787004367"),
+               json.s("1787004367125"), json.s("2026-08-17"), json.s("2026-08-17T00:01:00+08:00"),
+               json.s("2026-08-17 23:58-0700"), json.s("2026-08-17T10:20:37.123456")] {
+        assert ctx_bill_date(json.obj([("created_at", at.clone())]), "") == "2026-08-17"
+    }
+    assert ctx_bill_date(json.obj([]), "2026-08-18") == "2026-08-18"
+    for invalid in [json.s("2026-08-17unknown"), json.s("2026-02-29"), json.s("2026-08-17T25:09:00"), .Null, json.b(true)] {
+        assert ctx_bill_date(json.obj([("created_at", invalid.clone())]), "2026-08-18") == ""
+    }
+}
+
+priv fn ctx_test_mixed_task(total: std.json.Value) -> std.json.Value {
+    let main = json.obj([("model_name", json.s("b")), ("provider", json.s("side")), ("step_count", json.u(2)), ("usage", total.clone())])
+    ctx_test_row("TaskMetadataItem", json.obj([("created_at", json.s("2026-08-18")), ("main_agent", move main)]))
+}
+
+test "context cost recovers mixed fallback prices once, only from matching main steps" {
+    let first = json.parse(r#"{"type":"AssistantMessage","data":{"stop_reason":"length","usage":{"model_name":"a","provider":"first","input_tokens":100,"cached_tokens":30,"output_tokens":10,"reasoning_tokens":4,"input_cost":1}}}"#)
+    let switched = json.parse(r#"{"type":"FallbackModelConfigWarnEntry","data":{"from_model":"a","to_model":"b","reason":"quota exceeded"}}"#)
+    let child = json.parse(r#"{"type":"TaskMetadataItem","data":{"background_task_id":"work","sub_agent_task_metadata":[{"model_name":"child","usage":{"input_tokens":1,"input_cost":0.2}}]}}"#)
+    let second = json.parse(r#"{"type":"AssistantMessage","data":{"usage":{"model_name":"b","provider":"side","input_tokens":40,"cache_write_tokens":10,"cache_write_1h_tokens":7,"output_tokens":5,"input_cost":3,"currency":"CNY"}}}"#)
+    let total = json.parse(r#"{"input_tokens":140,"cached_tokens":30,"cache_write_tokens":10,"cache_write_1h_tokens":7,"output_tokens":15,"reasoning_tokens":4}"#)
+    let done = ctx_test_mixed_task(total)
+    let events: Vec<std.json.Value> = [first.clone(), switched.clone(), child, second.clone(), done.clone()]
+    let bills = ctx_session_bills(events, "2026-08-17")
+    assert bills.len() == 3 && bills[0].model == "child" && bills[0].usd == 0.2
+    assert bills[1].model == "a" && bills[1].usd == 1.0 && bills[1].date == "2026-08-18"
+    assert bills[2].provider == "side" && bills[2].cny == 3.0 && bills[2].written == 10
+    let partial = ctx_session_bills([switched.clone(), second.clone(), done.clone()], "2026-08-17")
+    assert partial.len() == 1 && partial[0].input == 140 && partial[0].cny == 0.0
+    let ordinary = ctx_session_bills([first.clone(), second.clone(), done.clone()], "2026-08-17")
+    assert ordinary.len() == 1 && ordinary[0].input == 140 && ordinary[0].usd == 0.0
+    let charged = total.clone()
+    json.set(mut charged, "input_cost", json.f(4.0))
+    json.set(mut charged, "currency", json.s("CNY"))
+    let legacy = ctx_session_bills([first.clone(), switched.clone(), second.clone(), ctx_test_mixed_task(charged)], "2026-08-17")
+    assert legacy.len() == 1 && legacy[0].cny == 4.0 && legacy[0].usd == 0.0
+    json.set(mut total, "reasoning_tokens", json.u(5))
+    let other = ctx_session_bills([first, switched, second, ctx_test_mixed_task(total)], "2026-08-17")
+    assert other.len() == 1 && other[0].input == 140 && other[0].cny == 0.0
+}
+
+test "context cost CLI handles date flags bad input and empty projects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let home = "/unit"
+        assert cost_cli([], home) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "No usage data found.\n"
+        assert cost_cli(["--days"], home) == 2
+        assert cost_cli(["--no"], home) == 2
+        assert cost_cli(["--days=bad"], home) == 2
+        assert cost_cli(["--help"], home) == 0
+        let dir = sessions.dir(home, "/demo", "session")
+        sessions.append(dir, ctx_test_bill("1900-08-17", "old", "test", 20, 0, 1.0, "USD"))?
+        for args in [["--days", "4"], ["-d", "4"], ["--recent", "4"]] {
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert cost_cli([args[0].clone(), args[1].clone()], home) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "No usage data found in the last 4 days.\n"
+        }
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert cost_cli(["--all"], home) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("1900 8-17 FRI")
+    }
+}
+
+test "context cost caches raw names skips child ledgers and refreshes by file identity" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let home = "/unit"
+        let project = "/project"
+        let main = sessions.dir(home, project, "a")
+        let cache = "$home/.klaude/cache/cost_cache.json"
+        let file = "$main/events.jsonl"
+        for id in ["a", "b", "c", "d"] {
+            let dir = sessions.dir(home, project, id)
+            let meta = sessions.new(id, project, 10.0)
+            if id == "b" { json.set(mut meta, "parent_session_id", json.s("a")) }
+            if id == "c" { json.set(mut meta, "sub_agent_state", json.obj([])) }
+            if id == "d" { json.set(mut meta, "deleted_at", json.s("gone")) }
+            sessions.save(dir, meta)?
+            sessions.append(dir, ctx_test_bill("2026-08-17", id, "route/vendor", 20, 100, 1.0, "USD"))?
+        }
+        assert cost_cli(["--all"], home) == 0
+        let value = json.parse(std.sys.Fs.read_text(cache)?)
+        let cache_rows = json.get(value, "sessions")
+        assert json.u64(value, "version") == 4 && json.keys(cache_rows).len() == 2
+        let data = json.get(cache_rows, file)
+        let entry = json.array(data, "entries")[0].clone()
+        assert json.str(entry, "model_name") == "a" && json.str(entry, "provider") == "route/vendor"
+        assert json.u64(entry, "input_tokens") == 120
+        assert ctx_cache_hit(data, std.sys.Fs.stat(file)?).is_some()
+        let old = data.clone()
+        json.remove(mut old, "billing_revision")
+        assert ctx_cache_hit(old, std.sys.Fs.stat(file)?).is_none()
+        json.set(mut entry, "model_name", json.s("from-cache"))
+        json.set(mut data, "entries", json.arr([entry]))
+        json.set(mut cache_rows, file, data)
+        json.set(mut value, "sessions", cache_rows)
+        std.sys.Fs.write_atomic(cache, value.encode())?
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert cost_cli(["--all"], home) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("from-cache")
+        assert std.sys.Fs.read_text(cache)? == value.encode()
+        sessions.append(main, ctx_test_bill("2026-08-17", "a", "route/vendor", 30, 0, 0.4, "USD"))?
+        assert cost_cli(["--all"], home) == 0
+        let updated = std.sys.Fs.read_text(cache)?
+        assert !updated.contains("from-cache")
+        assert json.u64(json.array(json.get(json.get(json.parse(updated), "sessions"), file), "entries")[0], "input_tokens") == 150
+        std.sys.Fs.write_atomic(cache, "not a cache")?
+        assert cost_cli(["--all"], home) == 0
+        assert json.u64(json.parse(std.sys.Fs.read_text(cache)?), "version") == 4
+    }
+}
+
+test "context cost invalidates stale paths and exposes cache write errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cache = "/home/.klaude/cache/cost_cache.json"
+        std.sys.Fs.make_dir_all("/home/.klaude/cache")?
+        std.sys.Fs.write_atomic(cache, r#"{"version":4,"sessions":{"old":{"entries":[]}}}"#)?
+        assert cost_cli(["--all"], "/home") == 0
+        assert json.keys(json.get(json.parse(std.sys.Fs.read_text(cache)?), "sessions")).is_empty()
+        let dir = sessions.dir("/other", "/unit", "new")
+        sessions.append(dir, ctx_test_bill("2026-08-17", "new", "p", 10, 1, 0.1, "USD"))?
+        std.sys.Fs.write_atomic("/other/.klaude/cache", "occupied")?
+        assert cost_cli(["--all"], "/other") == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("Cannot write cost cache")
+        assert std.sys.Fs.read_text("/other/.klaude/cache")? == "occupied"
+    }
+}

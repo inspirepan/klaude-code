@@ -1,0 +1,155 @@
+namespace tasks
+
+priv fn tasks_event(kind: str, data: std.json.Value) -> std.json.Value {
+    json.obj([("type", json.s(kind)), ("data", data.clone())])
+}
+
+priv fn tasks_test_page(mut list: Vec<Record>, offset: u64, expected: str) -> std.json.Value needs { std.sys.Clock } {
+    let request = json.obj([("action", json.s("output")), ("task_id", json.s("a")), ("offset", json.u(offset)), ("limit", json.u(4))])
+    let result = manage(mut list, "owner", Command { action: .Output, task_id: "a", offset, limit: .Some(4) })
+    assert result is .Reply(response) && response.output == expected
+    let tool = tasks_tool(request, result)
+    assert !json.has(json.get(json.get(tool, "ui_extra"), "data"), "result_page")
+    assert json.str(json.get(tool, "task_result_page"), "delivery_id") == "task-result:a"
+    tasks_event("ToolResultMessage", tool)
+}
+
+test "page receipts cover bytes only after out of order reads fill the gap" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a")]
+        finish(mut list[0], .Completed, Result { text: "甲乙丙丁戊" })
+        let rows: Vec<std.json.Value> = []
+        rows.push(tasks_test_page(mut list, 0, "甲乙"))
+        rows.push(tasks_test_page(mut list, 12, "戊"))
+        assert reconcile(mut list, rows) == [0u64]
+        assert reconcile(mut list, rows).is_empty()
+        assert list[0].result_read_ranges == [Range { start: 0, end: 6 }, Range { start: 12, end: 15 }]
+        assert !list[0].result_read
+        assert json.array(tasks_snapshot(list[0]), "result_read_ranges").is_empty()
+        rows.push(tasks_test_page(mut list, 6, "丙丁"))
+        assert reconcile(mut list, rows) == [0u64]
+        assert list[0].result_read && tasks_delivered(list[0])
+        assert list[0].result_read_ranges.is_empty()
+        assert pending_indices(list).is_empty()
+    }
+}
+
+test "large completion receipts deliver a notification but do not acknowledge the result" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a"), tasks_test_agent("b")]
+        for i in 0..list.len() {
+            let text = "结".repeat(1500 + i)
+            finish(mut list[i], .Completed, Result { text })
+        }
+        let .Message(small) = report(list[0]) else { assert false; return }
+        let .Message(large) = report(list[1]) else { assert false; return }
+        assert json.str(small, "source") == "task_completion" && json.str(small, "id") == "task-result:a"
+        assert json.str(json.array(small, "parts")[0], "text").contains("Complete report received.")
+        let summary = json.str(json.array(large, "parts")[0], "text")
+        assert summary.contains("结".repeat(300)) && !summary.contains("结".repeat(301))
+        assert summary.contains("ManageTasks action=\"output\" task_id=\"b\"")
+        assert json.bool(json.get(large, "task_response"), "truncated")
+        assert !tasks_delivered(list[0]) && !tasks_delivered(list[1])
+        let collision = tasks_event("UserMessage", json.parse(r#"{"id":"task-result:a","source":"peer_message"}"#))
+        assert delivery_error(list[0], [collision.clone()]).contains("different source")
+        assert reconcile(mut list, [collision.clone()]).is_empty()
+        let rows: Vec<std.json.Value> = [tasks_event("UserMessage", small), tasks_event("UserMessage", large)]
+        assert reconcile(mut list, rows) == [0u64, 1u64]
+        assert list[0].result_read && !list[1].result_read
+        assert list[1].notification_delivered && pending_indices(list).is_empty()
+        assert report(list[1]) is .Skip
+        let read = tasks_event("ToolResultMessage", json.obj([("task_delivery_id", json.s("task-result:b"))]))
+        assert reconcile(mut list, [move read]) == [1u64] && list[1].result_read
+    }
+}
+
+test "a requested stop suppresses delivery but keeps the result for a subsequent read" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a")]
+        list[0].stop()
+        finish(mut list[0], .Failed, Result { text: "cancelled", error: true })
+        assert list[0].status == .Stopped && pending_indices(list).is_empty()
+        let output = Command { action: .Output, task_id: "a" }
+        let .Reply(read) = manage(mut list, "owner", output) else { assert false; return }
+        assert read.output == "cancelled"
+        assert read.delivery_id == .Some("task-result:a")
+    }
+}
+
+test "settling accounting retries either missing side without doubling changes" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a"), tasks_test_agent("b")]
+        let raw = json.parse(r#"{"text":"done","file_changes":[{"path":"f","added":3,"removed":1,"edited":true}],"metadata":{"model_name":"x"}}"#)
+        let .Some(result) = tasks_decode_result(raw) else { assert false; return }
+        finish(mut list[0], .Completed, result)
+        result.error = true
+        finish(mut list[1], .Failed, result)
+        let before = json.parse(r#"{"id":"owner","file_change_summary":{"edited_files":["original"],"diff_lines_added":2}}"#)
+        let meta = before.clone()
+        let batch = account(mut meta, list, [])
+        assert batch.len() == 2
+        assert json.str(json.get(batch[0], "data"), "background_task_id") == "a"
+        let summary = json.get(meta, "file_change_summary")
+        assert json.array(summary, "edited_files") == [json.s("original"), json.s("f")]
+        assert json.u64(summary, "diff_lines_added") == 8 && json.u64(summary, "diff_lines_removed") == 2
+        assert account(mut meta, list, [batch[0].clone()]).len() == 1
+        assert account(mut meta, list, batch).is_empty()
+        assert summary == json.get(meta, "file_change_summary")
+        assert account(mut before, list, batch).is_empty()
+        assert before == meta
+    }
+}
+
+test "only background shells deliver on the next turn and refreshes preserve their receipts" {
+    provide { std.sys.Clock.Fixed } {
+        let snapshot = shell.Snapshot {
+            task_id: "shell", session_id: "owner", command: "echo hello", description: "greet",
+            work_dir: "/repo", status: .Running, started_at: 1.0, output_path: "/log",
+        }
+        let list: Vec<Record> = []
+        assert record_shell(mut list, snapshot).is_none() && list.is_empty()
+        snapshot.background = true
+        assert record_shell(mut list, snapshot) == .Some(0)
+        assert record_shell(mut list, snapshot).is_none()
+        assert pending_indices(list).is_empty()
+        snapshot.status = .Failed
+        snapshot.reason = .Some("command failed")
+        snapshot.ended_at = .Some(2.0)
+        assert record_shell(mut list, snapshot) == .Some(0)
+        assert pending_indices(list).len() == 1
+        assert pending_agent(list).is_empty()
+        let .Shell(query) = report(list[0]) else { assert false; return }
+        assert query.offset == 0 && query.limit == 6000
+        let page = shell.OutputPage { output: "hello", next_offset: 5 }
+        let report = shell_report(mut list[0], .Page(page))
+        assert json.str(report, "source") == "task_completion"
+        let text = json.str(json.array(report, "parts")[0], "text")
+        assert text.contains("Task: shell (shell)") && text.contains("Diagnostic: command failed") && text.contains("hello")
+        assert reconcile(mut list, [tasks_event("UserMessage", report)]) == [0u64]
+        assert record_shell(mut list, snapshot).is_none() && pending_indices(list).is_empty()
+        assert list[0].result_read
+        snapshot.task_id = "gone"
+        assert record_shell(mut list, snapshot) == .Some(1)
+        assert shell_report(mut list[1], .Error("missing")).is_null()
+        assert record_shell(mut list, snapshot).is_none()
+        assert list[1].output_unavailable && pending_indices(list).is_empty()
+    }
+}
+
+test "legacy signed ranges are preserved until a valid page fills the remaining gap" {
+    provide { std.sys.Clock.Fixed } {
+        let id = "d".repeat(32)
+        let task = tasks_test_agent(id)
+        finish(mut task, .Completed, Result { text: "甲乙" })
+        let raw = tasks_encode(task)
+        json.set(mut raw, "result_read_ranges", json.parse("[[-2,3],[0,3],[3,3],[7,10]]"))
+        let .Some(decoded) = tasks_decode(raw, "owner", id) else { assert false; return }
+        assert tasks_encode(decoded) == raw
+        let list: Vec<Record> = [move decoded]
+        let request = json.obj([("action", json.s("output")), ("task_id", json.s(id)), ("offset", json.u(3))])
+        let action = manage(mut list, "owner", parse(request)?)
+        let event = tasks_event("ToolResultMessage", tasks_tool(request, action))
+        assert reconcile(mut list, [event]) == [0u64]
+        assert list[0].result_read && list[0].result_read_ranges.is_empty()
+    }
+}

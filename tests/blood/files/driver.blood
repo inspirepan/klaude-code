@@ -1,0 +1,38 @@
+namespace files
+
+// Run a sequence against one persisted file tracker, with no application startup.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) ?? return 2
+    let request = json.parse(raw.into_str() ?? return 2)
+    let root = json.str(request, "work_dir")
+    if request.get_view("offload") is .Some(input) {
+        let body = json.str(input, "text")
+        let log = Log { cwd: root.clone(), session_id: "compat", existing: json.str(input, "existing") }
+        let result = json.obj([("output", json.s(body)), ("was_truncated", json.b(false)), ("offloaded_path", .Null),
+            ("original_length", json.u(body.char_count())), ("truncated_chars", json.u(0))])
+        if offload(body, json.str(input, "name"), log) is .Some(excerpt) {
+            json.set(mut result, "output", json.s(excerpt.text))
+            json.set(mut result, "was_truncated", json.b(true))
+            if excerpt.path != "" { json.set(mut result, "offloaded_path", json.s(excerpt.path)) }
+            json.set(mut result, "truncated_chars", json.u(excerpt.hidden))
+        }
+        kc.out(result.encode())
+        return 0
+    }
+    let tracker = json.get(request, "tracker")
+    if tracker.is_null() { tracker = json.obj([]) }
+    let summary = json.get(request, "summary")
+    if summary.is_null() { summary = empty_summary() }
+    let before = summary.clone()
+    let results: Vec<std.json.Value> = []
+    for call in json.array(request, "calls") {
+        let name = json.str(call, "name")
+        let args = json.get(call, "args")
+        results.push(call_session(name, args, root, "compat", mut tracker, mut summary))
+    }
+    let changes = changes_since(before, summary)
+    let response = file_object([("results", .List(results.items)), ("tracker", tracker),
+                                ("summary", summary), ("changes", .List(changes.items))])
+    kc.out(response.encode())
+    0
+}

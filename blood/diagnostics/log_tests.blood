@@ -1,0 +1,85 @@
+namespace diagnostics
+
+test "debug logging uses a local date and pid, refreshes the link and only records known actions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let cfg = config("/home")
+        let path = cfg.path.clone()
+        assert path == "/home/.klaude/logs/1970-01-01/000000-1.log"
+        assert cfg.mode == 0o600 && cfg.max_bytes == 50 * 1024 * 1024 && cfg.keep == 10
+        let root = "/home/.klaude/logs"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.symlink("/missing", "$root/debug.log")?
+        provide { std.Log.Null, log.File(move cfg) } {
+            started(path)
+            assert !std.Log.enabled(.Trace, "EXECUTION")
+            action("")
+            action("private-action")
+            action("command")
+            stopped()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "Debug log: $path\n"
+        assert std.sys.Fs.read_link("$root/debug.log")? == path
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("private")
+        let lines = text.trim().split("\n")
+        assert lines.len() == 3
+        let ui = json.parse(lines[1])
+        assert json.str(ui, "target") == "UI_EVENT" && json.str(ui, "msg") == "command"
+        assert json.str(ui, "level") == "debug"
+    }
+}
+
+test "debug requests use the active retry counter and never serialize model config" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let cfg = config("/home")
+        let path = cfg.path.clone()
+        let model = json.parse(r#"{"protocol":"private-protocol","api_key":"private-key","headers":{"Authorization":"private"}}"#)
+        provide { std.Log.Null, log.File(move cfg) } {
+            request("a", model, .Reply, 0, 3)
+            request("b", model, .Compact, 0, 1)
+        }
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("private")
+        let lines = text.trim().split("\n")
+        assert json.u64(json.get(json.parse(lines[0]), "fields"), "retries") == 3
+        assert json.u64(json.get(json.parse(lines[1]), "fields"), "retries") == 1
+    }
+}
+
+test "debug rotation keeps the latest ten backups and continues writing at the same path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let cfg = config("/home")
+        let path = cfg.path.clone()
+        cfg.max_bytes = 1
+        provide { std.Log.Null, log.File(move cfg) } {
+            for i in 0..12 { std.Log.debug("line $i") }
+        }
+        assert std.sys.Fs.exists(path)?
+        assert json.str(json.parse(std.sys.Fs.read_text("$path.1")?), "msg") == "line 11"
+        assert json.str(json.parse(std.sys.Fs.read_text("$path.10")?), "msg") == "line 2"
+        assert !std.sys.Fs.exists("$path.11")?
+    }
+}
+
+test "debug cleanup expires logs after three days and trims oldest first without deleting other files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/logs/1970-01-01"
+        let active = "$dir/000000-1.log"
+        let old = "$dir/000001-2.log.1"
+        let newer = "$dir/000002-3.log"
+        let expired = "$dir/000003-4.log"
+        std.sys.Fs.make_dir_all(dir)?
+        for path in [active.clone(), old.clone(), newer.clone(), expired.clone(), "$dir/notes.log"] {
+            std.sys.write_text(path, "data")?
+        }
+        std.sys.Fs.set_times(expired, .Omit, .At { value: std.time.Timestamp { ns: -259_200_000_000_001 } })?
+        std.sys.Fs.set_times(old, .Omit, .At { value: std.time.Timestamp { ns: -259_200_000_000_000 } })?
+        std.sys.Fs.symlink("$dir/notes.log", "$dir/000004-5.log")?
+        debug_prune("/logs", active, 8)
+        assert !std.sys.Fs.exists(expired)? && std.sys.Fs.exists(old)?
+        debug_prune("/logs", active, 4)
+        assert !std.sys.Fs.exists(old)? && std.sys.Fs.exists(newer)?
+        assert std.sys.Fs.exists(active)? && std.sys.Fs.exists("$dir/notes.log")?
+        assert std.sys.Fs.read_link("$dir/000004-5.log")? == "$dir/notes.log"
+    }
+}

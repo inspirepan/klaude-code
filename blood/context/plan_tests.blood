@@ -1,0 +1,204 @@
+namespace ctx
+
+priv fn ctx_test_model() -> std.json.Value {
+    json.parse(r#"{"context_limit":16000,"max_tokens":2048,"session_id":"parent","model_id":"test",
+        "system":"same parent system","prompt_cache_key":"cache-key","tools":[{"name":"Read","description":"read","parameters":{}}],
+        "thinking":{"reasoning_effort":"xhigh"},"effort":"high","api_key":"fake-only-never-copy"}"#)
+}
+
+priv fn ctx_test_prefix(model: std.json.Value) -> flow.ModelPrompt {
+    flow.ModelPrompt { system: json.str(model, "system"), tools: json.array(model, "tools") }
+}
+
+priv fn ctx_test_source(model: std.json.Value) -> SummarySource {
+    SummarySource {
+        model: model.clone(), prompt: ctx_test_prefix(model),
+        tracker: json.get(model, "file_tracker"), child: json.has(model, "sub_agent_state"),
+        standalone: json.bool(model, "force_standalone"), pivot_text: json.get(model, "pivot_text").as_str(),
+    }
+}
+
+priv fn ctx_test_answer(text: str) -> std.json.Value {
+    let response = sessions.text_message("assistant", text)
+    json.set(mut response, "stop_reason", json.s("stop"))
+    response
+}
+
+priv fn ctx_test_prompt(plan: Plan) -> str {
+    let input = plan.request.input
+    if input.messages.is_empty() { return "" }
+    kc.session_text(input.messages[input.messages.len() - 1])
+}
+
+priv fn ctx_test_payload(plan: Plan) -> str {
+    let input = plan.request.input
+    json.arr([json.s(input.prompt.system), json.arr(input.prompt.tools), json.arr(input.messages), input.thinking.clone(),
+              plan.details.clone(), plan.kept.clone(), json.s(plan.preserved)]).encode()
+}
+
+priv fn ctx_test_step(plan: Plan, reply: std.json.Value) -> SummaryResult {
+    provide { std.sys.Clock.Fixed } {
+        let .Some(valid) = answer(reply) else { return .Invalid }
+        consume(plan.clone(), move valid)
+    }
+}
+
+priv fn ctx_test_complete(plan: Plan, reply: std.json.Value, prefix: std.json.Value) -> std.json.Value {
+    match move ctx_test_step(plan, reply) {
+        .Done(result) => move result.entry
+        .Invalid => .Null
+        .Next(next) => {
+            let .Done(result) = move ctx_test_step(next, prefix) else { return .Null }
+            move result.entry
+        }
+    }
+}
+
+priv fn ctx_test_finish(plan: Plan, text: str) -> std.json.Value {
+    ctx_test_complete(plan, ctx_test_answer(text), .Null)
+}
+
+test "context uses separate history and request estimates" {
+    let image = ctx_test_row("UserMessage", json.parse(r#"{"role":"user","parts":[{"type":"image_url","url":"https://example.test/x.png"}]}"#))
+    assert ctx_history_size(image) == 300
+    assert estimate([json.get(image, "data")]) == 1604
+    assert ctx_history_size(ctx_test_user(std.text.repeat("中", 40))) == 10
+    assert ctx_history_size(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"old","first_kept_index":0}"#))) == 0
+    let data = json.parse(r#"{"parts":[],"usage":{"input_tokens":300,"output_tokens":2}}"#)
+    let rows: Vec<std.json.Value> = [ctx_test_row("AssistantMessage", data)]
+    assert ctx_tokens_before(ctx_history(rows), true) == .Some(302)
+    json.set(mut data, "usage", json.parse(r#"{"context_size":900}"#))
+    rows.push(ctx_test_row("AssistantMessage", data))
+    json.set(mut data, "stop_reason", json.s("aborted"))
+    json.set(mut data, "usage", json.parse(r#"{"context_size":1000}"#))
+    rows.push(ctx_test_row("AssistantMessage", data))
+    assert ctx_tokens_before(ctx_history(rows), true) == .Some(900)
+}
+
+test "context preserves message and tool boundaries on both sides of the cut" {
+    let rows: Vec<std.json.Value> = [ctx_test_user("start")]
+    ctx_test_batch(mut rows, "c", "Read", json.obj([]), "ok", "success")
+    let result = rows[2].clone()
+    rows[2] = ctx_test_row("DeveloperMessage", sessions.text_message("developer", "memo"))
+    rows.push(move result)
+    rows.push(ctx_test_user("new"))
+    let h = ctx_history(rows)
+    assert ctx_cut(h, 2) == 4
+    assert ctx_cut(h, 3) == 4
+    let plain: Vec<std.json.Value> = [rows[0].clone(), rows[1].clone(), rows[3].clone(), rows[4].clone()]
+    assert ctx_cut(ctx_history(plain), 2) == 1
+    assert ctx_keep_tool_step(h, 2) == 1
+    let kept = ctx_kept(h, 2)
+    assert json.items(kept).len() == 2
+    assert json.str(json.items(kept)[0], "item_type") == "Read"
+    let brief = ctx_test_user(std.text.repeat("字", 60))
+    let sample: Vec<std.json.Value> = [brief, rows[3].clone(), rows[3].clone(), ctx_test_assistant("  "), ctx_test_assistant("done")]
+    let items = json.items(ctx_kept(ctx_history(sample), 0))
+    assert items.len() == 3
+    assert std.text.char_count(json.str(items[0], "preview")) == 33
+    assert json.u64(items[1], "count") == 2
+    assert json.str(items[2], "preview") == "done"
+}
+
+test "context manual fork uses the real prefix skips the retained tail and stores both coordinates" {
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user("discard me"), ctx_test_row("RetractEntry", json.parse(r#"{"retracted_line":0,"retracted_text":"discard me"}"#)),
+            ctx_test_row("LLMRequestEntry", json.parse(r#"{"kind":"cache_warm"}"#)), .Null,
+            ctx_test_user("Keep writing 中文"), ctx_test_assistant("old reply"), ctx_test_user(std.text.repeat("tail", 2200)),
+        ]
+        let model = ctx_test_model()
+        let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Manual, "files only") else { assert false; return }
+        assert plan.request.label() == "fork"
+        assert plan.request.input.prompt.system == "same parent system"
+        assert plan.request.input.prompt.tools == json.array(model, "tools")
+        assert plan.request.input.cache_key == .Some("cache-key")
+        assert plan.request.input.max_tokens == 2048
+        assert !ctx_test_payload(plan).contains("fake-only-never-copy")
+        assert !json.arr(plan.request.input.messages).encode().contains("tailtail")
+        assert !ctx_test_payload(plan).contains("discard me")
+        assert ctx_test_prompt(plan).ends_with("Additional focus: files only")
+        assert plan.cut.line == 6
+        assert plan.cut.index == 3
+        assert plan_summary(rows, ctx_test_source(model), .Auto(input_tokens(project(rows, -1), model, ctx_test_prefix(model)))).is_none()
+        let answer = ctx_test_answer("## Goal\ncontinue\n\n## Constraints & Preferences\n- Do NOT call any tools. Only output the structured summary.\n- 不要继续当前任务\n- 用户要求用中文\n\n## Next Steps\n- go")
+        json.set(mut answer, "request_id", json.s("req"))
+        let entry = ctx_test_complete(plan, answer, .Null)
+        assert sessions.entry_kind(entry) == "CompactionEntry"
+        let data = json.get(entry, "data")
+        let text = json.str(data, "summary")
+        assert !text.contains("Do NOT call") && !text.contains("不要继续当前任务")
+        assert text.contains("用户要求用中文") && text.contains("<user-messages>\n- Keep writing 中文")
+        assert text.ends_with(CTX_COMPACTION_CONTINUATION_INSTRUCTION)
+        assert json.str(data, "request_id") == "req"
+        assert !entry.encode().contains("same parent system")
+        rows.push(move entry)
+        let view = sessions.messages(rows)
+        assert view.len() == 2
+        assert kc.session_text(view[0]) == text
+        assert kc.session_text(view[1]).starts_with("tailtail")
+        assert plan_summary(rows, ctx_test_source(model), .Manual).is_none()
+    }
+}
+
+test "context repeated compaction honors first_kept_line when prior checkpoint comes after new cut" {
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user("discarded operator instruction"),
+            ctx_test_assistant("discarded shell reply"),
+            ctx_test_user("kept operator instruction"),
+            ctx_test_assistant(std.text.repeat("still recent ", 1000)),
+            ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"previous checkpoint","first_kept_index":1,"first_kept_line":2,"details":{"read_files":["first"],"modified_files":["second"]}}"#)),
+        ]
+        let .Some(plan) = plan_summary(rows, ctx_test_source(ctx_test_model()), .Manual) else { assert false; return }
+        assert plan.request.fallback()
+        assert plan.cut.line == 3
+        assert !ctx_test_payload(plan).contains("discarded")
+        assert ctx_test_prompt(plan).contains("kept operator instruction")
+        assert plan.request.label() == "task_prefix"
+        let entry = ctx_test_finish(plan, "new summary")
+        let text = json.str(json.get(entry, "data"), "summary")
+        assert text.contains("previous checkpoint")
+        assert text.contains("Task Context (current task)") && text.contains("new summary")
+        assert text.contains("<read-files>\nfirst") && text.contains("<modified-files>\nsecond")
+        rows.push(move entry)
+        let view = sessions.messages(rows)
+        assert view.len() == 2
+        assert !json.arr(view).encode().contains("discarded")
+    }
+}
+
+test "context compact client window limits standalone requests and shrinks split task" {
+    provide { std.sys.Clock.Fixed } {
+        let model = ctx_test_model()
+        json.set(mut model, "context_limit", json.u(200000))
+        let other = json.parse(r#"{"model_id":"secondary","context_limit":5700,"max_tokens":2048,"effort":"high","thinking":{"reasoning_effort":"max"}}"#)
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user("old task"),
+            ctx_test_assistant("old answer"),
+            ctx_test_user("new task"),
+            ctx_test_assistant(std.text.repeat("答", 9000)),
+        ]
+        let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Manual, "target", other) else { assert false; return }
+        assert plan.request.label() == "summary"
+        let .WithPrefix(next) = plan.parts else { assert false; return }
+        assert next.label() == "task_prefix"
+        assert plan.request.input.effort == .Some("low")
+        assert json.str(plan.request.input.thinking, "reasoning_effort") == "low"
+        assert json.str(other, "effort") == "high"
+        assert ctx_test_prompt(plan).contains("old task") && !ctx_test_prompt(plan).contains("new task")
+        assert ctx_test_prompt(plan).contains("Additional focus: target")
+        assert kc.session_text(next.input.messages[0]).contains("new task")
+        assert ctx_test_finish(plan, "history").is_null()
+        let answer = ctx_test_answer("history")
+        json.set(mut answer, "request_id", json.s("primary-id"))
+        let prefix = ctx_test_answer("task")
+        json.set(mut prefix, "request_id", json.s("second-id"))
+        let entry = ctx_test_complete(plan, answer, prefix)
+        assert json.str(json.get(entry, "data"), "request_id") == "primary-id"
+        assert json.str(json.get(entry, "data"), "summary").contains("history\n\n---\n\n**Task Context (current task):**\n\ntask")
+        json.set(mut prefix, "stop_reason", json.s("length"))
+        assert ctx_test_complete(plan, answer, prefix).is_null()
+        assert plan_summary(rows, ctx_test_source(model), .Overflow, "", other).is_none()
+    }
+}

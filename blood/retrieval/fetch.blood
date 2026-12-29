@@ -1,0 +1,72 @@
+namespace retrieval
+
+priv fn retrieval_process_text(mime: str, text: str) -> str {
+    match mime {
+        "text/html" => retrieval_html(text),
+        "application/json" | "text/json" => {
+            let parsed = std.json.Value.parse(text) ?? return text.clone()
+            json.pretty(parsed)
+        }
+        _ => text.clone(),
+    }
+}
+
+priv fn retrieval_fetch(args: std.json.Value, dir: str, send: RetrievalRequest -> RetrievalResponse)
+    -> std.json.Value needs { std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, Cache } {
+    if !args.is_object() {
+        return retrieval_error("Invalid arguments:\n- arguments: Input should be an object\nPlease fix the arguments and retry.")
+    }
+    if !json.has(args, "url") { return retrieval_error("Invalid arguments:\n- url: Field required\nPlease fix the arguments and retry.") }
+    let .Some(url) = json.get(args, "url").as_str() else {
+        return retrieval_error("Invalid arguments:\n- url: Input should be a valid string\nPlease fix the arguments and retry.")
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return retrieval_error("Invalid URL: must start with http:// or https:// (url=$url)")
+    }
+    let key = "fetch|${retrieval_trim(url).lower()}"
+    if Cache.get(key, std.sys.Clock.now()) is .Some(cached) {
+        return retrieval_result("success", cached)
+    }
+    let response = retrieval_download(url, send) catch {
+        RetrievalFetchError { cancelled: true, .. } => return retrieval_cancelled(),
+        RetrievalFetchError { message, .. } => return retrieval_error("$message (url=$url)"),
+    }
+    let media = retrieval_content_type(retrieval_header(response.headers, "Content-Type"))
+    let encoding = retrieval_header(response.headers, "Content-Encoding")
+    let bytes = retrieval_decompress(response.body, encoding)
+    if media.mime == "application/pdf" || retrieval_pdf_url(url) {
+        let path = retrieval_save(dir, url, bytes, ".pdf")
+        if path == "" { return retrieval_error("Failed to save PDF file (url=$url)") }
+        return retrieval_result("success", "PDF file saved to: $path\n\nTo read the PDF content, use the Read tool on this file path.")
+    }
+    let content = retrieval_process_text(media.mime, retrieval_decode(bytes, media.charset))
+    if Cache.cancelled() { return retrieval_cancelled() }
+    let wrapped = retrieval_wrap(content, true)
+    let path = retrieval_save(dir, url, wrapped, ".txt")
+    let output = if path == "" { wrapped } else { "${RETRIEVAL_SAVED}$path]\n\n$wrapped" }
+    Cache.set(key, output, std.sys.Clock.now())
+    retrieval_result("success", output)
+}
+
+/// Synchronous entry. Event loops should use retrieval_start and retrieval_poll.
+priv fn retrieval_call(name: str, args: std.json.Value, config: std.json.Value, home: str)
+    -> std.json.Value needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, Cache,
+    } {
+    let _ = home
+    retrieval_execute(name, args, config, directory())
+}
+
+pub fn directory() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { std.sys.Env.var_non_empty("TEMP") ?? "/tmp" } else { "/tmp" }
+}
+
+priv fn retrieval_execute(name: str, args: std.json.Value, config: std.json.Value, dir: str)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, Cache } {
+    if Cache.cancelled() { return retrieval_cancelled() }
+    match name {
+        "WebSearch" => retrieval_search(args, config) { request => retrieval_curl(request) },
+        "WebFetch" => retrieval_fetch(args, dir) { request => retrieval_curl(request) },
+        _ => retrieval_error("Unknown tool: $name"),
+    }
+}

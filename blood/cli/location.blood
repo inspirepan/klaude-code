@@ -1,0 +1,76 @@
+namespace klaude
+
+pub struct UiLocation {
+    priv cwd: str = ""
+    priv expires: u64 = 0
+}
+
+priv fn ui_git_dir(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while dir != "" {
+        let marker = std.path.join(dir, ".git")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(marker))) is .Ok(info) {
+            if info.kind is .Dir { return marker }
+            if !(info.kind is .File) { return "" }
+            let text = std.sys.Fs.read_text(marker) ?? return ""
+            let target = text.trim().strip_prefix("gitdir: ") ?? return ""
+            return if std.path.is_abs(target) { target } else { std.path.join(dir, target) }
+        }
+        dir = std.path.parent(dir) ?? ""
+    }
+    ""
+}
+
+// Exclude credentials and URL parameters before taking the last two path components.
+priv fn ui_remote_name(url: str) -> str {
+    let path = url.trim().trim_matches("\"")
+    for mark in ["?", "#", ";"] {
+        if (try path.split_once(mark)) is .Ok(part) { path = part.before.trim_end() }
+    }
+    if (try path.split_once("://")) is .Ok(remote) {
+        let split = remote.after.split_once("/") ?? return ""
+        path = "/${split.after}"
+    } else if (try path.split_once(":")) is .Ok(remote) {
+        path = "/${remote.after}"
+    }
+    if path.contains("@") || path.contains(":") { return "" }
+    let pair = path.rsplit_once("/") ?? return ""
+    let group = pair.before.rsplit_once("/") ?? return ""
+    let project = pair.after.strip_suffix(".git") ?? pair.after.clone()
+    if group.after == "" || project == "" { return "" }
+    "${group.after}/$project"
+}
+
+priv fn ui_git_origin(config: str) -> str {
+    let origin = false
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { origin = line == "[remote \"origin\"]" }
+        else if origin && line.starts_with("url = ") { return ui_remote_name(line[6..]) }
+    }
+    ""
+}
+
+priv fn ui_git_info(cwd: str) -> (str, str) needs { std.sys.Fs } {
+    let git = ui_git_dir(cwd)
+    if git == "" { return ("", "") }
+    let head = std.sys.Fs.read_text("$git/HEAD") ?? return ("", "")
+    let branch = head.trim().strip_prefix("ref: refs/heads/") ?? ""
+    // A linked worktree normally has no config in its own gitdir.
+    let file = "$git/config"
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(info) && info.kind is .File {
+        let config = std.sys.Fs.read_text(file) ?? return ("", "")
+        return (ui_git_origin(config), branch)
+    }
+    ("", branch)
+}
+
+// A cache hit leaves the last TUI patch intact. An empty value clears an old field.
+pub fn ui_location(mut cache: UiLocation, cwd: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if cache.cwd == cwd && now < cache.expires { return .Null }
+    cache.cwd = cwd.clone()
+    cache.expires = now.saturating_add(5_000_000_000)
+    let (repo, branch) = ui_git_info(cwd)
+    json.obj([("repo_display", json.s(repo)), ("branch", json.s(branch))])
+}

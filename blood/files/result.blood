@@ -1,0 +1,88 @@
+namespace files
+
+// ToolResultMessage.parts only holds media. Text stays in output_text.
+priv fn file_result(name: str, move reply: FileReply) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("role", json.s("tool"))
+    obj.push("tool_name", json.s(name))
+    obj.push("status", json.s(if reply.failed { "error" } else { "success" }))
+    obj.push("side_effects", .Null)
+    obj.keys.push("output_text")
+    obj.values.push(.Str(reply.output))
+    obj.keys.push("parts")
+    obj.values.push(.List(reply.parts.items))
+    obj.keys.push("ui_extra")
+    obj.values.push(reply.extra)
+    obj.finish()
+}
+
+priv fn file_failure(text: str) -> FileReply { FileReply { output: text.clone(), failed: true } }
+
+priv fn file_validate(args: std.json.Value, fields: Vec<str>) fails { FileError } {
+    let issues: Vec<str> = []
+    if !args.is_object() { issues.push("- arguments: Input should be an object") }
+    for key in fields {
+        if !args.is_object() { break }
+        if key == "offset" || key == "limit" {
+            let value = json.get(args, key)
+            if value.is_null() || file_integer(value) is .Some(_) { continue }
+            let suffix = if value.is_str() { ", unable to parse string as an integer" }
+                         else if value.is_number() { ", got a number with a fractional part" } else { "" }
+            issues.push("- $key: Input should be a valid integer$suffix")
+        } else if key == "replace_all" {
+            let value = json.get(args, key)
+            if !json.has(args, key) || file_bool(value) is .Some(_) { continue }
+            let suffix = if value.is_str() || file_integer(value) is .Some(_) { ", unable to interpret input" } else { "" }
+            issues.push("- $key: Input should be a valid boolean$suffix")
+        } else if args.get_view(key) is .Some(value) {
+            if !value.is_str() { issues.push("- $key: Input should be a valid string") }
+        } else { issues.push("- $key: Field required") }
+    }
+    if !issues.is_empty() {
+        let lines = std.text.join(issues, "\n")
+        fail FileError { message: "Invalid arguments:\n$lines\nPlease fix the arguments and retry." }
+    }
+}
+
+priv fn file_integer(value: std.json.Value) -> Option<i64> {
+    if value.as_i64() is .Some(n) { return .Some(n) }
+    if value.as_f64() is .Some(n) && n >= -9223372036854775808.0 && n < 9223372036854775808.0 {
+        if n.to_i64().to_f64() == n { return .Some(n.to_i64()) }
+    }
+    if value.as_str() is .Some(raw) {
+        let s = raw.trim()
+        let dot = s.find_byte_in(0, s.len, 46)
+        if dot < s.len {
+            if dot + 1 == s.len { return .None }
+            for i in (dot + 1)..s.len { if s.byte(i) != 48 { return .None } }
+            s = s[0..dot].clone()
+        }
+        if s.contains("_") {
+            for i in 0..s.len {
+                if s.byte(i) == 95 && (i == 0 || i + 1 == s.len || !std.text.is_ascii_digit(s.byte(i - 1)) ||
+                                       !std.text.is_ascii_digit(s.byte(i + 1))) { return .None }
+            }
+            s = s.replace("_", "")
+        }
+        let parsed: Option<i64> = try s.parse_i64()
+        return parsed
+    }
+    if value.as_bool() is .Some(b) { return .Some(if b { 1 } else { 0 }) }
+    .None
+}
+
+priv fn file_read_arg(args: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = file_integer(json.get(args, key)) else { return .None }
+    .Some(std.num.max(n, 0).to_u64())
+}
+
+priv fn file_bool(value: std.json.Value) -> Option<bool> {
+    if value.as_bool() is .Some(b) { return .Some(b) }
+    if value.as_f64() is .Some(n) && (n == 1.0 || n == 0.0) { return .Some(n == 1.0) }
+    let .Some(text) = value.as_str() else { return .None }
+    match text.lower() {
+        "1" | "on" | "t" | "true" | "y" | "yes" => .Some(true),
+        "0" | "off" | "f" | "false" | "n" | "no" => .Some(false),
+        _ => .None,
+    }
+}

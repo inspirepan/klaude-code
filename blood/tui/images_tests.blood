@@ -1,0 +1,49 @@
+namespace tui
+
+priv const TUI_PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII="
+
+test "Kitty aspect ratio and reserved cells match the terminal image fixtures" {
+    assert tui_picture_size(303, 1219, 80) == (50u64, 101u64)
+    assert tui_picture_size(1080, 2400, 80) == (80u64, 89u64)
+    assert tui_picture_size(1080, 2400, 120) == (100u64, 112u64)
+    assert tui_picture_size(1800, 900, 120) == (100u64, 25u64)
+    assert tui_picture_size(180, 360, 120) == (20u64, 20u64)
+    let payload = std.text.repeat("A", 4096)
+    let actual = tui_kitty_chunks("i=11", "${payload}${payload}1234")
+    assert actual == "\x1b_Ga=T,f=100,i=11,m=1;$payload\x1b\\\x1b_Gm=1;$payload\x1b\\\x1b_Gm=0;1234\x1b\\"
+}
+
+test "local images come from markdown nodes and attachments, never code examples or URLs" {
+    let source = "![one](/tmp/a.png) ![repeat](/tmp/a.png) ![remote](https://example.com/a.png)\n\n```md\n![two](/tmp/b.png)\n```"
+    assert tui_picture_paths(TuiEntry { kind: .Assistant, text: source }) == ["/tmp/a.png"]
+    let ui = new("", "/work", "main")
+    history(mut ui, json.items(json.parse(r#"[
+        {"type":"UserMessageEvent","data":{"content":"Image","images":[{"type":"image_file","file_path":"/tmp/a.png"}]}},
+        {"type":"DeveloperMessageEvent","data":{"item":{"ui_extra":{"items":[{"type":"at_file_images","paths":["/tmp/b.png"]}]}}}},
+        {"type":"ToolResultEvent","data":{"tool_name":"Read","ui_extra":{"type":"image","file_path":"/tmp/c.png"}}}
+    ]"#)))
+    assert tui_picture_paths(ui.tape.entries[0]) == ["/tmp/a.png"]
+    assert tui_picture_paths(ui.tape.entries[1]) == ["/tmp/b.png"]
+    assert tui_picture_paths(ui.tape.entries[2]) == ["/tmp/c.png"]
+}
+
+test "Kitty transmits once, reuses a scrolled placement, clears only owned IDs and fails to a placeholder" {
+    provide { std.sys.MemFs } {
+        let image = std.enc.base64_decode_vec(TUI_PIXEL, .Standard)?
+        std.sys.Fs.write("/one.png", image)?
+        std.sys.write_text("/bad.png", "not a png")?
+        let ui = new("", "/", "main")
+        ui.gallery = TuiGallery { enabled: true, base: 42 }
+        ui.viewport.active = true
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"assistant","text":"![a](/one.png) ![b](/bad.png)"}"#)))
+        let show = tui_alt_frame(mut ui, 1)
+        assert show.contains("\x1b_Ga=T,f=100,i=43,q=2,c=1,r=1,C=1,m=0;$TUI_PIXEL\x1b\\")
+        assert show.contains("[[Image: /bad.png]]")
+        assert !tui_alt_frame(mut ui, 2).contains("\x1b_G")
+        assert tui_place_picture(mut ui.gallery.pictures[0], 0, 1, false).contains("a=d,d=i,i=43")
+        assert tui_place_picture(mut ui.gallery.pictures[0], 0, 100, false).contains("a=p,i=43")
+        history(mut ui, [])
+        assert tui_alt_frame(mut ui, 3).contains("a=d,d=I,i=43")
+        assert ui.gallery.pictures.is_empty()
+    }
+}

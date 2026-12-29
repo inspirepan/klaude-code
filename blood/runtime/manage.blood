@@ -1,0 +1,90 @@
+namespace runtime
+
+pub struct PeerQuery {
+    pub handle: u64
+    pub session_id: str
+    pub command: tasks.Command
+    pub since: u64
+}
+
+@derive(Copy, Eq)
+pub enum TaskTarget { Transcript, Panel, Preview }
+
+pub struct TaskQuery {
+    pub command: tasks.Command
+    pub target: TaskTarget
+    pub since: u64
+}
+
+priv fn Live.task_send(mut live: Live, mut locks: sessions.Locks, i: u64, send: tasks.Send) -> tasks.Action needs { Engine } {
+    if send.follow_up {
+        let state = ChildRequest { kind: send.agent_type.clone(), description: send.description.clone(), prompt: send.message.clone() }
+        let index = live.launch(mut locks, i, state, send.session_id) catch {
+            err => return .Error(err.message.clone())
+        }
+        return tasks.sent(live.chats[i].jobs.tasks[index], "", true)
+    }
+    let .Some(j) = live.index(send.session_id) else { return .Error("Agent task cannot accept messages right now") }
+    let .Some(index) = live.chats[i].task_index(send.task_id) else { return .Error("Task not found") }
+    let error = live.chats[j].offer(chat_text(send.message), false, kc.id())
+    if error != "" { return .Error(error) }
+    tasks.sent(live.chats[i].jobs.tasks[index])
+}
+
+// All task snapshots share a directory. Test one affected file before signalling a process.
+pub fn Chat.check_stop(c: Chat, all: bool, id: str = "") -> str needs { std.sys.Fs } {
+    let error = c.session.prepare_action()
+    if error != "" { return error }
+    for task in c.jobs.tasks {
+        if !task.active() || id != "" && task.reference.task_id != id { continue }
+        if !all && task.reference.kind != .Agent { continue }
+        tasks.save(c.session.dir, task, true) catch {
+            std.sys.IoError { kind, path } => return "Cannot save background task at $path: ${kind.message()}"
+        }
+        break
+    }
+    ""
+}
+
+pub fn Live.manage(mut live: Live, mut locks: sessions.Locks, i: u64, command: tasks.Command, since: u64, interrupt: bool)
+    -> tasks.Action needs { Engine } {
+    let owner = live.chats[i].session.id.clone()
+    let ms = (std.sys.Clock.now() - since) / 1_000_000
+    let index = live.chats[i].task_index(command.task_id)
+    let before: Option<tasks.Status> = if index is .Some(n) { .Some(live.chats[i].jobs.tasks[n].status) } else { .None }
+    if command.action == .Stop && before != .Some(.Stopping) && index is .Some(n) && live.chats[i].jobs.tasks[n].active() {
+        let error = live.chats[i].check_stop(true, command.task_id)
+        if error != "" { return .Error(error) }
+        let ref = live.chats[i].jobs.tasks[n].reference
+        if ref.kind == .Agent && ref.session_id is .Some(id) && live.index(id) is .Some(j) {
+            let child_error = live.chats[j].check_stop(true)
+            if child_error != "" { return .Error(child_error) }
+        }
+    }
+    let result = tasks.manage(mut live.chats[i].jobs.tasks, owner, command, ms, interrupt)
+    if result is .Shell(request) {
+        let page = live.chats[i].task_page(request)
+        result = tasks.manage(mut live.chats[i].jobs.tasks, owner, command, ms, interrupt, .Some(move page))
+    }
+    let expired = result is .Reply(reply) && reply.output_unavailable
+    if index is .Some(n) && (before != .Some(live.chats[i].jobs.tasks[n].status) || expired) {
+        live.chats[i].save_task(n)
+    }
+    if result is .Send(send) { return live.task_send(mut locks, i, send) }
+    result
+}
+
+// Follow-ups wait for the next turn. Steering and child reports interrupt a pending wait.
+pub fn Chat.pending_activity(c: Chat) -> bool { !c.inbox.steer.is_empty() || c.jobs.reports.pending() }
+
+pub fn Live.manage_clients(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
+    for pending in move std.mem.take(mut live.requests) {
+        let .Some(i) = live.index(pending.session_id) else {
+            peer.reply(mut live.peer, pending.handle, rpc.failure("Session is offline"))
+            continue
+        }
+        let result = live.manage(mut locks, i, pending.command, pending.since, false)
+        if result is .Wait { live.requests.push(move pending) }
+        else { peer.reply(mut live.peer, pending.handle, tasks.wire(result)) }
+    }
+}

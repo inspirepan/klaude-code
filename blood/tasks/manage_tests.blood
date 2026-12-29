@@ -1,0 +1,140 @@
+namespace tasks
+
+priv fn tasks_test_agent(id: str) -> Record {
+    let task = tasks_record(.Agent, "owner", id, "inspect", 100.0)
+    started(mut task, "child", "op")
+    task
+}
+
+test "wait is per request and a steer interrupts only a pending wait" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a")]
+        let wait = parse(json.parse(r#"{"action":"wait","task_id":"a","wait_ms":25}"#))?
+        assert manage(mut list, "owner", wait, 24) is .Wait
+        let .Reply(timeout) = manage(mut list, "owner", wait, 25) else { assert false; return }
+        assert !timeout.interrupted_wait && timeout.tasks[0].status == .Running
+        assert manage(mut list, "owner", wait, 0) is .Wait
+        let .Reply(interrupted) = manage(mut list, "owner", wait, 0, true) else { assert false; return }
+        assert interrupted.interrupted_wait && list[0].status == .Running
+        finish(mut list[0], .Completed, Result { text: "ok" })
+        let .Reply(result) = manage(mut list, "owner", wait, 0, true) else { assert false; return }
+        assert !result.interrupted_wait && result.output == "ok"
+        assert result.delivery_id == .Some("task-result:a")
+        assert !list[0].result_read
+    }
+}
+
+test "a queued stop waits for registration and completion wins a late cancel" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(task) = prepare("owner", "work", "finder", Batch { index: .Some(2) }) else { assert false; return }
+        let id = id(task)
+        assert id.len() == 32 && task.parent_tool_batch_index == .Some(2)
+        let list: Vec<Record> = [move task]
+        let stop = Command { action: .Stop, task_id: id.clone() }
+        assert manage(mut list, "owner", stop) is .Wait
+        assert stops(list).is_empty()
+        started(mut list[0], "child", "op")
+        assert manage(mut list, "owner", stop) is .Wait
+        assert stops(list)[0].session_id == .Some("child")
+        let send = Command { action: .Send, task_id: id.clone(), message: "next" }
+        assert manage(mut list, "owner", send) is .Error(error) && error.contains("is stopping")
+        finish(mut list[0], .Completed, Result { text: "ok" })
+        finish(mut list[0], .Failed, Result { text: "late", error: true })
+        assert !list[0].expected_stop && stops(list).is_empty()
+        assert list[0].status == .Completed
+        let .Send(request) = manage(mut list, "owner", send) else { assert false; return }
+        assert request.session_id == "child" && request.message == "next" && request.follow_up
+        assert request.description == "work" && request.agent_type == "finder" && request.task_id == id
+        assert sent(list[0], "queued") is .Reply(queued) && queued.output == "queued"
+        assert sent(list[0], "", true) is .Reply(sent) && sent.output.contains("reusing session child")
+        let launch = agent_result(list[0])
+        assert json.str(json.get(launch, "ui_extra"), "session_id") == "child"
+        assert json.str(launch, "output_text").contains("task_id=$id")
+        assert manage(mut list, "owner", stop) is .Reply(_)
+    }
+}
+
+test "owner filter, terminal status and list limits stay independent from output" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("first"), tasks_test_agent("second"), tasks_test_agent("third")]
+        for i in 1..3 { finish(mut list[i], .Failed, Result { text: "failure", error: true }) }
+        let filter = parse(json.parse(r#"{"action":"list","status":"failed","limit":1}"#))?
+        assert manage(mut list, "other", filter) is .Reply(other) && other.tasks.is_empty()
+        let .Reply(found) = manage(mut list, "owner", filter) else { assert false; return }
+        assert found.tasks.len() == 1 && id(found.tasks[0]) == "second"
+        let output = parse(json.parse(r#"{"action":"output","task_id":"third","view":"status"}"#))?
+        let .Reply(result) = manage(mut list, "owner", output) else { assert false; return }
+        assert result.output == "" && result.delivery_id.is_none()
+        let .Some(preview) = result.tasks[0].result else { assert false; return }
+        assert preview.text == "" && preview.summary == .Some("failure")
+        assert list[2].result is .Some(full) && full.text == "failure"
+        assert manage(mut list, "other", output) is .Error(error) && error == "Task not found in this owner session"
+        for invalid in [r#"{"action":"stop","task_id":" "}"#, r#"{"action":"list","limit":0}"#,
+                        r#"{"action":"wait","wait_ms":300001}"#, r#"{"action":"list","status":"bad"}"#] {
+            assert (try parse(json.parse(invalid))) is .Err(_)
+        }
+    }
+}
+
+test "shell references use the shared list but ask the shell executor for output" {
+    let raw = json.parse(r#"{"task_id":"s","session_id":"owner","command":"echo hi","description":"say hi","work_dir":"/repo","status":"completed","started_at":1,"ended_at":2,"output_path":"/log","background":true,"_handle":7}"#)
+    let list: Vec<Record> = [tasks_test_agent("a")]
+    let .Some(snapshot) = shell.snapshot_decode(raw) else { assert false; return }
+    assert record_shell(mut list, snapshot) == .Some(1)
+    let response = manage(mut list, "owner", Command { action: .List })
+    let rows = json.array(wire(response), "tasks")
+    assert rows.len() == 2 && list[1].reference.kind == .Shell
+    assert json.str(json.get(rows[1], "ref"), "kind") == "shell" && !json.has(json.get(rows[1], "shell"), "_handle")
+    let output = parse(json.parse(r#"{"action":"output","task_id":"s","limit":12}"#))?
+    let action = manage(mut list, "owner", output)
+    assert action is .Shell(page) && page.limit == 12
+    assert wire(action).is_null()
+    let page = shell.OutputPage { output: "hi", next_offset: 2 }
+    let .Reply(read) = manage(mut list, "owner", output, 0, false, .Some(.Page(page))) else { assert false; return }
+    assert read.output == "hi" && read.delivery_id == .Some("task-result:s")
+    let missing = manage(mut list, "owner", output, 0, false, .Some(.Error("missing")))
+    assert missing is .Reply(reply) && reply.output_unavailable && reply.delivery_id.is_none()
+    let send = Command { action: .Send, task_id: "s", message: "next" }
+    assert manage(mut list, "owner", send) is .Error(error) && error.contains("only supported for Agent")
+}
+
+test "task commands preserve raw messages, optional list limits and boundary errors" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a")]
+        let command = parse(json.parse(r#"{"action":"list","status":" ","view":null}"#))?
+        assert command.limit.is_none() && command.status.is_none() && command.view == .Result
+        let args = json.parse(r#"{"action":"send","task_id":"a","message":"  raw \n"}"#)
+        let steer = manage(mut list, "owner", parse(args)?)
+        let .Send(request) = steer else { assert false; return }
+        assert !request.follow_up && request.message == "  raw \n" && request.session_id == "child"
+        assert tasks_tool(args, steer).is_null() && wire(steer).is_null()
+        let bad = json.parse(r#"{"action":"output","task_id":"a","offset":-1}"#)
+        let .Err(problem) = try parse(bad) else { assert false; return }
+        let failure = Action.Error(problem.message.clone())
+        assert json.str(wire(failure), "error") == "offset must be non-negative"
+        let result = tasks_tool(bad, failure)
+        assert json.str(result, "status") == "error" && !json.has(result, "ui_extra")
+    }
+}
+
+test "an interrupted shell wait reads the requested page without delivering an active task" {
+    let list: Vec<Record> = []
+    let shell = shell.Snapshot { task_id: "s", session_id: "owner", status: .Running, background: true }
+    assert record_shell(mut list, shell) == .Some(0)
+    let command = parse(json.parse(r#"{"action":"wait","task_id":"s","offset":" 7 ","limit":"8"}"#))?
+    assert manage(mut list, "owner", command) is .Wait
+    let .Shell(page) = manage(mut list, "owner", command, 2, true) else { assert false; return }
+    assert page.task_id == "s" && page.offset == 7 && page.limit == 8
+    let output = shell.OutputPage { output: "data", next_offset: 11 }
+    let action = manage(mut list, "owner", command, 2, true, .Some(.Page(output)))
+    let .Reply(reply) = action else { assert false; return }
+    assert reply.interrupted_wait && reply.output == "data" && reply.next_offset == 11
+    assert reply.delivery_id.is_none() && reply.result_page.is_none() && pending_indices(list).is_empty()
+    let stop = Command { action: .Stop, task_id: "s" }
+    assert manage(mut list, "owner", stop) is .Wait
+    assert stops(list)[0].kind == .Shell
+    shell.status = .Stopped
+    assert record_shell(mut list, shell) == .Some(0)
+    assert manage(mut list, "owner", stop) is .Reply(_)
+    assert list[0].expected_stop && pending_indices(list).is_empty()
+}

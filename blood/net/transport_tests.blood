@@ -1,0 +1,40 @@
+namespace net
+
+test "wire lines keep UTF-8 and CRLF intact across reads" {
+    let bytes: Vec<u8> = []
+    bytes.push_str("data: ok\r\n\nnext ")
+    bytes.push(0xe4u8)
+    let a = wire_lines(mut bytes, false)
+    assert a.len() == 2 && a[0] == "data: ok" && a[1] == ""
+    bytes.push(0xb8u8)
+    bytes.push(0xadu8)
+    bytes.push_str("\r")
+    assert wire_lines(mut bytes, false).is_empty()
+    bytes.push_str("\nend")
+    let b = wire_lines(mut bytes, true)
+    assert b[0] == "next 中" && b[1] == "end" && bytes.is_empty()
+}
+
+test "invalid HTTP headers and schemes never start a transfer" {
+    provide { KcIO } {
+        let bad = http_start(json.obj([("url", json.s("file:///etc/hosts"))]), .Null)
+        assert bad.id == 0 && bad.done
+        let a = http_start(json.obj([("url", json.s("http://127.0.0.1")),
+            ("headers", json.obj([("Key", json.s("x\r\nOther: value"))]))]), .Null)
+        assert a.id == 0 && a.done
+        KcIO.shutdown()
+    }
+}
+
+test "wire lines recognize CR, LF and CRLF for every HTTP and ACP read boundary" {
+    let rpc = r#"{"jsonrpc":"2.0","params":{"text":"中\r\n文"}}"#
+    let bytes = std.bytes.of_str("\u{feff}data: 你\r\r$rpc\r\n: ping\n\ndata: 好")
+    for split in 0..bytes.len() + 1 {
+        let pending = bytes.slice(0, split)
+        let lines = wire_lines(mut pending, false)
+        pending.append_move(bytes.slice(split, bytes.len()))
+        lines.append_move(wire_lines(mut pending, true))
+        assert lines == ["\u{feff}data: 你", "", rpc.clone(), ": ping", "", "data: 好"]
+        assert pending.is_empty()
+    }
+}

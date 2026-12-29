@@ -1,0 +1,132 @@
+namespace files
+
+priv const FILE_EDIT_EMPTY: str = "old_string must not be empty for Edit. To create or overwrite a file, use the Write tool instead."
+priv const FILE_NO_CHANGE: str = "No changes to make: old_string and new_string are exactly the same."
+
+priv fn file_styled_quotes(actual: str, new: str) -> str {
+    let double = actual.contains("“") || actual.contains("”")
+    let single = actual.contains("‘") || actual.contains("’")
+    if !double && !single { return new.clone() }
+    let opening = true
+    let out = ""
+    for c in new.chars() {
+        if double && c == 34 {
+            out.push(if opening { "“" } else { "”" })
+        } else if single && c == 39 {
+            out.push(if opening { "‘" } else { "’" })
+        } else { out.push_char(c) }
+        opening = c == 32 || c == 9 || c == 10 || c == 13 || c == 40 || c == 91 || c == 123 ||
+                  c == 0x2014 || c == 0x2013
+    }
+    out
+}
+
+// Retain the actual bytes of unchanged context lines in a fuzzy match.
+priv fn file_replacement_text(old: str, actual: str, new: str) -> str {
+    if actual == old { return new.clone() }
+    let replacement = file_styled_quotes(actual, new)
+    if !old.contains("\n") { return replacement }
+    let source = actual.split("\n")
+    if source.len() != old.count("\n") + 1 { return replacement }
+    let target = replacement.split("\n")
+    for run in file_opcodes(old.split_views("\n"), replacement.split_views("\n"), false) {
+        if run.op != .Equal { continue }
+        for k in 0..run.a_len { target[run.b_start + k] = source[run.a_start + k].clone() }
+    }
+    std.text.join(target, "\n")
+}
+
+priv struct Replacement { search: str, replacement: str, all: bool = false }
+
+priv fn file_edit_content(path: str, before: str, edit: Replacement) -> str fails { FileError } {
+    let all = edit.all
+    let old = file_lf(edit.search)
+    if old == "" { fail file_problem(FILE_EDIT_EMPTY) }
+    let new = file_lf(edit.replacement)
+    let lower = path.lower()
+    if !lower.ends_with(".md") && !lower.ends_with(".mdx") {
+        let lines = new.split("\n")
+        for line in mut lines { line = file_trim_end(line, false) }
+        new = std.text.join(lines, "\n")
+    }
+    if old == new { fail file_problem(FILE_NO_CHANGE) }
+    if all && before.contains(old) { return before.replace(old, new) }
+    let spans = file_matches(before, old)
+    if spans.is_empty() {
+        let hint = if new != "" && before.contains(new) {
+            "\nHint: new_string already appears in the file; this edit may already be applied."
+        } else { file_miss_hint(before.lines_views(), old, false) }
+        fail file_problem("String to replace not found in file.\nString: $old$hint")
+    }
+    if !all && spans.len() > 1 {
+        fail file_problem("Found ${spans.len()} matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\nString: $old")
+    }
+    let out = std.text.with_capacity(before.len)
+    let cursor: u64 = 0
+    for span in spans {
+        out.push(before[cursor..span.start])
+        let actual = before[span.start..span.end].clone()
+        let insert = file_replacement_text(old, actual, new)
+        out.push(insert)
+        cursor = span.end
+        if !all && insert == "" && !actual.contains("\n") && cursor < before.len && before.byte(cursor) == 10 {
+            cursor += 1
+        }
+    }
+    out.push(before[cursor..before.len])
+    if before == out { fail file_problem(FILE_NO_CHANGE) }
+    out
+}
+
+priv fn file_write(args: std.json.Value, root: str, edit: bool, mut tracker: std.json.Value,
+                   mut summary: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    if edit { file_validate(args, ["file_path", "old_string", "new_string", "replace_all"])? }
+    else { file_validate(args, ["file_path", "content"])? }
+    let all = edit && (file_bool(json.get(args, "replace_all")) ?? false)
+    let path = file_resolve(json.str(args, "file_path"), root, false)?
+    let stat = file_stat(path)?
+    if stat is .Some(st) && st.kind == .Dir {
+        let verb = if edit { "edit" } else { "write" }
+        fail file_problem("Illegal operation on a directory: $verb")
+    }
+    if edit && json.str(args, "old_string") == "" { fail file_problem(FILE_EDIT_EMPTY) }
+    let exists = stat is .Some(_)
+    let original = if stat is .Some(st) {
+        let action = if edit { "edit" } else { "overwrite" }
+        file_verified(path, action, st, tracker)?
+    } else if edit {
+        fail FileError { message: "File does not exist. If you want to create a file, use the Write tool instead." }
+    } else { FileText {} }
+    let format = original.format
+    let content = if edit {
+        file_edit_content(path, original.content, .{
+            search: json.str(args, "old_string"), replacement: json.str(args, "new_string"), all
+        })?
+    } else { json.str(args, "content") }
+    let after = if content.contains("\r") {
+        let normalized = file_lf(content)
+        if format.crlf { file_save(path, normalized, format)? }
+        else { file_save(path, content, format)? }
+        normalized
+    } else {
+        file_save(path, content, format)?
+        content
+    }
+    file_track_saved(mut tracker, path, after, format)
+    let kind = if exists { "update" } else { "add" }
+    let extra = if !exists && path.ends_with(".md") {
+        file_summarize(mut summary, path, kind, outputs.split_lines(after).len(), 0)
+        file_object([("type", json.s("markdown_doc")), ("file_path", json.s(path)), ("content", json.get(args, "content"))])
+    } else {
+        let delta = file_diff(original.content, after, .{ source: path.clone(), target: path.clone() })
+        file_summarize(mut summary, path, kind, delta.added, delta.removed)
+        let set = FileDiffSet {}
+        file_push_diff(mut set, path, "", "update", move delta)
+        file_diff_ui(move set)
+    }
+    let output = if !exists { "File created successfully at: $path" }
+                 else if all { "The file $path has been updated. All occurrences were successfully replaced." }
+                 else { "The file $path has been updated successfully." }
+    FileReply { output, extra }
+}

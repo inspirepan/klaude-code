@@ -1,0 +1,122 @@
+#!/bin/sh
+# Stage one relocatable layout for both archives and local installs.
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+binary="$root/build/klaude"
+assets=${KLAUDE_ASSETS:-"$root/src/klaude_code"}
+out=
+prefix=
+usage() { echo "Usage: scripts/blood-package [--binary FILE] [--output-dir DIR | --prefix DIR]"; }
+fail() { echo "blood-package: $*" >&2; exit 1; }
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --binary|--output-dir|--prefix)
+            [ -n "${2-}" ] || { usage >&2; exit 2; }
+            case "$1" in
+                --binary) binary=$2 ;;
+                --output-dir) out=$2 ;;
+                --prefix) prefix=$2 ;;
+            esac
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+[ -z "$prefix" ] || [ -z "$out" ] || fail "choose either --prefix or --output-dir"
+destination=${prefix:-${out:-"$root/dist"}}
+case "$destination" in /*) ;; *) destination="$PWD/$destination" ;; esac
+[ -x "$binary" ] || fail "missing $binary; run scripts/blood-build first"
+binary=$(realpath "$binary")
+platform=$("$root/scripts/blood-bootstrap" --platform)
+case "$platform:$(LC_ALL=C file -b "$binary")" in
+    macos-arm64:Mach-O*executable*arm64*|linux-arm64:ELF*executable*aarch64*|linux-x86_64:ELF*executable*x86-64*) ;;
+    *) fail "expected a native $platform executable: $binary" ;;
+esac
+version=$(sed -nE 's/^[[:space:]]*version: "([0-9]+\.[0-9]+\.[0-9]+[-+.a-zA-Z0-9]*)".*/\1/p' "$root/blood/package.blood")
+[ -n "$version" ] || fail "missing version in blood/package.blood"
+[ -s "$assets/server/web/index.html" ] || fail "missing Web bundle; run make web first"
+compiler=$(command -v "${BLOOD:-"$root/build/toolchain/blood"}") || fail "set BLOOD to locate the toolchain notices"
+compiler=$(realpath "$compiler")
+tc=${compiler%/*}
+
+mkdir -p "$destination"
+work=$(mktemp -d "$destination/.blood-package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+umask 022
+stage="$work/stage"
+share="$stage/share/klaude-code"
+mkdir -p "$stage/bin" "$share/licenses/blood" "$work/home"
+install -m 755 "$binary" "$stage/bin/klaude"
+install -m 644 "$root/LICENSE" "$root/web/LICENSE.deepseek-harness" "$share/licenses/"
+install -m 644 "$tc/LICENSE" "$tc/THIRD-PARTY-NOTICES.md" "$tc/UNICODE-LICENSE.txt" "$share/licenses/blood/"
+
+asset() {
+    [ -f "$assets/$1" ] && [ -s "$assets/$1" ] && [ ! -L "$assets/$1" ] || fail "missing or invalid resource: $1"
+    mkdir -p "$share/${1%/*}"
+    install -m 644 "$assets/$1" "$share/$1"
+}
+asset config/assets/builtin_config.yaml
+for name in base-system-prompt base-system-prompt-gpt following-conventions-prompt \
+            git-workspace-hygiene-prompt visual-explanation-prompt; do
+    asset "prompts/system/$name.md"
+done
+# Use the same tool and subagent resources the native prompt builder declares.
+sed -nE 's/^[[:space:]]*"(resource|prompt_file)": "((tool|prompts)\/[a-zA-Z0-9_/-]+\.md)",?$/\2/p' \
+    "$root/blood/prompts/declarations.blood" > "$work/prompts"
+[ -s "$work/prompts" ] || fail "missing tool and subagent resource declarations"
+while IFS= read -r path; do asset "$path"; done < "$work/prompts"
+for name in klaude-config klaude-session-logs; do
+    asset "skill/builtin_skills/$name/SKILL.md"
+done
+for name in background-agents builtin-providers config-file memory-files skill-system; do
+    asset "skill/builtin_skills/klaude-config/references/$name.md"
+done
+asset server/web/index.html
+asset server/web/favicon.svg
+for path in "$assets"/server/web/assets/*; do
+    case "$path" in
+        *.js|*.css|*.woff|*.woff2|*.ttf|*.svg|*.png) asset "server/web/assets/${path##*/}" ;;
+    esac
+done
+for ext in js css; do
+    entry=$(sed -nE "s@.*(src|href)=\"/(assets/[a-zA-Z0-9_.-]+\\.$ext)\".*@\\2@p" "$share/server/web/index.html")
+    [ -n "$entry" ] && [ -s "$share/server/web/$entry" ] || fail "missing Web .$ext entry; run make web"
+done
+
+# Probe only the staged layout, with no inherited assets, credentials or interpreter paths.
+probe() (cd "$work/home" && env -i HOME="$work/home" PATH="$stage/bin" "$stage/bin/klaude" "$@")
+[ "$(probe --version)" = "klaude-code $version" ] || fail "binary version differs from $version"
+probe models --all --json >/dev/null
+
+if [ -n "$prefix" ]; then
+    mkdir -p "$destination/bin" "$destination/share"
+    [ ! -d "$destination/bin/klaude" ] || fail "bin/klaude is a directory"
+    cp -R "$share" "$destination/share/"
+    mv -f "$stage/bin/klaude" "$destination/bin/klaude"
+    echo "Installed $destination/bin/klaude"
+else
+    name="klaude-code-$version-$platform.tar.gz"
+    # Keep archive bytes independent of host account, directory order and build time.
+    (
+        cd "$stage"
+        TZ=UTC find bin share -exec touch -t 197001010000.00 {} +
+        find bin share -print | LC_ALL=C sort > "$work/files"
+        case $(tar --version) in
+            *bsdtar*) set -- --uid 0 --gid 0 --uname root --gname root ;;
+            *) set -- --owner=0 --group=0 --numeric-owner ;;
+        esac
+        COPYFILE_DISABLE=1 tar -cf "$work/archive.tar" --format=ustar --no-recursion "$@" -T "$work/files"
+        gzip -n -c "$work/archive.tar" > "$work/$name"
+    )
+    (
+        cd "$work"
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name"
+        else
+            shasum -a 256 "$name"
+        fi
+    ) > "$work/$name.sha256"
+    mv -f "$work/$name" "$work/$name.sha256" "$destination/"
+    echo "Packaged $destination/$name"
+fi

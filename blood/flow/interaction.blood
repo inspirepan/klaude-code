@@ -1,0 +1,63 @@
+namespace flow
+
+pub enum Prompt {
+    Permission
+    Questions(Vec<Question>)
+}
+
+pub fn Prompt.wait_for(p: Prompt) -> WaitFor {
+    match p {
+        .Permission => .Permission
+        .Questions(_) => .Question
+    }
+}
+
+pub enum Answer {
+    Permission(bool)
+    Form(FormAnswer)
+}
+
+/// The first matching reply wins. Only the owning turn can consume it.
+pub struct Interaction {
+    priv id: str
+    priv prompt: Prompt
+    priv answer: Option<Answer> = .None
+}
+
+pub enum Resolution {
+    Permission { id: str, allowed: bool }
+    Questions { id: str, questions: Vec<Question>, answer: FormAnswer }
+}
+
+pub fn Turn.suspend(mut t: Turn, id: str, move prompt: Prompt) -> bool {
+    if id == "" || !advance(mut t, .Suspend(prompt.wait_for())) { return false }
+    t.pending = .Some(.{ id: id.clone(), prompt: move prompt })
+    true
+}
+
+pub fn Turn.respond(mut t: Turn, id: str, move answer: Answer) -> bool {
+    let .Some(pending) = t.pending else { return false }
+    if id != pending.id || pending.answer.is_some() { return false }
+    if (pending.prompt is .Permission) != (answer is .Permission(_)) { return false }
+    let .Some(updated) = std.mem.replace(mut t.pending, .None) else { return false }
+    updated.answer = .Some(move answer)
+    t.pending = .Some(move updated)
+    true
+}
+
+pub fn Turn.resolve(mut t: Turn) -> Option<Resolution> {
+    let .Some(request) = t.pending else { return .None }
+    if request.answer.is_none() || !advance(mut t, .Wake(request.prompt.wait_for())) { return .None }
+    let .Some(resolved) = std.mem.replace(mut t.pending, .None) else { return .None }
+    let id = move resolved.id
+    match move resolved.prompt {
+        .Permission => {
+            let .Some(.Permission(allowed)) = resolved.answer else { return .None }
+            .Some(.Permission { id, allowed })
+        }
+        .Questions(questions) => {
+            let .Some(.Form(answer)) = move resolved.answer else { return .None }
+            .Some(.Questions { id, questions: move questions, answer: move answer })
+        }
+    }
+}

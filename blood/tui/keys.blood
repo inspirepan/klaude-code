@@ -1,0 +1,121 @@
+namespace tui
+
+@derive(Eq)
+priv enum TuiKey {
+    Text(str), Paste(str), Ctrl(u8), Esc, Enter, Follow, Newline, Tab, Backtab
+    Backspace, Delete, WordDelete, WordErase, Left, Right, WordLeft, WordRight
+    Home, End, Up, Down, PageUp, PageDown, AltUp, AltDown, Ignore, Eof
+    Dark, Light, Capabilities(str), Top, Bottom, Copy
+    Mouse { button: u64, col: u64, row: u64, release: bool }
+}
+
+priv struct TuiInput {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    paste: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream: terminal.InputStream = terminal.InputStream.with_options(terminal.Decoder.Options {
+        esc_timeout_ns: 50_000_000, max_string_bytes: 4096, streaming_paste: true
+    })
+    keys: std.VecDeque<TuiKey> = std.VecDeque.new()
+}
+
+priv fn tui_keycode(c: u32, mods: u8) -> TuiKey {
+    let shift = mods & terminal.MOD_SHIFT != 0
+    let alt = mods & terminal.MOD_ALT != 0
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let word = alt || ctrl
+    if mods == terminal.MOD_SUPER && c == 'c' { return .Copy }
+    if c == terminal.KEY_LEFT { return if word { .WordLeft } else { .Left } }
+    if c == terminal.KEY_RIGHT { return if word { .WordRight } else { .Right } }
+    if c == terminal.KEY_UP { return if alt { .AltUp } else { .Up } }
+    if c == terminal.KEY_DOWN { return if alt { .AltDown } else { .Down } }
+    if c == terminal.KEY_HOME { return if word { .Top } else { .Home } }
+    if c == terminal.KEY_END { return if word { .Bottom } else { .End } }
+    if c == terminal.KEY_PAGE_UP { return .PageUp }
+    if c == terminal.KEY_PAGE_DOWN { return .PageDown }
+    if c == terminal.KEY_DELETE { return if word { .WordDelete } else { .Delete } }
+    if c == terminal.KEY_BACKSPACE { return if word { .WordErase } else { .Backspace } }
+    if c == terminal.KEY_ENTER { return if shift { .Newline } else if alt { .Follow } else { .Enter } }
+    if c == terminal.KEY_TAB { return if shift { .Backtab } else { .Tab } }
+    if c == terminal.KEY_ESCAPE { return .Esc }
+    if ctrl && c == 'j' { return .Newline }
+    if ctrl && c >= 'a' && c <= 'z' { return .Ctrl((c - 96).to_u8()) }
+    if ctrl && c >= 92 && c <= 95 { return .Ctrl((c - 64).to_u8()) }
+    if alt && c == 'b' { return .WordLeft }
+    if alt && c == 'f' { return .WordRight }
+    if alt && c == 'd' { return .WordDelete }
+    if word || mods & terminal.MOD_SUPER != 0 || c < 32 || (c >= 57344 && c <= 63743) { return .Ignore }
+    .Text(std.text.from_scalar(c))
+}
+
+priv fn tui_decode(mut input: TuiInput, chunk: [u8], now: u64) {
+    let ns = now * 1_000_000
+    if chunk.len == 0 && (input.stream.deadline == 0 || ns < input.stream.deadline) { return }
+    input.pending.push_bytes(chunk)
+    let text = ""
+    let prefix = false
+    loop {
+        let event = terminal.decode(mut input.stream, input.pending.view_of(), ns)
+        let key: TuiKey = match event {
+            .None => break
+            .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
+                let span = input.stream.cursor.last_span
+                let at = span.off.to_u64()
+                // Some terminals send Shift-Enter as a tilde sequence also used for Shift-F3.
+                if span.len == 1 && input.pending.byte(at) == 10 { .Newline }
+                else if span.len == 7 && std.bytes.eq(input.pending.view_range(at, at + 7), "\x1b[13;2~") { .Newline }
+                else { tui_keycode(code, mods) }
+            }
+            .Background { light, .. } => if light { .Light } else { .Dark }
+            .Mouse { kind, button, col, row, .. } => {
+                if col == 0 || row == 0 {
+                    let span = input.stream.cursor.last_span
+                    let start = span.off.to_u64()
+                    let raw = std.text.from_utf8_lossy(input.pending.view_range(start, start + span.len.to_u64()))
+                    if raw.contains(";0;") || raw.ends_with(";0M") || raw.ends_with(";0m") { continue }
+                }
+                let b = if kind == terminal.MOUSE_SCROLL_UP { 64u64 }
+                    else if kind == terminal.MOUSE_SCROLL_DOWN { 65u64 }
+                    else if kind == terminal.MOUSE_DRAG { 32 + button.to_u64() }
+                    else if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_RELEASE { button.to_u64() }
+                    else { continue }
+                .Mouse { button: b, col: col.to_u64(), row: row.to_u64(), release: kind == terminal.MOUSE_RELEASE }
+            }
+            .Unknown { span } => {
+                let start = span.off.to_u64()
+                let b = input.pending.view_range(start, start + span.len.to_u64())
+                if !std.bytes.starts_with(b, "\x1b]7501;?") { continue }
+                let end = if b[b.len()-1] == 7 { b.len() - 1 } else { b.len() - 2 }
+                .Capabilities(std.text.from_utf8_lossy(b[2..end]))
+            }
+            .Paste { span } => {
+                let start = span.off.to_u64()
+                input.paste.push_bytes(input.pending.view_range(start, start + span.len.to_u64()))
+                if input.stream.cursor.paste_flags & terminal.PASTE_END == 0 { continue }
+                let raw = std.text.from_utf8_lossy(input.paste.view_of())
+                input.paste.clear()
+                .Paste(raw.replace("\r\n", "\n").replace("\r", "\n"))
+            }
+            _ => continue
+        }
+        if key is .Esc && event is .Key { mods: 0, .. } {
+            let tail = input.pending.view_of()[input.stream.cursor.at..]
+            if std.bytes.starts_with(tail, "\x1b[A") || std.bytes.starts_with(tail, "\x1b[B") { prefix = true; continue }
+        }
+        if prefix { key = if key is .Up { .AltUp } else { .AltDown }; prefix = false }
+        if key is .Text(s) { text.push(s); continue }
+        if key is .Ignore { continue }
+        if text != "" { input.keys.push_back(.Text(text)); text = "" }
+        if key is .Esc && event is .Key { mods, .. } && mods == terminal.MOD_ALT { input.keys.push_back(.Esc) }
+        input.keys.push_back(key)
+    }
+    if text != "" { input.keys.push_back(.Text(text)) }
+    terminal.compact_input(mut input.stream, mut input.pending)
+}
+
+priv fn tui_read(mut input: TuiInput, timeout: i32) needs { KcTui } {
+    let buf = [0u8; 8192]
+    let n = KcTui.read(mut buf, timeout)
+    if n < 0 { input.keys.push_back(.Eof) }
+    else { tui_decode(mut input, buf[0..n.to_u64()], KcTui.millis()) }
+}
+

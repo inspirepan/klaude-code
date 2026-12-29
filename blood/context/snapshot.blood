@@ -1,0 +1,160 @@
+namespace ctx
+
+// Match the original sorted, UTF-8 JSON hash format. Never keep the source text in the snapshot.
+priv fn ctx_hash_json(mut out: str, value: std.json.Value) {
+    if value.is_object() {
+        let keys = json.keys(value)
+        keys.sort()
+        out.push("{")
+        let first = true
+        for key in keys {
+            let .Some(item) = value.get_view(key) else { continue }
+            if item.is_null() { continue }
+            if !first { out.push(", ") }
+            first = false
+            out.push(json.s(key).encode())
+            out.push(": ")
+            ctx_hash_json(mut out, item)
+        }
+        out.push("}")
+    } else if value is .List { items } {
+        out.push("[")
+        for i in 0..items.len() {
+            if i > 0 { out.push(", ") }
+            ctx_hash_json(mut out, items.get(i))
+        }
+        out.push("]")
+    } else { out.push(value.encode()) }
+}
+
+priv fn ctx_digest(value: std.json.Value) -> str {
+    let raw = ""
+    ctx_hash_json(mut raw, value)
+    let digest = std.enc.hex_32(std.crypto.sha256(raw))
+    digest[0..16].clone()
+}
+
+priv struct CtxAttachment {
+    role: str,
+    prefix: str = "",
+    suffix: str = "",
+    images: Vec<std.json.Value> = [],
+}
+
+priv fn ctx_hash_part(part: std.json.Value) -> std.json.Value {
+    let clean = std.json.object()
+    for key in json.keys(part) {
+        if key == "duration_s" || key == "byte_size" || key == "source_file_path" { continue }
+        if part.get_view(key) is .Some(value) { clean.push(key, value) }
+    }
+    clean.finish()
+}
+
+// A developer block belongs to its user/tool anchor, including attachments before the first tool result.
+priv fn ctx_hash_attachments(messages: Vec<std.json.Value>) -> Vec<CtxAttachment> {
+    let attached: Vec<CtxAttachment> = []
+    for msg in messages { attached.push(CtxAttachment { role: json.str(msg, "role") }) }
+    let missing = messages.len()
+    let target = missing
+    let after_assistant = false
+    for i in 0..messages.len() {
+        match attached[i].role {
+            "assistant" => {
+                target = missing
+                after_assistant = true
+            },
+            "user" | "tool" => target = i,
+            "developer" => {
+                let text = ""
+                let images: Vec<std.json.Value> = []
+                for part in json.array(messages[i], "parts") {
+                    match json.str(part, "type") {
+                        "text" => {
+                            text.push(json.str(part, "text"))
+                            text.push("\n")
+                        },
+                        "image_url" | "image_file" => images.push(ctx_hash_part(part)),
+                        _ => (),
+                    }
+                }
+                if text.is_empty() && images.is_empty() { continue }
+                if target == missing {
+                    if !after_assistant { continue }
+                    let next = i + 1
+                    while next < missing && attached[next].role == "developer" { next += 1 }
+                    if next == missing || attached[next].role != "tool" {
+                        attached[i].role = "user"
+                        target = i
+                        continue
+                    }
+                    target = next
+                }
+                if json.str(messages[i], "attachment_position") == "prepend" { attached[target].prefix.push(text) }
+                else { attached[target].suffix.push(text) }
+                attached[target].images.append_move(move images)
+            },
+            _ => (),
+        }
+    }
+    attached
+}
+
+priv fn ctx_message_hashes(messages: Vec<std.json.Value>) -> Vec<str> {
+    let hashes: Vec<str> = []
+    let attached = ctx_hash_attachments(messages)
+    for i in 0..messages.len() {
+        let anchor = attached[i]
+        if anchor.role == "developer" { continue }
+        let msg = messages[i]
+        let payload = std.json.object()
+        payload.push("role", json.s(anchor.role))
+        let parts: Vec<std.json.Value> = []
+        if msg.get_view("parts") is .Some(value) {
+            if value is .List { items } {
+                for j in 0..items.len() { parts.push(ctx_hash_part(items.get(j))) }
+            }
+        }
+        payload.push("parts", json.arr(parts))
+        for key in ["phase", "call_id", "status", "output_text"] {
+            if msg.get_view(key) is .Some(v) { payload.push(key, v) }
+        }
+        payload.push("attachment", json.arr([json.s(anchor.prefix), json.s(anchor.suffix), json.arr(anchor.images)]))
+        hashes.push(ctx_digest(payload.finish()))
+    }
+    hashes
+}
+
+@derive(Show)
+priv struct PromptPrefix {
+    system_hash: str
+    system_chars: u64
+    tools_hash: str
+    tool_names: Vec<str>
+    messages: Vec<str>
+    images: Option<Vec<str>>
+}
+
+@derive(Show)
+pub struct CacheSnapshot {
+    priv model: str
+    priv prefix: Option<PromptPrefix> = .None
+}
+
+/// Keep only digests, lengths and public labels. Restored sessions lack the original prefix.
+pub fn cache_snapshot(model: std.json.Value, messages: Vec<std.json.Value>, image_hashes: std.json.Value,
+                      prompt: flow.ModelPrompt) -> CacheSnapshot {
+    let names: Vec<str> = []
+    for tool in prompt.tools { names.push(json.str(tool, "name")) }
+    let images: Option<Vec<str>> = .None
+    if image_hashes.is_array() {
+        let digests: Vec<str> = []
+        for value in json.items(image_hashes) { digests.push(ctx_digest(value)) }
+        images = .Some(move digests)
+    }
+    let prefix = PromptPrefix {
+        system_hash: ctx_digest(json.s(prompt.system)), system_chars: std.text.char_count(prompt.system),
+        tools_hash: ctx_digest(json.arr(prompt.tools)), tool_names: names,
+        messages: ctx_message_hashes(messages), images,
+    }
+    CacheSnapshot { model: ctx_or(json.str(model, "model_name"), json.str(model, "model_id")), prefix: .Some(move prefix) }
+}

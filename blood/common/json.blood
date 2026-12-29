@@ -1,0 +1,133 @@
+namespace json
+
+/// Use at tolerant read boundaries. Protocol decoders validate strictly.
+pub fn parse(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+pub fn pretty(v: std.json.Value) -> str { std.json.encode_pretty(v) }
+pub fn s(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn u(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn i(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn f(n: f64) -> std.json.Value { std.json.Value.from_f64(n) }
+pub fn b(b: bool) -> std.json.Value { .Bool(b) }
+pub fn arr(items: Vec<std.json.Value>) -> std.json.Value { .List(items.items.clone()) }
+pub fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for p in pairs { builder.push(p.0, p.1) }
+    builder.finish()
+}
+
+pub fn get(v: std.json.Value, k: str) -> std.json.Value { v.get(k) ?? .Null }
+pub fn has(v: std.json.Value, k: str) -> bool { v.get_view(k) is .Some(_) }
+pub fn str(v: std.json.Value, k: str) -> str {
+    if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+pub fn bool(v: std.json.Value, k: str) -> bool {
+    if v.get_view(k) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+pub fn u64(v: std.json.Value, k: str) -> u64 {
+    if v.get_view(k) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+pub fn i64(v: std.json.Value, k: str) -> i64 {
+    if v.get_view(k) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+pub fn f64(v: std.json.Value, k: str) -> f64 {
+    if v.get_view(k) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+}
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    if v is .Object { keys, .. } { Vec<str> { items: keys.clone() } } else { [] }
+}
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } { Vec<std.json.Value> { items: items.clone() } } else { [] }
+}
+pub fn array(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    if v.get_view(k) is .Some(x) { items(x) } else { [] }
+}
+
+pub fn set(mut v: std.json.Value, k: str, value: std.json.Value) {
+    if move v is .Object { keys, values } {
+        let slot = keys.len()
+        for i in 0..keys.len() { if keys.get(i) == k { slot = i } }
+        if slot == keys.len() {
+            keys.push(k.clone())
+            values.push(value.clone())
+        } else { values.set(slot, value.clone()) }
+        v = .Object { keys, values }
+    } else { v = obj([(k.clone(), value.clone())]) }
+}
+
+/// Render a projected JSON value for Python-compatible diagnostics.
+pub fn repr(input: std.json.Value) -> str {
+    match input {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Number(n) => n.text.clone(),
+        .Str(s) => {
+            let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+            let text = s.replace("\\", "\\\\").replace(quote, "\\$quote").replace("\n", "\\n")
+                .replace("\r", "\\r").replace("\t", "\\t").replace("\0", "\\x00")
+            "$quote$text$quote"
+        }
+        .List { .. } => {
+            let items = items(input).map { value => repr(value) }
+            "[${std.text.join(items, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let fields: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = repr(s(keys.get(i)))
+                fields.push("$key: ${repr(values.get(i))}")
+            }
+            "{${std.text.join(fields, ", ")}}"
+        }
+    }
+}
+
+pub fn remove(mut v: std.json.Value, k: str) {
+    if !has(v, k) { return }
+    let builder = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != k { builder.push(keys.get(i), values.get(i)) }
+        }
+    }
+    v = builder.finish()
+}
+
+pub fn first(v: std.json.Value, keys: Vec<str>) -> str {
+    for k in keys {
+        let s = json.str(v, k)
+        if s != "" { return s }
+    }
+    ""
+}
+
+pub fn strings(v: std.json.Value, key: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for row in json.array(v, key) {
+        if row.as_str() is .Some(s) { values.push(s) }
+    }
+    values
+}
+
+pub fn canonical(value: std.json.Value) -> std.json.Value {
+    if value.is_object() {
+        let keys = json.keys(value)
+        keys.sort()
+        let obj = std.json.object()
+        for key in keys { obj.push(key, canonical(json.get(value, key))) }
+        return obj.finish()
+    }
+    if value.is_array() {
+        let items: Vec<std.json.Value> = []
+        for item in json.items(value) { items.push(canonical(item)) }
+        return json.arr(items)
+    }
+    value.clone()
+}
+
+pub fn optional_str(value: std.json.Value) -> bool { value.is_null() || value.is_str() }
+
+pub fn string_map(values: Map<str, str>) -> std.json.Value {
+    let obj = std.json.object()
+    for key in values.keys() { obj.push(key, s(values.get(key) ?? "")) }
+    obj.finish()
+}

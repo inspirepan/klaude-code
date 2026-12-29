@@ -1,0 +1,106 @@
+namespace klaude
+
+test "TUI credentials use canonical provider identifiers for child arguments" {
+    assert auth.menu_provider("exa", false) == "EXA_API_KEY"
+    assert auth.menu_provider("OpenCode", false) == "OPENCODE_GO_API_KEY"
+    assert auth.menu_provider("aws_bedrock", true) == "aws-bedrock"
+    assert auth.menu_provider("copilot", true) == "github-copilot"
+    assert auth.menu_provider("copilot", false) == ""
+    assert auth.menu_provider("fake-key-do-not-forward", false) == ""
+    assert auth.menu_provider("openai fake-key-do-not-forward", false) == ""
+}
+
+priv fn tui_preference_fixture() -> runtime.Live
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Env.TestControl, std.sys.Random } fails { std.sys.IoError } {
+    cfg.fixture_install("""
+        main_model: alpha
+        provider_list:
+        - provider_name: Example
+          protocol: responses
+          api_key: '$${EXAMPLE_KEY}'
+          model_list:
+          - model_id: alpha
+            model_label: Alpha
+            thinking: {reasoning_effort: medium}
+            supported_efforts: [low, medium, high]
+            speeds: {fast: {service_tier: priority}}
+          - model_id: beta
+            model_label: Beta
+        web_search:
+          providers:
+          - provider: exa
+            api_key: '$${EXA_API_KEY}'
+          - provider: openai
+            api_key: '$${OPENAI_API_KEY}'
+            model: original
+        """)?
+    let config = cfg.fixture("""
+        web_search:
+          providers:
+          - provider: openai
+            model: custom
+            api_key: '$${OPENAI_API_KEY}'
+          - provider: exa
+        """, r#"{"env":{"EXAMPLE_KEY":"fixture-secret","OPENAI_API_KEY":"private-credential"}}"#)?
+    let home = "/fixture"
+    let live = runtime.Live { home: home.clone(), settings: cfg.watch(home), peer: peer.Server.new(home) }
+    let meta = sessions.new("s", "/work", kc.now())
+    live.chats.push(runtime.chat_load("/fixture", meta, .Terminal, config, false))
+    live
+}
+
+test "TUI preferences redact secrets and preserve overrides across atomic provider changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let live = tui_preference_fixture()?
+        assert !json.has(live.settings.config, "error")
+        let status = ui_preferences(live.home, live.settings.config, live.chats[0].model.current)
+        assert !status.encode().contains("fixture-secret") && !status.encode().contains("private-credential")
+        assert json.array(status, "models").len() == 2 && json.array(status, "providers").len() == 1
+        assert json.array(status, "logout_providers").len() == 1
+        let changes = tui.Providers { search_provider_names: .Some(["exa", "openai"]) }
+        changes.disabled_by_name.put("Example", true)
+        ui_manage_providers(mut live, 0, changes)
+        assert live.chats[0].model.candidates.is_empty()
+        let search = json.array(json.get(live.settings.config, "web_search"), "providers")
+        assert json.str(search[1], "model") == "custom" && json.str(search[1], "api_key") == "private-credential"
+        let saved = std.sys.Fs.read_text(cfg.path(live.home))?
+        assert saved.contains("$${OPENAI_API_KEY}") && !saved.contains("private-credential") && !saved.contains("fixture-secret")
+        let bad = cfg.save_providers(live.home, json.parse(r#"{"Example":false}"#), json.arr([json.s("not-configured")]))
+        assert json.has(bad, "error") && std.sys.Fs.read_text(cfg.path(live.home))? == saved
+        changes.disabled_by_name.put("Example", false)
+        changes.search_provider_names = .None
+        ui_manage_providers(mut live, 0, changes)
+        assert !live.chats[0].model.candidates.is_empty()
+    }
+}
+
+test "TUI preferences defer rapid effort changes until queued and save the effective model" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let live = tui_preference_fixture()?
+        let ui = tui.new(live.home, "/work", "s")
+        assert cfg.effective_effort(live.chats[0].model.current) == "medium"
+        assert live.chats[0].turn.schedule("first", .Operator)
+        assert live.chats[0].turn.accept(.Begin)
+        assert live.chats[0].turn.accept(.Connect)
+        let cycle = tui.ModelCommand.CycleEffort
+        ui_switch_model(mut live, 0, mut ui, cycle)
+        assert live.chats[0].model.queued() == "alpha:high@Example"
+        ui_switch_model(mut live, 0, mut ui, cycle)
+        live.apply_preferences(0)
+        assert live.chats[0].model.queued() == "alpha:low@Example"
+        assert cfg.effective_effort(live.chats[0].model.current) == "medium"
+        assert live.chats[0].turn.finish(.Completed)
+        assert live.chats[0].turn.schedule("next", .Operator)
+        live.apply_preferences(0)
+        assert live.chats[0].model.queued() == "" && cfg.effective_effort(live.chats[0].model.current) == "low"
+        let meta = sessions.read_meta(live.chats[0].session.dir)
+        assert json.str(meta, "model_effort") == "low"
+        let action = tui.ModelCommand.Select(.{ selector: "alpha:high:fast@Example", save_default: true })
+        ui_switch_model(mut live, 0, mut ui, action)
+        live.apply_preferences(0)
+        let updated = cfg.load("/fixture")
+        assert json.str(json.get(updated, "model_efforts"), "alpha@Example") == "high"
+        assert cfg.effective_speed(live.chats[0].model.current) == "fast"
+        assert json.str(sessions.read_meta(live.chats[0].session.dir), "model_speed") == "fast"
+    }
+}

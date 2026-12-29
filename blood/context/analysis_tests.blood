@@ -1,0 +1,74 @@
+namespace ctx
+
+priv fn ctx_test_developer(text: str, items: str) -> std.json.Value {
+    let data = sessions.text_message("developer", text)
+    json.set(mut data, "ui_extra", json.obj([("items", json.parse(items))]))
+    data
+}
+
+test "context counts developer memory and skills once and attributes by the actual slice" {
+    let memory = ctx_test_developer("Contents of a (x)\nshort\nContents of b (y)\n${std.text.repeat("中文", 250)}",
+        r#"[{"type":"memory_loaded","files":[{"path":"b"},{"path":"a"}]}]"#)
+    let skills = ctx_test_developer("<skill name=\"small\">ten</skill>\n<skill name=\"big\">${std.text.repeat("doc", 400)}</skill>",
+        r#"[{"type":"todo_attachment"},{"type":"skill_listing","names":["small","big"]}]"#)
+    let events: Vec<std.json.Value> = [
+        ctx_test_row("DeveloperMessage", memory), ctx_test_row("DeveloperMessage", skills),
+        ctx_test_row("DeveloperMessage", sessions.text_message("developer", "other")), ctx_test_user("hello"),
+    ]
+    let report = analyze(events, .Null)
+    let categories = report.categories
+    assert categories.len() == 5 && !report.calibrated
+    assert report.used == estimate(sessions.messages(events))
+    assert categories[2].tokens == ctx_message_tokens(memory, true)
+    assert categories[3].tokens == ctx_message_tokens(skills, true)
+    assert categories[4].tokens == 10
+    let details = report.categories.clone().filter { part => !part.entries.is_empty() }
+    assert details.len() == 2
+    for i in 0..details.len() {
+        let entries = details[i].entries
+        assert entries.len() == 2 && entries[0].1 > entries[1].1 * 5
+        assert entries[0].1 + entries[1].1 == categories[i + 2].tokens
+    }
+    assert details[0].entries[0].0 == "b"
+    assert details[1].entries[0].0 == "big"
+    assert ctx_distribute(8, [1, 1, 1]) == [3u64, 3u64, 2u64]
+    assert ctx_memory_weights("no headings", ["one", "two"]) == [1u64, 1u64]
+    assert ctx_skill_weights("no entries", ["x", "y"]) == [1u64, 1u64]
+}
+
+test "context previews pending attachments and sorts tools without changing live state" {
+    let model = ctx_test_model()
+    let skill = ctx_test_developer("guidance", r#"[{"type":"skill_activated","name":"one"},{"type":"skill_discovered","name":"two"}]"#)
+    let memory = ctx_test_developer("memory", r#"[{"type":"memory_loaded","files":[]}]"#)
+    let pending: Vec<std.json.Value> = [skill.clone(), memory.clone(), sessions.text_message("user", "ignored")]
+    json.set(mut model, "tools", json.parse(r#"[{"name":"Z","description":"d","parameters":{}},{"name":"A","description":"d","parameters":{}}]"#))
+    let original = model.clone()
+    let report = analyze([], model, ctx_test_prefix(model), pending)
+    let categories = report.categories
+    assert categories.len() == 7
+    assert report.used == input_tokens([skill, memory], model, ctx_test_prefix(model))
+    assert categories[5].tokens == 2048 + (16000 - 2048) / 4
+    assert categories[6].tokens + categories[5].tokens + report.used == 16000
+    let details = report.categories.clone().filter { part => !part.entries.is_empty() }
+    assert details[0].kind.unit() == "tool" && details[0].entries[0].0 == "A"
+    assert details[1].kind.unit() == "skill" && details[1].entries.len() == 2
+    assert !"$report".contains("fake-only-never-copy") && original == model
+}
+
+test "context calibrates against the exact successful prefix until compaction" {
+    let rows: Vec<std.json.Value> = [
+        ctx_test_user("test"),
+        ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"usage":{"input_tokens":8,"output_tokens":10}}"#)),
+    ]
+    let model = json.obj([("context_limit", json.u(12))])
+    let report = analyze(rows, model)
+    assert report.calibrated && report.used == 18
+    assert report.used.to_f64() / report.limit.to_f64() == 1.5 && report.categories[5].tokens == 0
+    rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"stop_reason":"aborted","usage":{"context_size":10000}}"#)))
+    rows.push(ctx_test_user("next"))
+    let later = analyze(rows, model)
+    assert later.calibrated && later.used == 36
+    rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"new","first_kept_index":4}"#)))
+    let fresh = analyze(rows, model)
+    assert !fresh.calibrated && fresh.used == 5
+}

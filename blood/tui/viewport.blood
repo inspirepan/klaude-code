@@ -1,0 +1,232 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv struct TuiPoint { row: u64, col: u64 }
+
+@derive(Copy)
+priv struct TuiSelection { anchor: TuiPoint, end: TuiPoint, dragging: bool }
+
+// The alternate screen has no terminal scrollback. Stable rows only change on
+// new events or reflow. The live tail can be replaced without moving a reader.
+priv struct TuiViewport {
+    active: bool = false
+    mouse: bool = true
+    follow: bool = true
+    top: u64 = 0
+    page: u64 = 0
+    rows: Vec<str> = []
+    starts: Vec<u64> = []
+    stable: u64 = 0
+    previous: Vec<str> = []
+    selection: Option<TuiSelection> = .None
+}
+
+priv fn tui_mouse_mode(enabled: bool) -> str {
+    if enabled { "\x1b[?1002h\x1b[?1006h" } else { "\x1b[?1006l\x1b[?1002l" }
+}
+
+priv fn tui_scroll(mut view: TuiViewport, down: bool, amount: u64) {
+    let bottom = view.rows.len().saturating_sub(view.page)
+    view.top = if down { tui_min(bottom, view.top.saturating_add(amount)) } else { view.top.saturating_sub(amount) }
+    view.follow = view.top == bottom
+}
+
+priv fn tui_selection_order(selection: TuiSelection) -> (TuiPoint, TuiPoint) {
+    let a = selection.anchor
+    let b = selection.end
+    if a.row > b.row || (a.row == b.row && a.col > b.col) { (b, a) } else { (a, b) }
+}
+
+// Cell coordinates include the last selected cell. Select whole graphemes
+// even if the pointer is over the second column of a wide glyph.
+priv fn tui_selection_offsets(text: str, row: u64, selection: TuiSelection) -> (u64, u64) {
+    let (from, to) = tui_selection_order(selection)
+    if row < from.row || row > to.row { return (0, 0) }
+    let left = if row == from.row { from.col } else { 0 }
+    let right = if row == to.row { to.col } else { std.u64.MAX }
+    let at = 0u64
+    let col = 0u64
+    let start = text.len()
+    while at < text.len() && col <= right {
+        let end = text.next_grapheme(at)
+        col += std.text.grapheme_width(text[at..end])
+        if col > left && start == text.len() { start = at }
+        at = end
+    }
+    (tui_min(start, at), at)
+}
+
+priv fn tui_selected_text(view: TuiViewport) -> str {
+    let .Some(selection) = view.selection else { return "" }
+    let (a, b) = tui_selection_order(selection)
+    let lines: Vec<str> = []
+    for i in a.row..tui_min(b.row.saturating_add(1), view.rows.len()) {
+        let text = tui_plain(view.rows[i])
+        let (start, end) = tui_selection_offsets(text, i, selection)
+        lines.push(text[start..end].trim_end())
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn tui_view_line(view: TuiViewport, i: u64) -> str {
+    if i >= view.rows.len() { return "" }
+    let row = view.rows[i]
+    if view.selection is .Some(selection) {
+        let text = tui_plain(row)
+        let (from, to) = tui_selection_offsets(text, i, selection)
+        if to > from {
+            return "${text[0..from]}\x1b[7m${text[from..to]}\x1b[0m${text[to..]}"
+        }
+    }
+    row.clone()
+}
+
+priv fn tui_mouse(mut view: TuiViewport, button: u64, col: u64, row: u64, release: bool) {
+    if !view.mouse { return }
+    if button & 64 != 0 {
+        tui_scroll(mut view, button & 1 != 0, 3)
+        return
+    }
+    if button & 3 != 0 || view.rows.len() == 0 { return }
+    if !release && button & 32 == 0 && row >= view.page {
+        view.selection = .None
+        return
+    }
+    let point = TuiPoint {
+        row: tui_min(view.rows.len() - 1, view.top + tui_min(row, view.page.saturating_sub(1))), col
+    }
+    if button & 32 == 0 && !release {
+        view.selection = .Some(TuiSelection { anchor: point, end: point, dragging: true })
+        return
+    }
+    if view.selection is .Some(selection) && selection.dragging {
+        if release && point == selection.anchor { view.selection = .None }
+        else {
+            view.selection = .Some(TuiSelection { anchor: selection.anchor, end: point, dragging: !release })
+        }
+    }
+}
+
+priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    if key is .Copy && (!ui.viewport.active || ui.surface != .Prompt || ui.viewport.selection is .None) { return true }
+    if !ui.viewport.active { return false }
+    if key is .Ctrl(29) {
+        ui.viewport.mouse = !ui.viewport.mouse
+        ui.viewport.selection = .None
+        kc.out(tui_mouse_mode(ui.viewport.mouse))
+        let hint = if ui.viewport.mouse { "Mouse scrolling enabled" } else { "Native selection · ctrl-] for mouse scrolling" }
+        tui_toast(mut ui, hint, now)
+        return true
+    }
+    if key is .Mouse { button, col, row, release } {
+        if ui.surface == .Prompt {
+            tui_mouse(mut ui.viewport, button, col, row, release)
+        } else if ui.viewport.mouse && !release && (button == 64 || button == 65) &&
+            (ui.surface == .Picker || (ui.surface == .Questions && ui.question.kind is .Operation { .. })) {
+            if ui.picker.kind == .Providers {
+                ui.picker.selected = if button == 65 { tui_min(ui.picker.items.len(), ui.picker.selected + 1) }
+                    else { ui.picker.selected.saturating_sub(1) }
+            } else { tui_focus(mut ui.picker, button == 65, false) }
+        }
+        return true
+    }
+    if ui.surface != .Prompt { return false }
+    if ui.viewport.selection is .Some(_) {
+        if key is .Copy | .Ctrl(3) {
+            let selected = tui_selected_text(ui.viewport)
+            ui.viewport.selection = .None
+            if selected != "" { tui_copy(mut ui, selected, "selection", now) }
+            return true
+        }
+        if key is .Esc {
+            ui.viewport.selection = .None
+            return true
+        }
+    }
+    let empty = ui.editor.text == ""
+    match key {
+        .Home if empty => tui_scroll(mut ui.viewport, false, std.u64.MAX)
+        .End if empty => tui_scroll(mut ui.viewport, true, std.u64.MAX)
+        .Top => tui_scroll(mut ui.viewport, false, std.u64.MAX)
+        .Bottom => tui_scroll(mut ui.viewport, true, std.u64.MAX)
+        .PageUp | .PageDown => {
+            let amount = tui_max(1, ui.viewport.page.saturating_sub(2))
+            tui_scroll(mut ui.viewport, key is .PageDown, amount)
+        }
+        _ => {
+            if key is .Text(_) | .Paste(_) { ui.viewport.selection = .None }
+            return false
+        }
+    }
+    true
+}
+
+priv fn tui_reflow_anchor(view: TuiViewport) -> (u64, u64) {
+    let index = view.starts.len()
+    for i in 0..view.starts.len() {
+        if view.starts[i] > view.top { break }
+        index = i
+    }
+    if index == view.starts.len() { return (index, view.top) }
+    (index, view.top - view.starts[index])
+}
+
+priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
+    let size = ui.screen.size
+    let reflow = ui.screen.replay
+    let clear = if reflow { tui_clear_images(mut ui.gallery) } else { "" }
+    let anchor = if reflow && !ui.viewport.follow { tui_reflow_anchor(ui.viewport) } else { (0u64, 0u64) }
+    if reflow {
+        ui.viewport.stable = 0
+        ui.viewport.starts = []
+        ui.viewport.selection = .None
+        ui.viewport.previous = []
+    }
+    let stable = tui_scrollback(mut ui)
+    let count = ui.viewport.stable
+    ui.viewport.rows.truncate(count)
+    for line in move stable { ui.viewport.rows.push(line) }
+    ui.viewport.stable = ui.viewport.rows.len()
+    let live = tui_live_content(mut ui)
+    if live.len() > 0 && (ui.tape.live[0].text != "" || ui.screen.group != .Tools) { ui.viewport.rows.push("") }
+    for line in move live { ui.viewport.rows.push(line) }
+    if reflow && !ui.viewport.follow {
+        let (i, offset) = anchor
+        if i < ui.viewport.starts.len() { ui.viewport.top = ui.viewport.starts[i] + offset }
+    }
+    let prompt = tui_prompt(mut ui)
+    let activity = tui_activity_rows(ui, now, size.rows.saturating_sub(prompt.lines.len()))
+    let n = tui_min(activity.len(), size.rows.saturating_sub(prompt.lines.len()))
+    let page = size.rows.saturating_sub(prompt.lines.len() + n)
+    ui.viewport.page = page
+    let bottom = ui.viewport.rows.len().saturating_sub(page)
+    if ui.viewport.follow || ui.viewport.top > bottom { ui.viewport.top = bottom }
+    let screen: Vec<str> = []
+    for i in 0..page { screen.push(tui_view_line(ui.viewport, ui.viewport.top + i)) }
+    for i in activity.len() - n..activity.len() { screen.push(activity[i].clone()) }
+    let cursor = screen.len() + prompt.row + 1
+    tui_append(mut screen, prompt.lines)
+    let out = "\x1b[?2026h\x1b[?25l\x1b[?7l"
+    out.push(clear)
+    if reflow { out.push("\x1b[2J") }
+    for i in 0..screen.len() {
+        if i < ui.viewport.previous.len() && ui.viewport.previous[i] == screen[i] { continue }
+        out.push("\x1b[${i + 1};1H\x1b[2K${tui_clip(screen[i], size.cols)}\x1b[0m")
+    }
+    for i in 0..ui.gallery.pictures.len() {
+        out.push(tui_place_picture(mut ui.gallery.pictures[i], ui.viewport.top, ui.viewport.page, false))
+    }
+    ui.viewport.previous = screen
+    ui.screen.replay = false
+    ui.screen.initial = false
+    ui.screen.dirty = false
+    ui.screen.frame_at = now
+    ui.screen.next_at = now + 100
+    out.push("\x1b[?7h")
+    if prompt.cursor {
+        out.push("\x1b[${tui_min(size.rows, cursor)};${tui_min(size.cols, prompt.col + 1)}H\x1b[?25h")
+    }
+    out.push("\x1b[?2026l")
+    out
+}

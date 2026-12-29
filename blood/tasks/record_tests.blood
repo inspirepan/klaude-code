@@ -1,0 +1,168 @@
+namespace tasks
+
+priv fn tasks_test_activity(mut task: Record, event: std.json.Value, now: f64) {
+    let .Some(change) = tasks_activity_event(json.str(event, "type"), json.get(event, "data")) else { assert false; return }
+    tasks_update_activity(mut task, change, now)
+}
+
+test "agent progress handles parallel tools without storing private text" {
+    let task = tasks_test_agent("a")
+    let thinking = tasks_event("ThinkingDeltaEvent", json.obj([("content", json.s("secret thoughts"))]))
+    tasks_test_activity(mut task, thinking, 101.0)
+    assert task.activity is .Some(start) && start.phase == .Thinking
+    assert !tasks_snapshot(task).encode().contains("secret")
+    for call_id in ["a", "b"] {
+        let tool = json.obj([("call_id", json.s(call_id)), ("tool_name", json.s("Bash")),
+                       ("arguments_json", json.s(r#"{"command":"rg  styles   src"}"#))])
+        tasks_test_activity(mut task, tasks_event("ToolCallEvent", tool), 102.0)
+    }
+    let failed = json.obj([("call_id", json.s("b")), ("status", json.s("error")), ("output_text", json.s("错".repeat(900)))])
+    tasks_test_activity(mut task, tasks_event("ToolResultEvent", failed), 103.5)
+    let .Some(activity) = task.activity else { assert false; return }
+    assert activity.phase == .ExecutingTools
+    assert activity.phase_started_at == 102.0
+    assert activity.active_tools.len() == 1
+    assert activity.last_tool is .Some(last) && last.call_id == "b" && last.output_preview.char_count() == 603
+    let preview = tasks_render(tasks_single(task), 104.0, false, false)
+    assert preview.contains("Running: Bash (2.0s) - rg styles src")
+    assert preview.contains("Last tool: Bash - error (1.50s) - rg styles src")
+    assert !preview.contains("owner_session_id")
+    tasks_test_activity(mut task, tasks_event("TaskFinishEvent", json.obj([])), 105.0)
+    assert task.activity is .Some(done) && done.phase == .Finished && done.active_tools.is_empty()
+    let args = r#"{"path":"目录","limit":2,"env":{"x":true},"ids":[1,"abc"]}"#
+    assert tasks_tool_summary(args, json.parse(args))
+        == "path=目录; limit=2; env={'x': True}; ids=[1, 'abc']"
+}
+
+test "a durable task resumes lost once while an older delivered record stays silent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+        let first = "1".repeat(32)
+        let second = "2".repeat(32)
+        let running = tasks_test_agent(first)
+        apply_activity(mut running, .Phase(.Thinking))
+        save(dir, running)?
+        let completed = tasks_test_agent(second)
+        finish(mut completed, .Completed, Result { text: "already delivered" })
+        let previous = tasks_encode(completed)
+        json.remove(mut previous, "notification_delivered")
+        json.remove(mut previous, "parent_tool_batch_id")
+        json.set(mut previous, "delivered", json.b(true))
+        std.sys.Fs.write_atomic("$dir/background_tasks/$second.json", previous.encode())?
+        std.sys.Fs.write_atomic("$dir/background_tasks/bad.json", tasks_encode(running).encode())?
+        std.sys.Fs.write_atomic("$dir/background_tasks/${"3".repeat(32)}.json", tasks_encode(running).encode())?
+        assert load(dir, "other")?.is_empty()
+        let records = load(dir, "owner")?
+        assert records.len() == 2
+        assert pending_agent(records) == "task-result:$first"
+        let pending = pending_indices(records)
+        assert pending.len() == 1
+        let lost = records[pending[0]]
+        assert id(lost) == first && lost.status == .Lost && lost.activity.is_none()
+        assert lost.result is .Some(result) && result.error
+        let restored = load(dir, "owner")?
+        let again = pending_indices(restored)
+        assert again.len() == 1 && tasks_encode(restored[again[0]]) == tasks_encode(lost)
+        let bad = tasks_test_agent("../path")
+        assert (try save(dir, bad)) is .Err(_)
+        assert (try load(dir, "../owner")) is .Err(_)
+    }
+}
+
+test "a conflicting storage path is not an empty task directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+        assert load(dir, "owner")?.is_empty()
+        std.sys.Fs.write_atomic("$dir/background_tasks", "occupied")?
+        assert (try load(dir, "owner")) is .Err(_)
+        assert (try save(dir, tasks_test_agent("1".repeat(32)))) is .Err(_)
+        assert std.sys.Fs.read_text("$dir/background_tasks")? == "occupied"
+    }
+}
+
+test "partial or malformed receipts cannot change a recovered record" {
+    let id = "a".repeat(32)
+    let task = tasks_encode(tasks_test_agent(id))
+    for invalid in ["null", "true", "[0,3]", "[[1,2,3]]", "[[1,null]]"] {
+        json.set(mut task, "result_read_ranges", json.parse(invalid))
+        assert tasks_decode(task, "owner", id).is_none()
+    }
+    json.set(mut task, "result_read_ranges", json.parse("[[1,3]]"))
+    assert tasks_decode(task, "owner", id) is .Some(record) && tasks_encode(record) == task
+    for key in ["started_at", "ended_at", "parent_tool_batch_index", "agent_type", "shell", "activity"] {
+        let copy = task.clone()
+        json.set(mut copy, key, json.arr([]))
+        assert tasks_decode(copy, "owner", id).is_none()
+    }
+}
+
+test "worktree diagnostics and truncation distinguish full report from a page" {
+    let task = tasks_test_agent("a")
+    task.status = .Completed
+    task.ended_at = .Some(104.25)
+    task.result = .Some(Result { text: "ok", worktree: .Some(Worktree {
+        worktree_path: "/tmp/tree", base_commit: "abc", git_status: .Some(""), cleanup_error: .Some("busy"),
+    }) })
+    let .Reply(response) = sent(task, "page") else { assert false; return }
+    response.truncated = true
+    response.next_offset = 4
+    let text = tasks_render(response, 104.25, false, false)
+    assert text.contains("Elapsed: 4.2s") && text.contains("git_status: (clean working tree)")
+    assert text.contains("worktree cleanup: busy")
+    assert text.ends_with("Report continues: read the rest with ManageTasks output task_id=a offset=4.")
+    assert tasks_render(response, 104.25, true, true).ends_with(r#"Read the full result with ManageTasks action="output" task_id="a" view="result"."#)
+    assert !tasks_render(response, 104.25, true, true).contains("Complete report received")
+}
+
+test "batch aliases and null versus empty change sets survive task projection" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let raw = json.parse(r#"{"tool_batch_id":"b","tool_batch_index":2,"parent_tool_batch_index":1,"tool_batch_size":3}"#)
+        let .Some(task) = prepare("owner", "review", "finder", tasks_batch(raw)) else { assert false; return }
+        assert task.parent_tool_batch_id == .Some("b") && task.parent_tool_batch_index == .Some(1)
+        assert task.parent_tool_batch_size == .Some(3)
+        started(mut task, "child", "operation")
+        apply_activity(mut task, .Start { id: "read", name: "Read", summary: "file" })
+        finish(mut task, .Completed, Result { text: "ok", file_changes: .Some([]) })
+        apply_activity(mut task, .Phase(.Thinking))
+        assert task.activity is .Some(activity) && activity.phase == .Finished && activity.active_tools.is_empty()
+        let durable = tasks_encode(task, true)
+        assert json.get(durable, "activity").is_null() && json.get(tasks_snapshot(task), "activity").is_object()
+        let .Some(restored) = tasks_decode(durable, "owner", id(task)) else { assert false; return }
+        assert restored.result is .Some(result) && result.file_changes is .Some(changes) && changes.is_empty()
+        let old = json.get(durable, "result")
+        json.remove(mut old, "file_changes")
+        assert tasks_decode_result(old) is .Some(legacy) && legacy.file_changes.is_none()
+    }
+}
+
+test "restart marks a stopping agent lost without waking its owner" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let task = tasks_test_agent("a".repeat(32))
+        task.stop()
+        save(root.path(), task)?
+        let recovered = load(root.path(), "owner")?
+        assert recovered.len() == 1 && recovered[0].status == .Lost && recovered[0].expected_stop
+        assert pending_agent(recovered).is_empty() && stops(recovered).is_empty()
+        assert load(root.path(), "owner")? == recovered
+    }
+}
+
+test "full and projected records expose the same bounded Unicode preview" {
+    provide { std.sys.Clock.Fixed } {
+        let task = tasks_test_agent("a")
+        assert preview_text(task).is_empty()
+        let prefix = "甲𠮷".repeat(300)
+        finish(mut task, .Completed, Result { text: "${prefix}hidden", summary: .Some("stale") })
+        assert preview_text(task) == prefix
+        let response = tasks_single(task)
+        assert preview_text(response.tasks[0]) == prefix
+        assert response.tasks[0].result is .Some(result) && result.text.is_empty()
+        assert !tasks_snapshot(task).encode().contains("hidden")
+    }
+}

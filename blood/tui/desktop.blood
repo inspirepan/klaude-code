@@ -1,0 +1,231 @@
+namespace tui
+
+priv fn tui_pipe(argv: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.timeout_ns = 1000000000
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let .Ok(child) = try std.sys.spawn_stdin(cmd) else { return false }
+    if (try child.write_all(text)) is .Err(_) {
+        child.abort()
+        return false
+    }
+    let status = child.close_exit() ?? .Unknown
+    status is .Code { code: 0 }
+}
+
+priv fn tui_osc52(text: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let term = tui_env("TERM")
+    let setting = std.text.lower(tui_env("KLAUDE_OSC52").trim())
+    if setting == "0" || setting == "off" || setting == "false" || term == "" || term == "dumb" ||
+        text.len() > 75776 { return false }
+    let seq = "\x1b]52;c;${std.enc.base64_str(text, .Standard)}\x07"
+    if tui_env("TMUX") != "" {
+        let cmd = std.sys.argv_command(["tmux", "show-options", "-gv", "allow-passthrough"])
+        cmd.stdout = .Capture
+        cmd.timeout_ns = 500000000
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if result is .Some(found) {
+            let enabled = found.stdout.trim()
+            if enabled == "on" || enabled == "all" { seq = "\x1bPtmux;\x1b$seq\x1b\\" }
+        }
+    }
+    (try std.sys.Stdio.write_out(seq)) is .Ok(_)
+}
+
+priv fn tui_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ssh = tui_env("SSH_CONNECTION") != "" || tui_env("SSH_TTY") != ""
+    if ssh {
+        if tui_osc52(text) { return true }
+        if tui_env("DISPLAY") == "" && tui_env("WAYLAND_DISPLAY") == "" { return false }
+    }
+    if tui_pipe(["pbcopy"], text) || tui_pipe(["wl-copy"], text) ||
+        tui_pipe(["xclip", "-selection", "clipboard"], text) || tui_pipe(["xsel", "--clipboard", "--input"], text) {
+        return true
+    }
+    !ssh && tui_osc52(text)
+}
+
+priv fn tui_copy(mut ui: Tui, text: str, label: str, now: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if tui_clipboard(text) { tui_toast(mut ui, "Copied $label (${outputs.commas(text.char_count())} chars)", now) }
+    else { tui_toast(mut ui, "Could not copy to clipboard.", now) }
+}
+
+priv fn tui_image_command(argv: Vec<str>, path: str, pipe: bool) -> bool
+    needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = if pipe { .File { path: path.clone() } } else { .Null }
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5000000000
+    let ok: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ok is .None { return false }
+    if (try std.sys.Fs.stat(path)) is .Ok(stat) { return stat.len > 0 }
+    false
+}
+
+priv fn tui_clipboard_image(home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/.klaude/tmp"
+    if (try tui_protect_dir(dir)) is .Err(_) { return "" }
+    let path = tui_temp(dir, "clipboard-", ".png")
+    let script = r#"ObjC.import("AppKit")
+function run(argv) {
+  const board = $.NSPasteboard.generalPasteboard
+  let png = board.dataForType($.NSPasteboardTypePNG)
+  if (png.isNil()) {
+    const tiff = board.dataForType($.NSPasteboardTypeTIFF)
+    if (tiff.isNil()) return
+    const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff)
+    png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $())
+  }
+  if (!png.isNil()) png.writeToFileAtomically(argv[0], true)
+}"#
+    if tui_image_command(["env", "-u", "__CFBundleIdentifier", "pngpaste", path.clone()], path, false) ||
+        tui_image_command(["env", "-u", "__CFBundleIdentifier", "osascript", "-l", "JavaScript", "-e", script, path.clone()], path, false) ||
+        tui_image_command(["wl-paste", "--no-newline", "--type", "image/png"], path, true) ||
+        tui_image_command(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], path, true) {
+        return "[image ${tui_quote(path)}]"
+    }
+    if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path) ?? () }
+    ""
+}
+
+priv fn tui_editor_program() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    for key in ["VISUAL", "EDITOR"] {
+        let cmd = tui_env(key)
+        if cmd != "" { return tui_words(cmd) }
+    }
+    for program in ["nvim", "vim", "vi", "nano"] {
+        for dir in tui_env("PATH").split(":") {
+            let path = std.path.join(dir, program)
+            if std.sys.Fs.exists(path) ?? false { return [path] }
+        }
+    }
+    []
+}
+
+priv enum TuiJobTarget { Idle, Draft { path: str, session: str }, Command(Program) }
+
+// IoChild is linear. The event loop owns one slot until the process is reaped.
+pub linear struct EditorJob {
+    priv child: Vec<std.sys.IoChild>
+    priv target: TuiJobTarget = .Idle
+}
+
+pub fn editor_idle() -> EditorJob { EditorJob { child: Vec.new_linear<std.sys.IoChild>() } }
+
+pub fn foreground_active(job: EditorJob) -> bool { job.child.len_linear() != 0 }
+
+pub fn editor_resume(mut ui: Tui) -> bool needs { KcTui, std.sys.Stdio } {
+    if !KcTui.enter() {
+        ui.actions.push_back(.Exit { eof: true })
+        return false
+    }
+    ui.terminal.active = true
+    tui_enable(ui, tui_auto_theme(ui.style.theme, json.str(ui.status, "theme")))
+    ui.screen.replay = true
+    ui.screen.dirty = true
+    true
+}
+
+priv fn tui_spawn_job(mut ui: Tui, mut job: EditorJob, argv: Vec<str>, move target: TuiJobTarget)
+    needs { KcTui, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let command = std.sys.argv_command(argv)
+    command.cwd = ui.work_dir.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    }
+    pause(mut ui)
+    let child = std.sys.spawn_io(command, opts) catch {
+        error => {
+            let _ = editor_resume(mut ui)
+            fail error
+        }
+    }
+    job.child.push_linear(move child)
+    job.target = move target
+}
+
+pub fn run_command(mut ui: Tui, mut job: EditorJob, program: Program, argv: Vec<str>) -> bool
+    needs { KcTui, std.sys.Process, std.sys.Stdio } {
+    (try tui_spawn_job(mut ui, mut job, argv, .Command(program))).is_ok()
+}
+
+priv fn tui_external_editor(mut ui: Tui, mut job: EditorJob, now: u64)
+    needs { KcTui, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv = tui_editor_program()
+    if argv.is_empty() {
+        let configured = tui_env("VISUAL") != "" || tui_env("EDITOR") != ""
+        tui_toast(mut ui, if configured { "Invalid $$EDITOR command" } else { "No $$EDITOR found" }, now)
+        return
+    }
+    let dir = "${ui.home}/.klaude/tmp"
+    let file = tui_temp(dir, "input-", ".md")
+    if !tui_save(mut ui) || (try tui_protect_dir(dir)) is .Err(_) || (try tui_write_private(file, ui.editor.text, false)) is .Err(_) {
+        tui_toast(mut ui, "Could not create the editor buffer", now)
+        return
+    }
+    argv.push(file.clone())
+    let target = TuiJobTarget.Draft { path: file.clone(), session: ui.session_id.clone() }
+    tui_spawn_job(mut ui, mut job, argv, move target) catch {
+        error => {
+            std.sys.Fs.remove(file) ?? ()
+            tui_toast(mut ui, if error.kind is .NotFound { "No $$EDITOR found" } else { "Could not edit draft" }, now)
+        }
+    }
+}
+
+priv fn tui_editor_poll(mut ui: Tui, mut job: EditorJob)
+    needs { KcTui, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !foreground_active(job) { return }
+    let result = std.sys.IoChild.try_wait(mut job.child[0]) ?? .Some(.Unknown)
+    let .Some(status) = result else { return }
+    let .Ok(child) = try job.child.pop_linear() else { return }
+    std.sys.IoChild.abort(move child)
+    let resumed = editor_resume(mut ui)
+    let target = std.mem.replace(mut job.target, .Idle)
+    if target is .Command(program) && resumed {
+        if status is .Signal(2) {
+            tui_message(mut ui, "(cancelled)", false)
+            return
+        }
+        let code = match status {
+            .Code(value) => value.to_u64()
+            .Signal(number) => 128 + number.to_u64()
+            .Unknown => 1
+        }
+        ui.actions.push_back(.Command(.Foreground(Foreground { program, exit_code: .Some(code) })))
+        return
+    }
+    let .Draft { path: file, session } = target else { return }
+    defer std.sys.Fs.remove(file) ?? ()
+    if !resumed || ui.session_id != session { return }
+    let now = KcTui.millis()
+    if status is .Code(0) {
+        let edited: Option<str> = try std.sys.Fs.read_text(file)
+        let .Some(text) = edited else {
+            tui_toast(mut ui, "Could not edit draft", now)
+            return
+        }
+        let next = if ui.editor.text.ends_with("\n") { text.clone() } else { text.strip_suffix("\n") ?? text.clone() }
+        if next != ui.editor.text {
+            let len = ui.editor.text.len()
+            tui_splice(mut ui.editor, 0, len, tui_sanitize(next))
+            tui_complete(mut ui, now)
+            let message = if tui_save(mut ui) { "Updated draft from editor" } else { "Could not save input draft" }
+            tui_toast(mut ui, message, now)
+        }
+    } else if status is .Code { code } {
+        tui_toast(mut ui, "Editor exited with code $code", now)
+    } else { tui_toast(mut ui, "Could not edit draft", now) }
+}
+
+pub fn editor_close(mut ui: Tui, move job: EditorJob)
+    needs { KcTui, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let EditorJob { child, target } = move job
+    for process in move child {
+        std.sys.IoChild.abort(move process)
+        if target is .Draft { path, .. } { std.sys.Fs.remove(path) ?? () }
+        let _ = editor_resume(mut ui)
+    }
+}

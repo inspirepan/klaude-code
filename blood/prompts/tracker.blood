@@ -1,0 +1,73 @@
+namespace prompts
+
+priv fn prompt_join_parts(message: std.json.Value) -> str {
+    let text = ""
+    if message.get_view("parts") is .Some(parts) {
+        for i in 0..parts.len() {
+            let .Some(part) = parts.at_view(i) else { continue }
+            if json.str(part, "type") == "text" { text.push(json.str(part, "text")) }
+        }
+    }
+    text
+}
+
+priv fn prompt_developer(text: str, position: str, items: Vec<std.json.Value>) -> std.json.Value {
+    let message = json.obj([
+        ("role", json.s("developer")), ("attachment_position", json.s(position)),
+        ("parts", json.arr([json.obj([("type", json.s("text")), ("text", json.s(text))])])),
+    ])
+    if !items.is_empty() {
+        json.set(mut message, "ui_extra", json.obj([("items", json.arr(items))]))
+    }
+    message
+}
+
+priv fn prompt_matches_stat(status: std.json.Value, path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    json.get(status, "mtime_ns").as_i64() == .Some(st.modified.ns)
+        && json.get(status, "ctime_ns").as_i64() == .Some(st.changed.ns)
+        && json.get(status, "size").as_u64() == .Some(st.len)
+}
+
+priv fn prompt_record(mut tracker: std.json.Value, path: str, digest: str, source: str) needs { std.sys.Fs } {
+    let status = json.get(tracker, path)
+    let complete = digest != "" && json.str(status, "content_sha256") == digest
+        && !json.get(status, "mtime_ns").is_null() && json.bool(status, "read_complete")
+    let stat = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if stat is .Ok(st) {
+        json.set(mut status, "mtime", json.f(st.modified.ns.to_f64() / 1_000_000_000.0))
+        json.set(mut status, "mtime_ns", json.i(st.modified.ns))
+        json.set(mut status, "ctime_ns", json.i(st.changed.ns))
+        json.set(mut status, "size", json.u(st.len))
+    } else {
+        json.set(mut status, "mtime", json.f(0.0))
+        for key in ["mtime_ns", "ctime_ns", "size"] { json.remove(mut status, key) }
+    }
+    json.set(mut status, "content_sha256", if digest == "" { .Null } else { json.s(digest) })
+    json.set(mut status, "read_complete", json.b(complete))
+    if source == "memory" { json.set(mut status, "is_memory", json.b(true)) }
+    else {
+        json.set(mut status, "is_skill", json.b(true))
+        json.set(mut status, "skill_attachment_source", json.s(source))
+    }
+    json.set(mut tracker, path, status)
+}
+
+pub fn reset_attachments(mut tracker: std.json.Value) {
+    for path in json.keys(tracker) {
+        let status = json.get(tracker, path)
+        let dynamic = json.str(status, "skill_attachment_source") == "dynamic"
+        if json.bool(status, "is_skill_listing") ||
+            ((dynamic || json.bool(status, "is_memory")) && json.get(status, "content_sha256").is_null()) {
+            json.remove(mut tracker, path)
+            continue
+        }
+        json.set(mut status, "read_complete", json.b(false))
+        json.set(mut status, "is_memory", json.b(false))
+        if dynamic {
+            json.set(mut status, "is_skill", json.b(false))
+            json.remove(mut status, "skill_attachment_source")
+        }
+        json.set(mut tracker, path, status)
+    }
+}

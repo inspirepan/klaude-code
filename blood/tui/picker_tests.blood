@@ -1,0 +1,202 @@
+namespace tui
+
+test "resume skips active sessions and filters by a message" {
+    let rows = json.items(json.parse(r#"[{"id":"busy","active":true,"title":"Test"},{"id":"mine","user_messages":["hello","last"]}]"#))
+    let picker = provide { std.sys.Clock.Fixed } { tui_sessions(rows) }
+    assert picker.selected == 1
+    assert tui_pick_key(mut picker, .Up) == .Changed
+    assert picker.selected == 1
+    assert tui_pick_key(mut picker, .Text("hlo")) == .Changed
+    assert picker.visible.is_empty()
+    assert tui_pick_key(mut picker, .Esc) == .Changed
+    assert tui_pick_key(mut picker, .Text("HEll")) == .Changed
+    assert picker.visible == [1]
+    assert tui_pick_key(mut picker, .Esc) == .Changed
+    assert picker.visible.len() == 2
+    assert tui_pick_key(mut picker, .Esc) == .Cancel
+}
+
+test "resume cards preserve local dates, CJK cell widths and full preview search" {
+    provide { std.sys.Clock.Fixed } {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let rows: Vec<std.json.Value> = [
+            json.obj([("id", json.s("locked")), ("active", json.b(true)), ("updated_at", json.i(now)),
+                ("title", json.s("开始实现本地 Runtime ".repeat(5))), ("work_dir", json.s("/project/案例")),
+                ("preview", json.s("${"最近的助手回复 mixed words 中文内容。".repeat(15)}needle"))]),
+            json.obj([("id", json.s("123456789")), ("name", json.s("old")), ("updated_at", json.i(now - 86400)),
+                ("user_messages", json.arr([json.s("earlier input"), json.s("  ")]))]),
+        ]
+        let picker = tui_sessions(rows)
+        assert picker.items[0].group == "Today"
+        assert tui_session_lines("one two three four", 9) == ["one two", "three…"]
+        assert tui_session_lines("中文内容测试", 5) == ["中文", "内容…"]
+        assert picker.items[1].group == "Yesterday" && picker.items[1].detail == "earlier input"
+        for columns in [10u64, 24, 40, 60, 80, 120] {
+            let lines = tui_picker_rows(mut picker, .Dark, TuiSize { cols: columns })
+            for line in lines { assert tui_width(line) <= columns }
+            let frame = tui_plain(std.text.join(lines, "\n"))
+            assert frame.contains("Today") && frame.contains("…") && !frame.contains("needle")
+            if columns >= 24 { assert frame.contains("Yesterday") && frame.contains("open") }
+            assert frame.contains("12345678") == (columns >= 74)
+        }
+        assert tui_pick_key(mut picker, .Text("NEEDLE")) == .Changed && picker.visible == [0]
+        assert tui_pick_key(mut picker, .Enter) == .Changed
+        assert tui_pick_key(mut picker, .Esc) == .Changed
+        assert tui_pick_key(mut picker, .Tab) == .Accept && picker.selected == 1
+    }
+}
+
+test "model effort and speed serialize as a selector while filtering" {
+    let rows = json.items(json.parse(r#"[{"selector":"a@work","supported_efforts":["low","high"],"default_effort":"low","supported_speeds":["fast"]},"other"]"#))
+    let picker = tui_models(rows, "work", "")
+    assert picker.visible.len() == 1
+    assert tui_pick_key(mut picker, .Right) == .Changed
+    assert tui_pick_key(mut picker, .Tab) == .Changed
+    assert tui_pick_key(mut picker, .Ctrl(19)) == .Accept
+    assert picker.save_default
+    assert tui_model_selector(picker.items[0], picker.speed) == "a:high:fast@work"
+    assert tui_pick_key(mut picker, .Left) == .Changed
+    assert tui_pick_key(mut picker, .Tab) == .Changed
+    assert tui_model_selector(picker.items[0], picker.speed) == "a@work"
+}
+
+test "model rows keep provider headings with their models and preserve the panel height" {
+    let rows = json.items(json.parse(r#"[
+        {"selector":"alpha","provider":"First","supported_speeds":["fast"]},
+        {"selector":"beta","provider":"First","supported_efforts":["low","high"]},
+        {"selector":"gamma","provider":"Second"},
+        {"selector":"delta","provider":"Third"}
+    ]"#))
+    let picker = tui_models(rows, "", "alpha")
+    // Four list lines fit. The fourth cannot display a new provider and its first model.
+    let small = TuiSize { cols: 50, rows: 12 }
+    let first = std.text.join(tui_picker_rows(mut picker, .Plain, small), "\n")
+    assert first.contains("beta") && !first.contains("gamma")
+    for cols in [24u64, 80, 106] {
+        for height in [1u64, 4, 5, 6, 8, 9, 12, 22, 32] {
+            let size = TuiSize { cols, rows: height }
+            let count = tui_picker_rows(mut picker, .Plain, size).len()
+            assert count <= height
+            for name in ["alpha", "beta", "gamma", "delta"] {
+                let lines = tui_picker_rows(mut picker, .Plain, size)
+                assert lines.len() == count
+                for line in lines { assert tui_width(line) <= cols }
+                let frame = std.text.join(lines, "\n")
+                assert frame.contains("→   $name")
+                if height >= 6 && frame.contains("gamma") { assert frame.contains("Second") }
+                if height >= 6 && frame.contains("delta") { assert frame.contains("Third") }
+                assert tui_pick_key(mut picker, .Down) == .Changed
+            }
+            assert tui_pick_key(mut picker, .Text("missing")) == .Changed
+            let empty = tui_picker_rows(mut picker, .Plain, size)
+            assert empty.len() == count && std.text.join(empty, "\n").contains("No matches")
+            assert tui_pick_key(mut picker, .Esc) == .Changed
+        }
+    }
+}
+
+test "model scroll stops at the ends and only shifts the list when focus leaves it" {
+    let picker = tui_models(json.items(json.parse(r#"["a",{"selector":"b","disabled":true},"c","d","e"]"#)), "", "a")
+    let size = TuiSize { cols: 50, rows: 7 }
+    for (down, index, top) in [
+        (true, 2u64, 0u64), (true, 3, 1), (true, 4, 2), (true, 4, 2),
+        (false, 3, 2), (false, 2, 2), (false, 0, 0), (false, 0, 0)
+    ] {
+        tui_focus(mut picker, down, false)
+        let _ = tui_picker_rows(mut picker, .Plain, size)
+        assert picker.selected == index && picker.top == top
+    }
+}
+
+test "style clipping respects CJK width and never splits an ANSI sequence" {
+    let text = tui_paint(.Dark, .Yellow, "中🙂x")
+    assert tui_plain(text) == "中🙂x"
+    assert tui_width(text) == 5
+    assert tui_plain(tui_clip(text, 3)) == "中…"
+    assert tui_plain(tui_clip(text, 2)) == "…"
+    assert tui_clip("abc", 0) == ""
+}
+
+test "Ctrl-R matches Unicode subsequences and escape immediately closes a filtered history" {
+    let picker = TuiPicker { kind: .History, title: "Search", items: [
+        TuiItem { id: "alpha", label: "A中文b" }, TuiItem { id: "other", label: "b中" }
+    ] }
+    assert tui_pick_key(mut picker, .Text("中B")) == .Changed
+    assert picker.visible == [0]
+    assert tui_pick_key(mut picker, .Esc) == .Cancel
+}
+
+test "model selector filters punctuation, qualifier and label fallback without reranking" {
+    let rows = json.items(json.parse(r#"[
+      {"selector":"gpt-5.4@open-ai","model_label":"Other","provider_label":"Open AI"},
+      {"selector":"gpt5@user","model_label":"GPT-5.4","provider_label":"Local Network"},
+      {"selector":"extra@spare","model_label":"GPT-5.4 Plus","provider_label":"Local Network"}
+    ]"#))
+    assert tui_models(rows, "gpt54", "").visible == [0]
+    assert tui_models(rows, "GPT-5.4", "").visible == [0, 1]
+    assert tui_models(rows, "gpt54@openai", "").visible == [0]
+    assert tui_models(rows, "other@openai", "").visible.is_empty()
+    assert tui_models(rows, "local network", "").visible == [1, 2]
+    assert tui_models(rows, "gpt-5.4 local", "").visible == [1, 2]
+    assert tui_models(rows, "gpt", "").visible == [0, 1]
+}
+
+
+test "welcome debug colors mark the whole quote and title across both palettes" {
+    let ui = new("", "/work", "s")
+    status(mut ui, json.parse(r#"{"skills":["find"],"version":"1.2.3"}"#))
+    let normal = tui_welcome(ui)
+    assert normal[1].contains("\x1b[38;2;84;92;108m▌\x1b[0m \x1b[1mKlaude Code")
+    status(mut ui, json.obj([("debug", json.b(true))]))
+    for palette in [(TuiTheme.Dark,"144;144;204"), (TuiTheme.Light,"95;95;183")] {
+        ui.style.theme = palette.0
+        let rows = tui_welcome(ui)
+        for row in rows {
+            if row != "" { assert row.starts_with("\x1b[38;2;${palette.1}m▌\x1b[0m") }
+        }
+        assert rows[1].contains("\x1b[1;38;2;${palette.1}mKlaude Code\x1b[0m")
+    }
+    ui.style.theme = .Plain
+    let plain = std.text.join(tui_welcome(ui), "\n")
+    assert plain == tui_plain(std.text.join(normal, "\n"))
+    assert plain.contains("▌ Klaude Code v1.2.3") && plain.contains("▌ context")
+}
+
+test "history boundaries count repeated tools and accept the pointed turn with Tab" {
+    let ui = new("", "", "main")
+    history(mut ui, [
+        json.parse(r#"{"type":"UserMessage","data":{"content":"first"}}"#),
+        json.parse(r#"{"type":"ToolCallEvent","data":{"tool_name":"Bash","tool_call_id":"a"}}"#),
+        json.parse(r#"{"type":"ToolResultEvent","data":{"tool_name":"Bash","tool_call_id":"a","status":"success"}}"#),
+        json.parse(r#"{"type":"ToolCallEvent","data":{"tool_name":"Bash","tool_call_id":"b"}}"#),
+        json.parse(r#"{"type":"ToolResultEvent","data":{"tool_name":"Bash","tool_call_id":"b","status":"success"}}"#),
+        json.parse(r#"{"type":"UserMessage","raw_index":5,"data":{"content":"second"}}"#)
+    ])
+    for rewind in [true, false] {
+        let picker = tui_boundaries(ui.tape, rewind)
+        let start = if rewind { 1u64 } else { 0u64 }
+        assert picker.items[start].detail.contains("Bash × 2")
+        picker.selected = start + 1
+        assert tui_pick_key(mut picker, .Tab) == .Accept
+        let chosen = tui_chosen(picker) ?? TuiItem { id: "", label: "" }
+        assert chosen.id == "5"
+    }
+}
+
+test "resume preserves focus when a preview changes and skips a newly occupied row" {
+    let rows = json.items(json.parse(r#"[{"id":"one"},{"id":"hidden","archived":true},
+        {"id":"two","user_messages":["fallback"]},{"id":"three"}]"#))
+    let picker = provide { std.sys.Clock.Fixed } { tui_sessions(rows) }
+    picker.selected = 1
+    assert tui_refresh_sessions(mut picker) { i, bash =>
+        if i == 2 { assert !bash }
+        SessionUpdate { active: false, preview: if i == 2 { .Some("reply") } else { .None } }
+    }
+    assert picker.selected == 1 && picker.items[1].detail == "reply"
+    assert tui_refresh_sessions(mut picker) { i, _ => SessionUpdate { active: i == 2 } }
+    assert picker.selected == 2 && picker.items[1].disabled
+    assert tui_refresh_sessions(mut picker) { i, _ =>
+        SessionUpdate { active: false, preview: if i == 2 { .Some("") } else { .None } }
+    }
+    assert picker.selected == 2 && !picker.items[1].disabled && picker.items[1].detail == "fallback"
+}

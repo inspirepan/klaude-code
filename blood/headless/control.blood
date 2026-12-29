@@ -1,0 +1,87 @@
+namespace headless
+
+priv fn head_send(home: str, args: HeadSend) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    if args.text.len() == 0 { fail head_invalid("Missing argument 'TEXT...'.") }
+    let text = std.text.join(args.text, " ").trim()
+    if text == "" { fail HeadFailure { message: "message text is empty" } }
+    let receipt = head_call(home, "deliver", json.obj([
+        ("target", json.s(args.session.target)), ("text", json.s(text)), ("sender", head_str(args.sender)),
+        ("message_id", head_str(args.message_id)), ("reply_to", head_str(args.reply_to)),
+    ]))?
+    let id = json.str(receipt, "session_id")
+    if args.wait { return head_wait_one(home, id, args.timeout, args.session.json, receipt)? }
+    if args.session.json {
+        head_json(receipt)
+    } else if json.str(receipt, "mode") == "queued" {
+        kc.out("queued for ${head_short(id)} (message ${head_field(receipt, "message_id")}): accepted, not read or replied\n")
+    } else {
+        kc.out("started turn on ${head_short(id)}\n")
+    }
+    0
+}
+
+priv fn head_respond(home: str, args: HeadRespond) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let actions: Vec<str> = []
+    if args.deny { actions.push("deny") }
+    if args.option is .Some(_) { actions.push("option") }
+    if args.text is .Some(_) { actions.push("text") }
+    if actions.len() != 1 {
+        fail HeadFailure { message: "pass exactly one of --deny / --option N / --text TEXT" }
+    }
+    let body = head_call(home, "respond", json.obj([
+        ("target", json.s(args.session.target)), ("action", json.s(actions[0])),
+        ("option", head_int(args.option)), ("text", head_str(args.text)),
+    ]))?
+    if args.session.json { head_json(body) } else {
+        kc.out("answered ${head_field(body, "request_id")} (${head_field(body, "response_status")})\n")
+    }
+    0
+}
+
+priv fn head_control(home: str, args: HeadTarget, action: str) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let body = head_call(home, "control", json.obj([("target", json.s(args.target)), ("action", json.s(action))]))?
+    if args.json { head_json(body) } else {
+        let prefix = if action == "resume" { "unpaused" } else { "dismissed error for" }
+        kc.out("$prefix ${args.target}: ${head_field(body, "state")}\n")
+    }
+    0
+}
+
+priv fn head_stop(home: str, args: HeadTarget) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let body = head_call(home, "stop-children", json.obj([("target", json.s(args.target))]))?
+    if args.json { head_json(body) } else {
+        let id = head_or(json.str(body, "session_id"), args.target)
+        kc.out("stopped child agents of ${head_short(id)}\n")
+    }
+    0
+}
+
+priv fn head_interruptible(row: std.json.Value) -> bool {
+    let status = json.get(row, "status")
+    let execution = json.str(status, "execution")
+    if execution != "" && execution != "none" { return true }
+    json.array(status, "attention").any { reason => json.str(reason, "kind") == "needs_input" }
+}
+
+priv fn head_interrupt(home: str, args: HeadInterrupt) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let ids = head_split(args.selection.targets)
+    if args.all || (args.selection.group ?? "") != "" {
+        let rows = head_rows(home, .{
+            targets: ids, group: args.selection.group.clone(),
+            states: ["working", "needs_you"], children: args.all,
+        })?
+        ids = []
+        for row in rows {
+            if head_interruptible(row) { ids.push(json.str(row, "id")) }
+        }
+    } else if ids.len() == 0 {
+        fail HeadFailure { message: "give TARGETs, --group, or --all" }
+    }
+    if ids.len() == 0 { kc.out("nothing to interrupt\n") }
+    for target in ids {
+        let body = head_call(home, "interrupt", json.obj([("target", json.s(target))]))?
+        let id = head_or(json.str(body, "session_id"), target)
+        kc.out("interrupted ${head_short(id)} (was ${head_field(body, "was")})\n")
+    }
+    0
+}

@@ -1,0 +1,185 @@
+namespace llm
+
+priv const LLM_PLAN_HELP: str = "\nChatGPT plan usage limit reached. Manage usage at https://chatgpt.com/settings/usage"
+
+priv fn llm_plan_limit(code: str) -> bool {
+    code == "subscription_sharing_usage_limit_exceeded" || code == "subscription_sharing_usage_unavailable"
+}
+
+priv fn llm_error_kind(status: u64, code: str) -> str {
+    if status == 401 || status == 403 || strings.one_of(code, ["authentication_error", "permission_denied", "unauthenticated"]) {
+        return "auth"
+    }
+    if strings.one_of(code, [
+        "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded", "usage_not_included",
+        "budget_reached",
+    ]) || llm_plan_limit(code) { return "quota" }
+    if code == "flex_unavailable" { return "flex_unavailable" }
+    if strings.one_of(code, ["cyber_policy", "bio_policy", "misalignment_policy_violation"]) { return "policy" }
+    if status == 400 || status == 422 || strings.one_of(code, [
+        "invalid_request_error", "invalid_request", "invalid_prompt", "model_not_found", "previous_response_not_found",
+    ]) { return "invalid_request" }
+    if status == 429 || strings.one_of(code, ["rate_limit_error", "rate_limit_exceeded", "resource_exhausted", "slow_down"]) {
+        return "rate_limit"
+    }
+    if status == 408 || strings.one_of(code, ["timeout", "request_timeout"]) { return "timeout" }
+    if (status >= 500 && status < 600) || strings.one_of(code, [
+        "server_error", "api_error", "overloaded_error", "server_is_overloaded",
+        "policy_capacity_unavailable", "websocket_connection_limit_reached",
+    ]) { return "server" }
+    if strings.one_of(code, ["connection", "premature_eof", "invalid_response"]) { return code.clone() }
+    ""
+}
+
+priv fn llm_retry_header(header: str, now: f64) -> f64 {
+    let value = header.trim()
+    let number = std.num.parse_f64(value) ?? -1.0
+    if number.is_finite() && number >= 0.0 { return number }
+    let fields = std.text.split_whitespace(value)
+    if fields.len() != 6 || fields[5] != "GMT" { return -1.0 }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12 {
+        if months[i] != fields[2] { continue }
+        let month = if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+        let date = "${fields[3]}-$month-${fields[1]}T${fields[4]}Z"
+        let when = std.time.parse_rfc3339(date) catch { std.Malformed { .. } => return -1.0 }
+        return std.f64.max(0.0, when.ns.to_f64() / 1_000_000_000.0 - now)
+    }
+    -1.0
+}
+
+priv fn llm_retry_message(message: str) -> f64 {
+    let pattern = r#"(?i)try again in\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)\b"#
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return -1.0 }
+    let .Some(groups) = matcher.captures(message) else { return -1.0 }
+    let raw = groups.text(message, 1) ?? ""
+    let unit = std.text.ascii_lower_str(groups.text(message, 2) ?? "")
+    let amount = std.num.parse_f64(raw) ?? -1.0
+    if unit.starts_with("m") { amount / 1000.0 } else { amount }
+}
+
+priv fn llm_error_text(raw: str) -> str {
+    // Providers sometimes echo credentials in a diagnostic. Avoid propagating them to the transcript.
+    let pattern = r#"(?i)(?:(?:bearer|basic)\s+|(?:x-(?:api-key|goog-api-key|amz-security-token)|api[_ -]?key(?: provided)?|(?:refresh|access)[_-]token)["']?\s*[:=]\s*["']?|sk-|AIza)[^\s,;"']+"#
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return "Model request failed." }
+    let spans = regex.find_all(matcher, raw)
+    let text = ""
+    let offset: u64 = 0
+    for i in 0..spans.len() {
+        let span = spans.get(i)
+        text.push(raw[offset..span.lo])
+        text.push("[redacted]")
+        offset = span.hi
+    }
+    text.push(raw[offset..raw.len])
+    text
+}
+
+priv fn llm_failure(status: u64, code: str, message: str, retry_after: str, network: bool) -> std.json.Value needs { std.sys.Clock } {
+    let lower = std.text.ascii_lower_str(code)
+    let kind = llm_error_kind(status, lower)
+    if kind == "" && network {
+        let text = std.text.ascii_lower_str(message)
+        kind = if strings.contains_any(text, ["timed out", "timeout", "time-out"]) { "timeout" } else { "connection" }
+    }
+    let text = llm_error_text(message)
+    if llm_plan_limit(lower) { text.push(LLM_PLAN_HELP) }
+    let error = json.obj([("error", json.s(text)), ("had_reasoning", json.b(false))])
+    if llm_fallback_marker(lower) { json.set(mut error, "fallback", json.b(true)) }
+    if status > 0 { json.set(mut error, "status_code", json.u(status)) }
+    if kind != "" {
+        let retry = strings.one_of(kind, ["timeout", "connection", "rate_limit", "server", "premature_eof", "invalid_response"])
+        json.set(mut error, "error_kind", json.s(kind))
+        json.set(mut error, "retryable", json.b(retry))
+    }
+    let delay = llm_retry_header(retry_after, kc.now())
+    if delay < 0.0 && std.text.ascii_lower_str(message).contains("try again in") { delay = llm_retry_message(message) }
+    if delay >= 0.0 && delay.is_finite() { json.set(mut error, "retry_after_s", json.f(std.f64.min(delay, 60.0))) }
+    error
+}
+
+priv fn llm_error_detail(value: std.json.Value) -> view std.json.Value from { value } {
+    if value.get_view("error") is .Some(detail) && detail.is_object() { return detail }
+    value
+}
+
+priv fn llm_provider_error(status: u64, value: std.json.Value, fallback: str, retry_after: str, network: bool) -> std.json.Value
+    needs { std.sys.Clock } {
+    let detail = llm_error_detail(value)
+    let http = status
+    if http == 0 { http = json.u64(detail, "status_code") }
+    if http == 0 && json.u64(detail, "code") >= 400 && json.u64(detail, "code") < 600 { http = json.u64(detail, "code") }
+    let code = strings.or_else(json.str(detail, "code"), strings.or_else(json.str(detail, "status"), json.str(detail, "type")))
+    let message = strings.or_else(json.str(detail, "message"), strings.or_else(json.str(value, "error"), json.str(value, "message")))
+    if message == "" {
+        message = if fallback != "" { fallback.clone() } else if code != "" { code.clone() }
+            else if http > 0 { "Model request failed (HTTP $http)." } else { "Model request failed." }
+    }
+    let request_id = strings.or_else(json.str(value, "request_id"), json.str(detail, "request_id"))
+    if request_id != "" && !message.contains(request_id) { message.push(" [request_id=$request_id]") }
+    llm_failure(http, code, message, retry_after, network && http == 0)
+}
+
+/// For a transport error pass status 0 and the transport diagnostic. HTTP failures take the raw body.
+pub fn response_error(status: u64, body: str, retry_after: str) -> std.json.Value needs { std.sys.Clock } {
+    http_error(.Null, status, body, retry_after)
+}
+
+priv fn llm_http_exception(status: u64) -> str {
+    match status {
+        400 => "BadRequestError",
+        401 => "AuthenticationError",
+        403 => "PermissionDeniedError",
+        404 => "NotFoundError",
+        409 => "ConflictError",
+        422 => "UnprocessableEntityError",
+        429 => "RateLimitError",
+        _ => if status >= 500 { "InternalServerError" } else { "APIStatusError" },
+    }
+}
+
+// Only project scalar diagnostic fields. Providers can echo credentials or entire request payloads.
+priv fn llm_http_details(detail: std.json.Value, api_key: str) -> std.json.Value {
+    let fields = std.json.object()
+    for key in json.keys(detail) {
+        if !strings.one_of(key, ["message", "type", "code", "param", "error"]) { continue }
+        let .Some(field) = detail.get_view(key) else { continue }
+        if field is .Str(raw) {
+            let text = llm_error_text(raw)
+            if api_key != "" { text = text.replace(api_key, "[redacted]") }
+            fields.push(key, json.s(text))
+        } else if field is .Null | .Number(_) {
+            fields.push(key, field)
+        }
+    }
+    fields.finish()
+}
+
+/// Preserve SDK diagnostics for OpenAI-compatible HTTP errors without retaining the response.
+pub fn http_error(model: std.json.Value, status: u64, body: str, retry_after: str) -> std.json.Value needs { std.sys.Clock } {
+    let value = json.parse(body)
+    let protocol = protocol_of(model)
+    let sdk = status >= 400 && status < 600 && (protocol is .Chat | .Router | .Responses | .ChatGPT)
+    let detail = llm_error_detail(value)
+    let plan = sdk && llm_plan_limit(json.str(detail, "code"))
+    let failure = if plan {
+        // Plan errors in HTTP responses use the status. Stream errors use the provider code.
+        llm_failure(status, "", json.str(detail, "message"), retry_after, false)
+    } else {
+        let fallback = if value.is_object() { "" } else { body.trim() }
+        llm_provider_error(status, value, fallback, retry_after, status == 0 && !value.is_object())
+    }
+    if !sdk { return failure }
+    let text = "Error code: $status"
+    if protocol != .ChatGPT { text = "${llm_http_exception(status)} $text" }
+    let safe = llm_http_details(detail, json.str(model, "api_key"))
+    if !json.keys(safe).is_empty() {
+        let nested = value.get_view("error") is .Some(.Object { .. })
+        let projected = if nested { json.obj([("error", safe)]) } else { move safe }
+        text.push(" - ${json.repr(projected)}")
+    }
+    if protocol == .ChatGPT && plan { text.push(LLM_PLAN_HELP) }
+    if allows_fallback(failure) { json.set(mut failure, "fallback", json.b(true)) }
+    json.set(mut failure, "error", json.s(text))
+    failure
+}

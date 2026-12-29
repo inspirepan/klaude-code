@@ -1,0 +1,156 @@
+namespace cfg
+
+priv fn cfg_optional(text: str) -> std.json.Value {
+    if text == "" { .Null } else { json.s(text) }
+}
+
+pub fn model_params(model: std.json.Value) -> Vec<str> {
+    let parts: Vec<str> = []
+    let thinking = json.get(model, "thinking")
+    let mode = json.str(thinking, "reasoning_mode")
+    let effort = json.str(thinking, "reasoning_effort")
+    if json.str(thinking, "type") == "adaptive" { parts.push("adaptive thinking") }
+    else if mode != "" { parts.push("reasoning $mode $effort".trim()) }
+    else if effort != "" { parts.push("reasoning $effort") }
+    if json.str(thinking, "reasoning_summary") != "" { parts.push("summary ${json.str(thinking, "reasoning_summary")}") }
+    if json.i64(thinking, "budget_tokens") != 0 { parts.push("thinking budget ${json.i64(thinking, "budget_tokens")}") }
+    if json.str(model, "effort") != "" { parts.push("effort ${json.str(model, "effort")}") }
+    if json.str(model, "verbosity") != "" { parts.push("verbosity ${json.str(model, "verbosity")}") }
+    if effective_speed(model) != "" { parts.push("${effective_speed(model)} mode") }
+    if json.str(model, "cache_retention") != "" { parts.push("cache retention ${json.str(model, "cache_retention")}") }
+    if json.get(model, "supports_vision").as_bool() == .Some(false) { parts.push("no vision") }
+    let routing = json.get(model, "provider_routing")
+    if routing.is_object() {
+        let settings: Vec<str> = []
+        if json.str(routing, "sort") != "" { settings.push(json.str(routing, "sort")) }
+        for field in ["only", "order", "ignore"] {
+            let chain = format_preference(json.get(routing, field))
+            if chain != "" { settings.push(if field == "ignore" { "ignore $chain" } else { chain.clone() }) }
+        }
+        parts.push("provider routing ${std.text.join(settings, " · ")}")
+    }
+    parts
+}
+
+priv fn cfg_catalog_rows(config: std.json.Value) -> Vec<std.json.Value> {
+    let entries: Vec<std.json.Value> = []
+    for provider in json.array(config, "provider_list") {
+        if !provider_available(provider) { continue }
+        for m in json.array(provider, "model_list") {
+            if json.bool(m, "disabled") { continue }
+            entries.push(json.obj([
+                ("selector", json.s(cfg_base_selector(provider, m))),
+                ("model_name", json.get(m, "model_name")),
+                ("model_label", json.get(m, "model_label")),
+                ("provider", json.get(provider, "provider_name")),
+                ("provider_label", json.get(provider, "provider_label")),
+                ("model_id", json.get(m, "model_id")),
+                ("model_alias", cfg_list(cfg_strings(json.get(m, "model_alias")))),
+                ("params", cfg_list(model_params(m))),
+                ("supported_efforts", cfg_list(cfg_strings(json.get(m, "supported_efforts")))),
+                ("default_effort", cfg_optional(effective_effort(m))),
+                ("supported_speeds", cfg_list(json.keys(json.get(m, "speeds")))),
+            ]))
+        }
+    }
+    entries
+}
+
+priv fn cfg_catalog(config: std.json.Value, revision: u64) -> std.json.Value {
+    json.obj([("models", json.arr(cfg_catalog_rows(config))), ("revision", json.u(revision)), ("model_efforts", json.get(config, "model_efforts"))])
+}
+
+pub fn picker_rows(config: std.json.Value) -> Vec<std.json.Value> {
+    let rows = cfg_catalog_rows(config)
+    let efforts = json.get(config, "model_efforts")
+    for row in mut rows {
+        json.set(mut row, "provider_name", json.get(row, "provider"))
+        let levels = cfg_strings(json.get(row, "supported_efforts"))
+        let saved = json.str(efforts, json.str(row, "selector"))
+        let level = json.str(row, "default_effort")
+        if !levels.is_empty() {
+            if levels.contains(saved) { level = saved }
+            else if !levels.contains(level) { level = levels[0].clone() }
+        }
+        json.set(mut row, "effort", cfg_optional(level))
+    }
+    rows
+}
+
+priv fn cfg_label(found: CfgMatch, p: std.json.Value, selector: str, qualified: bool) -> str {
+    let label = json.str(found.model, "model_label")
+    if label == "" { return selector.clone() }
+    let display = format_selector(label, Variant { effort: found.effort.clone(), speed: found.speed.clone() })
+    if qualified { display.push(" (${cfg_or(json.str(p, "provider_label"), json.str(p, "provider_name"))})") }
+    display
+}
+
+/// Return display and modifier metadata only. Look up unavailable selectors for diagnostics.
+pub fn model_info(config: std.json.Value, selector: str, prefer_available: bool) -> std.json.Value {
+    let query = cfg_split(selector)
+    if query.error != "" { return .Null }
+    let .Some(providers) = config.get_view("provider_list") else { return .Null }
+    let fallback: std.json.Value = .Null
+    for i in 0..providers.len() {
+        let .Some(p) = providers.at_view(i) else { continue }
+        if !cfg_provider_matches(p, query.provider) { continue }
+        let .Some(found) = cfg_resolve_in(p, query.name) else { continue }
+        let available = cfg_model_enabled(p, found.model)
+        if !available && !fallback.is_null() { continue }
+        let model = cfg_candidate(p, found)
+        let info = json.obj([
+            ("selector", json.get(model, "selector")),
+            ("base_selector", json.s(cfg_row_selector(model))),
+            ("model_name", json.get(model, "model_name")),
+            ("base_model_name", json.get(model, "base_model_name")),
+            ("provider", json.get(model, "provider_name")),
+            ("display", json.s(cfg_label(found, p, selector, query.provider != ""))),
+            ("effort", cfg_optional(effective_effort(model))),
+            ("speed", cfg_optional(effective_speed(model))),
+            ("requested_effort", cfg_optional(found.effort)),
+            ("requested_speed", cfg_optional(found.speed)),
+            ("available", json.b(available)),
+        ])
+        if available || !prefer_available { return info }
+        fallback = info
+    }
+    fallback
+}
+
+pub fn display_selector(config: std.json.Value, selector: str) -> str {
+    cfg_or(json.str(model_info(config, selector, true), "display"), selector)
+}
+
+pub fn model_id_label(config: std.json.Value, id: str, provider: str) -> Option<str> {
+    let label: Option<str> = .None
+    for p in json.array(config, "provider_list") {
+        if !cfg_provider_matches(p, provider) { continue }
+        for model in json.array(p, "model_list") {
+            if json.str(model, "model_id") != id {
+                let speeds = json.get(model, "speeds")
+                if !(json.keys(speeds).any { key => json.str(json.get(speeds, key), "model_id") == id }) { continue }
+            }
+            let value = json.str(model, "model_label")
+            if label is .Some(previous) && previous != value { return .Some(id.clone()) }
+            label = .Some(value)
+        }
+    }
+    if label is .Some(name) { .Some(cfg_or(name, id)) } else { .None }
+}
+
+pub fn search_modifiers(config: std.json.Value, query: str) -> std.json.Value {
+    let text = query.trim()
+    let result = json.obj([("query", json.s(text)), ("effort", .Null), ("speed", .Null)])
+    if !text.contains(":") { return result }
+    let info = model_info(config, text, true)
+    if !json.bool(info, "available") { return result }
+    if json.str(info, "requested_effort") != "" || json.str(info, "requested_speed") != "" {
+        let base = json.str(info, "base_model_name")
+        let provider = cfg_split(text).provider
+        if provider != "" { base.push("@$provider") }
+        json.set(mut result, "query", json.s(base))
+        json.set(mut result, "effort", json.get(info, "requested_effort"))
+        json.set(mut result, "speed", json.get(info, "requested_speed"))
+    }
+    result
+}

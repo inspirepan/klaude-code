@@ -1,0 +1,108 @@
+namespace ctx
+
+priv fn ctx_recap(raw: str) -> str {
+    let plain = raw.replace("**", "").replace("__", "").replace("`", "").trim()
+    let unquoted = std.text.trim_matches(plain, "\"'“”‘’")
+    let body = strings.substitute(r#"(?i)^(recap|summary|回顾|总结|摘要)\s*[:：]\s*"#, unquoted, "")
+    strings.substitute(r#"[ \t]*\n\s*"#, body, "\n").trim()
+}
+
+pub fn recap_entry(reply: std.json.Value, manual: bool) -> std.json.Value needs { std.sys.Clock } {
+    if json.str(reply, "stop_reason") != "stop" || json.has(reply, "error") { return .Null }
+    let recap = ctx_recap(kc.session_text(reply))
+    if recap.is_empty() { return .Null }
+    let source = if manual { "manual" } else { "auto" }
+    ctx_envelope("AwaySummaryEntry", json.obj([("text", json.s(recap)), ("source", json.s(source))]))
+}
+
+priv fn ctx_compact_text(plan: Plan, summary: str) -> str {
+    let body = ctx_clean_summary(summary)
+    if body.is_empty() { return "" }
+    match plan.parts {
+        .Whole => {}
+        .WithPrefix(_) => return ""
+        .Completing(primary) => {
+            let history = ctx_clean_summary(primary.text)
+            if history.is_empty() { return "" }
+            body = ctx_join_summary(history, body)
+        }
+        .PrefixOnly(history) => body = ctx_join_summary(history, body)
+    }
+    if !plan.preserved.is_empty() { body.push("\n\n${plan.preserved}") }
+    body.push(ctx_file_sections(plan.details))
+    body.push("\n\n$CTX_COMPACTION_CONTINUATION_INSTRUCTION")
+    body
+}
+
+priv fn ctx_join_summary(history: str, task: str) -> str {
+    "$CTX_COMPACTION_SUMMARY_PREFIX\n\n<summary>$history\n\n---\n\n**Task Context (current task):**\n\n$task\n\n</summary>"
+}
+
+priv fn ctx_handoff_text(plan: Plan, summary: str) -> str {
+    let text = ctx_strip_reminders(ctx_omit_images(summary))
+    if text.is_empty() { return "" }
+    let goal = plan.focus.clone()
+    let files = ctx_file_sections(plan.details)
+    "$CTX_HANDOFF_SUMMARY_PREFIX\n<original-handoff-goal>\n$goal\n</original-handoff-goal>\n<summary>\n$text\n</summary>$files"
+}
+
+pub struct Answer {
+    pub text: str
+    pub request_id: Option<str> = .None
+    priv cache_rate: Option<f64> = .None
+}
+
+pub fn answer(reply: std.json.Value) -> Option<Answer> {
+    if json.has(reply, "error") || json.str(reply, "stop_reason") != "stop" { return .None }
+    let text = kc.session_text(reply)
+    if text.trim().is_empty() { return .None }
+    let usage = json.get(reply, "usage")
+    let total = tokens.normalized(usage)
+    let rate: Option<f64> = if total > 0 { .Some(json.u64(usage, "cached_tokens").to_f64() / total.to_f64()) } else { .None }
+    .Some(Answer { text, request_id: json.get(reply, "request_id").as_str(), cache_rate: rate })
+}
+
+priv fn ctx_fork_rate(plan: Plan, answer: Answer) -> Option<f64> {
+    if plan.request.fallback() { .None } else { answer.cache_rate }
+}
+
+priv fn ctx_entry(plan: Plan, answer: Answer) -> std.json.Value needs { std.sys.Clock } {
+    let data = json.obj([])
+    if plan.tokens_before is .Some(tokens) { json.set(mut data, "tokens_before", json.u(tokens)) }
+    let request = if plan.parts is .Completing(primary) { primary.request_id.clone() } else { answer.request_id.clone() }
+    if request is .Some(id) { json.set(mut data, "request_id", json.s(id)) }
+    if plan.mode is .Rewind(pivot) {
+        let text = ctx_strip_reminders(ctx_omit_images(answer.text))
+        if text.is_empty() { return .Null }
+        json.set(mut data, "summary", json.s(text))
+        json.set(mut data, "source_session_id", json.s(plan.request.input.session_id ?? ""))
+        json.set(mut data, "source_pivot_index", json.i(pivot))
+        json.set(mut data, "source_message_count", json.u(plan.source_count))
+        if ctx_fork_rate(plan, answer) is .Some(rate) {
+            json.set(mut data, "cache_hit_rate", json.f(rate))
+        }
+        return ctx_envelope("ForkSummaryEntry", data)
+    }
+    let text = if plan.mode == .Handoff { ctx_handoff_text(plan, answer.text) } else { ctx_compact_text(plan, answer.text) }
+    if text.is_empty() { return .Null }
+    json.set(mut data, "summary", json.s(text))
+    json.set(mut data, "first_kept_index", json.u(plan.cut.index))
+    json.set(mut data, "first_kept_line", json.u(plan.cut.line))
+    json.set(mut data, "kept_items_brief", plan.kept)
+    json.set(mut data, "details", plan.details)
+    ctx_envelope("CompactionEntry", data)
+}
+
+/// The caller must complete the next request before receiving a ledger entry.
+pub fn consume(move plan: Plan, move answer: Answer) -> SummaryResult needs { std.sys.Clock } {
+    if answer.text.trim().is_empty() { return .Invalid }
+    if plan.parts is .WithPrefix(_) {
+        let .WithPrefix(request) = move plan.parts else { return .Invalid }
+        plan.request = move request
+        plan.parts = .Completing(move answer)
+        return .Next(move plan)
+    }
+    let entry = ctx_entry(plan, answer)
+    if entry.is_null() { return .Invalid }
+    .Done(Completed { mode: plan.mode, entry, guard: move plan.guard })
+}

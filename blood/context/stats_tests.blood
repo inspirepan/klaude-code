@@ -1,0 +1,76 @@
+namespace ctx
+
+test "context session stats preserve main-only metrics and individual background runs" {
+    let events: Vec<std.json.Value> = [
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"main_agent":{"model_name":"shared","model_label":"old","provider":"p","provider_label":"Provider","turn_count":2,"task_duration_s":20,"usage":{"input_tokens":100,"input_cost":1,"output_tokens":100,"throughput_tps":10,"context_size":1000,"context_limit":10000,"max_tokens":1000}},"sub_agent_task_metadata":[{"model_name":"shared","provider":"p","description":"scan","usage":{"input_tokens":20,"input_cost":0.2}}]}}"#),
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"main_agent":{"model_name":"shared","model_label":"new","provider":"p","step_count":3,"task_duration_s":40,"usage":{"input_tokens":100,"input_cost":1,"output_tokens":300,"throughput_tps":30,"context_size":2000}}}}"#),
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"background_task_id":"bg","sub_agent_task_metadata":[{"model_name":"shared","provider":"p","description":"ui","usage":{"input_tokens":20,"input_cost":0.2}}]}}"#),
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"background_task_id":"lost"}}"#),
+    ]
+    let meta = sessions.new("id", "/work", 1.0)
+    let stats = session_stats(events, meta, "/home")
+    assert stats.session_id == "id"
+    assert stats.events_path == "${sessions.dir("/home", "/work", "id")}/events.jsonl"
+    assert stats.tasks == 2 && json.u64(stats.usage, "input_tokens") == 240
+    assert stats.by_model.len() == 1 && stats.main.len() == 1
+    let group = stats.main[0].clone()
+    let usage = group.usage
+    assert group.model_label == "new" && group.provider_label == "Provider"
+    assert group.steps == 5 && group.duration == .Some(60.0)
+    assert json.u64(usage, "input_tokens") == 200 && json.u64(usage, "context_size") == 2000
+    assert json.u64(usage, "context_limit") == 10000 && json.u64(usage, "max_tokens") == 1000
+    assert json.f64(usage, "throughput_tps") == 25.0 && json.f64(usage, "total_cost") == 2.0
+    let subs = stats.children
+    assert subs.len() == 3 && subs[0].description == "scan" && subs[1].description == "ui"
+    assert subs[2].agent == "agent" && subs[2].usage.is_null()
+    assert json.str(json.get(json.get(events[0], "data"), "main_agent"), "model_label") == "old"
+}
+
+test "context session stats count warm usage once and keep amounts separated by currency" {
+    let rows: Vec<std.json.Value> = [
+        ctx_test_bill("2026-08-17", "model", "p", 100, 10, 1.0, "USD"),
+        ctx_test_bill("2026-08-17", "model", "p", 100, 10, 2.0, "CNY"),
+        ctx_test_bill("2026-08-17", "model", "p", 100, 10, 3.0, "USD"),
+        json.parse(r#"{"type":"LLMRequestEntry","data":{"kind":"cache_warm","usage":{"input_tokens":200,"cached_tokens":150,"cache_write_tokens":20,"cache_write_1h_tokens":18,"cache_write_cost":0.5}}}"#),
+        json.parse(r#"{"type":"LLMRequestEntry","data":{"kind":"compaction","usage":{"input_tokens":3000}}}"#),
+    ]
+    let stats = session_stats(rows, .Null, "/dev/null")
+    let usage = stats.usage
+    let by_model = stats.by_model
+    assert by_model.len() == 2 && stats.warm_usage.len() == 1
+    assert json.f64(by_model[0].usage, "total_cost") == 4.0 && json.f64(by_model[1].usage, "total_cost") == 2.0
+    assert json.u64(usage, "input_tokens") == 500 && json.u64(usage, "cached_tokens") == 180
+    assert json.u64(usage, "cache_write_1h_tokens") == 18 && json.u64(usage, "net_input_tokens") == 300
+    assert json.get(usage, "total_cost").is_null() && json.get(usage, "cache_write_cost").is_null()
+    let one = session_stats([rows[0].clone(), rows[3].clone()], .Null, "/unit")
+    assert json.f64(one.usage, "total_cost") == 1.5
+    let missing = json.parse(r#"{"model_name":"model","usage":{"input_cost":1}}"#)
+    let blank = json.parse(r#"{"model_name":"model","provider":"","usage":{"input_cost":2}}"#)
+    let groups = ctx_group_models([flow.model_stats(missing), flow.model_stats(blank)], false)
+    assert groups.len() == 2 && groups[0].provider == .Some("") && groups[1].provider.is_none()
+    assert json.get(sum_usage([]), "total_cost").is_null()
+}
+
+test "context session message counts include shell input and exclude peer and completion reports" {
+    let rows: Vec<std.json.Value> = [ctx_test_user("hello")]
+    for source in ["user", "bash_mode", "task_completion", "shell_completion", "peer_message"] {
+        rows.push(ctx_test_row("UserMessage", json.obj([("source", json.s(source)), ("parts", json.arr([]))])))
+    }
+    ctx_test_batch(mut rows, "id", "Read", json.obj([]), "ok", "success")
+    let stats = session_stats(rows, .Null, "/unit")
+    assert stats.users + stats.assistants + stats.results == 5 && stats.users == 3
+    assert stats.assistants == 1 && stats.calls == 1
+    assert stats.results == 1 && stats.tasks == 0
+    assert json.get(stats.usage, "total_cost").is_null()
+}
+
+test "turn metadata uses the last context, average latency and output-weighted rate" {
+    let steps: Vec<std.json.Value> = [
+        json.parse(r#"{"input_tokens":10000,"cached_tokens":5000,"output_tokens":10,"first_token_latency_ms":100,"throughput_tps":10,"context_limit":64000,"context_size":10010}"#),
+        json.parse(r#"{"input_tokens":11000,"cached_tokens":7000,"output_tokens":30,"first_token_latency_ms":200,"throughput_tps":30,"context_size":11030}"#),
+    ]
+    let task = task_usage(steps, .Some(0.7))
+    assert json.u64(task, "context_size") == 11030 && json.u64(task, "context_limit") == 64000
+    assert json.f64(task, "first_token_latency_ms") == 150.0 && json.f64(task, "throughput_tps") == 25.0
+    assert json.u64(task, "net_input_tokens") == 9000 && json.f64(task, "cache_hit_rate") == 0.7
+}

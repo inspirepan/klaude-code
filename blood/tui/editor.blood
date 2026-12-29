@@ -1,0 +1,300 @@
+namespace tui
+
+// All editor offsets are UTF-8 byte offsets. Only the layout step counts cells.
+priv struct TuiChange {
+    start: u64
+    inserted: u64
+    deleted: str
+    cursor: u64
+}
+
+priv struct TuiEditor {
+    text: str = ""
+    cursor: u64 = 0
+    column: Option<u64> = .None
+    undo: Vec<TuiChange> = []
+    clip: str = ""
+    revision: u64 = 0
+}
+
+priv fn tui_set_input(mut editor: TuiEditor, text: str) {
+    editor = TuiEditor { text: text.clone(), cursor: text.len(), revision: editor.revision + 1 }
+}
+
+priv fn tui_splice(mut editor: TuiEditor, from: u64, to: u64, value: str) {
+    if from == to && value == "" { return }
+    editor.undo.push(TuiChange {
+        start: from, inserted: value.len(), deleted: editor.text[from..to].clone(), cursor: editor.cursor
+    })
+    if from == editor.text.len() { editor.text.push(value) }
+    else { editor.text = "${editor.text[0..from]}$value${editor.text[to..]}" }
+    editor.cursor = from + value.len()
+    editor.column = .None
+    editor.revision += 1
+}
+
+priv fn tui_insert(mut editor: TuiEditor, text: str) {
+    let at = editor.cursor
+    tui_splice(mut editor, at, at, text)
+}
+
+priv fn tui_undo(mut editor: TuiEditor) {
+    if editor.undo.try_pop() is .Some(edit) {
+        let end = edit.start + edit.inserted
+        editor.text = "${editor.text[0..edit.start]}${edit.deleted}${editor.text[end..]}"
+        editor.cursor = edit.cursor
+        editor.revision += 1
+    }
+}
+
+priv fn tui_word_start(s: str, cursor: u64) -> u64 {
+    let i = cursor
+    let word = false
+    loop {
+        if i == 0 { return 0 }
+        let prev = s.prev_grapheme(i)
+        if s[prev..i].trim() == "" {
+            if word { return i }
+        } else { word = true }
+        i = prev
+    }
+}
+
+priv fn tui_word_end(s: str, cursor: u64) -> u64 {
+    let i = cursor
+    let word = false
+    loop {
+        if i >= s.len() { return i }
+        let next = s.next_grapheme(i)
+        if s[i..next].trim() == "" {
+            if word { return i }
+        } else { word = true }
+        i = next
+    }
+}
+
+priv fn tui_line_start(s: str, cursor: u64) -> u64 {
+    let at = s[0..cursor].rfind("\n") ?? cursor
+    if at == cursor { 0 } else { at + 1 }
+}
+
+priv fn tui_line_end(s: str, cursor: u64) -> u64 {
+    s.find_from("\n", cursor) ?? s.len()
+}
+
+priv fn tui_marker_end(s: str, from: u64) -> u64 {
+    let quoted = s.matches_at(from, "[image \"")
+    let path = from + 7
+    if s.matches_at(from, "[paste #") {
+        path = std.text.skip_bytes(s, from + 8) { c => std.text.is_ascii_digit(c) }
+        if path == from + 8 { return from }
+        if s.matches_at(path, " ") {
+            let lines = s.matches_at(path, " +")
+            let n = path + (if lines { 2u64 } else { 1u64 })
+            let unit = if lines { " lines" } else { " chars" }
+            path = std.text.skip_bytes(s, n) { c => std.text.is_ascii_digit(c) }
+            if path == n || !s.matches_at(path, unit) { return from }
+            path += unit.len()
+        }
+        if s.matches_at(path, "]") { return path + 1 }
+        if !s.matches_at(path, ": ") { return from }
+        path += 2
+    } else if quoted { path += 1 }
+    else if !s.matches_at(from, "[image ") { return from }
+    let close = if quoted { "\"]" } else { "]" }
+    let i = s.find_from(close, path) ?? return from
+    if i == path || s[path..i].contains("\n") { return from }
+    i + close.len()
+}
+
+priv fn tui_fold_marker(s: str) -> str {
+    if s.starts_with("[image ") {
+        let path = s[7..s.len() - 1].clone().trim_matches("\"").replace("\\", "/")
+        let name = std.path.file_name(path) ?? ""
+        if name == "" { return "[image #1]" }
+        return "[image: $name]"
+    }
+    let head = s[8..s.len() - 1].clone().splitn(": ", 2)[0].splitn(" ", 2)
+    if head.len() == 1 { return "[paste #${head[0]}]" }
+    "[paste #${head[0]} · ${head[1]}]"
+}
+
+priv fn tui_erase_start(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if s.byte(at - 1) == 93 {
+        for marker in ["[paste #", "[image "] {
+            let i = s[0..at].rfind(marker) ?? continue
+            if tui_marker_end(s, i) == at { return i }
+        }
+    }
+    s.prev_grapheme(at)
+}
+
+// Shared by prompt, filter boxes and free-form answers.
+priv fn tui_edit(mut editor: TuiEditor, key: TuiKey) {
+    let at = editor.cursor
+    let end = editor.text.len()
+    editor.column = .None
+    match key {
+        .Text(text) | .Paste(text) => tui_insert(mut editor, tui_sanitize(text))
+        .Newline => tui_insert(mut editor, "\n")
+        .Ctrl(31) => tui_undo(mut editor)
+        .Home | .Ctrl(1) => editor.cursor = tui_line_start(editor.text, at)
+        .End | .Ctrl(5) => editor.cursor = tui_line_end(editor.text, at)
+        .Left | .Ctrl(2) if at > 0 => editor.cursor = editor.text.prev_grapheme(at)
+        .Right | .Ctrl(6) if at < end => editor.cursor = editor.text.next_grapheme(at)
+        .WordLeft => editor.cursor = tui_word_start(editor.text, at)
+        .WordRight => editor.cursor = tui_word_end(editor.text, at)
+        .Backspace => {
+            let start = tui_erase_start(editor.text, at)
+            tui_splice(mut editor, start, at, "")
+        }
+        .WordErase | .Ctrl(23) | .Ctrl(21) | .Ctrl(11) | .WordDelete => {
+            let start = match key {
+                .Ctrl(21) => tui_line_start(editor.text, at)
+                .Ctrl(11) | .WordDelete => at
+                _ => tui_word_start(editor.text, at)
+            }
+            let stop = match key {
+                .Ctrl(11) => {
+                    let line_end = tui_line_end(editor.text, at)
+                    if at == line_end && at < end { at + 1 } else { line_end }
+                }
+                .WordDelete => tui_word_end(editor.text, at)
+                _ => at
+            }
+            editor.clip = editor.text[start..stop].clone()
+            tui_splice(mut editor, start, stop, "")
+        }
+        .Ctrl(25) => {
+            let clip = editor.clip.clone()
+            tui_insert(mut editor, clip)
+        }
+        .Ctrl(24) | .Ctrl(3) => tui_splice(mut editor, 0, end, "")
+        // Stray forward-deletes are common during IME composition.
+        _ => ()
+    }
+}
+
+priv struct TuiLayout {
+    lines: Vec<str> = []
+    starts: Vec<u64> = [0]
+    row: u64 = 0
+    col: u64 = 0
+}
+
+priv fn tui_piece(s: str, at: u64, cursor: u64) -> (u64, str) {
+    if s.byte(at) == 26 { return (at + 1, "^Z") }
+    if s.byte(at) == 91 {
+        let end = tui_marker_end(s, at)
+        if end > at && !(at < cursor && cursor < end) {
+            return (end, tui_fold_marker(s[at..end]))
+        }
+    }
+    let end = s.next_grapheme(at)
+    (end, s[at..end].clone())
+}
+
+// The source range survives soft wraps and folded image or paste markers.
+priv fn tui_input_span(text: str, i: u64, shell: bool, sent: bool) -> (u64, TuiTone) {
+    let c = text.byte(i)
+    if !sent && c == '[' {
+        let end = tui_marker_end(text, i)
+        if end > i { return (end, .Blue) }
+    }
+    if shell { return if i == 0 { (text.next_grapheme(0), .Green) } else { (i, .Normal) } }
+    if (c != '@' && c != '/') || !tui_boundary(text, i) { return (i, .Normal) }
+    let at = i + 1
+    if c == '@' && text.matches_at(at, "\"") {
+        let end = text.find_from("\"", at + 1) ?? at
+        if end > at + 1 && !text[at..end].contains("\n") { return (end + 1, .Reference) }
+    }
+    let end = text.len()
+    for (offset, ch) in text[at..].char_indices() {
+        if (c == '@' && kc.at_stop(ch)) || std.text.is_whitespace(ch) { end = at + offset; break }
+    }
+    if end <= at { return (i, .Normal) }
+    if c == '@' { return (end, .Reference) }
+    let token = text[at..end].clone()
+    if token.starts_with("skill:") || token.starts_with("/skill:") {
+        let name = (token.strip_prefix("/") ?? token.clone()).strip_prefix("skill:") ?? ""
+        if name != "" && !name.contains("/") { return (end, .BoldPurple) }
+    } else if text[0..i].trim() == "" {
+        for cmd in tui_commands() { if cmd.0 == token { return (end, .BoldPurple) } }
+    }
+    (i, .Normal)
+}
+
+priv fn tui_layout(editor: TuiEditor, width: u64, theme: TuiTheme = .Plain, sent: bool = false) -> TuiLayout {
+    let layout = TuiLayout {}
+    let shell = !sent && (editor.text.starts_with("!") || editor.text.starts_with("！"))
+    let until = 0u64
+    let color = ""
+    let line = ""
+    let used = 0u64
+    let i = 0u64
+    loop {
+        let done = i == editor.text.len()
+        let (end, piece) = if done { (i, "") } else if sent {
+            let stop = editor.text.next_grapheme(i)
+            (stop, editor.text[i..stop].clone())
+        } else { tui_piece(editor.text, i, editor.cursor) }
+        if i >= until && color != "" { line.push("\x1b[0m"); color = "" }
+        let cols = if done { if sent { 0u64 } else { 1u64 } } else { std.text.str_width(piece) }
+        if used > 0 && used + cols > width && piece != "\n" {
+            if color != "" { line.push("\x1b[0m") }
+            layout.lines.push(line)
+            layout.starts.push(i)
+            line = color.clone()
+            used = 0
+        }
+        if i == editor.cursor {
+            layout.row = layout.lines.len()
+            layout.col = used
+        }
+        if done { break }
+        if piece == "\n" {
+            layout.lines.push(line)
+            layout.starts.push(end)
+            line = ""
+            used = 0
+        } else {
+            if theme != .Plain && i >= until {
+                let (stop, tone) = tui_input_span(editor.text, i, shell, sent)
+                if stop > i {
+                    until = stop
+                    color = tui_sgr(theme, tone)
+                    line.push(color)
+                }
+            }
+            line.push(piece)
+            used += cols
+        }
+        i = end
+    }
+    layout.lines.push(line)
+    layout
+}
+
+priv fn tui_vertical(mut editor: TuiEditor, width: u64, up: bool) -> bool {
+    let view = tui_layout(editor, width)
+    if (up && view.row == 0) || (!up && view.row + 1 >= view.lines.len()) { return false }
+    let target = if up { view.row - 1 } else { view.row + 1 }
+    let i = view.starts[target]
+    let last = target + 1 == view.starts.len()
+    let limit = if last { editor.text.len() } else { view.starts[target + 1] }
+    let goal = editor.column ?? view.col
+    let cols = 0u64
+    loop {
+        if i >= limit { break }
+        let (end, piece) = tui_piece(editor.text, i, editor.cursor)
+        // The boundary after a soft wrap is already on the following row.
+        if !last && end == limit { break }
+        cols += std.text.str_width(piece)
+        if cols > goal { break }
+        i = end
+    }
+    editor.cursor = i
+    editor.column = .Some(goal)
+    true
+}

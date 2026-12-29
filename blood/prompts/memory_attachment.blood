@@ -1,0 +1,224 @@
+namespace prompts
+
+priv struct PromptMemoryBatch {
+    remaining: u64,
+    blocks: Vec<str>,
+    files: Vec<std.json.Value>,
+    updates: Vec<str>,
+    updated_files: Vec<std.json.Value>,
+    loaded: std.Set<str>,
+}
+
+priv fn prompt_memory_ui(message: std.json.Value) -> bool {
+    if json.str(message, "role") != "developer" { return false }
+    for item in json.array(json.get(message, "ui_extra"), "items") {
+        if json.str(item, "type") == "memory_loaded" { return true }
+    }
+    false
+}
+
+priv fn prompt_memory_budget(history: Vec<std.json.Value>) -> u64 {
+    let used: u64 = 0
+    for item in history {
+        if prompt_memory_ui(item) { used += prompt_join_parts(item).len() }
+        if used >= PROMPT_SESSION_MEMORY_BYTES { return 0 }
+    }
+    PROMPT_SESSION_MEMORY_BYTES - used
+}
+
+priv fn prompt_memory_batch(tracker: std.json.Value, remaining: u64) -> PromptMemoryBatch {
+    let hashes = std.Set.new<str>()
+    for path in json.keys(tracker) {
+        let .Some(status) = tracker.get_view(path) else { continue }
+        if !json.bool(status, "is_memory") { continue }
+        let digest = json.str(status, "content_sha256")
+        if digest != "" { let _ = hashes.insert(move digest) }
+    }
+    PromptMemoryBatch { remaining: remaining, blocks: [], files: [], updates: [], updated_files: [], loaded: move hashes }
+}
+
+priv fn prompt_mark_memory(mut tracker: std.json.Value, path: str, digest: str) needs { std.sys.Fs } {
+    let resolved = kc.resolve(path)
+    prompt_record(mut tracker, path, digest, "memory")
+    if path != resolved { prompt_record(mut tracker, resolved, digest, "memory") }
+}
+
+priv fn prompt_read_memory(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !kc.is_file(path) { return .None }
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes).replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+priv fn prompt_collect_memory(mut batch: PromptMemoryBatch, mut tracker: std.json.Value, source: PromptMemory)
+    needs { std.sys.Fs } {
+    let path = source.path
+    let resolved = kc.resolve(path)
+    let prior = json.get(tracker, path)
+    let canonical = json.get(tracker, resolved)
+    if json.bool(prior, "is_memory") || json.bool(canonical, "is_memory") { return }
+    let .Some(raw) = prompt_read_memory(path) else { return }
+    let digest = kc.sha256(raw)
+    for status in [prior, canonical] {
+        if json.bool(status, "read_complete") && !json.get(status, "mtime_ns").is_null()
+            && json.str(status, "content_sha256") == digest { return }
+    }
+    if batch.loaded.contains(digest) {
+        prompt_mark_memory(mut tracker, path, digest)
+        return
+    }
+    let instruction = source.instruction.clone()
+    let text = if source.summary { prompt_trim_summary(raw) } else { raw.clone() }
+    if source.automatic && !source.summary {
+        let lines = text.lines()
+        if lines.len() > PROMPT_MEMORY_LINES {
+            text = std.text.join(lines.slice(0, PROMPT_MEMORY_LINES), "\n")
+            instruction.push(" (truncated to first $PROMPT_MEMORY_LINES lines from ${lines.len()} total lines)")
+        }
+    }
+    text = truncate_memory(text, path)
+    if text.len() > batch.remaining {
+        if source.automatic || batch.remaining <= 256 {
+            prompt_mark_memory(mut tracker, path, "")
+            return
+        }
+        text = text[0..text.floor_char_boundary(batch.remaining)].clone()
+        text.push(PROMPT_MEMORY_TRUNCATED_TEMPLATE.replace("{budget_bytes}", "$PROMPT_SESSION_MEMORY_BYTES"))
+    }
+    batch.remaining -= std.num.min(batch.remaining, text.len())
+    prompt_mark_memory(mut tracker, path, digest)
+    let _ = batch.loaded.insert(move digest)
+    batch.blocks.push("Contents of $path ($instruction):\n\n$text")
+    batch.files.push(json.obj([("path", json.s(path))]))
+}
+
+// Recover only hash-verified text. Never persist a second copy of memory in FileStatus.
+priv fn prompt_old_memory(history: Vec<std.json.Value>, path: str, digest: str) -> str {
+    let marker = "Contents of $path ("
+    let replacement = "Updated memory file $path (full replacement):\n\n"
+    let pending: Vec<str> = []
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        if !prompt_memory_ui(history[i]) { continue }
+        let text = prompt_join_parts(history[i])
+        let patch = prompt_between(text, "Updated memory file $path (diff):\n```diff\n", "\n```")
+        if patch != "" { pending.push("$patch\n") }
+        let body = ""
+        if text.contains(replacement) {
+            let split = text.split_once(replacement) ?? continue
+            body = split.after
+        } else if text.contains(marker) {
+            let split = text.split_once(marker) ?? continue
+            let content = split.after.split_once("):\n\n") ?? continue
+            body = content.after
+        } else { continue }
+        let end = body.len()
+        for suffix in ["\n\nContents of ", "\n\nUpdated memory file ", "\n\nNo auto memory file yet", "\n</system-reminder>"] {
+            end = std.num.min(end, body.find(suffix) ?? end)
+        }
+        // Additional hints are appended after the normal trailing newline.
+        for _attempt in 0..5 {
+            let before = body[0..end].clone()
+            let n = pending.len()
+            while n > 0 {
+                n -= 1
+                let applied = diff.apply_unified(before, pending[n]) ?? break
+                before = applied.to_str() ?? ""
+            }
+            if kc.sha256(before) == digest { return before }
+            if end == 0 || body.byte(end - 1) != '\n' { break }
+            end -= 1
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn prompt_memory_update(history: Vec<std.json.Value>, path: str, digest: str, text: str) -> str {
+    let previous = prompt_old_memory(history, path, digest)
+    if previous != "" {
+        let patch = diff.format_unified(previous, text, "$path (previous)", "$path (updated)", 3).to_str() ?? ""
+        let body = patch.strip_suffix("\n") ?? patch.clone()
+        if body != "" && body.char_count() < text.char_count() {
+            return "Updated memory file $path (diff):\n```diff\n$body\n```"
+        }
+    }
+    "Updated memory file $path (full replacement):\n\n$text"
+}
+
+priv fn prompt_reload_memories(mut batch: PromptMemoryBatch, mut tracker: std.json.Value,
+    history: Vec<std.json.Value>) needs { std.sys.Fs } {
+    let seen = std.Set.new<str>()
+    for path in json.keys(tracker) {
+        let .Some(status) = tracker.get_view(path) else { continue }
+        if !json.bool(status, "is_memory") || json.get(status, "content_sha256").is_null() { continue }
+        if !seen.insert(kc.resolve(path)) || prompt_matches_stat(status, path) { continue }
+        let .Some(raw) = prompt_read_memory(path) else { continue }
+        let digest = kc.sha256(raw)
+        let previous = json.str(status, "content_sha256")
+        if previous != digest {
+            let content = if path.ends_with("/memory_summary.md") { prompt_trim_summary(raw) }
+                else { truncate_memory(raw, path) }
+            let update = prompt_memory_update(history, path, previous, content)
+            if update.len() > batch.remaining { continue }
+            batch.remaining -= update.len()
+            batch.updates.push(move update)
+            batch.updated_files.push(json.obj([("path", json.s(path))]))
+        }
+        prompt_mark_memory(mut tracker, path, digest)
+    }
+    if !batch.updates.is_empty() {
+        batch.loaded = prompt_memory_batch(tracker, 0).loaded
+    }
+}
+
+priv fn prompt_finish_memory(move batch: PromptMemoryBatch, initial: bool) -> std.json.Value {
+    if batch.blocks.is_empty() && batch.updates.is_empty() { return .Null }
+    let body = ""
+    if !batch.blocks.is_empty() {
+        if initial { body.push("\n$PROMPT_MEMORY_HEADER\n\n") }
+        body.push(std.text.join(batch.blocks, "\n\n"))
+        if !batch.updates.is_empty() { body.push("\n\n\n") }
+    }
+    body.push(std.text.join(batch.updates, "\n\n"))
+    batch.files.append_move(move batch.updated_files)
+    let items: Vec<std.json.Value> = []
+    if !batch.files.is_empty() {
+        items.push(json.obj([("type", json.s("memory_loaded")), ("files", json.arr(batch.files))]))
+    }
+    let item = prompt_developer("<system-reminder>$body\n</system-reminder>", "prepend", items)
+    if items.is_empty() { json.set(mut item, "ui_extra", json.obj([("items", json.arr([]))])) }
+    item
+}
+
+pub fn nearby_memory(mut tracker: std.json.Value, paths: Vec<str>, work_dir: str) -> std.json.Value
+    needs { std.sys.Fs } {
+    let batch = prompt_memory_batch(tracker, 0xffffffffffffffff)
+    for source in prompt_nearby_sources(paths, work_dir) {
+        prompt_collect_memory(mut batch, mut tracker, source)
+    }
+    prompt_finish_memory(move batch, false)
+}
+
+pub fn memory(mut tracker: std.json.Value, home: str, work_dir: str,
+    history: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    let budget = prompt_memory_budget(history)
+    if budget == 0 { return .Null }
+    let batch = prompt_memory_batch(tracker, budget)
+    prompt_reload_memories(mut batch, mut tracker, history)
+    for source in prompt_memory_sources(home, work_dir) {
+        prompt_collect_memory(mut batch, mut tracker, source)
+    }
+    let index = auto_memory_path(home, work_dir)
+    let dir = std.path.parent(index) ?? ""
+    std.sys.Fs.make_dir_all(dir) catch {
+        error => kc.err("Could not prepare auto memory directory $dir: ${error.kind.message()}\n"),
+    }
+    let auto = prompt_auto_sources(home, work_dir, index)
+    for source in auto { prompt_collect_memory(mut batch, mut tracker, source) }
+    if auto.is_empty() && !json.bool(json.get(tracker, index), "is_memory") {
+        prompt_mark_memory(mut tracker, index, "")
+        batch.updates.push(PROMPT_AUTO_MEMORY_HINT_TEMPLATE.replace("{auto_memory_path}", index))
+    }
+    prompt_finish_memory(move batch, true)
+}

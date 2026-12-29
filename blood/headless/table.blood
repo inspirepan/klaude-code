@@ -1,0 +1,152 @@
+namespace headless
+
+@derive(Copy)
+priv struct HeadLayout {
+    width: u64 = 120,
+    height: u64 = 0,
+    tty: bool = false,
+    color: bool = false,
+}
+
+priv fn head_layout(watch: bool) -> HeadLayout needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    let tty = std.sys.Stdio.is_tty(1)
+    if !tty && !watch { return .{} }
+    let width = (std.num.parse_u16(std.sys.Env.var("COLUMNS") ?? "") ?? 0).to_u64()
+    let height = 0u64
+    let term = std.sys.Env.var("TERM") ?? ""
+    let live = tty && term != "dumb" && term != "unknown"
+    if tty {
+        let fd = std.os.from_raw(1)
+        let size = (try std.sys.Tty.winsize(fd)).ok()
+        let _ = std.os.into_raw(move fd)
+        if size is .Some(ws) {
+            if width == 0 { width = ws.cols.to_u64() }
+            height = ws.rows.to_u64()
+        }
+    }
+    if width == 0 { width = 80 }
+    HeadLayout { width, height, tty: live, color: live && (std.sys.Env.var("NO_COLOR") is .None) }
+}
+
+priv fn head_clip(text: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if std.text.str_width(text) <= width { return text.clone() }
+    let pos = 0u64
+    let room = width - 1
+    while pos < text.len {
+        let cluster = std.text.cluster_at(text, pos)
+        if cluster.width > room { break }
+        room -= cluster.width
+        pos = cluster.end
+    }
+    "${text[0..pos]}${" ".repeat(room)}…"
+}
+
+priv fn head_ps_text(text: str, width: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(text, mut pending, .All, mut bytes)
+    let plain = bytes.into_str_lossy()
+    let out = ""
+    let space = false
+    for c in plain.chars() {
+        if std.text.is_whitespace(c) { space = out != "" }
+        else if c >= 32 && c != 127 {
+            if space { out.push(" ") }
+            out.push_char(c)
+            space = false
+        }
+    }
+    head_clip(out, width)
+}
+
+priv fn head_widths(width: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let remaining = width
+    let weight = 14u64
+    for ratio in [3u64, 4, 2, 3, 2] {
+        let count = (ratio * remaining + weight - 1) / weight
+        result.push(count)
+        remaining -= count
+        weight -= ratio
+    }
+    result
+}
+
+priv fn head_style(column: u64, state: str) -> str {
+    if state == "header" { return "\x1b[1m" }
+    if column == 0 { return "\x1b[36m" }
+    if column == 2 || column == 4 { return "\x1b[2m" }
+    if state == "idle" { return "\x1b[2m" }
+    if column == 1 && state == "needs_you" { return "\x1b[33m" }
+    if column == 1 && state == "working" { return "\x1b[32m" }
+    ""
+}
+
+priv fn head_row(mut out: str, cells: Vec<Vec<str>>, widths: Vec<u64>, state: str, color: bool) {
+    let height = 1u64
+    for column in cells { height = std.num.max(height, column.len()) }
+    for line in 0..height {
+        for i in 0..cells.len() {
+            let width = widths[i]
+            if width == 0 { continue }
+            let left = if i == 0 { 0u64 } else { 1u64 }
+            let right = if i == 4 { 0u64 } else { 1u64 }
+            if width <= left + right {
+                out.push(" ".repeat(width))
+                continue
+            }
+            let raw = cells[i].get(line) ?? ""
+            let cell = head_clip(raw, width - left - right)
+            let style = if color && cell != "" { head_style(i, state) } else { "" }
+            out.push(" ".repeat(left))
+            out.push(style)
+            out.push(cell)
+            if style != "" { out.push("\x1b[0m") }
+            out.push(" ".repeat(width - left - std.text.str_width(cell)))
+        }
+        out.push("\n")
+    }
+}
+
+priv fn head_table(rows: Vec<std.json.Value>, home: str, config: std.json.Value, now: f64, layout: HeadLayout) -> str {
+    let widths = head_widths(layout.width)
+    let out = ""
+    head_row(mut out, [["SESSION"], ["STATUS"], ["MODEL"], ["RECENT"], ["DIR"]], widths, "header", layout.color)
+    if rows.is_empty() {
+        head_row(mut out, [["no sessions"], ["-"], ["-"], ["-"], ["-"]], widths, "", false)
+    }
+    for row in rows {
+        let cells = head_ps_cells(row, home, head_model(row, config), now)
+        let state = json.str(json.get(row, "status"), "category")
+        head_row(mut out, cells, widths, state, layout.color)
+    }
+    out
+}
+
+priv fn head_watch(home: str, query: HeadList) -> u8
+    needs { HeadRuntime, std.sys.Tty, std.sys.Signals } fails { HeadFailure, std.sys.IoError } {
+    let config = cfg.load(home)
+    let watcher = std.sys.Signals.open([.Int])?
+    defer watcher.close()?
+    let previous = 0u64
+    loop {
+        let rows = head_ps_rows(home, query)?
+        let layout = head_layout(true)
+        let table = head_table(rows, home, config, kc.now(), layout)
+        if layout.tty {
+            if previous > 0 { kc.out("\x1b[${previous}A\r\x1b[J") }
+            let lines = table.split("\n")
+            previous = lines.len() - 1
+            if layout.height > 1 && previous >= layout.height {
+                previous = layout.height - 1
+                for i in 0..(previous - 1) { kc.out("${lines[i]}\n") }
+                kc.out("…\n")
+            } else { kc.out(table) }
+        }
+        if std.sys.Signals.wait(watcher, .Some(1_000_000_000))? is .Some(_) {
+            if !layout.tty { kc.out(table.strip_suffix("\n") ?? table.clone()) }
+            break 0
+        }
+    }
+}

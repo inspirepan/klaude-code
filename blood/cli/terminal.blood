@@ -1,0 +1,336 @@
+namespace klaude
+
+priv struct Startup {
+    alt: bool = true
+    debug: bool = false
+    vanilla: bool = false
+    row: std.json.Value = .Null
+    model: str = ""
+}
+
+priv struct StartupExit {
+    message: str = ""
+    code: u8 = 1
+}
+
+priv fn startup_target(home: str, args: StartupArgs) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { StartupExit } {
+    let .Some(raw) = args.target else { return .Null }
+    let target = raw.trim()
+    if target == "" { fail StartupExit { message: "Error: --resume <id> cannot be empty", code: 2 } }
+    if args.latest || args.resume {
+        fail StartupExit { message: "Error: --resume <id> cannot be combined with --continue or interactive --resume", code: 2 }
+    }
+    // Explicit targets may live in a different project. Only root sessions can own a TUI.
+    let roots = sessions.list(home).filter { row => !json.bool(row, "archived") && json.str(row, "parent_session_id") == "" }
+    let row = sessions.resolve(roots, target)
+    if json.str(row, "kind") == "not_found" { fail StartupExit { message: "Session not found: $target" } }
+    if json.has(row, "error") { fail StartupExit { message: json.str(row, "error") } }
+    history_require_idle(home, json.str(row, "id"))?
+    row
+}
+
+priv fn startup_picker(config: std.json.Value, query: str, current: str) -> str
+    needs { tui.KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } {
+    if query != "" {
+        let matched = json.str(cfg.match_model(config, query), "matched_model")
+        if matched != "" { return matched }
+    }
+    let rows = cfg.picker_rows(config)
+    if rows.is_empty() {
+        kc.out("No available models. Configure an API key with `klaude login` or `klaude config`.\n")
+        return ""
+    }
+    // A single visible row after UI filtering still needs confirmation.
+    tui.pick_model(rows, query, current, json.str(config, "theme"))
+}
+
+priv fn startup_model(mut settings: cfg.Watch, row: std.json.Value) -> str
+    needs { tui.KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env } fails { StartupExit } {
+    let config = settings.config
+    let saved = json.str(row, "model_config_name").trim()
+    if saved != "" {
+        // Let chat_load preserve the saved model and effort when still available.
+        if !cfg.preference_candidates(config, json.s(saved)).is_empty() { return "" }
+        kc.out("Warning: session model '$saved' is not currently available\n")
+    }
+    let raw = json.str(row, "model_name").trim()
+    if raw != "" {
+        let matches = cfg.picker_rows(config).filter { item => std.text.eq_fold(json.str(item, "model_id").trim(), raw) }
+        if matches.len() == 1 { return json.str(matches[0], "selector") }
+    }
+    let main = json.get(config, "main_model")
+    let available = cfg.preference_candidates(config, main)
+    if !available.is_empty() {
+        // Keep the whole fallback chain for a list-valued main model.
+        if main.is_array() && saved == "" { return "" }
+        return main.as_str() ?? json.str(available[0], "selector")
+    }
+    let initial = ""
+    if main is .Str(name) {
+        let diag = cfg.diagnose(config, name)
+        kc.out("Error: main_model '$name' is unavailable (${json.str(diag, "detail")})\n")
+        let suggestions = json.strings(diag, "suggestions")
+        if !suggestions.is_empty() {
+            kc.out("Did you mean: ${std.text.join(suggestions, ", ")} ?\n")
+            initial = suggestions[0].clone()
+        }
+    } else if !main.is_null() {
+        kc.out("Error: main_model '${cfg.format_preference(main)}' has no available candidates\n")
+    }
+    let selected = startup_picker(config, "", initial)
+    if selected == "" { fail StartupExit {} }
+    let updated = cfg.watch_update(mut settings, json.obj([("main_model", json.s(selected))]))
+    if json.has(updated, "error") { fail StartupExit { message: json.str(updated, "error") } }
+    kc.out("Saved main_model=${cfg.display_selector(updated, selected)} to ${cfg.path(settings.home)}\n")
+    selected
+}
+
+priv fn startup(home: str, cwd: str, args: StartupArgs, mut settings: cfg.Watch) -> Startup
+    needs { App } fails { StartupExit } {
+    let row = startup_target(home, args)?
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        fail StartupExit { message: "Error: interactive mode requires a TTY\nHint: run klaude from an interactive terminal", code: 2 }
+    }
+    let model = (args.model ?? "").clone()
+    if args.pick || model != "" {
+        if json.has(settings.config, "error") { fail StartupExit { message: json.str(settings.config, "error") } }
+        let main = cfg.preference_candidates(settings.config, json.get(settings.config, "main_model"))
+        let current = if main.is_empty() { "" } else { runtime.model_key(main[0]) }
+        model = startup_picker(settings.config, model.trim(), current)
+        if model == "" { fail StartupExit { code: 0 } }
+    }
+    if args.resume { row = terminal_pick_session(home, cwd, json.str(settings.config, "theme"))? }
+    if args.latest { row = sessions.recent(sessions.list(home), cwd) }
+    if json.has(settings.config, "error") { fail StartupExit { message: json.str(settings.config, "error") } }
+    if model == "" { model = startup_model(mut settings, row)? }
+    Startup { alt: args.alt, debug: args.debug, vanilla: args.vanilla, row, model }
+}
+
+priv fn begin_ui(mut live: runtime.Live, mut locks: sessions.Locks, opts: Startup, cwd: str) -> u8 needs { App } {
+    live.vanilla = opts.vanilla
+    live.default_model = opts.model.clone()
+    let row = opts.row
+    let meta = if row.is_null() { sessions.new(kc.id(), cwd, kc.now()) } else { row.clone() }
+    let error = live.open(mut locks, meta, .Terminal)
+    if error != "" {
+        if error.starts_with("Session is already in use") {
+            let _ = peer.locate(live.home, json.str(meta, "id"))
+            let title = std.text.join(json.str(meta, "title").split_whitespace(), " ")
+            let label = if title == "" { "This conversation" } else { "\"$title\"" }
+            kc.out("$label is already open in another terminal.\n")
+        } else { kc.out("$error\n") }
+        return 1
+    }
+    live.active = json.str(meta, "id")
+    if row.is_null() { live.created_sessions.push(meta) }
+    live.default_model = ""
+    0
+}
+
+priv fn display_question(live: runtime.Live, mut ui: tui.Tui, root: u64) {
+    if live.question_index(root) is .Some(j) && live.chats[j].turn.pending is .Some(request)
+        && request.prompt is .Questions(questions) {
+        tui.ask(mut ui, request.id, questions)
+    } else { tui.clear_question(mut ui) }
+}
+
+priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
+    let c = live.chats[index]
+    let activity = live.tree_activity(index)
+    let next = activity.continuation()
+    let model = c.model.current
+    let state = tui.Live {
+        work: .{
+            execution: activity.execution(next), attention: activity.attention(c.session.id, next), owned: true,
+            agents: activity.agents, shells: activity.shells
+        },
+        model: .{
+            selector: runtime.model_key(model), name: json.first(model, ["base_model_name", "model_name"]),
+            label: json.str(model, "model_label"), provider: json.str(model, "provider_name"),
+            provider_label: json.str(model, "provider_label"), effort: cfg.effective_effort(model),
+            speed: cfg.effective_speed(model)
+        },
+        side: c.aux.questions.map { item => item.question.clone() }, recapping: c.aux.recap.client.active(),
+        title: json.str(c.session.meta, "title"), name: json.str(c.session.meta, "name"),
+        usage: json.get(c.session.meta, "last_request_usage"), has_messages: !c.session.history.is_empty(),
+        vanilla: c.session.vanilla
+    }
+    for row in c.inbox.steer {
+        if row.input.from_user() && row.input.text != "" { state.steer.push(row.input.text.clone()) }
+    }
+    for row in c.inbox.follow {
+        if row.input.text != "" { state.follow.push(row.input.text.clone()) }
+    }
+    tui.live(mut ui, c.busy(), move state)
+    display_question(live, mut ui, index)
+    display_tasks(live, mut ui, index)
+}
+
+// Only sessions with descendants need a timestamp-merged replay. Scrolling
+// and toggling details read the resulting tape without re-opening any file.
+priv fn ui_history(c: runtime.Chat) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    for event in c.session.history {
+        let kind = sessions.entry_kind(event)
+        if kind == "SpawnSubAgentEntry" ||
+            (kind == "ToolResultMessage" && event.get_view("data") is .Some(data) && sessions.result_child(data) != "") {
+            return sessions.replay(c.session.home, c.session.meta, c.session.history)
+        }
+    }
+    sessions.history(c.session.history)
+}
+
+priv fn load_ui(live: runtime.Live, mut ui: tui.Tui, i: u64) needs { App } {
+    let cwd = live.chats[i].session.cwd.clone()
+    tui.session(mut ui, live.chats[i].session.id, cwd)
+    tui.status(mut ui, ui_preferences(live.home, live.settings.config, live.chats[i].model.current))
+    tui.status(mut ui, json.obj([("version", json.s(kc.version())), ("memory", prompts.memory_paths(live.home, cwd))]))
+    tui.status(mut ui, prompts.skill_view(live.home, cwd))
+    display_state(live, mut ui, i)
+    tui.history(mut ui, ui_history(live.chats[i]))
+}
+
+priv fn unanswered(c: runtime.Chat) -> str {
+    if !c.turn.phase.running() || c.run.purpose != .Reply || c.has_visible_output()
+        || !c.inbox.steer.is_empty() || !c.inbox.follow.is_empty() || c.jobs.local.id != "" { return "" }
+    for n in c.run.first_line..c.session.history.len() {
+        if json.str(c.session.history[n], "type") != "UserMessage" { continue }
+        let msg = json.get(c.session.history[n], "data")
+        if json.str(msg, "id") == c.turn.id && sessions.operator_input(msg) { return kc.session_text(msg) }
+    }
+    ""
+}
+
+priv fn interrupt_ui(mut c: runtime.Chat, mut ui: tui.Tui) needs { App } {
+    let error = c.session.prepare_action()
+    if error != "" { c.notify(error, true); return }
+    let text = if tui.can_retract(ui) { unanswered(c) } else { "" }
+    c.interrupt("user_interrupt", .ResumeQueue)
+    if text.trim() == "" || c.busy() || c.session.fault != "" { return }
+    let marker = sessions.retract(c.session.history, text)
+    if marker.is_null() { return }
+    c.session.remember(marker)
+    c.run.cache.reset()
+    json.remove(mut c.session.meta, "last_request_usage")
+    c.save()
+    if c.session.fault != "" { return }
+    tui.set_busy(mut ui, false)
+    tui.retracted(mut ui, ui_history(c), text)
+}
+
+priv fn terminal_answer(input: tui.Answer) -> flow.FormAnswer {
+    match input.reply {
+        .Declined => .Decline
+        .Fields(fields) => .Fields(fields.clone())
+        .Operation(_) => .Option(input.option)
+    }
+}
+
+priv fn answer_question(mut live: runtime.Live, root: u64, input: tui.Answer) -> bool needs { std.sys.Fs } {
+    let .Some(j) = live.question_index(root, .Some(input.request_id.clone())) else { return false }
+    let error = live.chats[j].accept_answer(input.request_id, terminal_answer(input))
+    if error != "" { live.chats[root].notify(error, true); return false }
+    true
+}
+
+priv fn submit_ui(mut c: runtime.Chat, mut ui: tui.Tui, input: tui.Submission) needs { App } {
+    if !input.continuation && c.start_local(input.text) { return }
+    let row = flow.Input {
+        text: input.text.clone(), images: input.images.map { path => json.s(path) },
+        submission: .Some(.{ follow_up: input.follow_up, queued_edit: input.queued_edit, continuation: input.continuation })
+    }
+    let error = c.offer(move row, input.follow_up, kc.id())
+    if error != "" {
+        c.notify(error, true)
+        if tui.can_retract(ui) { tui.prefill(mut ui, input.text) }
+    }
+}
+
+priv fn run_terminal(mut live: runtime.Live, mut locks: sessions.Locks, opts: Startup, cwd: str) -> u8 needs { App } {
+    let code = begin_ui(mut live, mut locks, opts, cwd)
+    if code != 0 || live.active == "" { return code }
+    if !opts.debug { return terminal_loop(mut live, mut locks, opts) }
+    let cfg = diagnostics.config(live.home)
+    let path = cfg.path.clone()
+    try {
+        provide { log.File(move cfg) } {
+            diagnostics.started(path)
+            defer diagnostics.stopped()
+            terminal_loop(mut live, mut locks, opts)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => cli_error("Could not open debug log: ${kind.message()}")
+    }
+}
+
+priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: Startup) -> u8 needs { App } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
+    defer signals.close() ?? ()
+    let ui = tui.new(live.home, live.chats[0].session.cwd, live.active)
+    tui.status(mut ui, json.obj([("alt_screen", json.b(opts.alt)), ("debug", json.b(opts.debug)), ("theme", json.get(live.settings.config, "theme"))]))
+    prompts.sync(live.home)
+    load_ui(live, mut ui, 0)
+    let location = UiLocation {}
+    tui.status(mut ui, ui_location(mut location, live.chats[0].session.cwd))
+    if !tui.start(mut ui) { return cli_error("Could not initialize the terminal.", 2) }
+    let editor = tui.editor_idle()
+    let suspend = false
+    while !live.stopping {
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
+            // The foreground child receives the terminal's Ctrl-C in this same process group.
+            if signal != .Int || !tui.foreground_active(editor) { suspend = true; break }
+        }
+        live.tick(mut locks)
+        let .Some(i) = live.index(live.active) else { break }
+        if std.mem.replace(mut live.chats[i].terminal.destination, .None) is .Some(target) {
+            switch_session(mut live, mut locks, i, mut ui, target)
+            continue
+        }
+        poll_task_command(mut live, mut locks, i, mut ui)
+        if live.chats[i].terminal.menu_dirty {
+            tui.status(mut ui, ui_preferences(live.home, live.settings.config, live.chats[i].model.current))
+            live.chats[i].terminal.menu_dirty = false
+        }
+        for event in move std.mem.take(mut live.chats[i].terminal.events) { tui.apply_event(mut ui, event) }
+        tui.status(mut ui, ui_location(mut location, live.chats[i].session.cwd))
+        display_state(live, mut ui, i)
+        let before = tui.activity(ui)
+        let action = tui.poll(mut ui, mut editor)
+        if before != tui.activity(ui) { live.chats[i].recap_activity() }
+        match action {
+            .None => live.wait_for_input(10, !tui.foreground_active(editor))
+            .Exit { eof } => {
+                diagnostics.action("exit")
+                if !eof { live.exit_dir = live.chats[i].session.cwd.clone() }
+                break
+            }
+            .Command(cmd) => {
+                diagnostics.action("command")
+                ui_command(mut live, mut locks, i, mut ui, mut editor, cmd)
+            }
+            .Interrupt => {
+                diagnostics.action("interrupt")
+                interrupt_ui(mut live.chats[i], mut ui)
+            }
+            .Respond(answer) => {
+                diagnostics.action("respond")
+                if !answer_question(mut live, i, answer) { tui.clear_question(mut ui) }
+            }
+            .Submit(input) => {
+                diagnostics.action("submit")
+                submit_ui(mut live.chats[i], mut ui, input)
+            }
+            .Dequeue { draft } => {
+                diagnostics.action("dequeue")
+                let error = live.chats[i].commit_input(.Dequeue)
+                if error != "" {
+                    live.chats[i].notify(error, true)
+                    tui.prefill(mut ui, draft)
+                }
+            }
+        }
+    }
+    tui.editor_close(mut ui, move editor)
+    if suspend { tui.suspend(mut ui) } else { tui.close(mut ui) }
+    0
+}

@@ -1,0 +1,183 @@
+namespace retrieval
+
+priv const RETRIEVAL_ARTICLE_MAX_CHARS: u64 = 3_000_000
+
+priv fn retrieval_remove_noise(source: str, tag: str) -> str {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let folded = source.ascii_lower_str()
+    let at = 0u64
+    let out = ""
+    while at < source.len {
+        let start = folded.find_from(open, at) ?? break
+        let end = folded.find_from(close, start + open.len) ?? break
+        out.push(source[at..start])
+        at = end + close.len
+    }
+    out.push(source[at..source.len])
+    out
+}
+
+priv fn retrieval_strip_noise(source: str) -> str {
+    retrieval_remove_noise(retrieval_remove_noise(source, "script"), "style")
+}
+
+priv fn retrieval_fallback_html(stripped: str) -> str {
+    let text = ""
+    let at = 0u64
+    while at < stripped.len {
+        let start = stripped.find_byte_in(at, stripped.len, '<')
+        text.push(stripped[at..start])
+        if start == stripped.len { break }
+        if stripped.matches_at(start, "<!--") {
+            let end = stripped.find_from("-->", start + 4) ?? break
+            at = end + 3
+            continue
+        }
+        let end = stripped.find_byte_in(start + 1, stripped.len, '>')
+        if end == stripped.len {
+            text.push(stripped[start..end])
+            break
+        }
+        let tag = stripped[start + 1..end].trim().ascii_lower_str()
+        match tag {
+            "br" | "br /" | "br/" => text.push("\n"),
+            "/p" | "/div" | "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" | "/li" | "/tr" | "/blockquote" =>
+                text.push("\n\n"),
+            _ => (),
+        }
+        at = end + 1
+    }
+    let plain = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
+        .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+    let out = ""
+    let cursor = 0u64
+    while cursor < plain.len {
+        let run = plain.find_from("\n\n\n", cursor) ?? break
+        out.push(plain[cursor..run + 2])
+        cursor = run + 3
+        while cursor < plain.len && plain.byte(cursor) == '\n' { cursor += 1 }
+    }
+    out.push(plain[cursor..plain.len])
+    retrieval_trim(out)
+}
+
+priv struct RetrievalTag {
+    name: str = ""
+    closing: bool = false
+    single: bool = false
+    after: u64
+    attributes: u64 = 0
+}
+
+priv fn retrieval_void_tag(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" |
+        "param" | "source" | "track" | "wbr" | "command" | "keygen" => true,
+        _ => false,
+    }
+}
+
+// Tags carry byte offsets into the original document. No DOM or recursive descent.
+priv fn retrieval_html_tag(source: str, start: u64) -> RetrievalTag {
+    if source.matches_at(start, "<!--") {
+        let end = source.find_from("-->", start + 4) ?? return RetrievalTag { after: source.len }
+        return RetrievalTag { after: end + 3 }
+    }
+    let i = start + 1
+    let closing = source.matches_at(i, "/")
+    if closing { i += 1 }
+    if i >= source.len { return RetrievalTag { name: "<", after: start + 1 } }
+    if source.byte(i) == '!' || source.byte(i) == '?' {
+        let end = source.find_byte_in(i, source.len, '>')
+        return RetrievalTag { after: std.num.min(source.len, end + 1) }
+    }
+    if !std.text.is_ascii_alpha(source.byte(i)) { return RetrievalTag { name: "<", after: start + 1 } }
+    let first = i
+    while i < source.len {
+        let c = source.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != ':' && c != '_' { break }
+        i += 1
+    }
+    let name = source[first..i].clone().ascii_lower_str()
+    let attributes = i
+    let quote = 0u8
+    while i < source.len {
+        let c = source.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            let single = source.byte(i - 1) == '/' || retrieval_void_tag(name)
+            return RetrievalTag { name, closing, single, after: i + 1, attributes }
+        } else if c == '<' {
+            let single = retrieval_void_tag(name)
+            return RetrievalTag { name, closing, single, after: i, attributes: i }
+        }
+        i += 1
+    }
+    RetrievalTag { after: source.len }
+}
+
+priv struct RetrievalAttributes {
+    marker: str = ""
+    role: str = ""
+    url: str = ""
+    src: str = ""
+    alt: str = ""
+    hidden: bool = false
+}
+
+priv fn retrieval_html_attrs(source: str, tag: RetrievalTag) -> RetrievalAttributes {
+    let attrs = RetrievalAttributes {}
+    let i = tag.attributes
+    let end = tag.after - 1
+    while i < end {
+        let c = source.byte(i)
+        if std.text.is_ascii_space(c) || c == '/' || c == '=' {
+            i += 1
+            continue
+        }
+        let first = i
+        while i < end && !std.text.is_ascii_space(source.byte(i)) && source.byte(i) != '=' && source.byte(i) != '/' {
+            i += 1
+        }
+        let key = source[first..i].clone().ascii_lower_str()
+        while i < end && std.text.is_ascii_space(source.byte(i)) { i += 1 }
+        if key == "hidden" { attrs.hidden = true }
+        if i >= end || source.byte(i) != '=' { continue }
+        i += 1
+        while i < end && std.text.is_ascii_space(source.byte(i)) { i += 1 }
+        if i >= end { break }
+        let quote = source.byte(i)
+        let quoted = quote == '"' || quote == '\''
+        if quoted { i += 1 }
+        let start = i
+        if quoted {
+            i = source.find_byte_in(i, end, quote)
+        } else {
+            while i < end && !std.text.is_ascii_space(source.byte(i)) { i += 1 }
+        }
+        let value = source[start..i].clone()
+        match key {
+            "id" | "class" | "itemprop" => {
+                attrs.marker.push(" ")
+                attrs.marker.push(value.ascii_lower_str())
+            }
+            "role" => { attrs.role = value.ascii_lower_str() }
+            "href" => { attrs.url = html.decode_entities(value) }
+            "src" => if attrs.src == "" { attrs.src = html.decode_entities(value) },
+            "data-src" | "data-original" => { attrs.src = html.decode_entities(value) }
+            "alt" => { attrs.alt = html.decode_entities(value) }
+            "aria-hidden" => if value.eq_ignore_ascii_case("true") { attrs.hidden = true },
+            "style" => {
+                let css = value.ascii_lower_str().replace(" ", "")
+                if css.contains("display:none") || css.contains("visibility:hidden") { attrs.hidden = true }
+            }
+            _ => (),
+        }
+        if quoted && i < end { i += 1 }
+    }
+    attrs
+}

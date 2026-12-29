@@ -1,0 +1,99 @@
+namespace klaude
+
+priv fn can_switch(c: runtime.Chat) -> bool {
+    let work = c.work()
+    !c.busy() && !work.queued && !work.has_report && work.shells == 0 && work.agents == 0
+}
+
+/// Open and lock the destination before releasing anything from the source session.
+priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, target: std.json.Value) needs { App } {
+    if json.has(target, "error") { live.chats[i].notify(json.str(target, "error"), true); return }
+    let id = json.str(target, "id")
+    let old = live.chats[i].session.id.clone()
+    if id == old { return }
+    if !can_switch(live.chats[i]) {
+        live.chats[i].notify("Finish or stop active tasks before switching. Resume $id with klaude -r $id.", true)
+        return
+    }
+    let failure = live.open(mut locks, target, .Terminal)
+    if failure != "" { live.chats[i].notify(failure, true); return }
+    live.close_branch(mut locks, i)
+    live.active = id.clone()
+    let .Some(index) = live.index(id) else { return }
+    load_ui(live, mut ui, index)
+    live.chats[index].notify("Session $id\nReturn to the previous session with klaude -r $old")
+}
+
+priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64) needs { App } {
+    let model = c.prepared(config) catch { err => { c.notify(err.message, true); return } }
+    let pending: Vec<std.json.Value> = []
+    if !c.session.vanilla {
+        let meta = c.session.meta.clone()
+        pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [])
+    }
+    let usage = ctx.analyze(c.session.history, model, c.run.prompt, pending)
+    c.notify(tui.context_usage(usage, width))
+}
+
+priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, command: tui.Command)
+    needs { App } {
+    if command is .New | .Resume(_) | .Fork { .. } | .Rewind { .. } {
+        if !can_switch(live.chats[i]) { live.chats[i].notify("Stop active tasks before switching sessions.", true); return }
+    }
+    match command {
+        .New => {
+            let target = sessions.new(kc.id(), live.chats[i].session.cwd, kc.now())
+            switch_session(mut live, mut locks, i, mut ui, target)
+            if live.active == json.str(target, "id") { live.created_sessions.push(move target) }
+        }
+        .Resume(query) => {
+            let target = sessions.resolve(sessions.list(live.home), query)
+            switch_session(mut live, mut locks, i, mut ui, target)
+        }
+        .Fork { index, .. } => {
+            let target = live.chats[i].branch(index) catch { err => { live.chats[i].notify(err.message, true); return } }
+            switch_session(mut live, mut locks, i, mut ui, target)
+        }
+        .Rewind { index, pivot_text } => live.chats[i].summarize(live.settings.config, .Rewind(index), pivot_text)
+        .Status => {
+            let stats = ctx.session_stats(live.chats[i].session.history, live.chats[i].session.meta, live.home)
+            stats.warming = .Some(live.chats[i].aux.warmer.status(live.settings.config))
+            live.chats[i].notify(tui.session_stats(stats, terminal_width()))
+        }
+        .Context => inspect_context(mut live.chats[i], live.settings.config, terminal_width())
+        .Btw(text) => live.chats[i].ask_side(live.settings.config, text)
+        .Recap => live.chats[i].recap_start(live.settings.config, true)
+        .Tasks(action) => {
+            if action is .Line(line) && line.trim() == "" { tui.open_tasks(mut ui) }
+            else { queue_task_command(mut live.chats[i], action) }
+        }
+        .Compact(args) => live.chats[i].summarize(live.settings.config, .Manual, args)
+        .Grill { text, images } => {
+            let input = runtime.chat_text(prompts.grill(text))
+            input.images = images.map { path => json.s(path) }
+            let error = live.chats[i].offer(move input, false, kc.id())
+            if error != "" { live.chats[i].notify(error, true) }
+        }
+        .Continue => {
+            if live.chats[i].busy() { live.chats[i].notify("A turn is already running.", true); return }
+            if sessions.messages(live.chats[i].session.history).is_empty() {
+                live.chats[i].notify("Cannot continue: no conversation history. Start a conversation first.", true)
+                return
+            }
+            if live.chats[i].turn.schedule(kc.id(), .Operator) { live.chats[i].session.dirty = true }
+        }
+        .Stop => {
+            let error = live.stop_session(mut locks, i, true)
+            if error != "" { live.chats[i].notify(error, true) }
+            else { live.chats[i].notify("Stopped session tasks and cleared queued messages.") }
+        }
+        .Model(model) => ui_switch_model(mut live, i, mut ui, model)
+        .Providers(settings) => ui_manage_providers(mut live, i, settings)
+        .Subagent { target, selector } => ui_subagent(mut live, i, target, selector)
+        .Foreground(program) => ui_run_program(mut live, i, mut ui, mut editor, program)
+    }
+}
+
+priv fn terminal_width() -> u64 needs { tui.KcTui } {
+    std.num.max(20u64, (tui.KcTui.size() >> 16).saturating_sub(4))
+}

@@ -1,0 +1,204 @@
+namespace files
+
+priv const FILE_UNCHANGED: str = "File unchanged since last read. The content from the earlier Read tool_result in this conversation is still current -- refer to that instead of re-reading."
+priv const FILE_BINARY: str = "This appears to be a binary file and cannot be read as text. Use appropriate tools or libraries to handle binary files."
+
+priv struct FileReply {
+    output: str
+    extra: std.json.Value = .Null
+    parts: Vec<std.json.Value> = []
+    failed: bool = false
+}
+
+priv struct FilePage {
+    offset: u64 = 1
+    limit: Option<u64> = .None
+    cap: u64 = 2000
+    budget: u64 = 50000
+    total: u64 = 0
+    lines: Vec<str> = []
+    chars: u64 = 0
+    char_stop: bool = false
+    truncated: bool = false
+    open_line: bool = false
+    prefix: str = ""
+    line_chars: u64 = 0
+}
+
+priv struct FileStamp { digest: str, stat: std.sys.Stat }
+
+priv fn file_numbered(n: u64, line: str) -> str {
+    let out = ""
+    out.push_u64_pad_start(n, 6, std.text.Char(32u32))
+    out.push("→")
+    out.push(line)
+    out
+}
+
+priv fn file_line_limit(page: FilePage) -> u64 {
+    if page.lines.is_empty() { std.num.min(2000u64, std.num.max(page.budget, 1u64) - 1) } else { 2000 }
+}
+
+priv fn file_full(page: FilePage) -> bool {
+    page.char_stop || page.lines.len() >= page.cap || page.lines.len() >= (page.limit ?? page.cap)
+}
+
+priv fn file_finish_line(mut page: FilePage) {
+    page.total += 1
+    page.open_line = false
+    if page.total < page.offset || file_full(page) { return }
+    let bound = file_line_limit(page)
+    if page.line_chars > bound {
+        let hidden = page.line_chars - bound
+        page.prefix.push(" … (more $hidden characters in this line are truncated)")
+        page.truncated = true
+    }
+    let size = page.prefix.char_count() + 1
+    if !page.lines.is_empty() && page.chars + size > page.budget {
+        page.char_stop = true
+        return
+    }
+    page.chars += size
+    let line = std.mem.take(mut page.prefix)
+    page.lines.push(line)
+    page.line_chars = 0
+}
+
+// Keep only the visible prefix of a line, even when it spans many chunks.
+priv fn file_feed(mut page: FilePage, text: str) {
+    let i: u64 = 0
+    while i < text.len {
+        if file_full(page) {
+            let bytes: [u8] = text
+            page.total += std.bytes.count_byte(bytes[i..text.len], 10)
+            page.open_line = !text.ends_with("\n")
+            return
+        }
+        let end = text.find_byte_in(i, text.len, 10)
+        if page.total + 1 >= page.offset {
+            let start = if !page.open_line && page.total == 0 && text.matches_at(i, FILE_BOM) {
+                i + FILE_BOM.len
+            } else { i }
+            let part: view str = text[start..end]
+            let bound = file_line_limit(page)
+            if page.line_chars < bound {
+                let bytes = strings.offset(part, bound - page.line_chars)
+                page.prefix.push(part[0..bytes])
+            }
+            page.line_chars += part.char_count()
+        }
+        if end == text.len {
+            page.open_line = true
+            return
+        }
+        file_finish_line(mut page)
+        i = end + 1
+    }
+}
+
+priv fn file_safe_len(bytes: [u8], utf16: bool) -> u64 {
+    if !utf16 { return std.bytes.utf8_safe_prefix_len(bytes, bytes.len) }
+    let size = bytes.len - bytes.len % 2
+    if size >= 2 && std.utf16.is_high_surrogate(std.bytes.load_u16_le(bytes, size - 2)) {
+        return size - 2
+    }
+    size
+}
+
+// One pass computes the full normalized SHA, page, and exact line count.
+priv fn file_scan(path: str, mut page: FilePage) -> FileStamp
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    file_check_device(path, st.kind == .File)?
+    let sha = std.crypto.Sha256.new()
+    let buf_bytes = std.bytes.Bytes.with_capacity(65540)
+    let first = true
+    let utf16 = false
+    let last_cr = false
+    while true {
+        let n = std.sys.Fs.read_some_max(fd, mut buf_bytes, 65536)?
+        let eof = n == 0
+        let bs = buf_bytes.view_of()
+        if first {
+            if !eof && bs.len < 8192 { continue }
+            utf16 = bs.len >= 2 && bs[0] == 255 && bs[1] == 254
+            let probe = std.num.min(8192u64, bs.len)
+            if !utf16 && std.bytes.find_byte(bs, 0, probe, 0) < probe {
+                fail file_problem(FILE_BINARY)
+            }
+            first = false
+        }
+        let take = if eof { bs.len } else { file_safe_len(bs, utf16) }
+        if take > 0 {
+            let decoded = if utf16 {
+                file_decode_utf16(bs[0..take], false) ?? ""
+            } else { std.text.from_utf8_lossy(bs[0..take]) }
+            let skip: u64 = if last_cr && decoded.starts_with("\n") { 1 } else { 0 }
+            last_cr = decoded.ends_with("\r")
+            if skip == 0 && !decoded.contains("\r") {
+                sha.update(decoded)
+                file_feed(mut page, decoded)
+            } else {
+                let text = file_lf(decoded[skip..decoded.len].clone())
+                sha.update(text)
+                file_feed(mut page, text)
+            }
+        }
+        if eof { break }
+        buf_bytes.consume(take)
+    }
+    if page.open_line { file_finish_line(mut page) }
+    FileStamp { digest: std.enc.hex_32(sha.finish()), stat: st }
+}
+
+priv fn file_render_page(page: FilePage) -> FileReply {
+    let offset = page.offset
+    let total = page.total
+    if offset > total {
+        return FileReply { output: "<system-reminder>Warning: the file exists but is shorter than the provided offset ($offset). The file has $total lines.</system-reminder>" }
+    }
+    let lines: Vec<str> = []
+    let preview: Vec<std.json.Value> = []
+    for i in 0..page.lines.len() {
+        let n = offset + i
+        lines.push(file_numbered(n, page.lines[i]))
+        if offset > 1 && i < 3 {
+            preview.push(json.obj([("line_no", json.u(n)), ("content", json.s(page.lines[i]))]))
+        }
+    }
+    let next = offset + page.lines.len()
+    if next <= total {
+        let more = total - next + 1
+        let hidden = if page.limit is .Some(limit) { std.num.min(more, limit - page.lines.len()) } else { more }
+        if hidden > 0 {
+            let reason = if page.char_stop { "${page.budget} char" } else { "${page.cap} line" }
+            lines.push("… ($hidden more lines truncated due to $reason limit, file has $total lines total, use offset/limit to read other parts, next_offset=$next)")
+        } else {
+            lines.push("… (file has $total lines total, next_offset=$next)")
+        }
+    }
+    let extra: std.json.Value = if offset > 1 {
+        json.obj([("type", json.s("read_preview")), ("lines", json.arr(preview)),
+            ("remaining_lines", json.u(page.lines.len() - preview.len()))])
+    } else { .Null }
+    FileReply { output: std.text.join(lines, "\n"), extra }
+}
+
+priv fn file_read_text(path: str, st: std.sys.Stat, offset: u64, limit: Option<u64>, budget: u64,
+                       mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    let whole = offset == 1 && limit is .None
+    if whole {
+        let prev = json.get(tracker, path)
+        if json.bool(prev, "read_complete") && !json.get(prev, "content_sha256").is_null() && file_status_matches(prev, st) {
+            return FileReply { output: FILE_UNCHANGED }
+        }
+    }
+    let page = FilePage { offset, limit, budget, cap: file_env_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000) }
+    let stamp = file_scan(path, mut page)?
+    let complete = whole && !page.truncated && page.total == page.lines.len()
+    file_record(mut tracker, path, stamp.stat, stamp.digest, complete)
+    file_render_page(page)
+}

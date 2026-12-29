@@ -1,0 +1,105 @@
+namespace headless
+
+// The original root parser rewrites a missing model value before dispatch.
+priv fn head_run_options(mut argv: Vec<str>) {
+    for i in 1..argv.len() {
+        if argv[i] == "--" { break }
+        if argv[i] == "--model=" { argv[i] = "--model-select" }
+        if argv[i] != "-m" && argv[i] != "--model" { continue }
+        let next = argv.get(i + 1) ?? "--"
+        if next.starts_with("-") && next != "-" { argv[i] = "--model-select" }
+    }
+}
+
+priv fn head_pipe_ready() -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    std.sys.Poll.register(mut poll, 0, .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))? > 0
+}
+
+priv fn head_stdin(has_prompt: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    if std.sys.Stdio.is_tty(0) { return "" }
+    let .Some(stat) = std.sys.Stdio.stdin_stat() else { return "" }
+    // FileKind.Other includes devices and sockets. Only S_IFIFO is a pipe.
+    if (stat.mode & 0xf000u16) == 0x1000u16 {
+        if has_prompt && !(head_pipe_ready() ?? false) { return "" }
+    } else if !(stat.kind is .File) { return "" }
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return "" }
+    bytes.into_str_lossy().trim()
+}
+
+priv fn head_run(home: str, work_dir: str, args: HeadRun) -> u8 needs { HeadCli } fails { HeadFailure } {
+    let prompt = (args.prompt ?? "").trim()
+    let input = head_stdin(prompt != "")
+    if input != "" {
+        if prompt != "" { prompt.push("\n\n") }
+        prompt.push(input)
+    }
+    if prompt == "" { fail HeadFailure { message: "no prompt given (pass PROMPT or pipe stdin)" } }
+    if args.session is .Some(target) {
+        return head_send(home, .{
+            session: .{ target: target.clone(), json: args.json }, text: [move prompt],
+            wait: args.wait, timeout: args.timeout, steer: false, sender: .None, message_id: .None, reply_to: .None,
+        })?
+    }
+    let dir = args.dir ?? ""
+    let path = if dir == "" { work_dir.clone() } else { head_directory(dir, home, work_dir) }
+    let payload = json.obj([
+        ("prompt", json.s(prompt)), ("work_dir", json.s(path)), ("model", head_str(args.model)),
+        ("agent", json.s(args.agent)), ("name", head_str(args.name)), ("group", head_str(args.group)),
+    ])
+    let body = head_checked(worker.spawn(home, payload))?
+    let id = json.str(body, "session_id")
+    if args.wait {
+        let receipt = json.obj([("session_id", json.s(id)), ("name", json.get(body, "name"))])
+        return head_wait_one(home, id, args.timeout, args.json, receipt)?
+    }
+    if args.json { head_json(body) } else {
+        kc.out("$id\n")
+        if json.str(json.get(body, "status"), "execution") == "queued" {
+            kc.err("queued: waiting for a free slot (see `klaude ps`)\n")
+        }
+    }
+    0
+}
+
+priv fn head_run_help() -> str {
+    """
+    Usage: klaude run [OPTIONS] [PROMPT]
+
+      Start an independent background process and print its session id.
+
+      The agent keeps running after this command exits. PROMPT is read from the
+      argument, or from stdin when piped. When both are given, stdin is appended to
+      PROMPT — but only if pipe data arrives within 1s, so an inherited pipe that
+      never closes cannot hang the command.
+
+      Examples:
+        klaude run "fix the failing tests under tests/server/"
+        klaude run -C ~/code/proj -m sonnet --name fix-tests "..."
+        git diff | klaude run --agent code-reviewer "review this diff"
+        klaude run --wait "one-shot question, print answer when done"
+
+    Arguments:
+      [PROMPT]
+
+    Options:
+      -C, --dir TEXT    Working directory (default: cwd)
+      -m, --model TEXT  Model alias (see `klaude models`); defaults to the agent
+                        type's bound model
+      --agent TEXT      Agent type (see `klaude --skill`). Default: main — the full
+                        agent with all tools. Other types (finder, code-reviewer,
+                        ...) run with their own prompt, tool set, and bound model
+      --name TEXT       Addressable name for ps/brief/wait/send
+      --group TEXT      Tag this session for `ps --group NAME`. Lets a calling agent
+                        find everything it spawned even after it lost the ids
+      --session TEXT    Send into an existing session instead of creating a new one
+                        (same as `klaude send`)
+      --wait            Block until finished, print final output
+      --timeout SECS    With --wait: exit 124 on timeout
+      --json            Print {"session_id": ..., "name": ...}
+      -h, --help        Show this message and exit.
+    """
+}

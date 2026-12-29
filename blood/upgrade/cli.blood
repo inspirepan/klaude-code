@@ -1,0 +1,72 @@
+namespace upgrade
+
+priv const UPGRADE_HELP: str = r#"Usage: klaude upgrade [OPTIONS]
+
+Check for a newer version and upgrade a native Klaude installation.
+Development checkouts must be updated and rebuilt manually.
+
+Options:
+  --check      Check only, don't upgrade
+  -h, --help   Show this message and exit
+"#
+
+priv fn upgrade_layout(root: str) -> bool needs { std.sys.Fs } {
+    for name in ["bin", "share", "share/klaude-code"] {
+        let st = std.sys.Fs.lstat("$root/$name") ?? return false
+        if !(st.kind is .Dir) { return false }
+    }
+    for name in ["bin/klaude", "share/klaude-code/config/assets/builtin_config.yaml"] {
+        let st = std.sys.Fs.lstat("$root/$name") ?? return false
+        if !(st.kind is .File) || st.len == 0 { return false }
+    }
+    true
+}
+
+priv fn upgrade_execute(check: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { UpgradeError, std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let dir = std.path.parent(exe) ?? fail upgrade_error("Cannot resolve the executable directory.")
+    let root = std.path.parent(dir) ?? fail upgrade_error("Cannot resolve the installation prefix.")
+    let git = std.sys.Fs.exists("$root/.git")?
+    let native = exe == "$root/bin/klaude" && !git && !std.sys.Fs.exists("$root/.jj")? && upgrade_layout(root)
+    if !native {
+        if !check {
+            fail upgrade_error("Local development or unmanaged install. Update the source manually and rebuild with `scripts/blood-build`.")
+        }
+        if git { return upgrade_git_check(root)? }
+    }
+    let arch = std.os.host_arch() ?? fail upgrade_error("Unknown architecture. Cannot select a native release.")
+    let platform = upgrade_platform(std.os.target(), arch)?
+    let data = upgrade_get("$UPGRADE_API/$UPGRADE_REPO/releases/latest", "Checking GitHub for a native release of $UPGRADE_REPO", 4_194_304)?
+    let response = std.json.Value.parse(data) ?? fail upgrade_error("Invalid GitHub release response. Update status is unknown.")
+    let release = upgrade_release(response, platform, kc.version())?
+    kc.out("klaude-code installed: ${kc.version()}\nklaude-code latest:    ${release.version}\n")
+    kc.out(if release.newer { "Status: update available\n" } else { "Status: up to date\n" })
+    kc.out(if native { "Install mode: native release ($platform)\n" } else { "Install mode: local development build\n" })
+    if !release.newer { return }
+    if check {
+        kc.out(if native { "Run `klaude upgrade` to upgrade.\n" } else { "Update the source manually and rebuild with `scripts/blood-build`.\n" })
+        return
+    }
+    upgrade_install(root, release)?
+    kc.out("Update complete. Please re-run `klaude` to use the new version.\n")
+}
+
+@derive(cli.Command)
+priv struct UpgradeArgs {
+    opts: kc.Options,
+    check: bool,
+}
+
+pub fn cli(args: Vec<str>, command: str = "upgrade") -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let parsed = cli.parse<UpgradeArgs>(args) catch { usage => return kc.cli_error(command, move usage) }
+    let page = UPGRADE_HELP.replace("klaude upgrade", "klaude $command")
+    if kc.cli_info(command, parsed.opts, page) is .Some(code) { return code }
+    upgrade_execute(parsed.check) catch {
+        UpgradeError { message } => { kc.err("Error: $message\n"); return 1 },
+        e => { kc.err("Error: upgrade failed at ${e.path} (${e.kind.message()}).\n"); return 1 },
+    }
+    0
+}

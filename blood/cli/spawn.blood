@@ -1,0 +1,75 @@
+namespace klaude
+
+priv fn worker_ready(path: str, result: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    std.sys.AtomicFile.write_all(file, result.encode()) catch {
+        err => {
+            std.sys.AtomicFile.abort(move file)
+            fail err
+        }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn worker_start(mut live: runtime.Live, mut locks: sessions.Locks, job: std.json.Value) -> std.json.Value needs { App } {
+    if live.peer.error != "" { return rpc.failure(live.peer.error) }
+    if json.has(live.settings.config, "error") { return live.settings.config.clone() }
+    let cwd = json.str(job, "work_dir")
+    let id = json.str(job, "session_id")
+    if !std.path.is_abs(cwd) || !kc.directory(cwd) || json.str(job, "prompt") == "" { return rpc.failure("Invalid worker payload") }
+    if !sessions.read_meta(sessions.dir(live.home, cwd, id)).is_null() { return rpc.failure("Session already exists") }
+    let meta = sessions.new(id, cwd, kc.now())
+    let agent = json.get(job, "agent").as_str() ?? "main"
+    let model = json.str(job, "model")
+    if model == "" && agent != "main" {
+        model = runtime.child_role_model(live.settings.config, agent)
+        if model != "" { json.set(mut meta, "model_from_role", json.b(true)) }
+    }
+    if model != "" { json.set(mut meta, "model_config_name", json.s(model)) }
+    for key in ["name", "group"] { if json.str(job, key) != "" { json.set(mut meta, key, json.get(job, key)) } }
+    json.set(mut meta, "agent_type", json.s(agent))
+    json.set(mut meta, "spawn_kind", json.s("headless"))
+    json.set(mut meta, "unattended", json.b(true))
+    let error = live.open(mut locks, meta, .Headless)
+    if error != "" { return rpc.failure(error) }
+    let input = runtime.chat_text(json.str(job, "prompt"))
+    let turn = kc.id()
+    let row = flow.QueuedInput { id: turn.clone(), input: move input, receipt: .Issued(kc.now()) }
+    json.set(mut live.chats[0].session.meta, "headless_queued_turn", sessions.input_wire(row))
+    let failure = live.chats[0].commit_input(.Submit(move row, false))
+    if failure != "" { return rpc.failure(failure) }
+    live.publish()
+    if live.peer.error != "" { return rpc.failure(live.peer.error) }
+    json.obj([("session_id", json.s(id)), ("name", json.get(job, "name"))])
+}
+
+priv fn run_worker(mut live: runtime.Live, mut locks: sessions.Locks, path: str) -> u8 needs { App } {
+    let job = json.parse(std.sys.Fs.read_text(path) ?? "")
+    let id = json.str(job, "session_id")
+    if id.len() != 32 || id.contains("/") || path != "${live.home}/.klaude/run/spawn/$id.json" { return 2 }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
+    defer signals.close() ?? ()
+    let ready = "${live.home}/.klaude/run/spawn/$id.ready"
+    let result = worker_start(mut live, mut locks, job)
+    worker_ready(ready, result) catch {
+        std.sys.IoError { kind, .. } => { kc.err("Cannot signal worker readiness: ${kind.message()}\n"); return 1 }
+    }
+    if json.has(result, "error") { return 1 }
+    let check = std.sys.Clock.now().saturating_add(50_000_000)
+    while !live.stopping {
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
+        live.tick(mut locks)
+        let now = std.sys.Clock.now()
+        if now >= check {
+            if live.settled() {
+                live.peer.accepting_input = false
+                live.inbox(mut locks)
+                if live.settled() { break }
+                live.peer.accepting_input = true
+            }
+            check = now.saturating_add(50_000_000)
+        }
+        peer.wait(live.peer, 5)
+    }
+    0
+}

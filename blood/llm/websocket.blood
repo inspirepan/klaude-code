@@ -1,0 +1,263 @@
+namespace llm
+
+/// One exclusive lease per turn. Only a terminal API event commits the baseline.
+pub struct Ws {
+    pub active: bool = false
+    pub done: bool = false
+    pub fallback: bool = false
+    pub error: str = ""
+    pub disabled: bool = false
+    priv phase: LlmWsPhase = .Idle
+    priv failures: u64 = 0
+    priv id: u64 = 0
+    priv key: str = ""
+    priv client: http.WsClient = http.WsClient.closed()
+    priv history: LlmWsHistory = LlmWsHistory {}
+    priv turn: LlmWsTurn = LlmWsTurn {}
+    priv buffer: Vec<u8> = []
+}
+
+pub fn Ws.new() -> Ws { Ws {} }
+
+priv fn Ws.disconnect(mut ws: Ws) needs { KcWs } {
+    if ws.id != 0 { KcWs.close(ws.id) }
+    ws.id = 0
+    ws.client = http.WsClient.closed()
+    ws.history = LlmWsHistory {}
+}
+
+pub fn Ws.close(mut ws: Ws) needs { KcWs } {
+    ws.disconnect()
+    ws = Ws {}
+}
+
+pub fn Ws.release(mut ws: Ws) {
+    if !ws.done { return }
+    ws.active = false
+    ws.done = false
+    ws.error = ""
+    ws.fallback = false
+    ws.phase = .Idle
+    ws.turn = LlmWsTurn {}
+}
+
+pub fn Ws.take_request(mut ws: Ws) -> std.json.Value {
+    if !ws.fallback { return .Null }
+    let req = std.mem.replace(mut ws.turn.request, .Null)
+    ws.release()
+    req
+}
+
+priv fn Ws.upgrade(mut ws: Ws) -> bool needs { KcWs, std.sys.Random, std.sys.Clock } {
+    let url = json.str(ws.turn.request, "url")
+    let parsed = try std.url.parse(url)
+    if move parsed is .Ok(u) {
+        if u.host == "" || u.userinfo != "" || (u.scheme != "https" && u.scheme != "http") { return false }
+        let host = u.host.clone()
+        if u.port is .Some(port) { host.push(":$port") }
+        let target = strings.or_else(u.path, "/")
+        if u.query is .Some(query) { target.push("?$query") }
+        let headers = json.get(ws.turn.request, "headers")
+        let extra: Vec<(str, str)> = [("OpenAI-Beta", "responses_websockets=2026-02-06")]
+        for key in json.keys(headers) {
+            if !strings.one_of(std.text.ascii_lower_str(key), ["content-type", "accept", "openai-beta"]) {
+                extra.push((key.clone(), json.str(headers, key)))
+            }
+        }
+        let random = std.sys.Random.bytes(16) ?? []
+        if random.len() != 16 { return false }
+        let nonce = [0u8; 16]
+        for i in 0..16 { nonce[i] = random[i] }
+        let config = http.WsClientConfig { max_frame_bytes: 67_108_864, max_message_bytes: 67_108_864 }
+        let opened = try http.WsClient.connect(host, target, nonce, extra.view_of(), .None, config)
+        if move opened is .Ok(client) {
+            ws.client = move client
+            ws.phase = .Connecting
+            ws.turn.since = std.sys.Clock.now()
+            ws.id = KcWs.open(url)
+            return ws.id != 0
+        }
+    }
+    false
+}
+
+priv fn llm_ws_mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? []
+    if bytes.len() != 4 { return .None }
+    .Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+priv fn Ws.enqueue(mut ws: Ws, text: str) -> bool needs { std.sys.Random } {
+    if llm_ws_mask() is .Some(mask) { return (try ws.client.send_text(text, mask)) is .Ok(_) }
+    false
+}
+
+priv fn Ws.create(mut ws: Ws) -> bool needs { std.sys.Random, std.sys.Clock } {
+    let body = json.get(ws.turn.request, "body")
+    let text = llm_ws_frame(body, ws.history.id, ws.turn.offset, ws.turn.prewarm)
+    ws.phase = .First
+    ws.turn.since = std.sys.Clock.now()
+    ws.enqueue(text)
+}
+
+pub fn Ws.start(mut ws: Ws, req: std.json.Value, prewarm: bool) -> bool
+    needs { KcWs, std.sys.Clock, std.sys.Random } {
+    if ws.active || !json.bool(req, "ws") || !json.get(req, "body").is_object() { return false }
+    let key = llm_ws_fingerprint(json.obj([("url", json.get(req, "url")), ("headers", json.get(req, "headers"))]))
+    if key != ws.key {
+        ws.close()
+        ws.key = move key
+    }
+    if ws.disabled { return false }
+    ws.active = true
+    ws.turn = LlmWsTurn { request: req.clone(), history: llm_ws_history(json.get(req, "body")), prewarm }
+    if ws.id != 0 {
+        if !prewarm { ws.turn.offset = llm_ws_prefix(ws.history, ws.turn.history) }
+        if ws.create() { return true }
+        ws.disconnect()
+        ws.turn.offset = 0
+    }
+    if ws.upgrade() { return true }
+    ws.close()
+    false
+}
+
+priv fn Ws.flush(mut ws: Ws) -> bool needs { KcWs, std.sys.Random } {
+    while ws.client.has_pending_reply() {
+        if llm_ws_mask() is .Some(mask) {
+            if !ws.client.encode_next_reply(mask) { return false }
+        } else { return false }
+    }
+    if ws.client.has_tx() {
+        let n = KcWs.send(ws.id, ws.client.tx_view())
+        if n < 0 { return false }
+        ws.client.consume_tx(n.to_u64())
+    }
+    true
+}
+
+pub fn Ws.interrupt(mut ws: Ws) -> bool needs { KcWs, std.sys.Random } {
+    if ws.phase != .Receiving || ws.turn.interrupted || ws.turn.history.id == "" { return false }
+    let body = json.obj([("type", json.s("response.interrupt")), ("response_id", json.s(ws.turn.history.id)),
+                   ("mode", json.s("discard_partial_items"))])
+    ws.turn.interrupted = true
+    ws.enqueue(body.encode()) && ws.flush()
+}
+
+// Before the first event, a stale socket may be retried once with full input.
+// Once the caller has seen an event, never replay the request behind its back.
+priv fn Ws.lost(mut ws: Ws, message: str, permanent: bool)
+    needs { KcWs, std.sys.Clock, std.sys.Random } {
+    ws.disconnect()
+    if ws.done { return }
+    if ws.phase == .First && !ws.turn.retried && !ws.turn.prewarm && !permanent {
+        ws.turn.offset = 0
+        ws.turn.retried = true
+        if ws.upgrade() { return }
+        ws.disconnect()
+    }
+    ws.failures += 1
+    ws.disabled = permanent || ws.failures >= 2
+    ws.done = true
+    if ws.phase == .Receiving || ws.turn.prewarm {
+        ws.phase = .Failed
+        ws.error = message.clone()
+    } else {
+        ws.phase = .Fallback
+        ws.fallback = true
+    }
+}
+
+priv fn Ws.message(mut ws: Ws, line: str, mut out: Vec<str>)
+    needs { KcWs, std.sys.Clock, std.sys.Random } {
+    let event = json.parse(line)
+    if !event.is_object() {
+        ws.lost("Invalid WebSocket response.", false)
+        return
+    }
+    let action = llm_ws_event(mut ws.turn, ws.phase == .First, event)
+    if action == .Ignore { return }
+    if action == .Retry {
+        ws.lost("WebSocket continuation rejected.", false)
+        return
+    }
+    if ws.phase == .First {
+        ws.turn.request = .Null
+        ws.phase = .Receiving
+    }
+    if !ws.turn.prewarm { out.push(line.clone()) }
+    if action == .Commit {
+        ws.done = true
+        ws.phase = .Complete
+        ws.failures = 0
+        ws.history = std.mem.replace(mut ws.turn.history, LlmWsHistory {})
+    } else if action == .Reject {
+        ws.disconnect()
+        ws.done = true
+        ws.phase = .Failed
+        if ws.turn.prewarm { ws.error = "WebSocket prewarm rejected." }
+    }
+}
+
+priv fn Ws.read(mut ws: Ws, n: u64, mut out: Vec<str>)
+    needs { KcWs, std.sys.Clock, std.sys.Random } {
+    let events: Vec<http.WsEvent> = []
+    let result = try ws.client.receive(ws.buffer[..n], mut events)
+    for e in events {
+        if ws.done || ws.phase == .Connecting { break }
+        match e {
+            .Opened { .. } => { if !ws.create() { ws.lost("WebSocket send failed.", false) } },
+            .Message(.Text(line)) => ws.message(line, mut out),
+            .Message(.Binary(bytes)) => ws.message(std.text.from_utf8_lossy(bytes), mut out),
+            .Closed(_) => ws.lost("WebSocket closed before terminal event.", false),
+            _ => ()
+        }
+    }
+    if ws.phase == .Connecting || ws.id == 0 { return }
+    if result is .Err(error) {
+        let permanent = false
+        if error is .BadUpgrade { status, .. } {
+            permanent = status == 400 || status == 403 || status == 404 || status == 426
+        }
+        ws.lost("WebSocket protocol error.", permanent)
+    } else if !ws.flush() || ws.client.phase() == .Closed {
+        ws.lost("WebSocket closed.", false)
+    }
+}
+
+/// Pump without blocking the host loop. Bound work per poll on busy connections.
+pub fn Ws.receive(mut ws: Ws) -> Vec<str> needs { KcWs, std.sys.Clock, std.sys.Random } {
+    let lines: Vec<str> = []
+    if !ws.active || ws.done { return lines }
+    let timeout = if ws.phase == .Receiving && !ws.turn.prewarm { 285_000_000_000u64 } else { 15_000_000_000u64 }
+    if std.sys.Clock.now() - ws.turn.since >= timeout {
+        ws.lost("WebSocket response timeout.", false)
+        return lines
+    }
+    if ws.phase == .Connecting {
+        let status = KcWs.poll(ws.id)
+        if status == 0 { return lines }
+        if status < 0 {
+            ws.lost("WebSocket connection failed.", false)
+            return lines
+        }
+        ws.phase = .Handshake
+    }
+    if !ws.flush() {
+        ws.lost("WebSocket send failed.", false)
+        return lines
+    }
+    if ws.buffer.is_empty() { ws.buffer = Vec.filled(65536, 0u8) }
+    for i in 0..8 {
+        let n = KcWs.recv(ws.id, mut ws.buffer)
+        if n == 0 { break }
+        if n < 0 {
+            ws.lost("WebSocket disconnected.", false)
+            break
+        }
+        ws.read(n.to_u64(), mut lines)
+        if ws.done || ws.phase == .Connecting { break }
+        if ws.phase == .Receiving { ws.turn.since = std.sys.Clock.now() }
+    }
+    lines
+}

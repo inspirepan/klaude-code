@@ -1,0 +1,266 @@
+namespace retrieval
+
+@derive(Copy)
+priv enum RetrievalLists { Filter, Dropped, Keep }
+
+priv struct RetrievalFrame {
+    name: str
+    hidden: bool = false
+    suffix: str = ""
+    start: u64 = 0
+    chars: u64 = 0
+    links: u64 = 0
+    anchors: u64 = 0
+    weight: u64 = 0
+}
+
+priv struct RetrievalArticle {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    opening: bool = false
+    anchors: u64 = 0
+    stack: Vec<RetrievalFrame> = []
+    pending: u64 = 0
+    space: bool = false
+    hidden: u64 = 0
+    pre: u64 = 0
+    link: u64 = 0
+    focus: u64 = 0
+    chars: u64 = 0
+    links: u64 = 0
+    best: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    markdown: bool = true
+    gap: u64 = 2
+    lists: RetrievalLists = .Filter
+}
+
+priv fn retrieval_hidden(name: str, attrs: RetrievalAttributes, inside: bool) -> bool {
+    if attrs.hidden { return true }
+    match name {
+        "head" | "title" | "nav" | "aside" | "footer" | "form" | "button" | "select" | "textarea" |
+        "script" | "style" | "noscript" | "template" | "iframe" | "svg" | "canvas" | "dialog" => return true,
+        "header" => if !inside { return true },
+        _ => (),
+    }
+    match attrs.role {
+        "navigation" | "banner" | "complementary" | "contentinfo" | "menu" | "search" => return true,
+        _ => (),
+    }
+    if attrs.marker == "" { return false }
+    for token in ["sidebar", "breadcrumb", "nav-menu", "navigation", "site-nav", "navbar", "pagination", "ad-slot",
+        "advertisement", "newsletter", "cookie-banner", "cookie-consent", "site-footer", "social-share",
+        "share-buttons", "related-post", "related-article", "recommended-post", "comment-list", "comments-area"] {
+        if attrs.marker.contains(token) { return true }
+    }
+    false
+}
+
+priv fn retrieval_article_weight(name: str, attrs: RetrievalAttributes) -> u64 {
+    if name == "article" || attrs.role == "article" { return 6 }
+    if attrs.role == "main" || name == "main" { return 4 }
+    if name != "section" && name != "div" { return 0 }
+    for token in ["articlebody", "article-body", "article-content", "entry-content", "post-content", "main-content",
+        "rich_media_content", "js_content", "markdown-body", "story-body", "post-body", "maincontent"] {
+        if attrs.marker.contains(token) { return 5 }
+    }
+    if attrs.marker.contains("content") || attrs.marker.contains("article") { return 2 }
+    0
+}
+
+priv fn retrieval_gap(mut doc: RetrievalArticle, n: u64) {
+    doc.pending = std.num.max(doc.pending, n)
+    doc.space = false
+}
+
+priv fn retrieval_flush(mut doc: RetrievalArticle) {
+    if doc.out.len() != 0 {
+        if doc.pending != 0 {
+            doc.out.push_str(if doc.pending == 1 { "\n" } else { "\n\n" })
+        } else if doc.space { doc.out.push_str(" ") }
+    }
+    doc.pending = 0
+    doc.space = false
+}
+
+priv fn retrieval_article_text(mut doc: RetrievalArticle, raw: str) {
+    if doc.hidden != 0 || raw == "" { return }
+    let decoded = if raw.contains("&") { html.decode_entities(raw) } else { raw.clone() }
+    if doc.pre != 0 {
+        if doc.pending > 0 { retrieval_flush(mut doc) }
+        doc.out.push_str(decoded)
+        doc.chars += decoded.char_count()
+        return
+    }
+    for c in decoded.chars() {
+        if std.text.is_whitespace(c) {
+            if doc.pending == 0 && !doc.opening { doc.space = true }
+            continue
+        }
+        if doc.pending != 0 || doc.space { retrieval_flush(mut doc) }
+        doc.opening = false
+        let _ = doc.out.push_scalar(c)
+        doc.chars += 1
+        if doc.link != 0 { doc.links += 1 }
+    }
+}
+
+priv fn retrieval_html_block(name: str) -> bool {
+    match name {
+        "p" | "section" | "div" | "article" | "main" | "header" | "figure" | "figcaption" | "blockquote" |
+        "address" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "dl" | "table" | "hr" => true,
+        _ => false,
+    }
+}
+
+priv fn retrieval_finish_frame(mut doc: RetrievalArticle) {
+    let .Some(frame) = doc.stack.try_pop() else { return }
+    if frame.hidden { doc.hidden -= 1; return }
+    // A list consisting entirely of anchors is usually a table of contents.
+    if !(doc.lists is .Keep) && (frame.name == "ul" || frame.name == "ol") && doc.anchors - frame.anchors >= 2
+        && doc.chars - frame.chars == doc.links - frame.links && doc.end <= frame.start {
+        doc.lists = .Dropped
+        doc.out.truncate(frame.start)
+        doc.chars = frame.chars
+        doc.links = frame.links
+        doc.anchors = frame.anchors
+        retrieval_gap(mut doc, doc.gap)
+        return
+    }
+    if frame.weight != 0 {
+        doc.focus -= 1
+        let chars = doc.chars - frame.chars
+        let links = doc.links - frame.links
+        // Score visible prose, discounting menus and link lists.
+        let score = (chars - links) * frame.weight
+        if score > doc.best && chars > 50 && links * 2 < chars {
+            doc.best = score
+            doc.start = frame.start
+            doc.end = doc.out.len()
+        }
+    }
+    if frame.name == "a" { doc.link -= 1 }
+    if frame.name == "pre" { doc.pre -= 1 }
+    if frame.suffix != "" {
+        if frame.name == "pre" && doc.out.len() > 0 && doc.out.byte(doc.out.len() - 1) != '\n' {
+            doc.out.push_str("\n")
+        }
+        doc.out.push_str(frame.suffix)
+    }
+    if retrieval_html_block(frame.name) { retrieval_gap(mut doc, doc.gap) }
+    if frame.name == "li" || frame.name == "dt" || frame.name == "dd" || frame.name == "tr" {
+        retrieval_gap(mut doc, 1)
+    }
+    if frame.name == "td" || frame.name == "th" {
+        doc.out.push_str(" |")
+        doc.space = true
+    }
+}
+
+priv fn retrieval_close_tag(mut doc: RetrievalArticle, name: str, implicit: bool) {
+    let i = doc.stack.len()
+    while i > 0 {
+        i -= 1
+        let current = doc.stack[i].name.clone()
+        if current == name {
+            while doc.stack.len() > i { retrieval_finish_frame(mut doc) }
+            return
+        }
+        if implicit && (current == "ul" || current == "ol" || current == "table" ||
+            current == "div" || current == "section" || current == "article" || current == "body") { return }
+    }
+}
+
+priv fn retrieval_open_tag(mut doc: RetrievalArticle, tag: RetrievalTag, attrs: RetrievalAttributes) {
+    let name = tag.name.clone()
+    if name == "body" { retrieval_close_tag(mut doc, "head", false) }
+    if name == "li" || name == "tr" || name == "p" { retrieval_close_tag(mut doc, name, true) }
+    if doc.hidden != 0 || retrieval_hidden(name, attrs, doc.focus > 0) {
+        if !tag.single {
+            doc.stack.push(RetrievalFrame { name, hidden: true })
+            doc.hidden += 1
+        }
+        return
+    }
+    let parent = if doc.stack.is_empty() { "" } else { doc.stack[doc.stack.len() - 1].name.clone() }
+    let list_start = name == "p" && parent == "li" && doc.opening
+    if retrieval_html_block(name) && !list_start { retrieval_gap(mut doc, doc.gap) }
+    if name == "br" { retrieval_gap(mut doc, 1) }
+    let ornament = parent.len == 2 && parent.starts_with("h") && attrs.alt == ""
+    if name == "img" && !ornament && attrs.src != "" && !attrs.src.starts_with("data:") {
+        if doc.markdown {
+            retrieval_gap(mut doc, doc.gap)
+            retrieval_flush(mut doc)
+            doc.out.push_str("![${attrs.alt}](${attrs.src})")
+            retrieval_gap(mut doc, doc.gap)
+        }
+    }
+    if tag.single { return }
+    let frame = RetrievalFrame {
+        name: name.clone(), start: doc.out.len(), chars: doc.chars, links: doc.links, anchors: doc.anchors,
+        weight: retrieval_article_weight(name, attrs),
+    }
+    if frame.weight > 0 { doc.focus += 1 }
+    if name == "a" { doc.link += 1; if attrs.url != "" { doc.anchors += 1 } }
+    if name == "pre" { doc.pre += 1 }
+    if name == "li" || name == "tr" || name == "dt" || name == "dd" { retrieval_gap(mut doc, 1) }
+    if doc.markdown {
+        let marker = match name {
+            "a" if attrs.url != "" => { frame.suffix = "](${attrs.url})"; "[" }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "${"#".repeat((name.byte(1) - '0').to_u64())} ",
+            "strong" | "b" => { frame.suffix = "**"; "**" }
+            "em" | "i" => { frame.suffix = "*"; "*" }
+            "s" | "del" | "strike" => { frame.suffix = "~~"; "~~" }
+            "code" if doc.pre == 0 => { frame.suffix = "`"; "`" }
+            "pre" => { frame.suffix = "```"; "```\n" }
+            "li" => "- ",
+            "tr" => "| ",
+            _ => "",
+        }
+        if marker != "" {
+            retrieval_flush(mut doc)
+            doc.out.push_str(marker)
+            doc.opening = true
+        }
+    }
+    doc.stack.push(frame)
+}
+
+priv fn retrieval_render_html(source: str, move doc: RetrievalArticle = RetrievalArticle {}) -> RetrievalArticle {
+    let at = 0u64
+    while at < source.len {
+        let start = source.find_byte_in(at, source.len, '<')
+        retrieval_article_text(mut doc, source[at..start])
+        if start == source.len { break }
+        let tag = retrieval_html_tag(source, start)
+        at = tag.after
+        if tag.name == "" { continue }
+        if tag.name == "<" { retrieval_article_text(mut doc, "<"); continue }
+        if tag.closing {
+            retrieval_close_tag(mut doc, tag.name, false)
+        } else {
+            if doc.stack.len() >= 256 { return RetrievalArticle {} }
+            let attrs = if doc.hidden == 0 { retrieval_html_attrs(source, tag) } else { RetrievalAttributes {} }
+            retrieval_open_tag(mut doc, tag, attrs)
+        }
+    }
+    while !doc.stack.is_empty() { retrieval_finish_frame(mut doc) }
+    doc
+}
+
+priv fn retrieval_html(source: str) -> str {
+    let stripped = retrieval_strip_noise(source)
+    if stripped.len > RETRIEVAL_ARTICLE_MAX_CHARS && stripped.char_count() > RETRIEVAL_ARTICLE_MAX_CHARS {
+        return retrieval_fallback_html(stripped)
+    }
+    let doc = retrieval_render_html(stripped)
+    if doc.chars < 100 && (doc.chars > 0 || doc.lists is .Dropped) {
+        // On an index page, the links themselves are the content.
+        let index = doc.lists is .Dropped
+        let gap = if !index && (stripped.find_fold_from("<html", 0) ?? stripped.len) < stripped.len { 1u64 } else { 2u64 }
+        doc = retrieval_render_html(stripped, RetrievalArticle { markdown: index, gap, lists: .Keep })
+    }
+    if doc.best > 0 { return retrieval_trim(doc.out.to_str_range(doc.start, doc.end) ?? "") }
+    if !doc.out.is_empty() { return retrieval_trim(doc.out.into_str_lossy()) }
+    retrieval_fallback_html(stripped)
+}

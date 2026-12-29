@@ -1,0 +1,48 @@
+namespace sessions
+
+// Only this project participates in the resume prefix, even if another project has the same IDs.
+pub fn exit_notice(home: str, work_dir: str, id: str) -> str needs { std.sys.Fs } {
+    let dir = dir(home, work_dir, id)
+    if !exists(dir) || !has_user_messages(dir) { return "" }
+    let root = std.path.parent(dir) ?? return ""
+    let rows: Vec<std.json.Value> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        let meta = read_meta(std.path.join(root, entry.name))
+        if meta.is_null() || !json.get(meta, "sub_agent_state").is_null() || json.str(meta, "parent_session_id") != "" { continue }
+        let other = json.get(meta, "id").as_str() ?? entry.name.clone()
+        rows.push(json.obj([("id", json.s(other)), ("work_dir", json.s(work_dir))]))
+    }
+    let short = short_id(rows, work_dir, id)
+    "Session ID: $id\nResume with: klaude -r $short\n"
+}
+
+// The terminal passes only metadata from session_new after the original lease has closed.
+pub fn trash_unused(home: str, created: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let id = json.str(created, "id")
+    let cwd = json.str(created, "work_dir")
+    if !std.path.is_abs(home) || !std.path.is_abs(cwd) || id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    let .Some(started) = json.get(created, "created_at").as_f64() else { return false }
+    let .Ok(lease) = try acquire(home, id) else { return false }
+    defer std.sys.Fs.close_quiet(move lease)
+    let dir = dir(home, cwd, id)
+    let meta = read_meta(dir)
+    if json.str(meta, "id") != id || json.str(meta, "work_dir") != cwd ||
+        json.get(meta, "created_at").as_f64() != .Some(started) || !unused(dir) { return false }
+    let project = std.path.parent(std.path.parent(dir) ?? return false) ?? return false
+    let draft = "$project/input/drafts/$id.txt"
+    match try std.sys.Fs.stat(draft) {
+        .Ok(stat) => if !(stat.kind is .File) || stat.len != 0 { return false },
+        .Err(err) => if !(err.kind is .NotFound) { return false },
+    }
+    let argv: Vec<str> = if std.sys.which("trash", .AllowScripts) is .Some(exe) { [exe, dir] }
+        else if std.sys.which("gio", .AllowScripts) is .Some(gio) { [gio, "trash", dir] }
+        else { return false }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stderr = .Null
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { return false }
+    result.status is .Code(0)
+}

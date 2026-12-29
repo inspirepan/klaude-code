@@ -1,0 +1,150 @@
+namespace retrieval
+
+// Never pass URLs, cookies, headers, or request bodies as process arguments.
+priv fn retrieval_curl_option(mut config: str, name: str, value: str) -> bool {
+    if value.contains("\r") || value.contains("\n") || value.contains("\0") { return false }
+    config.push(name)
+    config.push(" = \"")
+    config.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+    config.push("\"\n")
+    true
+}
+
+priv fn retrieval_curl_config(req: RetrievalRequest) -> Option<str> {
+    let config = "silent\ngloboff\ninclude\nno-buffer\nsuppress-connect-headers\nhttp1.1\nproto = \"=http,https\"\n"
+    config.push("max-time = \"${req.timeout}\"\n")
+    if req.fetch {
+        // Bind the connection to the exact DNS answers checked for this hop.
+        config.push("noproxy = \"*\"\n")
+        if req.resolve != "" && !retrieval_curl_option(mut config, "resolve", req.resolve) { return .None }
+    }
+    if !retrieval_curl_option(mut config, "url", req.url) { return .None }
+    for line in req.headers {
+        if !retrieval_curl_option(mut config, "header", line) { return .None }
+    }
+    if req.body != "" && !retrieval_curl_option(mut config, "data-binary", req.body) { return .None }
+    .Some(config)
+}
+
+priv fn retrieval_header(headers: Vec<str>, name: str) -> str {
+    for line in headers {
+        let colon = line.find(":") ?? continue
+        if line[0..colon].eq_ignore_ascii_case(name) { return line[colon + 1..line.len].trim() }
+    }
+    ""
+}
+
+priv fn retrieval_http_head(raw: [u8]) -> RetrievalResponse {
+    let lines = std.text.from_utf8_lossy(raw).lines()
+    if lines.is_empty() || !lines[0].starts_with("HTTP/") {
+        return RetrievalResponse { error: "Invalid HTTP response" }
+    }
+    let status = lines[0].trim().splitn(" ", 3)
+    if status.len() < 2 { return RetrievalResponse { error: "Invalid HTTP status" } }
+    let code = status[1].parse_u64() ?? 0
+    if code < 100 || code > 999 { return RetrievalResponse { error: "Invalid HTTP status" } }
+    let response = RetrievalResponse { status: code, reason: status.get(2) ?? "" }
+    for i in 1..lines.len() { response.headers.push(lines[i].trim()) }
+    response
+}
+
+priv fn retrieval_curl_failure(code: u8) -> RetrievalResponse {
+    let reason = match code {
+        3 => "Invalid URL",
+        5 => "Could not resolve proxy",
+        6 => "Could not resolve host",
+        7 => "Failed to connect to server",
+        18 => "Incomplete response",
+        28 => "timed out",
+        35 => "SSL connect error",
+        52 => "Empty reply from server",
+        56 => "Failure receiving data from the peer",
+        60 => "SSL certificate verification failed",
+        _ => "curl exited with code $code",
+    }
+    RetrievalResponse { error: reason, timeout: code == 28 }
+}
+
+priv fn retrieval_read_curl(mut child: std.sys.IoChild, fetch: bool, timeout: u64, mut response: RetrievalResponse)
+    -> bool needs { std.sys.Clock, Cache } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let scan = 0u64
+    let deadline = std.sys.Clock.now() + timeout * 1_000_000_000
+    while !Cache.cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { response.timeout = true; return false }
+        let n = child.read_stdout_within(mut buf, std.num.min(50_000_000u64, deadline - now)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            e => fail e,
+        }
+        if n == 0 {
+            if response.status != 0 { response.body = buf.into_vec() }
+            return true
+        }
+        while response.status == 0 {
+            let end = std.bytes.find(buf, scan, buf.len(), b"\r\n\r\n")
+            if end == buf.len() {
+                if buf.len() > 6_553_600 {
+                    response.error = "HTTP headers too large"
+                    return false
+                }
+                scan = if end > 3 { end - 3 } else { 0 }
+                break
+            }
+            response = retrieval_http_head(buf.view_range(0, end))
+            if response.error != "" { return false }
+            buf.consume(end + 4)
+            scan = 0
+            if response.status >= 100 && response.status < 200 && response.status != 101 {
+                response.status = 0
+                continue
+            }
+            if fetch && (response.status < 200 || response.status >= 300) { return false }
+        }
+        if fetch && response.status != 0 && buf.len() >= RETRIEVAL_FETCH_LIMIT + 1 {
+            buf.truncate(RETRIEVAL_FETCH_LIMIT + 1)
+            response.body = buf.into_vec()
+            return false
+        }
+    }
+    response.cancelled = true
+    false
+}
+
+priv fn retrieval_curl_command(timeout: u64) -> std.sys.Command {
+    let command = std.sys.command(if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" })
+    command.args = ["-q", "--config", "-"]
+    command.timeout_ns = (timeout + 1) * 1_000_000_000
+    command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    command
+}
+
+priv fn retrieval_curl(req: RetrievalRequest) -> RetrievalResponse needs { std.sys.Process, std.sys.Clock, Cache } {
+    let .Some(input) = retrieval_curl_config(req) else {
+        return RetrievalResponse { error: "Invalid HTTP request" }
+    }
+    let command = retrieval_curl_command(req.timeout)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command, options) ?? return RetrievalResponse { error: "Could not start curl" }
+    let response = RetrievalResponse {}
+    let finished = try {
+        child.write_all(input)?
+        child.close_stdin()
+        retrieval_read_curl(mut child, req.fetch, req.timeout + 1, mut response)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { response.timeout = true; false }
+        std.sys.IoError { .. } => { response.error = "Failed to communicate with curl"; false }
+    }
+    if !finished {
+        child.abort()
+        if Cache.cancelled() { response.cancelled = true }
+        return response
+    }
+    let exit = child.close_exit() ?? return RetrievalResponse { error: "Failed to finish curl" }
+    if Cache.cancelled() { return RetrievalResponse { cancelled: true } }
+    let .Code(code) = exit else { return RetrievalResponse { error: "curl interrupted" } }
+    if code != 0 { return retrieval_curl_failure(code) }
+    if response.status == 0 { return RetrievalResponse { error: "Invalid HTTP response" } }
+    response
+}

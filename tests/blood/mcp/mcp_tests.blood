@@ -1,0 +1,350 @@
+namespace mcp
+
+priv const MCP_TEST_TOOL: str = "mcp__t3_code__read_file"
+priv const MCP_TEST_SECRET: str = "fake-credential=测试"
+
+priv fn mcp_test_env(key: str, value: str) -> std.json.Value { json.obj([("name", json.s(key)), ("value", json.s(value))]) }
+
+priv fn mcp_test_config(cwd: str, name: str, mode: str) -> std.json.Value needs { std.sys.Env } {
+    let home = kc.home()
+    json.obj([
+        ("type", json.s("stdio")), ("name", json.s(name)), ("command", json.s("$home/mock node")),
+        ("args", json.arr([json.s("$home/mock.mjs"), json.s(mode), json.s(""), json.s("a b"), json.s(r#"$(touch SHOULD_NOT_EXIST)"#),
+                     json.s("一\n二"), json.s(r#"a='b';$HOME"#)])),
+        ("env", json.arr([mcp_test_env("HOME", cwd), mcp_test_env("MCP_FIXTURE", MCP_TEST_SECRET), mcp_test_env("EMPTY", "")])),
+        ("_meta", json.obj([("headers", json.s(MCP_TEST_SECRET))])),
+    ])
+}
+
+priv fn mcp_test_ready(mut m: Mcp, only: Option<u64> = .None) needs { KcMcp, std.sys.Clock, std.test.Asserts } {
+    let deadline = mcp_now() + 5000
+    while !ready(m) {
+        if only is .Some(i) && m.servers[i].phase is .Ready { return }
+        assert mcp_now() < deadline
+        poll(mut m)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn mcp_test_call(mut m: Mcp, name: str, args: std.json.Value) -> std.json.Value
+    needs { KcMcp, std.sys.Clock, std.test.Asserts } {
+    let deadline = mcp_now() + 5000
+    let reply = call(mut m, name, args)
+    loop {
+        if move reply is .Some(value) {
+            assert !value.encode().contains(MCP_TEST_SECRET)
+            return value
+        }
+        assert mcp_now() < deadline
+        std.sys.Clock.sleep(std.time.millis(2))
+        poll(mut m)
+        reply = take_result(mut m)
+    }
+}
+
+priv fn mcp_test_args(query: str) -> std.json.Value { json.obj([("query", json.s(query))]) }
+
+test "MCP stdio initializes, handles peer requests, pages and uses original names" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        assert ready(m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "t3")], tmp.path())
+        assert !ready(m)
+        mcp_test_ready(mut m)
+        assert errors(m) == []
+        let tools = mcp.tools(m)
+        assert tools.len() == 4
+        assert !json.arr(tools).encode().contains(MCP_TEST_SECRET)
+        assert json.keys(tools[0]).len() == 4
+        assert json.str(tools[0], "name") == MCP_TEST_TOOL
+        assert json.str(tools[0], "type") == "function"
+        assert json.str(tools[0], "description") == "测试 t3"
+        assert json.str(json.get(tools[0], "input_schema"), "type") == "object"
+        assert json.str(tools[1], "name") == "${MCP_TEST_TOOL}_2"
+        assert json.str(tools[2], "name").len == 64 && json.str(tools[3], "name").len == 64
+        assert json.str(tools[2], "name") != json.str(tools[3], "name")
+        let args = json.parse(r#"{"query":"one\ntwo","command":"/not/an/executable","value":{"n":2}}"#)
+        let reply = mcp_test_call(mut m, MCP_TEST_TOOL, args)
+        assert json.str(reply, "role") == "tool"
+        assert json.str(reply, "status") == "success"
+        assert json.str(reply, "tool_name") == MCP_TEST_TOOL
+        let out = json.parse(json.str(reply, "output_text"))
+        assert json.str(out, "name") == "read.file"
+        assert json.get(out, "values") == args
+        assert json.u64(out, "calls") == 1
+        let second = mcp_test_call(mut m, json.str(tools[1], "name"), args)
+        assert json.str(json.parse(json.str(second, "output_text")), "name") == "read-file"
+        assert !std.sys.Fs.exists(tmp.join("SHOULD_NOT_EXIST")?)?
+        close(mut m)
+        assert std.sys.Fs.read_text(tmp.join("t3.closed")?)? == "eof"
+        assert mcp.tools(m).is_empty() && ready(m)
+    }
+}
+
+test "MCP validates the whole ACP list before spawning without command, argument or env disclosure" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let good = mcp_test_config(tmp.path(), "t3-code", "valid")
+        let other = mcp_test_config(tmp.path(), "other", "invalid")
+        assert validate([good.clone()]) == ""
+        assert validate([good.clone(), good.clone()]).contains("Duplicate")
+        let minimal = json.parse(r#"{"type":"stdio","name":"a","command":"/abs","args":null,"env":null}"#)
+        assert validate([minimal.clone()]) == ""
+        for pair in [
+            ("type", json.s("http")), ("type", json.s("sse")), ("type", .Null),
+            ("command", json.s("node")), ("command", json.s("/mock\0x")), ("command", .Null),
+            ("name", json.s(" ")), ("name", json.s("bad\0name")),
+            ("args", json.arr([json.s("x\0y")])), ("args", json.arr([json.u(1)])), ("args", json.s("not an argv")),
+            ("env", json.obj([("SECRET", json.s(MCP_TEST_SECRET))])), ("env", json.arr([mcp_test_env("A=B", MCP_TEST_SECRET)])),
+            ("env", json.arr([mcp_test_env("", "bad")])), ("env", json.arr([mcp_test_env("A", "\0")])),
+            ("env", json.arr([mcp_test_env("A", "1"), mcp_test_env("A", "2")])),
+            ("env", json.arr([json.obj([("name", json.s("A")), ("value", json.b(false))])])),
+        ] {
+            let bad = other.clone()
+            json.set(mut bad, pair.0, pair.1)
+            let error = validate([good.clone(), bad.clone()])
+            assert error.starts_with("mcpServers[1]") && !error.contains(MCP_TEST_SECRET)
+            let m = Mcp {}
+            defer close(mut m)
+            start(mut m, [good.clone(), bad.clone()], tmp.path())
+            assert ready(m) && mcp.tools(m).is_empty() && m.servers.is_empty()
+            assert errors(m) == [error.clone()]
+        }
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [good.clone()], "relative")
+        assert m.servers.is_empty() && !errors(m).is_empty()
+        assert !std.sys.Fs.exists(tmp.join("valid.pid")?)?
+        assert !std.sys.Fs.exists(tmp.join("invalid.pid")?)?
+    }
+}
+
+test "MCP re-polling, cancellation and stale replies preserve one invocation per authorization" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "normal")], tmp.path())
+        mcp_test_ready(mut m)
+        let args = mcp_test_args("wait")
+        assert call(mut m, MCP_TEST_TOOL, args).is_none()
+        for _ in 0..6 {
+            assert take_result(mut m).is_none()
+            poll(mut m)
+        }
+        assert json.str(call(mut m, MCP_TEST_TOOL, mcp_test_args("different")) ?? .Null, "status") == "error"
+        assert json.str(call(mut m, MCP_TEST_TOOL, args) ?? .Null, "status") == "error"
+        assert json.str(call(mut m, "other", args) ?? .Null, "status") == "error"
+        cancel(mut m)
+        assert take_result(mut m).is_none()
+        cancel(mut m)
+        let next = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("next"))
+        let parsed = json.parse(json.str(next, "output_text"))
+        assert json.u64(parsed, "calls") == 2 && json.u64(parsed, "cancelled") == 1
+        assert json.str(json.get(parsed, "values"), "query") == "next"
+        assert json.str(call(mut m, "Bash", args) ?? .Null, "status") == "error"
+        assert json.str(call(mut m, MCP_TEST_TOOL, json.arr([])) ?? .Null, "status") == "error"
+        let again = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("next"))
+        assert json.u64(json.parse(json.str(again, "output_text")), "calls") == 3
+    }
+}
+
+test "MCP result conversion keeps media out of output_text and private metadata out of history" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "results")], tmp.path())
+        mcp_test_ready(mut m)
+        for pair in [
+            ("rpc-error", "MCP JSON-RPC error (-32602)"), ("tool-error", "bad input"),
+            ("bad-result", "Invalid MCP tool result."),
+        ] {
+            let result = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args(pair.0))
+            assert json.str(result, "status") == "error"
+            assert json.str(result, "output_text") == pair.1
+        }
+        let mixed = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("mixed"))
+        assert json.str(mixed, "output_text") == "one\ntwo\n{\"value\":9}"
+        assert json.get(mixed, "parts") == json.parse(r#"[{"type":"image_url","url":"data:image/png;base64,AQID"}]"#)
+        for query in ["structured", "duplicate"] {
+            let structured = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args(query))
+            assert json.str(structured, "status") == "success"
+            assert json.parse(json.str(structured, "output_text")) == json.obj([("value", json.u(9))])
+        }
+        let gone = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("exit"))
+        assert json.str(gone, "status") == "error"
+        assert mcp.tools(m).is_empty() && errors(m).len() == 1
+    }
+}
+
+test "MCP different servers with colliding normalized names route in config order and never rebind" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [
+            mcp_test_config(tmp.path(), "t3-code", "slow"),
+            mcp_test_config(tmp.path(), "t3.code", "june"),
+            mcp_test_config(tmp.path(), "t3_code", "old"),
+            mcp_test_config(tmp.path(), "t3 code", "older"),
+            mcp_test_config(tmp.path(), "空", "empty"),
+        ], tmp.path())
+        mcp_test_ready(mut m)
+        assert errors(m) == []
+        let tools = mcp.tools(m)
+        assert tools.len() == 7
+        for pair in [(0u64, "slow"), (4u64, "june"), (5u64, "old"), (6u64, "older")] {
+            let alias = json.str(tools[pair.0], "name")
+            let result = mcp_test_call(mut m, alias, mcp_test_args("check"))
+            assert json.str(json.parse(json.str(result, "output_text")), "mode") == pair.1
+        }
+        let survivor = json.str(tools[4], "name")
+        assert survivor == "${MCP_TEST_TOOL}_3"
+        let gone = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("exit"))
+        assert json.str(gone, "status") == "error"
+        assert json.str(mcp.tools(m)[0], "name") == survivor
+        assert json.str(call(mut m, MCP_TEST_TOOL, json.obj([])) ?? .Null, "status") == "error"
+        let result = mcp_test_call(mut m, survivor, mcp_test_args("still here"))
+        assert json.str(json.parse(json.str(result, "output_text")), "mode") == "june"
+    }
+}
+
+test "MCP partial failures are isolated, terminal, and sanitized" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        let missing = mcp_test_config(tmp.path(), "missing", "never")
+        json.set(mut missing, "command", json.s(tmp.join("missing-executable")?))
+        let servers: Vec<std.json.Value> = [move missing]
+        for mode in ["init-error", "invalid", "no-tools", "bad-json", "eof", "loop", "bad-tool", "duplicate", "list-error"] {
+            servers.push(mcp_test_config(tmp.path(), mode, mode))
+        }
+        servers.push(mcp_test_config(tmp.path(), "t3-code", "good"))
+        start(mut m, servers, tmp.path())
+        mcp_test_ready(mut m)
+        let errors = errors(m)
+        assert errors.len() == 10
+        let report = std.text.join(errors, "\n")
+        assert !report.contains(MCP_TEST_SECRET) && !report.contains("missing-executable")
+        assert errors[0].contains("errno") && errors[1].contains("initialize: MCP JSON-RPC error (-32602)")
+        assert errors[2].contains("Unsupported MCP protocol") && errors[3].contains("advertise tools")
+        assert errors[4].contains("Invalid MCP JSON") && errors[5].contains("stdout closed")
+        assert errors[6].contains("Repeated pagination cursor") && errors[7].contains("Invalid")
+        assert errors[8].contains("duplicate") && errors[9].contains("tools/list: MCP JSON-RPC error")
+        assert mcp.tools(m).len() == 1
+        let result = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("good"))
+        assert json.str(result, "status") == "success"
+    }
+}
+
+test "MCP discovery and tool deadlines stop waiting without blocking another peer" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [
+            mcp_test_config(tmp.path(), "silent", "stall"),
+            mcp_test_config(tmp.path(), "t3-code", "good"),
+        ], tmp.path())
+        mcp_test_ready(mut m, .Some(1))
+        assert m.servers[1].phase is .Ready
+        assert !ready(m) && mcp.tools(m).is_empty()
+        m.servers[0].deadline = 0
+        poll(mut m)
+        assert ready(m) && mcp.tools(m).len() == 1
+        assert errors(m)[0].contains("initialize: MCP discovery timed out")
+        let args = mcp_test_args("wait")
+        assert call(mut m, MCP_TEST_TOOL, args).is_none()
+        m.servers[1].deadline = 0
+        poll(mut m)
+        let timeout = take_result(mut m) ?? .Null
+        assert take_result(mut m).is_none()
+        assert json.str(timeout, "status") == "error" && json.str(timeout, "output_text").contains("timed out")
+        let next = mcp_test_call(mut m, MCP_TEST_TOOL, mcp_test_args("after timeout"))
+        assert json.u64(json.parse(json.str(next, "output_text")), "cancelled") == 1
+    }
+}
+
+test "MCP partial writes and reads survive backpressure and split UTF-8" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "big")], tmp.path())
+        mcp_test_ready(mut m)
+        let args = json.obj([("query", json.s("large")), ("payload", json.s("x".repeat(2_000_000)))])
+        let reply = mcp_test_call(mut m, MCP_TEST_TOOL, args)
+        assert json.str(reply, "status") == "success"
+        assert json.str(reply, "output_text") == "2000000:${"中".repeat(120000)}"
+    }
+}
+
+priv fn mcp_test_alive(pid: u64) -> bool needs { std.sys.Process, std.test.Asserts } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch {
+        std.os.Errno { code } => { assert code == 3; false }, // ESRCH on macOS and Linux.
+    }
+}
+
+test "MCP cancel discards incomplete writes, restart drops old handles and close reaps a stubborn server" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let m = Mcp {}
+        defer close(mut m)
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "blocked")], tmp.path())
+        mcp_test_ready(mut m)
+        let first = m.servers[0].pid.to_u64()
+        assert first > 1 && mcp_test_alive(first)
+        let args = json.obj([("query", json.s("large")), ("payload", json.s("x".repeat(2_000_000)))])
+        assert call(mut m, MCP_TEST_TOOL, args).is_none()
+        poll(mut m)
+        cancel(mut m)
+        assert errors(m)[0].contains("fully written")
+        start(mut m, [mcp_test_config(tmp.path(), "t3-code", "stubborn")], tmp.path())
+        assert !mcp_test_alive(first)
+        mcp_test_ready(mut m)
+        assert errors(m).is_empty()
+        let second = m.servers[0].pid.to_u64()
+        assert mcp_test_alive(second)
+        start(mut m, [], tmp.path())
+        assert !mcp_test_alive(second) && mcp.tools(m).is_empty()
+        close(mut m)
+        close(mut m)
+        assert ready(m) && errors(m).is_empty()
+    }
+}
+
+test "MCP peer exit between discovery and write does not signal the host or affect another session" {
+    provide { std.sys.Host, KcMcp } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = Mcp {}
+        let b = Mcp {}
+        defer close(mut a)
+        defer close(mut b)
+        start(mut a, [mcp_test_config(tmp.path(), "t3-code", "end")], tmp.path())
+        start(mut b, [mcp_test_config(tmp.path(), "t3-code", "second")], tmp.path())
+        mcp_test_ready(mut a)
+        mcp_test_ready(mut b)
+        assert tools(a).len() == 1 && tools(b).len() == 1
+        assert mcp_reaped(mut a.servers[0], 1000)
+        let args = mcp_test_args("same")
+        let dead = mcp_test_call(mut a, MCP_TEST_TOOL, args)
+        assert json.str(dead, "status") == "error" && tools(a).is_empty()
+        let live = mcp_test_call(mut b, MCP_TEST_TOOL, args)
+        assert json.str(json.parse(json.str(live, "output_text")), "mode") == "second"
+        assert errors(b).is_empty()
+    }
+}

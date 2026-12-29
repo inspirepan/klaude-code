@@ -1,0 +1,161 @@
+namespace ctx
+
+priv struct Batch { request: SummaryRequest, parts: Parts = .Whole }
+
+priv fn ctx_split_request(h: CtxHistory, cut: u64, session_id: Option<str>, actual: std.json.Value,
+                          max_tokens: u64, focus: str, previous: str) -> Option<Batch> {
+    let step = ctx_task_start(h, cut)
+    let history = ctx_collect(h, h.start, step)
+    let parts: Parts = .Whole
+    if step != cut {
+        let .Some(prefix) = ctx_standalone(ctx_collect(h, step, cut), session_id, actual, max_tokens, "", "", true, 1.0)
+            else { return .None }
+        if history.is_empty() { return .Some(Batch { request: prefix, parts: .PrefixOnly(previous.clone()) }) }
+        parts = .WithPrefix(move prefix)
+    }
+    if history.is_empty() && previous.is_empty() { return .None }
+    let .Some(request) = ctx_standalone(history, session_id, actual, max_tokens, focus, previous, false, 1.0)
+        else { return .None }
+    .Some(Batch { request, parts })
+}
+
+priv fn ctx_auto_trigger(source: SummarySource, mode: Mode) -> bool {
+    match mode {
+        .Auto(input) => measure_budget(source.model, input, .{ child: source.child }).should_compact
+        .Precompact(input) => measure_budget(source.model, input, .{ child: source.child }).should_precompact
+        _ => true
+    }
+}
+
+priv fn ctx_compact(events: Vec<std.json.Value>, h: CtxHistory, source: SummarySource, actual: std.json.Value,
+                    mode: Mode, focus: str, fork: bool) -> Option<Plan> {
+    let manual = mode == .Manual
+    let budget = measure_budget(source.model, 0, .{ manual, child: source.child })
+    let keep = if manual { measure_budget(actual, 0, .{ manual: true }).keep_recent_tokens }
+        else { budget.keep_recent_tokens }
+    let cut = ctx_cut(h, keep)
+    if cut <= h.start || cut >= h.lines.len() { return .None }
+    let max_tokens = ctx_summary_limit(budget.max_summary_tokens, actual)
+    let batch = if fork && h.previous_index < cut.to_i64() && ctx_thinking_budget(actual) < max_tokens {
+        let messages = project(events, cut.to_i64())
+        let base = if h.previous.is_null() { CTX_COMPACT_FORK_PROMPT } else { CTX_COMPACT_FORK_UPDATE_PROMPT }
+        messages.push(sessions.text_message("user", ctx_focus(base, focus)))
+        Batch { request: ctx_request(move messages, true, source, "", max_tokens) }
+    } else {
+        let previous = ctx_clean_summary(json.str(h.previous, "summary"))
+        let .Some(split) = ctx_split_request(h, cut, json.get(source.model, "session_id").as_str(), actual, max_tokens, focus, previous)
+            else { return .None }
+        move split
+    }
+    let summarized = ctx_collect(h, h.start, cut)
+    let details = ctx_file_details(summarized, source.tracker, json.get(h.previous, "details"))
+    .Some(Plan {
+        mode, request: move batch.request, parts: move batch.parts, focus: focus.clone(),
+        guard: if mode is .Precompact(_) { .Some(ctx_precompact_guard(h, source.model, h.lines.len())) } else { .None },
+        cut: Boundary { index: cut, line: h.lines[cut] },
+        tokens_before: ctx_tokens_before(h, true), kept: ctx_kept(h, cut),
+        details, preserved: ctx_preserve(summarized),
+    })
+}
+
+// Appends preserve physical lines. Rewrites and intervening compactions invalidate speculation.
+priv fn ctx_precompact_guard(h: CtxHistory, model: std.json.Value, length: u64) -> Guard {
+    let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
+    let previous: Option<u64> = if h.previous_index >= 0 { .Some(h.lines[h.previous_index.to_u64()]) } else { .None }
+    Guard {
+        model_name: name, session_id: json.get(model, "session_id").as_str(), length,
+        tail_line: h.lines[length - 1], tail_hash: ctx_digest(ctx_row(h, length - 1)),
+        compaction_line: previous, compaction_hash: ctx_digest(h.previous),
+    }
+}
+
+pub fn Completed.current(result: Completed, events: Vec<std.json.Value>, model: std.json.Value) -> bool {
+    let .Some(guard) = result.guard else { return false }
+    let h = ctx_history(events)
+    guard.length <= h.lines.len() && guard == ctx_precompact_guard(h, model, guard.length)
+}
+
+pub fn plan_summary(events: Vec<std.json.Value>, source: SummarySource, mode: Mode,
+                    instructions: str = "", compact: std.json.Value = .Null) -> Option<Plan> {
+    let h = ctx_history(events)
+    if h.lines.is_empty() { return .None }
+    let fork = ctx_can_fork(source, compact)
+    match mode {
+        .Rewind(pivot) => ctx_rewind(events, h, source, pivot, instructions, fork)
+        .Handoff => ctx_handoff(events, h, source, instructions, fork)
+        .Auto(_) | .Precompact(_) | .Manual | .Overflow => {
+            if !ctx_auto_trigger(source, mode) { return .None }
+            if compact.is_object() { return ctx_compact(events, h, source, compact, mode, instructions, fork) }
+            ctx_compact(events, h, source, source.model, mode, instructions, fork)
+        }
+    }
+}
+
+priv fn ctx_prompt_length(request: SummaryRequest) -> u64 {
+    let count: u64 = 0
+    for message in request.input.messages { count += std.text.char_count(kc.session_text(message)) }
+    count
+}
+
+/// Only the request changes on retry. The ledger boundary and output cap stay fixed.
+pub fn Plan.retry(mut plan: Plan, events: Vec<std.json.Value>, actual: std.json.Value,
+                  stop_reason: str, error: str) -> bool {
+    if !plan.mode.compacting() || plan.request.nudged { return false }
+    let fork = plan.request.route == .Fork
+    if !(fork && stop_reason == "length") && !kc.ctx_overflow(error) { return false }
+    let h = ctx_history(events)
+    let cut = plan.cut.index
+    if cut <= h.start || cut >= h.lines.len() || h.lines[cut] != plan.cut.line { return false }
+    let previous = ctx_clean_summary(json.str(h.previous, "summary"))
+    let cap = plan.request.input.max_tokens
+    let session_id = plan.request.input.session_id.clone()
+    if fork {
+        let .Some(batch) = ctx_split_request(h, cut, session_id, actual, cap, plan.focus, previous) else { return false }
+        plan.request = move batch.request
+        plan.parts = move batch.parts
+        return true
+    }
+    let scales = [0.85f64, 0.70, 0.50, 0.35]
+    let attempt = plan.request.attempt
+    if attempt >= scales.len() { return false }
+    let scale = std.f64.min(scales[attempt], plan.request.scale * 0.75)
+    let old_size = ctx_prompt_length(plan.request)
+    let prefix = plan.request.route == .TaskPrefix
+    let step = ctx_task_start(h, cut)
+    let input = if prefix { ctx_collect(h, step, cut) } else { ctx_collect(h, h.start, step) }
+    if prefix { previous = "" }
+    loop {
+        let .Some(candidate) = ctx_standalone(input, session_id, actual, cap, plan.focus, previous, prefix, scale)
+            else { return false }
+        if ctx_prompt_length(candidate) < old_size {
+            plan.request.input.messages = move candidate.input.messages
+            plan.request.scale = scale
+            plan.request.attempt += 1
+            return true
+        }
+        if scale <= 0.05 { return false }
+        scale *= 0.5
+    }
+}
+
+priv fn ctx_heading(text: str) -> bool {
+    for line in std.text.lines(text) {
+        if (line.starts_with("## ") || line.starts_with("##\t")) && !line[2..line.len()].trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Plan.nudge(mut plan: Plan, summary: str) -> bool {
+    if !plan.mode.compacting() || plan.request.nudged
+        || std.text.char_count(summary.trim()) < 200 || ctx_heading(summary) { return false }
+    plan.request.input.messages.push(sessions.text_message("assistant", summary))
+    plan.request.input.messages.push(sessions.text_message("user", CTX_HEADING_NUDGE))
+    plan.request.nudged = true
+    true
+}
+
+pub fn choose_summary(original: str, nudged: str) -> str {
+    if ctx_heading(nudged) { nudged.trim() } else { original.trim() }
+}

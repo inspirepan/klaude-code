@@ -1,0 +1,185 @@
+namespace sessions
+
+// work_dir is the session's canonical directory, not the caller's cwd.
+pub fn project_key(work_dir: str) -> str {
+    std.text.trim_matches(std.path.normalize(work_dir), "/").replace("/", "-")
+}
+
+priv fn session_id_valid(id: str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains("/") && !id.contains("\0")
+}
+
+pub fn dir(home: str, work_dir: str, id: str) -> str {
+    if !session_id_valid(id) { return "" }
+    let project = std.path.join("$home/.klaude/projects", project_key(work_dir))
+    "$project/sessions/$id"
+}
+
+// ACP title changes name a session without its working directory.
+pub fn locate(home: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !session_id_valid(id) { return .None }
+    let root = "$home/.klaude/projects"
+    for project in std.sys.Fs.list(root) ?? [] {
+        let dir = "$root/${project.name}/sessions/$id"
+        if std.sys.Fs.exists("$dir/meta.json") ?? false { return .Some(dir) }
+    }
+    .None
+}
+
+priv fn session_lock_path(home: str, id: str) -> str {
+    let name = std.enc.hex_32(std.crypto.sha256(id))
+    "$home/.klaude/run/sessions/$name.lock"
+}
+
+// Match Python's flock inode across processes and language versions.
+pub fn acquire(home: str, id: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_lock_path(home, id)
+    std.sys.Fs.make_dir_all("$home/.klaude/run")?
+    if (try std.sys.Fs.create_dir_mode("$home/.klaude/run/sessions", 448)) is .Err(err) {
+        if !(err.kind is .Exists) { fail err }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    fd
+}
+
+pub fn active(home: str, id: str) -> bool needs { std.sys.Fs } {
+    let path = session_lock_path(home, id)
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok => false,
+        .Err(err) => err.kind is .WouldBlock,
+    }
+}
+
+pub fn read_meta(dir: str) -> std.json.Value needs { std.sys.Fs } {
+    if dir.is_empty() { return .Null }
+    let v = json.parse(std.sys.Fs.read_text("$dir/meta.json") ?? "")
+    if v.is_object() { v } else { .Null }
+}
+
+// The directory inode survives atomic replacement of meta.json.
+priv fn session_meta_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    let lock = std.sys.Fs.open(dir, .Read)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    lock
+}
+
+priv fn session_write_meta(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !meta.is_object() { fail std.sys.io(.Invalid, dir) }
+    std.sys.Fs.write_atomic("$dir/meta.json", meta.encode())?
+}
+
+pub fn save(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = session_meta_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    session_write_meta(dir, meta)?
+}
+
+// Older queued snapshots must not resurrect a consumed turn or queue.
+priv fn session_save_history(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = session_meta_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let current = read_meta(dir)
+    if current.is_null() { return session_write_meta(dir, meta)? }
+    let snapshot = meta.clone()
+    for key in ["runtime", "pending_follow_ups", "follow_up_queue", "headless_queued_turn",
+                "headless_queued_prompt", "headless_queued_turn_id", "headless_queued_at"] {
+        if json.has(current, key) { json.set(mut snapshot, key, json.get(current, key)) }
+        else if key != "runtime" { json.remove(mut snapshot, key) }
+    }
+    session_write_meta(dir, snapshot)?
+}
+
+// Keep a slot for every physical line, including unknown versions and invalid UTF-8.
+pub fn decode_lines(bytes: [u8]) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        rows.push(session_decode_event(bytes[start..end]))
+    }
+    rows
+}
+
+pub fn events(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let bytes = std.sys.Fs.read("$dir/events.jsonl") ?? []
+    decode_lines(bytes.view_of())
+}
+
+// An interrupted append can leave a partial final record; never join it to the next event.
+priv fn session_repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size == 0 || std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] == '\n' { return size }
+    let end = size
+    while end > 0 {
+        let start = if end > 8192 { end - 8192 } else { 0 }
+        let chunk = std.sys.Fs.read_exact_at(fd, start, end - start)?
+        if std.bytes.rfind_byte(chunk.view_of(), '\n') is .Some(pos) {
+            end = start + pos + 1
+            break
+        }
+        end = start
+    }
+    if end < size { std.sys.Fs.truncate(fd, end)? }
+    end
+}
+
+priv fn session_write_all_at(fd: std.os.Fd, offset: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, offset + at, bytes[at..])?
+        if n == 0 { fail std.sys.io(.Invalid, "events.jsonl") }
+        at += n
+    }
+}
+
+priv fn session_open_log(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/events.jsonl"), .ReadWriteCreateNoFollow, 384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    fd
+}
+
+pub fn check_history(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = session_open_log(dir)?
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn append(dir: str, entry: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = session_open_log(dir)?
+    defer std.sys.Fs.close(move fd)?
+    let offset = session_repair_tail(fd)?
+    let _ = session_write_line(fd, offset, entry)?
+}
+
+priv fn session_write_line(fd: std.os.Fd, offset: u64, entry: std.json.Value) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(data) = entry.get_view("data") else { fail std.sys.io(.Invalid, "events.jsonl") }
+    if json.str(entry, "type").is_empty() || !data.is_object() {
+        fail std.sys.io(.Invalid, "events.jsonl")
+    }
+    let line = entry.encode()
+    line.push("\n")
+    session_write_all_at(fd, offset, line)?
+    offset + line.len()
+}
+
+pub fn append_many(dir: str, entries: Vec<std.json.Value>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entries.is_empty() { return }
+    let fd = session_open_log(dir)?
+    defer std.sys.Fs.close(move fd)?
+    let offset = session_repair_tail(fd)?
+    for entry in entries { offset = session_write_line(fd, offset, entry)? }
+}

@@ -1,0 +1,39 @@
+// Copied only into the isolated CLI test package.
+namespace peer
+
+extern service KcHost { fn pid() -> i32 = "getpid" }
+
+namespace worker
+pub fn spawn(home: str, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, peer.KcHost } {
+    peer.query(home, "spawn", payload)
+}
+
+namespace peer
+pub fn query(home: str, op: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, peer.KcHost } {
+    let calls = std.sys.Fs.read_text("$home/calls") ?? ""
+    let index = calls.count("\n")
+    let entry = json.obj([("op", json.s(op)), ("params", params.clone())])
+    try {
+        std.sys.write_text("$home/calls", "$calls${entry.encode()}\n")?
+        std.json.Value.parse(std.sys.Fs.read_text("$home/$index.json")?)?
+    } catch {
+        _ => json.obj([("error", json.s("missing fixture $index for $op"))]),
+    }
+}
+
+namespace klaude
+pub fn main() -> u8 {
+    provide { std.sys.Host, peer.KcHost } {
+        let args = std.os.args()
+        let cmd = args.remove(0) ?? ""
+        let home = kc.home()
+        if cmd == "run-wait" {
+            let timeout = std.num.parse_f64(args.get(1) ?? "-1") ?? -1.0
+            headless.wait_run(args.get(0) ?? "", home, timeout, args.contains("--json"))
+        } else {
+            headless.cli(cmd, args, home, std.path.resolve(".") ?? home.clone())
+        }
+    }
+}

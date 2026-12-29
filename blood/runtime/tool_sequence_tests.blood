@@ -1,0 +1,164 @@
+namespace runtime
+
+priv fn seq_call(name: str, args: str) -> flow.ToolCall {
+    flow.ToolCall.new("", name, args)
+}
+
+priv fn seq_run(mut reads: ReadRepeatState, call: flow.ToolCall, result: std.json.Value, cwd: str = "/work") -> bool
+    needs { std.sys.Fs, std.sys.Env } {
+    let args = tool_args(call)
+    let probe = read_probe(call, args)
+    if reads.begin(mut probe, args, cwd) is .Some(blocked) {
+        assert json.str(blocked, "status") == "error" && json.str(blocked, "output_text").contains("already in context")
+        reads.observe(move probe, blocked)
+        return false
+    }
+    reads.observe(move probe, result)
+    true
+}
+
+test "ReadRepeat recognizes equivalent nested arguments and skips every later identical call" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for name in ["Read", "LookAt"] {
+            let reads = ReadRepeatState {}
+            let a = seq_call(name, r#"{"region":[0,1,2,3],"opts":{"a":1,"z":"看图"}}"#)
+            let b = seq_call(name, r#" { "opts": { "z": "\u770b\u56fe", "a": 1 }, "region": [0, 1, 2, 3] } "#)
+            let reply = tool_reply("result")
+            assert seq_run(mut reads, a, reply)
+            assert seq_run(mut reads, b, reply)
+            assert !seq_run(mut reads, a, reply)
+            assert !seq_run(mut reads, b, reply)
+            assert seq_run(mut reads, seq_call(name, r#"{"region":[1,0,2,3]}"#), reply)
+            assert seq_run(mut reads, a, reply)
+            assert seq_run(mut reads, b, reply)
+            assert !seq_run(mut reads, a, reply)
+        }
+    }
+}
+
+test "ReadRepeat hashes full output and status before offloading" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let reads = ReadRepeatState {}
+        let call = seq_call("LookAt", "{}")
+        let text = std.text.repeat("a", 50_000)
+        assert seq_run(mut reads, call, tool_reply(text))
+        assert seq_run(mut reads, call, tool_reply("$text changed"))
+        assert seq_run(mut reads, call, tool_error("$text changed"))
+        assert seq_run(mut reads, call, tool_error("$text changed"))
+        assert !seq_run(mut reads, call, tool_error("$text changed"))
+    }
+}
+
+test "ReadRepeat resets on malformed arguments, unregistered tools, cancellation and other calls" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let reads = ReadRepeatState {}
+        let call = seq_call("Read", "{}")
+        let reply = tool_reply("same")
+        for other in [seq_call("Read", "{"), seq_call("Bash", "{}"), seq_call("LookAt", "{}"),
+            seq_call("ManageTasks", "{}"), seq_call("Edit", "{}")] {
+            assert seq_run(mut reads, call, reply)
+            assert seq_run(mut reads, call, reply)
+            assert !seq_run(mut reads, call, reply)
+            assert seq_run(mut reads, other, reply)
+        }
+        assert seq_run(mut reads, call, reply)
+        assert seq_run(mut reads, call, tool_reply("cancel", "aborted"))
+        assert seq_run(mut reads, call, reply)
+        assert seq_run(mut reads, call, reply)
+        reads.observe(.Other, tool_error("unregistered"))
+        assert seq_run(mut reads, call, reply)
+        assert seq_run(mut reads, call, reply)
+    }
+}
+
+test "ReadRepeat samples file state at start and follows missing and replaced files through symlinks" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-repeat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = tmp.path()
+        let file = tmp.join("target")?
+        std.sys.Fs.symlink("target", tmp.join("alias")?)?
+        let reads = ReadRepeatState {}
+        let call = seq_call("Read", r#"{"file_path":"alias"}"#)
+        let missing = tool_error("missing")
+        let ok = tool_reply("same")
+        assert seq_run(mut reads, call, missing, cwd)
+        assert seq_run(mut reads, call, missing, cwd)
+        assert !seq_run(mut reads, call, missing, cwd)
+        std.sys.Fs.write(file, std.bytes.of_str("first"))?
+        let args = tool_args(call)
+        let probe = read_probe(call, args)
+        assert reads.begin(mut probe, args, cwd) is .None
+        std.sys.Fs.write(file, std.bytes.of_str("different size"))?
+        reads.observe(move probe, ok)
+        assert seq_run(mut reads, call, ok, cwd)
+        assert seq_run(mut reads, call, ok, cwd)
+        assert !seq_run(mut reads, call, ok, cwd)
+        std.sys.Fs.remove(file)?
+        assert seq_run(mut reads, call, missing, cwd)
+    }
+}
+
+test "ToolLongRunningEvent only warns once per active non-Agent call after five minutes" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let chat = Chat {
+            surface: .Terminal, step: .{ stream: llm.new_stream(.Null) },
+            session: .{ home: "", id: "main", cwd: "/work", dir: "", agent: "main", meta: .Null },
+            plan: .{ batch: .{ since: std.sys.Clock.now() } }
+        }
+        chat.step.stream = llm.new_stream(json.obj([("protocol", json.s("openai"))]))
+        let _ = llm.feed(mut chat.step.stream, r#"data: {"id":"reply","choices":[{"delta":{}}]}"#)
+        for name in ["WebSearch", "Agent", "Read", "LookAt", "ManageTasks"] {
+            chat.plan.calls.push(flow.ToolCall.new("id-$name", name, ""))
+            let work: ToolWork = match name {
+                "Read" => .Ready(tool_reply("done")),
+                "LookAt" => .Start(.Null),
+                _ => .Mcp,
+            }
+            let slot = ToolSlot { probe: .Other, after: false, work: move work }
+            if name != "LookAt" { slot.watch = .Some(std.sys.Clock.now()) }
+            chat.plan.batch.slots.push(move slot)
+            if name == "WebSearch" { std.sys.Clock.Test.advance(std.time.millis(100)) }
+        }
+        std.sys.Clock.Test.advance(std.time.millis(299899))
+        chat.warn_slow_tools(std.sys.Clock.now())
+        assert chat.terminal.events.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        chat.warn_slow_tools(std.sys.Clock.now())
+        assert chat.terminal.events.len() == 1
+        let .SlowTool { session_id, response_id, call_id, name, seconds } = chat.terminal.events[0] else { assert false; return }
+        assert session_id == "main" && response_id == "reply" && call_id == "id-WebSearch"
+        assert name == "WebSearch" && seconds == 300
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        chat.warn_slow_tools(std.sys.Clock.now())
+        assert chat.terminal.events.len() == 2 && chat.terminal.events[1] is .SlowTool { name: other, .. } && other == "ManageTasks"
+        std.sys.Clock.Test.advance(std.time.millis(600000))
+        chat.warn_slow_tools(std.sys.Clock.now())
+        assert chat.terminal.events.len() == 2
+    }
+}
+
+test "a batch releases each completed slot once and leaves pending work intact" {
+    provide { net.KcIO } {
+        let batch = ToolBatch { start: 3, slots: [
+            ToolSlot { probe: .Other, after: false, work: .Mcp },
+            ToolSlot { probe: .Other, after: false, work: .Ready(tool_reply("saved")) },
+        ] }
+        assert batch.take(2).is_none() && batch.take(3).is_none() && batch.take(5).is_none()
+        assert batch.slots[0].work is .Mcp
+        let retired: Vec<retrieval.Task> = []
+        assert batch.cancel(mut retired).is_none()
+        assert batch.slots[0].work is .Released && batch.take(3).is_none()
+        assert batch.take(4) is .Some(reply) && json.str(reply, "output_text") == "saved"
+        assert batch.take(4).is_none()
+    }
+}
+
+test "cancellation transfers the pending foreground shell ID only once" {
+    provide { net.KcIO } {
+        let batch = ToolBatch { slots: [ToolSlot { probe: .Other, after: false, work: .Bash("fg-1") }] }
+        let retired: Vec<retrieval.Task> = []
+        assert batch.cancel(mut retired) == .Some("fg-1")
+        assert batch.cancel(mut retired).is_none() && retired.is_empty()
+    }
+}

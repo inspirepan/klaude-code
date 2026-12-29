@@ -1,0 +1,78 @@
+namespace retrieval
+
+priv const RETRIEVAL_TTL_NS: u64 = 900_000_000_000
+priv const RETRIEVAL_CACHE_SIZE: u64 = 100
+
+priv struct RetrievalEntry {
+    key: str
+    text: str
+    saved: u64
+}
+
+priv struct RetrievalStore {
+    entries: Vec<RetrievalEntry> = []
+    last_prune: Option<u64> = .None
+}
+
+priv fn retrieval_release_cache(move state: std.sync.Shared<std.sync.Mutex<RetrievalStore>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub shareable service Cache {
+    fn share() -> std.sync.Shared<std.sync.Mutex<RetrievalStore>> from {}
+    fn cancelled() -> bool { std.tasks.scope_cancelled() }
+    fn get(key: str, now: u64) -> Option<str> {
+        let state = Cache.share()
+        defer retrieval_release_cache(move state)
+        std.sync.Shared.with_mutex(state) { mut store => retrieval_cache_get(mut store, key, now) }
+    }
+    fn set(key: str, text: str, now: u64) {
+        let state = Cache.share()
+        defer retrieval_release_cache(move state)
+        std.sync.Shared.with_mutex(state) { mut store => retrieval_cache_set(mut store, key, text, now) }
+    }
+    fn should_prune(now: u64) -> bool {
+        let state = Cache.share()
+        defer retrieval_release_cache(move state)
+        std.sync.Shared.with_mutex(state) { mut store => retrieval_prune_due(mut store, now) }
+    }
+}
+
+priv fn retrieval_cache_get(mut store: RetrievalStore, key: str, now: u64) -> Option<str> {
+    for i in 0..store.entries.len() {
+        if store.entries[i].key != key { continue }
+        let saved = store.entries[i].saved
+        if now > saved && now - saved > RETRIEVAL_TTL_NS {
+            let _ = store.entries.remove(i) ?? return .None
+            return .None
+        }
+        return .Some(store.entries[i].text.clone())
+    }
+    .None
+}
+
+priv fn retrieval_cache_set(mut store: RetrievalStore, key: str, text: str, now: u64) {
+    if store.entries.len() >= RETRIEVAL_CACHE_SIZE {
+        let _ = store.entries.remove(0) ?? return
+    }
+    for entry in mut store.entries {
+        if entry.key == key {
+            entry.text = text.clone()
+            entry.saved = now
+            return
+        }
+    }
+    store.entries.push(RetrievalEntry { key: key.clone(), text: text.clone(), saved: now })
+}
+
+priv fn retrieval_prune_due(mut store: RetrievalStore, now: u64) -> bool {
+    if store.last_prune is .Some(last) && now >= last && now - last < 3_600_000_000_000 { return false }
+    store.last_prune = .Some(now)
+    true
+}
+
+pub layer Cache.Memory: Cache {
+    let state: std.sync.Shared<std.sync.Mutex<RetrievalStore>> = std.sync.Shared.new_mutex<RetrievalStore>(RetrievalStore {})
+    defer retrieval_release_cache(move state)
+    fn share() -> std.sync.Shared<std.sync.Mutex<RetrievalStore>> { state.share() }
+}

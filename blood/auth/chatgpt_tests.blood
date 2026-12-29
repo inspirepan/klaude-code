@@ -1,0 +1,106 @@
+namespace auth
+
+test "auth PKCE uses the RFC 7636 S256 example and OpenAI dynamic registration" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let redirect = "http://127.0.0.1:1455/auth/callback"
+    let url = auth_authorize_url(.{
+        verifier: verifier.clone(), state: "abc", nonce: "nonce", host: "test-id", redirect: redirect.clone(),
+    })
+    let parts = url.split_once("?")?
+    assert parts.before == "https://auth.openai.com/api/accounts/authorize"
+    let query = parts.after
+    assert std.url.query_param(query, "code_challenge")? == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert std.url.query_param(query, "code_challenge_method")? == "S256"
+    assert std.url.query_param(query, "client_id")? == "dynamic_agent_client"
+    assert std.url.query_param(query, "ext_agent_host_id")? == "urn:uuid:test-id"
+    assert std.url.query_param(query, "scope")? == AUTH_SCOPES
+    assert std.url.query_param(query, "resource")? == "https://api.openai.com/v1"
+    assert std.url.query_param(query, "redirect_uri")? == redirect
+    assert !url.contains(verifier)
+}
+
+test "auth callback validates state and issued client id without echoing errors" {
+    let grant = auth_parse_grant("client_id=issued&state=ok&code=one%26two%2B3", "ok")?
+    assert grant.client == "issued"
+    assert grant.code == "one&two+3"
+    for query in ["", "code=x&client_id=y", "state=wrong&code=x&client_id=y", "state=ok&code=x",
+        "state=ok&code=x&client_id=+", "state=ok&code=x&client_id=bad%ef", "error=do-not-echo"] {
+        let result = try auth_parse_grant(query, "ok")
+        assert result.is_err()
+        if result is .Err(err) { assert !err.message.contains("do-not-echo") }
+    }
+}
+
+test "auth token validation keeps rotated state and does not infer missing scope" {
+    let data = json.obj([("access_token", json.s("a")), ("refresh_token", json.s("r")), ("id_token", json.s("i"))])
+    assert (try auth_new_state(data, "issued", .Null, 100)).is_err()
+    json.set(mut data, "scope", json.s(AUTH_SCOPES))
+    let first = auth_new_state(data, "issued", .Null, 100)?
+    assert json.i64(first, "expires_at") == 3700
+    let update = json.obj([("access_token", json.s("next")), ("expires_in", json.f(7200.9))])
+    let next = auth_new_state(update, "issued", first, 101)?
+    assert json.str(next, "access_token") == "next"
+    assert json.i64(next, "expires_at") == 7301
+    assert json.str(next, "refresh_token") == "r"
+    assert json.str(next, "id_token") == "i"
+    assert json.array(next, "scopes").len() == 6
+    json.set(mut update, "refresh_token", json.s("r2"))
+    assert json.str(auth_new_state(update, "issued", first, 101)?, "refresh_token") == "r2"
+    json.set(mut update, "scope", json.s("profile"))
+    assert (try auth_new_state(update, "issued", first, 101)).is_err()
+    for bad in [json.i(0), json.i(-2), json.f(1.0e20), .Null, json.s("900"), json.b(true)] {
+        json.set(mut data, "expires_in", bad)
+        assert (try auth_new_state(data, "issued", .Null, 100)).is_err()
+    }
+    for bad in [json.s(""), json.s("a\r\nInjected: value"), .Null, json.b(true)] {
+        json.set(mut update, "access_token", bad)
+        assert (try auth_access(update)).is_err()
+    }
+    assert auth_expires(json.obj([("expires_at", json.u(4102444800))])) == "2100-01-01 00:00:00 UTC"
+}
+
+test "auth retries only preflight connection failures and redacts token errors" {
+    let stats: Vec<str> = ["000", "0", "0"]
+    assert auth_retry_connect(7, stats)
+    assert auth_retry_connect(28, stats)
+    assert !auth_retry_connect(28, ["000", "201", "80"])
+    assert !auth_retry_connect(60, stats)
+    assert !auth_retry_connect(28, [])
+    let rejected = json.parse(r#"{"error":{"code":"refresh_token_invalidated","message":"never-print-me"}}"#)
+    let message = auth_token_failure("Token refresh", 401, rejected).message
+    assert message.contains("refresh_token_invalidated") && message.contains("klaude login chatgpt")
+    assert !message.contains("never-print-me")
+    assert !auth_token_failure("Token exchange", 503, json.obj([("error", json.s("never-print-me"))])).message.contains("never-print-me")
+}
+
+test "auth prepare pins the OAuth origin, respects logout and never leaks stored tokens on errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.SystemProcess } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let model = json.obj([("protocol", json.s("chatgpt_oauth")), ("base_url", json.s("http://invalid")), ("api_key", json.s("ignore"))])
+        let .Err(error) = try prepare(home, model) else { assert false; return }
+        assert error.message != "" && !error.message.contains("ignore")
+        let token = json.obj([("access_token", json.s("ok")), ("refresh_token", json.s("saved-only")), ("scope", json.s(AUTH_SCOPES))])
+        let state = auth_new_state(token, "issued", .Null, auth_now())?
+        auth_update(home, "", json.obj([("chatgpt", state)]))?
+        let result = prepare(home, model)?
+        assert json.str(result, "base_url") == AUTH_RESOURCE
+        assert json.str(result, "api_key") == "ok"
+        assert !result.encode().contains("saved-only")
+        assert json.str(model, "api_key") == "ignore"
+        auth_update(home, "", json.obj([("chatgpt", .Null)]))?
+        assert (try prepare(home, result)).is_err()
+    }
+}
+
+test "auth honors the five minute boundary and accepts legacy numeric timestamps" {
+    provide { std.sys.Clock.Fixed } {
+        let state = json.obj([("access_token", json.s("ok")), ("client_id", json.s("client")), ("refresh_token", json.s("saved"))])
+        json.set(mut state, "expires_at", json.s("${auth_now() + 301}"))
+        assert auth_is_fresh(auth_chatgpt_data(json.obj([("chatgpt", state.clone())])))
+        json.set(mut state, "expires_at", json.i(auth_now() + 300))
+        assert !auth_is_fresh(auth_chatgpt_data(json.obj([("chatgpt", state.clone())])))
+        json.set(mut state, "expires_at", json.s("invalid"))
+        assert auth_chatgpt_data(json.obj([("chatgpt", state.clone())])).is_null()
+    }
+}

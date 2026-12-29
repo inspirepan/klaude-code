@@ -1,0 +1,85 @@
+namespace auth
+
+priv struct AuthApiKey { label: str, names: Vec<str> }
+priv struct AuthChoice { provider: str, title: str }
+
+priv fn auth_api_keys() -> Vec<AuthApiKey> {
+    [
+        .{ label: "Anthropic", names: ["ANTHROPIC_API_KEY"] },
+        .{ label: "OpenAI", names: ["OPENAI_API_KEY"] },
+        .{ label: "OpenRouter", names: ["OPENROUTER_API_KEY"] },
+        .{ label: "Youtu Gateway", names: ["YOUTU_API_KEY"] },
+        .{ label: "Google Gemini", names: ["GEMINI_API_KEY"] },
+        .{ label: "DeepSeek", names: ["DEEPSEEK_API_KEY"] },
+        .{ label: "Moonshot Kimi", names: ["MOONSHOT_API_KEY"] },
+        .{ label: "OpenCode Go", names: ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"] },
+        .{ label: "Parallel Search", names: ["PARALLEL_API_KEY"] },
+        .{ label: "Brave Search", names: ["BRAVE_API_KEY"] },
+        .{ label: "Exa Search", names: ["EXA_API_KEY"] },
+    ]
+}
+
+priv fn auth_key_match(provider: str) -> AuthApiKey fails { AuthError } {
+    let normalized = provider.lower().replace("-", " ").replace("_", " ")
+    for entry in auth_api_keys() {
+        let label = entry.label.lower()
+        if normalized != "" && (entry.names.contains(provider.upper()) || label.starts_with(normalized)
+            || label.split_whitespace().contains(normalized)) {
+            return entry.clone()
+        }
+    }
+    fail auth_error("Unknown provider.")
+}
+
+priv fn auth_aws_names() -> Vec<str> {
+    ["AWS_BEDROCK_ACCESS_KEY_ID", "AWS_BEDROCK_SECRET_ACCESS_KEY", "AWS_BEDROCK_REGION"]
+}
+
+priv fn auth_source(env: std.json.Value, name: str) -> str needs { std.sys.Env } {
+    if (std.sys.Env.var(name) ?? "").trim() != "" { return "env" }
+    if json.str(env, name).trim() != "" { return "configured" }
+    ""
+}
+
+priv fn auth_source_tag(source: str) -> str {
+    if source == "" { "" } else { " ✓ $source" }
+}
+
+priv fn auth_legacy(store: std.json.Value) -> bool { json.has(store, "github-copilot") || json.has(store, "copilot") }
+
+priv fn auth_choices(store: std.json.Value, logout: bool) -> Vec<AuthChoice>
+    needs { std.sys.Env, std.sys.Clock } {
+    let choices: Vec<AuthChoice> = []
+    let state = auth_chatgpt_data(store)
+    if !logout || !state.is_null() {
+        let tag = if state.is_null() { "" } else if auth_is_fresh(state) { " ✓ logged in" }
+            else { " · token expired (refresh on use)" }
+        choices.push(.{ provider: "chatgpt", title: "ChatGPT Subscription [OAuth]$tag" })
+    }
+    if logout && auth_legacy(store) {
+        choices.push(.{ provider: "github-copilot", title: "GitHub Copilot Subscription [removed] · cleanup only" })
+    }
+    let env = json.get(store, "env")
+    let aws = "env"
+    for key in auth_aws_names() {
+        let source = auth_source(env, key)
+        if source == "" { aws = ""; break }
+        if source == "configured" { aws = source }
+    }
+    if !logout || aws == "configured" {
+        choices.push(.{ provider: "aws-bedrock", title: "AWS Bedrock [AWS credentials]${auth_source_tag(aws)}" })
+    }
+    for entry in auth_api_keys() {
+        let source = ""
+        let saved = false
+        for name in entry.names {
+            if source == "" { source = auth_source(env, name) }
+            if json.str(env, name).trim() != "" { saved = true }
+        }
+        if !logout || saved {
+            let key = entry.names[0].clone()
+            choices.push(.{ provider: key.clone(), title: "${entry.label} [$key]${auth_source_tag(source)}" })
+        }
+    }
+    choices
+}

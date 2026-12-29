@@ -1,0 +1,85 @@
+namespace klaude
+
+@derive(cli.Command)
+priv struct StartupArgs {
+    @cli.Command(long: "alt-screen", negatable: true, default: "true") alt: bool,
+    @cli.Command(short: "d") debug: bool,
+    vanilla: bool,
+    @cli.Command(short: "c", long: "continue") latest: bool,
+    @cli.Command(short: "r") resume: bool,
+    @cli.Command(long: "resume-by-id", hidden: true, last_wins: true, allow_hyphen_values: true) target: Option<str>,
+    @cli.Command(short: "m", last_wins: true, allow_hyphen_values: true) model: Option<str>,
+    @cli.Command(long: "model-select", hidden: true) pick: bool,
+}
+
+@derive(cli.Command)
+priv struct EntryArgs {
+    opts: StartupArgs,
+    @cli.Command(positional: true, trailing_var_arg: true) rest: Vec<str>,
+}
+
+// Only the root accepts optional values. Leave the command and its argv intact.
+priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
+    let spec = cli.describe<EntryArgs>("klaude")
+    // A short alias must be a real flag to work inside a cluster such as -dv.
+    for (name, short) in [("help", "h"), ("version", "V"), ("version", "v"), ("skill", "")] {
+        let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), .Flag, .{
+            role: .Flag { short: short.clone() }, opts: .{ prescan: true },
+        })
+    }
+    let i = 0u64
+    let pending = false
+    let escaped: Option<u64> = .None
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if !pending && (!arg.starts_with("-") || arg == "-") { break }
+        let next = argv.get(i + 1) ?? "--"
+        let value = !next.starts_with("-") || next == "-"
+        if !pending && arg == "--" {
+            // Click checks option-like command names for eager flags before rejecting them.
+            if value || next == "--" || escaped.is_some() || !cli.prescan(spec, argv.view_of()).is_empty() { break }
+            escaped = .Some(i)
+            let _ = argv.remove(i) ?? ""
+            continue
+        }
+        if arg == "--model=" || ((arg == "--model" || arg == "-m") && !value) {
+            argv[i] = "--model-select"
+        } else if (arg == "--resume" || arg == "-r") && value {
+            argv[i] = "--resume-by-id"
+        } else if (try arg.strip_prefix("--resume=")) is .Ok(id) {
+            // The rewrite produces two words even when the first is an option value.
+            argv[i] = "--resume-by-id"
+            argv.insert(i + 1, id.clone()) ?? ()
+            if pending { break }
+            i += 2
+            continue
+        }
+        pending = !pending && cli.next_value_words_bytes(spec, argv[i]) > 0
+        i += 1
+    }
+    let matched = cli.matches(move spec, argv)?
+    let parsed = cli.Command.decode<EntryArgs>(matched, cli.ROOT_CMD)?
+    if escaped is .Some(at) { parsed.rest = [argv[at].clone()] }
+    // Typer validates option syntax first, then invokes the first eager callback.
+    for hit in matched.hits {
+        let field = matched.spec.field(hit.arg)
+        if field == "help" || field == "version" || field == "skill" {
+            parsed.rest = ["--$field"]
+            break
+        }
+    }
+    parsed
+}
+
+// Bare help and version are hidden commands with their own argument validation.
+priv fn entry_info(command: str, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if command == "help" || command == "version" {
+        let info = cli.parse<kc.Options>(args) catch { usage => return kc.cli_error(command, move usage) }
+        let about = if command == "help" { "Show help message." } else { "Show version and exit." }
+        let page = "Usage: klaude $command [OPTIONS]\n\n  $about\n\nOptions:\n  -h, --help  Show this message and exit.\n"
+        if kc.cli_info(command, info, page) is .Some(code) { return code }
+    }
+    if command == "help" || command == "--help" || command == "-h" { kc.out(KC_HELP) }
+    else { kc.out("klaude-code ${kc.version()}\n") }
+    0
+}

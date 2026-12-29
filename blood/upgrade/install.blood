@@ -1,0 +1,115 @@
+namespace upgrade
+
+priv fn upgrade_checksum(line: str, name: str) -> str fails { UpgradeError } {
+    let text = line.strip_suffix("\n") ?? line.clone()
+    let invalid = upgrade_error("Invalid SHA-256 file for $name.")
+    let digest = (text.strip_suffix("  $name") ?? fail invalid).lower()
+    if digest.len() != 64 || !std.enc.is_lower_hex(digest) { fail invalid }
+    digest
+}
+
+priv fn upgrade_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let archive = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move archive) ?? ()
+    std.enc.hex_32(std.crypto.sha256(archive.view_of()))
+}
+
+priv fn upgrade_member(path: str) -> bool {
+    let name = path.strip_suffix("/") ?? path.clone()
+    if name == "bin" || name == "bin/klaude" || name == "share" || name == "share/klaude-code" { return true }
+    if !name.starts_with("share/klaude-code/") { return false }
+    for part in name.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn upgrade_extract(archive: str, dest: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { UpgradeError, std.sys.IoError } {
+    let action = "Inspecting the native archive"
+    let names = upgrade_run("tar", ["-tzf", archive.clone()], action)?
+    for name in names.lines() {
+        if !upgrade_member(name) { fail upgrade_error("Unexpected path in native archive.") }
+    }
+    // BSD tar and GNU tar both prefix verbose entries with the file type.
+    let listing = upgrade_run("tar", ["-tvzf", archive.clone()], action)?
+    for row in listing.lines() {
+        if !row.starts_with("-") && !row.starts_with("d") {
+            fail upgrade_error("Native archive contains a link or special file.")
+        }
+    }
+    std.sys.Fs.create_dir(dest)?
+    let _ = upgrade_run("tar", ["-xzf", archive.clone(), "-C", dest.clone(), "--no-same-owner", "--no-same-permissions"],
+                        "Extracting the native archive", 60)?
+    if !upgrade_layout(dest) { fail upgrade_error("Native archive is missing bin/klaude or bundled assets.") }
+    let fd = std.sys.Fs.open("$dest/bin/klaude", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.sys.Fs.read_exact_at(fd, 0, 4)?
+    let magic = std.enc.hex_str(header.view_of())
+    if magic != (if std.os.macos() { "cffaedfe" } else { "7f454c46" }) {
+        fail upgrade_error("Expected a native Klaude executable.")
+    }
+}
+
+priv fn upgrade_probe(exe: str, version: str) needs { std.sys.Process, std.sys.Env } fails { UpgradeError } {
+    let result = upgrade_run(exe, ["--version"], "Klaude version check")?
+    if result.trim() != "klaude-code $version" { fail upgrade_error("Klaude version check failed. Expected $version.") }
+}
+
+priv fn upgrade_restore(root: str, temp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename("$temp/previous-klaude", "$root/bin/klaude")?
+    let assets = "$root/share/klaude-code"
+    if std.sys.Fs.exists(assets)? { std.sys.Fs.rename(assets, "$temp/next/share/klaude-code")? }
+    std.sys.Fs.rename("$temp/previous-assets", assets)?
+}
+
+priv fn upgrade_replace(root: str, temp: str, version: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { UpgradeError, std.sys.IoError } {
+    let exe = "$root/bin/klaude"
+    let assets = "$root/share/klaude-code"
+    // Keep the current executable reachable until its atomic replacement.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(exe), std.path.OsPath.from_str("$temp/previous-klaude"))?
+    std.sys.Fs.rename(assets, "$temp/previous-assets")?
+    try {
+        std.sys.Fs.rename("$temp/next/share/klaude-code", assets)?
+        std.sys.Fs.rename("$temp/next/bin/klaude", exe)?
+        upgrade_probe(exe, version)?
+    } catch {
+        _ => {
+            upgrade_restore(root, temp) catch {
+                _ => fail upgrade_error("Rollback incomplete. Recover the previous installation from $temp."),
+            }
+            fail upgrade_error("Installation or version check failed. Restored the previous version.")
+        },
+    }
+}
+
+priv fn upgrade_install(root: str, release: UpgradeRelease)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { UpgradeError, std.sys.IoError } {
+    let lock = std.sys.Fs.open(root, .Read)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail upgrade_error("Another upgrade is already running."),
+        _ => ?,
+    }
+    let id = kc.id()
+    if id == "" { fail upgrade_error("Cannot create an upgrade staging directory.") }
+    let temp = "$root/.klaude-upgrade-$id"
+    std.sys.Fs.create_dir_mode(temp, 448)?
+    errdefer {
+        if !(std.sys.Fs.exists("$temp/previous-assets") ?? true) { std.sys.Fs.remove_tree(temp) ?? () }
+    }
+    let line = upgrade_get("${release.url}.sha256", "Downloading the SHA-256 file", 1024)?
+    let expected = upgrade_checksum(line, release.name)?
+    let archive = "$temp/${release.name}"
+    let _ = upgrade_get(release.url, "Downloading ${release.name}", 268_435_456, archive)?
+    if upgrade_hash(archive)? != expected { fail upgrade_error("SHA-256 mismatch for ${release.name}.") }
+    upgrade_extract(archive, "$temp/next")?
+    upgrade_probe("$temp/next/bin/klaude", release.version)?
+    upgrade_replace(root, temp, release.version)?
+    std.sys.Fs.remove_tree(temp) catch {
+        e => kc.err("Warning: could not remove the upgrade backup at $temp (${e.kind.message()}).\n"),
+    }
+}

@@ -1,0 +1,56 @@
+namespace kc
+
+// Delay help until the parser has checked every option, but not operand counts or types.
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(short: "h") help: bool,
+    @cli.Command(positional: true) extra: Vec<str>,
+}
+
+pub fn cli_usage(command: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let path = if command == "" { "klaude" } else { "klaude $command" }
+    let tail = match command {
+        "" => " COMMAND [ARGS]...",
+        "login" | "logout" => " [PROVIDER]",
+        _ => "",
+    }
+    err("Usage: $path [OPTIONS]$tail\nTry '$path -h' for help.\n\nError: $message\n")
+    2
+}
+
+pub fn cli_info(command: str, opts: Options, page: str, allowed: u64 = 0) -> Option<u8>
+    needs { std.sys.Stdio } {
+    if opts.help { out(page); return .Some(0) }
+    if opts.extra.len() <= allowed { return .None }
+    let extra = opts.extra.slice(allowed, opts.extra.len())
+    let what = if extra.len() == 1 { "argument" } else { "arguments" }
+    .Some(cli_usage(command, "Got unexpected extra $what (${std.text.join(extra, " ")})"))
+}
+
+pub fn cli_error(command: str, move usage: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    match usage.kind {
+        .Error(.MissingValue { flag: "--completions", .. }) | .Completion { .. } =>
+            cli_usage(command, "No such option: --completions"),
+        .Error(.MissingValue { flag, .. }) => { err("Error: Option '$flag' requires an argument.\n"); 2 },
+        .Error(.UnexpectedValue { flag, .. }) => { err("Error: Option '$flag' does not take a value.\n"); 2 },
+        .Error(.UnknownFlag { flag, suggestion, .. }) => {
+            if command == "models" { return cli_usage(command, "Unexpected argument: $flag") }
+            let hint = if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
+            cli_usage(command, "No such option: $flag$hint")
+        }
+        // std.cli offers these implicitly. They are not Klaude options.
+        .Help { .. } => cli_usage(command, "No such option: --help-all"),
+        _ => cli.report(move usage),
+    }
+}
+
+// Python accepts surrounding whitespace and underscores between decimal digits.
+pub fn cli_number(raw: str) -> str {
+    let text = raw.trim()
+    for i in 0..text.len {
+        if text.byte(i) != '_' { continue }
+        if i == 0 || i + 1 == text.len || !std.text.is_ascii_digit(text.byte(i - 1))
+            || !std.text.is_ascii_digit(text.byte(i + 1)) { return raw.clone() }
+    }
+    text.replace("_", "")
+}

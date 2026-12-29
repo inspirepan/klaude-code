@@ -1,0 +1,101 @@
+namespace runtime
+
+pub fn Chat.save_task(mut c: Chat, index: u64) needs { std.sys.Fs } {
+    tasks.save(c.session.dir, c.jobs.tasks[index]) catch {
+        std.sys.IoError { kind, path } => { c.session.fault = "Cannot save background task at $path: ${kind.message()}" }
+    }
+    c.session.dirty = true
+}
+
+pub fn Chat.reconcile_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
+    if c.jobs.tasks.is_empty() { return }
+    for row in move tasks.account(mut c.session.meta, c.jobs.tasks, c.session.history) { c.record_row(move row) }
+    for i in tasks.reconcile(mut c.jobs.tasks, c.session.history) { c.save_task(i) }
+    if c.jobs.reports.pending() { c.jobs.reports.reconcile(tasks.pending_agent(c.jobs.tasks)) }
+}
+
+pub fn Chat.task_index(c: Chat, id: str) -> Option<u64> {
+    for i in 0..c.jobs.tasks.len() { if tasks.id(c.jobs.tasks[i]) == id { return .Some(i) } }
+    .None
+}
+
+pub fn Chat.task_page(c: Chat, page: tasks.Page) -> shell.Read needs { std.sys.Fs } {
+    for job in c.jobs.shells {
+        if job.snapshot.task_id == page.task_id { return job.output(page.offset, page.limit) }
+    }
+    .Error("Shell output is unavailable.")
+}
+
+/// Receipt state advances only after the corresponding history entry is durable.
+pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
+    if c.jobs.tasks.is_empty() { return }
+    c.reconcile_tasks()
+    for i in tasks.pending_indices(c.jobs.tasks) {
+        let issue = tasks.delivery_error(c.jobs.tasks[i], c.session.history)
+        if issue != "" { c.session.fault = issue; return }
+        match tasks.report(c.jobs.tasks[i]) {
+            .Skip => continue
+            .Message(report) => c.record("UserMessage", report)
+            .Shell(request) => {
+                let page = c.task_page(request)
+                let report = tasks.shell_report(mut c.jobs.tasks[i], page)
+                if report.is_null() { c.save_task(i) }
+                else { c.record("UserMessage", report) }
+            }
+        }
+        if c.session.fault != "" { return }
+    }
+    c.reconcile_tasks()
+    c.jobs.reports = .None
+}
+
+pub fn Chat.turn_metadata(mut c: Chat, end: flow.TurnEnd) needs { std.sys.Clock, std.sys.Fs } {
+    if c.run.started <= 0.0 { return }
+    let elapsed = kc.now() - c.run.started
+    c.run.started = 0.0
+    let baseline = std.mem.replace(mut c.run.baseline, .Null)
+    if end is .Failed(_) { return }
+    let interrupted = end is .Interrupted(_)
+    let partial = interrupted || end is .MaxTokens(_)
+    let usage: Vec<std.json.Value> = []
+    let name = json.str(c.model.current, "model_name")
+    let provider: std.json.Value = .Null
+    for i in c.run.first_line..c.session.history.len() {
+        if json.str(c.session.history[i], "type") != "AssistantMessage" { continue }
+        let .Some(data) = c.session.history[i].get_view("data") else { continue }
+        if json.str(data, "stop_reason") == "error" { continue }
+        let step = json.get(data, "usage")
+        if !step.is_object() { continue }
+        // Billing follows the last reported model and route. Labels stay with the selection.
+        if !json.str(step, "model_name").is_empty() { name = json.str(step, "model_name") }
+        if !json.get(step, "provider").is_null() { provider = json.get(step, "provider") }
+        usage.push(move step)
+    }
+    let steps = usage.len()
+    let metadata = json.obj([
+        ("model_name", json.s(name)),
+        ("provider", provider), ("model_label", json.get(c.model.current, "model_label")),
+        ("provider_label", json.get(c.model.current, "provider_label")), ("step_count", json.u(steps)), ("task_duration_s", json.f(elapsed))
+    ])
+    if !usage.is_empty() { json.set(mut metadata, "usage", ctx.task_usage(usage, c.run.cache.average())) }
+    if c.surface == .Child {
+        json.set(mut metadata, "sub_agent_name", json.s(c.session.agent))
+        let description = if c.jobs.child is .Some(run) { run.description.clone() }
+            else { json.str(json.get(c.session.meta, "sub_agent_state"), "sub_agent_desc") }
+        if !description.is_empty() { json.set(mut metadata, "description", json.s(description)) }
+    }
+    c.jobs.metadata = metadata.clone()
+    if steps > 0 || !interrupted {
+        c.record("TaskMetadataItem", json.obj([("main_agent", metadata), ("is_partial", json.b(partial)),
+            ("sub_agent_task_metadata", json.arr([])), ("created_at", json.s(kc.iso()))]))
+    }
+    if interrupted { return }
+    let files = files.changes_since(baseline, json.get(c.session.meta, "file_change_summary"))
+    if !files.is_empty() {
+        c.record("TaskFileChangeSummaryEntry", json.obj([("files", json.arr(files)), ("created_at", json.s(kc.iso()))]))
+    }
+}
+
+pub fn Chat.task_activity(mut c: Chat, move event: tasks.ActivityEvent) {
+    if c.jobs.child.is_some() { c.jobs.activity.push(move event) }
+}

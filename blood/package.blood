@@ -1,0 +1,35 @@
+Package {
+    name: "klaude"
+    version: "2.44.0"
+    entry: "klaude.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["kc_tui_*", "kc_shell_*", "kc_peer_*", "kc_http_*", "kc_io_*", "kc_mcp_*", "kc_ws_*"]
+        common: Link { c_sources: ["net/transport.c", "llm/ws.c", "tui/terminal.c", "shell/posix.c", "peer/posix.c", "mcp/posix.c"], libs: ["curl"] }
+    }
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "vt", source: .Blood }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

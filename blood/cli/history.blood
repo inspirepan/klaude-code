@@ -1,0 +1,65 @@
+namespace klaude
+
+priv fn history_require_idle(home: str, id: str) needs { std.sys.Fs } fails { StartupExit } {
+    if sessions.active(home, id) {
+        fail StartupExit { message: "Session $id is already open in another Klaude process; return to its terminal" }
+    }
+}
+
+// Empty sessions are still valid explicit targets. The history picker hides them.
+priv fn startup_history(home: str, cwd: str, row: std.json.Value) -> bool needs { std.sys.Fs } {
+    let work = json.str(row, "work_dir")
+    if work != cwd && (std.sys.Fs.resolve(work) ?? "") != cwd { return false }
+    let id = json.str(row, "id")
+    let dir = sessions.dir(home, cwd, id)
+    if dir == "" { return false }
+    if json.i64(row, "messages_count") > 0 || json.get(row, "user_messages").len() > 0 { return true }
+    for key in ["follow_up_queue", "pending_follow_ups", "headless_queued_turn", "headless_queued_prompt"] {
+        if json.get(row, key).len() > 0 { return true }
+    }
+    for path in ["$dir/events.jsonl", tui.draft_path(tui.input_dir(home, cwd), id)] {
+        match try std.sys.Fs.stat(path) {
+            .Ok(file) => if file.len > 0 { return true }
+            .Err(err) => if !(err.kind is .NotFound) { return true }
+        }
+    }
+    false
+}
+
+priv struct HistoryFile {
+    path: str
+    size: u64 = 0
+    modified: i64 = 0
+}
+
+// Read previews only when their on-disk stamp changes.
+priv fn history_refresh(home: str, id: str, mut file: HistoryFile, include_bash: bool) -> tui.SessionUpdate
+    needs { std.sys.Fs } {
+    let update = tui.SessionUpdate { active: sessions.active(home, id) }
+    let size = 0u64
+    let modified = 0i64
+    if (try std.sys.Fs.stat(file.path)) is .Ok(st) {
+        size = st.len
+        modified = st.modified.ns
+    }
+    if file.size != size || file.modified != modified {
+        file.size = size
+        file.modified = modified
+        update.preview = .Some(sessions.preview(file.path, size, include_bash))
+    }
+    update
+}
+
+priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals } fails { StartupExit } {
+    let rows = sessions.browse(home, "").filter { row => startup_history(home, cwd, row) }
+    let files = rows.map { row => HistoryFile { path: "${sessions.dir(home, cwd, json.str(row, "id"))}/events.jsonl" } }
+    let id = tui.pick_session(rows, theme) { i, include_bash =>
+        history_refresh(home, json.str(rows[i], "id"), mut files[i], include_bash)
+    }
+    if id == "" { fail StartupExit { code: 0 } }
+    history_require_idle(home, id)?
+    let selected = sessions.resolve(rows, id)
+    json.set(mut selected, "work_dir", json.s(cwd))
+    selected
+}

@@ -1,0 +1,56 @@
+namespace sessions
+
+priv const SESSION_PREVIEW_BYTES: u64 = 128 * 1024
+
+priv fn session_preview_text(data: std.json.Value, bash: bool) -> str {
+    let text = kc.session_text(data, " ")
+    if bash { text = kc.bash_input(text) }
+    let plain = session_one_line(text)
+    if bash && plain != "" { plain = "!$plain" }
+    plain[0..strings.offset(plain, 2048)].clone()
+}
+
+// Only a command without a user-message fallback can require an earlier
+// window: its stdout may have pushed the start of the record out of view.
+pub fn preview(path: str, size: u64, include_bash: bool) -> str needs { std.sys.Fs } {
+    if size == 0 { return "" }
+    let fd = std.sys.Fs.open(path, .Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let command = ""
+    let end = size
+    let next = size
+    while next > 0 {
+        let offset = next.saturating_sub(SESSION_PREVIEW_BYTES)
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, next - offset) ?? return ""
+        let at = chunk.len()
+        while at > 0 {
+            let newline = std.bytes.rfind_byte(chunk[..at], '\n')
+            if newline.is_none() && offset > 0 { break }
+            let start = if newline is .Some(pos) { pos + 1 } else { 0 }
+            let stop = end
+            at = start.saturating_sub(1)
+            end = offset + at
+            // The suffix after the last newline is an unfinished append.
+            if stop == size || offset + start >= stop { continue }
+            let row = if stop <= next {
+                std.json.Value.parse_bytes(chunk[start..stop - offset]) ?? continue
+            } else {
+                let line = std.sys.Fs.read_exact_at(fd, offset + start, stop - offset - start) ?? return ""
+                std.json.Value.parse_bytes(line) ?? continue
+            }
+            let kind = json.str(row, "type")
+            if kind == "RewindEntry" { return command }
+            let .Some(data) = row.get_view("data") else { continue }
+            if next == size && kind == "AssistantMessage" {
+                let text = session_preview_text(data, false)
+                if text != "" { return text }
+            } else if include_bash && command == "" && kind == "UserMessage" && json.str(data, "source") == "bash_mode" {
+                command = session_preview_text(data, true)
+                if next != size && command != "" { return command }
+            }
+        }
+        if !include_bash || command != "" { break }
+        next = offset
+    }
+    command
+}

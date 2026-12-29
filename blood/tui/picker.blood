@@ -1,0 +1,487 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv enum TuiMenu {
+    Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Subagents, Operation, Logout, Login
+}
+
+priv struct ModelOption {
+    name: str
+    effort: str
+    default_effort: str
+    efforts: Vec<str>
+    speeds: Vec<str>
+}
+
+priv fn tui_model_level(model: ModelOption) -> str {
+    strings.or_else(model.effort, model.default_effort)
+}
+
+priv struct SessionLabel {
+    directory: str
+    time: str
+    row: u64
+    fallback: str
+    include_bash: bool
+}
+
+priv enum PickerData {
+    Plain
+    Model(ModelOption)
+    Session(SessionLabel)
+    Pivot(str)
+    Subagent { models: Option<Vec<std.json.Value>>, current: str, description: str }
+}
+
+priv struct TuiItem {
+    id: str
+    label: str
+    search: str = ""
+    detail: str = ""
+    group: str = ""
+    disabled: bool = false
+    current: bool = false
+    task_index: u64 = 0
+    data: PickerData = .Plain
+}
+
+priv struct TuiPicker {
+    kind: TuiMenu
+    title: str
+    items: Vec<TuiItem> = []
+    query: TuiEditor = TuiEditor {}
+    visible: Vec<u64> = []
+    selected: u64 = 0
+    top: u64 = 0
+    speed: str = ""
+    save_default: bool = false
+    allow_save: bool = true
+    efforts: Map<str, str> = Map<str, str>.new()
+    target: str = ""
+    split: u64 = 0
+}
+
+priv fn tui_search_key(text: str) -> str {
+    let key = ""
+    for c in text.chars() { if std.text.is_alphanumeric(c) { key.push_char(c) } }
+    key
+}
+
+priv fn tui_search_part(haystack: str, token: str) -> bool {
+    if haystack.contains(token) { return true }
+    let key = tui_search_key(token)
+    key != "" && tui_search_key(haystack).contains(key)
+}
+
+priv fn tui_selector_match(text: str, token: str) -> bool {
+    let at = token.rfind("@") ?? 0
+    if at == 0 || at + 1 == token.len() { return tui_search_part(text, token) }
+    let selector = text.split_whitespace().get(0) ?? ""
+    let split = selector.rfind("@") ?? 0
+    split > 0 && split + 1 < selector.len() &&
+        tui_search_part(selector[0..split], token[0..at]) && tui_search_part(selector[split + 1..], token[at + 1..])
+}
+
+priv fn tui_matches(kind: TuiMenu, item: TuiItem, tokens: Vec<str>, fallback: bool) -> bool {
+    if tokens.is_empty() { return true }
+    let text = std.text.lower(strings.or_else(item.search, item.label))
+    if kind == .Session { text.push(" ${std.text.lower(item.detail)}") }
+    if kind == .History {
+        for token in tokens { if !fuzzy.is_subseq(token, text, .Fold) { return false } }
+        return true
+    }
+    if kind == .Model && !tokens.any({ s => s.contains("@") }) &&
+        std.text.lower(item.label).split_whitespace() == tokens { return true }
+    for token in tokens {
+        if tui_selector_match(text, token) { continue }
+        if fallback && !token.contains("@") && (tui_search_part(std.text.lower(item.label), token) ||
+            tui_search_part(std.text.lower(item.group), token)) { continue }
+        return false
+    }
+    true
+}
+
+priv fn tui_filter(mut picker: TuiPicker) {
+    let tokens = std.text.lower(picker.query.text).split_whitespace()
+    picker.visible = []
+    picker.top = 0
+    let selected = picker.items.len()
+    // Keep catalog order. Loose display labels are a fallback for an empty result.
+    for fallback in [false, true] {
+        if fallback && (picker.kind != .Model || !picker.visible.is_empty()) { break }
+        for i in 0..picker.items.len() {
+            let item = picker.items[i]
+            if !tui_matches(picker.kind, item, tokens, fallback) { continue }
+            if !item.disabled && (selected == picker.items.len() || (tokens.is_empty() && item.current)) {
+                selected = picker.visible.len()
+            }
+            picker.visible.push(i)
+        }
+    }
+    picker.selected = if selected < picker.visible.len() { selected } else { 0 }
+}
+
+priv fn tui_focus(mut picker: TuiPicker, down: bool, wrap: bool = true) {
+    let n = picker.visible.len()
+    let i = picker.selected
+    for _ in 0..n {
+        if !wrap && (if down { i + 1 >= n } else { i == 0 }) { return }
+        i = (i + if down { 1 } else { n - 1 }) % n
+        if !picker.items[picker.visible[i]].disabled {
+            picker.selected = i
+            return
+        }
+    }
+    if picker.kind == .Session && n > 0 {
+        picker.selected = (picker.selected + if down { 1 } else { n - 1 }) % n
+    }
+}
+
+priv fn tui_chosen(picker: TuiPicker) -> Option<TuiItem> {
+    if picker.selected >= picker.visible.len() { return .None }
+    let item = picker.items[picker.visible[picker.selected]]
+    if item.disabled { return .None }
+    .Some(item.clone())
+}
+
+priv fn tui_models(rows: Vec<std.json.Value>, query: str, current: str) -> TuiPicker {
+    let picker = TuiPicker { kind: .Model, title: "Switch Model" }
+    for row in rows {
+        let id = strings.or_else(json.first(row, ["selector", "model_name", "model_id"]), tui_string(row))
+        if id == "" { continue }
+        let label = strings.or_else(json.first(row, ["model_label", "label", "model_name", "model_id"]), id)
+        let group = json.first(row, ["provider_label", "provider_name", "provider"])
+        let provider = json.first(row, ["provider_name", "provider"])
+        let is_current = json.bool(row, "current") || id == current
+        if is_current { picker.speed = json.str(row, "speed") }
+        let name = strings.or_else(json.str(row, "model_name"), id.splitn("@", 2)[0])
+        let model_id = json.str(row, "model_id")
+        let aliases = std.text.join(json.strings(row, "model_alias"), " ")
+        picker.items.push(TuiItem {
+            search: "$id $name $aliases $model_id $provider", id, label, group,
+            disabled: json.bool(row, "disabled"), current: is_current,
+            data: .Model(.{
+                name, effort: json.str(row, "effort"), default_effort: json.str(row, "default_effort"),
+                efforts: json.strings(row, "supported_efforts"), speeds: json.strings(row, "supported_speeds")
+            })
+        })
+    }
+    tui_set_input(mut picker.query, query)
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_model_step(mut picker: TuiPicker, key: TuiKey) {
+    let .Some(item) = tui_chosen(picker) else { return }
+    let .Model(model) = item.data else { return }
+    if key is .Tab {
+        let speeds = model.speeds
+        if speeds.len() == 0 { return }
+        let i = speeds.index_of(picker.speed) ?? speeds.len()
+        picker.speed = if i == speeds.len() { speeds[0].clone() }
+            else if i + 1 == speeds.len() { "" } else { speeds[i + 1].clone() }
+        return
+    }
+    let choices = model.efforts
+    if choices.len() <= 1 { return }
+    let effort = tui_model_level(model)
+    let i = choices.index_of(effort) ?? 0
+    let at = if key is .Left { i.saturating_sub(1) } else { tui_min(i + 1, choices.len() - 1) }
+    if i == at { return }
+    if picker.allow_save { picker.efforts.put(item.id.clone(), choices[at].clone()) }
+    let slot = picker.visible[picker.selected]
+    model.effort = choices[at].clone()
+    picker.items[slot].data = .Model(move model)
+}
+
+priv fn tui_model_selector(item: TuiItem, speed: str) -> str {
+    let .Model(model) = item.data else { return item.id.clone() }
+    let effort = model.effort
+    let quick = model.speeds.contains(speed)
+    if effort == "" && !quick { return item.id.clone() }
+    let parts = item.id.splitn("@", 2)
+    let selector = model.name.clone()
+    if effort != "" && effort != model.default_effort { selector.push(":$effort") }
+    if quick && speed != "" { selector.push(":$speed") }
+    if parts.len() > 1 { selector.push("@${parts[1]}") }
+    selector
+}
+
+@derive(Copy, Eq)
+priv enum TuiPick { Cancel, Changed, Accept }
+
+priv fn tui_pick_key(mut picker: TuiPicker, key: TuiKey) -> TuiPick {
+    match key {
+        .Eof | .Ctrl(3) | .Ctrl(4) | .Ctrl(17) | .Ctrl(12) => return .Cancel
+        .Esc if picker.kind == .History || picker.query.text == "" => return .Cancel
+        .Esc => {
+            tui_set_input(mut picker.query, "")
+            tui_filter(mut picker)
+        }
+        .Ctrl(19) if picker.kind != .Model || !picker.allow_save => ()
+        .Tab if picker.kind == .Session || picker.kind == .Rewind || picker.kind == .Fork => {
+            if tui_chosen(picker) is .Some(_) { return .Accept }
+        }
+        .Enter | .Ctrl(19) => {
+            if tui_chosen(picker) is .Some(_) {
+                picker.save_default = key is .Ctrl(19)
+                return .Accept
+            }
+        }
+        .Up | .Down | .Ctrl(14) | .Ctrl(16) => tui_focus(mut picker, key is .Down | .Ctrl(14))
+        .PageUp | .PageDown => {
+            for _ in 0..5 { tui_focus(mut picker, key is .PageDown) }
+        }
+        .Left | .Right | .Tab if picker.kind == .Model => tui_model_step(mut picker, key)
+        .Tab | .Backtab => tui_focus(mut picker, key is .Tab)
+        _ => {
+            let revision = picker.query.revision
+            tui_edit(mut picker.query, key)
+            if revision != picker.query.revision { tui_filter(mut picker) }
+        }
+    }
+    .Changed
+}
+
+priv fn tui_picker_query(picker: TuiPicker, theme: TuiTheme, hint: str) -> str {
+    let value = if picker.query.text == "" { tui_paint(theme, .ItalicGrey, hint) } else { tui_single(picker.query.text) }
+    "${tui_paint(theme, .Grey, "/ ")}$value"
+}
+
+priv fn tui_picker_key_hint(theme: TuiTheme, key: str, action: str, enabled: bool = true) -> str {
+    if !enabled { return std.text.repeat(" ", tui_width("$key $action")) }
+    "${tui_paint(theme, .Blue, key)}${tui_paint(theme, .Grey, " $action")}"
+}
+
+// Walk backward by displayed lines. A provider heading belongs to its first visible model.
+priv fn tui_model_start(picker: TuiPicker, end: u64, cap: u64) -> u64 {
+    let i = end
+    let used = 0u64
+    let group = ""
+    while i > 0 {
+        let item = picker.items[picker.visible[i - 1]]
+        used += if item.detail == "" { 1 } else { 2 }
+        if item.group != "" && item.group != group { used += 1 }
+        if used > cap && i < end { break }
+        group = item.group.clone()
+        i -= 1
+    }
+    i
+}
+
+@derive(Copy)
+priv struct TuiPickerLayout {
+    cap: u64
+    offset: u64
+    effort: bool = false
+    speed: bool = false
+    hints: bool = true
+    gap: bool = true
+}
+
+priv fn tui_picker_layout(mut picker: TuiPicker, size: TuiSize) -> TuiPickerLayout {
+    if picker.kind != .Model {
+        let cap = tui_max(1, tui_min(16, size.rows.saturating_sub(6)))
+        let per = if picker.kind == .Copy { 3u64 } else { 2u64 }
+        let n = tui_max(1, cap / per)
+        let offset = tui_min(picker.selected.saturating_sub(n / 2), picker.visible.len().saturating_sub(n))
+        return TuiPickerLayout { cap, offset }
+    }
+    // Size the panel from the whole catalog, independent of focus and filter.
+    let height = 0u64
+    let group = ""
+    let effort_row = false
+    let speed_row = false
+    for item in picker.items {
+        if item.group != "" && item.group != group { height += 1 }
+        group = item.group.clone()
+        height += if item.detail == "" { 1 } else { 2 }
+        if item.data is .Model(model) {
+            effort_row = effort_row || model.efforts.len() > 1
+            speed_row = speed_row || model.speeds.len() > 0
+        }
+        if height >= 16 && effort_row && speed_row { break }
+    }
+    effort_row = effort_row && size.rows >= 8
+    speed_row = speed_row && size.rows >= (if effort_row { 9 } else { 8 })
+    // Keep at least three list rows before spending space on controls or hints.
+    let room = size.rows.saturating_sub(4 + (if effort_row { 1u64 } else { 0u64 }) + (if speed_row { 1u64 } else { 0u64 }))
+    let reserved = tui_min(2, room.saturating_sub(3))
+    let cap = tui_max(1, tui_min(tui_min(16, height), room.saturating_sub(reserved)))
+    let end = picker.visible.len()
+    let first = tui_model_start(picker, tui_min(end, picker.selected + 1), cap)
+    let last = tui_min(picker.selected, tui_model_start(picker, end, cap))
+    picker.top = tui_max(first, tui_min(picker.top, last))
+    TuiPickerLayout { cap, offset: picker.top, effort: effort_row, speed: speed_row, hints: reserved >= 1, gap: reserved == 2 }
+}
+
+priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
+    if picker.kind == .Providers { return tui_provider_rows(picker, theme, size) }
+    if picker.kind == .Session { return tui_session_rows(picker, theme, size) }
+    let hint = if picker.kind == .Model { "type to filter models" } else { "type to filter" }
+    let rows: Vec<str> = [tui_picker_query(picker, theme, hint)]
+    let accept = if picker.kind == .Rewind || picker.kind == .Fork { "enter/tab" } else { "enter" }
+    let footer = tui_paint(theme, .BoldGrey, "  Keyboard: ")
+    footer.push(tui_picker_key_hint(theme, "↑/↓", "Navigate"))
+    footer.push(tui_picker_key_hint(theme, "  $accept", "Select"))
+    let extra: Vec<str> = []
+    let layout = tui_picker_layout(mut picker, size)
+    let cap = layout.cap
+    if picker.kind == .Model {
+        let effort = ""
+        let speed = ""
+        if tui_chosen(picker) is .Some(item) && item.data is .Model(model) {
+            let efforts = model.efforts
+            let speeds = model.speeds
+            if layout.effort && efforts.len() > 1 {
+                let active = tui_model_level(model)
+                let slider = tui_paint(theme, .Grey, "  Effort  ")
+                slider.push(tui_paint(theme, if efforts[0] == active { .Rule } else { .Blue }, "‹ "))
+                for level in efforts {
+                    let selected = active == level
+                    slider.push(if selected { tui_paint(theme, .BoldYellow, "● ") } else { tui_paint(theme, .Rule, "○ ") })
+                    slider.push(tui_paint(theme, if selected { .BoldYellow } else { .Grey }, "${tui_single(level)}  "))
+                }
+                slider.push(tui_paint(theme, if efforts[efforts.len() - 1] == active { .Rule } else { .Blue }, "›"))
+                effort = move slider
+            }
+            if layout.speed && speeds.len() > 0 {
+                let active = if speeds.contains(picker.speed) { tui_single(picker.speed) } else { "standard" }
+                let choices: Vec<str> = ["standard"]
+                choices.append_cloned(speeds)
+                speed = tui_paint(theme, .Grey, "  Speed   ")
+                for choice in choices {
+                    if choice != "standard" { speed.push(tui_paint(theme, .Rule, " · ")) }
+                    speed.push(tui_paint(theme, if choice == active { .BoldYellow } else { .Grey }, tui_single(choice)))
+                }
+            }
+        }
+        if layout.effort {
+            footer.push(tui_picker_key_hint(theme, "  ←/→", "Effort", effort != ""))
+            extra.push(move effort)
+        }
+        if layout.speed {
+            footer.push(tui_picker_key_hint(theme, "  tab", "Speed", speed != ""))
+            extra.push(move speed)
+        }
+        if picker.allow_save { footer.push(tui_picker_key_hint(theme, "  ctrl-s", "Save default")) }
+    }
+    footer.push(tui_picker_key_hint(theme, "  esc", "Cancel"))
+    let group = ""
+    for i in layout.offset..picker.visible.len() {
+        if rows.len() > cap { break }
+        let item = picker.items[picker.visible[i]]
+        if item.group != group {
+            group = item.group.clone()
+            if group != "" {
+                if rows.len() < cap { rows.push(tui_paint(theme, .Yellow, "   ${tui_single(group)}")) }
+                else if picker.kind == .Model && i != picker.selected { break }
+            }
+        }
+        let pointed = i == picker.selected && !item.disabled
+        let tone: TuiTone = if pointed { .Green } else if item.disabled { .Grey } else { .Normal }
+        let mark = if pointed { " → " } else { "   " }
+        let label = tui_paint(theme, tone, "$mark  ${tui_single(item.label)}")
+        if item.data is .Model(model) {
+            let effort = tui_model_level(model)
+            if effort != "" { label.push(tui_paint(theme, .Grey, " · ${tui_single(effort)}")) }
+            if picker.speed != "" && model.speeds.contains(picker.speed) {
+                label.push(tui_paint(theme, .Grey, " · "))
+                label.push(tui_paint(theme, .Yellow, tui_single(picker.speed)))
+            }
+        }
+        if item.current { label.push(tui_paint(theme, .Grey, " · (current)")) }
+        rows.push(label)
+        if item.detail != "" && rows.len() <= cap {
+            rows.push(tui_paint(theme, .Grey, "     ${tui_single(item.detail)}"))
+        }
+    }
+    if picker.visible.len() == 0 { rows.push(tui_paint(theme, .Dim, "  No matches")) }
+    if picker.kind == .Model {
+        for _ in rows.len()..cap + 1 { rows.push("") }
+        if size.rows < 5 { return [tui_clip(rows[1], size.cols)] }
+    }
+    tui_append(mut rows, extra)
+    if layout.gap { rows.push("") }
+    if layout.hints { rows.push(footer) }
+    tui_border(theme, size.cols, picker.title, rows)
+}
+
+// Before runtime startup the selector owns the terminal by itself.
+priv fn blocking_pick(mut picker: TuiPicker, preference: str = "") -> str
+    needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
+    tui_pick_loop(mut picker, preference) { _ => false }?
+}
+
+priv fn tui_pick_loop(mut picker: TuiPicker, preference: str, refresh: (mut TuiPicker) -> bool) -> str
+    needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
+    if picker.items.len() == 0 { return "" }
+    let theme = tui_theme(preference)
+    let auto = tui_auto_theme(theme, preference)
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close()?
+    if !KcTui.enter() { return "" }
+    defer KcTui.leave()
+    if auto { tui_probe_background() }
+    kc.out("\x1b[?25l\x1b[?2004h\x1b[=0;1u")
+    defer kc.out("\r\x1b[J\x1b[0m\x1b[?2004l\x1b[?25h")
+    let input = TuiInput {}
+    let dimensions = 0u64
+    let refresh_at = 0u64
+    let dirty = true
+    loop {
+        if picker.kind == .Session && KcTui.millis() >= refresh_at {
+            if refresh(mut picker) { dirty = true }
+            refresh_at = KcTui.millis() + 1000
+        }
+        let size = tui_size()
+        let next = size.cols * 65536 + size.rows
+        if dirty || next != dimensions {
+            let lines = tui_picker_rows(mut picker, theme, size)
+            let n = tui_min(lines.len(), size.rows)
+            let frame = "\r\x1b[J"
+            for i in 0..n {
+                if i > 0 { frame.push("\r\n") }
+                frame.push(tui_clip(lines[i], size.cols))
+            }
+            if n > 1 { frame.push("\x1b[${n - 1}A") }
+            kc.out("$frame\r")
+            dimensions = next
+            dirty = false
+        }
+        tui_read(mut input, 40)
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return "" }
+        while input.keys.pop_front() is .Some(key) {
+            if key is .Eof { return "" }
+            if key is .Light | .Dark {
+                if auto {
+                    theme = if key is .Light { .Light } else { .Dark }
+                    dirty = true
+                }
+                continue
+            }
+            if picker.kind == .Session && (key is .Enter | .Tab) {
+                let before = picker.visible.get(picker.selected) ?? picker.items.len()
+                if refresh(mut picker) {
+                    dirty = true
+                    if before != (picker.visible.get(picker.selected) ?? picker.items.len()) { continue }
+                }
+            }
+            match tui_pick_key(mut picker, key) {
+                .Cancel => return ""
+                .Accept => {
+                    let .Some(item) = tui_chosen(picker) else { continue }
+                    if picker.kind == .Model { return tui_model_selector(item, picker.speed) }
+                    return item.id
+                }
+                .Changed => dirty = true
+            }
+        }
+    }
+}
+
+pub fn pick_model(rows: Vec<std.json.Value>, query: str, current: str, theme: str) -> str
+    needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } {
+    let picker = tui_models(rows, query, current)
+    blocking_pick(mut picker, theme) ?? ""
+}

@@ -1,0 +1,155 @@
+namespace prompts
+
+priv fn prompt_model_rows(config: std.json.Value) -> Vec<std.json.Value> {
+    json.array(cfg.inventory(config, false), "models")
+}
+
+pub fn agent_inventory(config: std.json.Value) -> Vec<std.json.Value> {
+    let main_model = cfg.format_preference(json.get(config, "main_model"))
+    if main_model == "" { main_model = "(not configured)" }
+    let agents: Vec<std.json.Value> = [json.obj([
+        ("name", json.s("main")),
+        ("summary", json.s("The full coding agent: all tools, full system prompt. Default for `klaude run`.")),
+        ("model", json.s(main_model)), ("tools", json.s("all main-agent tools")), ("model_note", json.s("")),
+    ])]
+    let configured = json.get(config, "sub_agent_models")
+    for profile in profiles() {
+        let name = json.str(profile, "name")
+        let tools = std.text.join(prompt_strings(json.get(profile, "tool_set")), ", ")
+        if tools == "" { tools = "main-agent tool set" }
+        let preference = json.get(configured, name)
+        let model = cfg.format_preference(preference)
+        let note = ""
+        if model == "" { model = main_model.clone() }
+        else if cfg.preference_candidates(config, preference).is_empty() {
+            note = "configured '$model' is unavailable"
+            model = main_model.clone()
+        }
+        let summary = std.text.join(json.str(profile, "invoker_summary").split_whitespace(), " ")
+        agents.push(json.obj([
+            ("name", json.s(name)), ("summary", json.s(summary)), ("model", json.s(model)),
+            ("tools", json.s(tools)), ("model_note", json.s(note)),
+        ]))
+    }
+    agents
+}
+
+pub fn guide(config: std.json.Value) -> str {
+    let lines: Vec<str> = [PROMPT_GUIDE_HEAD, ""]
+    for agent in agent_inventory(config) {
+        let name = json.str(agent, "name")
+        let summary = json.str(agent, "summary")
+        let tools = json.str(agent, "tools")
+        let model = json.str(agent, "model")
+        let note = json.str(agent, "model_note")
+        if note != "" { model.push("; $note") }
+        lines.push("- `$name` — $summary (tools: $tools; model: $model)")
+    }
+    lines.push("\n## Available models\n")
+    for model in prompt_model_rows(config) {
+        let selector = json.str(model, "selector")
+        if selector != "" { lines.push("- `$selector`") }
+    }
+    lines.push("")
+    lines.push(PROMPT_GUIDE_TAIL.clone())
+    std.text.join(lines, "\n")
+}
+
+priv fn prompt_types_section() -> str {
+    let lines: Vec<str> = []
+    for profile in profiles() {
+        let name = json.str(profile, "name")
+        let summary = json.str(profile, "invoker_summary").trim().replace("\n", "\n  ")
+        let tools = std.text.join(prompt_strings(json.get(profile, "tool_set")), ", ")
+        if tools == "" { tools = "inherited from parent" }
+        lines.push("- type:$name: $summary\n  (Tools: $tools)")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn prompt_model_guide(config: std.json.Value) -> str {
+    let providers = json.obj([])
+    for row in prompt_model_rows(config) {
+        let name = json.str(row, "model_name")
+        let provider = json.str(row, "provider")
+        if name == "" { continue }
+        let served = prompt_strings(json.get(providers, name))
+        if !served.contains(provider) { served.push(move provider) }
+        json.set(mut providers, name, prompt_string_array(served))
+    }
+    let names = json.keys(providers)
+    names.sort()
+    let rendered: Vec<str> = []
+    let groups = json.obj([])
+    for name in names {
+        rendered.push("`$name`")
+        let served = prompt_strings(json.get(providers, name))
+        if served.len() < 2 { continue }
+        served.sort()
+        let key = std.text.join(served, ", ")
+        let group = json.array(groups, key)
+        group.push(json.s("`$name`"))
+        json.set(mut groups, key, json.arr(group))
+    }
+    if rendered.is_empty() { rendered.push("(no currently available configured models were found)") }
+    let lines: Vec<str> = [
+        "Model override:",
+        "- Optional `model` may be any selector below. Use an unqualified name such as `sonnet`; append `@provider` only when provider routing matters.",
+        "- If omitted, the sub-agent uses its configured default, or inherits the main agent model when it has none.",
+        "", "Available models: ${std.text.join(rendered, ", ")}",
+    ]
+    let keys = json.keys(groups)
+    if !keys.is_empty() {
+        keys.sort()
+        let labels: Vec<str> = []
+        for key in keys { labels.push("${std.text.join(prompt_strings(json.get(groups, key)), ", ")} ($key)") }
+        lines.push("\nModels served by multiple providers: ${std.text.join(labels, "; ")}")
+    }
+    let tree = json.str(config, "sub_agent_model_decision_tree").trim()
+    if tree == "" { tree = PROMPT_FALLBACK_DECISION_TREE.clone() }
+    lines.push("\nDecision tree:\n$tree")
+    std.text.join(lines, "\n")
+}
+
+priv fn prompt_read_limit(key: str, fallback: i64) -> str needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty(key) ?? ""
+    let n = std.num.parse_i64(text.trim()) ?? fallback
+    "$n"
+}
+
+priv fn prompt_schemas(names: Vec<str>, config: std.json.Value)
+    -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let catalog = json.parse(PROMPT_SCHEMAS)
+    let result: Vec<std.json.Value> = []
+    for name in names {
+        let schema = json.get(catalog, name)
+        let path = json.str(schema, "resource")
+        if path != "" {
+            let text = kc.asset(path)
+            if name == "Read" {
+                text = text.replace(r#"${line_cap}"#, prompt_read_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000))
+                text = text.replace(r#"${char_limit_per_line}"#, "2000")
+                text = text.replace(r#"${max_chars}"#, prompt_read_limit("KLAUDE_READ_MAX_CHARS", 50000))
+            } else if name == "Agent" {
+                text = text.replace(r#"${types_section}"#, prompt_types_section())
+                text = text.replace(r#"${model_selection_guide}"#, prompt_model_guide(config))
+            }
+            json.remove(mut schema, "resource")
+            json.set(mut schema, "description", json.s(text))
+        }
+        result.push(move schema)
+    }
+    result
+}
+
+pub fn configured_tools(model: std.json.Value, agent: str, vanilla: bool, config: std.json.Value)
+    -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    prompt_schemas(tool_names(model, agent, vanilla), config)
+}
+
+priv fn prompt_tools(model: std.json.Value, agent: str, vanilla: bool) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env } {
+    let names = tool_names(model, agent, vanilla)
+    let config = if names.contains("Agent") { cfg.load(kc.home()) } else { std.json.Value.Null }
+    prompt_schemas(names, config)
+}

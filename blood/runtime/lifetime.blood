@@ -1,0 +1,149 @@
+namespace runtime
+
+pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value, surface: flow.Surface) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = json.str(meta, "id")
+    if sessions.dir(live.home, json.str(meta, "work_dir"), id) == "" { return "Invalid session id" }
+    if live.index(id) is .Some(_) { return "Session is already open" }
+    if !sessions.lock(mut locks, live.home, id) { return "Session is already in use: $id" }
+    let stored = sessions.read_meta(sessions.dir(live.home, json.str(meta, "work_dir"), id))
+    let fresh = if stored.is_null() { meta.clone() } else { stored.clone() }
+    json.set(mut fresh, "id", json.s(id))
+    json.set(mut fresh, "work_dir", json.get(meta, "work_dir"))
+    if surface == .Terminal || surface == .Acp { json.set(mut fresh, "unattended", json.b(false)) }
+    let provider = if surface == .Child && live.index(json.str(fresh, "parent_session_id")) is .Some(parent) {
+        json.str(live.chats[parent].model.current, "provider_name")
+    } else { "" }
+    let chat = chat_load(live.home, fresh, surface, live.settings.config, live.vanilla, provider)
+    if surface == .Acp { chat.acp.sid = id.clone() }
+    chat.jobs.tasks = tasks.load(chat.session.dir, id, true) catch {
+        std.sys.IoError { kind, path } => {
+            sessions.unlock(mut locks, id)
+            return "Cannot read tasks at $path: ${kind.message()}"
+        }
+    }
+    chat.load_shells()
+    chat.reconcile_tasks()
+    chat.jobs.reports.reconcile(tasks.pending_agent(chat.jobs.tasks))
+    if chat.jobs.reports.pending() { chat.turn.recovered_work() }
+    if surface != .Child && live.default_model != "" && !chat.select(live.settings.config, live.default_model) {
+        sessions.unlock(mut locks, id)
+        return "Model is unavailable: ${live.default_model}"
+    }
+    chat.acp.client = live.acp.client
+    chat.save()
+    if chat.session.fault != "" {
+        sessions.unlock(mut locks, id)
+        return chat.session.fault.clone()
+    }
+    live.chats.push(move chat)
+    ""
+}
+
+@derive(Copy, Eq)
+pub enum InterruptPolicy { Pause, ResumeQueue }
+
+pub fn Chat.has_visible_output(c: Chat) -> bool {
+    c.run.visible || (c.turn.phase == .Streaming && c.run.purpose == .Reply && llm.has_output(c.step.stream))
+}
+
+pub fn Chat.interrupt(mut c: Chat, reason: str, policy: InterruptPolicy = .Pause)
+    needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    if c.cancel_local(reason) { return }
+    c.link.auth = .None
+    c.aux.warmer.cancel("agent run interrupted")
+    if policy == .Pause {
+        json.remove(mut c.session.meta, "headless_queued_turn")
+        c.inbox.steer.clear()
+        c.inbox.follow.clear()
+    }
+    c.session.dirty = true
+    if c.acp.sid != "" && c.turn.pending is .Some(waiting) {
+        c.acp.frames.push(acp.rpc("$/cancel_request", json.obj([("requestId", json.s(waiting.id))])))
+    }
+    let partial_saved = false
+    if c.turn.phase == .Streaming && c.run.purpose == .Reply {
+        let partial = llm.interrupted(c.step.stream, c.step.text)
+        if !partial.is_null() {
+            json.set(mut partial, "id", json.s(c.step.id))
+            json.set(mut partial, "created_at", json.s(kc.iso()))
+            c.session.remember(envelope("AssistantMessage", partial))
+            partial_saved = true
+        }
+    }
+    c.link.http.close()
+    if c.link.ws.active { let _ = c.link.ws.interrupt(); c.link.ws.close() }
+    mcp.cancel(mut c.acp.mcp)
+    let foreground = c.plan.batch.cancel(mut c.jobs.retired)
+    for i in 0..c.jobs.shells.len() { c.jobs.shells[i].cancel() }
+    for i in c.plan.cursor..c.plan.calls.len() {
+        if c.plan.batch.take(i) is .Some(completed) { c.record_call(i, completed); continue }
+        let text = "[Request interrupted by user for tool use]"
+        if i == c.plan.cursor && foreground is .Some(shell_id) {
+            for task in c.jobs.shells {
+                if task.snapshot.task_id == shell_id && !task.snapshot.background {
+                    text = shell.interrupted_output(task)
+                    break
+                }
+            }
+        }
+        c.record_call(i, tool_reply(text, "aborted"))
+    }
+    c.plan.batch = ToolBatch {}
+    if c.busy() {
+        if c.turn.phase.running() && c.run.purpose == .Reply && !partial_saved {
+            c.record("InterruptEntry", json.obj([("show_notice", json.b(c.has_visible_output())), ("created_at", json.s(kc.iso()))]))
+        }
+        c.end_turn(.Interrupted(reason.clone()), policy)
+    } else {
+        // Waiting for a child has no foreground turn to overwrite.
+        if reason == "user_interrupt" { c.turn.pause() }
+        c.reject_held(-32800, "Request cancelled")
+        c.save()
+    }
+}
+
+pub fn Chat.shutdown(mut c: Chat) needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if c.closing { return }
+    c.closing = true
+    c.link.auth = .None
+    c.aux.close()
+    if c.busy() { c.interrupt("session_closed") }
+    c.link.http.close()
+    c.link.ws.close()
+    mcp.close(mut c.acp.mcp)
+    let _ = c.turn.accept(.Close)
+    c.session.dirty = true
+    c.save()
+}
+
+pub fn Chat.drain_wire(mut c: Chat) needs { std.sys.Stdio } {
+    if c.acp.sid == "" { return }
+    for message in c.acp.frames { acp.write(message) }
+    c.acp.frames.clear()
+}
+
+pub fn Live.release(mut live: Live, mut locks: sessions.Locks, i: u64)
+    needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if i >= live.chats.len() { return }
+    live.chats[i].shutdown()
+    live.chats[i].drain_wire()
+    while !shell.close(mut live.chats[i].jobs.shells) { std.sys.Clock.sleep(std.time.millis(5)) }
+    live.chats[i].poll_shells()
+    live.chats[i].save()
+    while !live.chats[i].jobs.retired.is_empty() {
+        live.chats[i].reap()
+        if !live.chats[i].jobs.retired.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let id = live.chats[i].session.id.clone()
+    sessions.unlock(mut locks, id)
+    let _ = live.chats.remove(i) ?? return
+}
+
+pub fn Live.close(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
+    live.peer.accepting_input = false
+    live.awake.stop()
+    while !live.chats.is_empty() { live.close_branch(mut locks, 0) }
+    peer.close(mut live.peer)
+    net.KcIO.shutdown()
+}

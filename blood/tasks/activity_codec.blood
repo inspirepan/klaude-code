@@ -1,0 +1,47 @@
+namespace tasks
+
+pub fn phase_name(phase: ActivityPhase) -> str {
+    match phase {
+        .WaitingModel => "waiting_model", .Thinking => "thinking", .Generating => "generating",
+        .ExecutingTools => "executing_tools", .BetweenSteps => "between_steps", .Finished => "finished",
+    }
+}
+
+priv fn tasks_activity_tool_wire(tool: ToolActivity) -> std.json.Value {
+    json.obj([
+        ("call_id", json.s(tool.call_id)), ("name", json.s(tool.name)), ("summary", json.s(tool.summary)),
+        ("started_at", json.f(tool.started_at)), ("ended_at", if tool.ended_at is .Some(t) { json.f(t) } else { .Null }),
+        ("status", tasks_string(tool.status)), ("output_preview", json.s(tool.output_preview)),
+    ])
+}
+
+priv fn tasks_activity_wire(activity: Activity) -> std.json.Value {
+    json.obj([
+        ("phase", json.s(phase_name(activity.phase))), ("phase_started_at", json.f(activity.phase_started_at)),
+        ("last_event_at", json.f(activity.last_event_at)),
+        ("active_tools", json.arr(activity.active_tools.map { tool => tasks_activity_tool_wire(tool) })),
+        ("last_tool", if activity.last_tool is .Some(tool) { tasks_activity_tool_wire(tool) } else { .Null }),
+    ])
+}
+
+priv fn tasks_activity_tool_decode(raw: std.json.Value) -> ToolActivity {
+    ToolActivity {
+        call_id: json.str(raw, "call_id"), name: json.str(raw, "name"), summary: json.str(raw, "summary"),
+        started_at: json.f64(raw, "started_at"), ended_at: json.get(raw, "ended_at").as_f64(),
+        status: json.get(raw, "status").as_str(), output_preview: json.str(raw, "output_preview"),
+    }
+}
+
+priv fn tasks_activity_decode(raw: std.json.Value) -> Option<Activity> {
+    let phase: ActivityPhase = match json.str(raw, "phase") {
+        "waiting_model" => .WaitingModel, "thinking" => .Thinking, "generating" => .Generating,
+        "executing_tools" => .ExecutingTools, "between_steps" => .BetweenSteps, "finished" => .Finished,
+        _ => return .None,
+    }
+    let last = json.get(raw, "last_tool")
+    .Some(Activity {
+        phase, phase_started_at: json.f64(raw, "phase_started_at"), last_event_at: json.f64(raw, "last_event_at"),
+        active_tools: json.array(raw, "active_tools").map { tool => tasks_activity_tool_decode(tool) },
+        last_tool: if last.is_object() { .Some(tasks_activity_tool_decode(last)) } else { .None },
+    })
+}

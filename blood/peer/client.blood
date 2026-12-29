@@ -1,0 +1,144 @@
+namespace peer
+
+priv struct PeerProbe {
+    record: std.json.Value,
+    wire: PeerWire,
+    online: bool = false,
+}
+
+// Probe every live registration together, preserving registration order.
+priv fn peer_online(mut server: Server) -> Vec<std.json.Value> needs { PeerRuntime } {
+    let probes: Vec<PeerProbe> = []
+    let request = json.obj([("method", json.s("info"))])
+    for record in move peer_registered(server.local.home) {
+        let wire = peer_connect(record, request)
+        if wire.fd >= 0 { probes.push(PeerProbe { record: move record, wire: move wire }) }
+    }
+    loop {
+        let wait = PeerWait {}
+        for probe in mut probes {
+            if probe.wire.fd < 0 { continue }
+            let reply = peer_advance(mut probe.wire)
+            if reply.is_null() {
+                peer_watch(mut wait, probe.wire)
+            } else if peer_verified(probe.record, reply) {
+                probe.record = move reply
+                probe.online = true
+            }
+        }
+        if wait.readers.is_empty() && wait.writers.is_empty() { break }
+        peer_pump(mut server)
+        peer_wait_io(server, mut wait)
+    }
+    let records: Vec<std.json.Value> = []
+    for probe in move probes {
+        if probe.online { records.push(move probe.record) }
+    }
+    records
+}
+
+priv fn peer_call(mut server: Server, record: std.json.Value, request: std.json.Value)
+    -> std.json.Value needs { PeerRuntime } {
+    let wire = peer_connect(record, request)
+    loop {
+        let result = peer_advance(mut wire)
+        if !result.is_null() { return result }
+        peer_pump(mut server)
+        let wait = PeerWait {}
+        peer_watch(mut wait, wire)
+        peer_wait_io(server, mut wait)
+    }
+}
+
+priv fn peer_candidates(local: PeerIdentity, origin: std.json.Value, records: Vec<std.json.Value>)
+    -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let sender = json.str(origin, "session_id")
+    let parent = local.parents.get(sender) ?? ""
+    let work_dir = peer_resolved(json.str(origin, "work_dir"))
+    let peers: Vec<std.json.Value> = []
+    for item in json.array(local.record, "sessions") {
+        let id = json.str(item, "session_id")
+        if id != sender && (id == parent || (local.parents.get(id) ?? "") == sender
+            || peer_resolved(json.str(item, "work_dir")) == work_dir) {
+            peers.push(item.clone())
+        }
+    }
+    for record in records {
+        for item in json.array(record, "sessions") {
+            if json.str(item, "session_id") != sender && peer_resolved(json.str(item, "work_dir")) == work_dir {
+                peers.push(peer_info(item))
+            }
+        }
+    }
+    peers
+}
+
+pub fn list(mut server: Server, sender: str) -> std.json.Value needs { PeerRuntime } {
+    let origin = peer_find(server.local.record, sender)
+    if origin.is_null() { return peer_error("Sender is not owned by this process") }
+    let records = peer_online(mut server)
+    let peers = peer_candidates(server.local, origin, records)
+    .List(peers.items)
+}
+
+priv fn peer_target(peers: Vec<std.json.Value>, target: str) -> str {
+    let exact: Vec<str> = []
+    let prefix: Vec<str> = []
+    for peer in peers {
+        let id = json.str(peer, "session_id")
+        if id == target || json.str(peer, "name") == target { exact.push(id.clone()) }
+        if id.starts_with(target) { prefix.push(move id) }
+    }
+    if exact.len() == 1 { return exact[0].clone() }
+    if exact.is_empty() && prefix.len() == 1 { return prefix[0].clone() }
+    ""
+}
+
+pub fn send(mut server: Server, sender: str, target: str, body: str, reply_to: std.json.Value = .Null)
+    -> std.json.Value needs { PeerRuntime } {
+    let origin = peer_find(server.local.record, sender)
+    if origin.is_null() { return peer_error("Sender is not owned by this process") }
+    let records = peer_online(mut server)
+    let id = peer_target(peer_candidates(server.local, origin, records), target)
+    if target.is_empty() || id.is_empty() { return peer_error("Peer target is unavailable or ambiguous") }
+    let label = json.str(origin, "name")
+    if label.is_empty() { label = json.str(origin, "description") }
+    if label.is_empty() { label = sender.clone() }
+    let message = peer_message(json.obj([
+        ("sender_session_id", json.s(sender)), ("sender_label", json.s(label)), ("recipient", json.s(id)),
+        ("body", json.s(body)), ("reply_to", reply_to.clone()),
+    ]))
+    if json.has(message, "error") { return message }
+    if !peer_find(server.local.record, id).is_null() {
+        return json.obj([("local", json.b(true)), ("message", move message)])
+    }
+    for record in records {
+        if peer_find(record, id).is_null() { continue }
+        let proof = json.obj([("endpoint", json.get(server.local.record, "id")), ("token", json.get(server.local.record, "token"))])
+        let request = json.obj([("method", json.s("deliver")), ("message", move message), ("origin", move proof)])
+        return peer_receipt(peer_call(mut server, record, request))
+    }
+    peer_error("Peer went offline")
+}
+
+// A lease error remains authoritative even when its owner cannot be reached.
+pub fn locate(home: str, id: str) -> bool needs { PeerRuntime } {
+    if !std.path.is_abs(home) || id.is_empty() { return false }
+    let deadline = peer_now() + 500
+    for record in peer_registered(home, deadline) {
+        if peer_now() >= deadline { break }
+        if peer_find(record, id).is_null() { continue }
+        let request = json.obj([("method", json.s("locate-session")), ("session_id", json.s(id))])
+        let wire = peer_connect(record, request)
+        defer peer_disconnect(mut wire)
+        while peer_now() < deadline {
+            let result = peer_advance(mut wire)
+            if !result.is_null() { return json.bool(result, "located") }
+            let wait = PeerWait { deadline }
+            peer_watch(mut wait, wire)
+            peer_block(wait)
+        }
+        return false
+    }
+    false
+}

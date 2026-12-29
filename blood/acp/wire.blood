@@ -1,0 +1,167 @@
+namespace acp
+
+@derive(Copy, Eq, Show)
+pub enum Phase { New, Negotiated, Active }
+
+@derive(Copy, Eq)
+pub enum Inbox { SessionMessage, Notice }
+
+@derive(Copy)
+pub struct Client {
+    pub forms: bool = false
+    pub inbox: Inbox = .SessionMessage
+}
+
+@derive(Copy)
+pub struct Wire {
+    pub phase: Phase = .New
+    pub client: Client = Client {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum Method { New, List, Resume, Prompt, Cancel, Close, Options, Configure, Title, CancelRequest }
+
+pub enum Frame {
+    Ignore
+    Send(std.json.Value)
+    Response(std.json.Value)
+    Call { op: Method, id: std.json.Value, params: std.json.Value }
+}
+
+pub fn ok(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    rpc.ok(id, result)
+}
+
+pub fn acp_error(id: std.json.Value, code: i64, message: str, data: std.json.Value = .Null) -> std.json.Value {
+    rpc.fail_response(id, code, message, data)
+}
+
+pub fn invalid(id: std.json.Value, message: str) -> std.json.Value { acp_error(id, -32602, message) }
+
+pub fn rpc(method: str, params: std.json.Value, id: std.json.Value = .Null) -> std.json.Value {
+    rpc.call(method, params, id)
+}
+
+pub fn update(sid: str, kind: str, body: std.json.Value = .Null) -> std.json.Value {
+    let update = body.clone()
+    json.set(mut update, "sessionUpdate", json.s(kind))
+    rpc("session/update", json.obj([("sessionId", json.s(sid)), ("update", update)]))
+}
+
+pub fn write(message: std.json.Value) needs { std.sys.Stdio } {
+    if !message.is_null() {
+        let line = message.encode()
+        line.push("\n")
+        kc.out(line)
+    }
+}
+
+priv fn acp_initialize(mut wire: Wire, id: std.json.Value, p: std.json.Value) -> std.json.Value {
+    if wire.phase == .Active { return acp_error(id, -32600, "Already initialized") }
+    let version = json.get(p, "protocolVersion").as_u64() ?? 65536
+    if version > 65535 { return invalid(id, "Invalid protocolVersion") }
+    if version < 2 {
+        return acp_error(id, -32022, "Unsupported protocol version",
+            json.obj([("requested", json.u(version)), ("supported", json.arr([json.u(2)]))]))
+    }
+    let info = json.get(p, "info")
+    let caps = json.get(p, "capabilities")
+    if version == 2 && (!json.get(info, "name").is_str() || !json.get(info, "version").is_str()
+        || (json.has(p, "capabilities") && !caps.is_object())) {
+        return invalid(id, "Expected ACP v2 client info and capabilities")
+    }
+    wire.phase = .Negotiated
+    // T3 Code Beta 0.1.18 reports 0.0.0 and renders session_message as an unsupported tool.
+    let notices = json.str(info, "name") == "t3-code" && json.str(info, "version") == "0.0.0"
+    wire.client = Client {
+        forms: json.get(json.get(caps, "elicitation"), "form").is_object(),
+        inbox: if notices { .Notice } else { .SessionMessage }
+    }
+    let session = json.obj([
+        ("prompt", json.obj([("image", json.obj([])), ("embeddedContext", json.obj([]))])),
+        ("options", json.obj([])), ("title", json.obj([])), ("mcp", json.obj([("stdio", json.obj([]))]))
+    ])
+    ok(id, json.obj([
+        ("protocolVersion", json.u(2)),
+        ("info", json.obj([("name", json.s("klaude")), ("title", json.s("Klaude Code")), ("version", json.s(kc.version()))])),
+        ("capabilities", json.obj([("session", session)])), ("authMethods", json.arr([]))
+    ]))
+}
+
+priv fn acp_method(name: str) -> Option<Method> {
+    match name {
+        "session/new" => .Some(.New)
+        "session/list" => .Some(.List)
+        "session/resume" => .Some(.Resume)
+        "session/prompt" => .Some(.Prompt)
+        "session/cancel" => .Some(.Cancel)
+        "session/close" => .Some(.Close)
+        "session/options" => .Some(.Options)
+        "session/set_config_option" => .Some(.Configure)
+        "session/set_title" => .Some(.Title)
+        "$/cancel_request" => .Some(.CancelRequest)
+        _ => .None
+    }
+}
+
+// ACP v2 uses the safe integer range for numeric IDs.
+priv const ACP_MAX_ID: i64 = 9_007_199_254_740_991
+
+priv fn acp_id(id: jsonrpc.Id) -> Option<std.json.Value> {
+    if id is .Str { value } { return .Some(json.s(value)) }
+    if id is .Int { value } && value >= -ACP_MAX_ID && value <= ACP_MAX_ID { return .Some(json.i(value)) }
+    .None
+}
+
+priv fn acp_bad_frame() -> Frame { .Send(acp_error(.Null, -32600, "Invalid Request")) }
+priv fn acp_bad_json() -> Frame { .Send(acp_error(.Null, -32700, "Parse error")) }
+
+priv fn acp_response(wire: Wire, response: jsonrpc.Response) -> Frame {
+    if response.id.is_null() && response.is_err() { return .Ignore }
+    let id = acp_id(response.id) ?? return acp_bad_frame()
+    if wire.phase != .Active { return .Ignore }
+    let msg = match response.outcome {
+        .Result { raw } => rpc.ok(id, std.json.Value.parse(raw) ?? return acp_bad_json())
+        .Error { error } => {
+            let data = error.decode_data<std.json.Value>() ?? return acp_bad_json()
+            rpc.fail_response(id, error.code.to_i64(), error.message, data ?? .Null)
+        }
+    }
+    .Response(msg)
+}
+
+pub fn decode(mut wire: Wire, line: str) -> Frame {
+    // ACP carries inline media, so keep the stream independent of the codec's 16 MiB default.
+    let options = jsonrpc.Options { max_payload_bytes: jsonrpc.MAX_SAFE_PAYLOAD_BYTES }
+    let frame = jsonrpc.parse_message_bytes_with(line, options) catch {
+        jsonrpc.Error { kind: .ParseError, .. } => return acp_bad_json()
+        jsonrpc.Error { .. } => return acp_bad_frame()
+    }
+    let (id, method, params) = match move frame {
+        .Request { request } => (acp_id(request.id) ?? return acp_bad_frame(), request.method, request.params)
+        .Notification { notification } => (std.json.Value.Null, notification.method, notification.params)
+        .Response { response } => return acp_response(wire, response)
+    }
+    let notify = id.is_null()
+    let p = if params is .Some(raw) { std.json.Value.parse(raw) ?? return acp_bad_json() } else { json.obj([]) }
+    if method == "initialize" {
+        if notify { return .Ignore }
+        return .Send(acp_initialize(mut wire, id, p))
+    }
+    if wire.phase == .New {
+        if notify { return .Ignore }
+        return .Send(acp_error(id, -32600, "Initialize the connection first"))
+    }
+    if !notify { wire.phase = .Active }
+    let .Some(op) = acp_method(method) else {
+        if notify { return .Ignore }
+        return .Send(acp_error(id, -32601, "Method not found"))
+    }
+    if notify && !(op is .Cancel | .CancelRequest) { return .Ignore }
+    if !notify && op is .Cancel | .CancelRequest { return .Send(acp_error(id, -32600, "Expected a notification")) }
+    if !p.is_object() {
+        if notify { return .Ignore }
+        return .Send(invalid(id, "Expected object params"))
+    }
+    .Call { op, id, params: p }
+}

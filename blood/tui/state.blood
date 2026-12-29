@@ -1,0 +1,346 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv enum TuiSurface {
+    Prompt, Shortcuts(u64), Picker, Questions, Exit(bool), Task
+}
+
+priv struct TuiChoice {
+    selected: u64 = 0
+    checked: Vec<u64> = []
+    custom: TuiEditor = TuiEditor {}
+}
+
+@derive(Copy)
+priv enum TuiFormKind { Ask, Approval, Operation { query_effort: bool } }
+
+priv struct TuiQuestion {
+    id: str = ""
+    questions: Vec<flow.Question> = []
+    index: u64 = 0
+    drafts: Vec<TuiChoice> = []
+    answers: Vec<Option<flow.FieldAnswer>> = []
+    kind: TuiFormKind = .Ask
+    last_id: str = ""
+}
+
+@derive(Copy)
+priv struct TuiScreen {
+    size: TuiSize = TuiSize {}
+    rendered: u64 = 0
+    occupied: u64 = 0
+    group: TuiGroup = .Empty
+    dirty: bool = true
+    replay: bool = true
+    initial: bool = true
+    frame_at: u64 = 0
+    next_at: u64 = 0
+}
+
+priv struct TuiTerminal {
+    active: bool = false
+    token: str = ""
+    pid: u32 = 0
+    program: str = ""
+    resume_target: str = ""
+    capabilities: str = ""
+    last_title: str = ""
+    last_status: str = ""
+    last_outcome: str = "idle"
+    vscode: bool = false
+    rex: bool = false
+}
+
+priv struct DraftHint { current: str = "", legacy: str = "" }
+
+pub struct Tui {
+    priv home: str
+    priv work_dir: str
+    priv session_id: str
+    priv status: std.json.Value = .Null
+    priv hint: DraftHint = DraftHint {}
+    priv live: Live = Live {}
+    priv busy: bool = false
+    priv activity: u64 = 0
+    priv prefill: Option<str> = .None
+    priv started: u64 = 0
+    priv alerts: TuiAlerts = TuiAlerts {}
+    priv terminal: TuiTerminal = TuiTerminal {}
+    priv screen: TuiScreen = TuiScreen {}
+    priv gallery: TuiGallery = TuiGallery {}
+    priv viewport: TuiViewport = TuiViewport {}
+    priv style: TuiStyle = TuiStyle {}
+    priv input: TuiInput = TuiInput {}
+    priv tape: TuiTape = TuiTape {}
+    priv surface: TuiSurface = .Prompt
+    priv picker: TuiPicker = TuiPicker { kind: .History, title: "" }
+    priv question: TuiQuestion = TuiQuestion {}
+    priv browser: TuiBrowser = TuiBrowser {}
+    priv tasks: Vec<Task> = []
+    priv editor: TuiEditor = TuiEditor {}
+    priv completion: TuiCompletion = TuiCompletion {}
+    priv files: TuiFiles = TuiFiles {}
+    priv store: TuiStore = TuiStore {}
+    priv actions: std.VecDeque<Action> = std.VecDeque.new()
+    priv toast: str = ""
+    priv toast_until: u64 = 0
+    priv swallow_lf: bool = false
+    priv store_invalidated: bool = true
+}
+
+pub fn new(home: str, work_dir: str, session_id: str) -> Tui {
+    Tui {
+        home: home.clone(), work_dir: work_dir.clone(), session_id: session_id.clone(),
+        style: TuiStyle { work_dir: work_dir.clone() }
+    }
+}
+
+priv fn tui_toast(mut ui: Tui, text: str, now: u64) {
+    ui.toast = text.clone()
+    ui.toast_until = now + 2000
+    ui.screen.dirty = true
+}
+
+priv fn tui_menu(mut ui: Tui, picker: TuiPicker) {
+    ui.picker = picker.clone()
+    ui.surface = .Picker
+    ui.completion = TuiCompletion {}
+    ui.screen.dirty = true
+}
+
+priv fn tui_dismiss(mut ui: Tui) {
+    ui.surface = .Prompt
+    ui.picker = TuiPicker { kind: .History, title: "" }
+    ui.browser = TuiBrowser {}
+    ui.screen.dirty = true
+}
+
+pub fn activity(ui: Tui) -> u64 { ui.activity }
+
+// Set after a session change. Save the old draft before supplying the new one.
+pub fn prefill(mut ui: Tui, text: str) {
+    if ui.store_invalidated { ui.prefill = .Some(text.clone()); return }
+    tui_set_input(mut ui.editor, tui_sanitize(text))
+    ui.store.browsing = 0
+    ui.store.edits.clear()
+    ui.store.editing_queue = false
+    ui.store.save_at = 1
+    ui.completion = TuiCompletion {}
+    ui.screen.dirty = true
+}
+
+priv fn tui_request_id(request: std.json.Value) -> str {
+    json.first(request, ["request_id", "id"])
+}
+
+pub fn clear_question(mut ui: Tui) {
+    if ui.surface == .Questions { tui_dismiss(mut ui) }
+    ui.question = TuiQuestion {}
+}
+
+priv fn tui_show_question(mut ui: Tui, move question: TuiQuestion, notify: bool) {
+    if notify { tui_notify_question(mut ui.alerts, question.questions) }
+    ui.question = move question
+    ui.toast = ""
+    ui.surface = .Questions
+    ui.screen.dirty = true
+    ui.completion = TuiCompletion {}
+}
+
+priv fn tui_known_question(ui: Tui, id: str) -> bool {
+    id != "" && (id == ui.question.id || id == ui.question.last_id)
+}
+
+pub fn ask(mut ui: Tui, id: str, questions: Vec<flow.Question>) {
+    if questions.is_empty() || tui_known_question(ui, id) { return }
+    tui_show_question(mut ui, tui_form(id, questions.clone()), true)
+}
+
+priv fn tui_set_request(mut ui: Tui, request: std.json.Value) {
+    if request is .Null { clear_question(mut ui); return }
+    if tui_known_question(ui, tui_request_id(request)) { return }
+    let question = tui_question_new(request)
+    if question.kind is .Operation { .. } { ui.picker = tui_operation_picker(request) }
+    tui_show_question(mut ui, move question, json.str(tui_payload(request), "kind") == "ask_user_question")
+}
+
+pub fn set_busy(mut ui: Tui, value: bool) {
+    if ui.busy == value { return }
+    ui.busy = value
+    ui.screen.dirty = true
+    ui.started = 0
+    if value {
+        ui.tape.last_error = ""
+        ui.terminal.last_outcome = "working"
+    } else {
+        tui_flush(mut ui.tape, "")
+        tui_finish_calls(mut ui.tape, "")
+        ui.terminal.last_outcome = if ui.tape.last_error == "" { "done" } else { "error" }
+    }
+}
+
+// The driver sends sparse patches. Keep provider configuration outside Tui.
+pub fn status(mut ui: Tui, status: std.json.Value) {
+    let changed = false
+    if json.has(status, "session_id") || json.has(status, "work_dir") {
+        let id = json.get(status, "session_id").as_str() ?? ui.session_id.clone()
+        session(mut ui, id, json.str(status, "work_dir"))
+    }
+    for key in json.keys(status) {
+        let value = json.get(status, key)
+        if key == "tasks" {
+            tasks(mut ui, json.items(value).map { task => task_from_protocol(task) })
+            continue
+        }
+        if tui_live_patch(mut ui.live, key, value) { changed = true; continue }
+        if json.has(ui.status, key) && value == json.get(ui.status, key) { continue }
+        match key {
+            "busy" => { set_busy(mut ui, json.bool(status, "busy")); continue }
+            "pending_request" => { tui_set_request(mut ui, value); continue }
+            "expanded" => {
+                ui.style.expanded = json.bool(status, key)
+                ui.screen.replay = true
+            }
+            "show_diffs" => {
+                ui.style.details = json.bool(status, key)
+                ui.screen.replay = true
+            }
+            "suggestion" => { ui.hint.current = json.str(status, key); changed = true; continue }
+            "prompt_suggestion" => { ui.hint.legacy = json.str(status, key); changed = true; continue }
+            "alt_screen" | "theme" | "login_providers" | "logout_providers" | "search_providers" |
+            "models" | "sessions" | "providers" | "subagents" | "version" |
+            "status" | "repo_display" | "branch" | "can_interrupt" => ()
+            "welcome" | "debug" | "memory" | "skills" | "skill_warnings" => ui.screen.replay = true
+            _ => continue
+        }
+        json.set(mut ui.status, key, value)
+        changed = true
+    }
+    if changed {
+        ui.style.model = ui.live.model.render(.Plain)
+        ui.screen.dirty = true
+    }
+}
+
+priv fn tui_finished(mut ui: Tui, body: str) {
+    set_busy(mut ui, false)
+    let result = std.text.lower(body.trim())
+    if result == "task cancelled" || result == "task canceled" { ui.terminal.last_outcome = "idle" }
+    else { tui_notify(mut ui.alerts, body, true) }
+}
+
+priv fn tui_locate(mut ui: Tui) {
+    ui.alerts.locate_until = 1
+    tui_notify(mut ui.alerts, "Session open in this terminal", false)
+}
+
+priv fn tui_resolved(mut ui: Tui, id: str) {
+    if id == "" || id == ui.question.id { clear_question(mut ui) }
+}
+
+pub fn apply_event(mut ui: Tui, event: flow.TerminalEvent) {
+    match event {
+        .Text { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, false)
+        .Thinking { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, true)
+        .Notice { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, false)
+        .Error { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, true)
+        .LocalStart { command, raw_index } => {
+            tui_flush(mut ui.tape, "")
+            ui.tape.raw = tui_max(ui.tape.raw, raw_index + 1)
+            ui.tape.users += 1
+            ui.tape.entries.push(TuiEntry { kind: .User, text: "!$command", raw: raw_index })
+            set_busy(mut ui, true)
+            tui_shell_begin(mut ui.tape)
+        }
+        .LocalOutput(chunk) => tui_shell_chunk(mut ui.tape, chunk)
+        .LocalEnd(result) => {
+            set_busy(mut ui, false)
+            let end = if result.cancelled { kc.BashRecord { output: ui.tape.shell.clone(), cancelled: true } }
+                else { result.clone() }
+            tui_shell_end(mut ui.tape, end)
+        }
+        .BackgroundShell(snapshot) => tui_background_shell(mut ui, snapshot)
+        .Tool { id, name, args } => {
+            tui_flush(mut ui.tape, "")
+            tui_start_call(mut ui.tape, TuiEntry { kind: .Tool, name: name.clone(), call_id: id.clone(), args: args.clone() })
+        }
+        .SlowTool { session_id, name, seconds, .. } => tui_slow_tool(mut ui.tape, tui_child(ui.session_id, session_id), name, seconds)
+        .ChildStart { session_id, name, description } => {
+            ui.tape.entries.push(TuiEntry { kind: .Child, child: session_id.clone(), name: name.clone(), text: description.clone() })
+        }
+        .ChildEnd(id) => tui_finish_stream(mut ui.tape, id)
+        .Finished(body) => { tui_finished(mut ui, body); tui_finish_stream(mut ui.tape, "") }
+        .Resolved(id) => tui_resolved(mut ui, id)
+        .Locate(id) => if id == "" || id == ui.session_id { tui_locate(mut ui) }
+        .Suggestion(text) => ui.hint.current = text.clone()
+        .Title(title) => ui.live.title = title.clone()
+        .Protocol(row) => tui_protocol_event(mut ui, row)
+    }
+    ui.screen.dirty = true
+}
+
+priv fn tui_protocol_event(mut ui: Tui, event: std.json.Value) {
+    let kind = tui_event_kind(event)
+    let data = tui_data(event)
+    let source = strings.or_else(json.str(data, "session_id"), json.str(event, "session_id"))
+    let main = source == "" || source == ui.session_id
+    match kind {
+        "UserInteractionRequestEvent" | "request" | "approval" => tui_set_request(mut ui, data)
+        "UserInteractionResolvedEvent" | "request_resolved" => tui_resolved(mut ui, tui_request_id(data))
+        "TaskStartEvent" | "BashCommandStartEvent" if main => set_busy(mut ui, true)
+        "TaskFinishEvent" if main => tui_finished(mut ui, json.str(data, "task_result"))
+        "LocateSessionEvent" if main => tui_locate(mut ui)
+        "SessionStatusEvent" if main => ui.live.work = tui_work_snapshot(json.get(data, "status"))
+        "SessionTitleChangedEvent" if main => ui.live.title = json.str(data, "title")
+        "BashCommandEndEvent" | "done" if main => set_busy(mut ui, false)
+        "BackgroundTasksUpdatedEvent" if main => {
+            tasks(mut ui, json.array(data, "tasks").map { task => task_from_protocol(task) })
+        }
+        "ShellTasksUpdatedEvent" if main => {
+            if !ui.live.work.owned {
+                let tasks = ui.tasks.filter { task => task.kind == .Agent }
+                tasks.append_move(json.array(data, "tasks").map { task => task_from_protocol(task) })
+                ui.tasks = move tasks
+            }
+            for task in json.array(data, "tasks") {
+                let owner = json.str(task, "session_id")
+                if owner != "" && owner != ui.session_id { continue }
+                if !json.bool(task, "background") || tui_task_active(task) { continue }
+                let report = json.obj([("shell_tasks", json.arr([task.clone()]))])
+                let row = TuiEntry { kind: .Callback, data: report }
+                tui_claim_reports(mut ui.tape, mut row)
+                if !row.reports.is_empty() { ui.tape.entries.push(row) }
+            }
+        }
+        "PromptSuggestionEvent" | "suggestion" if main => ui.hint.current = tui_content(data)
+        "state" | "status" if main => status(mut ui, data)
+        _ => ()
+    }
+    tui_record(mut ui.tape, event, ui.session_id)
+}
+
+pub fn history(mut ui: Tui, events: Vec<std.json.Value>) {
+    ui.tape = TuiTape {}
+    ui.viewport.follow = true
+    ui.viewport.selection = .None
+    for event in events { tui_record(mut ui.tape, event, ui.session_id) }
+    if !ui.busy {
+        tui_flush(mut ui.tape, "")
+        tui_finish_calls(mut ui.tape, "")
+    }
+    ui.screen.replay = true
+    ui.screen.dirty = true
+}
+
+// Check before requesting a retraction, while the turn may still be running.
+pub fn can_retract(ui: Tui) -> bool {
+    !ui.store_invalidated && ui.editor.text == "" && (ui.prefill ?? "") == ""
+}
+
+// An interrupted turn can only refill the idle prompt it came from.
+pub fn retracted(mut ui: Tui, events: Vec<std.json.Value>, text: str) {
+    history(mut ui, events)
+    if !ui.busy && can_retract(ui) && text != "" {
+        prefill(mut ui, text)
+    }
+}

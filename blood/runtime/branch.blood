@@ -1,0 +1,56 @@
+namespace runtime
+
+pub struct BranchError { pub message: str }
+
+pub fn Chat.branch(c: Chat, pivot: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BranchError } {
+    if pivot < -1 || pivot > sessions.scan(c.session.history).active.len().to_i64() {
+        fail BranchError { message: "The selected point is no longer available." }
+    }
+    sessions.fork(c.session.home, c.session.meta, c.session.history, kc.id(), pivot, kc.now()) catch {
+        std.sys.IoError { kind, path } => fail BranchError { message: "Cannot fork $path: ${kind.message()}" }
+    }
+}
+
+/// Commit the summary and its request log only to the fork. Failure leaves the source selected.
+pub fn Chat.rewind_success(mut c: Chat, index: i64, entry: std.json.Value) needs { Engine } {
+    let pivot = std.num.max(0i64, index)
+    let forked = c.branch(pivot) catch { err => { c.end_turn(.Failed(err.message.clone())); return } }
+    let dir = sessions.dir(c.session.home, c.session.cwd, json.str(forked, "id"))
+    let rows = std.mem.take(mut c.aux.summary.log)
+    rows.push(entry.clone())
+    sessions.append_many(dir, rows) catch {
+        std.sys.IoError { kind, path } => {
+            c.end_turn(.Failed("Cannot save rewind summary at $path: ${kind.message()}"))
+            return
+        }
+    }
+    let tracker = json.get(forked, "file_tracker")
+    prompts.reset_attachments(mut tracker)
+    json.set(mut forked, "file_tracker", tracker)
+    sessions.refresh(mut forked, sessions.events(dir), kc.now())
+    sessions.save(dir, forked) catch {
+        std.sys.IoError { kind, path } => {
+            c.end_turn(.Failed("Cannot save rewound session at $path: ${kind.message()}"))
+            return
+        }
+    }
+    c.terminal.destination = .Some(move forked)
+    c.end_turn(.Completed)
+}
+
+pub fn Chat.summarize(mut c: Chat, config: std.json.Value, mode: ctx.Mode, note: str) needs { Engine } {
+    if c.busy() { c.notify("Wait until the current turn finishes.", true); return }
+    c.model.index = 0
+    let model = c.prepared(config) catch { err => { c.notify(err.message, true); return } }
+    c.model.current = move model
+    if !c.context_plan(config, mode, note) {
+        let reason = if mode is .Rewind(_) { "The selected point is no longer available." } else { "Nothing to compact." }
+        c.notify(reason, true)
+        return
+    }
+    c.run.started = 0.0
+    c.run.recovery = llm.Recovery.new()
+    let _ = c.turn.schedule(kc.id(), .Operator)
+    let _ = c.turn.accept(.Begin)
+    c.session.dirty = true
+}

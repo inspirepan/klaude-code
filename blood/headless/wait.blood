@@ -1,0 +1,76 @@
+namespace headless
+
+priv fn head_expired(start: std.time.Timer, timeout: Option<f64>) -> bool needs { std.sys.Clock } {
+    if timeout is .Some(seconds) { head_elapsed(start) >= seconds } else { false }
+}
+
+priv fn head_wait_one(home: str, id: str, timeout: Option<f64>, json: bool, receipt: std.json.Value) -> u8
+    needs { HeadRuntime } fails { HeadFailure } {
+    let selection = HeadSelection { targets: [id.clone()], group: .None }
+    head_wait(home, .{ selection, timeout, any: false, quiet: false, json }, receipt)?
+}
+
+pub fn wait_run(id: str, home: str, timeout: f64, as_json: bool) -> u8 needs { HeadRuntime } {
+    let seconds: Option<f64> = if timeout < 0.0 { .None } else { .Some(timeout) }
+    let receipt = json.obj([("session_id", json.s(id)), ("name", .Null)])
+    try { head_wait_one(home, id, seconds, as_json, receipt)? } catch { e => head_report(e) }
+}
+
+priv fn head_wait(home: str, args: HeadWait, receipt: std.json.Value) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    let single = receipt.is_object()
+    let targets = if single { args.selection.targets.clone() } else { head_split(args.selection.targets) }
+    if targets.len() == 0 && (args.selection.group ?? "") == "" {
+        fail HeadFailure { message: "give TARGETs, --group, or both" }
+    }
+    let query = HeadList { targets, group: args.selection.group.clone() }
+    let start = std.time.Timer.start()
+    let settled: Vec<std.json.Value> = loop {
+        let rows = head_rows(home, query)?
+        if rows.len() == 0 { fail HeadFailure { message: "no matching sessions" } }
+        let total = rows.len()
+        let done: Vec<std.json.Value> = []
+        let working: Vec<str> = []
+        for row in move rows {
+            if json.str(row, "state") == "working" {
+                working.push(json.str(row, "id"))
+            } else {
+                done.push(row)
+            }
+        }
+        if done.len() == total || (args.any && done.len() > 0) { break done }
+        if head_expired(start, args.timeout) {
+            if !args.quiet {
+                for id in working {
+                    let target = if single { json.str(receipt, "session_id") } else { id.clone() }
+                    kc.err("timeout: ${head_short(target)} is still working\n")
+                }
+            }
+            return 124
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+    let code = head_exit(settled)
+    if args.quiet { return code }
+    if single {
+        let snapshot = head_snapshot(home, json.str(receipt, "session_id"), .{})?
+        if args.json {
+            let result = receipt.clone()
+            json.set(mut result, "state", json.get(settled[0], "state"))
+            for key in json.keys(snapshot) { json.set(mut result, key, json.get(snapshot, key)) }
+            head_json(result)
+        } else {
+            head_block(snapshot, false)
+        }
+    } else {
+        let results: Vec<std.json.Value> = []
+        for row in settled {
+            let body = head_snapshot(home, json.str(row, "id"), .{})?
+            // The list poll owns the state for this barrier, even if a new turn has started.
+            json.set(mut body, "state", json.get(row, "state"))
+            json.set(mut body, "status", json.get(row, "status"))
+            results.push(body)
+        }
+        head_results(move results, args.json)
+    }
+    code
+}

@@ -1,0 +1,43 @@
+namespace flow
+
+@derive(Copy, Eq, Show)
+pub enum ContextCategory { System, Tools, Memory, Skills, Messages, Reserve, Free }
+
+pub fn ContextCategory.label(kind: ContextCategory) -> str {
+    match kind {
+        .System => "System prompt"
+        .Tools => "System tools"
+        .Memory => "Memory files"
+        .Skills => "Skills"
+        .Messages => "Messages"
+        .Reserve => "Autocompact reserve"
+        .Free => "Free space"
+    }
+}
+
+pub fn ContextCategory.unit(kind: ContextCategory) -> str {
+    match kind {
+        .Tools => "tool"
+        .Memory => "file"
+        .Skills => "skill"
+        _ => "item"
+    }
+}
+
+@derive(Show)
+pub struct Allocation {
+    pub kind: ContextCategory
+    pub tokens: u64 = 0
+    pub entries: Vec<(str, u64)> = []
+}
+
+@derive(Show)
+pub struct ContextUsage {
+    pub model_name: str = ""
+    pub model_label: str = ""
+    pub model_id: str = ""
+    pub used: u64 = 0
+    pub limit: u64 = 0
+    pub calibrated: bool = false
+    pub categories: Vec<Allocation> = []
+}

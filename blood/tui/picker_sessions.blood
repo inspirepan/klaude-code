@@ -1,0 +1,180 @@
+namespace tui
+
+priv fn tui_session_plain(text: str) -> str {
+    std.text.join(tui_single(text).split_whitespace(), " ")
+}
+
+priv fn tui_session_detail(messages: Vec<str>, preview: str) -> str {
+    let text = tui_session_plain(preview)
+    if text != "" { return text }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        text = tui_session_plain(messages[i])
+        if text != "" { return text }
+    }
+    "No messages yet"
+}
+
+priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clock } {
+    let picker = TuiPicker { kind: .Session, title: "Resume a session" }
+    let now = std.sys.Clock.wall()
+    let today = (std.time.local(now) ?? std.time.utc(now)).date
+    let yesterday = std.time.add_days_checked(today, -1)
+    for index in 0..rows.len() {
+        let row = rows[index]
+        let id = json.first(row, ["id", "session_id"])
+        if id == "" || json.bool(row, "archived") || json.str(row, "parent_session_id") != "" { continue }
+        let messages = json.strings(row, "user_messages")
+        let title = strings.or_else(json.first(row, ["title", "name"]), messages.get(0) ?? "Untitled session")
+        let work = json.str(row, "work_dir")
+        let dir = tui_session_plain(std.path.file_name(work) ?? work.clone())
+        let updated = json.f64(row, "updated_at")
+        let group = ""
+        let time = ""
+        if json.has(row, "updated_at") && updated > -9223372036.0 && updated < 9223372036.0 {
+            let t = std.time.Timestamp { ns: updated.to_i64() * 1_000_000_000 }
+            let local = std.time.local(t) ?? std.time.utc(t)
+            group = if local.date == today { "Today" } else if yesterday == .Some(local.date) { "Yesterday" }
+                else { std.time.format_date(local.date) }
+            time = std.time.format_civil(local, "%H:%M")
+        }
+        picker.items.push(TuiItem {
+            search: "${json.str(row, "title")} ${json.str(row, "name")} $id $work ${std.text.join(messages, " ")}",
+            id, label: tui_session_plain(title), group, disabled: json.bool(row, "active"),
+            detail: tui_session_detail(messages, json.str(row, "preview")),
+            data: .Session(.{ directory: dir, time, row: index, include_bash: messages.is_empty(),
+                fallback: tui_session_detail(messages, "") })
+        })
+    }
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_session_title(item: TuiItem, width: u64, theme: TuiTheme, pointed: bool, bg: str) -> str {
+    let title: TuiTone = if item.disabled { .Grey } else { .Bold }
+    let mark = if pointed { tui_paint(theme, if item.disabled { .Grey } else { .Green }, " → ") } else { "   " }
+    if width < 8 { return "$mark$bg${tui_paint(theme, title, tui_clip(item.label, width))}" }
+    let .Session(info) = item.data else { return item.label.clone() }
+    let tail = info.time.clone()
+    if item.disabled { tail = if width < 32 { "open" } else { "already open" } }
+    else if width >= 70 {
+        let end = item.id.floor_char_boundary(tui_min(8, item.id.len()))
+        tail.push(" · ${tui_single(item.id[..end])}")
+    }
+    tail = tui_clip(tail, width / 2)
+    let leading = width - tui_width(tail) - 2
+    let dir = if leading >= 12 { tui_clip(info.directory, tui_min(24, leading / 3)) } else { "" }
+    if dir != "" { dir = "  $dir" }
+    let label = tui_clip(item.label, leading - tui_width(dir))
+    let gap = std.text.repeat(" ", width - tui_width(label) - tui_width(dir) - tui_width(tail))
+    "$mark$bg${tui_paint(theme, title, label)}$bg${tui_paint(theme, .Grey, "$dir$gap$tail")}"
+}
+
+// Keep Latin words together and let wide graphemes fill the remaining cells.
+priv fn tui_session_lines(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start = 0u64
+    while start < text.len() && lines.len() < 2 {
+        let end = start
+        let split = start
+        let cells = 0u64
+        while end < text.len() {
+            let next = text.next_grapheme(end)
+            let advance = std.text.grapheme_width(text[end..next])
+            if text.byte(end) == ' ' || advance == 2 { split = end }
+            cells += advance
+            if cells > width && end > start { break }
+            end = next
+            if advance == 2 && end < text.len() && text.byte(end) != '/' { split = end }
+        }
+        if end < text.len() && split > start { end = split }
+        let line = text[start..end].trim_end()
+        start = end
+        if start < text.len() && text.byte(start) == ' ' { start += 1 }
+        if lines.len() == 1 && start < text.len() { line.push("…") }
+        lines.push(tui_clip(line, width))
+    }
+    lines
+}
+
+priv fn tui_session_rows(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
+    let width = tui_max(1, size.cols.saturating_sub(4))
+    let hint = if size.cols >= 72 { "type to search · ↑/↓ to select · enter/tab to confirm · esc to quit" }
+        else if size.cols >= 50 { "type to search · enter to confirm · esc to quit" }
+        else if size.cols >= 34 { "enter to confirm · esc to quit" }
+        else if size.cols >= 24 { "search · esc to quit" } else { "search" }
+    let rows: Vec<str> = ["", tui_paint(theme, .Bold, tui_clip(picker.title, size.cols)),
+        tui_clip(tui_picker_query(picker, theme, hint), size.cols)]
+    let limit = tui_max(1, tui_min(size.rows.saturating_sub(3), tui_max(8, size.rows.saturating_sub(10))))
+    let body: Vec<str> = []
+    let focus = 0u64
+    let group = ""
+    // Count only cards close enough to reach the viewport.
+    let offset = picker.selected.saturating_sub(limit / 3)
+    for i in offset..picker.visible.len() {
+        if i > picker.selected && body.len() >= focus + limit { break }
+        let item = picker.items[picker.visible[i]]
+        if item.group != group {
+            group = item.group.clone()
+            body.push(tui_paint(theme, .Grey, "   ${tui_clip(group, width)}"))
+        }
+        let pointed = i == picker.selected
+        if pointed { focus = body.len() }
+        let bg = if pointed && !item.disabled { tui_sgr(theme, .History) } else { "" }
+        body.push(tui_session_title(item, width, theme, pointed, bg))
+        for text in tui_session_lines(item.detail, width) {
+            body.push("   $bg${tui_paint(theme, .Grey, text)}")
+        }
+        body.push("")
+    }
+    if body.is_empty() { body.push(tui_paint(theme, .Dim, tui_clip("(no match)", size.cols))) }
+    let from = tui_min(focus.saturating_sub(limit / 2), body.len().saturating_sub(limit))
+    for i in from..tui_min(from + limit, body.len()) { rows.push(body[i].clone()) }
+    rows
+}
+
+pub struct SessionUpdate {
+    pub active: bool
+    pub preview: Option<str> = .None
+}
+
+priv fn tui_session_update(item: TuiItem, read: (u64, bool) -> SessionUpdate) -> SessionUpdate {
+    let .Session(info) = item.data else { return SessionUpdate { active: item.disabled } }
+    let update = read(info.row, info.include_bash)
+    if update.preview is .Some(text) {
+        let next = strings.or_else(tui_session_plain(text), info.fallback)
+        update.preview = if next == item.detail { .None } else { .Some(move next) }
+    }
+    update
+}
+
+priv fn tui_refresh_sessions(mut picker: TuiPicker, read: (u64, bool) -> SessionUpdate) -> bool {
+    let changed = false
+    for item in mut picker.items {
+        let update = tui_session_update(item, read)
+        if update.preview is .Some(text) {
+            item.detail = text.clone()
+            changed = true
+        }
+        if item.disabled != update.active {
+            item.disabled = update.active
+            changed = true
+        }
+    }
+    if !changed { return false }
+    let selected = picker.visible.get(picker.selected) ?? picker.items.len()
+    tui_filter(mut picker)
+    if (try picker.visible.index_of(selected)) is .Ok(pos) {
+        let can_select = !picker.items[picker.visible[picker.selected]].disabled
+        picker.selected = pos
+        if can_select && picker.items[selected].disabled { tui_focus(mut picker, true) }
+    }
+    true
+}
+
+pub fn pick_session(rows: Vec<std.json.Value>, preference: str, read: (u64, bool) -> SessionUpdate) -> str
+    needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    let picker = tui_sessions(rows)
+    tui_pick_loop(mut picker, preference) { current => tui_refresh_sessions(mut current, read) } ?? ""
+}

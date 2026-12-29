@@ -1,0 +1,164 @@
+namespace runtime
+
+pub enum ModelChange { None, Reload, Select(str) }
+
+pub struct ModelChoice {
+    pub candidates: Vec<std.json.Value> = []
+    pub current: std.json.Value = .Null
+    pub index: u64 = 0
+    pub effort: str = ""
+    pub speed: str = ""
+    pub pending: ModelChange = .None
+}
+
+// A preferences reload must not shadow a selection made during a stream.
+pub fn ModelChoice.reload(mut m: ModelChoice) {
+    if m.pending is .None { m.pending = .Reload }
+}
+
+pub fn ModelChoice.queued(m: ModelChoice) -> str {
+    if m.pending is .Select(selector) { selector.clone() } else { "" }
+}
+
+pub fn Chat.select(mut c: Chat, config: std.json.Value, selector: str) -> bool {
+    let candidates = cfg.candidates(config, selector, c.session.agent)
+    if candidates.is_empty() { return false }
+    if !c.model.candidates.is_empty() { c.aux.warmer.cancel("model changed") }
+    let current = candidates[0].clone()
+    c.model = ModelChoice { candidates: move candidates, current: move current }
+    if selector != "" {
+        json.set(mut c.session.meta, "model_config_name", json.s(selector))
+        json.set(mut c.session.meta, "model_from_role", json.b(false))
+    }
+    c.session.dirty = true
+    true
+}
+
+pub fn model_key(model: std.json.Value) -> str {
+    let base = json.str(model, "base_model_name")
+    if base == "" { return json.str(model, "selector") }
+    cfg.format_selector(base, cfg.Variant { provider: json.str(model, "provider_name") })
+}
+
+pub fn model_rows(config: std.json.Value, current: std.json.Value) -> Vec<std.json.Value> {
+    let rows = json.array(cfg.inventory(config, false), "models")
+    let chosen = model_key(current)
+    for i in 0..rows.len() {
+        let provider = json.str(rows[i], "provider")
+        let params = json.get(rows[i], "parameters")
+        let active = json.str(rows[i], "selector") == chosen
+        json.set(mut rows[i], "current", json.b(active))
+        json.set(mut rows[i], "provider_name", json.s(provider))
+        json.set(mut rows[i], "model_label", json.get(rows[i], "model_name"))
+        json.set(mut rows[i], "supported_efforts", json.get(params, "supported_efforts"))
+        json.set(mut rows[i], "default_effort", json.s(cfg.effective_effort(params)))
+        json.set(mut rows[i], "effort", json.s(if active { cfg.effective_effort(current) } else { cfg.effective_effort(params) }))
+        json.set(mut rows[i], "supported_speeds", json.arr(json.keys(json.get(params, "speeds")).map { name => json.s(name) }))
+    }
+    rows
+}
+
+@derive(Copy)
+priv enum AcpField { Model, Effort, Speed }
+
+priv fn acp_select(field: AcpField, value: str, choices: Vec<std.json.Value>) -> std.json.Value {
+    let (key, name, category) = match field {
+        .Model => ("model", "Model", "model")
+        .Effort => ("effort", "Thinking effort", "thought_level")
+        .Speed => ("speed", "Speed", "speed")
+    }
+    json.obj([("configId", json.s(key)), ("name", json.s(name)), ("type", json.s("select")), ("category", json.s(category)),
+        ("currentValue", json.s(value)), ("options", json.arr(choices))])
+}
+
+pub fn acp_config_options(config: std.json.Value, model: std.json.Value) -> std.json.Value {
+    let choices: Vec<std.json.Value> = []
+    let options: Vec<std.json.Value> = []
+    let current = model_key(model)
+    for row in json.array(cfg.inventory(config, false), "models") {
+        let label = json.str(row, "model_name")
+        let provider = json.str(row, "provider")
+        choices.push(json.obj([("value", json.get(row, "selector")), ("name", json.s("$label ($provider)"))]))
+    }
+    if !choices.is_empty() && current != "" { options.push(acp_select(.Model, current, choices)) }
+    let efforts: Vec<std.json.Value> = []
+    let effort = cfg.effective_effort(model)
+    for item in json.array(model, "supported_efforts") {
+        efforts.push(json.obj([("value", item.clone()), ("name", item.clone())]))
+    }
+    if effort != "" && !efforts.is_empty() {
+        options.push(acp_select(.Effort, effort, efforts))
+    }
+    let speeds: Vec<std.json.Value> = [json.obj([("value", json.s("default")), ("name", json.s("Default"))])]
+    for name in json.keys(json.get(model, "speeds")) {
+        if name != "default" { speeds.push(json.obj([("value", json.s(name)), ("name", json.s(name))])) }
+    }
+    if speeds.len() > 1 {
+        let speed = cfg.effective_speed(model)
+        options.push(acp_select(.Speed, if speed == "" { "default" } else { speed.clone() }, speeds))
+    }
+    json.arr(options)
+}
+
+pub fn model_variant(model: std.json.Value, effort: str, speed: str) -> str {
+    let variant = cfg.Variant {
+        effort: effort.clone(), speed: if speed == "default" { "" } else { speed.clone() },
+        provider: json.str(model, "provider_name")
+    }
+    cfg.format_selector(json.str(model, "base_model_name"), variant, json.str(model, "default_effort"))
+}
+
+pub fn acp_validate_initial(changes: Vec<std.json.Value>) -> str {
+    let seen: Vec<str> = []
+    for change in changes {
+        let key = json.str(change, "configId")
+        if key == "" || json.str(change, "type") != "id" || !json.get(change, "value").is_str() { return "Invalid config option" }
+        if seen.contains(key) { return "Duplicate config option: $key" }
+        seen.push(key)
+    }
+    ""
+}
+
+pub fn Chat.chosen(c: Chat, config: std.json.Value) -> std.json.Value {
+    if c.model.pending is .Select(selector) {
+        let matches = cfg.candidates(config, selector, c.session.agent)
+        if !matches.is_empty() { return matches[0].clone() }
+    }
+    if !c.model.candidates.is_empty() { return c.model.candidates[0].clone() }
+    c.model.current.clone()
+}
+
+/// Setup ignores retired values in order. Explicit changes validate against the current menu.
+pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Value) -> str {
+    if json.str(change, "type") != "id" { return "Expected a config option id" }
+    let key = json.str(change, "configId")
+    let value = json.str(change, "value")
+    let model = c.chosen(config)
+    let accepted = false
+    for option in json.items(acp_config_options(config, model)) {
+        if json.str(option, "configId") != key { continue }
+        accepted = json.array(option, "options").any({ row => json.str(row, "value") == value })
+    }
+    if !accepted || value == "" { return "Unknown config option or value" }
+    let selector = match key {
+        "model" => value.clone()
+        "effort" => model_variant(model, value, cfg.effective_speed(model))
+        "speed" => model_variant(model, cfg.effective_effort(model), value)
+        _ => return "Unknown config option"
+    }
+    let candidates = cfg.candidates(config, selector, c.session.agent)
+    if candidates.is_empty() { return "Model is unavailable: $selector" }
+    if c.busy() {
+        c.model.pending = .Select(selector.clone())
+        json.set(mut c.session.meta, "model_config_name", json.s(selector))
+        json.set(mut c.session.meta, "model_from_role", json.b(false))
+    } else {
+        let _ = c.select(config, selector)
+        c.run.prompt.system = ""
+    }
+    json.set(mut c.session.meta, "model_effort", json.s(cfg.effective_effort(candidates[0])))
+    json.set(mut c.session.meta, "model_speed", json.s(cfg.effective_speed(candidates[0])))
+    json.set(mut c.session.meta, "model_effort_recorded", json.b(true))
+    c.session.dirty = true
+    ""
+}

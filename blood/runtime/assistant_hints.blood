@@ -1,0 +1,436 @@
+namespace runtime
+
+// Auxiliary calls share the HTTP pump, never the main stream, history or cancellation state.
+priv struct Replay {
+    wire: std.json.Value
+    retry: bool
+    bedrock_attempts: u64 = 0
+}
+
+priv enum AuxPhase {
+    Idle,
+    Authorizing { home: str, request: flow.ModelInput, wait: auth.Wait, retry: bool },
+    Reading { stream: llm.Stream, replay: Option<Replay> },
+    Backoff { until: u64, stream: Option<llm.Stream>, replay: Replay },
+    Rejected(std.json.Value),
+}
+
+pub struct AuxClient {
+    pub text: str = ""
+    priv phase: AuxPhase = .Idle
+    priv http: net.Http = net.Http {}
+    priv model: std.json.Value = .Null
+}
+
+pub fn aux_text(reply: std.json.Value) -> str { kc.session_text(reply) }
+
+pub fn AuxClient.active(client: AuxClient) -> bool { !(client.phase is .Idle) }
+
+pub fn AuxClient.close(mut client: AuxClient) needs { net.KcIO } {
+    client.http.close()
+    client = AuxClient {}
+}
+
+priv fn AuxClient.send(mut client: AuxClient, move stream: llm.Stream, move replay: Replay) needs { net.KcIO } {
+    let body = llm.http_body(replay.wire)
+    client.http = net.http_post(replay.wire, client.model, body.data, body.zstd)
+    let keep: Option<Replay> = if replay.retry || client.http.bedrock.is_some() { .Some(move replay) } else { .None }
+    client.phase = .Reading { stream: move stream, replay: move keep }
+}
+
+pub fn AuxClient.start(mut client: AuxClient, home: str, model: std.json.Value, request: flow.ModelInput, retry: bool = true)
+    needs { Engine } {
+    client.close()
+    client.model = llm.call_model(model, request)
+    let wait = auth.Wait.new()
+    let progress = auth.poll(home, mut client.model, mut wait) catch {
+        e => { client.phase = .Rejected(rpc.failure(e.message)); return }
+    }
+    if progress == .Pending {
+        client.phase = .Authorizing { home: home.clone(), request: request.clone(), wait, retry }
+    } else { client.dispatch(request, retry) }
+}
+
+priv fn AuxClient.dispatch(mut client: AuxClient, request: flow.ModelInput, retry: bool)
+    needs { net.KcIO, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let stream = llm.new_stream(client.model)
+    let wire = llm.request(client.model, request.prompt.system, request.messages, request.prompt.tools)
+    if json.has(wire, "error") {
+        client.phase = .Rejected(move wire)
+        return
+    }
+    client.send(move stream, Replay { wire: move wire, retry })
+}
+
+priv fn AuxClient.read(mut client: AuxClient, mut stream: llm.Stream) -> Option<std.json.Value> needs { std.sys.Clock } {
+    if client.http.status >= 200 && client.http.status < 300 {
+        let lines = if json.str(client.model, "protocol") == "bedrock" {
+            llm.bedrock_frames(mut client.http.pending)
+        } else { net.wire_lines(mut client.http.pending, client.http.done) }
+        for line in lines {
+            for delta in llm.feed(mut stream, line) {
+                if delta.change is .Text { text, .. } { client.text.push(text) }
+            }
+        }
+        if llm.failed(mut stream) { return .Some(llm.finish(mut stream)) }
+    }
+    if !client.http.done { return .None }
+    if client.http.error != "" { return .Some(llm.response_error(0, client.http.error, "")) }
+    if client.http.status < 200 || client.http.status >= 300 {
+        let after = if client.http.retry_after > 0 { "${client.http.retry_after}" } else { "" }
+        return .Some(llm.http_error(client.model, client.http.status, std.text.from_utf8_lossy(client.http.pending), after))
+    }
+    .Some(llm.finish(mut stream))
+}
+
+/// Call after KcIO.poll(). A completed reply can only be consumed once.
+pub fn AuxClient.poll(mut client: AuxClient) -> Option<std.json.Value> needs { Engine } {
+    let phase = std.mem.replace(mut client.phase, .Idle)
+    match move phase {
+        .Idle => .None,
+        .Authorizing { home, request, wait, retry } => {
+            let progress = auth.poll(home, mut client.model, mut wait) catch {
+                e => { client.model = .Null; return .Some(rpc.failure(e.message)) }
+            }
+            if progress == .Pending {
+                client.phase = .Authorizing { home, request, wait, retry }
+            } else { client.dispatch(request, retry) }
+            .None
+        },
+        .Rejected(problem) => { client.model = .Null; .Some(move problem) },
+        .Backoff { until, stream, replay } => {
+            if std.sys.Clock.now() >= until {
+                let current = stream ?? llm.new_stream(client.model)
+                if replay.bedrock_attempts != 0 { current.restart_timeout() }
+                client.send(move current, move replay)
+            } else { client.phase = .Backoff { until, stream: move stream, replay: move replay } }
+            .None
+        },
+        .Reading { stream, replay } => {
+            let result: Option<std.json.Value> = if llm.failed(mut stream) {
+                .Some(llm.finish(mut stream))
+            } else if client.http.receive() {
+                if client.http.bedrock is .Some(h) && replay is .Some(r) && !llm.received_output(stream) {
+                    let delay = llm.bedrock_delay(r.bedrock_attempts, client.http.status, h.directive, h.after_ms, h.after)
+                    if delay != 0 && move replay.take() is .Some(next) {
+                        client.http.close()
+                        next.bedrock_attempts += 1
+                        let until = std.sys.Clock.now().saturating_add(delay)
+                        client.phase = .Backoff { until, stream: .Some(move stream), replay: move next }
+                        return .None
+                    }
+                }
+                if client.http.status >= 200 && client.http.status < 300 && replay is .Some(r) && !r.retry {
+                    replay = .None
+                }
+                client.read(mut stream)
+            } else { .None }
+            let .Some(reply) = move result else {
+                client.phase = .Reading { stream: move stream, replay: move replay }
+                return .None
+            }
+            client.http.close()
+            if json.has(reply, "error") {
+                if llm.has_reasoning(stream) { json.set(mut reply, "had_reasoning", json.b(true)) }
+                if move replay is .Some(next) && next.retry {
+                    let delay = llm.aux_retry(reply, llm.received_output(stream), 0)
+                    if delay > 0 {
+                        next.retry = false
+                        next.bedrock_attempts = 0
+                        let until = std.sys.Clock.now().saturating_add(delay)
+                        client.phase = .Backoff { until, stream: .None, replay: move next }
+                        return .None
+                    }
+                }
+            } else { client.text = aux_text(reply) }
+            client.http = net.Http {}
+            client.model = .Null
+            .Some(move reply)
+        }
+    }
+}
+
+priv const HINT_SESSION_TITLE_SYSTEM_PROMPT: str = r#"You maintain a very short, specific title for a conversation between a user and a coding agent. The title names the main task of the whole conversation, not the latest message. Use the same language as the user's messages and do not translate. Reply with only the title, no quotes, no markdown, no explanation."#
+
+priv const HINT_SESSION_TITLE_USER_PROMPT: str = r#"Return the session title for the conversation below.
+
+Rules:
+- the title names the main task of the whole conversation; the latest message is only one step of it
+- a follow-up step to earlier messages never becomes the title and never changes an existing one: commit, push, run tests, fix lint or types, format, retry, 'continue', a confirmation, a small tweak to the same work
+- if a previous title exists, return it unchanged; replace it only when the recent messages ask for work the previous title does not cover at all, such as a different feature or bug
+- when the main task did change, name the new task; if the conversation holds several unrelated tasks, name the one the user spent the most messages on
+- be specific: name the concrete thing being done, not the broad area (BAD: 'TUI 开发', GOOD: '修复终端标题截断问题')
+- reflect user intent, not tool usage or internal operations
+- use the same language as the user's messages; do not translate
+- prefer 4-10 Chinese characters or 2-5 English words; never exceed 40 characters
+- omit repository names, implementation details, and words already implied by context
+- single line, imperative or noun phrase, no filler words or redundant qualifiers
+
+{previous_title_block}<user_messages>
+{user_messages}
+</user_messages>"#
+
+priv const HINT_PROMPT_SUGGESTION_PROMPT: str = r#"[SUGGESTION MODE: Predict the next message this user is likely to send in this chat.]
+
+Use the conversation to understand the user's current goal, what has just been completed, and what remains unresolved. Pay particular attention to the user's recent messages, wording, preferences, and constraints.
+
+Write one complete message in the user's language and voice, ready to send. Preserve their terminology, file names, and other concrete references. Include scope restrictions when they are supported by the conversation and make the message more useful.
+
+Use the length needed to express the likely intent naturally. Prefer concise wording, but do not omit useful details just to make the message shorter. Multiple sentences are fine when needed; write one plain-text paragraph without line breaks, lists, or formatting.
+
+Predict what this user would say, rather than recommending what they should do. A natural next message may continue a discussion, ask a specific question, request an implementation, or finish the current task. Do not assume the user agrees with a proposal merely because it was presented.
+
+Do not introduce new goals, invent preferences or decisions, repeat a completed request, or speak as the assistant. Avoid generic praise, thanks, and vague suggestions that do not identify a concrete next step.
+
+If several substantially different replies are equally plausible, the user needs to assess the result, or there is not enough evidence for a useful prediction, return exactly [DONE]. Also return [DONE] when an error or misunderstanding leaves the next step unclear.
+
+Output only the predicted user message or [DONE]. No quotes, explanation, or leading label."#
+
+priv const HINT_QUOTES: str = "\"'\u{60}“”‘’"
+priv const HINT_EVALUATIVE: str = r#"(?i)\b(thanks?|thank you|looks good|sounds good|that works|that worked|nice|great|perfect|awesome|excellent)\b"#
+priv const HINT_ASSISTANT: str = r#"(?i)^(let me\b|i'?ll\b|i'?ve\b|i'?m\b|i can\b|i would\b|i think\b|i notice\b|here'?s\b|here is\b|here are\b|that'?s\b|this is\b|this will\b|you can\b|you should\b|you could\b|sure,|of course|certainly)"#
+
+priv fn hint_match(pattern: str, text: str) -> bool {
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return false }
+    regex.is_match(matcher, text)
+}
+
+priv fn hint_suggestion(raw: str) -> str {
+    let text = std.text.trim_matches(raw.trim(), HINT_QUOTES)
+    if text == "" || hint_match(r#"(?i)^\s*\[\s*done\s*\]\s*$"#, text) { return "" }
+    if text.contains("\n") || text.contains("*") || hint_match(HINT_EVALUATIVE, text) || hint_match(HINT_ASSISTANT, text) { return "" }
+    text
+}
+
+priv fn hint_title(raw: str) -> str {
+    let folded = ""
+    let pending = false
+    for ch in raw.chars() {
+        if std.text.is_whitespace(ch) || (ch >= 28 && ch <= 31) { pending = folded != ""; continue }
+        if pending { folded.push(" "); pending = false }
+        folded.push_char(ch)
+    }
+    let title = std.text.trim_matches(folded, HINT_QUOTES)
+    if (try std.text.split_once(title, "|")) is .Ok(p) { title = "${p.before.trim_end()} — ${p.after.trim_start()}" }
+    let result = ""
+    let count = 0u64
+    for ch in title.chars() {
+        if count == 120 { break }
+        result.push_char(ch)
+        count += 1
+    }
+    result
+}
+
+priv fn hint_title_request(users: Vec<str>, previous: str) -> Option<flow.ModelInput> {
+    if users.is_empty() { return .None }
+    let messages: Vec<str> = []
+    for user in users {
+        let text = user.trim()
+        if text != "" { messages.push(move text) }
+    }
+    if messages.is_empty() { messages.push("") }
+    let lines: Vec<str> = []
+    for i in 0..messages.len() {
+        let marker = if i + 1 == messages.len() { " (latest)" } else { "" }
+        lines.push("[${i + 1}]$marker ${messages[i]}")
+    }
+    let prior = if users.len() > 1 && previous.trim() != "" {
+        "<previous_title>\n${previous.trim()}\n</previous_title>\n\n"
+    } else { "" }
+    let template = std.text.split_once(HINT_SESSION_TITLE_USER_PROMPT, "{previous_title_block}") ?? return .None
+    let body = template.before.clone()
+    body.push(prior)
+    body.push(template.after.replace("{user_messages}", std.text.join(lines, "\n\n")))
+    .Some(.{ prompt: .{ system: HINT_SESSION_TITLE_SYSTEM_PROMPT.clone() }, messages: [sessions.text_message("user", body)], max_tokens: 4096 })
+}
+
+pub fn hint_fast_models(config: std.json.Value) -> Vec<std.json.Value> {
+    let selection = json.get(config, "fast_model")
+    if selection.is_null() { return [] }
+    let models = cfg.preference_candidates(config, selection)
+    let builtin = json.get(json.get(config, "_builtin"), "fast_model")
+    if models.is_empty() && selection != builtin { return cfg.preference_candidates(config, builtin) }
+    models
+}
+
+priv fn hint_can_suggest(history: Vec<std.json.Value>, model: std.json.Value) -> bool {
+    let protocol = json.str(model, "protocol")
+    let thinking = json.get(model, "thinking")
+    if (protocol == "anthropic" || protocol == "bedrock") && json.str(thinking, "type") == "enabled"
+        && json.u64(thinking, "budget_tokens") >= 4096 { return false }
+    let scan = sessions.scan(history)
+    let count = 0u64
+    let index = 0u64
+    for line in scan.active {
+        if sessions.entry_kind(history[line]) == "AssistantMessage" { count += 1; index = line }
+    }
+    if count < 2 { return false }
+    let last = json.get(history[index], "data")
+    let reason = json.str(last, "stop_reason")
+    if reason == "error" || reason == "aborted" { return false }
+    let usage = ctx.display_usage(json.get(last, "usage"))
+    let uncached = json.u64(usage, "normalized_input_tokens").saturating_sub(json.u64(usage, "cached_tokens"))
+    uncached.saturating_add(json.u64(usage, "output_tokens")) <= 10_000
+}
+
+priv fn hint_suggestion_request(history: Vec<std.json.Value>, prompt: flow.ModelPrompt) -> flow.ModelInput {
+    let messages = ctx.project(history, -1)
+    messages.push(sessions.text_message("user", HINT_PROMPT_SUGGESTION_PROMPT))
+    flow.ModelInput { messages, prompt: prompt.clone(), max_tokens: 4096 }
+}
+
+@derive(Copy, Eq)
+priv enum HintPhase { Initial, Idle, Start, Waiting, Report, Active, Succeeded, Stopped }
+
+pub struct AssistantHints {
+    priv phase: HintPhase = .Initial
+    priv title: AuxClient = AuxClient {}
+    priv suggestion: AuxClient = AuxClient {}
+    priv users: Vec<str> = []
+    priv before: str = ""
+    priv candidates: Vec<std.json.Value> = []
+    priv index: u64 = 0
+    priv tries: u64 = 0
+    priv deferred: bool = false
+}
+
+pub fn AssistantHints.close(mut hints: AssistantHints) needs { net.KcIO } {
+    hints.title.close()
+    hints.suggestion.close()
+    hints = AssistantHints { phase: .Idle }
+}
+
+priv fn AssistantHints.ask_title(mut hints: AssistantHints, home: str)
+    needs { Engine } {
+    if hints.index >= hints.candidates.len() { return }
+    let .Some(request) = hint_title_request(hints.users, hints.before) else { return }
+    let model = hints.candidates[hints.index].clone()
+    for key in ["session_id", "prompt_cache_key", "image_watermark"] { json.remove(mut model, key) }
+    hints.tries += 1
+    hints.title.start(home, model, request, false)
+}
+
+priv fn AssistantHints.title_result(mut hints: AssistantHints, home: str, meta: std.json.Value) -> str
+    needs { Engine } {
+    if !hints.title.active() { return "" }
+    let .Some(reply) = hints.title.poll() else { return "" }
+    hints.title.close()
+    let result = ""
+    if json.strings(meta, "user_messages") == hints.users && json.str(meta, "title") == hints.before {
+        if !json.has(reply, "error") { result = hint_title(aux_text(reply)).trim() }
+        if result == "" {
+            if llm.allows_fallback(reply) && !kc.ctx_overflow(json.str(reply, "error")) && hints.index + 1 < hints.candidates.len() {
+                hints.index += 1
+                hints.tries = 0
+            }
+            if hints.tries < 3 {
+                hints.ask_title(home)
+                return ""
+            }
+        }
+    }
+    hints.users.clear()
+    hints.candidates.clear()
+    result
+}
+
+priv fn Chat.show_suggestion(mut c: Chat, text: str) {
+    c.show(.Suggestion(text.clone()))
+}
+
+// Queue only. The scheduler owns network I/O and always checks for a newer turn first.
+pub fn Chat.hints_begin(mut c: Chat) {
+    c.aux.hints.phase = .Start
+    c.show_suggestion("")
+}
+
+pub fn Chat.hints_finish(mut c: Chat, success: bool) {
+    if c.aux.hints.phase == .Active { c.aux.hints.phase = if success { .Succeeded } else { .Stopped } }
+    else { c.aux.hints.phase = .Idle }
+}
+
+priv fn Chat.hints_available(c: Chat) -> bool {
+    if c.surface != .Terminal && c.surface != .Headless { return false }
+    !c.closing && c.session.fault == "" && json.str(c.session.meta, "parent_session_id") == "" && json.get(c.session.meta, "sub_agent_state").is_null()
+}
+
+priv fn Chat.suggestion_available(c: Chat) -> bool {
+    if !c.inbox.steer.is_empty() || !c.inbox.follow.is_empty() || c.jobs.reports.pending() || c.busy() { return false }
+    let work = c.work()
+    work.agents == 0 && work.shells == 0
+}
+
+pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if c.aux.hints.phase == .Idle && !c.aux.hints.title.active() && !c.aux.hints.suggestion.active() { return }
+    if !c.hints_available() { c.aux.hints.close(); return }
+    if c.aux.hints.phase == .Initial {
+        c.aux.hints.phase = .Idle
+        if c.surface == .Terminal && !c.session.history.is_empty() {
+            let row = c.session.history[c.session.history.len() - 1]
+            if sessions.entry_kind(row) == "PromptSuggestionEntry" { c.show_suggestion(json.str(json.get(row, "data"), "text")) }
+        }
+        return
+    }
+    if c.aux.hints.phase == .Start {
+        c.aux.hints.suggestion.close()
+        c.aux.hints.deferred = false
+        // A report can lead to a suggestion. Only an operator message changes the title input.
+        c.aux.hints.phase = .Report
+        for i in c.run.first_line..c.session.history.len() {
+            let row = c.session.history[i]
+            if sessions.entry_kind(row) != "UserMessage" || !sessions.operator_input(json.get(row, "data")) { continue }
+            c.aux.hints.close()
+            c.aux.hints.phase = .Waiting
+            break
+        }
+    }
+    if (c.aux.hints.phase is .Waiting | .Report) && c.run.purpose == .Reply && c.turn.phase == .Streaming {
+        if json.array(c.session.meta, "user_messages").is_empty() { c.aux.hints.phase = .Idle; return }
+        if c.aux.hints.phase == .Waiting && !json.bool(c.session.meta, "title_pinned") {
+            c.aux.hints.candidates = hint_fast_models(config)
+            c.aux.hints.deferred = c.aux.hints.candidates.is_empty()
+            if !c.aux.hints.deferred {
+                c.aux.hints.users = json.strings(c.session.meta, "user_messages")
+                c.aux.hints.before = json.str(c.session.meta, "title")
+                c.aux.hints.ask_title(c.session.home)
+            }
+        }
+        c.aux.hints.phase = .Active
+    }
+    if c.aux.hints.phase is .Succeeded | .Stopped {
+        if c.aux.hints.deferred && c.model.index < c.model.candidates.len() {
+            c.aux.hints.users = json.strings(c.session.meta, "user_messages")
+            c.aux.hints.before = json.str(c.session.meta, "title")
+            c.aux.hints.candidates = c.model.candidates.slice(c.model.index, c.model.candidates.len())
+            c.aux.hints.ask_title(c.session.home)
+        }
+        if c.aux.hints.phase == .Succeeded && c.suggestion_available() && hint_can_suggest(c.session.history, c.model.current) {
+            let request = hint_suggestion_request(c.session.history, c.run.prompt)
+            c.aux.hints.suggestion.start(c.session.home, c.model.current, request, false)
+        }
+        c.aux.hints.phase = .Idle
+    }
+    let title = c.aux.hints.title_result(c.session.home, c.session.meta)
+    if title != "" && title != json.str(c.session.meta, "title") {
+        json.set(mut c.session.meta, "title", json.s(title))
+        // A title can wait for the next ordinary save without cancelling inference.
+        if !c.session.dirty && c.session.fault == "" {
+            let error = c.session.write_meta()
+            if error != "" {
+                c.notify(error, true)
+                if c.surface == .Headless { kc.err("$error\n") }
+            }
+        }
+        c.show(.Title(title.clone()))
+    }
+    if !c.aux.hints.suggestion.active() { return }
+    if !c.suggestion_available() { c.aux.hints.suggestion.close(); return }
+    let .Some(reply) = c.aux.hints.suggestion.poll() else { return }
+    c.aux.hints.suggestion.close()
+    if json.has(reply, "error") { return }
+    let text = hint_suggestion(aux_text(reply))
+    if text == "" { return }
+    c.session.remember(envelope("PromptSuggestionEntry", json.obj([("text", json.s(text)), ("created_at", json.s(kc.iso()))])))
+    if c.session.fault == "" { c.show_suggestion(text) }
+}

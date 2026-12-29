@@ -1,0 +1,54 @@
+namespace runtime
+
+test "background memory scrubs all six credential formats before truncating" {
+    let key = "-----BEGIN RSA PRIVATE KEY-----\npretend material\n-----END RSA PRIVATE KEY-----"
+    let text = "sk-proj-abcdefghijklmnopqrstuvwxyz ghp_1234567890abcdefghij AKIA0123456789ABCDEF"
+    let bearer = "beArEr abcdefghijklmnopqrst"
+    let jwt = "eyJ0123456789.0123456789.0123456789"
+    assert memory_redact("$key\n$text\n$bearer\n$jwt") ==
+        "[REDACTED_PRIVATE_KEY]\n[REDACTED_API_KEY] [REDACTED_GH_TOKEN] [REDACTED_AWS_KEY]\nBearer [REDACTED_TOKEN]\n[REDACTED_JWT]"
+    let prefix = "字".repeat(1980)
+    let rows: Vec<std.json.Value> = [envelope("UserMessage", sessions.text_message("user", "$prefix $key"))]
+    let tail = memory_transcript(rows)
+    assert tail.char_count() == 2001 && tail.ends_with("…") && !tail.contains("BEGIN")
+}
+
+test "background memory parses fenced output and citations without double counting" {
+    let body = "preface ```JSON\n{\"raw_memory\": \"use uv\"}\n``` trailing"
+    assert json.str(memory_json(body), "raw_memory") == "use uv"
+    assert memory_json("notes {\"x\": 2} done") == json.obj([("x", json.u(2))])
+    assert memory_json("[{\"x\": 2}]").is_null() && memory_json("bad").is_null()
+    let text = "<oai-mem-citation>ignored <rollout_ids>\nsess_01, sess_02 sess_01\n</rollout_ids></oai-mem-citation>"
+    let more = "<OAI-MEM-CITATION><rollout_id>next-03</rollout_id></OAI-MEM-CITATION>"
+    assert memory_citations("$text$more") == ["sess_01", "sess_02", "next-03"]
+    assert memory_citations("sess_01").is_empty()
+    assert memory_citations("<oai-mem-citation>sess_04</oai-mem-citation>") == ["sess_04"]
+}
+
+test "background memory follows retractions and keeps the newest complete transcript chunks" {
+    let rows = sessions.decode_lines(r#"{"type":"UserMessage","data":{"parts":[{"type":"text","text":"withdrawn"}]}}
+{"type":"RetractEntry","data":{"retracted_text":"withdrawn","retracted_line":0}}
+{"type":"UserMessage","data":{"source":"peer_message","parts":[{"type":"text","text":"ignore"}]}}
+{"type":"AssistantMessage","data":{"parts":[{"type":"text","text":"ack"},{"type":"text","text":"!"}]}}"#)
+    assert memory_transcript(rows) == "[assistant]: ack!"
+    for i in 1..=16 {
+        rows.push(envelope("UserMessage", sessions.text_message("user", "number-$i-${"甲".repeat(2050)}")))
+    }
+    let text = memory_transcript(rows)
+    assert text.char_count() == 22031 && text.starts_with("[user]: number-6-") && text.contains("number-16-")
+    assert memory_summary("甲".repeat(5500)).char_count() == 3572
+    assert memory_summary("x".repeat(12000)).len() == 9501
+}
+
+test "background memory ranking, expiry, owner scope and Python fingerprint" {
+    let first = json.obj([("session_id", json.s("z_session")), ("generated_at", json.u(1)), ("last_usage", json.u(6000000)),
+        ("raw_memory", json.s("Go 中文🔧\n\"abc\"\\")), ("rollout_summary", json.s("2")), ("usage_count", json.u(3))])
+    let second = json.obj([("session_id", json.s("a_session")), ("generated_at", json.u(6000001)), ("raw_memory", json.s("Use uv"))])
+    let old = json.parse(r#"{"session_id":"expired","generated_at":1,"raw_memory":"old","usage_count":100}"#)
+    let other = json.parse(r#"{"session_id":"other","generated_at":6000000,"raw_memory":"private","work_dir":"/other"}"#)
+    let state = json.obj([("sessions", json.obj([("a", second.clone()), ("b", first.clone()), ("c", old), ("d", other)]))])
+    let active = memory_active(state, "/here", 6000001.0)
+    assert active == [first.clone(), second.clone()]
+    assert memory_fingerprint(active) == "2414dd1f5ee126eb2b306395ef09be82f8bdde327bcd1c7f60f1eaec136e82e1"
+    assert memory_fingerprint(active) == memory_fingerprint([second, first])
+}

@@ -1,0 +1,119 @@
+namespace cfg
+
+priv fn cfg_test_defaults() -> str {
+    """
+        fast_model: a
+        provider_list:
+        - provider_name: Example
+          protocol: responses
+          api_key: '$${EXAMPLE_KEY}'
+          model_list: [{model_id: a}, {model_id: b}, {model_id: c}]
+        """
+}
+
+test "config writes changed user fields only and keeps independently edited settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let initial = fixture("main_model: [a, b]\nfast_model: a\n", r#"{"env":{"EXAMPLE_KEY":"fixture-secret"}}"#)?
+        assert candidates(initial, "", "").len() == 2
+        let chosen = set_model(home, "main", "b")
+        assert format_preference(json.get(chosen, "main_model")) == "b > a"
+        let path = path(home)
+        let first = std.sys.Fs.read_text(path)?
+        assert !first.contains("fast_model") && !first.contains("provider_list") && !first.contains("fixture-secret")
+        std.sys.write_text(path, "${first}\ntheme: external\nsub_agent_models: {finder: c}\n")?
+        let edited = set_model(home, "code-reviewer", "b")
+        assert json.str(edited, "theme") == "external" && json.str(json.get(edited, "sub_agent_models"), "finder") == "c"
+        let reset = update(home, json.parse(r#"{"main_model":null,"sub_agent_models":{"FINDER":null},"model_efforts":{"a":"low"}}"#))
+        assert !json.has(reset, "error") && json.get(reset, "main_model").is_null()
+        assert json.get(reset, "sub_agent_models").encode() == r#"{"code-reviewer":"b"}"#
+        assert json.str(json.get(reset, "model_efforts"), "a") == "low"
+        let raw = std.sys.Fs.read_text(path)?
+        assert !raw.contains("fixture-secret") && raw.contains("external")
+        assert json.has(set_model(home, "fast", "missing"), "error")
+        assert json.has(update(home, edited), "error") && json.has(update(home, json.obj([("invalid", json.s("field"))])), "error")
+        assert std.sys.Fs.read_text(path)? == raw
+    }
+}
+
+test "config provider switches preserve explicit false, unresolved env references and case distinctions" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let source = "provider_list:\n- provider_name: Example\n  api_key: '$${KEY}'\n"
+        let initial = fixture(source, r#"{"env":{"KEY":"fixture-secret"}}"#)?
+        assert provider_available(json.array(initial, "provider_list")[0])
+        let disabled = cfg_set_provider_disabled(home, "exAMPLE", true)
+        assert !provider_available(json.array(disabled, "provider_list")[0])
+        let enabled = cfg_set_provider_disabled(home, "Example", false)
+        assert provider_available(json.array(enabled, "provider_list")[0])
+        let raw = std.sys.Fs.read_text(path(home))?
+        assert raw.contains("disabled: false") && raw.contains("$${KEY}") && !raw.contains("fixture-secret")
+        std.sys.write_text(path(home), "${source}- provider_name: example\n  protocol: openai\n")?
+        assert json.has(cfg_set_provider_disabled(home, "EXAMPLE", true), "error")
+        let exact = cfg_set_provider_disabled(home, "example", true)
+        assert json.bool(json.array(exact, "provider_list")[1], "disabled")
+    }
+}
+
+test "config malformed edits remain accessible and untouched by failed updates" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let example = cfg_edit_target(home)?
+        assert example.ends_with("/klaude-config.example.yaml")
+        assert std.sys.Fs.read_text(example)? == cfg_example()
+        std.sys.write_text(example, "# local edit")?
+        let broken = "provider_list: ["
+        std.sys.write_text(path(home), broken)?
+        assert cfg_edit_target(home)? == path(home)
+        assert std.sys.Fs.read_text(example)? == "# local edit"
+        assert json.has(update(home, json.obj([("main_model", json.s("a"))])), "error")
+        assert std.sys.Fs.read_text(path(home))? == broken
+        let argv = editor_words(r#"'/a path/ed' --wait --opt="two words" '' one\ two"#)?
+        assert argv == ["/a path/ed", "--wait", "--opt=two words", "", "one two"]
+        assert (try editor_words("ed 'unterminated")) is .Err(_)
+        assert (try editor_words(" ")) is .Err(_)
+    }
+}
+
+test "config models CLI keeps JSON on stdout and reports invalid input separately" {
+    let config = provide { std.sys.Env.Empty } { cfg_small_config() }
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Env.Test } {
+        assert models(["--json", "--all"], config) == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert json.parse(output).encode() == inventory(config, true).encode()
+        assert !output.contains("fake-secret")
+        assert models(["--invalid"], config) == 2
+        assert models([], cfg_error("bad config")) == 1
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("Unexpected argument") && errors.contains("bad config") && !errors.contains("fake-secret")
+    }
+}
+
+test "config picker persists defaults and effort deltas atomically and skips unchanged writes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(cfg_test_defaults())?
+        let home = "/fixture"
+        let path = path(home)
+        fixture("# keep comment\nmain_model: a\nmodel_efforts: {a@Example: high}\n", r#"{"env":{"EXAMPLE_KEY":"fake-key"}}"#)?
+        let before = std.sys.Fs.read_text(path)?
+        save_preferences(home, "a", cfg_test_effort("a@Example", "high"))
+        assert std.sys.Fs.read_text(path)? == before
+        let fail_save = save_preferences(home, "b", cfg_test_effort("b@Example", "unsupported"))
+        assert json.has(fail_save, "error") && std.sys.Fs.read_text(path)? == before
+        let ok = save_preferences(home, "b", cfg_test_effort("b@Example", "max"))
+        assert format_preference(json.get(ok, "main_model")) == "b > a"
+        let updated = save_preferences(home, "", cfg_test_effort("b@Example", "low"))
+        assert json.get(updated, "model_efforts") == json.parse(r#"{"a@Example":"high","b@Example":"low"}"#)
+        assert !std.sys.Fs.read_text(path)?.contains("fake-key")
+    }
+}
+
+
+priv fn cfg_test_effort(id: str, level: str) -> Map<str, str> {
+    let efforts = Map<str, str>.new()
+    efforts.put(id.clone(), level.clone())
+    efforts
+}

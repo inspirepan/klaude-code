@@ -1,0 +1,147 @@
+namespace mcp
+
+priv const MCP_INIT_MS: u64 = 15_000
+priv const MCP_CALL_MS: u64 = 300_000
+priv const MCP_FRAME_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(Copy)
+priv enum McpPhase { Initializing, Listing, Ready, Calling, Failed }
+
+priv struct McpServer {
+    label: str,
+    pid: i32 = 0,
+    reader: i32 = -1,
+    writer: i32 = -1,
+    input: Vec<u8> = [],
+    output: Vec<u8> = [],
+    sent: u64 = 0,
+    call_end: u64 = 0,
+    phase: McpPhase = .Initializing,
+    id: u64 = 0,
+    deadline: u64 = 0,
+    tools: Vec<McpTool> = [],
+    names: std.Set<str> = std.Set.new<str>(),
+    cursors: std.Set<str> = std.Set.new<str>(),
+    error: str = "",
+    call_name: str = "",
+    reply: Option<std.json.Value> = .None,
+}
+
+/// One owner per ACP session. Move the live client and close it before discarding it.
+pub struct Mcp {
+    priv servers: Vec<McpServer> = [],
+    priv buffer: Vec<u8> = [],
+    priv invalid: str = "",
+    priv published: bool = false,
+    priv active: Option<u64> = .None,
+    priv replacement: Option<(Vec<std.json.Value>, str)> = .None,
+}
+
+pub fn Mcp.new() -> Mcp { Mcp {} }
+
+priv fn mcp_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Only the ACP new/resume handler supplies these descriptors. Never restore them from history.
+pub fn start(mut m: Mcp, servers: Vec<std.json.Value>, cwd: str) needs { KcMcp, std.sys.Clock } {
+    // Resuming an active session must not abandon or repeat its authorized call.
+    if m.active.is_some() {
+        m.replacement = .Some((servers.clone(), cwd.clone()))
+        return
+    }
+    close(mut m)
+    if servers.is_empty() { return }
+    m.invalid = validate(servers)
+    if m.invalid != "" { return }
+    if !mcp_absolute(cwd) {
+        m.invalid = "MCP working directory must be an absolute path"
+        return
+    }
+    for config in servers {
+        let s = McpServer { label: mcp_normalize(json.str(config, "name"), 24) }
+        mcp_spawn(mut s, config, cwd)
+        if s.pid > 0 {
+            s.deadline = mcp_now() + MCP_INIT_MS
+            let info = json.obj([("name", json.s("klaude-code")), ("version", json.s(kc.version()))])
+            mcp_request(mut s, "initialize", json.obj([
+                ("protocolVersion", json.s("2025-11-25")), ("capabilities", json.obj([])), ("clientInfo", move info),
+            ]))
+            mcp_flush(mut s)
+        }
+        m.servers.push(move s)
+    }
+    mcp_publish(mut m)
+}
+
+/// True once all servers have either completed discovery or failed.
+pub fn ready(m: Mcp) -> bool { m.replacement.is_none() && (m.servers.is_empty() || m.published) }
+
+pub fn errors(m: Mcp) -> Vec<str> {
+    let errors: Vec<str> = []
+    if m.invalid != "" { errors.push(m.invalid.clone()) }
+    for i in 0..m.servers.len() {
+        let err = m.servers[i].error
+        if err != "" { errors.push("mcpServers[$i]: $err") }
+    }
+    errors
+}
+
+pub fn poll(mut m: Mcp) needs { KcMcp, std.sys.Clock } {
+    if m.active.is_none() && std.mem.replace(mut m.replacement, .None) is .Some((servers, cwd)) {
+        start(mut m, servers, cwd)
+    }
+    if m.servers.is_empty() { return }
+    let now = mcp_now()
+    for s in mut m.servers {
+        if s.phase is .Failed {
+            let _ = mcp_reaped(mut s, 0)
+            continue
+        }
+        if m.buffer.is_empty() { m.buffer = Vec.zeroed_u8(65536) }
+        mcp_step(mut s, mut m.buffer, now)
+    }
+    mcp_publish(mut m)
+}
+
+priv fn mcp_forget(mut s: McpServer) {
+    s.call_name = ""
+    s.reply = .None
+}
+
+pub fn cancel(mut m: Mcp) needs { KcMcp } {
+    let .Some(i) = m.active else { return }
+    if m.servers[i].phase is .Calling { mcp_cancel_request(mut m.servers[i]) }
+    mcp_forget(mut m.servers[i])
+    m.active = .None
+}
+
+/// Consume a completed response once. Only poll() advances the transport.
+pub fn take_result(mut m: Mcp) -> Option<std.json.Value> {
+    let .Some(i) = m.active else { return .None }
+    if m.servers[i].phase is .Calling { return .None }
+    let reply = std.mem.replace(mut m.servers[i].reply, .None) ?? mcp_error(m.servers[i].call_name, m.servers[i].error)
+    mcp_forget(mut m.servers[i])
+    m.active = .None
+    .Some(move reply)
+}
+
+/// Submit exactly once per authorized call. None means the session owns a pending call.
+pub fn call(mut m: Mcp, name: str, args: std.json.Value) -> Option<std.json.Value> needs { KcMcp, std.sys.Clock } {
+    if m.active.is_some() { return .Some(mcp_error(name, "Another MCP tool call is in progress.")) }
+    if !args.is_object() { return .Some(mcp_error(name, "MCP tool arguments must be an object.")) }
+    if !ready(m) { return .Some(mcp_error(name, "MCP tool discovery is still in progress.")) }
+    for i in 0..m.servers.len() {
+        if !(m.servers[i].phase is .Ready) { continue }
+        for tool in m.servers[i].tools {
+            if tool.alias != name { continue }
+            let params = json.obj([("name", json.s(tool.name)), ("arguments", args.clone())])
+            m.active = .Some(i)
+            m.servers[i].call_name = name.clone()
+            m.servers[i].phase = .Calling
+            m.servers[i].deadline = mcp_now() + MCP_CALL_MS
+            mcp_request(mut m.servers[i], "tools/call", params)
+            mcp_flush(mut m.servers[i])
+            return take_result(mut m)
+        }
+    }
+    .Some(mcp_error(name, "Unknown or unavailable MCP tool."))
+}

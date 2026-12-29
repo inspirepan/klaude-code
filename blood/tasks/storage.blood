@@ -1,0 +1,56 @@
+namespace tasks
+
+priv fn tasks_valid_owner(owner: str) -> bool {
+    !owner.is_empty() && !owner.contains("/") && !owner.contains("\0") && owner != "." && owner != ".."
+}
+
+priv fn tasks_valid_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+pub fn save(dir: str, task: Record, force: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = id(task)
+    let owner = task.reference.owner_session_id
+    if dir.is_empty() || !tasks_valid_owner(owner) || !tasks_valid_id(id) { fail std.sys.io(.Invalid, "Invalid background task") }
+    let base = "$dir/background_tasks"
+    let path = "$base/$id.json"
+    std.sys.Fs.make_dir_all(base)?
+    let encoded = tasks_encode(task, true).encode()
+    if !force && (try std.sys.Fs.lstat(path)) is .Ok(previous) {
+        if previous.kind is .File && previous.len == encoded.len() && (std.sys.Fs.read_text(path) ?? "") == encoded { return }
+    }
+    files.write_snapshot(base, id, encoded)?
+}
+
+// Only load once after taking the owner lease. Never resume an interrupted executor.
+pub fn load(dir: str, owner: str, include_shell: bool = false) -> Vec<Record> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let base = "$dir/background_tasks"
+    let out: Vec<Record> = []
+    if dir.is_empty() || !tasks_valid_owner(owner) { fail std.sys.io(.Invalid, "Invalid owner session ID") }
+    let entries = std.sys.Fs.list(base) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return out,
+        _ => ?,
+    }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let id = entry.name[0..(entry.name.len()-5)].clone()
+        if !tasks_valid_id(id) { continue }
+        let path = std.path.join(base, entry.name)
+        let raw = std.sys.Fs.read_text(path) ?? continue
+        let .Some(task) = tasks_decode(json.parse(raw), owner, id) else { continue }
+        let agent = task.reference.kind == .Agent
+        if !agent && !include_shell { continue }
+        if agent && task.active() {
+            let lost = Result { text: "Klaude process restarted; original agent run was interrupted.", error: true }
+            finish(mut task, .Lost, lost)
+            save(dir, task)?
+        }
+        out.push(move task)
+    }
+    out
+}

@@ -1,0 +1,100 @@
+namespace ctx
+
+// Only the isolated integration harness invokes these probes.
+priv fn ctx_probe_price() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let usage = json.parse(r#"{"input_tokens":1200000,"cached_tokens":200000,"output_tokens":1000000}"#)
+    let cost = json.parse(r#"{"input":1.5,"output":4.5,"cache_read":0.05,"currency":"CNY","peak":{"windows":["09:00-12:00","14:00-18:00"],"timezone":"Asia/Shanghai","input":3,"output":9,"cache_read":0.1}}"#)
+    for instant in ["2026-08-17T02:00:00Z", "2026-08-17T04:00:00Z", "2026-08-17T06:00:00Z", "2026-08-17T10:00:00Z"] {
+        let stamp = std.time.parse_rfc3339(instant)?
+        let price = ctx_price(usage, cost, stamp.ns.to_f64() / 1_000_000_000.0)
+        kc.out("${format_cost(json.get(price, "total_cost"), json.str(price, "currency"))}\n")
+    }
+    0
+}
+
+priv fn ctx_probe_ledger(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let source = sessions.dir(home, "/work", "compaction")
+    let rows: Vec<std.json.Value> = [
+        json.obj([("type", json.s("UserMessage")), ("data", sessions.text_message("user", "保留我"))]),
+        json.obj([("type", json.s("AssistantMessage")), ("data", sessions.text_message("assistant", "reply"))]),
+        json.obj([("type", json.s("UserMessage")), ("data", sessions.text_message("user", std.text.repeat("recent", 3000)))]),
+    ]
+    sessions.append_many(source, rows)?
+    let model = json.parse(r#"{"session_id":"compaction","context_limit":8192,"max_tokens":2048,"api_key":"fake-never-copy"}"#)
+    let input = SummarySource { model: model.clone() }
+    let .Some(warm) = plan_summary(rows, input, .Precompact(4100)) else { return 6 }
+    let .Done(ready) = move consume(move warm, Answer { text: "early" }) else { return 6 }
+    if !ready.current(rows, model) { return 6 }
+    let .Some(plan) = plan_summary(sessions.events(source), input, .Manual) else { return 7 }
+    if !plan.retry(rows, model, "length", "") || !plan.request.fallback() { return 7 }
+    let raw = std.text.repeat("unformatted", 22)
+    if !plan.nudge(raw) || plan.request.label() != "summary_nudge" { return 8 }
+    let reply = sessions.text_message("assistant", choose_summary(raw, "## Goal\ncontinue"))
+    json.set(mut reply, "stop_reason", json.s("stop"))
+    let .Some(valid) = answer(reply) else { return 1 }
+    let .Done(compacted) = move consume(move plan, move valid) else { return 1 }
+    sessions.append(source, compacted.entry)?
+    let saved = sessions.events(source)
+    let view = sessions.messages(saved)
+    if view.len() != 2 || !kc.session_text(view[0]).contains("保留我") || !kc.session_text(view[1]).starts_with("recent") { return 2 }
+    let .Some(rewind) = plan_summary(saved, input, .Rewind(2), kc.session_text(view[1])) else { return 3 }
+    let .Done(fork) = move consume(move rewind, Answer { text: "rewind note" }) else { return 3 }
+    let target = sessions.dir(home, "/work", "rewind")
+    sessions.append_many(target, sessions.copy_prefix(saved, 2))?
+    sessions.append(target, fork.entry)?
+    let projected = sessions.messages(sessions.events(target))
+    if projected.len() != 3 || !kc.session_text(projected[2]).ends_with("rewind note") { return 3 }
+    if sessions.events(source) != saved { return 4 }
+    let .Some(handoff) = plan_summary(saved, input, .Handoff, "完整目标") else { return 5 }
+    let .Done(done) = move consume(move handoff, Answer { text: "notes" }) else { return 5 }
+    sessions.append(source, done.entry)?
+    let fresh = sessions.messages(sessions.events(source))
+    if fresh.len() != 1 || !kc.session_text(fresh[0]).contains("完整目标") { return 5 }
+    kc.out("roundtrip ok\n")
+    0
+}
+
+priv fn ctx_probe_reports(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let dir = sessions.dir(home, "/work", "compaction")
+    let events = sessions.events(dir)
+    let before = std.sys.Fs.read_text("$dir/events.jsonl") ?? ""
+    let stats = session_stats(events, sessions.new("compaction", "/work", 0.0), home)
+    if stats.tasks != 1 || stats.by_model.len() != 2 { return 1 }
+    if json.u64(stats.usage, "input_tokens") != 245 || stats.warm_usage.len() != 1 { return 2 }
+    if !json.get(stats.usage, "total_cost").is_null() { return 3 }
+    let model = json.parse(r#"{"system":"private-system-text","model_id":"example","api_key":"fake-never-copy","context_limit":8192}"#)
+    let view = hygiene(events, "/work", false).messages
+    let prompt = flow.ModelPrompt { system: json.str(model, "system") }
+    let analysis = analyze(events, model, prompt)
+    if analysis.used != input_tokens(view, model, prompt) || view.len() != 1 { return 4 }
+    if ctx_cache_waste(events).miss_count != 0 { return 5 }
+    let snap = cache_snapshot(model, view, .Null, prompt)
+    let usage = json.parse(r#"{"model_name":"example","input_tokens":60000,"cached_tokens":50000}"#)
+    let state = cache_restore(usage, 100.0)
+    json.set(mut usage, "cached_tokens", json.u(10000))
+    let updated = state.observe(.Some(move snap), usage, 420.0)
+    let .Some(report) = updated.report else { return 6 }
+    if report.previous - report.current != 40000 { return 6 }
+    let path = save_cache_report(home, report)?
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if !text.contains("possible 5min TTL expiry") || text.contains("private-system-text")
+        || text.contains("fake-never-copy") || text.contains("完整目标") { return 7 }
+    if before != (std.sys.Fs.read_text("$dir/events.jsonl") ?? "") { return 8 }
+    kc.out("reports ok\n")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let home = kc.home()
+    if !home.ends_with("/context-smoke-home") { return 2 }
+    match args[0] {
+        "cost" => cost_cli(args.slice(1, args.len()), home),
+        "price" => ctx_probe_price() ?? 1,
+        "roundtrip" => ctx_probe_ledger(home) ?? 1,
+        "reports" => ctx_probe_reports(home) ?? 1,
+        _ => 2,
+    }
+}

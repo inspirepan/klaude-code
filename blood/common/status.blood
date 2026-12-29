@@ -1,0 +1,41 @@
+namespace flow
+
+@derive(Copy, Eq, Show)
+pub enum Surface { Terminal, Headless, Acp, Child }
+
+priv fn session_attention(id: str, kind: str, code: str, message: std.json.Value, request: std.json.Value = .Null) -> std.json.Value {
+    json.obj([
+        ("kind", json.s(kind)), ("code", json.s(code)), ("source_session_id", json.s(id)),
+        ("request_id", request.clone()), ("message", message.clone()),
+    ])
+}
+
+pub fn session_status_wire(id: str, facts: std.json.Value, activity: flow.Activity) -> std.json.Value {
+    session_derive_status(id, facts, activity, activity.continuation())
+}
+
+pub fn session_derive_status(id: str, facts: std.json.Value, activity: flow.Activity, next: flow.Continuation) -> std.json.Value {
+    let notices: Vec<std.json.Value> = []
+    let error = json.get(facts, "error")
+    for note in activity.attention(id, next, error.is_object()) {
+        let value = match note {
+            .Input(req) => session_attention(req.session_id, "needs_input", req.code, .Null, json.s(req.request_id))
+            .Paused { session_id, code } => session_attention(session_id, "paused", code, .Null)
+            .Error(source) => session_attention(source, "error", json.str(error, "code"), json.get(error, "message"))
+        }
+        notices.push(move value)
+    }
+    let triggers: Vec<std.json.Value> = []
+    if next.queue { triggers.push(json.s("queue")) }
+    if next.agent_result { triggers.push(json.s("agent_result")) }
+    let blockers = next.blocked_by.map { reason => json.s(reason) }
+    let continuation = json.obj([("automatic", json.b(next.automatic)), ("triggers", json.arr(triggers)), ("blocked_by", json.arr(blockers))])
+    let tasks = json.obj([("active_agents", json.u(activity.agents)), ("active_shells", json.u(activity.shells))])
+    let execution = activity.execution(next)
+    let category: flow.Category = if !notices.is_empty() { .NeedsYou } else if execution == .None { .Idle } else { .Working }
+    json.obj([
+        ("category", json.s(category.name())), ("execution", json.s(execution.name())), ("attention", json.arr(notices)),
+        ("control", json.get(facts, "control")), ("continuation", move continuation),
+        ("last_turn", json.get(facts, "last_turn")), ("owned", move tasks),
+    ])
+}

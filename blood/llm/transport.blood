@@ -1,0 +1,48 @@
+namespace llm
+
+pub struct HttpBody {
+    pub data: Vec<u8>
+    pub zstd: bool = false
+}
+
+priv fn llm_openai_endpoint(url: str) -> bool {
+    if (try std.url.parse(url)) is .Ok(parsed) {
+        let end = std.text.rskip_bytes(parsed.path, parsed.path.len) { ch => ch == '/' }
+        return std.text.ascii_lower_str(parsed.host) == "api.openai.com" && parsed.path[0..end].ends_with("/responses")
+    }
+    false
+}
+
+priv fn llm_transport(mut request: std.json.Value, url: str) needs { std.sys.Env } {
+    let official = llm_openai_endpoint(url)
+    let enabled = official
+    if std.sys.Env.var("KLAUDE_OPENAI_WEBSOCKET") is .Some(raw) {
+        enabled = !strings.one_of(std.text.ascii_lower_str(raw.trim()), ["0", "false", "no", "off"])
+    }
+    if enabled && !std.text.ascii_lower_str(url).contains("volces.com") { json.set(mut request, "ws", json.b(true)) }
+    if official && (std.sys.Env.var("KLAUDE_OPENAI_ZSTD") ?? "1") != "0" { json.set(mut request, "zstd", json.b(true)) }
+}
+
+/// Keep the logical body available for retries and cache accounting.
+pub fn http_body(req: std.json.Value) -> HttpBody {
+    let body = json.get(req, "body")
+    let raw = body.as_str() ?? body.encode()
+    if json.bool(req, "zstd") && raw.len >= 1024 && llm_openai_endpoint(json.str(req, "url")) {
+        for key in json.keys(json.get(req, "headers")) {
+            if std.text.ascii_lower_str(key) == "content-encoding" {
+                return HttpBody { data: std.bytes.of_str(raw) }
+            }
+        }
+        let data = std.compress.zstd.compress(raw)
+        if data.len() < raw.len { return HttpBody { data, zstd: true } }
+    }
+    HttpBody { data: std.bytes.of_str(raw) }
+}
+
+pub extern service KcWs {
+    fn open(url: [u8]) -> u64 = "kc_ws_open"
+    fn poll(id: u64) -> i32 = "kc_ws_poll"
+    fn send(id: u64, data: [u8]) -> i64 = "kc_ws_send"
+    fn recv(id: u64, mut data: [u8]) -> i64 = "kc_ws_recv"
+    fn close(id: u64) = "kc_ws_close"
+}

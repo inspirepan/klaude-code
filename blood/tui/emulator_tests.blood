@@ -1,0 +1,137 @@
+namespace tui
+
+priv fn tui_grid_contains(term: vt.Terminal, needle: str) -> bool {
+    for i in 0..term.size().rows {
+        if term.row_text(i).contains(needle) { return true }
+    }
+    false
+}
+
+test "TUI alternate screen restores the shell and cursor after a live frame" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("", "/work", "main")
+        ui.screen.size = TuiSize { cols: 64, rows: 18 }
+        ui.viewport.active = true
+        let term = vt.Terminal.new(18, 64)
+        term.feed_str("original shell\r\n$ ")
+        let cursor = term.cursor()
+        tui_enable(ui)
+        term.feed_str(std.sys.Stdio.Capture.stdout_text()?)
+        assert term.is_alt_screen() && term.modes().bracketed_paste
+        assert !tui_grid_contains(term, "original shell")
+        std.sys.Stdio.Capture.clear_stdout()
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("assistant")), ("text", json.s("回合结束 🌱"))])))
+        term.feed_str(tui_alt_frame(mut ui, 1))
+        assert tui_grid_contains(term, "回合结束") && !term.modes().sync_output
+        tui_disable(mut ui)
+        term.feed_str(std.sys.Stdio.Capture.stdout_text()?)
+        assert !term.is_alt_screen() && !term.modes().bracketed_paste
+        assert term.modes().mouse_tracking == .None && term.modes().cursor_visible && term.modes().autowrap
+        assert term.cursor().row == cursor.row && term.cursor().col == cursor.col
+        assert term.row_text(0).starts_with("original shell") && !tui_grid_contains(term, "回合结束")
+    }
+}
+
+test "Rex pushes and restores disambiguated keys only in the alternate screen" {
+    provide { std.sys.Stdio.Capture, KcTui } {
+        let ui = new("", "/work", "main")
+        for (rex, alt) in [(true, true), (true, false), (false, true)] {
+            ui.terminal.rex = rex
+            ui.viewport.active = alt
+            std.sys.Stdio.Capture.clear_stdout()
+            tui_enable(ui)
+            let enter = std.sys.Stdio.Capture.stdout_text()?
+            assert enter.contains("\x1b[>1u") == (rex && alt)
+            std.sys.Stdio.Capture.clear_stdout()
+            tui_disable(mut ui)
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\x1b[<u") == (rex && alt)
+        }
+    }
+}
+
+test "TUI main screen preserves the transcript and removes the editor on exit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("", "/work", "main")
+        ui.screen.size = TuiSize { cols: 64, rows: 18 }
+        ui.viewport.active = false
+        let term = vt.Terminal.new(18, 64)
+        term.feed_str("original shell\r\n")
+        tui_enable(ui)
+        term.feed_str(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("assistant")), ("text", json.s("preserved reply"))])))
+        tui_set_input(mut ui.editor, "pending input")
+        term.feed_str(tui_frame(mut ui, 1))
+        assert !term.is_alt_screen() && term.modes().bracketed_paste
+        assert tui_grid_contains(term, "preserved reply") && tui_grid_contains(term, "pending input")
+        term.resize(16, 64)
+        tui_resize(mut ui, TuiSize { rows: 16, cols: 64 })
+        assert ui.screen.dirty && !ui.screen.replay
+        term.feed_str(tui_frame(mut ui, 2))
+        term.resize(25, 64)
+        tui_resize(mut ui, TuiSize { rows: 25, cols: 64 })
+        term.feed_str(tui_frame(mut ui, 3))
+        tui_disable(mut ui)
+        term.feed_str(std.sys.Stdio.Capture.stdout_text()?)
+        assert !term.modes().bracketed_paste && term.modes().cursor_visible && term.modes().autowrap
+        assert tui_grid_contains(term, "preserved reply") && !tui_grid_contains(term, "pending input")
+        assert term.scrollback_len() > 0 && term.scrollback_row_text(0).starts_with("original shell")
+    }
+}
+
+test "TUI separates streaming text from the spinner without hiding the last line on short screens" {
+    provide { std.sys.MemFs } {
+        for alt in [true, false] {
+            let ui = new("", "/work", "main")
+            ui.viewport.active = alt
+            let term = vt.Terminal.new(16, 64)
+            set_busy(mut ui, true)
+            let body = "${std.text.repeat("黄昏。\n\n", 20)}偶"
+            apply_event(mut ui, .Text { session_id: "", text: body.clone() })
+            for height in [16u64, 7, 12] {
+                term.resize(height, 64)
+                tui_resize(mut ui, TuiSize { rows: height, cols: 64 })
+                term.feed_str(if alt { tui_alt_frame(mut ui, height) } else { tui_frame(mut ui, height) })
+                let status = height - tui_prompt(mut ui).lines.len() - 1
+                assert term.row_text(status).contains("Working…")
+                if status > 1 {
+                    assert term.row_text(status - 1).trim() == ""
+                    assert term.row_text(status - 2).contains("偶")
+                } else { assert term.row_text(0).contains("偶") }
+            }
+            apply_event(mut ui, .Protocol(json.parse(r#"{"type":"text_end"}"#)))
+            set_busy(mut ui, false)
+            term.feed_str(if alt { tui_alt_frame(mut ui, 20) } else { tui_frame(mut ui, 20) })
+            assert !tui_grid_contains(term, "Working…") && tui_grid_contains(term, "偶")
+            assert ui.tape.entries.len() == 1 && ui.tape.entries[0].text == body
+        }
+    }
+}
+
+test "TUI height changes keep exactly one visible copy of the editor after a long transcript" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        let term = vt.Terminal.new(24, 60)
+        term.feed_str("previous command\r\n")
+        tui_resize(mut ui, TuiSize { rows: 24, cols: 60 })
+        for i in 0..50 { apply_event(mut ui, .Protocol(json.obj([("type", json.s("assistant")), ("text", json.s("line $i."))]))) }
+        tui_set_input(mut ui.editor, "one draft")
+        for height in [24u64, 11, 45, 12, 25, 7, 26] {
+            ui.busy = height == 45 || height == 12 || height == 7
+            term.resize(height, 60)
+            tui_resize(mut ui, TuiSize { rows: height, cols: 60 })
+            term.feed_str(tui_frame(mut ui, height))
+            let lines: Vec<str> = []
+            for i in 0..term.scrollback_len() { lines.push(term.scrollback_row_text(i)) }
+            for i in 0..height { lines.push(term.row_text(i)) }
+            let next = 0u64
+            let drafts = 0u64
+            for row in lines {
+                if row.contains("line ") { assert row.contains("line $next."); next += 1 }
+                if row.contains("one draft") { drafts += 1 }
+            }
+            assert next == 50 && drafts == 1 && tui_grid_contains(term, "one draft")
+            assert term.scrollback_row_text(0).starts_with("previous command")
+        }
+    }
+}

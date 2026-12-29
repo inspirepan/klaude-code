@@ -1,0 +1,79 @@
+namespace auth
+
+priv fn auth_probe_send(model: std.json.Value, port: u16) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, net.KcIO } {
+    if port == 0 { return 2 }
+    let request = llm.request(model, "", [json.parse(r#"{"role":"user","parts":[{"type":"text","text":"hi"}]}"#)], [])
+    let endpoint = std.url.parse(json.str(request, "url")) catch { _ => return 2 }
+    json.set(mut request, "url", json.s("http://127.0.0.1:$port${endpoint.path}"))
+    json.set(mut request, "timeout_s", json.u(3))
+    let payload = json.get(request, "body")
+    let transfer = net.http_post(request, model, payload.as_str() ?? payload.encode(), false)
+    while !transfer.done {
+        net.KcIO.poll()
+        let _ = transfer.receive()
+        if !transfer.done { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    if transfer.status == 200 && transfer.error == "" { 0 } else { 1 }
+}
+
+priv fn probe_prepare(home: str, model: std.json.Value, token_url: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads, Refresh } fails { AuthError } {
+    if json.str(model, "protocol") != "bedrock" { return auth_prepared(home, model, token_url)? }
+    let wait = Wait {}
+    let profile = model.clone()
+    loop {
+        if poll(home, mut profile, mut wait)? == .Ready { return profile }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// Built only in a temporary package. All token requests are pinned to the test server.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let home = kc.home()
+    let port = std.num.parse_u16(std.sys.Env.var("TEST_AUTH_PORT") ?? "") ?? 0
+    let callback = std.num.parse_u16(std.sys.Env.var("TEST_CALLBACK_PORT") ?? "") ?? 0
+    if port == 0 || callback == 0 || !std.path.is_abs(home) { return 2 }
+    let browser = AuthBrowser {
+        port: callback, token_url: "https://127.0.0.1:$port/token", opener: "/usr/bin/true",
+        wait_ns: 4_000_000_000, read_ns: 200_000_000,
+    }
+    let cmd = std.sys.Env.arg(0) ?? ""
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len() + 1) is .Some(arg) { args.push(arg) }
+    let config = cfg.load(home)
+    if cmd == "check" || cmd == "send" {
+        if json.has(config, "error") { kc.err("Configuration could not be loaded."); return 1 }
+        let bytes = std.sys.Stdio.read_all_bytes(65_536) catch { _ => return 2 }
+        let request = std.json.Value.parse_bytes(bytes) ?? .Null
+        let models = cfg.candidates(config, json.str(request, "selector"), "main")
+        if models.len() == 0 { kc.err("No configured model."); return 1 }
+        let ready = provide { std.sys.Threads.Live, Refresh.Live } {
+            probe_prepare(home, models[0], browser.token_url) catch {
+                err => { kc.err(err.message); return 1 },
+            }
+        }
+        let expected = json.get(request, "expected")
+        for field in json.keys(expected) {
+            if json.get(ready, field).encode() != json.get(expected, field).encode() {
+                kc.err("Prepared field mismatch: $field")
+                return 1
+            }
+        }
+        if cmd == "send" {
+            let model_port = std.num.parse_u16(std.sys.Env.var("TEST_MODEL_PORT") ?? "") ?? 0
+            return provide { net.KcIO } {
+                defer net.KcIO.shutdown()
+                auth_probe_send(ready, model_port)
+            }
+        }
+        return 0
+    }
+    if cmd == "login" && (args.len() == 0 || args[0].lower() == "chatgpt") {
+        return auth_dispatch(cmd, args, home, browser) catch {
+            err => { kc.err(err.message); 1 },
+        }
+    }
+    cli(cmd, args, home, config)
+}

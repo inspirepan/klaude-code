@@ -1,0 +1,115 @@
+namespace auth
+
+priv fn auth_configure(home: str, env: std.json.Value, names: Vec<str>, bedrock: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { AuthError } {
+    let edits = json.obj([])
+    for name in names {
+        if auth_source(env, name) != "" {
+            kc.out("Current $name: ***\n")
+            if !auth_confirm("Do you want to update it?")? { continue }
+        }
+        let location = name == "AWS_BEDROCK_REGION"
+        let hint = if location { " (e.g. us-east-1)" } else { "" }
+        let value = auth_prompt("Enter $name$hint: ", !location)?
+        if value == "" {
+            if bedrock { fail auth_error("$name cannot be empty") }
+            fail auth_error("API key cannot be empty")
+        }
+        if location { auth_validate_region(value)? }
+        if !auth_header_value(value) || (name == "AWS_BEDROCK_ACCESS_KEY_ID" && value.contains(":")) {
+            fail auth_error("Invalid credential format.")
+        }
+        json.set(mut edits, name, json.s(value))
+    }
+    if edits.len() == 0 { return }
+    auth_update(home, "env", edits)?
+    if bedrock { kc.out("AWS Bedrock credentials saved successfully!\n") }
+    else { kc.out("${names[0]} saved successfully!\n") }
+}
+
+priv fn auth_forget(home: str, env: std.json.Value, names: Vec<str>, label: str, bedrock: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { AuthError } {
+    let configured = [s.clone() for s in names if json.str(env, s) != ""]
+    if configured.len() == 0 {
+        let kind = if bedrock { "AWS Bedrock credentials" } else { names[0].clone() }
+        kc.out("No configured $kind found.\n")
+        return
+    }
+    let display = std.text.join(configured, ", ")
+    let subject = if bedrock { "AWS Bedrock credentials" } else { "$label ($display)" }
+    if !auth_confirm("Are you sure you want to remove configured $subject?")? { return }
+    let edits = json.obj([])
+    for key in configured { json.set(mut edits, key, .Null) }
+    auth_update(home, "env", edits)?
+    let removed = if bedrock { "AWS Bedrock credentials" } else { display }
+    kc.out("Removed configured $removed.\n")
+}
+
+priv fn auth_flow(home: str, provider: str, logout: bool, store: std.json.Value, browser: AuthBrowser)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        std.sys.Net, std.sys.Poll, std.sys.Process } fails { AuthError } {
+    let env = json.get(store, "env")
+    match provider.lower() {
+        "chatgpt" => {
+            let state = auth_chatgpt_data(store)
+            if logout {
+                if state.is_null() {
+                    kc.out("You are not signed in with ChatGPT.\n")
+                } else if auth_confirm("Are you sure you want to sign out of ChatGPT?")? {
+                    auth_update(home, "", json.obj([("chatgpt", .Null)]))?
+                    kc.out("Signed out of ChatGPT.\n")
+                }
+                return
+            }
+            if auth_is_fresh(state) {
+                kc.out("You are already signed in with ChatGPT.\n  Expires: ${auth_expires(state)}\n")
+                if !auth_confirm("Do you want to sign in again?")? { return }
+            }
+            kc.out("Starting Sign in with ChatGPT…\nA browser window will open for authentication.\n")
+            let saved = auth_signin(home, browser) catch { e => fail auth_error("Login failed: ${e.message}") }
+            kc.out("Login successful!\n  Expires: ${auth_expires(saved)}\n")
+        },
+        "github-copilot" | "copilot" if logout => {
+            if auth_legacy(store) {
+                auth_update(home, "", json.obj([("github-copilot", .Null), ("copilot", .Null)]))?
+                kc.out("Removed legacy GitHub Copilot auth state.\n")
+            } else { kc.out("No legacy GitHub Copilot auth state found.\n") }
+        },
+        "aws-bedrock" | "aws_bedrock" | "bedrock" => {
+            if logout { auth_forget(home, env, auth_aws_names(), "AWS Bedrock", true)? }
+            else { auth_configure(home, env, auth_aws_names(), true)? }
+        },
+        _ => {
+            let key = auth_key_match(provider)?
+            if logout { auth_forget(home, env, key.names, key.label, false)? }
+            else { auth_configure(home, env, [key.names[0].clone()], false)? }
+        },
+    }
+}
+
+priv fn auth_dispatch(cmd: str, args: Vec<str>, home: str, browser: AuthBrowser) -> u8
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        std.sys.Net, std.sys.Poll, std.sys.Process } fails { AuthError } {
+    if cmd != "login" && cmd != "logout" { fail auth_error("Expected login or logout.") }
+    let opts = cli.parse<kc.Options>(args) catch { usage => return kc.cli_error(cmd, move usage) }
+    let page = "Usage: klaude $cmd [OPTIONS] [PROVIDER]\n\nProvider name; omit to choose interactively.\n"
+    if kc.cli_info(cmd, opts, page, 1) is .Some(code) { return code }
+    if opts.extra.len() == 1 && opts.extra[0].trim() == "" {
+        kc.err("Usage: klaude $cmd [PROVIDER]\n")
+        return 2
+    }
+    let store = auth_read(home)?
+    let logout = cmd == "logout"
+    let provider = if opts.extra.is_empty() { auth_pick(store, logout)? } else { opts.extra[0].clone() }
+    if provider != "" { auth_flow(home, provider, logout, store, browser)? }
+    0
+}
+
+/// The login catalog is fixed. Resolved configuration cannot identify a key's source or fallback names.
+pub fn cli(cmd: str, args: Vec<str>, home: str, _config: std.json.Value) -> u8
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        std.sys.Net, std.sys.Poll, std.sys.Process } {
+    auth_dispatch(cmd, args, home, .{}) catch {
+        e => { kc.err("Error: ${e.message}\n"); 1 },
+    }
+}

@@ -1,0 +1,89 @@
+namespace runtime
+
+/// Decode AskUserQuestion once. ACP, the terminal and headless requests share these IDs.
+pub fn question_form(args: std.json.Value) -> Option<Vec<flow.Question>> {
+    let rows = json.array(args, "questions")
+    if rows.is_empty() || rows.len() > 4 { return .None }
+    let questions: Vec<flow.Question> = []
+    for row in rows {
+        let id = "q${questions.len() + 1}"
+        let header = json.get(row, "header").as_str() ?? return .None
+        let text = json.get(row, "question").as_str() ?? return .None
+        let options: Vec<flow.Choice> = []
+        let choices = json.array(row, "options")
+        if choices.len() < 2 || choices.len() > 4 { return .None }
+        for item in choices {
+            let label = json.get(item, "label").as_str() ?? return .None
+            let description = json.get(item, "description").as_str() ?? return .None
+            let key = "${id}_o${options.len() + 1}"
+            options.push(.{ id: key, label, description, markdown: json.get(item, "markdown").as_str() })
+        }
+        let multi = json.bool(row, "multiSelect") || json.bool(row, "multi_select")
+        questions.push(.{ id, header, text, multi, options: move options, placeholder: json.get(row, "input_placeholder").as_str() })
+    }
+    .Some(move questions)
+}
+
+priv fn question_wire(q: flow.Question) -> std.json.Value {
+    let options: Vec<std.json.Value> = []
+    for entry in q.options {
+        let option = json.obj([("id", json.s(entry.id)), ("label", json.s(entry.label)), ("description", json.s(entry.description))])
+        if entry.markdown is .Some(md) { json.set(mut option, "markdown", json.s(md)) }
+        options.push(move option)
+    }
+    let row = json.obj([("id", json.s(q.id)), ("question", json.s(q.text)), ("header", json.s(q.header)),
+        ("multi_select", json.b(q.multi)), ("options", json.arr(options))])
+    if q.placeholder is .Some(text) { json.set(mut row, "input_placeholder", json.s(text)) }
+    row
+}
+
+pub fn Chat.question_wire(c: Chat) -> std.json.Value {
+    let .Some(request) = c.turn.pending else { return .Null }
+    let payload = match request.prompt {
+        .Permission => json.obj([("kind", json.s("approval"))])
+        .Questions(questions) => json.obj([("kind", json.s("ask_user_question")), ("questions", json.arr(questions.map { q => question_wire(q) }))])
+    }
+    json.obj([("request_id", json.s(request.id)), ("session_id", json.s(c.session.id)), ("source_session_id", json.s(c.session.id)),
+        ("source", json.s("tool")), ("payload", move payload)])
+}
+
+priv fn question_field(question: flow.Question, answer: flow.FormAnswer) -> flow.FieldAnswer {
+    let field = flow.FieldAnswer { id: question.id.clone() }
+    match answer {
+        .Decline => ()
+        .Text(text) => if question.id == "q1" { field.other = text.trim() }
+        .Option(number) => if question.id == "q1" && number > 0 && number <= question.options.len() {
+            field.selected.push(question.options[number - 1].id.clone())
+        }
+        .Fields(rows) => for row in rows { if row.id == question.id { return row.clone() } }
+    }
+    field
+}
+
+pub fn question_answer(questions: Vec<flow.Question>, answer: flow.FormAnswer) -> std.json.Value {
+    let cancelled = answer is .Decline
+    let summaries: Vec<std.json.Value> = []
+    let blocks: Vec<str> = []
+    for q in questions {
+        let field = question_field(q, answer)
+        let lines: Vec<str> = []
+        for pick in field.selected {
+            for option in q.options {
+                if pick == option.id { lines.push("${option.label}: ${option.description}".trim()) }
+            }
+        }
+        if field.other != "" { lines.push("Other: ${field.other}") }
+        let answered = !cancelled && !lines.is_empty()
+        let summary = if cancelled { "(User declined to answer questions)" }
+            else if !answered { "(No answer provided)" } else { std.text.join(lines, "\n") }
+        let block = if answered && q.multi { "Question: ${q.text}\nAnswer:\n- ${std.text.join(lines, "\n- ")}" }
+            else { "Question: ${q.text}\nAnswer: $summary" }
+        if field.markdown != "" && !cancelled { block.push("\nSelected markdown:\n${field.markdown}") }
+        blocks.push(block)
+        summaries.push(json.obj([("question", json.s(q.text)), ("summary", json.s(summary)), ("answered", json.b(answered))]))
+    }
+    let tool = tool_reply(std.text.join(blocks, "\n---\n"))
+    json.set(mut tool, "ui_extra", json.obj([("type", json.s("ask_user_question_summary")), ("items", json.arr(summaries))]))
+    if cancelled { json.set(mut tool, "continue_agent", json.b(false)) }
+    tool
+}

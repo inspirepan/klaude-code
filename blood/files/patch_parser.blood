@@ -1,0 +1,182 @@
+namespace files
+
+priv struct FileSection { action: str, body: Vec<str> }
+priv struct FileGroup { path: str, sections: Vec<FileSection> = [] }
+
+priv fn file_patch_header(s: str) -> str {
+    if s.starts_with("*** Update File: ") { return "Update" }
+    if s.starts_with("*** Delete File: ") { return "Delete" }
+    if s.starts_with("*** Add File: ") { return "Add" }
+    ""
+}
+
+// Group repeated updates in first-appearance order, before touching disk.
+priv fn file_patch_groups(text: str) -> Vec<FileGroup> fails { FileError } {
+    let lines = file_lf(text).trim().split("\n")
+    if lines.is_empty() || !lines[0].starts_with("*** Begin Patch") {
+        fail FileError { message: "apply_patch content must start with *** Begin Patch" }
+    }
+    if lines.len() < 2 || lines[lines.len() - 1] != "*** End Patch" {
+        fail FileError { message: "Invalid patch text, expected \"*** Begin Patch\" and \"*** End Patch\"" }
+    }
+    let groups: Vec<FileGroup> = []
+    let indices = Map.new<str, u64>()
+    let i: u64 = 1
+    while i + 1 < lines.len() {
+        let header = lines[i]
+        let action = file_patch_header(header)
+        if action == "" { fail FileError { message: "Unknown Line: $header" } }
+        let path = header.strip_prefix("*** $action File: ") ?? ""
+        let slot = indices.ensure(path.clone(), groups.len())
+        if slot == groups.len() { groups.push(FileGroup { path: path.clone() }) }
+        else if action != "Update" { fail FileError { message: "$action File Error: Duplicate Path: $path" } }
+        i += 1
+        let begin = i
+        while i + 1 < lines.len() && file_patch_header(lines[i]) == "" {
+            let line = lines[i]
+            if line.starts_with("***") && line != "*** End of File" && !line.starts_with("*** Move to: ") {
+                fail FileError { message: "Invalid Line: $line" }
+            }
+            i += 1
+        }
+        groups[slot].sections.push(FileSection { action, body: lines.slice(begin, i) })
+    }
+    groups
+}
+
+priv fn file_patch_key(s: str, level: u64) -> str {
+    match level {
+        0 => s.clone(),
+        1 => file_trim_end(s, false),
+        2 => strings.trim(s),
+        _ => file_punctuation(strings.trim(s)),
+    }
+}
+
+priv fn file_context_at(lines: Vec<view str>, wanted: Vec<str>, from: u64, level: u64) -> bool {
+    for i in 0..wanted.len() {
+        let line = lines[from + i]
+        if level == 0 {
+            if line != wanted[i] { return false }
+        } else if file_patch_key(line.to_owned(), level) != wanted[i] { return false }
+    }
+    true
+}
+
+priv fn file_find_context(lines: Vec<view str>, context: Vec<str>, start: u64) -> Option<u64> fails { FileError } {
+    if context.is_empty() { return .Some(start) }
+    if start > lines.len() || context.len() > lines.len() - start { return .None }
+    let names = ["exact", "trailing-whitespace", "whitespace-trimmed", "Unicode-normalized"]
+    for level in 0..4u64 {
+        let wanted: Vec<str> = []
+        for line in context { wanted.push(file_patch_key(line, level)) }
+        let matches: u64 = 0
+        let index: u64 = 0
+        for i in start..(lines.len() - context.len() + 1) {
+            if file_context_at(lines, wanted, i, level) {
+                if level == 0 { return .Some(i) }
+                index = i
+                matches += 1
+            }
+        }
+        if matches == 1 { return .Some(index) }
+        if matches > 1 {
+            let body = std.text.join(context, "\n")
+            fail FileError { message: "Ambiguous context ($matches matches at ${names[level]} level); provide more surrounding lines:\n$body" }
+        }
+    }
+    .None
+}
+
+priv fn file_locate(lines: Vec<view str>, context: Vec<str>, start: u64, eof: bool) -> u64 fails { FileError } {
+    if eof && context.len() <= lines.len() {
+        let tail = lines.len() - context.len()
+        if tail >= start && file_find_context(lines, context, tail)? is .Some(at) { return at }
+    }
+    if file_find_context(lines, context, start)? is .Some(at) { return at }
+    let body = std.text.join(context, "\n")
+    let hint = file_miss_hint(lines, body, true)
+    let kind = if eof { "EOF Context" } else { "Context" }
+    fail FileError { message: "Invalid $kind $start:\n$body$hint" }
+}
+
+priv fn file_skip_anchor(lines: Vec<view str>, label: str, start: u64) -> u64 {
+    if label.trim() == "" { return start }
+    let trimmed = strings.trim(label)
+    for exact in [true, false] {
+        for i in 0..lines.len() {
+            let hit = if exact { lines[i] == label } else { strings.trim(lines[i]) == trimmed }
+            if hit {
+                if i >= start { return i + 1 }
+                break
+            }
+        }
+    }
+    start
+}
+
+priv fn file_patch_add(body: Vec<str>) -> str fails { FileError } {
+    let out = ""
+    for i in 0..body.len() {
+        let line = body[i]
+        if !line.starts_with("+") { fail FileError { message: "Invalid Add File Line: $line" } }
+        if i > 0 { out.push("\n") }
+        out.push(line[1..line.len])
+    }
+    out
+}
+
+priv fn file_patch_line(mut result: str, mut first: bool, line: str) {
+    if !first { result.push("\n") }
+    first = false
+    result.push(line)
+}
+
+// Match against the untouched input. Keep context verbatim even on a fuzzy match.
+priv fn file_patch_update(before: str, body: Vec<str>, initial: u64) -> str fails { FileError } {
+    let lines = before.split_views("\n")
+    let cursor: u64 = 0
+    let pos = initial
+    let first = true
+    let out = std.text.with_capacity(before.len)
+    while pos < body.len() {
+        let start = cursor
+        if body[pos] == "*** End of File" { fail FileError { message: "Unknown Line: *** End of File" } }
+        let label = body[pos].strip_prefix("@@ ") ?? ""
+        if body[pos].starts_with("@@ ") { pos += 1 }
+        if label != "" { start = file_skip_anchor(lines, label, start) }
+        else if pos < body.len() && body[pos] == "@@" { pos += 1 }
+        else if cursor != 0 {
+            let line = if pos < body.len() { body[pos].clone() } else { "*** End Patch" }
+            fail FileError { message: "Invalid Line:\n$line" }
+        }
+        let begin = pos
+        let context: Vec<str> = []
+        while pos < body.len() && !body[pos].starts_with("@@") && body[pos] != "*** End of File" {
+            let line = body[pos]
+            if line == "" { context.push("") }
+            else if line.starts_with("-") || line.starts_with(" ") { context.push(line[1..line.len].clone()) }
+            else if !line.starts_with("+") { fail FileError { message: "Invalid Line: $line" } }
+            pos += 1
+        }
+        let eof = pos < body.len() && body[pos] == "*** End of File"
+        if pos == begin && !eof {
+            let line = if pos < body.len() { body[pos].clone() } else { "*** End Patch" }
+            fail FileError { message: "Nothing in this section - index=${pos + 2} $line" }
+        }
+        let hit = file_locate(lines, context, start, eof)?
+        for i in cursor..hit { file_patch_line(mut out, mut first, lines[i]) }
+        cursor = hit
+        for i in begin..pos {
+            let line = body[i]
+            if line.starts_with("+") { file_patch_line(mut out, mut first, line[1..line.len]) }
+            else {
+                if !line.starts_with("-") { file_patch_line(mut out, mut first, lines[cursor]) }
+                cursor += 1
+            }
+        }
+        if eof { pos += 1 }
+    }
+    for i in cursor..lines.len() { file_patch_line(mut out, mut first, lines[i]) }
+    out
+}

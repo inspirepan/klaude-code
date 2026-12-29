@@ -1,0 +1,181 @@
+namespace sessions
+
+test "session paths preserve project keys and reject path components as IDs" {
+    assert project_key("/home/me/repo///") == "home-me-repo"
+    assert dir("/tmp/home", "/space here/案例", "branch") == "/tmp/home/.klaude/projects/space here-案例/sessions/branch"
+    assert dir("/tmp/home", "/repo", "../other").is_empty()
+    assert dir("/tmp/home", "/repo", "..").is_empty()
+}
+
+test "metadata is indexed by exact ID, name and case insensitive prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = "/unit"
+        let work = "/repo"
+        for id in ["abcd1", "abcd2", "abcd3", "abcd4", "abcd5", "abcd6"] {
+            let row = new(id, work, 1.0)
+            match id {
+                "abcd1" => json.set(mut row, "name", json.s("shared")),
+                "abcd2" => {
+                    json.set(mut row, "name", json.s("shared"))
+                    json.set(mut row, "updated_at", json.s("4.5"))
+                },
+                "abcd3" => json.set(mut row, "deleted_at", json.s("gone")),
+                "abcd4" => json.set(mut row, "sub_agent_state", json.obj([])),
+                "abcd5" => {
+                    json.set(mut row, "parent_session_id", json.s("abcd2"))
+                    json.set(mut row, "updated_at", json.f(9.0))
+                },
+                _ => {
+                    json.set(mut row, "name", json.s("abcd1"))
+                    json.set(mut row, "archived", json.b(true))
+                    json.set(mut row, "updated_at", json.f(10.0))
+                },
+            }
+            save(dir(home, work, id), row)?
+        }
+        let rows = list(home)
+        assert rows.len() == 4
+        assert json.str(recent(rows, work), "id") == "abcd2"
+        assert json.str(resolve(rows, " abcd1 "), "id") == "abcd1"
+        assert json.str(resolve(rows, " ABCD2 "), "id") == "abcd2"
+        assert json.str(resolve(rows, "shared"), "kind") == "ambiguous"
+        assert json.array(resolve(rows, "shared"), "candidates").len() == 2
+        assert json.str(resolve(rows, "abcd3"), "kind") == "not_found"
+        assert json.str(resolve(rows, "   "), "kind") == "empty"
+        assert short_id(rows, work, "abcd1") == "abcd1"
+    }
+}
+
+test "a partial tail is repaired before retry and earlier physical IDs stay claimed" {
+    provide { std.sys.MemFs } {
+        let dir = "/unit/session"
+        let user = session_test_event("UserMessage", json.parse(r#"{"id":"q","parts":[{"type":"text","text":"hey"}]}"#))
+        let marker = session_test_event("RetractEntry", json.parse(r#"{"retracted_line":0,"retracted_text":"hey"}"#))
+        let task = session_test_event("TaskMetadataItem", json.parse(r#"{"background_task_id":"task"}"#))
+        append(dir, user)?
+        append(dir, marker)?
+        let path = "$dir/events.jsonl"
+        let content = std.sys.Fs.read_text(path)?
+        content.push("{\"type\":\"Partial\"")
+        std.sys.write_text(path, content)?
+        let idx = session_flush_inputs(dir, [user.clone(), task.clone()])?
+        assert idx.line_count == 3
+        assert idx.user_lines.get("q")? == 0
+        assert idx.background_task_lines.get("task")? == 2
+        assert history(events(dir)).len() == 2
+        assert kc.session_text(session_find_input(events(dir), "q")) == "hey"
+        let again = session_flush_inputs(dir, [user.clone(), task.clone()])?
+        assert again.line_count == 3
+        let wrong = session_test_event("UserMessage", json.parse(r#"{"id":"q","source":"peer_message","parts":[]}"#))
+        assert (try session_flush_inputs(dir, [move wrong])) is .Err(_)
+        assert events(dir).len() == 3
+    }
+}
+
+test "a fork reuses the model and files but starts fresh execution state" {
+    provide { std.sys.MemFs } {
+        let meta = new("old", "/repo", 1.0)
+        json.set(mut meta, "title", json.s("work"))
+        json.set(mut meta, "model_config_name", json.s("provider/model"))
+        json.set(mut meta, "model_from_role", json.b(true))
+        json.set(mut meta, "name", json.s("worker"))
+        json.set(mut meta, "archived", json.b(true))
+        json.set(mut meta, "runtime", json.parse(r#"{"active_turn":{"id":"r","started":true}}"#))
+        let rows: Vec<std.json.Value> = [
+            test_text("UserMessage", "fork here"),
+            test_text("AssistantMessage", "discard"),
+        ]
+        let forked = fork("/unit", meta, rows, "new", 1, 3.0)?
+        assert json.str(forked, "title") == "Fork · work"
+        assert !json.bool(forked, "archived")
+        assert json.str(forked, "model_config_name") == "provider/model"
+        assert json.str(forked, "prompt_cache_key") == "old"
+        assert !json.bool(forked, "model_from_role")
+        assert !json.has(forked, "name")
+        assert json.get(json.get(forked, "runtime"), "active_turn").is_null()
+        let dir = dir("/unit", "/repo", "new")
+        assert read_meta(dir) == forked
+        assert events(dir).len() == 1
+        assert (try fork("/unit", meta, rows, "new", 2, 4.0)) is .Err(_)
+        assert events(dir).len() == 1
+        assert json.str(meta, "title") == "work"
+    }
+}
+
+test "compatibility loading separates queue delivery and fences uncertain legacy turns" {
+    provide { std.sys.Random.Fixed } {
+        let raw = json.parse(r#"{"updated_at":"8","spawn_kind":"headless","headless_queued_turn_id":"t","headless_queued_prompt":{"text":"resume"},"follow_up_queue":[{"text":"steer"}],"pending_follow_ups":[{"id":"u","input":{"text":"follow"},"enqueued_at":4}],"model_thinking":{"reasoning_effort":"high"}}"#)
+        let restored = restore(raw, "s", "/repo", 1.0)
+        assert json.bool(restored, "unattended")
+        assert json.str(restored, "model_effort") == "high"
+        assert json.str(json.get(json.get(restored, "runtime"), "control"), "reason") == "legacy_execution_unknown"
+        assert json.str(json.get(restored, "headless_queued_turn"), "id") == "t"
+        assert !json.has(restored, "headless_queued_prompt")
+        assert json.f64(json.array(restored, "follow_up_queue")[0], "enqueued_at") == 8.0
+        assert json.str(json.array(restored, "pending_follow_ups")[0], "id") == "u"
+        let invalid = runtime(json.parse(r#"{"runtime":{"active_turn":{"id":8}}}"#))
+        assert json.str(json.get(invalid, "error"), "code") == "invalid_runtime_metadata"
+    }
+}
+
+priv fn session_lock_pair(mut locks: Locks, home: str) -> bool needs { std.sys.Fs } {
+    lock(mut locks, home, "a") && lock(mut locks, home, "b")
+}
+
+priv fn session_lock_scope(home: str) -> bool needs { std.sys.Fs } {
+    let locks = new_locks()
+    defer unlock_all(move locks)
+    if !session_lock_pair(mut locks, home) { return false }
+    if lock(mut locks, home, "a") || !active(home, "b") { return false }
+    unlock(mut locks, "a")
+    if active(home, "a") || !active(home, "b") { return false }
+    if !lock(mut locks, home, "a") { return false }
+    let other = new_locks()
+    defer unlock_all(move other)
+    if lock(mut other, home, "a") { return false }
+    unlock(mut locks, "b")
+    unlock(mut locks, "b")
+    lock(mut other, home, "b") && active(home, "a") && active(home, "b")
+}
+
+test "a linear lease collection releases independent sessions on early return and scope exit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let home = root.path()
+        assert session_lock_scope(home)
+        assert !active(home, "a") && !active(home, "b")
+        let locks = new_locks()
+        assert session_lock_pair(mut locks, home)
+        unlock_all(move locks)
+        assert !active(home, "a") && !active(home, "b")
+    }
+}
+
+test "a stale queue acknowledgement and a delayed log snapshot preserve newer work" {
+    provide { std.sys.MemFs } {
+        let dir = "/unit/queue"
+        let meta = new("q", "/repo", 1.0)
+        assert !exists(dir)
+        assert session_ensure(dir, meta)?
+        assert !session_ensure(dir, json.obj([]))?
+        assert exists(dir) && unused(dir)
+        let first = json.parse(r#"{"id":"first","input":{"text":"one"},"enqueued_at":1}"#)
+        let next = json.parse(r#"{"id":"next","input":{"text":"two"},"enqueued_at":2}"#)
+        assert session_set_queued_turn(dir, first)?
+        assert !unused(dir)
+        assert session_set_queued_turn(dir, next, "first")?
+        assert !session_set_queued_turn(dir, .Null, "first")?
+        let old = read_meta(dir)
+        session_save_history(dir, meta)?
+        let raw = read_meta(dir)
+        assert json.str(json.get(raw, "headless_queued_turn"), "id") == "next"
+        assert json.str(json.get(json.get(raw, "runtime"), "active_turn"), "id") == "next"
+        assert session_set_queued_turn(dir, .Null, "next")?
+        session_save_history(dir, old)?
+        assert !json.has(read_meta(dir), "headless_queued_turn")
+        assert !session_update(dir, json.obj([("title", json.s("stale"))]), "first")?
+        assert session_update(dir, json.obj([("title", json.s("saved"))]))?
+        assert json.str(read_meta(dir), "title") == "saved"
+    }
+}

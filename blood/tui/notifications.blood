@@ -1,0 +1,90 @@
+namespace tui
+
+priv struct TuiAlerts {
+    enabled: bool = false
+    ready: str = ""
+    delayed: str = ""
+    due: u64 = 0
+    locate_until: u64 = 0
+}
+
+priv fn tui_notify_enabled() -> bool needs { std.sys.Env } {
+    let term = std.text.lower(tui_env("TERM"))
+    if term == "" || term == "dumb" { return false }
+    match std.text.lower(tui_env("KLAUDE_NOTIFY").trim()) {
+        "0" | "off" | "false" | "disable" | "disabled" => false
+        _ => true
+    }
+}
+
+priv fn tui_compact(text: str, limit: u64, shortened: bool) -> str {
+    let clean = std.text.join(tui_clean(text).split_whitespace(), " ")
+    let cut = if shortened { limit.saturating_sub(3) } else { limit }
+    let n = 0u64
+    let at = 0u64
+    for (index, _) in clean.char_indices() {
+        if n == cut { at = index }
+        if n == limit { return if shortened { "${clean[0..at]}…" } else { clean[0..at].clone() } }
+        n += 1
+    }
+    clean
+}
+
+priv fn tui_notify(mut alerts: TuiAlerts, body: str, delayed: bool) {
+    if !alerts.enabled { return }
+    let message = strings.or_else(tui_compact(body, 160, true), "Task Completed")
+    let sequence = "\x1b]777;notify;klaude;$message\x1b\\"
+    if delayed { alerts.delayed.push(sequence) }
+    else { alerts.ready.push(sequence) }
+}
+
+priv fn tui_notify_question(mut alerts: TuiAlerts, questions: Vec<flow.Question>) {
+    if !alerts.enabled || questions.is_empty() { return }
+    let headers: Vec<str> = []
+    for q in questions {
+        let header = q.header.trim()
+        if header != "" { headers.push(header) }
+    }
+    let noun = if questions.len() == 1 { "question" } else { "questions" }
+    let body = "${questions.len()} $noun waiting for your answer"
+    if !headers.is_empty() { body.push(": ${std.text.join(headers, " / ")}") }
+    tui_notify(mut alerts, body, false)
+}
+
+// The terminal should receive a task notification after the title settles.
+priv fn tui_alert_bytes(mut alerts: TuiAlerts, now: u64) -> str {
+    let bytes = std.mem.take(mut alerts.ready)
+    if alerts.delayed != "" {
+        if alerts.due == 0 { alerts.due = now + 300 }
+        else if now >= alerts.due {
+            bytes.push(alerts.delayed)
+            alerts.delayed = ""
+            alerts.due = 0
+        }
+    }
+    bytes
+}
+
+priv fn tui_title(mut ui: Tui, now: u64) -> str {
+    let folder = tui_single(std.path.file_name(ui.work_dir) ?? "klaude")
+    let label = tui_compact(strings.or_else(ui.live.title, ui.live.name), 80, false)
+    let title = if label == "" { folder.clone() } else { "$label | $folder" }
+    if ui.alerts.locate_until == 1 { ui.alerts.locate_until = now + 4000 }
+    if ui.alerts.locate_until > now {
+        let mark = if (ui.alerts.locate_until - now - 1) / 500 % 2 == 1 { "●" } else { "○" }
+        return "$mark HERE $title"
+    }
+    ui.alerts.locate_until = 0
+    if ui.terminal.capabilities != "" { return title }
+    let tick = now.saturating_sub(ui.started) / 220
+    if ui.surface == .Questions && !(ui.question.kind is .Operation { .. }) {
+        return if tick / 6 % 2 == 0 { "❓ $title" } else { "❔ $title" }
+    }
+    if ui.busy {
+        let marks = ["◐", "◓", "◑", "◒"]
+        return "${marks[tick % 4]} $title"
+    }
+    if ui.terminal.last_outcome == "error" { return "❌ $title" }
+    if ui.terminal.last_outcome == "done" { return "✅ $title" }
+    title
+}

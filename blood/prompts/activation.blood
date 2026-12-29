@@ -1,0 +1,76 @@
+namespace prompts
+
+priv fn prompt_explicit_names(tracker: std.json.Value) -> std.Set<str> needs { std.sys.Fs } {
+    let names = std.Set.new<str>()
+    for path in json.keys(tracker) {
+        let .Some(status) = tracker.get_view(path) else { continue }
+        if !json.bool(status, "is_skill") || json.str(status, "skill_attachment_source") == "dynamic" { continue }
+        let skill = load_skill(path, "project")
+        if !skill.is_null() { let _ = names.insert(json.str(skill, "name")) }
+    }
+    names
+}
+
+pub fn nested_listing(mut tracker: std.json.Value, nested: Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Fs } {
+    if nested.is_empty() { return .Null }
+    let explicit = prompt_explicit_names(tracker)
+    let changed: Vec<std.json.Value> = []
+    let ui: Vec<std.json.Value> = []
+    for skill in nested {
+        let name = json.str(skill, "name")
+        if explicit.contains(name) { continue }
+        let path = json.str(skill, "skill_path")
+        let status = json.get(tracker, path)
+        let tracked = json.str(status, "skill_attachment_source") == "dynamic"
+        if tracked && prompt_matches_stat(status, path) { continue }
+        let text = read_text(path)
+        if text == "" { continue }
+        let digest = kc.sha256(text)
+        prompt_record(mut tracker, path, digest, "dynamic")
+        if tracked && json.str(status, "content_sha256") == digest { continue }
+        changed.push(skill.clone())
+        ui.push(json.obj([("type", json.s("skill_discovered")), ("name", json.s(name))]))
+    }
+    if changed.is_empty() { return .Null }
+    let text = PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE.replace("{skills_xml}", skills_xml(changed, 0))
+    prompt_developer("<system-reminder>$text\n</system-reminder>", "append", ui)
+}
+
+priv fn prompt_operator(message: std.json.Value) -> bool {
+    let source = json.str(message, "source")
+    json.str(message, "role") == "user" && (source == "" || source == "user")
+}
+
+pub fn activate_skills(mut tracker: std.json.Value, work_dir: str, inputs: Vec<std.json.Value>,
+    skills: Vec<std.json.Value>, nested: Vec<std.json.Value>, refresh: bool) -> std.json.Value needs { std.sys.Fs } {
+    let seen = std.Set.new<str>()
+    let blocks: Vec<str> = []
+    let items: Vec<std.json.Value> = []
+    for input in inputs {
+        if !prompt_operator(input) { continue }
+        for token in skill_names(prompt_join_parts(input)) {
+            let skill = resolve_skill(token, skills, nested)
+            if skill.is_null() { continue }
+            let path = json.str(skill, "skill_path")
+            if !seen.insert(path.clone()) { continue }
+            let text = read_text(path)
+            if text == "" { continue }
+            let name = json.str(skill, "name")
+            let digest = kc.sha256(text)
+            let prior = json.get(tracker, path)
+            let read = json.bool(prior, "read_complete") && !json.get(prior, "mtime_ns").is_null()
+            let explicit = json.str(prior, "skill_attachment_source") == "explicit"
+            if !refresh && (read || explicit) && json.str(prior, "content_sha256") == digest {
+                blocks.push(PROMPT_SKILL_ALREADY_IN_CONTEXT_TEMPLATE.replace("{skill_name}", name)
+                    .replace("{path}", path).replace("{read_tool_name}", "Read"))
+            } else {
+                blocks.push(prompt_skill_block(skill, text, work_dir, true))
+            }
+            items.push(json.obj([("type", json.s("skill_activated")), ("name", json.s(name))]))
+            prompt_record(mut tracker, path, digest, "explicit")
+        }
+    }
+    if blocks.is_empty() { return .Null }
+    prompt_developer("<system-reminder>${std.text.join(blocks, "\n")}\n</system-reminder>", "append", items)
+}

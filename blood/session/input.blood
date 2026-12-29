@@ -1,0 +1,61 @@
+namespace sessions
+
+pub fn peer_source(message: std.json.Value) -> flow.Source {
+    .Peer { message: message.clone(), agent: !json.get(message, "sender_session_id").is_null() }
+}
+
+pub fn decode_input(move row: std.json.Value) -> flow.QueuedInput {
+    let id = json.str(row, "id")
+    let data = json.get(row, "input")
+    let source: flow.Source = match json.str(data, "source") {
+        "" => .Local
+        "user" => .User
+        "peer_message" => peer_source(json.get(data, "peer_message"))
+        _ => .Other
+    }
+    let input = flow.Input {
+        text: json.str(data, "text"), source, images: json.array(data, "images"), parts: json.array(data, "parts"),
+        acp_key: json.str(data, "acp_key"), acp_blocks: json.get(data, "acp_blocks")
+    }
+    .{ id, input: move input, receipt: .Restored(move row) }
+}
+
+pub fn inputs(meta: std.json.Value, key: str) -> Vec<flow.QueuedInput> {
+    let items: Vec<flow.QueuedInput> = []
+    for row in move json.array(meta, key) { items.push(decode_input(move row)) }
+    items
+}
+
+pub fn input_metadata(mut dest: std.json.Value, row: flow.QueuedInput) {
+    if row.receipt is .Restored(original) {
+        let .Some(payload) = original.get_view("input") else { return }
+        for key in ["peer_message", "source", "shell_tasks", "task_response", "acp_key", "acp_blocks"] {
+            if payload.get_view(key) is .Some(value) { json.set(mut dest, key, value) }
+        }
+        return
+    }
+    if row.input.source is .Peer { message, .. } {
+        json.set(mut dest, "source", json.s("peer_message"))
+        json.set(mut dest, "peer_message", message)
+    }
+    if row.input.acp_key != "" { json.set(mut dest, "acp_key", json.s(row.input.acp_key)) }
+    if !row.input.acp_blocks.is_null() { json.set(mut dest, "acp_blocks", row.input.acp_blocks) }
+}
+
+pub fn input_wire(row: flow.QueuedInput) -> std.json.Value {
+    let issued = match row.receipt {
+        .Restored(original) => return original.clone()
+        .Issued(at) => at
+    }
+    let payload = json.obj([("text", json.s(row.input.text))])
+    if row.input.submission is .Some(form) {
+        json.set(mut payload, "type", json.s("submit"))
+        json.set(mut payload, "delivery", json.s(if form.follow_up { "follow_up" } else { "steer" }))
+        json.set(mut payload, "queued_edit", json.b(form.queued_edit))
+        if form.continuation { json.set(mut payload, "continuation", json.b(true)) }
+    }
+    if !row.input.images.is_empty() || row.input.submission.is_some() { json.set(mut payload, "images", json.arr(row.input.images)) }
+    if !row.input.parts.is_empty() { json.set(mut payload, "parts", json.arr(row.input.parts)) }
+    input_metadata(mut payload, row)
+    json.obj([("id", json.s(row.id)), ("input", move payload), ("enqueued_at", json.f(issued))])
+}

@@ -1,0 +1,365 @@
+namespace llm
+
+// The runtime owns persistence and scheduling. Only Deliver authorizes tool execution.
+@derive(Copy, Eq)
+pub enum Action { Deliver, Next, Retry, Compact, Fallback, Limit, Fail, Interrupt }
+
+pub struct Outcome {
+    pub action: Action = .Deliver
+    pub assistant: std.json.Value = .Null
+    pub failure: std.json.Value = .Null
+    pub results: Vec<std.json.Value> = []
+    pub prompt: str = ""
+    pub notice: str = ""
+    pub delay_ns: u64 = 0
+    pub text: str = ""
+}
+
+pub struct Recovery {
+    pub attempts: u64 = 0
+    pub continuations: u64 = 0
+    pub empty: u64 = 0
+    pub effort: str = ""
+    pub bedrock_request: std.json.Value = .Null
+    priv bedrock_attempts: u64 = 0
+    priv bedrock_delay: u64 = 0
+    priv segments: str = ""
+    priv lowered: u64 = 0
+    priv offline: u64 = 0
+    priv since: Option<u64> = .None
+}
+
+pub fn Recovery.new() -> Recovery { Recovery {} }
+
+priv const LLM_TRUNCATED_TOOL: str = "The output token limit truncated this tool call. Re-emit the complete tool call."
+
+priv fn Recovery.online(mut state: Recovery) {
+    state.since = .None
+    state.offline = 0
+}
+
+priv fn Recovery.reset_step(mut state: Recovery) {
+    state.online()
+    state.attempts = 0
+    state.lowered = 0
+    state.effort = ""
+}
+
+pub fn effort_override(model: std.json.Value, state: Recovery) -> std.json.Value {
+    let result = model.clone()
+    if state.effort != "" {
+        let thinking = json.get(result, "thinking")
+        json.set(mut thinking, "reasoning_effort", json.s(state.effort))
+        json.set(mut result, "thinking", thinking)
+        json.set(mut result, "effort", json.s(state.effort))
+    }
+    result
+}
+
+priv fn Recovery.reduce(mut state: Recovery, model: std.json.Value) -> bool {
+    if state.lowered >= 2 { return false }
+    let effort = strings.or_else(state.effort, strings.or_else(json.str(json.get(model, "thinking"), "reasoning_effort"), json.str(model, "effort")))
+    state.effort = match effort {
+        "ultra" | "max" | "xhigh" => "high",
+        "high" => "medium",
+        _ => return false,
+    }
+    state.lowered += 1
+    true
+}
+
+priv fn llm_fallback_marker(message: str) -> bool {
+    strings.contains_any(std.text.ascii_lower_str(message), [
+        "insufficient_quota", "exceeded your current quota", "quota exceeded", "quota_exceeded",
+        "billing", "credit balance", "credits exhausted", "insufficient credits", "payment required",
+        "model_not_found", "model_not_available", "does not have access to model", "not authorized to access",
+        "permission_denied", "permission denied", "usage_limit_reached", "usage limit exceeded",
+        "no allowed providers", "no endpoints found", "not available in your region",
+    ])
+}
+
+pub fn allows_fallback(failure: std.json.Value) -> bool {
+    json.bool(failure, "fallback") || llm_fallback_marker(json.str(failure, "error"))
+}
+
+priv fn llm_fallback_reason(message: str) -> str {
+    let lines = std.text.lines(message.trim())
+    let reason = ""
+    let count = 0u64
+    for line in lines {
+        for ch in line.chars() {
+            if count == 500 { break }
+            reason.push_char(ch)
+            count += 1
+        }
+        break
+    }
+    strings.or_else(reason, "LLM request failed")
+}
+
+priv fn llm_unreachable(error: std.json.Value) -> bool {
+    if json.bool(error, "had_reasoning") || !(json.get(error, "status_code") is .Null)
+        || !(json.get(error, "retryable").as_bool() ?? true) { return false }
+    let kind = json.str(error, "error_kind")
+    if kind == "connection" { return true }
+    if kind != "" && kind != "timeout" { return false }
+    strings.contains_any(std.text.ascii_lower_str(json.str(error, "error")), [
+        "apiconnectionerror", "apitimeouterror", "connecterror", "connecttimeout", "readtimeout",
+        "writetimeout", "pooltimeout", "readerror", "writeerror", "remoteprotocolerror", "proxyerror",
+        "endpointconnectionerror", "connectionclosederror", "connectionreseterror", "connectionrefusederror",
+        "connectionabortederror", "gaierror", "server disconnected", "connection reset by peer",
+        "network is unreachable", "no route to host", "temporary failure in name resolution",
+        "nodename nor servname provided", "connection timed out", "timeout was reached", "operation timed out",
+    ])
+}
+
+/// Auxiliary requests retry at most once, only before any text, thought or tool output.
+pub fn aux_retry(failure: std.json.Value, received_output: bool, attempt: u64) -> u64 {
+    if attempt != 0 || received_output || json.bool(failure, "had_reasoning") { return 0 }
+    if !json.bool(failure, "retryable") && !llm_unreachable(failure) { return 0 }
+    let seconds = json.f64(failure, "retry_after_s")
+    if !seconds.is_finite() || seconds <= 0.0 { return 250_000_000 }
+    (std.f64.min(1.0, seconds) * 1_000_000_000.0).to_u64()
+}
+
+priv fn llm_jitter(base: f64, spread: f64) -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? []
+    if bytes.len() != 4 { return base }
+    let noise = std.bytes.load_u32_le(bytes, 0).to_f64() / 4_294_967_295.0
+    base * (1.0 - spread + spread * noise)
+}
+
+priv fn llm_backoff(index: u64) -> f64 needs { std.sys.Random } {
+    let base = if index >= 5 { 30.0 } else { (1u64 << index).to_f64() }
+    llm_jitter(base, 0.1)
+}
+
+// The Anthropic Bedrock SDK retries only while opening a stream. Status 0 means no response headers.
+pub fn bedrock_delay(attempt: u64, status: u64, directive: str, after_ms: str, after: str)
+    -> u64 needs { std.sys.Clock, std.sys.Random } {
+    if attempt >= 2 || directive == "false" || (status != 0 && status < 400) { return 0 }
+    if directive != "true" && status != 0 && status != 408 && status != 409 && status != 429 && status < 500 { return 0 }
+    let seconds = if (try std.num.parse_f64(after_ms)) is .Ok(ms) { ms / 1000.0 } else { llm_retry_header(after, kc.now()) }
+    if seconds > 0.0 {
+        seconds = std.f64.min(seconds, 4_294_967.0)
+    } else {
+        seconds = llm_jitter(if attempt == 0 { 0.5 } else { 1.0 }, 0.25)
+    }
+    (seconds * 1_000_000_000.0).to_u64()
+}
+
+pub fn Recovery.bedrock_http(mut state: Recovery, status: u64, directive: str, after_ms: str, after: str)
+    -> bool needs { std.sys.Clock, std.sys.Random } {
+    if state.bedrock_request.is_null() { return false }
+    state.bedrock_delay = bedrock_delay(state.bedrock_attempts, status, directive, after_ms, after)
+    state.bedrock_delay != 0
+}
+
+priv const LLM_STEP_RETRIES: u64 = 5
+
+// Overflow consumes a retry only after the compacted history has been saved.
+pub fn Recovery.retry_step(mut state: Recovery, message: str) -> Option<str> {
+    if state.attempts >= LLM_STEP_RETRIES {
+        return .Some("$message\nStep failed after $LLM_STEP_RETRIES retries.")
+    }
+    state.attempts += 1
+    .None
+}
+
+priv fn llm_retry(mut state: Recovery, model: std.json.Value, failure: std.json.Value, partial: str, reasoning: bool, visible: bool)
+    -> Outcome needs { std.sys.Clock, std.sys.Random } {
+    let message = llm_error_text(json.str(failure, "error"))
+    let kind = json.str(failure, "error_kind")
+    let item = json.obj([("error", json.s(message)), ("had_reasoning", json.b(reasoning)),
+                   ("created_at", json.s(strings.or_else(json.str(failure, "created_at"), kc.iso())))])
+    for key in ["error_kind", "retryable", "retry_after_s", "status_code"] {
+        llm_option(mut item, key, json.get(failure, key))
+    }
+    let prompt = if partial == "" { "" } else { "<assistant>\n$partial\n</assistant>\n\n${kc.LLM_CONTINUE_ERROR}" }
+    let result = Outcome { action: .Fail, notice: message.clone(), failure: item.clone(), prompt }
+    let offline = partial == "" && llm_unreachable(item)
+    if !offline { state.online() }
+    if kc.ctx_overflow(message) {
+        result.action = .Compact
+        return result
+    }
+    if allows_fallback(failure) {
+        state.reset_step()
+        result.action = .Fallback
+        result.notice = llm_fallback_reason(message)
+        return result
+    }
+    if !(json.get(item, "retryable").as_bool() ?? true) || kind == "invalid_request" || kind == "auth"
+        || std.text.ascii_lower_str(message).contains("invalid assistant message: content or tool_calls must be set") {
+        return result
+    }
+    if kind == "timeout" && reasoning && !visible && state.reduce(model) {
+        result.action = .Next
+        result.notice = "Reasoning stream timed out, retrying with ${state.effort} effort - $message"
+        return result
+    }
+    let delay = 0.0
+    if offline {
+        let now = std.sys.Clock.now()
+        let since = state.since ?? now
+        state.since = .Some(since)
+        let elapsed = now.saturating_sub(since)
+        if elapsed >= 1_800_000_000_000u64 {
+            result.notice = "$message\nEndpoint stayed unreachable for 30 minutes of awake time."
+            return result
+        }
+        delay = llm_backoff(state.offline)
+        state.offline += 1
+        let seconds = std.text.fmt_f64_fixed_ties_even(elapsed.to_f64() / 1_000_000_000.0, 0)
+        result.notice = "Endpoint unreachable for ${seconds}s, retrying"
+    } else {
+        if state.retry_step(message) is .Some(error) {
+            result.notice = error
+            return result
+        }
+        delay = llm_backoff(state.attempts - 1)
+        let hint = json.f64(item, "retry_after_s")
+        if hint.is_finite() && (kind == "rate_limit" || kind == "server" || json.u64(item, "status_code") == 503) {
+            delay = std.f64.max(delay, std.f64.min(hint, 60.0))
+        }
+        result.notice = "Retrying ${state.attempts}/$LLM_STEP_RETRIES"
+    }
+    let duration = std.text.fmt_f64_fixed_ties_even(delay, 1)
+    result.action = .Retry
+    result.delay_ns = (delay * 1_000_000_000.0).to_u64()
+    result.notice.push(" in ${duration}s - $message")
+    result
+}
+
+priv fn llm_partial_text(stream: Stream, streamed: str) -> str {
+    let body = llm_texts(json.array(partial(stream), "parts"), "").trim()
+    if body != "" { body } else { streamed.trim() }
+}
+
+/// Persist a single visible text part on hard cancellation.
+pub fn interrupted(stream: Stream, streamed: str) -> std.json.Value {
+    let text = llm_partial_text(stream, streamed)
+    if text == "" { .Null } else { llm_message(stream, [llm_text(text)], true) }
+}
+
+// A truncated batch is never executable. Persist a balanced call/result history for replay.
+priv fn llm_truncated(mut out: Outcome, reply: std.json.Value, parts: Vec<std.json.Value>) needs { std.sys.Clock } {
+    let kept: Vec<std.json.Value> = []
+    let calls = json.obj([])
+    for part in parts {
+        let entry = part.clone()
+        if json.str(part, "type") == "tool_call" {
+            let id = json.str(part, "call_id")
+            if id == "" { continue }
+            if !json.parse(json.str(part, "arguments_json")).is_object() { json.set(mut entry, "arguments_json", json.s("{}")) }
+            json.set(mut calls, id, json.get(part, "tool_name"))
+        }
+        kept.push(move entry)
+    }
+    if kept.is_empty() { return }
+    out.assistant = reply.clone()
+    json.set(mut out.assistant, "parts", json.arr(kept))
+    for id in json.keys(calls) {
+        let receipt = json.obj([
+            ("role", json.s("tool")), ("tool_name", json.get(calls, id)), ("call_id", json.s(id)), ("status", json.s("error")),
+            ("output_text", json.s(LLM_TRUNCATED_TOOL)), ("parts", json.arr([])), ("created_at", json.s(kc.iso())),
+        ])
+        llm_option(mut receipt, "response_id", json.get(reply, "response_id"))
+        out.results.push(move receipt)
+    }
+}
+
+pub fn has_output(stream: Stream) -> bool {
+    for part in stream.parts { if part.kind == .Text && part.text != "" { return true } }
+    for call in stream.calls { if call.announced { return true } }
+    false
+}
+
+pub fn received_output(stream: Stream) -> bool { has_output(stream) || has_reasoning(stream) }
+
+priv fn llm_decide(mut state: Recovery, model: std.json.Value, reply: std.json.Value, stream: Stream, streamed: str, pending: bool, surface: flow.Surface)
+    -> Outcome needs { std.sys.Clock, std.sys.Random } {
+    let parts = json.array(reply, "parts")
+    let text = llm_texts(parts, "")
+    let reasoning = json.bool(reply, "had_reasoning") || json.u64(json.get(reply, "usage"), "reasoning_tokens") > 0 || has_reasoning(stream)
+    let visible = streamed != "" || text != "" || has_output(stream)
+    let calls = false
+    for part in parts {
+        let kind = json.str(part, "type")
+        if kind == "tool_call" { calls = true; visible = true }
+        if kind == "thinking_signature" || (kind == "thinking_text" && json.str(part, "text") != "") { reasoning = true }
+    }
+    let delay = std.mem.replace(mut state.bedrock_delay, 0)
+    if delay != 0 && json.has(reply, "error") && !visible && !reasoning && protocol_of(model) == .Bedrock {
+        state.bedrock_attempts += 1
+        return Outcome { action: .Retry, delay_ns: delay }
+    }
+    state.bedrock_request = .Null
+    state.bedrock_attempts = 0
+    if json.has(reply, "error") {
+        let partial = llm_partial_text(stream, streamed)
+        return llm_retry(mut state, model, reply, partial, reasoning, visible || partial != "")
+    }
+
+    let stop = json.str(reply, "stop_reason")
+    let reasoning_only = reasoning && !visible
+    if stop == "length" && reasoning_only && state.reduce(model) {
+        return Outcome { action: .Next, notice: "Reasoning reached the output token limit, retrying with ${state.effort} effort" }
+    }
+    state.reset_step()
+    let out = Outcome { text: state.segments.clone() }
+    out.text.push(text)
+    if stop == "length" {
+        state.empty = 0
+        state.segments.push(text)
+        if !reasoning_only { llm_truncated(mut out, reply, parts) }
+        if state.continuations >= 2 {
+            out.action = .Limit
+            out.notice = "Partial completion: the response reached the output token limit after two continuations."
+        } else {
+            state.continuations += 1
+            out.action = .Next
+            out.prompt = kc.LLM_CONTINUE_LIMIT
+        }
+        return out
+    }
+    if stop == "aborted" {
+        if !parts.is_empty() { out.assistant = reply.clone() }
+        // The server can discard a response without a user interrupt. Retain committed
+        // items, never execute its tools, then apply the existing empty-answer policy.
+        let remote = surface != .Acp && stream.life == .Closed
+        if pending || !remote || calls {
+            state.empty = 0
+            out.action = if pending || remote { .Next } else { .Interrupt }
+            return out
+        }
+    } else { out.assistant = reply.clone() }
+    if surface == .Acp && !calls && !pending && refused(stream) {
+        state.empty = 0
+        return out
+    }
+    if !calls && (json.get(reply, "end_turn").as_bool() is .Some(false)) {
+        state.empty = 0
+        out.action = .Next
+    } else if !calls && !pending && text.trim() == "" && state.empty < 3 {
+        state.empty += 1
+        out.action = .Next
+        out.prompt = kc.LLM_CONTINUE_EMPTY
+        out.notice = "Empty response from model, retrying ${state.empty}/3"
+    } else { state.empty = 0 }
+    out
+}
+
+/// One state per user task. Persist failure, assistant, results, prompt in that order.
+pub fn outcome(mut state: Recovery, model: std.json.Value, reply: std.json.Value, stream: Stream, streamed: str, pending: bool, surface: flow.Surface = .Headless)
+    -> Outcome needs { std.sys.Clock, std.sys.Random } {
+    let result = llm_decide(mut state, model, reply, stream, streamed, pending, surface)
+    let usage = json.get(result.assistant, "usage")
+    if usage.is_object() && json.str(result.assistant, "stop_reason") != "error" {
+        if json.str(usage, "provider") == "" { llm_string(mut usage, "provider", json.str(model, "provider_name")) }
+        if json.str(usage, "model_name") == "" { llm_string(mut usage, "model_name", json.str(model, "model_id")) }
+        if json.str(usage, "response_id") == "" { llm_string(mut usage, "response_id", json.str(result.assistant, "response_id")) }
+        json.set(mut result.assistant, "usage", usage)
+    }
+    result
+}

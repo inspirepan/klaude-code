@@ -1,0 +1,221 @@
+namespace tui
+
+priv fn tui_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1000000 {
+        if n % 1000 == 0 { return "${n / 1000}k" }
+        return "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1000.0, 1)}k"
+    }
+    let rem = (n % 1000000) / 1000
+    if rem == 0 { return "${n / 1000000}M" }
+    "${n / 1000000}M${rem}k"
+}
+
+priv fn tui_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn tui_duration(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    let end = "${tui_two(seconds % 60)}s"
+    if seconds < 3600 { return "${seconds / 60}m$end" }
+    "${seconds / 3600}h${tui_two((seconds / 60) % 60)}m$end"
+}
+
+pub fn task_model(name: str, level: str) -> str {
+    let label = tui_single(name)
+    let effort = tui_single(level)
+    if effort != "" && !name.contains(":$effort") { label.push(" $effort") }
+    label
+}
+
+priv fn tui_model_label(data: std.json.Value, theme: TuiTheme = .Plain, metadata: bool = false) -> str {
+    let model = Model {
+        name: json.first(data, ["model_label", "model_name", "model", "selector", "model_id"]),
+        provider: json.first(data, ["provider_label", "provider_name", "provider"]),
+        speed: json.str(data, "speed"), effort: json.str(data, "effort")
+    }
+    model.render(theme, metadata)
+}
+
+pub fn Model.render(model: Model, theme: TuiTheme, metadata: bool = false) -> str {
+    let name = strings.or_else(model.label, strings.or_else(model.name, model.selector))
+    let provider = strings.or_else(model.provider_label, model.provider)
+    let speed = tui_single(model.speed)
+    let label = tui_paint(theme, .Blue, task_model(name, model.effort))
+    if speed != "" && !name.contains(":$speed") { label.push(tui_paint(theme, .Yellow, " $speed")) }
+    if provider != "" && !name.contains("@$provider") {
+        label.push(tui_paint(theme, if metadata { .DimBlue } else { .Context }, " via ${tui_single(provider)}"))
+    }
+    label
+}
+
+// Counts are cumulative. The context window belongs to the latest response.
+priv struct TuiUsage {
+    total: std.json.Value = .Null
+    costs: Map<str, f64> = Map.new()
+    child_costs: Map<str, Map<str, f64>> = Map.new()
+    compactions: u64 = 0
+}
+
+priv fn tui_add_usage(mut stats: TuiUsage, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    if tokens.normalized(usage) > 0 || json.u64(usage, "output_tokens") > 0 || json.u64(usage, "reasoning_tokens") > 0 {
+        // Convert historical net-input records before adding inclusive counters.
+        let input = tokens.net(usage).saturating_add(tokens.cached(usage))
+        if input != json.u64(usage, "input_tokens") {
+            let normalized = usage.clone()
+            json.set(mut normalized, "input_tokens", json.u(input))
+            tokens.merge(mut stats.total, normalized)
+        } else { tokens.merge(mut stats.total, usage) }
+    }
+    if json.get(usage, "context_size").is_number() && json.u64(usage, "context_limit") > 0 {
+        for key in ["context_size", "context_limit", "max_tokens"] { json.set(mut stats.total, key, json.get(usage, key)) }
+    }
+    if tokens.total_cost(usage).as_f64() is .Some(cost) {
+        let currency = tokens.currency(usage)
+        let _ = stats.costs.put(currency.clone(), (stats.costs.get(currency) ?? 0.0) + cost)
+    }
+}
+
+// A background task can publish more than one snapshot of the same child.
+priv fn tui_child_costs(mut stats: TuiUsage, item: std.json.Value) {
+    let jobs = json.array(item, "sub_agent_task_metadata")
+    if jobs.is_empty() && stats.child_costs.is_empty() { return }
+    let task = json.str(item, "background_task_id")
+    let key = if task == "" { "turn:${json.str(item, "created_at")}" } else { "task:$task" }
+    let current = Map<str, f64>.new()
+    for job in jobs {
+        let usage = json.get(job, "usage")
+        let .Some(cost) = tokens.total_cost(usage).as_f64() else { continue }
+        if cost <= 0.0 { continue }
+        let currency = tokens.currency(usage)
+        let amount = (current.get(currency) ?? 0.0) + cost
+        let _ = current.put(move currency, amount)
+    }
+    let previous = stats.child_costs.get(key) ?? Map<str, f64>.new()
+    let currencies = previous.keys()
+    for currency in current.keys() {
+        if !previous.contains(currency) { currencies.push(currency.clone()) }
+    }
+    for currency in currencies {
+        let delta = (current.get(currency) ?? 0.0) - (previous.get(currency) ?? 0.0)
+        if delta != 0.0 { let _ = stats.costs.put(currency.clone(), (stats.costs.get(currency) ?? 0.0) + delta) }
+    }
+    let _ = stats.child_costs.put(move key, move current)
+}
+
+priv fn tui_money(currency: str, amount: f64) -> str {
+    let symbol = if currency == "CNY" { "¥" } else if currency == "USD" { "$$" } else { "${tui_single(currency)} " }
+    "$symbol${std.text.fmt_f64_fixed_ties_even(amount, 4)}"
+}
+
+priv fn tui_usage(usage: std.json.Value, compact: bool) -> str {
+    if !(usage is .Object { .. }) { return "" }
+    let output = json.u64(usage, "output_tokens")
+    let read = json.u64(usage, "cached_tokens")
+    let write = json.u64(usage, "cache_write_tokens")
+    let reasoning = json.u64(usage, "reasoning_tokens")
+    let net = tokens.net(usage)
+    let content = output.saturating_sub(reasoning)
+    let values: Vec<str> = []
+    if compact {
+        values.push("↑${tui_count(net)}")
+        if read > 0 { values.push("◎${tui_count(read)}") }
+        if write > 0 { values.push("⊕${tui_count(write)}") }
+        values.push("↓${tui_count(content)}")
+        if reasoning > 0 { values.push("∵${tui_count(reasoning)}") }
+        return std.text.join(values, " ")
+    }
+    values.push("in ${tui_count(net)}")
+    if read > 0 {
+        let rate = json.get(usage, "cache_hit_rate").as_f64()
+        let suffix = if rate is .Some(value) { " (${std.text.fmt_f64_fixed_ties_even(value * 100.0, 0)}%)" } else { "" }
+        values.push("cache ${tui_count(read)}$suffix")
+    }
+    if write > 0 { values.push("cache+ ${tui_count(write)}") }
+    values.push("out ${tui_count(content)}")
+    if reasoning > 0 { values.push("thought ${tui_count(reasoning)}") }
+    let context = tui_context_count(usage)
+    if context != "" { values.push(context) }
+    std.text.join(values, " · ")
+}
+
+priv fn tui_context_count(usage: std.json.Value) -> str {
+    let reserved = json.u64(usage, "max_tokens")
+    let limit = json.u64(usage, "context_limit").saturating_sub(if reserved > 0 { reserved } else { 32000 })
+    let size = json.u64(usage, "context_size")
+    if limit > 0 && size > 0 {
+        let percent = std.text.fmt_f64_fixed(size.to_f64() * 100.0 / limit.to_f64(), 1)
+        return "${tui_count(size)}/${tui_count(limit)} ($percent%)"
+    }
+    ""
+}
+
+priv fn tui_footer_usage(stats: TuiUsage, fallback: std.json.Value, width: u64) -> str {
+    let totals = if stats.total.is_object() { stats.total.clone() } else { fallback.clone() }
+    let tail: Vec<str> = []
+    if stats.compactions > 0 && tui_context_count(totals) != "" { tail.push("compact ${stats.compactions}") }
+    let amounts: Vec<str> = []
+    let currencies = stats.costs.keys()
+    currencies.sort()
+    for code in currencies { amounts.push(tui_money(code, stats.costs.get(code) ?? 0.0)) }
+    let cost = std.text.join(amounts, " ")
+    let values = tui_usage(totals, false)
+    let parts: Vec<str> = []
+    if values != "" { parts.push(values) }
+    parts.append_cloned(tail)
+    if cost != "" { parts.push("cost $cost") }
+    let text = std.text.join(parts, " · ")
+    if tui_width(text) <= width { return text }
+    let compact: Vec<str> = []
+    let tokens = tui_usage(totals, true)
+    if tokens != "" { compact.push(tokens) }
+    let context = tui_context_count(totals)
+    if context != "" { compact.push(context) }
+    compact.append_cloned(tail)
+    if cost != "" { compact.push(cost) }
+    std.text.join(compact, " · ")
+}
+
+priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
+    let item = entry.data
+    let main = if json.has(item, "main_agent") { json.get(item, "main_agent") } else { item.clone() }
+    let rows: Vec<str> = []
+    let elapsed = json.f64(main, "task_duration_s")
+    let duration = tui_duration(if elapsed >= 0.0 && elapsed < 1000000000.0 { elapsed.to_u64() } else { 0 })
+    let dt = json.str(item, "created_at")
+    if !style.expanded && json.has(main, "task_duration_s") {
+        let time = if dt.len() >= 16 && dt.is_char_boundary(11) && dt.is_char_boundary(16) {
+            " · ${tui_single(dt[11..16].clone())}"
+        } else { "" }
+        rows.push("${tui_paint(style.theme, .Grey, "  Worked for $duration")}${tui_paint(style.theme, .DimGrey, time)}")
+    }
+    let agents: Vec<std.json.Value> = []
+    if json.str(item, "background_task_id") == "" && main.is_object() { agents.push(main) }
+    for agent in json.array(item, "sub_agent_task_metadata") { agents.push(agent.clone()) }
+    for agent in agents {
+        let identity = tui_model_label(agent, style.theme, true)
+        if identity == "" { identity = tui_paint(style.theme, .Blue, style.model) }
+        let usage = json.get(agent, "usage")
+        let values = tui_usage(usage, !style.expanded)
+        if identity == "" && values == "" { continue }
+        let agent_name = tui_single(json.str(agent, "sub_agent_name"))
+        let mark = tui_paint(style.theme, .DimGrey, if agent_name == "" { "• " } else { "  ↳ " })
+        let first = if agent_name == "" { "$mark$identity" } else { "$mark${tui_paint(style.theme, .BoldPurple, agent_name)}  $identity" }
+        if style.expanded {
+            rows.push(first)
+            let details = values.replace(" · ", " ")
+            let steps = json.u64(agent, "step_count")
+            if json.has(agent, "task_duration_s") {
+                let seconds = json.f64(agent, "task_duration_s")
+                if seconds >= 0.0 && seconds < 1000000000.0 { details.push(" ${tui_duration(seconds.to_u64())}") }
+            }
+            let tps = json.f64(usage, "throughput_tps")
+            if tps > 0.0 { details.push(" ${std.text.fmt_f64_fixed(tps, 1)} tok/s") }
+            if steps > 0 { details.push(if steps == 1 { " 1 step" } else { " $steps steps" }) }
+            let total = tokens.total_cost(usage).as_f64() ?? 0.0
+            if total > 0.0 { details.push(" ${tui_money(tokens.currency(usage), total)}") }
+            if details != "" { rows.push(tui_paint(style.theme, .Grey, "  $details")) }
+        } else { rows.push("$first ${tui_paint(style.theme, .DimGrey, values)}") }
+    }
+    rows
+}

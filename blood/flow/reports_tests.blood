@@ -1,0 +1,29 @@
+namespace flow
+
+test "an idle report batch keeps the first deadline through reconciliation" {
+    let reports = Reports.None
+    let t = Turn.new()
+    reports.arrive("one", true, 99)
+    reports.arrive("two", true, 400_000_000)
+    reports.reconcile("one")
+    assert !reports.schedule(mut t, 500_000_098)
+    assert reports.schedule(mut t, 500_000_099)
+    assert t.id == "one"
+    reports.reconcile("")
+    assert !reports.pending()
+    reports.arrive("three", true, 800_000_000)
+    assert reports is .Pending { ready_at, .. } && ready_at == 1_300_000_000
+}
+
+test "restored and resumed reports do not wait for a new window" {
+    let reports = Reports.None
+    let t = Turn.new()
+    reports.reconcile("restored")
+    assert reports.schedule(mut t, 0)
+    assert t.accept(.Begin) && t.finish(.Completed)
+    reports = .None
+    reports.arrive("later", true, 10)
+    assert !reports.schedule(mut t, 10)
+    reports.resume()
+    assert reports.schedule(mut t, 10) && t.id == "later"
+}

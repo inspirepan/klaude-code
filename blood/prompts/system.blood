@@ -1,0 +1,183 @@
+namespace prompts
+
+priv fn prompt_parents(directory: str, stop: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let cursor = directory.clone()
+    while cursor != "" {
+        dirs.push(cursor.clone())
+        if cursor == stop { break }
+        let parent = std.path.parent(cursor) ?? ""
+        if parent == cursor { break }
+        cursor = parent
+    }
+    dirs
+}
+
+priv fn prompt_repo(directory: str, marker: str) -> str needs { std.sys.Fs } {
+    for dir in prompt_parents(directory, "") {
+        if std.sys.Fs.exists(std.path.join(dir, marker)) ?? false { return dir.clone() }
+    }
+    ""
+}
+
+priv fn prompt_strings(items: std.json.Value) -> Vec<str> {
+    if items.as_str() is .Some(s) { return [s] }
+    let out: Vec<str> = []
+    for item in json.items(items) {
+        if item.as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn prompt_string_array(items: Vec<str>) -> std.json.Value {
+    json.arr(items.map { item => json.s(item) })
+}
+
+pub fn profiles() -> Vec<std.json.Value> {
+    json.items(json.parse(PROMPT_PROFILES))
+}
+
+pub fn profile(agent: str) -> std.json.Value {
+    if agent == "" || agent == "main" {
+        return json.obj([("name", json.s("main")), ("use_main_prompt", json.b(true)), ("fork_context", json.b(false))])
+    }
+    for profile in move profiles() {
+        if json.str(profile, "name") == agent { return profile }
+    }
+    .Null
+}
+
+priv fn prompt_model_id(model: std.json.Value) -> str {
+    let id = json.str(model, "model_id")
+    if id != "" { return id }
+    json.str(model, "model_name")
+}
+
+priv fn prompt_modern_gpt(model: str) -> bool {
+    let key = model.lower()
+    key.contains("gpt-5") || key.contains("gpt-6")
+}
+
+pub fn tool_names(model: std.json.Value, agent: str, vanilla: bool) -> Vec<str> {
+    if vanilla { return prompt_strings(json.parse(PROMPT_VANILLA_TOOLS)) }
+    let profile = profile(agent)
+    if profile.is_null() { return [] }
+    let names = prompt_strings(json.get(profile, "tool_set"))
+    let id = prompt_model_id(model)
+    if names.is_empty() {
+        names = prompt_strings(json.parse(PROMPT_BASE_TOOLS))
+        let diff_tools = if prompt_modern_gpt(id) { PROMPT_PATCH_TOOLS } else { PROMPT_EDIT_TOOLS }
+        names.append_move(prompt_strings(json.parse(diff_tools)))
+        names.append_move(prompt_strings(json.parse(PROMPT_COMMON_TOOLS)))
+    }
+    let child_gpt = agent != "" && agent != "main" && id.lower().contains("gpt-")
+    let interactive = !json.bool(model, "unattended") && (json.get(model, "allow_user_interaction").as_bool() ?? true)
+    let vision = json.get(model, "supports_vision").as_bool() ?? true
+    let result: Vec<str> = []
+    for name in move names {
+        if !interactive && name == "AskUserQuestion" { continue }
+        if child_gpt && (name == "Edit" || name == "Write") {
+            if !result.contains("apply_patch") { result.push("apply_patch") }
+        } else { result.push(name) }
+    }
+    if !vision && result.contains("Read") && !result.contains("LookAt") { result.push("LookAt") }
+    result
+}
+
+pub fn tool_strategy(names: Vec<str>) -> str {
+    let lines: Vec<str> = [
+        "", "", "# Using your tools", PROMPT_PARALLEL_TOOL_CALLS_INST,
+        PROMPT_PREFER_TOOL_OVER_SPECULATION_INST, PROMPT_EXTERNAL_REFS_INST,
+    ]
+    if names.contains("Bash") { lines.push(PROMPT_BASH_SPECIALIZED_TOOL_INST.clone()) }
+    if names.contains("MessagePeer") { lines.push(PROMPT_PEER_INST.clone()) }
+    let delegate = names.contains("Agent")
+    if delegate {
+        lines.push(PROMPT_AGENT_FINDER_INST.clone())
+        lines.push(PROMPT_BACKGROUND_INST.clone())
+    }
+    if names.contains("Edit") || names.contains("Write") || names.contains("apply_patch") {
+        lines.push(PROMPT_EDIT_VALIDATION_LOOP_INST.clone())
+        if delegate { lines.push(PROMPT_AGENT_REVIEW_INST.clone()) }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn prompt_environment(model: std.json.Value, work_dir: str, dedicated: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = kc.resolve(work_dir)
+    let root = prompt_repo(dir, ".jj")
+    let jj = root != ""
+    if !jj { root = prompt_repo(dir, ".git") }
+    let lines: Vec<str> = ["", "", "# Environment"]
+    if dedicated {
+        lines.push("Working directory: $work_dir")
+        if root == "" { root = work_dir.clone() }
+        lines.push("Workspace root: $root")
+    } else {
+        let date = json.str(model, "baseline_date")
+        if date == "" { date = kc.iso()[0..10].clone() }
+        let display = work_dir.clone()
+        if !kc.is_dir(work_dir) { display.push(" (not found)") }
+        else if (std.sys.Fs.list(work_dir) ?? []).is_empty() { display.push(" (empty)") }
+        lines.push("Here is useful information about the environment you are running in:")
+        lines.push("<env>")
+        lines.push("Working directory: $display")
+        lines.push("Today's Date: $date")
+        if jj { lines.push("Current directory is a jj repo (root: $root)") }
+        else if root != "" { lines.push("Current directory is a git repo (root: $root)") }
+        else { lines.push("Current directory is not a jj or git repo (Exercise caution when modifying files; back up when necessary)") }
+        lines.push("You are powered by the model: ${prompt_model_id(model)}")
+    }
+    let commands = json.parse(PROMPT_COMMANDS)
+    let first = true
+    for name in json.keys(commands) {
+        if std.sys.which(name, .AllowScripts) is .None { continue }
+        if first {
+            let suffix = if dedicated { "" } else { " (use with `Bash` tool)" }
+            lines.push("These are efficient bash commands installed in the current environment$suffix:")
+            first = false
+        }
+        lines.push("- $name: ${json.str(commands, name)}")
+    }
+    if !dedicated { lines.push("</env>") }
+    std.text.join(lines, "\n")
+}
+
+pub fn system_prompt(model: std.json.Value, agent: str, home: str, work_dir: str, vanilla: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if vanilla { return PROMPT_VANILLA_SYSTEM }
+    let profile = profile(agent)
+    if profile.is_null() { return "" }
+    if !json.bool(profile, "use_main_prompt") {
+        let base = kc.asset(json.str(profile, "prompt_file")).trim()
+        return "$base\n\n$PROMPT_SUB_AGENT_RESULT_PROMPT${prompt_environment(model, work_dir, true)}"
+    }
+    let variant = if prompt_modern_gpt(prompt_model_id(model)) { "-gpt" } else { "" }
+    let base = kc.asset("prompts/system/base-system-prompt$variant.md").trim()
+    base.push(tool_strategy(tool_names(model, agent, false)))
+    for section in ["git-workspace-hygiene", "following-conventions", "visual-explanation"] {
+        let text = kc.asset("prompts/system/$section-prompt.md").trim()
+        if text != "" { base.push("\n\n$text") }
+    }
+    for dir in [work_dir.clone(), home.clone()] {
+        let file = std.path.join(dir, ".klaude/APPEND_SYSTEM.md")
+        if !kc.is_file(file) { continue }
+        let extra = (std.sys.Fs.read_text(file) ?? "").replace("\r\n", "\n").replace("\r", "\n").trim()
+        if extra != "" {
+            base.push("\n\n$extra")
+            break
+        }
+    }
+    if agent != "" && agent != "main" { base.push("\n\n$PROMPT_SUB_AGENT_RESULT_PROMPT") }
+    base.push("\n\n${kc.PROMPT_BOUNDARY}")
+    base.push(prompt_environment(model, work_dir, false))
+    base
+}
+
+pub fn fork_identity(agent: str, work_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let role = json.str(profile(agent), "prompt_file")
+    let text = if role == "" { PROMPT_FORK_CONTEXT_GENERAL_PROMPT.clone() }
+        else { "$PROMPT_FORK_CONTEXT_WITH_ROLE_PROMPT${kc.asset(role).trim()}${prompt_environment(.Null, work_dir, true)}" }
+    "<system-reminder>$text</system-reminder>"
+}

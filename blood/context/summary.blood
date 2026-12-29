@@ -1,0 +1,88 @@
+namespace ctx
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Auto(u64), Manual, Precompact(u64), Overflow, Handoff, Rewind(i64) }
+
+pub fn Mode.compacting(mode: Mode) -> bool {
+    match mode {
+        .Auto(_) | .Manual | .Precompact(_) | .Overflow => true
+        .Handoff | .Rewind(_) => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Route { Fork, Fallback, Summary, TaskPrefix }
+
+/// Captured once so a background retry never uses the next turn's tools or budget.
+pub struct SummarySource {
+    pub model: std.json.Value = .Null
+    pub prompt: flow.ModelPrompt = flow.ModelPrompt {}
+    pub tracker: std.json.Value = .Null
+    pub child: bool = false
+    pub standalone: bool = false
+    pub pivot_text: Option<str> = .None
+}
+
+pub struct SummaryRequest {
+    priv input: flow.ModelInput
+    priv route: Route
+    priv scale: f64 = 1.0
+    priv attempt: u64 = 0
+    priv nudged: bool = false
+}
+
+pub fn SummaryRequest.fallback(r: SummaryRequest) -> bool { r.route != .Fork }
+
+pub fn SummaryRequest.label(r: SummaryRequest) -> str {
+    let base = match r.route {
+        .Fork => "fork"
+        .Fallback => "fallback"
+        .Summary => "summary"
+        .TaskPrefix => "task_prefix"
+    }
+    if r.nudged { "${base}_nudge" } else { base }
+}
+
+// A partial summary lives only here until the second response succeeds.
+priv enum Parts {
+    Whole
+    WithPrefix(SummaryRequest)
+    PrefixOnly(str)
+    Completing(Answer)
+}
+
+@derive(Copy, Eq)
+priv struct Boundary { index: u64 = 0, line: u64 = 0 }
+
+@derive(Eq)
+priv struct Guard {
+    model_name: str
+    session_id: Option<str>
+    length: u64
+    tail_line: u64
+    tail_hash: str
+    compaction_line: Option<u64>
+    compaction_hash: str
+}
+
+pub struct Plan {
+    priv mode: Mode
+    priv request: SummaryRequest
+    priv parts: Parts = .Whole
+    priv focus: str = ""
+    priv tokens_before: Option<u64> = .None
+    priv cut: Boundary = Boundary {}
+    priv details: std.json.Value = .Null
+    priv kept: std.json.Value = .Null
+    priv preserved: str = ""
+    priv source_count: u64 = 0
+    priv guard: Option<Guard> = .None
+}
+
+pub struct Completed {
+    priv mode: Mode
+    priv entry: std.json.Value
+    priv guard: Option<Guard>
+}
+
+pub enum SummaryResult { Next(Plan), Done(Completed), Invalid }

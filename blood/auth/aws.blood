@@ -1,0 +1,159 @@
+namespace auth
+
+priv const AWS_CLI_MISSING: str = "This AWS profile requires AWS CLI v2 with 'aws configure export-credentials'. Install or update the AWS CLI, or configure resolved Bedrock credentials."
+priv const AWS_CLI_FAILURE: str = "AWS CLI could not export credentials for the selected profile. Check the profile, renew its login if needed, and verify AWS CLI v2 supports 'configure export-credentials'."
+priv const AWS_CLI_INVALID: str = "AWS CLI returned invalid profile credentials."
+priv const AWS_CLI_TIMEOUT: str = "AWS profile credential resolution timed out."
+
+@derive(Eq)
+priv struct AuthAwsProfile {
+    home: str
+    profile: str
+    area: str
+}
+
+priv fn auth_aws_command(source: AuthAwsProfile) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
+    let AuthAwsProfile { home, profile, area } = source
+    let exe = std.sys.which("aws", .AllowScripts) ?? fail auth_error(AWS_CLI_MISSING)
+    if !std.path.is_abs(exe) { fail auth_error(AWS_CLI_MISSING) }
+    if profile == "" || profile.starts_with("-") || profile.contains("\0") || profile.contains("\n") || profile.contains("\r") {
+        fail auth_error("Invalid AWS profile name.")
+    }
+    // Keep unrelated credentials and fallback identities out of the AWS credential chain.
+    let env = auth_child_env([
+        "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+    ])
+    if std.sys.Env.var_non_empty("PATH") is .Some(path) { env[0] = "PATH=$path" }
+    env.append_move(["HOME=$home", "AWS_REGION=$area", "AWS_DEFAULT_REGION=$area",
+                     "AWS_EC2_METADATA_DISABLED=true", "BOTO_CONFIG=/dev/null"])
+    let cmd = std.sys.command(exe)
+    cmd.env = .Some(move env)
+    cmd.args = ["configure", "export-credentials", "--profile", profile.clone(), "--format", "process",
+                "--no-cli-pager", "--no-cli-auto-prompt"]
+    cmd.timeout_ns = 20_000_000_000
+    cmd
+}
+
+priv fn auth_aws_credentials(data: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { AuthError } {
+    if json.get(data, "Version") != json.u(1) { fail auth_error(AWS_CLI_INVALID) }
+    let token = json.get(data, "SessionToken")
+    if !token.is_null() && !token.is_str() { fail auth_error(AWS_CLI_INVALID) }
+    let values = json.obj([
+        ("aws_access_key", json.get(data, "AccessKeyId")),
+        ("aws_secret_key", json.get(data, "SecretAccessKey")),
+        ("aws_session_token", token),
+    ])
+    auth_aws_validate(values) catch { _ => fail auth_error(AWS_CLI_INVALID) }
+    if json.has(data, "Expiration") {
+        let stamp = std.time.parse_rfc3339(json.str(data, "Expiration")) catch { _ => fail auth_error(AWS_CLI_INVALID) }
+        let expires = stamp.ns / 1_000_000_000
+        if expires <= auth_now() { fail auth_error("AWS CLI returned expired credentials. Renew the selected profile's login.") }
+        json.set(mut values, "_aws_expires", json.i(expires))
+    }
+    values
+}
+
+// Read one bounded stream. A helper can exit, block or keep writing independently of its parent.
+priv fn auth_aws_export(cmd: std.sys.Command, stop: std.tasks.CancelSource) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { AuthError } {
+    if stop.is_cancelled() { fail auth_error(AWS_CLI_FAILURE) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail auth_error(AWS_CLI_MISSING) }
+    defer std.sys.IoChild.abort(move child)
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    defer bytes.zeroize()
+    let deadline = std.sys.Clock.now().saturating_add(cmd.timeout_ns)
+    let eof = false
+    loop {
+        if stop.is_cancelled() { fail auth_error(AWS_CLI_FAILURE) }
+        if std.sys.Clock.now() >= deadline { fail auth_error(AWS_CLI_TIMEOUT) }
+        if eof {
+            match try child.wait_within(25_000_000) {
+                .Ok(.Some(.Code(0))) => break,
+                .Ok(.None) => continue,
+                .Err(e) if e.kind == .TimedOut => fail auth_error(AWS_CLI_TIMEOUT),
+                _ => fail auth_error(AWS_CLI_FAILURE),
+            }
+        }
+        match try child.read_stdout_within(mut bytes, 25_000_000) {
+            .Ok(n) => {
+                if bytes.len() > 65_536 { fail auth_error(AWS_CLI_INVALID) }
+                eof = n == 0
+            }
+            .Err(e) if e.kind == .TimedOut => continue,
+            .Err(_) => fail auth_error(AWS_CLI_FAILURE),
+        }
+    }
+    auth_aws_credentials(std.json.Value.parse_bytes(bytes) ?? .Null)?
+}
+
+priv struct AuthAwsSlot {
+    source: AuthAwsProfile
+    worker: Option<AuthWorker> = .None
+    completed: u64 = 0
+    result: Option<RefreshResult> = .None
+    valid_until: i64 = 0
+}
+
+priv fn AuthAwsSlot.poll(mut slot: AuthAwsSlot, mut wait: Wait) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    let now = auth_now()
+    if slot.worker is .Some(active) && active.thread.is_finished() {
+        if move slot.worker.take() is .Some(done) {
+            let result = auth_join(move done)
+            slot.completed += 1
+            if result is .Keys(keys) {
+                if json.has(keys, "_aws_expires") {
+                    slot.valid_until = std.num.min(slot.valid_until, json.i64(keys, "_aws_expires") - 60)
+                }
+            } else { slot.valid_until = 0 }
+            slot.result = .Some(move result)
+        }
+    }
+    if wait.generation == 0 { wait.generation = slot.completed + 1 }
+    if wait.generation <= slot.completed || (slot.worker.is_none() && now < slot.valid_until) {
+        if slot.result is .Some(.Keys(keys)) { return .Some(keys.clone()) }
+        if slot.result is .Some(.Failed(e)) { fail e.clone() }
+        fail auth_error(AWS_CLI_FAILURE)
+    }
+    if slot.worker.is_none() {
+        let cmd = auth_aws_command(slot.source)?
+        let worker = auth_spawn(.AWS(move cmd))?
+        slot.valid_until = now + 60
+        auth_shutdown(std.mem.replace(mut slot.worker, .Some(move worker)))
+    }
+    .None
+}
+
+priv fn auth_aws_poll(home: str, model: std.json.Value, mut wait: Wait) -> Option<std.json.Value>
+    needs { Refresh, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    if wait.generation == 0 {
+        let local = auth_bedrock(home, model)?
+        if local.is_some() { return local }
+    }
+    let source = AuthAwsProfile { home: home.clone(), profile: json.str(model, "aws_profile").trim(), area: json.str(model, "aws_region") }
+    let state = Refresh.share()
+    defer auth_release(move state)
+    let result = std.sync.Shared.with_mutex(state) { mut pool =>
+        let index = pool.profiles.len()
+        for i in 0..pool.profiles.len() {
+            if pool.profiles[i].source == source { index = i; break }
+        }
+        if index == pool.profiles.len() {
+            pool.profiles.push_linear(AuthAwsSlot { source: source.clone() })
+        }
+        try pool.profiles[index].poll(mut wait)
+    }
+    let resolved = match result { .Ok(value) => value, .Err(e) => fail e }
+    let .Some(keys) = resolved else { return .None }
+    if json.has(keys, "_aws_expires") && json.i64(keys, "_aws_expires") <= auth_now() {
+        fail auth_error("The AWS profile credentials have expired.")
+    }
+    let out = model.clone()
+    for key in json.keys(keys) { json.set(mut out, key, json.get(keys, key)) }
+    .Some(move out)
+}

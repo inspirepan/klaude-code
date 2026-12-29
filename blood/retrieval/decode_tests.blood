@@ -1,0 +1,45 @@
+namespace retrieval
+
+test "retrieval decodes gzip, zlib and raw deflate and caps the output prefix" {
+    let raw = std.bytes.of_str("zabc".repeat(1024))
+    let compressed = std.compress.gzip.compress(raw)
+    let zlib = std.compress.deflate.deflate_zlib(raw)
+    let deflate = std.compress.deflate.deflate(raw)
+    assert retrieval_decompress(compressed, " GZIP ") == raw
+    assert retrieval_decompress(zlib, "deflate") == raw
+    assert retrieval_decompress(deflate, "deflate") == raw
+    assert retrieval_decompress(compressed, "gzip", 17) == raw.view_of()[0..17].to_vec()
+    assert retrieval_decompress(zlib, "deflate", 17) == raw.view_of()[0..17].to_vec()
+    assert retrieval_decompress(deflate, "deflate", 17) == raw.view_of()[0..17].to_vec()
+    assert retrieval_decompress(raw, "br", 17) == raw.view_of()[0..17].to_vec()
+    let bad = compressed.view_of()[0..10].to_vec()
+    assert retrieval_decompress(bad, "gzip") == bad
+    assert retrieval_decompress(bad, "deflate") == bad
+}
+
+test "retrieval honors header and meta charsets, then BOM or UTF-8" {
+    provide { std.sys.SystemProcess } {
+        let media = retrieval_content_type(" Text/HTML; foo=bar; Charset=\"GBK\" ")
+        assert media.mime == "text/html" && media.charset == "GBK"
+        assert retrieval_content_type("").mime == ""
+        assert retrieval_meta_charset(b"<meta http-equiv='Content-Type' content='text/html;charset=GB2312'>") == "gb2312"
+        assert retrieval_decode(b"\xef\xbb\xbfHello", "") == "Hello"
+        assert retrieval_decode(b"hello\xff", "utf-8") == "hello�"
+        assert retrieval_decode(b"caf\xe9", "iso-8859-1") == "café"
+        assert retrieval_decode(b"\x93hello\x94", "windows-1252") == "“hello”"
+        assert retrieval_decode(b"\xd6\xd0\xce\xc4", "GBK") == "中文"
+        assert retrieval_decode(b"<meta charset=GBK>\xd6\xd0\xce\xc4", "") == "<meta charset=GBK>中文"
+        assert retrieval_decode(b"\xff\xfeH\x00i\x00", "") == "Hi"
+        assert retrieval_decode(b"hello\xff", "invalid encoding") == "hello�"
+    }
+}
+
+test "retrieval checks for wide and escape encodings before accepting UTF-8" {
+    assert retrieval_detect_encoding(b"a\x00b\x00") == "utf-8"
+    assert retrieval_detect_encoding(b"\x1b[1;31mThis is a warning.\x1b[0m") == "utf-8"
+    assert retrieval_detect_encoding(b"\x1b\x24B$3$s$K$A$O\x1b(B") == "iso-2022-jp"
+    let wide = "a\x00".repeat(20)
+    assert retrieval_detect_encoding(wide) == "utf-16le"
+    assert retrieval_detect_encoding("a\x00\x00\x00".repeat(20)) == "utf-32le"
+    assert retrieval_detect_encoding("\x00".repeat(100)) == "utf-8"
+}

@@ -1,0 +1,39 @@
+namespace sessions
+
+priv linear struct SessionLease {
+    id: str,
+    fd: std.os.Fd,
+}
+
+pub linear struct Locks { priv held: Vec<SessionLease> }
+
+pub fn new_locks() -> Locks {
+    Locks { held: Vec.new_linear<SessionLease>() }
+}
+
+pub fn lock(mut locks: Locks, home: str, id: str) -> bool needs { std.sys.Fs } {
+    if !session_id_valid(id) { return false }
+    for entry in locks.held.view_linear() { if entry.id == id { return false } }
+    let .Ok(fd) = try acquire(home, id) else { return false }
+    locks.held.push_linear(SessionLease { id: id.clone(), fd })
+    true
+}
+
+pub fn unlock(mut locks: Locks, id: str) needs { std.sys.Fs } {
+    for index in 0..locks.held.len_linear() {
+        if locks.held.view_linear()[index].id != id { continue }
+        let .Ok(entry) = try locks.held.swap_remove(index) else { return }
+        session_release(move entry)
+        return
+    }
+}
+
+pub fn unlock_all(move locks: Locks) needs { std.sys.Fs } {
+    let Locks { held } = move locks
+    for entry in move held { session_release(move entry) }
+}
+
+priv fn session_release(move entry: SessionLease) needs { std.sys.Fs } {
+    let SessionLease { fd, .. } = move entry
+    std.sys.Fs.close_quiet(move fd)
+}

@@ -1,0 +1,160 @@
+namespace ctx
+
+priv const CTX_DEFAULT_OUTPUT: u64 = 32_000
+
+priv fn ctx_or(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+priv fn ctx_default(n: u64, fallback: u64) -> u64 {
+    if n == 0 { fallback } else { n }
+}
+
+priv fn ctx_cjk(c: u32) -> bool {
+    (c >= 0x3000 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x4dbf)
+    || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af)
+    || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
+}
+
+pub fn text_tokens(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let cjk: u64 = 0
+    let latin = text.len()
+    if !std.text.is_ascii(text) {
+        latin = 0
+        for c in text.chars() {
+            if ctx_cjk(c) { cjk += 1 } else { latin += 1 }
+        }
+    }
+    let estimate = cjk.to_f64() * 0.7 + latin.to_f64() / 3.8
+    std.num.max(1u64, estimate.round_ties_even().to_u64())
+}
+
+priv fn ctx_no_vision(part: std.json.Value) -> str {
+    let source = ctx_or(json.str(part, "source_file_path"), json.str(part, "file_path"))
+    let url = json.str(part, "url")
+    if source.is_empty() && !url.starts_with("data:") { source = url }
+    let path = if source.is_empty() { "" } else { " path=$source" }
+    "[image not sent: current model does not support image input;$path. Use the LookAt tool to view it.]"
+}
+
+priv fn ctx_message_tokens(msg: std.json.Value, vision: bool) -> u64 {
+    let role = json.str(msg, "role")
+    if role.is_empty() { return 0 }
+    let tokens: u64 = 4
+    let placeholders: Vec<str> = []
+    if msg.get_view("parts") is .Some(parts) {
+        if parts is .List { items } {
+            for i in 0..items.len() {
+                let p = items.get(i)
+                match json.str(p, "type") {
+                    "text" | "thinking_text" => tokens += text_tokens(json.str(p, "text")),
+                    "tool_call" => {
+                        tokens += text_tokens(json.str(p, "tool_name"))
+                        tokens += text_tokens(json.str(p, "arguments_json"))
+                    },
+                    "image_url" | "image_file" => {
+                        if vision || role == "assistant" {
+                            tokens += 1600
+                        } else if role == "tool" {
+                            placeholders.push(ctx_no_vision(p))
+                        } else { tokens += text_tokens(ctx_no_vision(p)) }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    if role == "tool" {
+        let output = json.str(msg, "output_text")
+        if !placeholders.is_empty() {
+            if output.is_empty() { output = "<system-reminder>Tool ran without output or errors</system-reminder>" }
+            output.push("\n")
+            output.push(std.text.join(placeholders, "\n"))
+        }
+        tokens += text_tokens(output)
+    }
+    tokens
+}
+
+priv fn ctx_tool_tokens(tool: std.json.Value) -> u64 {
+    text_tokens(json.str(tool, "name")) + text_tokens(json.str(tool, "description"))
+    + text_tokens(kc.tool_parameters(tool).encode())
+}
+
+pub fn estimate(messages: Vec<std.json.Value>) -> u64 {
+    let total: u64 = 0
+    for m in messages { total += ctx_message_tokens(m, true) }
+    total
+}
+
+pub fn input_tokens(messages: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt) -> u64 {
+    let total = text_tokens(prompt.system)
+    for tool in prompt.tools { total += ctx_tool_tokens(tool) }
+    let vision = json.get(model, "supports_vision").as_bool() ?? true
+    for m in messages { total += ctx_message_tokens(m, vision) }
+    total
+}
+
+priv fn ctx_thinking_budget(model: std.json.Value) -> u64 {
+    let protocol = json.str(model, "protocol")
+    let thinking = json.get(model, "thinking")
+    if (protocol == "anthropic" || protocol == "bedrock") && json.str(thinking, "type") == "enabled" {
+        return ctx_default(json.u64(thinking, "budget_tokens"), 2048)
+    }
+    0
+}
+
+priv fn ctx_reserve(limit: u64, output: u64) -> u64 {
+    let window = ctx_default(limit.saturating_sub(ctx_default(output, CTX_DEFAULT_OUTPUT)), limit)
+    if limit > 524288 { window / 2 } else { window / 4 }
+}
+
+// Output headroom and the trigger reserve have different fallbacks on tiny windows.
+pub struct Budget {
+    pub max_tokens: u64
+    pub reserve_tokens: u64
+    pub keep_recent_tokens: u64
+    pub max_summary_tokens: u64
+    pub threshold: u64
+    pub should_precompact: bool
+    pub should_compact: bool
+    pub output_error: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct BudgetOptions { pub manual: bool = false, pub child: bool = false }
+
+pub fn measure_budget(model: std.json.Value, input: u64, options: BudgetOptions = BudgetOptions {}) -> Budget {
+    let limit = json.u64(model, "context_limit")
+    let requested = json.get(model, "max_tokens").as_u64() ?? CTX_DEFAULT_OUTPUT
+    let reserve = if limit > 0 { ctx_reserve(limit, requested) } else { 16384u64 }
+    let keep: u64 = 20000
+    if limit > 0 {
+        keep = std.num.min(keep, std.num.max(4096u64, (limit.to_f64() * 0.35).to_u64()))
+        keep = std.num.min(keep, limit - reserve)
+    }
+    if options.manual { keep = std.num.min(keep, std.num.max(2048u64, keep / 4)) }
+    let summary = std.num.max(1024u64, std.num.min(reserve, 16384u64) * 4 / 5)
+    let window = limit.saturating_sub(requested)
+    let threshold = window.saturating_sub(reserve)
+    let triggered = window > 0 && input >= threshold && !options.child
+    let warm_window = ctx_default(limit.saturating_sub(ctx_default(requested, CTX_DEFAULT_OUTPUT)), limit)
+    let warm_threshold = warm_window.saturating_sub(reserve)
+    let precompact = input > 0 && input < warm_threshold && input >= (warm_threshold.to_f64() * 0.85).to_u64()
+        && !options.child
+    let available = if limit > 0 { std.num.min(requested, limit.saturating_sub(input)) } else { requested }
+    let minimum = ctx_thinking_budget(model) + 1
+    let floor = std.num.max(minimum, std.num.min(1024u64, requested))
+    let should_compact = requested >= minimum && (triggered || available < floor)
+    let error: Option<str> = if requested < minimum {
+        .Some("The model's max_tokens must exceed its fixed thinking budget.")
+    } else if available < minimum {
+        .Some("The context window has no room for the model's minimum output.")
+    } else { .None }
+    Budget {
+        max_tokens: available, output_error: move error, reserve_tokens: reserve,
+        keep_recent_tokens: keep, max_summary_tokens: summary, threshold,
+        should_precompact: precompact && !should_compact, should_compact
+    }
+}

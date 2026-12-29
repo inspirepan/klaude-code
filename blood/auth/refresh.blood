@@ -1,0 +1,162 @@
+namespace auth
+
+// A waiter holds no credentials or OS resources. Dropping it cancels the wait.
+@derive(Copy)
+pub struct Wait {
+    priv deadline: u64 = 0
+    priv retry_at: u64 = 0
+    priv generation: u64 = 0
+}
+
+pub fn Wait.new() -> Wait { Wait {} }
+
+priv enum AuthTask {
+    ChatGPT { home: str, env: Vec<str>, lock: std.os.Fd }
+    AWS(std.sys.Command)
+}
+
+priv struct AuthJob {
+    task: AuthTask
+    stop: std.tasks.CancelSource
+}
+
+priv enum RefreshResult { Saved, Keys(std.json.Value), Failed(AuthError) }
+
+priv struct AuthWorker {
+    thread: std.sys.Thread<RefreshResult>
+    stop: std.tasks.CancelSource
+}
+
+// OAuth waiters reread the atomic store. AWS credentials stay in memory.
+priv fn auth_worker(move job: AuthJob) -> RefreshResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let AuthJob { task, stop } = move job
+    defer std.tasks.CancelSource.close(move stop)
+    match move task {
+        .ChatGPT { home, env, lock } => {
+            defer std.sys.Fs.close_quiet(move lock)
+            let _ = auth_refresh_locked(home, AUTH_TOKEN_URL, env, stop) catch { e => return .Failed(move e) }
+            .Saved
+        }
+        .AWS(cmd) => .Keys(auth_aws_export(cmd, stop) catch { e => return .Failed(move e) })
+    }
+}
+
+priv fn auth_spawn(move task: AuthTask) -> AuthWorker from {}
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { AuthError } {
+    let stop = std.tasks.CancelSource.new()
+    let job = AuthJob { task, stop: stop.share() }
+    match move std.sys.Thread.spawn(move job, auth_worker) {
+        .Ok(thread) => AuthWorker { thread, stop },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let AuthJob { task: dropped, stop: peer } = move arg
+            if move dropped is .ChatGPT { lock: fd, .. } { std.sys.Fs.close_quiet(move fd) }
+            std.tasks.CancelSource.close(move peer)
+            std.tasks.CancelSource.close(move stop)
+            fail auth_error("Cannot start the credential refresh worker.")
+        },
+    }
+}
+
+priv fn auth_join(move worker: AuthWorker) -> RefreshResult {
+    let AuthWorker { thread, stop } = move worker
+    defer std.tasks.CancelSource.close(move stop)
+    std.sys.Thread.join(move thread)
+}
+
+priv struct AuthPool {
+    worker: Option<AuthWorker> = .None
+    profiles: Vec<AuthAwsSlot> = std.Vec.new_linear<AuthAwsSlot>()
+    completed: u64 = 0
+    error: Option<AuthError> = .None
+}
+
+priv fn auth_shutdown(move worker: Option<AuthWorker>) {
+    if move worker is .Some(job) {
+        job.stop.cancel()
+        let _ = auth_join(move job)
+    }
+}
+
+priv fn AuthPool.poll(mut pool: AuthPool, home: str, mut wait: Wait) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    if pool.worker is .Some(job) && job.thread.is_finished() {
+        if move pool.worker.take() is .Some(done) {
+            pool.error = match move auth_join(move done) {
+                .Failed(e) => .Some(move e),
+                .Saved => .None,
+                .Keys(_) => .Some(auth_error("Unexpected OAuth refresh result.")),
+            }
+            pool.completed += 1
+        }
+    }
+    if wait.generation == 0 { wait.generation = pool.completed + 1 }
+    let completed = wait.generation <= pool.completed
+    if completed && pool.error is .Some(e) { fail e.clone() }
+    if !completed && pool.worker.is_some() { return .None }
+
+    let now = std.sys.Clock.now()
+    if !completed && now < wait.retry_at { return .None }
+    if completed || wait.deadline == 0 || now >= wait.deadline {
+        let current = auth_chatgpt_data(auth_read(home)?)
+        if current.is_null() { fail auth_error(AUTH_REQUIRED) }
+        if completed || auth_is_fresh(current) { return .Some(json.str(current, "access_token")) }
+        if wait.deadline != 0 { fail auth_lock_timeout() }
+        wait.deadline = now.saturating_add(AUTH_LOCK_TIMEOUT_NS)
+    }
+    let lock = auth_open_lock(home)?
+    let acquired = auth_try_lock(lock) catch {
+        e => {
+            std.sys.Fs.close_quiet(move lock)
+            fail e
+        },
+    }
+    if !acquired {
+        std.sys.Fs.close_quiet(move lock)
+        wait.retry_at = now.saturating_add(AUTH_LOCK_RETRY_NS)
+        return .None
+    }
+    let worker = auth_spawn(.ChatGPT { home: home.clone(), env: auth_token_env(), lock })?
+    auth_shutdown(std.mem.replace(mut pool.worker, .Some(move worker)))
+    .None
+}
+
+priv fn auth_release(move state: std.sync.Shared<std.sync.Mutex<AuthPool>>) {
+    std.sync.Shared.release_mutex_with(move state) { move pool =>
+        let AuthPool { worker, profiles, .. } = move pool
+        for slot in profiles { if slot.worker is .Some(job) { job.stop.cancel() } }
+        auth_shutdown(move worker)
+        for slot in move profiles { auth_shutdown(move slot.worker) }
+    }
+}
+
+pub shareable service Refresh {
+    fn share() -> std.sync.Shared<std.sync.Mutex<AuthPool>> from {}
+}
+
+pub layer Refresh.Live: Refresh {
+    let state: std.sync.Shared<std.sync.Mutex<AuthPool>> = std.sync.Shared.new_mutex(AuthPool {})
+    defer auth_release(move state)
+    fn share() -> std.sync.Shared<std.sync.Mutex<AuthPool>> { state.share() }
+}
+
+@derive(Copy, Eq)
+pub enum Progress { Pending, Ready }
+
+/// Pending and failed refreshes leave the selected model untouched.
+pub fn poll(home: str, mut model: std.json.Value, mut wait: Wait) -> Progress
+    needs { Refresh, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    let protocol = json.str(model, "protocol")
+    if protocol == "bedrock" {
+        let .Some(resolved) = auth_aws_poll(home, model, mut wait)? else { return .Pending }
+        model = move resolved
+    } else if protocol == "chatgpt_oauth" {
+        let state = Refresh.share()
+        defer auth_release(move state)
+        let result = std.sync.Shared.with_mutex(state) { mut pool => try pool.poll(home, mut wait) }
+        let token = match result { .Ok(key) => key, .Err(e) => fail e }
+        let .Some(key) = token else { return .Pending }
+        model = auth_profile(model, key)
+    }
+    .Ready
+}

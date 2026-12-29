@@ -1,0 +1,47 @@
+namespace runtime
+
+priv fn aux_options(model: std.json.Value) -> std.json.Value {
+    // Allow only LLMCallParameter options. Provider credentials and the prompt stay in memory.
+    let options = llm.configure(json.obj([("fast_mode", json.b(false)), ("supports_vision", json.b(true))]), model)
+    json.remove(mut options, "session_id")
+    json.remove(mut options, "prompt_cache_key")
+    options
+}
+
+priv fn aux_iso(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.local(t) ?? std.time.utc(t), "%FT%T.%N")[0..26].clone()
+}
+
+pub struct AuxRecord {
+    pub id: str
+    kind: str
+    label: str
+    provider: std.json.Value
+    model: std.json.Value
+    options: std.json.Value
+    started: std.time.Timestamp
+}
+
+pub fn aux_record(model: std.json.Value, kind: str, label: str, started: std.time.Timestamp) -> AuxRecord needs { std.sys.Random } {
+    AuxRecord { id: kc.id(), kind: kind.clone(), label: label.clone(), started,
+        provider: json.get(model, "provider_name"), model: json.get(model, "model_id"), options: aux_options(model) }
+}
+
+pub fn AuxRecord.entry(r: AuxRecord, reply: std.json.Value, status: str, error: str = "") -> std.json.Value needs { std.sys.Clock } {
+    let calls = 0u64
+    for part in json.array(reply, "parts") { if json.str(part, "type") == "tool_call" { calls += 1 } }
+    let now = kc.iso()
+    let first: std.json.Value = .Null
+    if json.get(json.get(reply, "usage"), "first_token_latency_ms").as_f64() is .Some(ms) {
+        first = json.s(aux_iso(std.time.Timestamp { ns: r.started.ns + (ms * 1_000_000.0).to_i64() }))
+    }
+    let data = json.obj([
+        ("kind", json.s(r.kind)), ("request_id", json.s(r.id)), ("label", if r.label == "" { .Null } else { json.s(r.label) }),
+        ("provider", r.provider.clone()), ("model", r.model.clone()), ("options", r.options.clone()),
+        ("status", json.s(status)), ("usage", json.get(reply, "usage")),
+        ("error", if error != "" { json.s(error) } else { json.get(reply, "error") }),
+        ("started_at", json.s(aux_iso(r.started))), ("completed_at", json.s(now)), ("created_at", json.s(now)),
+        ("first_token_at", first), ("tool_call_count", json.u(calls)),
+    ])
+    envelope("LLMRequestEntry", data)
+}

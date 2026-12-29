@@ -1,0 +1,43 @@
+namespace acp
+
+test "ACP rejects bad JSON-RPC envelopes before dispatch and can still initialize" {
+    let w = Wire {}
+    for line in [
+        r#"[]"#,
+        r#"{"jsonrpc":"1.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":"1","method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":1.5,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":-9007199254740992,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"message":"missing code"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"params":{},"result":{}}"#,
+    ] {
+        let reply = acp_test_send(mut w, line)
+        assert json.has(reply, "id") && json.get(reply, "id").is_null()
+        assert json.i64(json.get(reply, "error"), "code") == -32600
+    }
+    for bad in [r#"{"jsonrpc":"1.0"} trailing"#, r#"{"jsonrpc":"2.0","method":"\ud800"}"#] {
+        assert json.i64(json.get(acp_test_send(mut w, bad), "error"), "code") == -32700
+    }
+    assert w.phase == .New
+    let init = acp_test_send(mut w, r#"{"jsonrpc":"2.0","id":"0","method":"initialize","params":{"protocolVersion":2,"info":{"name":"test","version":"1"}}}"#)
+    assert json.get(init, "id") == json.s("0") && w.phase == .Negotiated
+    let invalid = acp_test_send(mut w, r#"{"jsonrpc":"2.0","id":0,"method":"session/list","params":[]}"#)
+    assert json.get(invalid, "id") == json.u(0) && json.i64(json.get(invalid, "error"), "code") == -32602
+}
+
+test "ACP preserves typed response IDs, result null and structured error data" {
+    let w = Wire { phase: .Active }
+    for line in [
+        r#"{"jsonrpc":"2.0","id":9007199254740991,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":-9007199254740991,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"9007199254740991","error":{"code":-32800,"message":"cancelled","data":{"source":"user"}}}"#,
+    ] {
+        if decode(mut w, line) is .Response(msg) { assert msg == std.json.Value.parse(line)? }
+        else { assert false }
+    }
+    assert decode(mut w, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#) is .Ignore
+}

@@ -1,0 +1,64 @@
+namespace kc
+
+// A CJK word can precede an inline file or skill token without a space.
+pub fn at_boundary(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || (c >= 0x3005 && c <= 0x3007) || c == 0x303b
+        || (c >= 0x3040 && c <= 0x30ff) || (c >= 0x31f0 && c <= 0x31ff)
+        || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff66 && c <= 0xff9f)
+}
+
+pub fn at_stop(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff01 && c <= 0xff0f)
+        || (c >= 0xff1a && c <= 0xff20) || (c >= 0xff3b && c <= 0xff40)
+        || (c >= 0xff5b && c <= 0xff65)
+}
+
+pub fn session_text(data: std.json.Value, separator: str = "") -> str {
+    let text = ""
+    if data.get_view("parts") is .Some(parts) {
+        if parts is .List { items } {
+            for i in 0..items.len() {
+                let part = items.get(i)
+                if json.str(part, "type") == "text" {
+                    let value = json.str(part, "text")
+                    if separator != "" && text != "" && value != "" { text.push(separator) }
+                    text.push(value)
+                }
+            }
+        }
+    }
+    text
+}
+
+// Local command records use only the three escapes written by the terminal.
+priv fn kc_bash_field(text: str, tag: str) -> str {
+    let .Ok(left) = try std.text.split_once(text, "<$tag>") else { return "" }
+    let .Ok(right) = try std.text.split_once(left.after, "</$tag>") else { return "" }
+    right.before.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+pub fn bash_input(text: str) -> str { kc_bash_field(text, "bash-input") }
+
+pub struct BashRecord {
+    pub output: str
+    pub code: Option<i64> = .None
+    pub cancelled: bool = false
+}
+
+pub fn bash_result(text: str) -> BashRecord {
+    let result = BashRecord { output: kc_bash_field(text, "bash-stdout") }
+    let split = std.text.split_once(result.output, "\n") ?? std.text.Pair { before: result.output.clone(), after: "" }
+    if (try split.before.strip_prefix("Command exited with code ")) is .Ok(n) && !n.starts_with("+") {
+        let parsed: Option<i64> = try std.num.parse_i64(n)
+        if parsed is .Some(code) {
+            result.code = .Some(code)
+            result.output = split.after
+        }
+    }
+    if result.output == "(command cancelled)" {
+        result.cancelled = true
+        result.output = ""
+    }
+    result
+}

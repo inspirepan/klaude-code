@@ -1,0 +1,112 @@
+namespace web
+
+// Persisted requests may come from older clients. Never pass a provider config through.
+priv fn web_public_options(options: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["model_id", "temperature", "max_tokens", "context_limit", "effort", "verbosity",
+                "fast_mode", "service_tier", "speed", "cache_retention", "supports_vision"] {
+        let .Some(v) = options.get_view(key) else { continue }
+        if v.is_number() || v.is_str() || v.is_bool() { out.push(key, v) }
+    }
+    if options.get_view("thinking") is .Some(v) { out.push("thinking", web_thinking(v)) }
+    for group in ["provider_routing", "cost"] {
+        if options.get_view(group) is .Some(v) && v.is_object() {
+            out.push(group, web_option_group(group, v))
+        }
+    }
+    out.finish()
+}
+
+priv fn web_option_group(group: str, value: std.json.Value) -> std.json.Value {
+    let fields: Vec<str> = match group {
+        "provider_routing" => ["allow_fallbacks", "require_parameters", "data_collection", "order", "only", "ignore", "quantizations", "sort", "max_price", "experimental"],
+        "cost" => ["input", "output", "cache_read", "cache_write", "cache_write_1h", "currency", "peak"],
+        "peak" => ["windows", "timezone", "input", "output", "cache_read", "cache_write"],
+        "max_price" => ["prompt", "completion", "image", "audio", "request"],
+        "execution_model" => ["model_id", "effort", "model_label"],
+        "usage" => ["input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens",
+                    "reasoning_tokens", "output_tokens", "context_size", "context_limit", "max_tokens",
+                    "throughput_tps", "first_token_latency_ms", "cache_hit_rate", "input_cost", "output_cost",
+                    "cache_read_cost", "cache_write_cost", "currency", "response_id", "model_name", "provider",
+                    "task_duration_s", "created_at", "total_tokens", "total_cost", "context_usage_percent"],
+        _ => [],
+    }
+    let out = std.json.object()
+    for field in fields {
+        let .Some(v) = value.get_view(field) else { continue }
+        if v.is_object() { out.push(field, web_option_group(field, v)) }
+        else if v.is_array() {
+            let values = [item.clone() for item in json.items(v) if item.is_str()]
+            out.push(field, json.arr(values))
+        } else { out.push(field, v) }
+    }
+    out.finish()
+}
+
+// The session decoder validates events. Restrict their public projection separately.
+priv fn web_visible_fields(kind: str) -> Vec<str> {
+    match kind {
+        "SystemMessage" => ["id", "created_at", "response_id", "role", "parts"],
+        "DeveloperMessage" => ["id", "created_at", "response_id", "role", "parts", "attachment_position", "ui_extra"],
+        "UserMessage" => ["id", "created_at", "response_id", "peer_message", "role", "parts", "source", "shell_tasks",
+            "task_response"],
+        "AssistantMessage" => ["id", "created_at", "response_id", "role", "parts", "phase", "end_turn", "usage",
+            "stop_reason"],
+        "ToolResultMessage" => ["id", "created_at", "response_id", "task_delivery_id", "task_result_page", "role",
+            "call_id", "tool_name", "status", "output_text", "parts", "ui_extra", "side_effects", "task_metadata"],
+        "StreamErrorItem" => ["error", "error_kind", "status_code", "retry_after_s", "retryable", "had_reasoning",
+            "created_at"],
+        "InterruptEntry" => ["show_notice", "created_at"],
+        "TaskFileChangeSummaryEntry" => ["files", "created_at"],
+        "TaskMetadataItem" => ["main_agent", "background_task_id", "sub_agent_task_metadata", "is_partial",
+            "created_at"],
+        "CompactionEntry" => ["summary", "first_kept_index", "first_kept_line", "tokens_before", "details",
+            "kept_items_brief", "request_id", "encrypted_compaction", "encrypted_compaction_model", "created_at"],
+        "RewindEntry" => ["checkpoint_id", "note", "rationale", "reverted_from_index", "original_user_message",
+            "created_at"],
+        "RetractEntry" => ["retracted_text", "retracted_line", "created_at"],
+        "ContextEditEntry" => ["folded_writes", "pruned_outputs", "created_at"],
+        "CacheHitRateEntry" => ["cache_hit_rate", "cached_tokens", "prev_step_input_tokens", "created_at"],
+        "FallbackModelConfigWarnEntry" => ["sub_agent_type", "from_model", "from_provider", "to_model", "to_provider",
+            "reason", "execution_model", "created_at"],
+        "SpawnSubAgentEntry" => ["session_id", "sub_agent_type", "sub_agent_desc", "model", "work_dir", "fork_context",
+            "parent_tool_batch_id", "parent_tool_batch_index", "parent_tool_batch_size", "created_at"],
+        "AwaySummaryEntry" => ["text", "source", "created_at"],
+        "PromptSuggestionEntry" => ["text", "created_at"],
+        "SideQuestionEntry" => ["question", "answer", "cache_hit_rate", "request_id", "created_at"],
+        "ForkSummaryEntry" => ["summary", "source_session_id", "source_pivot_index", "source_message_count",
+            "tokens_before", "cache_hit_rate", "request_id", "created_at"],
+        "LLMRequestEntry" => ["request_id", "kind", "label", "provider", "model", "options", "status", "error",
+            "usage", "started_at", "first_token_at", "completed_at", "tool_call_count", "created_at"],
+        _ => [],
+    }
+}
+
+priv fn web_public_event(mut event: std.json.Value) {
+    let .Some(data) = event.get_view("data") else { return }
+    let kind = json.str(event, "type")
+    let fields = web_visible_fields(kind)
+    let filter = event.len() != 2 || kind == "LLMRequestEntry" || kind == "FallbackModelConfigWarnEntry"
+        || kind == "SpawnSubAgentEntry" || json.has(data, "usage")
+    if !filter {
+        for key in json.keys(data) {
+            if !fields.contains(key) || data.get_view(key) is .Some(.Null) {
+                filter = true
+                break
+            }
+        }
+    }
+    if !filter { return }
+    let safe = std.json.object()
+    for key in fields {
+        let .Some(v) = data.get_view(key) else { continue }
+        if v.is_null() { continue }
+        match key {
+            "options" => safe.push(key, web_public_options(v)),
+            "usage" | "execution_model" => safe.push(key, web_option_group(key, v)),
+            "model" | "provider" if !v.is_str() => continue,
+            _ => safe.push(key, v),
+        }
+    }
+    event = json.obj([("type", json.s(kind)), ("data", safe.finish())])
+}

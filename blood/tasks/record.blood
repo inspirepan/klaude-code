@@ -1,0 +1,196 @@
+namespace tasks
+
+@derive(Copy, Eq)
+pub enum Kind { Agent, Shell }
+
+@derive(Copy, Eq)
+pub enum Status { Queued, Running, Stopping, Completed, Stopped, Failed, TimedOut, Lost }
+
+@derive(Eq)
+pub struct Ref {
+    pub kind: Kind
+    pub owner_session_id: str
+    pub task_id: str
+    pub run_id: str
+    pub session_id: Option<str> = .None
+    pub operation_id: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Range { pub start: i64, pub end: i64 }
+
+pub struct Batch {
+    pub id: Option<str> = .None
+    pub index: Option<i64> = .None
+    pub size: Option<i64> = .None
+}
+
+@derive(Eq)
+pub struct Result {
+    pub text: str
+    pub error: bool = false
+    pub metadata: std.json.Value = .Null
+    pub file_changes: Option<Vec<std.json.Value>> = .None
+    pub worktree: Option<Worktree> = .None
+    pub summary: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct Record {
+    pub reference: Ref
+    pub status: Status = .Queued
+    pub description: str
+    pub agent_type: Option<str> = .None
+    pub parent_tool_batch_id: Option<str> = .None
+    pub parent_tool_batch_index: Option<i64> = .None
+    pub parent_tool_batch_size: Option<i64> = .None
+    pub started_at: f64
+    pub ended_at: Option<f64> = .None
+    pub result: Option<Result> = .None
+    pub shell: Option<shell.Snapshot> = .None
+    pub delivery_id: str
+    pub notification_delivered: bool = false
+    pub result_read: bool = false
+    pub result_read_ranges: Vec<Range> = []
+    pub expected_stop: bool = false
+    pub output_unavailable: bool = false
+    pub activity: Option<Activity> = .None
+}
+
+pub fn Status.active(status: Status) -> bool { status is .Queued | .Running | .Stopping }
+pub fn Record.active(task: Record) -> bool { task.status.active() }
+pub fn id(task: Record) -> str { task.reference.task_id.clone() }
+priv fn tasks_delivered(task: Record) -> bool { task.notification_delivered || task.result_read }
+
+priv fn tasks_record(kind: Kind, owner: str, id: str, description: str, started: f64) -> Record {
+    Record {
+        reference: Ref { kind, owner_session_id: owner.clone(), task_id: id.clone(), run_id: id.clone() },
+        description: description.clone(), started_at: started, delivery_id: "task-result:$id",
+    }
+}
+
+pub fn prepare(owner: str, description: str, agent_type: str, batch: Batch = Batch {})
+    -> Option<Record> needs { std.sys.Clock, std.sys.Random } {
+    let id = kc.id()
+    if id.is_empty() { return .None }
+    let task = tasks_record(.Agent, owner, id, description, kc.now())
+    if !agent_type.is_empty() { task.agent_type = .Some(agent_type.clone()) }
+    task.parent_tool_batch_id = batch.id.clone()
+    task.parent_tool_batch_index = batch.index
+    task.parent_tool_batch_size = batch.size
+    .Some(move task)
+}
+
+pub fn started(mut task: Record, child_id: str, operation_id: str) {
+    if !(task.status is .Queued | .Stopping) || task.reference.session_id.is_some() { return }
+    task.reference.session_id = .Some(child_id.clone())
+    task.reference.operation_id = .Some(operation_id.clone())
+    if task.status == .Queued { task.status = .Running }
+}
+
+pub fn Record.stop(mut task: Record) {
+    if !task.active() { return }
+    task.expected_stop = true
+    task.status = .Stopping
+}
+
+pub fn stops(tasks: Vec<Record>) -> Vec<Ref> {
+    let stops: Vec<Ref> = []
+    for task in tasks {
+        if task.status != .Stopping { continue }
+        if task.reference.kind == .Shell || task.reference.session_id is .Some(id) && !id.is_empty() {
+            stops.push(task.reference.clone())
+        }
+    }
+    stops
+}
+
+// Completion wins over an in-flight stop. Only receipts may change a terminal record.
+pub fn finish(mut task: Record, status: Status, result: Result) needs { std.sys.Clock } {
+    if !task.active() || status.active() { return }
+    task.status = if status == .Failed && task.expected_stop { .Stopped } else { status }
+    if task.status is .Completed | .Stopped { task.expected_stop = task.status == .Stopped }
+    let now = kc.now()
+    task.ended_at = .Some(now)
+    task.result = .Some(result.clone())
+    if move task.activity.take() is .Some(activity) {
+        activity.active_tools.clear()
+        tasks_transition(mut activity, .Finished, now)
+        task.activity = .Some(move activity)
+    }
+}
+
+pub fn shell(snapshot: shell.Snapshot) -> Option<Record> {
+    if !snapshot.background || snapshot.task_id.is_empty() { return .None }
+    let task = tasks_record(.Shell, snapshot.session_id, snapshot.task_id, snapshot.description, snapshot.started_at)
+    task.status = match snapshot.status {
+        .Running => .Running,
+        .Stopping => .Stopping,
+        .Completed => .Completed,
+        .Stopped => .Stopped,
+        .Failed => .Failed,
+        .Lost => .Lost,
+        .TimedOut => .TimedOut,
+    }
+    task.ended_at = snapshot.ended_at
+    task.expected_stop = task.status is .Stopping | .Stopped
+    task.output_unavailable = snapshot.output_expired
+    task.shell = .Some(snapshot.clone())
+    .Some(move task)
+}
+
+priv fn tasks_expire_shell(mut task: Record) {
+    task.output_unavailable = true
+    if move task.shell.take() is .Some(shell) {
+        shell.output_expired = true
+        task.shell = .Some(move shell)
+    }
+}
+
+// Execution facts can change independently of durable delivery receipts.
+pub fn record_shell(mut tasks: Vec<Record>, snapshot: shell.Snapshot) -> Option<u64> {
+    let .Some(task) = shell(snapshot) else { return .None }
+    for i in 0..tasks.len() {
+        if tasks[i].reference != task.reference { continue }
+        task.notification_delivered = tasks[i].notification_delivered
+        task.result_read = tasks[i].result_read
+        task.result_read_ranges = tasks[i].result_read_ranges.clone()
+        if tasks[i].output_unavailable { tasks_expire_shell(mut task) }
+        if task == tasks[i] { return .None }
+        tasks[i] = move task
+        return .Some(i)
+    }
+    tasks.push(move task)
+    .Some(tasks.len() - 1)
+}
+
+priv fn tasks_prefix(text: str, max_chars: u64, suffix: str = "") -> str {
+    let count: u64 = 0
+    for (i, _) in std.text.char_indices(text) {
+        if count == max_chars {
+            let prefix = text[0..i].clone()
+            prefix.push(suffix)
+            return prefix
+        }
+        count += 1
+    }
+    text.clone()
+}
+
+// Both full records and reduced TaskResponse records can feed the UI.
+pub fn preview_text(task: Record) -> str {
+    let .Some(result) = task.result else { return "" }
+    let text = if result.text.is_empty() { result.summary ?? "" } else { result.text }
+    tasks_prefix(text, 600)
+}
+
+priv fn tasks_preview(task: Record) -> Record {
+    let preview = task.clone()
+    preview.result_read_ranges.clear()
+    if move preview.result.take() is .Some(result) {
+        result.summary = if result.text.is_empty() { .None } else { .Some(preview_text(task)) }
+        result.text = ""
+        preview.result = .Some(move result)
+    }
+    preview
+}

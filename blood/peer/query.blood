@@ -1,0 +1,171 @@
+namespace peer
+
+// Session storage preserves private extension fields. Export only SessionSummary.
+priv fn peer_summary(meta: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    for key in ["id", "created_at", "updated_at", "work_dir", "title", "user_messages", "messages_count",
+                "model_name", "archived", "todos", "file_change_summary", "unattended", "runtime"] {
+        row.push(key, json.get(meta, key))
+    }
+    for key in ["name", "group", "agent_type", "spawn_kind", "model_config_name", "parent_session_id"] {
+        if json.str(meta, key).is_empty() { row.push(key, .Null) }
+        else { row.push(key, json.get(meta, key)) }
+    }
+    row.finish()
+}
+
+priv fn peer_index(records: Vec<std.json.Value>) -> Map<str, u64> {
+    let index = Map<str, u64>.new()
+    for i in 0..records.len() {
+        for info in json.array(records[i], "sessions") { index.insert(json.str(info, "session_id"), i) }
+    }
+    index
+}
+
+priv fn peer_model_source(row: std.json.Value) -> std.json.Value {
+    json.s(if json.str(row, "model_config_name").is_empty() { "api_id" } else { "selector" })
+}
+
+priv fn peer_state_rank(row: std.json.Value) -> u64 {
+    match json.str(row, "state") {
+        "needs_you" => 0,
+        "working" => 1,
+        _ => 2,
+    }
+}
+
+priv fn peer_list_row(mut server: Server, summary: std.json.Value, record: std.json.Value,
+    history: bool, source: bool) -> std.json.Value needs { PeerRuntime } {
+    let row = summary.clone()
+    let status = sessions.offline_status(summary)
+    let model = if json.str(summary, "model_config_name").is_empty() { json.get(summary, "model_name") }
+        else { json.get(summary, "model_config_name") }
+    json.set(mut row, "state", json.get(status, "category"))
+    json.set(mut row, "status", status)
+    json.set(mut row, "pending", json.b(false))
+    json.set(mut row, "model", model)
+    json.set(mut row, "online", json.b(false))
+    if !record.is_null() {
+        let request = json.obj([("method", json.s("snapshot")), ("session_id", json.get(summary, "id")), ("summary", json.b(true))])
+        let live = peer_call(mut server, record, request)
+        if !json.has(live, "error") {
+            json.set(mut row, "online", json.b(true))
+            for key in json.keys(live) { json.set(mut row, key, json.get(live, key)) }
+            return row
+        }
+    }
+    if !history { return .Null }
+    if source { json.set(mut row, "_model_source", peer_model_source(summary)) }
+    row
+}
+
+priv fn peer_query_list(mut server: Server, params: std.json.Value, records: Vec<std.json.Value>,
+    online: Map<str, u64>) -> std.json.Value needs { PeerRuntime } {
+    let targets = json.array(params, "targets")
+    let history = json.bool(params, "include_history")
+    if online.len() == 0 && !history && targets.is_empty() { return json.arr([]) }
+    let summaries = sessions.list(server.local.home).map { meta => peer_summary(meta) }
+    let selected: Vec<std.json.Value> = []
+    for target in targets {
+        let summary = sessions.resolve(summaries, target.as_str() ?? "")
+        if json.has(summary, "error") { return summary }
+        selected.push(move summary)
+    }
+    let explicit = !selected.is_empty()
+    let candidates = if explicit { move selected } else { move summaries }
+    let group = json.str(params, "group")
+    let dir = json.str(params, "dir_")
+    if dir != "" { dir = peer_resolved(dir) }
+    let states = json.array(params, "states")
+    let rows: Vec<std.json.Value> = []
+    for item in candidates {
+        let index = try online.get(json.str(item, "id"))
+        if !history && index is .Err(_) { continue }
+        if !json.bool(params, "include_archived") && json.bool(item, "archived") { continue }
+        if !explicit && !json.bool(params, "include_children") && !json.get(item, "parent_session_id").is_null() { continue }
+        if group != "" && json.str(item, "group") != group { continue }
+        if dir != "" && peer_resolved(json.str(item, "work_dir")) != dir { continue }
+        let record: std.json.Value = if index is .Ok(i) { records[i].clone() } else { .Null }
+        let row = peer_list_row(mut server, item, record, history, json.bool(params, "include_model_source"))
+        if row.is_null() { continue }
+        if !states.is_empty() && !states.any({ state => state.as_str() == .Some(json.str(row, "state")) }) { continue }
+        rows.push(move row)
+    }
+    rows.sort_by { a, b =>
+        let first = peer_state_rank(a)
+        let second = peer_state_rank(b)
+        if first < second { .Less } else if first > second { .Greater }
+        else if json.f64(a, "updated_at") > json.f64(b, "updated_at") { .Less }
+        else if json.f64(a, "updated_at") < json.f64(b, "updated_at") { .Greater }
+        else { .Equal }
+    }
+    let limit = json.i64(params, "limit")
+    if limit > 0 && limit.to_u64() < rows.len() { rows.truncate(limit.to_u64()) }
+    .List(rows.items)
+}
+
+priv fn peer_query_request(op: str, id: str, params: std.json.Value) -> std.json.Value needs { std.sys.Random } {
+    if op == "deliver" {
+        let label = json.str(params, "sender")
+        let raw = json.obj([
+            ("recipient", json.s(id)), ("body", json.get(params, "text")), ("reply_to", json.get(params, "reply_to")),
+            ("sender_label", json.s(if label.is_empty() { "external" } else { label.clone() })),
+        ])
+        if !json.str(params, "message_id").is_empty() { json.set(mut raw, "id", json.get(params, "message_id")) }
+        let message = peer_message(raw)
+        if json.has(message, "error") { return message }
+        return json.obj([
+            ("method", json.s("deliver")), ("message", move message),
+            ("expected_operation_id", json.get(params, "expected_operation_id")),
+        ])
+    }
+    let request = json.obj([("method", json.s(op)), ("session_id", json.s(id))])
+    match op {
+        "snapshot" => {
+            if !json.get(params, "turns").is_null() { json.set(mut request, "turns", json.get(params, "turns")) }
+            if json.bool(params, "transcript") { json.set(mut request, "transcript", json.b(true)) }
+        },
+        "respond" => {
+            let response = json.obj([("action", json.get(params, "action"))])
+            for key in ["option", "text", "request_id"] {
+                if !json.get(params, key).is_null() { json.set(mut response, key, json.get(params, key)) }
+            }
+            json.set(mut request, "response", response)
+        },
+        "control" => json.set(mut request, "action", json.get(params, "action")),
+        "tasks" => json.set(mut request, "request", json.get(params, "request")),
+        "interrupt" | "stop" | "stop-children" | "locate-session" => (),
+        _ => return peer_error("Unknown endpoint method"),
+    }
+    request
+}
+
+pub fn query(home: str, op: str, params: std.json.Value) -> std.json.Value
+    needs { PeerRuntime } {
+    if !std.path.is_abs(home) { return peer_error("Cannot determine the home directory.") }
+    let server = Server { local: PeerIdentity { home: home.clone() } }
+    let records = peer_online(mut server)
+    let online = peer_index(records)
+    if op == "list" { return peer_query_list(mut server, params, records, online) }
+    let summaries = sessions.list(home).map { meta => peer_summary(meta) }
+    let summary = sessions.resolve(summaries, json.str(params, "target"))
+    if json.has(summary, "error") { return summary }
+    let id = json.str(summary, "id")
+    if (try online.get(id)) is .Ok(i) {
+        let request = peer_query_request(op, id, params)
+        if json.has(request, "error") { return request }
+        let result = peer_call(mut server, records[i], request)
+        if !json.has(result, "error") {
+            if op == "deliver" { json.set(mut result, "session_id", json.s(id)) }
+            return result
+        }
+        if op != "snapshot" { return result }
+    }
+    if op != "snapshot" {
+        return peer_error("Session $id is offline; resume it explicitly with klaude -r")
+    }
+    let dir = sessions.dir(home, json.str(summary, "work_dir"), id)
+    let result = sessions.snapshot(summary, sessions.events(dir), json.i64(params, "turns"), json.bool(params, "transcript"))
+    if json.bool(params, "include_model_source") { json.set(mut result, "_model_source", peer_model_source(summary)) }
+    result
+}

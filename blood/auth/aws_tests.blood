@@ -1,0 +1,61 @@
+namespace auth
+
+test "auth Bedrock profiles require an explicit match and never retain credential_process" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all("$home/.aws")?
+        let path = "$home/.aws/config"
+        std.sys.write_text(path, "[default]\nrole_arn=role\n[profile \"team name\"]\ncredential_process = private\n")?
+        let model = json.obj([("aws_region", json.s("us-east-1"))])
+        std.sys.Env.Test.set("AWS_PROFILE", "default")
+        assert (try auth_bedrock(home, model)).is_err()
+        for profile in ["default", "team name"] {
+            json.set(mut model, "aws_profile", json.s(profile))
+            assert auth_bedrock(home, model)?.is_none()
+        }
+        assert !auth_aws_section(path, "team name", true)?.encode().contains("private")
+        json.set(mut model, "aws_access_key", json.s("incomplete"))
+        assert (try auth_bedrock(home, model)).is_err()
+        json.remove(mut model, "aws_access_key")
+        json.set(mut model, "aws_profile", json.s("missing"))
+        assert (try auth_bedrock(home, model)).is_err()
+        std.sys.write_text("$home/.aws/credentials", "[missing]\ncredential_process = private\n")?
+        assert auth_bedrock(home, model)?.is_none()
+    }
+}
+
+test "auth Bedrock export validates process JSON and rejects expired warm snapshots" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let response = json.parse(r#"{"Version":1,"AccessKeyId":"id","SecretAccessKey":"secret","Extra":"ignore"}"#)
+        let credentials = auth_aws_credentials(response)?
+        assert !json.has(credentials, "Extra") && !json.has(credentials, "_aws_expires")
+        for bad in [("Version", json.u(2)), ("AccessKeyId", json.s("bad:key")), ("SecretAccessKey", json.s("")),
+                    ("SessionToken", json.s("invalid\nheader")), ("SessionToken", json.u(2)), ("Expiration", json.s("invalid"))] {
+            let value = response.clone()
+            json.set(mut value, bad.0, bad.1)
+            assert (try auth_aws_credentials(value)).is_err()
+        }
+        json.set(mut response, "Expiration", json.s("1970-01-01T01:00:10+01:00"))
+        let snapshot = auth_aws_credentials(response)?
+        json.set(mut snapshot, "aws_region", json.s("us-west-2"))
+        assert json.i64(auth_bedrock("/fixture", snapshot)? ?? .Null, "_aws_expires") == 10
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        assert (try auth_aws_credentials(response)).is_err()
+        assert (try auth_bedrock("/fixture", snapshot)).is_err()
+    }
+}
+
+test "auth Bedrock CLI timeout interrupts a silent child" {
+    provide { std.sys.Host } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.args = ["5"]
+        cmd.timeout_ns = 100_000_000
+        let start = std.sys.Clock.now()
+        let .Err(problem) = try auth_aws_export(cmd, stop) else { assert false; return }
+        assert problem.message == AWS_CLI_TIMEOUT
+        assert std.sys.Clock.now() - start < 2_000_000_000
+    }
+}

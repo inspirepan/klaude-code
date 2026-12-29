@@ -1,0 +1,72 @@
+namespace cfg
+
+/// Display fields for the provider and search priority editor.
+pub fn provider_rows(home: str, config: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let builtin = cfg_load_builtin()
+    let defaults = json.array(builtin, "provider_list")
+    let providers: Vec<std.json.Value> = []
+    for p in json.array(config, "provider_list") {
+        let name = json.str(p, "provider_name")
+        let known = !cfg_by_name(defaults, "provider_name", name).is_null()
+        if known && cfg_missing_credentials(p) { continue }
+        providers.push(json.obj([
+            ("name", json.s(name)), ("label", json.get(p, "provider_label")), ("disabled", json.b(json.bool(p, "disabled"))),
+            ("source", json.s(if known { "builtin" } else { "custom" })), ("model_count", json.u(json.get(p, "model_list").len()))
+        ]))
+    }
+    let search: Vec<std.json.Value> = []
+    let active = json.array(json.get(config, "web_search"), "providers")
+    let fallback = cfg_merge_search(json.get(builtin, "web_search"), .Null, cfg_read_store(home))
+    for row in active { search.push(cfg_search_row(row, true)) }
+    for row in json.array(fallback, "providers") {
+        if cfg_by_name(active, "provider", json.str(row, "provider")).is_null() { search.push(cfg_search_row(row, false)) }
+    }
+    json.obj([("providers", json.arr(providers)), ("search_providers", json.arr(search))])
+}
+
+priv fn cfg_search_row(row: std.json.Value, enabled: bool) -> std.json.Value {
+    let name = json.str(row, "provider")
+    json.obj([("name", json.s(name)), ("enabled", json.b(enabled)), ("has_api_key", json.b(json.str(row, "api_key") != "")),
+        ("model", if name == "openai" { json.get(row, "model") } else { .Null })])
+}
+
+/// Apply both sections as one patch. Never serialize resolved credentials from config.
+pub fn save_providers(home: str, changes: std.json.Value, order: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } {
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    let config = cfg_combined(files)
+    let patch = json.obj([])
+    if changes.len() > 0 {
+        let providers = json.array(files.user, "provider_list")
+        for name in json.keys(changes) {
+            let .Some(key) = cfg_unique_provider(config, name) else { return cfg_error("Unknown provider: $name") }
+            let .Some(disabled) = json.get(changes, name).as_bool() else { return cfg_error("Invalid provider state: $name") }
+            let found = false
+            for p in mut providers {
+                if json.str(p, "provider_name") == key {
+                    json.set(mut p, "disabled", json.b(disabled))
+                    found = true
+                }
+            }
+            if !found { providers.push(json.obj([("provider_name", json.s(key)), ("disabled", json.b(disabled))])) }
+        }
+        json.set(mut patch, "provider_list", json.arr(providers))
+    }
+    if !order.is_null() {
+        if !order.is_array() { return cfg_error("Invalid search provider list.") }
+        let defaults = json.array(json.get(files.builtin, "web_search"), "providers")
+        let old = json.array(json.get(files.user, "web_search"), "providers")
+        let search: Vec<std.json.Value> = []
+        for item in json.items(order) {
+            let name = item.as_str() ?? ""
+            if cfg_by_name(defaults, "provider", name).is_null() || !cfg_by_name(search, "provider", name).is_null() {
+                return cfg_error("Invalid search provider: $name")
+            }
+            let row = cfg_by_name(old, "provider", name)
+            search.push(if row.is_null() { json.obj([("provider", json.s(name))]) } else { row.clone() })
+        }
+        json.set(mut patch, "web_search", json.obj([("providers", json.arr(search))]))
+    }
+    if patch.len() == 0 { return config }
+    cfg_apply(files, patch)
+}

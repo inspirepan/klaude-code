@@ -1,0 +1,24 @@
+namespace flow
+
+/// Child sessions keep their source ID when updates move to the parent.
+pub enum TerminalEvent {
+    Text { session_id: str, text: str }
+    Thinking { session_id: str, text: str }
+    Notice { session_id: str, text: str }
+    Error { session_id: str, text: str }
+    LocalStart { command: str, raw_index: u64 }
+    LocalOutput(str)
+    LocalEnd(kc.BashRecord)
+    BackgroundShell(shell.Snapshot)
+    Tool { id: str, name: str, args: std.json.Value }
+    SlowTool { session_id: str, response_id: str, call_id: str, name: str, seconds: u64 }
+    ChildStart { session_id: str, name: str, description: str }
+    ChildEnd(str)
+    Finished(str)
+    Resolved(str)
+    Locate(str)
+    Suggestion(str)
+    Title(str)
+    // Persisted records and external replay retain their original schema.
+    Protocol(std.json.Value)
+}

@@ -1,0 +1,192 @@
+namespace files
+
+priv fn file_test_patch(body: str) -> std.json.Value {
+    json.s("*** Begin Patch\n$body\n*** End Patch")
+}
+
+test "file patch uses exact anchors, EOF search, and rejects ambiguous fuzzy context" {
+    let contents = "anchor one\n   a  \n   b\nanchor two\n   a  \n   b"
+    let body: Vec<str> = ["@@ anchor two", "-a", "+c", " b"]
+    assert file_patch_update(contents, body, 0)? == "anchor one\n   a  \n   b\nanchor two\nc\n   b"
+    assert file_patch_update("first\nx\nlast\nx", ["@@", "-x", "+y", "*** End of File"], 0)? == "first\nx\nlast\ny"
+    assert file_patch_update("1\n2\n3\n4\n5\n", ["-1", "+one", "@@", " 4", "-5", "+five"], 0)? == "one\n2\n3\n4\nfive\n"
+    assert file_patch_update("“Hello”\nA—B", [" \"Hello\"", "-A-B", "+A+B"], 0)? == "“Hello”\nA+B"
+    assert file_patch_update("a\nb", ["+start"], 0)? == "start\na\nb"
+    assert file_patch_update("a\nb", ["+end", "*** End of File"], 0)? == "a\nb\nend"
+    for text in ["a—b\na–b", "a-b  \na-b ", " a-b\n  a-b"] {
+        let failed = try file_patch_update(text, ["-a-b", "+new"], 0)
+        assert failed is .Err(_)
+        if failed is .Err(e) { assert e.message.contains("Ambiguous context (2 matches") }
+    }
+    assert file_patch_update("a-b\na-b", ["-a-b", "+new"], 0)? == "new\na-b"
+}
+
+test "file patch mixed changes preserve BOM and produce summaries and diff without deleted content" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-patch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let tracker = json.obj([])
+        let summary = empty_summary()
+        let source = "$root/orig.txt"
+        let dest = "$root/nested/target.txt"
+        let gone = "$root/gone"
+        file_save(source, "old\nkeep\n", FileFormat { bom: true, crlf: true, utf16: true })?
+        std.sys.Fs.write_atomic(gone, "removed\nsecret\n")?
+        json.set(mut tracker, source, json.obj([]))
+        json.set(mut tracker, gone, json.obj([]))
+        let body = "*** Add File: note.md\n+# Title\n+\n+Hello\n*** Update File: orig.txt\n*** Move to: nested/target.txt\n-old\n+new\n keep\n*** Delete File: gone"
+        let patch = "*** Begin Patch\n$body\n*** End Patch\n".replace("\n", "\r\n")
+        let result = call_session("apply_patch", json.obj([("patch", json.s(patch))]), root, "s", mut tracker, mut summary)
+        assert json.str(result, "output_text") == "Done!"
+        assert json.str(result, "status") == "success"
+        assert !file_exists(source) && !file_exists(gone)
+        assert !json.has(tracker, source) && !json.has(tracker, gone)
+        assert json.str(json.get(tracker, dest), "content_sha256") == file_sha("${FILE_BOM}new\nkeep\n")
+        let stored = file_load(dest, true)?
+        assert stored.content == "new\nkeep\n"
+        assert stored.format.utf16 && stored.format.crlf
+        assert std.sys.Fs.read_text("$root/note.md")? == "# Title\n\nHello"
+        let ui = json.get(result, "ui_extra")
+        assert json.str(ui, "type") == "diff"
+        let files = json.array(ui, "files")
+        assert files.len() == 3
+        assert json.str(files[0], "change_type") == "add" && json.u64(files[0], "stats_add") == 3
+        assert json.str(files[1], "move_path") == "nested/target.txt"
+        assert json.str(files[2], "change_type") == "delete"
+        assert json.array(files[2], "lines").is_empty()
+        assert !json.str(ui, "raw_unified_diff").contains("secret")
+        assert json.str(ui, "raw_unified_diff").contains("--- /dev/null\n+++ note.md")
+        assert json.u64(summary, "diff_lines_added") == 4 && json.u64(summary, "diff_lines_removed") == 3
+        assert json.array(summary, "edited_files").contains(json.s(dest))
+        assert json.array(summary, "deleted_files").contains(json.s(gone))
+    }
+}
+
+test "file patch rejects a whole failed path and applies the other paths once, with net edits" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-partial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let tracker = json.obj([])
+        let summary = json.obj([])
+        std.sys.Fs.write_atomic("$root/ok", "a\nb\n")?
+        std.sys.Fs.write_atomic("$root/no", "a\nb\n")?
+        let patch = file_test_patch("*** Update File: no\n-a\n+x\n*** Update File: ok\n-a\n+A\n*** Update File: no\n-missing\n+bad\n*** Update File: ok\n-A\n+OMEGA\n*** Update File: missing\n-X\n+Y")
+        let result = call_session("apply_patch", patch, root, "s", mut tracker, mut summary)
+        assert json.str(result, "status") == "success"
+        assert json.str(result, "output_text") == "Applied changes:\n- ok\nFailed changes:\n- no: Invalid Context 0:\nmissing\n- missing: Missing File: missing"
+        assert std.sys.Fs.read_text("$root/ok")? == "OMEGA\nb\n"
+        assert std.sys.Fs.read_text("$root/no")? == "a\nb\n"
+        assert !json.has(tracker, "$root/no")
+        let files = json.array(json.get(result, "ui_extra"), "files")
+        assert files.len() == 1 && json.str(files[0], "file_path") == "ok"
+        assert json.u64(summary, "diff_lines_added") == 1 && json.u64(summary, "diff_lines_removed") == 1
+    }
+}
+
+test "file patch stops on a disk failure and accounts for exactly the persisted paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-patch-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/blocked")?
+        let tracker = json.obj([])
+        let summary = json.obj([])
+        let patch = file_test_patch("*** Add File: first\n+saved\n*** Add File: blocked\n+fail\n*** Add File: skipped\n+skip")
+        let result = call_session("apply_patch", patch, root, "s", mut tracker, mut summary)
+        assert json.str(result, "status") == "error"
+        assert json.str(result, "output_text") == "Applied changes:\n- first\nFailed changes:\n- blocked: Cannot overwrite directory: blocked"
+        assert std.sys.Fs.read_text("$root/first")? == "saved"
+        assert file_is_dir("$root/blocked") && !file_exists("$root/skipped")
+        assert json.array(json.get(result, "ui_extra"), "files").len() == 1
+        assert json.array(summary, "created_files").len() == 1 && json.u64(summary, "diff_lines_added") == 1
+        assert json.keys(tracker).len() == 1
+    }
+}
+
+test "file patch rejects duplicate actions, invalid syntax, path escape and undecodable content" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-patch-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let root = "$base/work"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.symlink("..", "$root/escape")?
+        std.sys.Fs.write("$root/bad", [255u8, 65u8, 111u8])?
+        let tracker = json.obj([])
+        for input in [json.s("unknown"), json.s("*** Begin Patch\n*** Add File: one\n+oops"),
+                      file_test_patch("*** Add File: one\n+x\n*** Add File: one\n+y"),
+                      file_test_patch("*** Add File: one\n+x\n*** Strange Header: who"),
+                      file_test_patch("*** Add File: one\nmissing plus"),
+                      file_test_patch("*** Update File: bad\n+x"),
+                      file_test_patch("*** Add File: ../one\n+no"),
+                      file_test_patch("*** Add File: escape/one\n+no")] {
+            let result = file_call("apply_patch", input, root, mut tracker)
+            assert json.str(result, "status") == "error"
+            assert json.get(result, "ui_extra").is_null()
+            assert !file_exists("$root/one") && !file_exists("$base/one")
+            assert json.keys(tracker).is_empty()
+        }
+        assert std.sys.Fs.read("$root/bad")?.len() == 3
+    }
+}
+
+test "file patch never unlinks a move destination resolving to the source" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-move-alias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let path = "$root/f"
+        let tracker = json.obj([])
+        std.sys.Fs.symlink("f", "$root/alias")?
+        for target in ["f", "./f", "alias"] {
+            std.sys.Fs.write_atomic(path, "source\n")?
+            let body = "*** Update File: f\n*** Move to: $target\n-source\n+updated"
+            let result = file_call("apply_patch", file_test_patch(body), root, mut tracker)
+            assert json.str(result, "status") == "success"
+            assert std.sys.Fs.read_text(path)? == "updated\n"
+            assert std.sys.Fs.read_text("$root/alias")? == "updated\n"
+            assert json.str(json.get(tracker, path), "content_sha256") == file_sha("updated\n")
+        }
+        let chain = "*** Update File: f\n*** Move to: f\n-updated\n+next\n*** Update File: f\n-next\n+final"
+        let result = file_call("apply_patch", file_test_patch(chain), root, mut tracker)
+        assert json.str(result, "status") == "success"
+        assert std.sys.Fs.read_text(path)? == "final\n"
+        let alias = file_exists("$root/F")
+        let rename = "*** Update File: f\n*** Move to: F\n-final\n+kept"
+        let renamed = file_call("apply_patch", file_test_patch(rename), root, mut tracker)
+        assert json.str(renamed, "status") == "success"
+        assert std.sys.Fs.read_text("$root/F")? == "kept\n"
+        assert file_exists(path) == alias
+        assert json.str(json.get(tracker, "$root/F"), "content_sha256") == file_sha("kept\n")
+        assert !json.has(tracker, path)
+    }
+}
+
+test "file patch failed decoding gives exact byte locations and preserves the original file" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-encoding")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let tracker = json.obj([])
+        let patch = file_test_patch("*** Update File: bad\n+x")
+        let samples: Vec<(Vec<u8>, str)> = [
+            ([65, 255], "'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"),
+            ([226, 128, 3], "'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte"),
+            ([65, 194], "'utf-8' codec can't decode byte 0xc2 in position 1: unexpected end of data"),
+            ([255, 254, 0], "'utf-16-le' codec can't decode byte 0x00 in position 0: truncated data"),
+            ([255, 254, 0, 216, 0, 0], "'utf-16-le' codec can't decode bytes in position 0-1: illegal UTF-16 surrogate"),
+            ([255, 254, 0, 216, 1], "'utf-16-le' codec can't decode bytes in position 0-2: unexpected end of data"),
+            ([255, 254, 0, 220], "'utf-16-le' codec can't decode bytes in position 0-1: illegal encoding"),
+        ]
+        for sample in samples {
+            std.sys.Fs.write_atomic("$root/bad", sample.0.view_of())?
+            let result = file_call("apply_patch", patch, root, mut tracker)
+            assert json.str(result, "status") == "error"
+            assert json.str(result, "output_text") == "Failed changes:\n- bad: Failed to read bad: ${sample.1}"
+            assert std.sys.Fs.read("$root/bad")? == sample.0
+            assert json.keys(tracker).is_empty()
+        }
+    }
+}

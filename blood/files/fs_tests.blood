@@ -1,0 +1,66 @@
+namespace files
+
+test "file paths follow workspace links, including in new paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let root = "$base/work"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.symlink("..", "$root/linked")?
+        assert file_resolve("linked/x", root, false)? == "$base/x"
+        assert file_resolve("dir/new.txt", root, true)? == "$root/dir/new.txt"
+        assert file_resolve("$base/y", root, true)? == "$base/y"
+        assert try { let _ = file_resolve("linked/x", root, true)?; false } catch { FileError { .. } => true, _ => ? }
+        assert try { let _ = file_resolve("../work2/x", root, true)?; false } catch { FileError { .. } => true, _ => ? }
+        assert file_is_image("flower.JPG")
+        assert !file_is_image("flower.pdf")
+    }
+}
+
+test "file text format, hash, atomic snapshot and strict decoding" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-format")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("new/script")?
+        let content = "one\n🦋中文\nthree"
+        for format in [FileFormat {}, FileFormat { bom: true, crlf: true }, FileFormat { bom: true, utf16: true, crlf: true }] {
+            file_save(path, content, format)?
+            let back = file_load(path, true)?
+            assert back.content == content
+            assert back.format.bom == format.bom
+            assert back.format.utf16 == format.utf16
+            assert back.format.crlf == format.crlf
+            let expected = if format.bom { file_sha("$FILE_BOM$content") } else { file_sha(content) }
+            assert file_text_sha(back.content, back.format) == expected
+        }
+        std.sys.Fs.write(path, [255u8, 254u8, 0u8])?
+        assert try { let _ = file_load(path, true)?; false } catch { FileError { .. } => true, _ => ? }
+        assert file_load(path, false)?.content == "�"
+        write_snapshot(tmp.path(), "state", "one")?
+        write_snapshot(tmp.path(), "state", "two")?
+        assert std.sys.Fs.read_text(tmp.join("state.json")?)? == "two"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "file atomic replacement retains executable and group-write bits" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("tool")?
+        file_save(path, "initial", FileFormat {})?
+        let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+        std.sys.set_file_mode(fd, 0o775u32) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            },
+        }
+        std.sys.Fs.close(move fd)?
+        file_save(path, "updated", FileFormat {})?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777u16) == 0o775u16
+        assert std.sys.Fs.read_text(path)? == "updated"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}

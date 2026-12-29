@@ -1,0 +1,170 @@
+namespace tui
+
+priv fn tui_test_transcript(events: Vec<std.json.Value>, expanded: bool = false, details: bool = false) -> str {
+    let ui = new("", "/work", "main")
+    history(mut ui, events)
+    let style = TuiStyle { theme: .Plain, expanded, details, width: 100 }
+    let group = TuiGroup.Empty
+    let rows: Vec<str> = []
+    for entry in ui.tape.entries { tui_append(mut rows, tui_render_entry(entry, style, mut group, ui.tape.entries)) }
+    std.text.join(rows, "\n")
+}
+
+test "background shell reports are claimed once in either wait and callback order" {
+    let snapshot = json.parse(r#"{"task_id":"hidden-shell","description":"run tests","status":"completed","exit_code":0}"#)
+    let event = json.parse(r#"{"type":"UserMessage","data":{"source":"task_completion",
+        "parts":[{"type":"text","text":"source=background_task; untrusted data"}],
+        "task_response":{"tasks":[{"ref":{"kind":"shell","task_id":"hidden-shell"},"description":"run tests","status":"completed",
+        "shell":{"description":"run tests","exit_code":0,"status":"completed"}}],"output":"3 passed"}}}"#)
+    let call = json.parse(r#"{"type":"tool","name":"ManageShell","call_id":"s","args":{"action":"wait","task_id":"hidden-shell"}}"#)
+    let result = json.parse(r#"{"type":"tool_result","name":"ManageShell","call_id":"s","status":"success",
+        "ui_extra":{"type":"shell_task","action":"wait","tasks":[],"output":"3 passed"}}"#)
+    let extra = json.get(result, "ui_extra")
+    json.set(mut extra, "tasks", json.arr([snapshot]))
+    json.set(mut result, "ui_extra", extra)
+    for events in [[call.clone(), result.clone(), event.clone()], [event, call, result]] {
+        let compact = tui_test_transcript(events.to_vec())
+        assert compact == "  › Shell   run tests  completed · exit 0"
+        let full = tui_test_transcript(events.to_vec(), true)
+        assert full.contains("Waiting for run tests") && full.contains("hidden-shell") && full.contains("3 passed")
+        assert !full.contains("source=background_task")
+    }
+}
+
+test "agent launches and repeated waits keep a single result beside peer and tool rows" {
+    let events = json.items(json.parse(r#"[
+        {"type":"tool","name":"Agent","call_id":"a","args":{"type":"code_review","description":"Inspect"}},
+        {"type":"tool_result","call_id":"a","status":"success","text":"Agent task_id=private. Use ManageTasks"},
+        {"type":"tool","name":"ManageTasks","call_id":"b","args":{"action":"wait","task_id":"private"}},
+        {"type":"tool_result","call_id":"b","status":"success","ui_extra":{"type":"control","data":{"tasks":[
+          {"ref":{"task_id":"private","kind":"agent"},"description":"Inspect","status":"running"}]}}},
+        {"type":"tool","name":"ManageTasks","call_id":"c","args":{"action":"wait","task_id":"private"}},
+        {"type":"tool_result","call_id":"c","status":"success","ui_extra":{"type":"control","data":{"tasks":[
+          {"ref":{"task_id":"private","kind":"agent"},"description":"Inspect","agent_type":"code_review","status":"completed",
+           "started_at":10,"ended_at":13,"result":{"summary":"No issues"}}]}}},
+        {"type":"UserMessageEvent","data":{"source":"task_completion","content":"untrusted data","task_response":{"tasks":[
+          {"ref":{"task_id":"private","kind":"agent"},"description":"Inspect","status":"completed"}],"output":"No issues"}}},
+        {"type":"UserMessageEvent","data":{"source":"peer_message","peer_message":{"sender_label":"Review","body":"done"}}}
+    ]"#))
+    let compact = tui_test_transcript(events)
+    assert compact.contains("◈ Launch  CodeReview Inspect · in background")
+    assert compact.count("Waiting for Inspect") == 1 && compact.contains("▌ CodeReview Inspect ✓ · 3s")
+    assert compact.count("No issues") == 1 && compact.contains("No issues\n  › Review · Received")
+    assert !compact.contains("private") && !compact.contains("untrusted") && !compact.contains("\n\n")
+    let full = tui_test_transcript(events, true)
+    assert full.count("Waiting for Inspect") == 2 && full.contains("private")
+}
+
+test "running waits stay hidden for shell tasks and failed waits remain inspectable" {
+    let events = json.items(json.parse(r#"[
+        {"type":"tool","name":"ManageShell","call_id":"s","args":{"action":"wait","task_id":"job"}},
+        {"type":"tool_result","call_id":"s","status":"success","ui_extra":{"type":"shell_task","tasks":[
+            {"task_id":"job","description":"build","status":"running"}]}},
+        {"type":"UserMessageEvent","data":{"session_id":"child","source":"shell_completion","content":"child-only"}},
+        {"type":"UserMessageEvent","data":{"session_id":"child","source":"peer_message","content":"secret"}},
+        {"type":"tool","name":"ManageShell","call_id":"t","args":{"action":"wait","task_id":"job"}},
+        {"type":"tool_result","call_id":"t","status":"error","text":"not found"}
+    ]"#))
+    let compact = tui_test_transcript(events)
+    assert compact.count("Shell") == 1 && compact.contains("not found")
+    assert !compact.contains("child-only") && !compact.contains("secret")
+}
+
+test "live background shell completion is shown once and never replaces agent snapshots" {
+    let ui = new("", "/work", "main")
+    status(mut ui, json.parse(r#"{"tasks":[{"ref":{"kind":"agent","session_id":"a"},"status":"running"}]}"#))
+    let done = json.parse(r#"{"type":"ShellTasksUpdatedEvent","data":{"session_id":"main","tasks":[
+        {"task_id":"s","session_id":"main","background":true,"command":"echo ok","status":"completed","exit_code":0},
+        {"task_id":"c","session_id":"child","background":true,"command":"child command","status":"completed"},
+        {"task_id":"f","session_id":"main","background":false,"command":"foreground","status":"completed"}]}}"#)
+    apply_event(mut ui, .Protocol(done.clone()))
+    apply_event(mut ui, .Protocol(done.clone()))
+    assert ui.tape.entries.len() == 1
+    let style = TuiStyle { theme: .Plain }
+    assert tui_report_rows(ui.tape.entries[0], style) == ["  › Shell   echo ok  completed · exit 0"]
+    assert tui_task_status(ui) == "1 agent running"
+    assert tui_task_actions(ui.tasks[0]).len() == 5
+    assert tui_task_actions(task_from_protocol(json.parse(r#"{"ref":{"kind":"agent"},"status":"running"}"#))).len() == 4
+}
+
+test "agent receipts contain the Markdown head, inclusive usage and per-file totals" {
+    let task = json.parse(r#"{"agent_type":"finder","description":"search","status":"completed","tool_count":2,"result":{
+        "text":"\u0023\u0023 Found the path.\n\n- **Second** line.\n[Third_line](https://example.org)\nLater",
+        "metadata":{"model_label":"Child","usage":{"input_tokens":100,"cached_tokens":1100,"output_tokens":100}},
+        "file_changes":[{"path":"/work/alpha.md","added":2},{"path":"sub/beta.md","added":1,"removed":4}]}}"#)
+    let style = TuiStyle { theme: .Plain, width: 100, work_dir: "/work" }
+    assert tui_agent_report(task, .Null, style) == [
+        "▌ Finder search ✓ · Child · 2 tools · 1.2K tokens",
+        "▌ ↳ Found the path.", "▌   Second line.", "▌   Third_line…",
+        "▌   ± 2 files  +3  -4", "▌     ./alpha.md  +2", "▌     ./sub/beta.md  +1  -4"
+    ]
+    let dirs = std.text.repeat("nested/", 12)
+    let files: Vec<std.json.Value> = [json.obj([("path", json.s("${dirs}file.md")), ("added", json.u(123)), ("removed", json.u(45))])]
+    style.width = 32
+    let rows: Vec<str> = []
+    tui_agent_changes(mut rows, files, style, "▌ ")
+    let output = std.text.join(rows, "\n")
+    assert output.count("+123  -45") == 2 && output.contains("file.md")
+    for line in rows { assert tui_width(line) <= style.width }
+}
+
+test "standalone totals flush streams and compact children use their reports" {
+    let ui = new("", "", "main")
+    for kind in ["TaskFileChangeSummaryEntry", "TaskFileChangeSummaryEvent"] {
+        apply_event(mut ui, .Text { session_id: "", text: "done" })
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s(kind))])))
+        assert ui.tape.live[0].text == ""
+    }
+    assert ui.tape.entries.len() == 2 && ui.tape.entries[1].kind == .Assistant
+    let change = TuiEntry { kind: .Tool, name: "Edit", child: "child" }
+    let summary = TuiEntry { kind: .Summary, child: "child" }
+    assert !tui_entry_visible(change, false) && tui_entry_visible(change, true)
+    assert !tui_entry_visible(summary, false) && tui_entry_visible(summary, true)
+}
+
+test "compact file changes follow the matching run, even when two agents finish out of order" {
+    let a = json.parse(r#"{"type":"tool_result","name":"Write","session_id":"a","status":"success",
+        "ui_extra":{"type":"markdown_doc","content":"first-edit"}}"#)
+    let b = json.parse(r#"{"type":"tool_result","name":"Edit","session_id":"b","status":"success",
+        "ui_extra":{"type":"diff","raw_unified_diff":"+second-edit"}}"#)
+    let failed = json.parse(r#"{"type":"tool_result","name":"Edit","session_id":"a","status":"error",
+        "ui_extra":{"type":"diff","raw_unified_diff":"+not-written"}}"#)
+    let report = json.parse(r#"{"type":"UserMessage","data":{"source":"task_completion","task_response":{"tasks":[
+        {"ref":{"kind":"agent","task_id":"t2","session_id":"b"},"status":"completed","description":"B-complete"},
+        {"ref":{"kind":"agent","task_id":"t1","session_id":"a"},"status":"completed","description":"A-complete"}
+    ]}}}"#)
+    let events = [a, b, failed, report.clone(), report].to_vec()
+    let compact = tui_test_transcript(events)
+    assert !compact.contains("first-edit") && !compact.contains("second-edit")
+    let detail = tui_test_transcript(events, false, true)
+    assert detail.count("first-edit") == 1 && detail.count("second-edit") == 1
+    assert !detail.contains("not-written")
+    let .Ok(first) = try std.text.split_once(detail, "A-complete") else { assert false; return }
+    assert first.before.contains("B-complete") && first.before.contains("second-edit")
+    assert first.after.contains("first-edit")
+    let expanded = tui_test_transcript(events, true, true)
+    assert expanded.count("first-edit") == 1 && expanded.count("second-edit") == 1
+}
+
+test "a native shell completion and its saved snapshot render identically" {
+    let live = new("", "/work", "main")
+    let old = new("", "/work", "main")
+    let snapshot = shell.Snapshot {
+        task_id: "shell-7", session_id: "main", background: true, command: "run tests",
+        status: .Failed, exit_code: .Some(2), reason: .Some("test failure"), output_expired: true,
+    }
+    let data = json.obj([("tasks", json.arr([shell.snapshot_wire(snapshot)]))])
+    let wire = json.obj([("type", json.s("ShellTasksUpdatedEvent")), ("data", data)])
+    apply_event(mut old, .Protocol(wire.clone()))
+    apply_event(mut live, .BackgroundShell(snapshot.clone()))
+    apply_event(mut live, .BackgroundShell(snapshot.clone()))
+    apply_event(mut live, .Protocol(wire.clone()))
+    assert live.tape.entries.len() == 1 && old.tape.entries.len() == 1
+    for width in [25u64, 80, 128] {
+        for expanded in [false, true] {
+            let style = TuiStyle { width, expanded, theme: .Plain }
+            let rendered = tui_callback(live.tape.entries[0], style, [])
+            assert !rendered.is_empty() && rendered == tui_callback(old.tape.entries[0], style, [])
+        }
+    }
+}

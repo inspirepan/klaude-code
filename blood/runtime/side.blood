@@ -1,0 +1,97 @@
+namespace runtime
+
+pub struct SideQuestion {
+    client: AuxClient = AuxClient {}
+    question: str
+    request: AuxRecord
+}
+
+pub struct Recap {
+    pub client: AuxClient = AuxClient {}
+    pub after: u64 = 0
+    manual: bool = false
+    lines: u64 = 0
+}
+
+/// Reuse the main prefix but never dispatch tools from a side question.
+pub fn Chat.ask_side(mut c: Chat, config: std.json.Value, input: str) needs { Engine } {
+    let text = input.trim()
+    if text == "" { c.notify("/btw needs a question, e.g. `/btw why is this cached?`", true); return }
+    let model = c.prepared(config) catch { err => { c.notify(err.message, true); return } }
+    let messages = ctx.project(c.session.history, -1)
+    messages.push(sessions.text_message("user", prompts.side_question(text)))
+    let plan = flow.ModelInput {
+        messages, prompt: c.run.prompt.clone(),
+        session_id: .Some(c.session.id.clone()), cache_key: json.get(model, "prompt_cache_key").as_str()
+    }
+    let request = aux_record(model, "side_question", "fork", std.sys.Clock.wall())
+    let work = SideQuestion { question: text, request }
+    work.client.start(c.session.home, model, plan)
+    c.aux.questions.push(move work)
+    if c.surface != .Terminal { c.notify("Answering side question…") }
+}
+
+priv fn Chat.finish_question(mut c: Chat, q: SideQuestion, reply: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let answer = aux_text(reply).trim()
+    let problem = if answer == "" && !json.has(reply, "error") { "The model returned no answer text." } else { json.str(reply, "error") }
+    let now = kc.iso()
+    let usage = json.get(reply, "usage")
+    c.session.remember(q.request.entry(reply, if problem == "" { "completed" } else { "error" }, problem))
+    if problem != "" { c.notify("/btw: $problem", true); return }
+    let result = json.obj([("question", json.s(q.question)), ("answer", json.s(answer)), ("created_at", json.s(now)),
+        ("request_id", json.s(q.request.id))])
+    if usage.is_object() {
+        let total = json.u64(ctx.display_usage(usage), "normalized_input_tokens")
+        let rate = if total == 0 { 0.0 } else { json.u64(usage, "cached_tokens").to_f64() / total.to_f64() }
+        json.set(mut result, "cache_hit_rate", json.f(rate))
+    }
+    c.record("SideQuestionEntry", result)
+}
+
+pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs { Engine } {
+    c.aux.recap.after = 0
+    if c.busy() || c.work().agents > 0 {
+        if manual { c.notify("Wait until the current task finishes.", true) }
+        return
+    }
+    let .Some(plan) = ctx.recap_request(c.session.history) else {
+        if manual { c.notify("Nothing new to recap.") }
+        return
+    }
+    let models = hint_fast_models(config)
+    let model = models.get(0) ?? c.model.current.clone()
+    if model.is_null() {
+        if manual { c.notify("No model is available for a recap.", true) }
+        return
+    }
+    c.aux.recap.manual = manual
+    c.aux.recap.lines = c.session.history.len()
+    c.aux.recap.client.start(c.session.home, model, plan)
+}
+
+pub fn Chat.recap_activity(mut c: Chat) needs { net.KcIO, std.sys.Clock } {
+    if c.aux.recap.after != 0 { c.aux.recap.after = std.sys.Clock.now().saturating_add(120_000_000_000) }
+    if c.aux.recap.client.active() && !c.aux.recap.manual { c.aux.recap.client.close() }
+}
+
+pub fn Chat.poll_side(mut c: Chat, config: std.json.Value) needs { Engine } {
+    let i = c.aux.questions.len()
+    while i > 0 {
+        i -= 1
+        let .Some(reply) = c.aux.questions[i].client.poll() else { continue }
+        let q = c.aux.questions.remove(i) ?? continue
+        c.finish_question(q, reply)
+    }
+    if c.busy() {
+        c.aux.recap.after = 0
+        if c.aux.recap.client.active() { c.aux.recap.client.close() }
+        return
+    }
+    if c.aux.recap.after != 0 && std.sys.Clock.now() >= c.aux.recap.after { c.recap_start(config, false) }
+    if !c.aux.recap.client.active() { return }
+    let .Some(reply) = c.aux.recap.client.poll() else { return }
+    if c.aux.recap.lines != c.session.history.len() { return }
+    let entry = ctx.recap_entry(reply, c.aux.recap.manual)
+    if !entry.is_null() { c.record("AwaySummaryEntry", json.get(entry, "data")) }
+    else if c.aux.recap.manual { c.notify("Could not generate a recap.", true) }
+}

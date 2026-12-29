@@ -1,0 +1,36 @@
+namespace flow
+
+pub enum Source {
+    Local
+    User
+    Peer { message: std.json.Value, agent: bool }
+    Other
+}
+
+@derive(Copy)
+pub struct Submission {
+    pub follow_up: bool
+    pub queued_edit: bool
+    pub continuation: bool
+}
+
+pub struct Input {
+    pub text: str
+    pub source: Source = .Local
+    pub images: Vec<std.json.Value> = []
+    pub parts: Vec<std.json.Value> = []
+    pub submission: Option<Submission> = .None
+    pub acp_key: str = ""
+    pub acp_blocks: std.json.Value = .Null
+}
+
+pub fn Input.from_user(input: Input) -> bool { input.source is .Local | .User }
+
+/// Preserve fields written by older clients when resaving an unconsumed receipt.
+pub enum Receipt { Issued(f64), Restored(std.json.Value) }
+
+pub struct QueuedInput {
+    pub id: str
+    pub input: Input
+    pub receipt: Receipt
+}

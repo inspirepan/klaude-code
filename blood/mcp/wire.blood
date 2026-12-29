@@ -1,0 +1,137 @@
+namespace mcp
+
+priv fn mcp_queue(mut s: McpServer, frame: std.json.Value) needs { KcMcp } {
+    if s.phase is .Failed { return }
+    let line = frame.encode()
+    if s.output.len() + line.len + 1 > MCP_FRAME_BYTES {
+        return mcp_fail(mut s, "MCP output buffer limit exceeded")
+    }
+    s.output.push_str(line)
+    s.output.push('\n')
+}
+
+priv fn mcp_request(mut s: McpServer, method: str, params: std.json.Value) needs { KcMcp } {
+    s.id += 1
+    mcp_queue(mut s, rpc.call(method, params, json.u(s.id)))
+    if s.phase is .Calling { s.call_end = s.output.len() }
+}
+
+priv fn mcp_flush(mut s: McpServer) needs { KcMcp } {
+    if s.output.is_empty() { return }
+    let n = KcMcp.write(s.writer, s.output[s.sent..])
+    if n < 0 { return mcp_fail(mut s, "MCP stdin closed") }
+    s.sent += n.to_u64()
+    if s.sent >= s.call_end { s.call_end = 0 }
+    if s.sent == s.output.len() {
+        s.output = []
+        s.sent = 0
+    }
+}
+
+priv fn mcp_cancel_request(mut s: McpServer) needs { KcMcp } {
+    if s.call_end > 0 {
+        // Sending the tail after cancellation would start a call that has not run yet.
+        return mcp_fail(mut s, "Cancelled before the request was fully written")
+    }
+    let params = json.obj([("requestId", json.u(s.id))])
+    s.phase = .Ready
+    mcp_queue(mut s, rpc.call("notifications/cancelled", params))
+    mcp_flush(mut s)
+}
+
+priv fn mcp_initialized(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
+    match json.str(result, "protocolVersion") {
+        "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => (),
+        _ => return mcp_fail(mut s, "Unsupported MCP protocol version"),
+    }
+    if !json.get(json.get(result, "capabilities"), "tools").is_object() {
+        return mcp_fail(mut s, "Server did not advertise tools")
+    }
+    s.phase = .Listing
+    mcp_queue(mut s, rpc.call("notifications/initialized"))
+    mcp_request(mut s, "tools/list", json.obj([]))
+}
+
+priv fn mcp_page(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
+    if !mcp_add_tools(mut s, result) { return mcp_fail(mut s, "Invalid or duplicate MCP tool definition") }
+    let cursor = json.get(result, "nextCursor")
+    if cursor.is_null() {
+        s.phase = .Ready
+        s.names.clear()
+        s.cursors.clear()
+        return
+    }
+    let .Some(token) = cursor.as_str_view() else { return mcp_fail(mut s, "Invalid pagination cursor") }
+    if !s.cursors.insert_str_view(token) { return mcp_fail(mut s, "Repeated pagination cursor") }
+    mcp_request(mut s, "tools/list", json.obj([("cursor", move cursor)]))
+}
+
+priv fn mcp_receive(mut s: McpServer, frame: jsonrpc.Message) needs { KcMcp } {
+    if frame is .Request { request } {
+        let id = match request.id {
+            .Int { value } => json.i(value)
+            .Str { value } => json.s(value)
+            .Null => return
+        }
+        if request.method == "ping" { return mcp_queue(mut s, rpc.ok(id, json.obj([]))) }
+        return mcp_queue(mut s, rpc.fail_response(id, -32601, "Method not found"))
+    }
+    let .Response { response } = frame else { return }
+    // Late replies and string IDs must not complete the current numeric request.
+    if s.phase is .Ready || response.id != jsonrpc.Id.int(s.id.to_i64()) { return }
+    if response.outcome is .Error { error } {
+        let message = "MCP JSON-RPC error (${error.code})"
+        if !(s.phase is .Calling) { return mcp_fail(mut s, message) }
+        s.reply = .Some(mcp_error(s.call_name, message))
+        s.phase = .Ready
+        return
+    }
+    let result = response.decode_result<std.json.Value>() ?? return mcp_fail(mut s, "Invalid JSON-RPC result")
+    if !result.is_object() { return mcp_fail(mut s, "Invalid JSON-RPC result") }
+    match s.phase {
+        .Initializing => mcp_initialized(mut s, result),
+        .Listing => mcp_page(mut s, result),
+        .Calling => {
+            s.reply = .Some(mcp_result(s.call_name, result))
+            s.phase = .Ready
+        },
+        _ => (),
+    }
+}
+
+priv fn mcp_read_chunk(mut s: McpServer, chunk: [u8]) needs { KcMcp } {
+    let start = 0u64
+    while start < chunk.len() {
+        let end = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
+        if s.input.len() + end - start > MCP_FRAME_BYTES { return mcp_fail(mut s, "MCP frame too large") }
+        s.input.push_bytes(chunk[start..end])
+        if end == chunk.len() { return }
+        let options = jsonrpc.Options { max_payload_bytes: MCP_FRAME_BYTES }
+        let frame = jsonrpc.parse_message_bytes_with(s.input, options) catch {
+            jsonrpc.Error { kind: .ParseError, .. } => return mcp_fail(mut s, "Invalid MCP JSON")
+            jsonrpc.Error { .. } => return mcp_fail(mut s, "Invalid JSON-RPC message")
+        }
+        if s.input.len() > 65536 { s.input = [] } else { s.input.clear() }
+        mcp_receive(mut s, frame)
+        if s.phase is .Failed { return }
+        start = end + 1
+    }
+}
+
+// Bound work per server, even when a noisy server always has data available.
+priv fn mcp_step(mut s: McpServer, mut buf: Vec<u8>, now: u64) needs { KcMcp } {
+    if !(s.phase is .Ready) && now >= s.deadline {
+        if !(s.phase is .Calling) { return mcp_fail(mut s, "MCP discovery timed out") }
+        mcp_cancel_request(mut s)
+        s.reply = .Some(mcp_error(s.call_name, "MCP tool call timed out."))
+        return
+    }
+    mcp_flush(mut s)
+    if s.phase is .Failed { return }
+    let n = KcMcp.read(s.reader, mut buf.view_of_mut())
+    if n < 0 { return mcp_fail(mut s, "MCP stdout closed") }
+    if n > 0 {
+        mcp_read_chunk(mut s, buf[0..n.to_u64()])
+        mcp_flush(mut s)
+    }
+}

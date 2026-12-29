@@ -1,0 +1,93 @@
+namespace llm
+
+test "LLM transport follows the effective model endpoint and explicit overrides" {
+    let model = llm_test_model("responses", "gpt-5")
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let official = request(model, "", [], [])
+        assert json.bool(official, "ws") && json.bool(official, "zstd")
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "https://api.openai.com.fake.test/v1/")
+        let proxy = request(model, "", [], [])
+        assert !json.bool(proxy, "ws") && !json.bool(proxy, "zstd")
+        assert json.str(proxy, "url") == "https://api.openai.com.fake.test/v1/responses"
+        std.sys.Env.Test.set("KLAUDE_OPENAI_WEBSOCKET", "true")
+        assert json.bool(request(model, "", [], []), "ws")
+        json.set(mut model, "base_url", json.s("https://proxy.test/v1/responses/?api-version=1"))
+        assert json.str(request(model, "", [], []), "url") == "https://proxy.test/v1/responses?api-version=1"
+        json.set(mut model, "base_url", json.s("https://ark.cn-beijing.volces.com/api/v3"))
+        assert !json.bool(request(model, "", [], []), "ws")
+        json.set(mut model, "base_url", json.s("https://api.openai.com/v1/"))
+        std.sys.Env.Test.set("KLAUDE_OPENAI_ZSTD", "0")
+        for state in ["0", " false ", "OFF", "no"] {
+            std.sys.Env.Test.set("KLAUDE_OPENAI_WEBSOCKET", state)
+            let disabled = request(model, "", [], [])
+            assert !json.bool(disabled, "ws") && !json.bool(disabled, "zstd")
+        }
+    }
+}
+
+test "LLM optional zstd only transforms eligible requests and keeps raw JSON intact" {
+    let model = llm_test_model("responses", "gpt-5")
+    let req = llm_test_request(model, std.text.repeat("你好 world", 400), [], [])
+    let raw = json.get(req, "body").encode()
+    let wire = http_body(req)
+    assert wire.zstd && wire.data.len() < raw.len
+    let decoded = std.compress.zstd.decompress(wire.data.view_of(), raw.len)?
+    assert std.bytes.to_str(decoded)? == raw && json.get(req, "body").encode() == raw
+    json.set(mut req, "headers", json.obj([("cOnTeNt-EnCoDiNg", json.s("gzip"))]))
+    assert !http_body(req).zstd
+    json.set(mut req, "headers", json.obj([]))
+    json.set(mut req, "url", json.s("https://proxy.test/v1/responses"))
+    assert !http_body(req).zstd
+    let tiny = llm_test_request(model, "small", [], [])
+    assert !http_body(tiny).zstd
+    let form = http_body(json.obj([("body", json.s("tag=%2F"))]))
+    assert !form.zstd && std.bytes.to_str(form.data)? == "tag=%2F"
+}
+
+test "LLM WebSocket baseline ignores server-only details but requires a strict matching prefix" {
+    let request = json.parse(r#"{"model":"gpt-5","store":false,"input":[{"type":"message","role":"user","content":"a"}],"stream":true}"#)
+    let turn = LlmWsTurn { history: llm_ws_history(request) }
+    let end = json.parse(r#"{"type":"response.completed","response":{"id":"r","output":[{"id":"m","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[]}]},{"type":"reasoning","id":"r","summary":[],"encrypted_content":"mac"},{"type":"function_call","call_id":"call","name":"read","arguments":"{}","status":"completed"},{"type":"custom_tool_call","call_id":"c","name":"patch","input":"body","id":"p"}]}}"#)
+    assert llm_ws_event(mut turn, true, end) == .Commit
+    let current = json.parse(r#"{"store":false,"model":"gpt-5","input":[{"content":"a","role":"user","type":"message"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"reasoning","encrypted_content":"mac","summary":[]},{"type":"function_call","call_id":"call","name":"read","arguments":"{}"},{"type":"custom_tool_call","call_id":"c","name":"patch","input":"body"},{"type":"message","role":"user","content":"b"}]}"#)
+    assert llm_ws_prefix(turn.history, turn.history) == 0
+    let offset = llm_ws_prefix(turn.history, llm_ws_history(current))
+    assert offset == 5
+    let frame = llm_ws_frame(current, turn.history.id, offset, false)
+    assert frame.starts_with(r#"{"type":"response.create","model":"gpt-5","store":false,"previous_response_id":"r","#)
+    assert json.array(json.parse(frame), "input").len() == 1
+    let changed = json.parse(current.encode().replace("hi", "changed"))
+    assert llm_ws_prefix(turn.history, llm_ws_history(changed)) == 0
+    json.set(mut current, "temperature", json.f(0.8))
+    assert llm_ws_prefix(turn.history, llm_ws_history(current)) == 0
+}
+
+test "LLM WebSocket retries are limited to the first event of a turn" {
+    let turn = LlmWsTurn { offset: 1 }
+    let stale = json.parse(r#"{"type":"error","error":{"code":"websocket_connection_limit_reached"}}"#)
+    let rejected = json.parse(r#"{"type":"response.failed","error":{"code":"unknown"}}"#)
+    assert llm_ws_event(mut turn, true, stale) == .Retry
+    assert llm_ws_event(mut turn, false, stale) == .Reject
+    assert llm_ws_event(mut turn, true, rejected) == .Retry
+    turn.offset = 0
+    assert llm_ws_event(mut turn, true, rejected) == .Reject
+    turn.retried = true
+    assert llm_ws_event(mut turn, true, stale) == .Reject
+    for kind in ["response.interrupt.accepted", "response.metadata", "codex.rate_limits", "responsesapi.websocket_timing"] {
+        assert llm_ws_event(mut turn, false, json.obj([("type", json.s(kind))])) == .Ignore
+    }
+}
+
+test "LLM closed sessions and bad upgrades release without opening a network socket" {
+    provide { KcWs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ws = Ws {}
+        let req = json.obj([("url", json.s("file:///test")), ("ws", json.b(true)), ("body", json.obj([]))])
+        assert !ws.start(req, false) && !ws.active
+        json.set(mut req, "url", json.s("http://127.0.0.1/"))
+        json.set(mut req, "headers", json.obj([("Host", json.s("injected.test"))]))
+        assert !ws.start(req, false)
+        assert !ws.interrupt() && ws.receive().is_empty()
+        ws.close()
+        ws.close()
+    }
+}

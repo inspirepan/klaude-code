@@ -1,0 +1,107 @@
+namespace files
+
+test "file Read counts Unicode scalars, guarantees first-line progress, and reports a precise page" {
+    let page = FilePage { budget: 4 }
+    file_feed(mut page, "树🌺鸟木\nβ\n")
+    assert page.lines.len() == 1
+    assert page.lines[0] == "树🌺鸟 … (more 1 characters in this line are truncated)"
+    assert page.char_stop
+    assert file_render_page(page).output.ends_with("… (1 more lines truncated due to 4 char limit, file has 2 lines total, use offset/limit to read other parts, next_offset=2)")
+    let limited = FilePage { offset: 2, cap: 4, limit: .Some(5) }
+    file_feed(mut limited, "first\na\nb\nc\nd\ne\nf\n")
+    let reply = file_render_page(limited)
+    assert reply.output == "     2→a\n     3→b\n     4→c\n     5→d\n… (1 more lines truncated due to 4 line limit, file has 7 lines total, use offset/limit to read other parts, next_offset=6)"
+    assert json.u64(reply.extra, "remaining_lines") == 1
+    let lines = json.array(reply.extra, "lines")
+    assert lines.len() == 3
+    assert json.u64(lines[0], "line_no") == 2
+    assert json.str(lines[2], "content") == "c"
+}
+
+test "file Read preserves BOM and newlines in the hash across arbitrary chunk boundaries" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data.txt")?
+        for len in [32765u64, 32766, 65531, 65532, 65533, 65534, 65535, 65536] {
+            for utf16 in [false, true] {
+                let fmt = FileFormat { bom: true, utf16, crlf: true }
+                let payload = "x".repeat(len)
+                let text = "$payload🌺\n中文\nZ"
+                file_save(path, text, fmt)?
+                let page = FilePage { offset: 2 }
+                let stamp = file_scan(path, mut page)?
+                assert stamp.digest == file_sha("$FILE_BOM$text")
+                assert page.total == 3
+                assert file_render_page(page).output == "     2→中文\n     3→Z"
+            }
+        }
+        let prefix = "a".repeat(65535)
+        std.sys.Fs.write_atomic(path, "$prefix\r\nend\r")?
+        let page = FilePage { cap: 1 }
+        assert file_scan(path, mut page)?.digest == file_sha("$prefix\nend\n")
+        assert page.total == 2
+        assert page.truncated
+        assert page.lines[0].ends_with("more 63535 characters in this line are truncated)")
+    }
+}
+
+test "file Read deduplicates complete reads and rejects stale partial reads before mutation" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-file-track")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        let tracker = json.obj([])
+        std.sys.Fs.write_atomic(path, "a\nb\nc\n")?
+        let st = std.sys.Fs.stat(path)?
+        let read = file_read_text(path, st, 1, .None, 50000, mut tracker)?
+        assert read.output == "     1→a\n     2→b\n     3→c"
+        assert read.extra.is_null()
+        assert file_read_text(path, st, 1, .None, 50000, mut tracker)?.output == FILE_UNCHANGED
+        let part = file_read_text(path, st, 2, .Some(1), 50000, mut tracker)?
+        assert part.output == "     2→b\n… (file has 3 lines total, next_offset=3)"
+        assert !json.bool(json.get(tracker, path), "read_complete")
+        assert json.str(json.get(tracker, path), "content_sha256") == file_sha("a\nb\nc\n")
+        std.sys.Fs.write_atomic(path, "a\nb\nx\n")?
+        let next = std.sys.Fs.stat(path)?
+        assert try {
+            let _ = file_verified(path, "edit", next, tracker)?
+            false
+        } catch { FileError { message } => message == FILE_CHANGED, _ => ? }
+        assert file_read_text(path, next, 4, .None, 50000, mut tracker)?.output.contains("shorter than the provided offset (4)")
+    }
+}
+
+test "file summaries group repeated changes and keep only this task's deltas" {
+    let summary = empty_summary()
+    file_summarize(mut summary, "/z", "add", 3, 0)
+    let before = summary.clone()
+    file_summarize(mut summary, "/z", "update", 2, 1)
+    file_summarize(mut summary, "/z", "update", 1, 1)
+    file_summarize(mut summary, "/a", "delete", 0, 2)
+    let changes = changes_since(before, summary)
+    assert changes.len() == 2 && json.str(changes[0], "path") == "/a" && json.bool(changes[0], "deleted")
+    assert !json.bool(changes[1], "created") && json.bool(changes[1], "edited")
+    assert json.u64(changes[1], "added") == 3 && json.u64(changes[1], "removed") == 2
+    let merged = before.clone()
+    merge_changes(mut merged, changes)
+    assert changes_since(merged, summary).is_empty()
+    assert json.u64(merged, "diff_lines_removed") == 4
+    assert json.array(merged, "edited_files").len() == 1
+}
+
+test "file changes include flag-only paths once and clamp shrinking counts" {
+    let before = empty_summary()
+    file_summarize(mut before, "/old", "add", 10, 2)
+    file_summarize(mut before, "/gone", "update", 4, 0)
+    let after = empty_summary()
+    file_summarize(mut after, "/old", "add", 5, 5)
+    json.set(mut after, "edited_files", json.arr([json.s("/z"), json.s("/a"), json.s("/z")]))
+    json.set(mut after, "deleted_files", json.arr([json.s("/a")]))
+    let changes = changes_since(before, after)
+    assert changes.len() == 3
+    assert json.str(changes[0], "path") == "/a" && json.bool(changes[0], "edited") && json.bool(changes[0], "deleted")
+    assert json.str(changes[1], "path") == "/old" && !json.bool(changes[1], "created")
+    assert json.u64(changes[1], "added") == 0 && json.u64(changes[1], "removed") == 3
+    assert json.str(changes[2], "path") == "/z" && json.bool(changes[2], "edited")
+}

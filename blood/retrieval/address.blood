@@ -1,0 +1,111 @@
+namespace retrieval
+
+priv struct RetrievalFetchError {
+    message: str
+    retry: bool = false
+    cancelled: bool = false
+}
+
+priv fn retrieval_blocked(reason: str) -> RetrievalFetchError {
+    RetrievalFetchError { message: "Blocked by security policy: $reason" }
+}
+
+priv fn retrieval_url_error(reason: str) -> RetrievalFetchError {
+    RetrievalFetchError { message: "URL error: $reason" }
+}
+
+// Python excludes CGNAT, 6to4 relays, multicast and the two anycast addresses from this check.
+priv fn retrieval_private_v4(addr: u32) -> bool {
+    let ip = std.sys.Ipv4Addr.from_bits(addr)
+    let b = ip.octets()
+    if b[0] == 100 && b[1] >= 64 && b[1] <= 127 { return false }
+    if b[0] == 192 && b[1] == 88 && b[2] == 99 { return false }
+    if b[0] >= 224 && b[0] < 240 { return false }
+    let value = ip.text()
+    value != "192.0.0.9" && value != "192.0.0.10" && http.is_private(value)
+}
+
+// Python classifies mapped IPv4 by its payload and blocks reserved IPv6 ranges too.
+priv fn retrieval_private_ip(ip: http.Ip) -> bool {
+    let (hi, lo) = match ip {
+        .V4 { addr } => return retrieval_private_v4(addr),
+        .V6 { hi, lo } => (hi, lo),
+    }
+    if hi == 0 && lo >> 32 == 0xffff { return retrieval_private_v4(lo.to_u32()) }
+    let prefix = hi >> 48
+    if prefix < 0x2000 || prefix >= 0x4000 { return prefix < 0xfec0 }
+    if prefix == 0x2002 || hi >> 44 == 0x3fff0 || hi >> 32 == 0x20010db8 { return true }
+    if hi >> 41 != 0x100080 { return false }
+    if hi == 0x2001_0001_0000_0000 && (lo == 1 || lo == 2) { return false }
+    if hi >> 32 == 0x20010003 || hi >> 16 == 0x200100040112 { return false }
+    hi >> 36 != 0x2001002 && hi >> 36 != 0x2001003
+}
+
+priv fn retrieval_resolution(url: std.url.Url) -> str
+    needs { std.sys.Dns } fails { RetrievalFetchError } {
+    let host = url.host.trim_matches("[]")
+    let normalized = retrieval_rstrip(host, '.')
+    if normalized == "localhost" || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local") || normalized.ends_with(".internal") {
+        fail retrieval_blocked("Blocked hostname: $host")
+    }
+    if http.parse_ip(host) is .Some(literal) {
+        if retrieval_private_ip(literal) { fail retrieval_blocked("Blocked: private/internal IP address ($host)") }
+        return ""
+    }
+    let addresses = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.TemporaryFailure { .. } => fail retrieval_blocked("DNS resolution failed for $host: Temporary failure in name resolution"),
+        _ => fail retrieval_blocked("DNS resolution failed for $host: Name or service not known"),
+    }
+    let allowed: Vec<str> = []
+    for value in addresses {
+        let ip = http.parse_ip(value) ?? fail retrieval_blocked("DNS resolution failed for $host: Invalid address")
+        // Some DNS proxies return a benchmark address. Only DNS answers get this exception.
+        let benchmark = ip is .V4 { addr } && (addr & 0xfffe0000) == 0xc6120000
+        if !benchmark && retrieval_private_ip(ip) {
+            fail retrieval_blocked("Blocked: $host resolves to private IP ($value)")
+        }
+        if ip is .V6 { .. } { allowed.push("[$value]") } else { allowed.push(value.clone()) }
+    }
+    if allowed.is_empty() { fail retrieval_blocked("DNS resolution failed for $host: No addresses") }
+    let port = url.port ?? if url.scheme == "https" { 443u16 } else { 80u16 }
+    "$host:$port:${std.text.join(allowed, ",")}"
+}
+
+priv fn retrieval_parse_url(value: str) -> std.url.Url fails { RetrievalFetchError } {
+    if !value.starts_with("http://") && !value.starts_with("https://") {
+        fail retrieval_url_error("Unsupported URL scheme")
+    }
+    if retrieval_raw_url(value).netloc == "" { fail retrieval_blocked("No hostname in URL: $value") }
+    let url = std.url.parse(value) ?? fail retrieval_url_error("Invalid URL")
+    if url.host == "" { fail retrieval_blocked("No hostname in URL: $value") }
+    url
+}
+
+priv fn retrieval_quote(mut out: str, value: str, safe: [u8]) {
+    let keep = std.bytes.ByteSet.of(safe)
+    let start = 0u64
+    while keep.find_first(value, start) is .Some(i) {
+        std.url.encode_component(mut out, value[start..i])
+        out.push(value[i..i + 1])
+        start = i + 1
+    }
+    std.url.encode_component(mut out, value[start..value.len])
+}
+
+priv fn retrieval_params(path: str) -> u64 {
+    path.find_from(";", path.rfind("/") ?? 0) ?? path.len
+}
+
+priv fn retrieval_encode_url(url: std.url.Url) -> str {
+    let result = url.origin()
+    let params = retrieval_params(url.path)
+    retrieval_quote(mut result, url.path[0..params], "/%")
+    if params < url.path.len { result.push(url.path[params..url.path.len]) }
+    if url.query is .Some(query) && query != "" {
+        result.push("?")
+        retrieval_quote(mut result, query, "=&/%:+?")
+    }
+    if url.fragment is .Some(fragment) && fragment != "" { result.push("#$fragment") }
+    result
+}

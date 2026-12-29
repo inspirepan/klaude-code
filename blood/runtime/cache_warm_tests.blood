@@ -1,0 +1,110 @@
+namespace runtime
+
+priv fn warm_test_model(protocol: str = "anthropic", id: str = "claude-sonnet-5-5", retention: str = "") -> std.json.Value {
+    json.obj([("protocol", json.s(protocol)), ("model_id", json.s(id)), ("cache_retention", json.s(retention)),
+        ("cost", json.parse(r#"{"input":5,"output":25,"cache_read":0.5,"cache_write":6.25}"#))])
+}
+
+test "background cache respects provider capabilities, retention and replay limits" {
+    assert warm_delay(10.0) == 0.0 && warm_delay(10.5) == 1.0 && warm_delay(50.0) == 40.0
+    assert warm_delay(300.0) == 270.0 && warm_delay(3600.0) == 3240.0
+    for protocol in ["anthropic", "bedrock"] {
+        let model = warm_test_model(protocol)
+        assert warm_ttl(model) == 300.0 && warm_cap(model) == 1 && warm_replayable(model)
+        assert warm_ttl(warm_test_model(protocol, "sonnet", "long")) == 3600.0
+        assert warm_ttl(warm_test_model(protocol, "sonnet", "none")) == 0.0
+        for text in [r#"{"type":"enabled"}"#, r#"{"budget_tokens":1024}"#] {
+            json.set(mut model, "thinking", json.parse(text))
+            assert !warm_replayable(model)
+        }
+        for kind in ["adaptive", "disabled"] {
+            json.set(mut model, "thinking", json.obj([("type", json.s(kind))]))
+            assert warm_replayable(model)
+        }
+    }
+    for protocol in ["openai", "google", "openrouter", "chatgpt_oauth"] {
+        assert warm_ttl(warm_test_model(protocol, "gpt-5", "short")) == 0.0
+    }
+    assert warm_ttl(warm_test_model("responses", "gpt-5", "short")) == 300.0
+    assert warm_ttl(warm_test_model("responses", "gpt-5.5", "short")) == 1800.0
+    assert warm_ttl(warm_test_model("responses", "openai/gpt-5.5:xhigh")) == 86400.0
+    assert warm_ttl(warm_test_model("responses", "gpt-4o", "long")) == 0.0
+    assert warm_ttl(warm_test_model("responses", "unknown")) == 0.0
+    for retention in ["short", "long", ""] {
+        let m = warm_test_model("responses", "gpt-6.2-sol", retention)
+        assert warm_ttl(m) == 1800.0 && warm_cap(m) == 16
+        json.set(mut m, "base_url", json.s("https://api.openai.com/v1"))
+        assert warm_ttl(m) == 1800.0
+        for url in ["https://example.volces.com", "https://example.com/v1", "http://127.0.0.1:1234"] {
+            json.set(mut m, "base_url", json.s(url))
+            assert warm_ttl(m) == 0.0
+        }
+    }
+}
+
+test "background cache uses inclusive token counts and reprices idle, peak and hourly requests" {
+    provide { std.sys.Host } {
+        let at = std.time.Timestamp { ns: 0 }
+        let usage = json.parse(r#"{"input_tokens":6000,"cached_tokens":19000,"cache_write_tokens":1000}"#)
+        let model = warm_test_model("bedrock")
+        let live = warm_savings(model, usage, false, at) ?? 0.0
+        let idle = warm_savings(model, usage, true, at) ?? 0.0
+        assert (live - 0.104975).abs() < 0.000001 && (idle - 0.007225).abs() < 0.000001
+        json.set(mut model, "cache_retention", json.s("long"))
+        assert ((warm_savings(model, usage, false, at) ?? 0.0) - 0.179975).abs() < 0.000001
+        json.set(mut model, "cache_retention", json.s("short"))
+        json.set(mut model, "cost", json.parse(r#"{"input":7,"output":25,"cache_read":1,"peak":{"timezone":"UTC","windows":["01:00-02:00"],"input":20}}"#))
+        let small = json.obj([("input_tokens", json.u(10004))])
+        assert warm_economics(warm_savings(model, small, false, at)) == "expected savings below threshold"
+        assert warm_economics(warm_savings(model, json.obj([("input_tokens", json.u(10005))]), false, at)) == ""
+        assert warm_economics(warm_savings(model, small, false, std.time.Timestamp { ns: 3600_000_000_000 })) == ""
+        assert warm_savings(model, .Null, false, at) is .None
+        for cost in [r#"{}"#, r#"{"input":5,"output":25,"cache_read":1,"currency":"CNY"}"#, r#"{"input":5,"cache_read":1}"#] {
+            json.set(mut model, "cost", json.parse(cost))
+            assert warm_savings(model, usage, false, at) is .None
+        }
+    }
+}
+
+test "background cache requires evidence from this request and preserves original safety windows" {
+    provide { std.sys.Host } {
+        let usage = json.parse(r#"{"input_tokens":120000,"provider":"test","model_name":"gpt-4o"}"#)
+        let run = WarmRun { model: warm_test_model(), ttl: 300.0, delay: 270.0, next: 270.0, previous: usage.clone() }
+        assert warm_check(run, .Streaming, 270.0) == "cache economics unavailable"
+        run.origin = usage.clone()
+        run.previous = .Null
+        assert warm_check(run, .Streaming, 270.0) == "request did not establish a prompt cache"
+        run.model = warm_test_model("responses", "gpt-4o")
+        assert warm_check(run, .Streaming, 270.0) == ""
+        run.previous = usage
+        assert warm_check(run, .Streaming, 270.0) == "request did not establish a prompt cache"
+        json.set(mut run.origin, "cache_write_tokens", json.u(120000))
+        assert warm_check(run, .Streaming, 285.0) == ""
+        assert warm_check(run, .Streaming, 285.001) == "cache refresh deadline missed"
+        assert warm_check(run, .Off, 270.0) == "cache warming disabled"
+        for i in 1..=13 {
+            run.next = i.to_f64() * run.delay
+            assert warm_invalid(run, .Streaming, run.next) == ""
+        }
+        run.next += run.delay
+        assert warm_invalid(run, .Streaming, 3510.0) == "one-hour safety limit reached"
+        run.phase = .Idle
+        run.next = 1620.0
+        assert warm_invalid(run, .Always, run.next) == ""
+        assert warm_invalid(run, .Streaming, run.next) == "agent run settled"
+        run.next += run.delay
+        assert warm_invalid(run, .Always, 1620.0) == "30-minute idle safety limit reached"
+    }
+}
+
+test "background cache ignores ordinary extensions and invalidates changed projections" {
+    for marker in ["RewindEntry", "RetractEntry", "CompactionEntry"] {
+        let run = WarmRun { checked: 1 }
+        let history: Vec<std.json.Value> = [envelope("UserMessage", json.obj([])), envelope("AssistantMessage", json.obj([])),
+            envelope("ToolResultMessage", json.obj([])), envelope("LLMRequestEntry", json.obj([("kind", json.s("cache_warm"))]))]
+        assert warm_current(mut run, history) && run.checked == 4
+        history.push(envelope(marker, json.obj([])))
+        assert !warm_current(mut run, history)
+        assert !warm_current(mut run, [])
+    }
+}

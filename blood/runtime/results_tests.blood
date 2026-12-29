@@ -1,0 +1,26 @@
+namespace runtime
+
+test "turn billing follows reported routes without changing model selection or display labels" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/sessions/main")?
+        let model = json.parse(r#"{"model_name":"alias","provider_name":"router","model_label":"Friendly","provider_label":"Gateway"}"#)
+        let c = Chat {
+            surface: .Headless, step: .{ stream: llm.new_stream(model) },
+            session: .{ home: "/home", id: "main", cwd: "/work", dir: "/sessions/main", agent: "main", meta: .Null },
+            model: .{ current: model.clone() }, run: .{ started: 1.0 }
+        }
+        for step in [
+            r#"{"usage":{"model_name":"first","provider":"router/a","input_tokens":1}}"#,
+            r#"{"usage":{"model_name":"actual","provider":"router/b","input_tokens":2}}"#,
+            r#"{"usage":{"model_name":"","input_tokens":3}}"#,
+            r#"{"stop_reason":"error","usage":{"model_name":"bad","provider":"router/c","input_tokens":4}}"#,
+        ] { c.record("AssistantMessage", json.parse(step)) }
+        c.turn_metadata(.Completed)
+        let stats = ctx.session_stats(sessions.events(c.session.dir), .Null, c.session.home)
+        let main = stats.main
+        assert main.len() == 1 && json.u64(stats.usage, "input_tokens") == 6
+        assert main[0].model_name == "actual" && main[0].provider == .Some("router/b")
+        assert main[0].model_label == "Friendly" && main[0].provider_label == "Gateway"
+        assert c.model.current.encode() == model.encode()
+    }
+}

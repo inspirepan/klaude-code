@@ -1,0 +1,139 @@
+namespace tasks
+
+priv struct TasksGitError { message: str }
+
+priv fn tasks_git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { TasksGitError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", cwd.clone()]
+    cmd.args.append_cloned(args)
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    cmd.env = .Some(["PATH=$path", "HOME=$home", "GIT_TERMINAL_PROMPT=0"])
+    let output = std.sys.Process.run_status(cmd) catch {
+        err => fail TasksGitError { message: "git ${args[0]} failed: ${err.kind.message()}" },
+    }
+    if !(output.status is .Code(0)) {
+        let reason = tasks_prefix(output.stderr.trim(), 300)
+        fail TasksGitError { message: "git ${args[0]} failed: $reason" }
+    }
+    let end = std.text.rskip_bytes(output.stdout, output.stdout.len(), { c => c == 10 })
+    output.stdout[0..end].clone()
+}
+
+priv fn tasks_inside(path: str, root: str) -> bool {
+    path == root || std.path.is_under_in(std.path.host_flavor(), path, root)
+}
+
+pub struct Checkout {
+    pub root: str
+    pub path: str
+    pub work_dir: str
+    pub base: str
+}
+
+@derive(Eq)
+pub struct Worktree {
+    pub worktree_path: str
+    pub base_commit: str
+    pub git_status: Option<str>
+    pub cleanup_error: Option<str> = .None
+}
+
+pub struct CheckoutError {
+    pub message: str
+    pub worktree: Option<Worktree> = .None
+}
+
+priv fn tasks_checkout_error(message: str) -> CheckoutError {
+    CheckoutError { message: message.clone() }
+}
+
+priv fn tasks_tree_report(checkout: Checkout, status: Option<str>, error: str) -> Option<Worktree> {
+    let state = status.clone()
+    if status is .Some(text) && text.char_count() > 600 {
+        let lines = text.split("\n")
+        lines.sort_by_key { line => if line.starts_with("!! ") { 0u64 } else { 1u64 } }
+        state = .Some(tasks_prefix(std.text.join(lines, "\n"), 599, "…"))
+    }
+    .Some(Worktree {
+        worktree_path: checkout.path.clone(), base_commit: checkout.base.clone(), git_status: state,
+        cleanup_error: if error.is_empty() { .None } else { .Some(tasks_prefix(error, 300)) },
+    })
+}
+
+// A clean status alone does not imply an unchanged HEAD. Retain commits and ignored artifacts.
+pub fn checkout_finish(checkout: Checkout) -> Option<Worktree> needs { std.sys.Process, std.sys.Env } {
+    let path = checkout.path
+    let root = checkout.root
+    let base = checkout.base
+    if path.is_empty() || root.is_empty() || base.is_empty() { return .None }
+    let status = tasks_git(path, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) catch {
+        e => return tasks_tree_report(checkout, .None, e.message),
+    }
+    if status.is_empty() {
+        let head = tasks_git(path, ["rev-parse", "HEAD"]) catch {
+            e => return tasks_tree_report(checkout, .Some(status.clone()), e.message),
+        }
+        if head == base {
+            let _ = tasks_git(root, ["worktree", "remove", path.clone()]) catch {
+                e => return tasks_tree_report(checkout, .Some(status.clone()), e.message),
+            }
+            return .None
+        }
+    }
+    tasks_tree_report(checkout, .Some(move status), "")
+}
+
+priv fn tasks_undo_checkout(root: str, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let registered = tasks_git(root, ["worktree", "list", "--porcelain", "-z"]) catch { e => return e.message }
+    if registered.split("\0").contains("worktree $path") {
+        let _ = tasks_git(root, ["worktree", "remove", "--force", path.clone()]) catch { e => return e.message }
+    } else if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) catch { e => return e.kind.message() }
+    }
+    ""
+}
+
+pub fn checkout(home: str, work_dir: str, task: Ref) -> Checkout
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CheckoutError } {
+    let owner = task.owner_session_id
+    let task_id = task.task_id
+    if !tasks_valid_owner(owner) || !tasks_valid_id(task_id) { fail tasks_checkout_error("Invalid background task") }
+    let top = tasks_git(work_dir, ["rev-parse", "--show-toplevel"]) catch {
+        e => fail tasks_checkout_error("isolation=\"worktree\" requires a Git repository in the current workdir: ${e.message}"),
+    }
+    let root = std.path.resolve(top) ?? fail tasks_checkout_error("Cannot resolve Git checkout root.")
+    let cwd = std.path.resolve(work_dir) ?? fail tasks_checkout_error("Cannot resolve workdir.")
+    if !tasks_inside(cwd, root) { fail tasks_checkout_error("Current workdir points outside the Git checkout.") }
+    let base = tasks_git(root, ["rev-parse", "--verify", "HEAD"]) catch {
+        TasksGitError { .. } => fail tasks_checkout_error("isolation=\"worktree\" requires an existing Git commit at HEAD."),
+    }
+    let storage = std.path.resolve("$home/.klaude/worktrees") ?? fail tasks_checkout_error("Cannot resolve worktree storage.")
+    if tasks_inside(storage, root) {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        storage = std.path.resolve("$tmp/klaude-worktrees") ?? fail tasks_checkout_error("Cannot resolve temporary worktree storage.")
+    }
+    let parent = std.path.resolve("$storage/$owner") ?? fail tasks_checkout_error("Cannot resolve worktree parent.")
+    let path = std.path.join(parent, task_id)
+    if tasks_inside(path, root) { fail tasks_checkout_error("Could not find a worktree path outside the Git repository.") }
+    if std.sys.Fs.exists(path) ?? true { fail tasks_checkout_error("Worktree path already exists: $path") }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail tasks_checkout_error("Cannot create $parent: ${e.kind.message()}") }
+    let _ = tasks_git(root, ["worktree", "add", "--detach", path.clone(), base.clone()]) catch {
+        e => {
+            let reason = tasks_undo_checkout(root, path)
+            if reason.is_empty() { fail tasks_checkout_error(e.message) }
+            fail tasks_checkout_error("Failed checkout may remain at $path: $reason. Original error: ${e.message}")
+        },
+    }
+    let work = std.path.normalize(std.path.join(path, std.path.relative(root, cwd)))
+    let checkout = Checkout { root, path: path.clone(), work_dir: work.clone(), base }
+    let resolved = std.path.resolve(work) ?? ""
+    let error = ""
+    if (try std.sys.Fs.stat(resolved)) is .Ok(stat) && stat.kind is .Dir {
+        if tasks_inside(resolved, path) { return checkout }
+        error = "Current workdir points outside the detached Git worktree."
+    } else {
+        error = "Current workdir does not exist at Git HEAD. Launch from a tracked directory."
+    }
+    fail CheckoutError { message: error, worktree: checkout_finish(checkout) }
+}

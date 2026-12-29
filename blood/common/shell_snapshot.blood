@@ -1,0 +1,99 @@
+namespace shell
+
+@derive(Copy, Eq)
+pub enum Status { Running, Stopping, Completed, Failed, Stopped, TimedOut, Lost }
+
+pub fn status(status: Status) -> str {
+    match status {
+        .Running => "running",
+        .Stopping => "stopping",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Stopped => "stopped",
+        .TimedOut => "timed_out",
+        .Lost => "lost",
+    }
+}
+
+// Only durable facts cross session, task and tool boundaries.
+@derive(Eq)
+pub struct Snapshot {
+    pub task_id: str = ""
+    pub session_id: str = ""
+    pub command: str = ""
+    pub description: str = ""
+    pub work_dir: str = ""
+    pub status: Status = .Failed
+    pub background: bool = false
+    pub started_at: f64 = 0.0
+    pub ended_at: Option<f64> = .None
+    pub exit_code: Option<i64> = .None
+    pub output_path: str = ""
+    pub reason: Option<str> = .None
+    pub pid: Option<i64> = .None
+    pub output_expired: bool = false
+}
+
+@derive(Eq)
+pub struct OutputPage {
+    pub output: str = ""
+    pub next_offset: u64 = 0
+    pub truncated: bool = false
+}
+
+@derive(Eq)
+pub enum Read { Page(OutputPage), Error(str) }
+
+priv fn shell_output_wire(snapshot: Snapshot, read: Read) -> std.json.Value {
+    match read {
+        .Error(message) => json.obj([("error", json.s(message))]),
+        .Page(page) => json.obj([
+            ("task", snapshot_wire(snapshot)), ("output", json.s(page.output)),
+            ("next_offset", json.u(page.next_offset)), ("truncated", json.b(page.truncated)),
+        ]),
+    }
+}
+
+pub fn snapshot_wire(s: Snapshot) -> std.json.Value {
+    json.obj([
+        ("task_id", json.s(s.task_id)), ("session_id", json.s(s.session_id)), ("command", json.s(s.command)),
+        ("description", json.s(s.description)), ("work_dir", json.s(s.work_dir)), ("status", json.s(status(s.status))),
+        ("background", json.b(s.background)), ("started_at", json.f(s.started_at)),
+        ("ended_at", if s.ended_at is .Some(t) { json.f(t) } else { .Null }),
+        ("exit_code", if s.exit_code is .Some(code) { json.i(code) } else { .Null }),
+        ("output_path", json.s(s.output_path)), ("reason", if s.reason is .Some(reason) { json.s(reason) } else { .Null }),
+        ("pid", if s.pid is .Some(pid) { json.i(pid) } else { .Null }), ("output_expired", json.b(s.output_expired)),
+    ])
+}
+
+pub fn snapshot_decode(raw: std.json.Value) -> Option<Snapshot> {
+    let status: Status = match json.str(raw, "status") {
+        "running" => .Running,
+        "stopping" => .Stopping,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "stopped" => .Stopped,
+        "timed_out" => .TimedOut,
+        "lost" => .Lost,
+        _ => return .None,
+    }
+    let task_id = json.get(raw, "task_id").as_str() ?? return .None
+    let session_id = json.get(raw, "session_id").as_str() ?? return .None
+    let command = json.get(raw, "command").as_str() ?? return .None
+    let description = json.get(raw, "description").as_str() ?? return .None
+    let work_dir = json.get(raw, "work_dir").as_str() ?? return .None
+    let background = json.get(raw, "background").as_bool() ?? return .None
+    let started_at = json.get(raw, "started_at").as_f64() ?? return .None
+    let ended = json.get(raw, "ended_at")
+    let exit = json.get(raw, "exit_code")
+    let reason = json.get(raw, "reason")
+    let pid = json.get(raw, "pid")
+    if (!ended.is_null() && ended.as_f64() is .None) || (!exit.is_null() && exit.as_i64() is .None)
+        || (!reason.is_null() && !reason.is_str()) || (!pid.is_null() && pid.as_i64() is .None)
+        || (json.has(raw, "output_expired") && !json.get(raw, "output_expired").is_bool()) { return .None }
+    .Some(Snapshot {
+        task_id, session_id, command, description, work_dir, status, background, started_at,
+        ended_at: ended.as_f64(), exit_code: exit.as_i64(), output_path: json.str(raw, "output_path"),
+        reason: reason.as_str(), pid: pid.as_i64(), output_expired: json.bool(raw, "output_expired"),
+    })
+}

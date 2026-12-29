@@ -1,0 +1,122 @@
+namespace headless
+
+priv fn head_tree(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let ids: Set<str> = Set.new()
+    for row in rows { let _ = ids.insert(json.str(row, "id")) }
+    let children: Map<str, Vec<u64>> = Map.new()
+    let stack: Vec<u64> = []
+    for i in 0..rows.len() {
+        let parent = json.get(rows[i], "parent_session_id")
+        if parent is .Str(id) && ids.contains(id) { children.push_entry(id, i) }
+        else { stack.push(i) }
+    }
+    stack.reverse()
+    let result: Vec<std.json.Value> = []
+    while !stack.is_empty() {
+        let i = stack.pop() ?? 0
+        result.push(rows[i].clone())
+        if children.get_view(json.str(rows[i], "id")) is .Some(group) {
+            for j in 0..group.len() { stack.push(group[group.len() - 1 - j]) }
+        }
+    }
+    result
+}
+
+priv fn head_directory(raw: str, home: str, work_dir: str) -> str needs { std.sys.Fs } {
+    let path = if raw == "~" { home.clone() }
+        else if raw.starts_with("~/") { "$home${raw[1..raw.len]}" }
+        else { std.path.join(work_dir, raw) }
+    std.path.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn head_ps_list(args: HeadPs, home: str, work_dir: str) -> HeadList needs { std.sys.Fs } {
+    let dir: Option<str> = .None
+    if args.dir is .Some(raw) { dir = .Some(head_directory(raw, home, work_dir)) }
+    HeadList {
+        targets: head_split(args.selection.targets), group: args.selection.group.clone(),
+        dir, states: args.states.clone(), limit: if args.all { 0 } else { args.limit },
+        archived: args.all, children: args.tree, history: args.history || args.all, model_source: !args.json,
+    }
+}
+
+priv fn head_ps_rows(home: str, query: HeadList) -> Vec<std.json.Value> needs { HeadRuntime } fails { HeadFailure } {
+    let rows = head_rows(home, query)?
+    if query.children { head_tree(rows) } else { rows }
+}
+
+priv fn head_relative(timestamp: f64, now: f64) -> str {
+    if timestamp == 0.0 { return "-" }
+    let delta = (now - timestamp).to_u64()
+    if delta < 60 { return "${delta}s ago" }
+    if delta < 3600 { return "${delta / 60}m ago" }
+    if delta < 86400 { return "${delta / 3600}h ago" }
+    "${delta / 86400}d ago"
+}
+
+priv fn head_ps_status(status: std.json.Value) -> Vec<str> {
+    let category = match json.str(status, "category") {
+        "needs_you" => "Needs you", "working" => "Working", "idle" => "Idle", _ => "Unknown",
+    }
+    let lines: Vec<str> = [category]
+    let attention = json.array(status, "attention")
+    for item in [("needs_input", "Input"), ("error", "Error"), ("paused", "Paused")] {
+        let codes: Vec<str> = []
+        let count = 0u64
+        for reason in attention {
+            if json.str(reason, "kind") != item.0 { continue }
+            count += 1
+            let code = json.str(reason, "code").replace("_", " ")
+            if !codes.contains(code) { codes.push(code) }
+        }
+        if count > 0 {
+            let suffix = if count > 1 { " ($count)" } else { "" }
+            lines.push(head_ps_text("${item.1}$suffix: ${std.text.join(codes, ", ")}", 48))
+        }
+    }
+    match json.str(status, "execution") {
+        "running" => lines.push("Running"),
+        "queued" => lines.push("Queued"),
+        "waiting_agents" => lines.push("Waiting agents"),
+        _ => (),
+    }
+    let owned = json.get(status, "owned")
+    let tasks: Vec<str> = []
+    for label in ["agents", "shells"] {
+        let count = json.u64(owned, "active_$label")
+        if count > 0 { tasks.push("$count $label") }
+    }
+    if !tasks.is_empty() { lines.push(std.text.join(tasks, " / ")) }
+    lines
+}
+
+priv fn head_ps_cells(row: std.json.Value, home: str, model: str, now: f64) -> Vec<Vec<str>> {
+    let id = head_ps_text(head_short(json.str(row, "id")), 8)
+    let child = json.str(row, "parent_session_id") != ""
+    let session: Vec<str> = [if child { "child $id" } else { id }]
+    let name = head_or(json.str(row, "name"), json.str(row, "agent_type"))
+    if name != "" { session.push(head_ps_text(name, 40)) }
+    let title = json.str(row, "title")
+    if title != "" && title != name { session.push(head_ps_text(title, 48)) }
+    let recent: Vec<str> = [head_relative(json.f64(row, "updated_at"), now)]
+    let activity = json.str(row, "activity")
+    if activity != "" { recent.push(head_ps_text(activity, 48)) }
+    let dir = head_abbrev(head_or(json.str(row, "work_dir"), "-"), home)
+    [session, head_ps_status(json.get(row, "status")), [head_ps_text(model, 28)], recent, [head_ps_text(dir, 40)]]
+}
+
+priv fn head_ps(home: str, work_dir: str, args: HeadPs) -> u8
+    needs { HeadRuntime, std.sys.Tty, std.sys.Signals } fails { HeadFailure, std.sys.IoError } {
+    if args.watch && args.json { fail head_invalid("Invalid value: --watch and --json are mutually exclusive") }
+    let query = head_ps_list(args, home, work_dir)
+    if args.watch { return head_watch(home, query)? }
+    let rows = head_ps_rows(home, query)?
+    if args.json {
+        let sessions = rows.map { row => head_nonnull(row) }
+        head_json(json.obj([("sessions", .List(sessions.items))]))
+    } else if rows.is_empty() {
+        kc.out("no sessions\n")
+    } else {
+        kc.out(head_table(rows, home, cfg.load(home), kc.now(), head_layout(false)))
+    }
+    0
+}

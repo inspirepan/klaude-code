@@ -1,0 +1,127 @@
+namespace llm
+
+priv fn llm_generated_id(s: Stream, tag: str) -> str needs { std.sys.Clock } {
+    // IDs are local correlation keys when the service omits its own identifier.
+    let key = "$tag/${s.response_id}/${s.calls.len()}/${s.meter.started.start_ns}/${std.time.wall_ns()}"
+    let first = std.hash.xxh64(key, 0)
+    let second = std.hash.xxh64(key, 1)
+    "${std.text.fmt_hex_u64(first, 16)}${std.text.fmt_hex_u64(second, 16)}"
+}
+
+priv fn llm_google_partial(mut call: LlmCall, partial: std.json.Value) {
+    let path = llm_either(partial, "jsonPath", "json_path").as_str() ?? ""
+    if !path.starts_with("$$.") || path.len < 3 || strings.contains_any(path, ["[", "]"]) { return }
+    let key = path[2..path.len].clone()
+    let value = llm_either(partial, "stringValue", "string_value")
+    if value is .Null { value = llm_either(partial, "numberValue", "number_value") }
+    if value is .Null { value = llm_either(partial, "boolValue", "bool_value") }
+    if json.bool(call.paths, key) && value.as_str() is .Some(chunk) {
+        let text = json.str(call.params, key)
+        text.push(chunk)
+        value = json.s(text)
+    }
+    json.set(mut call.params, key, value)
+    if llm_either(partial, "willContinue", "will_continue").as_bool() ?? false {
+        json.set(mut call.paths, key, json.b(true))
+    } else { json.remove(mut call.paths, key) }
+}
+
+priv fn llm_google_commit(mut s: Stream, slot: u64) {
+    if s.calls[slot].committed { return }
+    let params = json.canonical(s.calls[slot].params)
+    s.calls[slot].arguments = if params.is_object() { params.encode() } else { "{}" }
+    llm_commit_call(mut s, slot)
+    let signature = s.calls[slot].signature.clone()
+    llm_signature(mut s, signature, "google", "", false)
+}
+
+priv fn llm_google_call(mut s: Stream, call: std.json.Value, signature: str) needs { std.sys.Clock } {
+    let name = json.str(call, "name")
+    let explicit = json.str(call, "id")
+    if s.anonymous != "" && name != "" {
+        let prev = llm_call_for_id(s, s.anonymous)
+        if prev < s.calls.len() && s.calls[prev].name != "" && s.calls[prev].name != name { s.anonymous = "" }
+    }
+    let id = strings.or_else(explicit, s.anonymous)
+    if id == "" { id = llm_generated_id(s, "function") }
+    let slot = llm_call_for_id(s, id)
+    if slot < s.calls.len() && s.calls[slot].committed { return }
+    let more = llm_either(call, "willContinue", "will_continue").as_bool()
+    s.anonymous = if explicit == "" && more is .Some(true) { id.clone() } else { "" }
+    llm_call(mut s, slot, slot, id, name)
+    if name != "" { s.calls[slot].name = name.clone() }
+    if signature != "" { s.calls[slot].signature = signature.clone() }
+    let args = json.get(call, "args")
+    if args.is_object() {
+        s.calls[slot].params = args.clone()
+        s.calls[slot].paths = .Null
+    }
+    for partial in json.items(llm_either(call, "partialArgs", "partial_args")) {
+        llm_google_partial(mut s.calls[slot], partial)
+    }
+    llm_token(mut s.meter)
+    s.calls[slot].continuing = (more is .Some(true)) || s.calls[slot].paths.len() > 0
+    if s.calls[slot].continuing { return }
+    if explicit == "" || args.is_object() || more is .Some(false) { llm_google_commit(mut s, slot) }
+}
+
+priv fn llm_google_end(mut s: Stream) needs { std.sys.Clock } {
+    if s.stop == "aborted" || s.stop == "error" { return }
+    for call in s.calls {
+        if !call.continuing { continue }
+        if s.stop == "length" {
+            for piece in mut s.parts { if piece.kind != .Text { piece.kind = .Discarded } }
+            return
+        }
+        let reason = "Gemini stream ended before completing the response and its tool calls"
+        llm_fail(mut s, llm_failure(0, "premature_eof", reason, "", false), .Eof)
+        return
+    }
+    for slot in 0..s.calls.len() { llm_google_commit(mut s, slot) }
+    let tail = move s.tail
+    s.tail = []
+    for signature in tail { llm_signature(mut s, signature, "google", "", true) }
+}
+
+priv fn llm_google_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    if s.response_id == "" {
+        s.response_id = llm_either(event, "responseId", "response_id").as_str() ?? ""
+        if s.response_id == "" { s.response_id = llm_generated_id(s, "response") }
+    }
+    let name = llm_either(event, "modelVersion", "model_version").as_str() ?? ""
+    if name != "" { s.meter.model = move name }
+    llm_meter_google(mut s.meter, llm_either(event, "usageMetadata", "usage_metadata"))
+    if s.life != .Reading { return }
+    let feedback = llm_either(event, "promptFeedback", "prompt_feedback")
+    let blocked = llm_either(feedback, "blockReason", "block_reason").as_str() ?? ""
+    if blocked != "" && blocked != "BLOCKED_REASON_UNSPECIFIED" {
+        llm_fail(mut s, json.obj([("error", json.s("Gemini blocked the prompt: BlockedReason.$blocked")), ("retryable", json.b(false))]), .Provider)
+        return
+    }
+    let candidates = json.array(event, "candidates")
+    if candidates.len() == 0 { return }
+    let first = candidates[0]
+    let raw = llm_either(first, "finishReason", "finish_reason").as_str() ?? ""
+    let stop = llm_stop_reason(.Google, raw)
+    if stop == "error" {
+        llm_fail(mut s, json.obj([("error", json.s("Gemini stopped the response: $raw")), ("retryable", json.b(false))]), .Provider)
+        return
+    }
+    for part in json.array(json.get(first, "content"), "parts") {
+        let signature = llm_either(part, "thoughtSignature", "thought_signature").as_str() ?? ""
+        let call = llm_either(part, "functionCall", "function_call")
+        let text = json.str(part, "text")
+        if text != "" {
+            if json.bool(part, "thought") { llm_emit_thought(mut s, text) }
+            else { llm_emit_text(mut s, text) }
+            llm_signature(mut s, signature, "google", "", false)
+        } else if signature != "" && call is .Null && json.get(part, "text").is_str() {
+            let pending = false
+            for active in s.calls { if !active.committed { pending = true } }
+            if pending { s.tail.push(signature.clone()) }
+            else { llm_signature(mut s, signature, "google", "", true) }
+        }
+        if call.is_object() { llm_google_call(mut s, call, signature) }
+    }
+    if stop != "" { llm_terminal(mut s, stop) }
+}

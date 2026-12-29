@@ -1,0 +1,136 @@
+namespace tui
+
+priv fn tui_inspect_check(text: str, width: u64) {
+    assert !text.contains("\x1b") && !text.contains("\r") && !text.contains("\t")
+    assert !text.contains("…") && !text.ends_with("\n")
+    for line in text.split("\n") { assert tui_width(line) <= width }
+}
+
+priv fn tui_test_stats(raw: std.json.Value, width: u64) -> str {
+    let stats = flow.SessionStats {
+        users: json.u64(raw, "user_messages_count"), assistants: json.u64(raw, "assistant_messages_count"),
+        calls: json.u64(raw, "tool_calls_count"), results: json.u64(raw, "tool_results_count"),
+        session_id: json.str(raw, "session_id"), events_path: json.str(raw, "events_file_path"),
+        warm_usage: json.array(raw, "cache_warm_usage"), usage: json.get(raw, "usage"),
+        warming: flow.warm_status(json.get(raw, "cache_warming")),
+    }
+    for row in json.array(raw, "by_model") { stats.by_model.push(flow.model_stats(row)) }
+    for row in json.array(raw, "main_agent_by_model") { stats.main.push(flow.model_stats(row)) }
+    for row in json.array(raw, "sub_agent_runs") { stats.children.push(flow.model_stats(row)) }
+    session_stats(stats, width)
+}
+
+test "inspector status separates currencies, preserves individual runs and sorts unknown costs last" {
+    let stats = json.parse(r#"{
+        "session_id":"session","events_file_path":"/work/events.jsonl","user_messages_count":1234,
+        "assistant_messages_count":5,"tool_calls_count":3,"tool_results_count":2,
+        "main_agent_by_model":[{"model_name":"hidden-model","model_label":"主模型","provider":"openrouter/Amazon Bedrock",
+            "provider_label":"OpenRouter","task_duration_s":1795,"step_count":49,
+            "usage":{"input_tokens":30000,"cached_tokens":20000,"cache_write_tokens":5000,"output_tokens":2000,
+                "reasoning_tokens":500,"context_size":1000,"context_limit":10000,"max_tokens":1000,
+                "throughput_tps":23.9,"total_cost":1}}],
+        "by_model":[{"model_name":"do-not-count-twice","usage":{"input_cost":50}}],
+        "sub_agent_runs":[
+            {"description":"未知","sub_agent_name":"finder"},
+            {"description":"免费","sub_agent_name":"finder","usage":{"input_cost":0,"input_tokens":1}},
+            {"description":"美元","sub_agent_name":"finder","usage":{"input_cost":4,"output_cost":0.2}},
+            {"description":"扫描工具","sub_agent_name":"finder","usage":{"input_cost":1,"currency":"CNY"}},
+            {"description":"扫描界面","sub_agent_name":"finder","usage":{"input_cost":2,"currency":"CNY"}}
+        ],
+        "cache_warm_usage":[{"cache_read_cost":0.03}],
+        "cache_warming":{"mode":"always","state":"scheduled","next_warm_in_s":269.1,"expected_savings":0.075}
+    }"#)
+    let before = stats.clone()
+    for width in [40u64, 80u64, 120u64] {
+        let text = tui_test_stats(stats, width)
+        tui_inspect_check(text, width)
+        let flat = std.text.join(std.text.split_whitespace(text), " ")
+        for metric in ["Session status", "Total cost CNY 3.0000 + USD 5.2300 (1 unknown)",
+            "Main agent · USD 1.0000", "Sub-agents · 5 runs", "主模型 via OpenRouter / Amazon Bedrock",
+            "in 5k", "cache 20k", "cache write 5k", "out 1.5k", "thought 500", "ctx 1k/9k (11.1%)",
+            "29m55s", "23.9 tok/s", "49 steps", "1,234 user", "5 assistant", "3 calls", "2 results",
+            "in 4m 30s", "est. savings $$0.075", "Usage unavailable", "running usage excluded"] {
+            assert flat.contains(metric)
+        }
+        assert !text.contains("hidden-model") && !text.contains("do-not-count-twice")
+        assert text.count("finder") == 5
+        let ordered = ["¥2.0000  扫描界面", "¥1.0000  扫描工具", "$$4.2000  美元", "$$0.0000  免费", "—  未知"]
+        let at = 0u64
+        for row in ordered {
+            let .Ok(found) = try std.text.find_from(text, row, at) else { assert false; return }
+            at = found + row.len()
+        }
+    }
+    assert stats == before
+}
+
+test "inspector status distinguishes empty, older records, warm-only usage and raw Bedrock counts" {
+    let empty = tui_test_stats(json.obj([]), 40)
+    assert empty.contains("Total cost  unavailable") && empty.contains("No settled usage") && empty.contains("No settled runs")
+    let warm = tui_test_stats(json.parse(r#"{"usage":{"total_tokens":100,"input_cost":3},
+        "cache_warm_usage":[{"input_cost":3}],"cache_warming":{"mode":"streaming","state":"inactive",
+        "reason":"低于阈值","expected_savings":0.075}}"#), 40)
+    assert warm.contains("Total cost  USD 3.0000") && warm.contains("inactive (低于阈值)")
+    assert !warm.contains("est. savings") && !warm.contains("legacy")
+    let old = tui_test_stats(json.parse(r#"{"by_model":[{"model_name":"兼容模型","provider":"old-provider",
+        "usage":{"input_tokens":20,"cached_tokens":70,"cache_write_tokens":10,"output_tokens":5,
+        "reasoning_tokens":6,"context_size":10,"context_limit":100000,"input_cost":1}}]}"#), 80)
+    assert old.contains("Agent attribution unavailable (legacy)") && old.contains("兼容模型 via old-provider")
+    assert old.contains("in 20 · cache 70 (70%) · cache write 10 · out 0 · thought 6")
+    assert !old.contains("ctx ") && !old.contains("Main agent")
+    let total = tui_test_stats(json.parse(r#"{"usage":{"total_tokens":100,"currency":"EUR","input_cost":1}}"#), 40)
+    assert total.contains("All agents") && total.contains("Total cost  EUR 1.0000")
+    let raw = tui_test_stats(json.parse(r#"{"usage":{"input_tokens":20,"output_tokens":6}}"#), 40)
+    assert raw.contains("All agents") && raw.contains("in 20 · out 6") && raw.contains("1 unknown")
+    assert tui_inspect_cost(json.parse(r#"{"input_cost":0}"#)).is_none()
+}
+
+test "inspector context allocates only occupied cells and keeps reserve separate from used" {
+    let categories: Vec<flow.Allocation> = [
+        .{ kind: .System, tokens: 5000 }, .{ kind: .Messages, tokens: 15000 },
+        .{ kind: .Reserve, tokens: 20000 }, .{ kind: .Free, tokens: 160000 },
+    ]
+    let cells = tui_inspect_cells(categories, 200000, 200)
+    assert tui_width(cells) == 200 && cells.count("◆") == 5 && cells.count("█") == 15
+    assert cells.count("▒") == 20 && cells.count("·") == 160
+    assert tui_inspect_cells(categories, 0, 200).count("█") == 75
+    assert tui_inspect_cells(categories, 10000, 200).count("·") == 0
+    assert tui_inspect_cells(categories, 20000000, 200).count("·") == 200
+    assert tui_inspect_cells([], 0, 200).count("·") == 200
+    assert tui_inspect_cells(categories, 200000, 38) == "◆███▒▒▒▒${std.text.repeat("·", 30)}"
+    let report = flow.ContextUsage { used: 20000, limit: 200000, categories }
+    let text = context_usage(report, 80)
+    assert text.contains("20k/200k tokens (10.0%)") && text.contains("Autocompact reserve")
+    assert text.contains("Estimated locally") && text.contains("80.0%")
+    report.calibrated = true
+    report.limit = 0
+    let unknown = context_usage(report, 40)
+    assert !unknown.contains("%") && !unknown.contains("Estimated") && unknown.contains("limit unknown")
+}
+
+test "inspector wraps unicode paths and labels without leaking control sequences or dropping graphemes" {
+    let model = "模型-${std.text.repeat("中文👩‍💻é", 15)}-end"
+    let path = "项目/${std.text.repeat("深层-📁/", 9)}AGENTS.md"
+    let id = std.text.repeat("abcdef12", 8)
+    let events = "/isolated/$path/$id/events.jsonl"
+    let task = json.obj([("description", json.s("检查 $path")), ("model_name", json.s(model)), ("usage", json.obj([("input_cost", json.f(1.0))]))])
+    let stats = json.obj([("sub_agent_runs", json.arr([task])), ("session_id", json.s(id)), ("events_file_path", json.s(events))])
+    let usage = flow.ContextUsage {
+        model_label: "\x1b[31m$model\x1b[0m", model_name: "hidden", model_id: id.clone(), used: 1500, limit: 1000,
+        categories: [.{ kind: .Memory, tokens: 2000, entries: [(path.clone(), 1500), ("README", 500)] }],
+    }
+    for width in [40u64, 80u64, 120u64] {
+        for view in [tui_test_stats(stats, width), context_usage(usage, width)] {
+            tui_inspect_check(view, width)
+            let compact = view.replace(" ", "").replace("\n", "")
+            assert compact.contains(model) && compact.contains(id) && compact.contains(path)
+            assert view.count("👩‍💻") == 15 && view.count("é") == 15
+            assert !view.contains("hidden") && !view.contains("[31m")
+            if view.starts_with("Session status") { assert compact.contains(events) }
+            else {
+                assert compact.contains("1.5k/1ktokens(150.0%)") && compact.contains("Memoryfiles·2files·2ktokens")
+                assert compact.contains("AGENTS.md1.5k") && compact.contains("README500")
+            }
+        }
+    }
+}

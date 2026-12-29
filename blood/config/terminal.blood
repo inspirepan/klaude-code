@@ -1,0 +1,54 @@
+namespace cfg
+
+priv struct CfgPalette {
+    name: str = ""
+    primary: str = ""
+    error: str = ""
+    id: str = ""
+    params: str = ""
+}
+
+priv fn cfg_palette(theme: str) -> CfgPalette needs { std.sys.Stdio, std.sys.Env } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    if !std.sys.Stdio.is_tty(1) || term == "dumb" || term == "unknown" || std.sys.Env.var("NO_COLOR") is .Some(_) { return .{} }
+    let bg = (std.sys.Env.var("COLORFGBG") ?? "").split(";")
+    let light = theme == "light" || (theme == "" && cfg_in(bg[bg.len() - 1], ["7", "15"]))
+    if cfg_in(std.sys.Env.var("COLORTERM") ?? "", ["truecolor", "24bit"]) {
+        if light { return CfgPalette { name: "38;2;42;144;144", primary: "1;38;2;184;134;11", error: "38;2;184;56;56",
+            id: "38;2;45;107;168", params: "38;2;102;126;144" } }
+        return CfgPalette { name: "38;2;77;184;184", primary: "1;38;2;232;176;64", error: "38;2;215;95;95",
+            id: "38;2;91;159;212", params: "38;2;153;170;187" }
+    }
+    if term.contains("256color") {
+        if light { return CfgPalette { name: "38;5;30", primary: "1;38;5;136", error: "38;5;131", id: "38;5;25", params: "38;5;66" } }
+        return CfgPalette { name: "38;5;73", primary: "1;38;5;179", error: "38;5;167", id: "38;5;74", params: "38;5;109" }
+    }
+    if light { return CfgPalette { name: "36", primary: "1;33", error: "33", id: "36", params: "90" } }
+    CfgPalette { name: "36", primary: "1;93", error: "91", id: "37", params: "37" }
+}
+
+priv fn cfg_ink(palette: CfgPalette, code: str, text: str) -> str {
+    if palette.name == "" || text == "" { return text.clone() }
+    "\x1b[${code}m$text\x1b[0m"
+}
+
+priv fn cfg_width(text: str) -> u64 {
+    if !text.contains("\x1b") { return std.text.str_width(text) }
+    let bytes = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(text, mut pending, .All, mut bytes)
+    std.text.str_width(bytes.into_str_lossy())
+}
+
+priv fn cfg_columns() -> u64 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    let cols = std.num.parse_u64(std.sys.Env.var_non_empty("COLUMNS") ?? "") ?? 0
+    if cols != 0 { return cols }
+    if std.sys.Stdio.is_tty(1) {
+        let fd = std.os.from_raw(1)
+        let size = (try std.sys.Tty.winsize(fd)).ok()
+        let _ = std.os.into_raw(move fd)
+        if size is .Some(win) && win.cols > 0 { return win.cols.to_u64() }
+    }
+    80
+}
+

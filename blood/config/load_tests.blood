@@ -1,0 +1,189 @@
+namespace cfg
+
+pub fn fixture(source: str, auth: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/fixture/.klaude")?
+    std.sys.write_text("/fixture/.klaude/klaude-config.yaml", source)?
+    std.sys.write_text("/fixture/.klaude/klaude-auth.json", auth)?
+    load("/fixture")
+}
+
+pub fn fixture_install(builtin: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/fixture")
+    std.sys.Env.Test.set("KLAUDE_ASSETS", "/assets")
+    std.sys.Fs.make_dir_all("/assets/config/assets")?
+    std.sys.write_text("/assets/config/assets/builtin_config.yaml", builtin)?
+}
+
+test "config validates only supplied fields and normalizes preferences, lists, roles and warming" {
+    let source = """
+        main_model: '  opus  '
+        compact_model: [local, '', '  one  ']
+        fast_model: '   '
+        cache_warming: off
+        sub_agent_models: { FINDER: '  haiku ', ' Code-Reviewer ': [a, b], obsolete: c, general-purpose: '' }
+        provider_list:
+          - provider_name: custom
+            protocol: responses
+            model_list:
+              - model_id: test
+                supported_efforts: [off, low, high]
+                model_alias: [' legacy ', '', 123]
+                max_tokens: '45'
+                supports_vision: 'false'
+                ignored: nope
+        """
+    let v = parse_yaml(source, "test")
+    assert json.str(v, "error") == ""
+    assert json.str(v, "main_model") == "opus" && json.str(v, "cache_warming") == "off"
+    assert !json.has(v, "fast_model") && format_preference(json.get(v, "compact_model")) == "local > one"
+    assert json.get(v, "sub_agent_models").encode() == r#"{"finder":"haiku","code-reviewer":["a","b"]}"#
+    let p = json.array(v, "provider_list")
+    let m = json.array(p[0], "model_list")
+    assert json.str(m[0], "model_name") == "test"
+    assert json.get(m[0], "model_alias").encode() == r#"["legacy","123"]"#
+    assert json.get(m[0], "supported_efforts").encode() == r#"["off","low","high"]"#
+    assert json.u64(m[0], "max_tokens") == 45 && !json.bool(m[0], "supports_vision")
+    assert !json.has(m[0], "ignored") && !json.has(m[0], "disabled")
+    assert json.str(parse_yaml("cache_warming: sometimes", "test"), "cache_warming") == "streaming"
+}
+
+test "config validation reports field locations, typo hints and safe parse errors" {
+    let cases: Vec<(str, str)> = [
+        ("provider_list: [{provoder_name: x}]", "did you mean 'provider_name'? (found 'provoder_name')"),
+        ("provider_list: [{provider_name: x, protocol: bogus, api_key: private}]", "provider_list[0].protocol"),
+        ("provider_list: [{provider_name: GitHub-copilot}]", "support has been removed"),
+        ("provider_list: [{provider_name: x, model_list: [{}]}]", "model_name or model_id"),
+        ("provider_list: [{provider_name: x, model_list: [{model_id: x, thinking: {type: bogus}}]}]", "model_list[0].thinking.type"),
+        ("provider_list: [{provider_name: x, model_list: [{model_id: x, speeds: {fast: 42}}]}]", "speeds.fast"),
+        ("provider_list: [{provider_name: x, model_list: [{model_id: x, cost: {peak: {windows: ['25:30-02:00']}}}]}]", "invalid time window"),
+        ("provider_list: [{provider_name: x, model_list: [{model_id: x, provider_routing: {sort: speed}}]}]", "provider_routing.sort"),
+        ("model_efforts: {a: deep}", "model_efforts.a"),
+        ("web_search: {providers: [{provider: bogus}]}", "web_search.providers[0].provider"),
+        ("web_search: {providers: 42}", "web_search.providers"),
+        ("main_model: {}", "main_model"),
+        ("provider_list: [", "YAML parse error"),
+    ]
+    for pair in cases {
+        let error = json.str(parse_yaml(pair.0, "/test.yaml"), "error")
+        assert error.contains(pair.1)
+        assert error.contains("/test.yaml") && error.contains("klaude config") && !error.contains("private")
+    }
+}
+
+test "config auth env tries each variable in order and retains literal or absent values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("B", "real-b")
+        let store = json.parse(r#"{"env":{"A":"stored-a","B":"stored-b","NUMBER":12}}"#)
+        assert resolve_env(r#"${A|B}"#, store).as_str() == .Some("stored-a")
+        std.sys.Env.Test.set("A", "real-a")
+        assert resolve_env(r#"${A|B}"#, store).as_str() == .Some("real-a")
+        std.sys.Env.Test.set("A", "")
+        assert resolve_env(r#"${A|B}"#, store).as_str() == .Some("stored-a")
+        assert resolve_env(r#"${C|B}"#, store).as_str() == .Some("real-b")
+        assert resolve_env(r#"${NUMBER}"#, store).as_str() == .Some("12")
+        assert resolve_env(r#"${MISSING}"#, store).is_null()
+        for text in [r#"${A|}"#, r#"${A-B}"#, r#"test${A}"#, r#"${8bad}"#, "literal", ""] {
+            assert resolve_env(text, store).as_str() == .Some(text.clone())
+        }
+    }
+}
+
+test "config load merges actual builtin model overrides, web chain and stored credentials" {
+    let builtin = provide { std.sys.SystemFs, std.sys.SystemEnv } { kc.asset("config/assets/builtin_config.yaml") }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(builtin)?
+        std.sys.Env.Test.set("AWS_REGION", "eu-west-2")
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "test-go")
+        let source = """
+            provider_list:
+            - provider_name: openai
+              model_list:
+              - model_name: gpt-6.3-astra
+                model_id: custom
+                speeds:
+                  ultra: { service_tier: ultra }
+              - model_name: gone
+            - provider_name: aws-bedrock
+              aws_profile: profile
+            - provider_name: stale
+            - provider_name: youtu-anthropic
+              disabled: false
+            web_search:
+              providers: [{provider: openai}, {provider: brave}]
+            """
+        let auth = r#"{"env":{"OPENAI_API_KEY":"test-o","BRAVE_API_KEY":"test-b"},"chatgpt":{"access_token":"private","client_id":"id","refresh_token":"refresh","expires_at":1}}"#
+        let cfg = fixture(source, auth)?
+        assert json.str(cfg, "error") == ""
+        let p = json.array(cfg, "provider_list")
+        assert p.len() == 12 && json.str(p[0], "provider_name") == "openai"
+        assert provider_available(p[0]) && provider_available(p[1])
+        assert json.str(p[1], "aws_region") == "eu-west-2" && !json.bool(p[2], "disabled")
+        let m = json.array(p[0], "model_list")
+        assert json.str(m[0], "model_label") == "" && json.str(m[0], "model_id") == "custom"
+        assert json.get(m[0], "speeds").len() == 2 && json.u64(m[0], "max_tokens") == 128000
+        assert provider_available(cfg_by_name(p, "provider_name", "chatgpt"))
+        assert !cfg.encode().contains("private")
+        assert json.str(cfg_by_name(p, "provider_name", "opencode-go"), "api_key") == "test-go"
+        assert json.array(cfg, "warnings").len() == 2
+        let search = json.array(json.get(cfg, "web_search"), "providers")
+        assert search.len() == 2 && json.str(search[0], "api_key") == "test-o"
+        assert json.str(search[0], "base_url") == "https://api.openai.com/v1"
+        assert json.str(search[1], "api_key") == "test-b"
+    }
+}
+
+test "config load picks up edits, empty sections, missing credentials and malformed store" {
+    let builtin = provide { std.sys.SystemFs, std.sys.SystemEnv } { kc.asset("config/assets/builtin_config.yaml") }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture_install(builtin)?
+        let first = load("/fixture")
+        assert !json.has(first, "error") && json.get(first, "main_model").is_null()
+        for p in json.array(first, "provider_list") { assert !provider_available(p) }
+        let stamp = fingerprint("/fixture")
+        let second = fixture("web_search: {}", "bad auth")?
+        assert json.array(json.get(second, "web_search"), "providers").len() == 5
+        assert stamp != fingerprint("/fixture")
+        let third = fixture("web_search: {providers: []}", r#"{"chatgpt":{"access_token":"x"}}"#)?
+        assert json.array(json.get(third, "web_search"), "providers").is_empty()
+        for p in json.array(third, "provider_list") { assert !provider_available(p) }
+    }
+}
+
+test "config Bedrock requires a region and either a profile or both explicit keys" {
+    provide { std.sys.Env.Test } {
+        let p = json.obj([("provider_name", json.s("aws")), ("protocol", json.s("bedrock")), ("aws_region", json.s("$${REGION}")),
+            ("aws_access_key", json.s("$${ID}")), ("aws_secret_key", json.s("$${SECRET}")), ("aws_profile", json.s("$${PROFILE}"))])
+        let cases: Vec<(str, bool)> = [
+            (r#"{"PROFILE":"work"}"#, false), (r#"{"REGION":"west"}"#, false),
+            (r#"{"REGION":"west","ID":"test"}"#, false), (r#"{"REGION":"west","PROFILE":"work"}"#, true),
+            (r#"{"REGION":"west","ID":"test","SECRET":"fake"}"#, true),
+        ]
+        for pair in cases {
+            let provider = p.clone()
+            cfg_resolve_credentials(mut provider, json.obj([("env", json.parse(pair.0))]))
+            assert provider_available(provider) == pair.1
+            json.set(mut provider, "disabled", json.b(true))
+            assert !provider_available(provider)
+        }
+    }
+}
+
+test "config ChatGPT credentials are validated without exposing token data or requiring a fresh token" {
+    let state = json.parse(r#"{"client_id":"fixture","access_token":"sensitive","refresh_token":"fake","expires_at":"1"}"#)
+    assert cfg_chatgpt_signed_in(state)
+    for field in ["client_id", "access_token", "refresh_token", "expires_at"] {
+        let broken = state.clone()
+        json.remove(mut broken, field)
+        assert !cfg_chatgpt_signed_in(broken)
+    }
+    let broken = state.clone()
+    json.set(mut broken, "scopes", json.arr([json.u(5)]))
+    assert !cfg_chatgpt_signed_in(broken)
+    let provider = json.obj([("provider_name", json.s("chatgpt")), ("protocol", json.s("chatgpt_oauth"))])
+    provide { std.sys.Env.Test } {
+        cfg_resolve_credentials(mut provider, json.obj([("chatgpt", state.clone())]))
+    }
+    assert provider_available(provider)
+    assert !provider.encode().contains("sensitive") && !json.has(provider, "access_token")
+}
+

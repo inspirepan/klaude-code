@@ -1,0 +1,25 @@
+#!/bin/sh
+# The original Python application is a test oracle only.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+binary=${KLAUDE_BIN:-"$root/build/klaude"}
+[ -x "$binary" ] || { echo "Run make blood first" >&2; exit 1; }
+binary=$(realpath "$binary")
+uv=${UV:-uv}
+export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/blood"}
+export BLOOD_PKG_CACHE=${BLOOD_PKG_CACHE:-"$BLOOD_CACHE_DIR/v1/pkgs"}
+export KLAUDE_PROCESS_BINARY="$binary" KLAUDE_HEADLESS_REAL="$binary" TUI_CLI="$binary"
+export PYTHONDONTWRITEBYTECODE=1
+base=tests/blood
+
+"$uv" run --frozen python -m pytest --import-mode=importlib -m 'not network' -q --tb=short \
+    "$base"/peer "$base"/session "$base"/tasks "$base"/tui/location_test.py "$base"/tui/history_test.py \
+    "$base"/entry/compare_entry.py "$base"/diagnostics/check.py "$base"/headless/compare.py \
+    "$base"/process/compare.py "$base"/sequence/compare.py "$base"/llm/process.py "$base"/auth/runtime.py
+for probe in config/check files/check prompts/check auth/check llm/compare llm/ws_local \
+             retrieval/compare hints/compare inspector/compare tui/check; do
+    echo "==> $probe"
+    "$uv" run --frozen python "$base/$probe.py"
+done
+"$uv" run --frozen python "$base/background/compare.py" --cli "$binary"

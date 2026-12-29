@@ -1,0 +1,193 @@
+namespace prompts
+
+priv fn prompt_reference_tokens(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from("@", from) ?? break
+        from = at + 1
+        if at > 0 {
+            let previous = text.decode_char(text.char_start_before(at)).c
+            // Read line numbers use a right arrow as their separator.
+            if previous != 0x2192 && !kc.at_boundary(previous) { continue }
+        }
+        if from == text.len() { break }
+        if text.byte(from) == '"' {
+            let end = text.find_from("\"", from + 1) ?? from
+            if end > from + 1 {
+                tokens.push(text[from + 1..end].clone())
+                from = end + 1
+                continue
+            }
+        }
+        let end = text.len()
+        for pair in text[from..text.len()].char_indices() {
+            if kc.at_stop(pair.1) {
+                end = from + pair.0
+                break
+            }
+        }
+        if end > from { tokens.push(text[from..end].clone()) }
+        from = end
+    }
+    tokens
+}
+
+priv fn prompt_reference(raw: str, home: str, work: str) -> std.json.Value needs { std.sys.Fs } {
+    let expanded = if raw == "~" { home.clone() }
+        else if raw.starts_with("~/") { std.path.join(home, raw[2..raw.len()].clone()) }
+        else if std.path.is_abs(raw) { raw.clone() }
+        else { std.path.join(work, raw) }
+    let path = kc.resolve(expanded)
+    if kc.is_file(path) || kc.is_dir(path) { return json.obj([("file_path", json.s(path))]) }
+    let pair = expanded.rsplit_once("#L") ?? return .Null
+    let base = kc.resolve(pair.before)
+    if !kc.is_file(base) && !kc.is_dir(base) { return .Null }
+    let lines = pair.after.split("-")
+    if lines.is_empty() || lines.len() > 2 { return .Null }
+    for line in lines {
+        if line == "" { return .Null }
+        for i in 0..line.len() { if !std.text.is_ascii_digit(line.byte(i)) { return .Null } }
+    }
+    let start = lines[0].parse_i64() ?? return .Null
+    let end = lines[lines.len() - 1].parse_i64() ?? return .Null
+    if start == 0 && end == 0x7fffffffffffffff { return .Null }
+    json.obj([("file_path", json.s(base)), ("offset", json.i(start)), ("limit", json.i(end - start + 1))])
+}
+
+priv fn prompt_at_refs(home: str, work: str, inputs: Vec<std.json.Value>) -> Vec<std.json.Value>
+    needs { std.sys.Fs } {
+    let seen = std.Set.new<str>()
+    let refs: Vec<std.json.Value> = []
+    for item in inputs {
+        if !prompt_operator(item) { continue }
+        for raw in prompt_reference_tokens(prompt_join_parts(item)) {
+            let args = prompt_reference(raw, home, work)
+            if !args.is_null() && seen.insert(args.encode()) { refs.push(move args) }
+        }
+    }
+    refs
+}
+
+priv fn prompt_at_result(tool: str, args: std.json.Value, output: str) -> str {
+    PROMPT_TOOL_RESULT_TEMPLATE.replace("{tool_name}", tool)
+        .replace("{tool_args}", args.encode()).replace("{output}", output)
+}
+
+priv fn prompt_at_unchanged(path: str) -> str {
+    PROMPT_FILE_ALREADY_IN_CONTEXT_TEMPLATE.replace("{path}", path).replace("{read_tool_name}", "Read")
+}
+
+priv fn prompt_quoted_path(path: str) -> str {
+    let safe = std.bytes.of_str("_@%+=:,./-")
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !safe.contains(byte) {
+            return "'${path.replace("'", "'\"'\"'")}'"
+        }
+    }
+    path.clone()
+}
+
+// Render an ls result directly. A reference must never execute shell input.
+priv fn prompt_list_directory(mut tracker: std.json.Value, path: str) -> str needs { std.sys.Fs } {
+    let args = json.parse(PROMPT_LIST_ARGS)
+    json.set(mut args, "command", json.s("ls ${prompt_quoted_path(path)}"))
+    let stat = std.sys.Fs.stat(path) ?? return ""
+    let status = json.get(tracker, path)
+    json.set(mut status, "mtime", json.f(stat.modified.ns.to_f64() / 1_000_000_000.0))
+    json.set(mut status, "is_directory", json.b(true))
+    json.set(mut status, "content_sha256", .Null)
+    json.set(mut tracker, path, status)
+    let entries = std.sys.Fs.list(path) catch {
+        e => return prompt_at_result("Bash", args, "ls: $path: ${e.kind.message()}"),
+    }
+    let names: Vec<str> = []
+    for entry in entries { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } }
+    names.sort()
+    prompt_at_result("Bash", args, std.text.join(names, "\n"))
+}
+
+priv fn prompt_unwrap(message: std.json.Value) -> str {
+    let text = prompt_join_parts(message)
+    if !text.starts_with("<system-reminder>") || !text.ends_with("</system-reminder>") { return text }
+    text["<system-reminder>".len()..text.len() - "</system-reminder>".len()].trim_end()
+}
+
+pub fn references(mut tracker: std.json.Value, home: str, work: str, id: str,
+    inputs: Vec<std.json.Value>, refresh: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let refs = prompt_at_refs(home, work, inputs)
+    if refs.is_empty() { return .Null }
+    let blocks: Vec<str> = []
+    let ops: Vec<std.json.Value> = []
+    let images: Vec<std.json.Value> = []
+    let image_paths: Vec<str> = []
+    let loaded_files: Vec<std.json.Value> = []
+    let directories: Vec<str> = []
+    let summary = files.empty_summary()
+    for args in refs {
+        let path = json.str(args, "file_path")
+        if kc.is_dir(path) {
+            let listing = prompt_list_directory(mut tracker, path)
+            if listing == "" { continue }
+            blocks.push(move listing)
+            ops.push(json.obj([("operation", json.s("List")), ("path", json.s("$path/"))]))
+            let memories = nearby_memory(mut tracker, [path.clone()], work)
+            if !memories.is_null() {
+                blocks.push(prompt_unwrap(memories))
+                for item in json.array(json.get(memories, "ui_extra"), "items") {
+                    loaded_files.append_move(json.array(item, "files"))
+                }
+            }
+            directories.push(move path)
+            continue
+        }
+        ops.push(json.obj([("operation", json.s("Read")), ("path", json.s(path))]))
+        let status = json.get(tracker, path)
+        let can_reuse = !refresh && !json.has(args, "offset") && json.bool(status, "read_complete")
+            && !json.get(status, "mtime_ns").is_null() && !json.get(status, "content_sha256").is_null()
+        if can_reuse && prompt_matches_stat(status, path) {
+            blocks.push(prompt_at_unchanged(path))
+            continue
+        }
+        if refresh && json.bool(status, "read_complete") {
+            json.set(mut status, "read_complete", json.b(false))
+            json.set(mut tracker, path, status)
+        }
+        let reply = files.call_session("Read", args, work, id, mut tracker, mut summary)
+        // Read refreshed the fingerprint. A timestamp change alone does not invalidate context.
+        if can_reuse && json.str(reply, "status") == "success"
+            && json.str(json.get(tracker, path), "content_sha256") == json.str(status, "content_sha256") {
+            blocks.push(prompt_at_unchanged(path))
+            continue
+        }
+        blocks.push(prompt_at_result("Read", args, json.str(reply, "output_text")))
+        let before = images.len()
+        for part in json.array(reply, "parts") {
+            let kind = json.str(part, "type")
+            if kind == "image_file" || kind == "image_url" { images.push(part.clone()) }
+        }
+        if images.len() > before { image_paths.push(move path) }
+    }
+    if blocks.is_empty() { return .Null }
+    let ui: Vec<std.json.Value> = [json.obj([("type", json.s("at_file_ops")), ("ops", json.arr(ops))])]
+    if !directories.is_empty() {
+        let nested = nested_listing(mut tracker, skills_near(directories, work))
+        if !nested.is_null() {
+            blocks.push(prompt_unwrap(nested))
+            ui.append_move(json.array(json.get(nested, "ui_extra"), "items"))
+        }
+    }
+    if !image_paths.is_empty() {
+        ui.push(json.obj([("type", json.s("at_file_images")), ("paths", prompt_string_array(image_paths))]))
+    }
+    if !loaded_files.is_empty() { ui.push(json.obj([("type", json.s("memory_loaded")), ("files", json.arr(loaded_files))])) }
+    let text = "<system-reminder>${std.text.join(blocks, "\n\n")}\n</system-reminder>"
+    let message = prompt_developer(text, "append", ui)
+    if !images.is_empty() {
+        let parts = json.array(message, "parts")
+        parts.append_move(move images)
+        json.set(mut message, "parts", json.arr(parts))
+    }
+    message
+}

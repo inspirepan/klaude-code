@@ -1,0 +1,359 @@
+namespace tui
+
+priv struct TuiStyle {
+    theme: TuiTheme = .Dark
+    width: u64 = 80
+    expanded: bool = false
+    details: bool = false
+    work_dir: str = ""
+    model: str = ""
+}
+
+priv fn tui_wrap_line(s: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from = 0u64
+    let cells = 0u64
+    let at = 0u64
+    while at < s.len() {
+        if s.byte(at) == 27 {
+            at = tui_max(at + 1, ansi.sequence_end(s, at))
+            continue
+        }
+        let end = s.next_grapheme(at)
+        let w = std.text.grapheme_width(s[at..end])
+        if cells > 0 && cells + w > width {
+            lines.push(s[from..at].clone())
+            from = at
+            cells = 0
+        }
+        at = end
+        cells += w
+    }
+    lines.push(s[from..].clone())
+    lines
+}
+
+priv fn tui_clean(s: str) -> str { tui_sanitize(tui_plain(s)) }
+
+priv fn tui_hanging(s: str, width: u64, prefix: str, continuation: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    let available = width.saturating_sub(tui_width(continuation))
+    for line in s.split("\n") {
+        for part in tui_wrap_line(line, available) {
+            if rows.len() == 0 { rows.push("$prefix$part") }
+            else { rows.push("$continuation$part") }
+        }
+    }
+    rows
+}
+
+priv fn tui_code_tone(token: syntax.Tone) -> TuiTone {
+    match token {
+        .Keyword => .Purple
+        .StringLit => .Green
+        .Comment => .Dim
+        .Number | .Constant => .Yellow
+        .Function | .Type | .Info => .Blue
+        .Property | .Variable | .Parameter => .Cyan
+        .Addition => .Added
+        .Deletion => .Removed
+        .Plain | .Space | .Punctuation | .Operator => .Normal
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TuiShellWord { Command, Subcommand, Argument }
+
+priv fn tui_shell_tone(mut next: TuiShellWord, token: syntax.Tone, word: str) -> TuiTone {
+    if token == .Space { return .Normal }
+    if token == .StringLit { return .Purple }
+    if token == .Comment { return .Dim }
+    if word == "&&" || word == "||" || word == "|" || word == ";" || word == "&" {
+        next = .Command
+        return .BashOperator
+    }
+    if next == .Argument || (next == .Subcommand && word.starts_with("-")) { return .BashArgument }
+    let command = next == .Command
+    next = .Argument
+    if command {
+        match word {
+            "git" | "jj" | "hg" | "svn" | "docker" | "docker-compose" | "podman" | "kubectl" | "helm" |
+            "npm" | "yarn" | "pnpm" | "cargo" | "uv" | "pip" | "poetry" | "brew" | "apt" | "apt-get" |
+            "dnf" | "yum" | "pacman" | "aws" | "gcloud" | "az" | "go" | "rustup" | "python" | "ruby" |
+            "gh" | "systemctl" | "launchctl" | "supervisorctl" => next = .Subcommand
+            _ => ()
+        }
+    }
+    .ShellWord
+}
+
+// Lex each physical line once. Reopen styles on each wrapped row.
+priv fn tui_highlight(text: str, language: str, width: u64, theme: TuiTheme, command: bool = false) -> Vec<str> {
+    let rows: Vec<str> = []
+    let color = theme != .Plain && language != ""
+    let lang = if color && syntax.lang_from_name(language) == .Plain { "generic" } else { language.clone() }
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    for line in text.lines() {
+        if color { syntax.lex_line(mut lexer, line, mut spans) }
+        let index = 0u64
+        let next = TuiShellWord.Command
+        let tone = TuiTone.Normal
+        let at = 0u64
+        for piece in tui_wrap_line(line, width) {
+            if !color { rows.push(piece.clone()); continue }
+            let end = at + piece.len()
+            let out = ""
+            while at < end {
+                let span = spans[index]
+                let stop = tui_min(end, span.end)
+                if span.start == at {
+                    tone = if command { tui_shell_tone(mut next, span.tone, line[at..span.end]) }
+                        else { tui_code_tone(span.tone) }
+                }
+                out.push(tui_paint(theme, tone, line[at..stop].clone()))
+                if stop == span.end { index += 1 }
+                at = stop
+            }
+            rows.push(out)
+        }
+    }
+    rows
+}
+
+priv fn tui_diagram(body: str, width: u64, theme: TuiTheme) -> Vec<str> {
+    // A spare column and row expose clipped diagrams without hiding their source.
+    let graph = mermaid.render_text(body, mermaid.TextOptions {
+        max_cols: width + 1, max_rows: 121
+        limits: mermaid.Limits { max_input_bytes: 65536, max_nodes: 128, max_edges: 512, max_subgraphs: 24, max_depth: 6 }
+    }) ?? ""
+    let rows = graph.lines()
+    let fits = !rows.is_empty() && rows.len() <= 120
+    for line in rows { if tui_width(line) > width { fits = false; break } }
+    if fits { return rows }
+    if width < 10 { return tui_hanging(body, width, "", "") }
+    let title = tui_clip(" mermaid: ${body.split_whitespace()[0]} ", width - 2)
+    let lines = tui_hanging(body.trim_start(), width - 4, "", "")
+    let n = tui_min(width - 4, tui_width(title))
+    for line in lines { n = tui_max(n, tui_width(line)) }
+    let bar = tui_paint(theme, .Rule, "│")
+    let border = std.text.repeat("─", n + 2 - tui_width(title))
+    rows = [tui_paint(theme, .Rule, "╭$title$border╮")]
+    for line in lines { rows.push("$bar $line${std.text.repeat(" ", n - tui_width(line))} $bar") }
+    rows.push(tui_paint(theme, .Rule, "╰${std.text.repeat("─", n + 2)}╯"))
+    if graph != "" {
+        rows.push("")
+        let hint = "This diagram is too wide to draw here, so the source is shown instead."
+        for line in tui_wrap_line(hint, width) { rows.push(tui_paint(theme, .Dim, line)) }
+    }
+    rows
+}
+
+priv fn tui_fence(line: str) -> str {
+    let body = line.trim_start()
+    if line.len() - body.len() > 3 { return "" }
+    if !body.starts_with("```") && !body.starts_with("~~~") { return "" }
+    let n = 3u64
+    while n < body.len() && body.byte(n) == body.byte(0) { n += 1 }
+    body[0..n].clone()
+}
+
+priv fn tui_code_block(text: str, language: str, width: u64, theme: TuiTheme, closed: bool) -> Vec<str> {
+    let body = text.trim_end()
+    if body == "" { return [] }
+    let rows: Vec<str> = []
+    if closed && std.text.lower(language) == "mermaid" { return tui_diagram(body, width, theme) }
+    let lang = if language == "text" { "" } else { language.clone() }
+    let name_width = tui_width(lang)
+    let fits = lang == "" || name_width + 5 <= width
+    let n = if fits { tui_max(16, name_width + 6) } else { tui_min(width, name_width) }
+    let code = tui_highlight(body, lang, width, theme)
+    for line in code { n = tui_max(n, tui_width(line)) }
+    n = tui_min(n, width)
+    let bar = tui_paint(theme, .Rule, std.text.repeat("─", n))
+    if lang == "" { rows.push(bar.clone()) }
+    else if !fits { rows.push(tui_paint(theme, .Grey, tui_clip(lang, width))) }
+    else {
+        let start = tui_paint(theme, .Rule, "── ")
+        let end = tui_paint(theme, .Rule, std.text.repeat("─", n.saturating_sub(name_width + 4)))
+        rows.push("$start${tui_paint(theme, .Grey, lang)} $end")
+    }
+    for line in move code { rows.push(line) }
+    if closed { rows.push(bar) }
+    rows
+}
+
+priv struct TuiMarkup {
+    section: bool = false
+    quote: u64 = 0
+    widths: Vec<u64> = []
+    marker: str = ""
+    gap: bool = false
+    rows: Vec<str> = []
+}
+
+priv fn tui_markdown_prefix(state: TuiMarkup, theme: TuiTheme, heading: bool) -> (str, str) {
+    let indent = if state.section && !heading { "  " } else { "" }
+    if state.quote > 0 { indent.push(std.text.repeat(tui_paint(theme, .Grey, "▌ "), state.quote)) }
+    let cells = 0u64
+    for n in state.widths { cells += n }
+    let rest = "$indent${std.text.repeat(" ", cells)}"
+    if heading { return ("$indent${tui_paint(theme, .Blue, "▶ ")}", "$indent  ") }
+    let left = std.text.repeat(" ", cells.saturating_sub(tui_width(state.marker)))
+    ("$indent$left${state.marker}", rest)
+}
+
+priv fn tui_markdown_item(mut state: TuiMarkup, kind: md.ListKind, task: md.TaskState,
+    position: md.ItemPosition, theme: TuiTheme) {
+    let marker = match kind {
+        .Bullet => match task {
+            .None => " • "
+            .Checked => " ✓ "
+            .Unchecked => " ☐ "
+        }
+        .Ordered { start } => " $start "
+    }
+    if position is .Next { let _ = state.widths.try_pop() }
+    state.widths.push(tui_width(marker))
+    state.marker = tui_paint(theme, if task == .Checked { .Green } else { .Blue }, marker)
+}
+
+priv fn tui_fence_closed(source: str, span: md.Span) -> bool {
+    if span.end > source.len() || span.end <= span.start { return false }
+    let raw = source[span.start..span.end].clone()
+    let lines = raw.lines()
+    if lines.is_empty() { return false }
+    let opening = tui_fence(lines[0])
+    if opening == "" { return true }
+    let last = lines[lines.len() - 1].trim()
+    lines.len() > 1 && last.starts_with(opening) && last.trim_matches(opening[0..1]) == ""
+}
+
+priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md.Inlines, style: TuiStyle, source: str) {
+    let theme = style.theme
+    for i in 0..batch.events.len() {
+        let block = batch.events[i]
+        match block {
+            .Item { kind, task, position } => {
+                tui_markdown_item(mut state, kind, task, position, theme)
+                continue
+            }
+            .EndItem => { state.marker = ""; continue }
+            .EndList { count, .. } => {
+                state.widths.truncate(state.widths.len().saturating_sub(count))
+                state.marker = ""
+                state.gap = state.widths.is_empty() && state.quote == 0
+                continue
+            }
+            .Quote { count } => { state.quote += count; continue }
+            .EndQuote { count } => {
+                state.quote = state.quote.saturating_sub(count)
+                state.gap = state.quote == 0 && state.widths.is_empty()
+                continue
+            }
+            _ => ()
+        }
+        let heading = block is .Heading { .. }
+        let (first, rest) = tui_markdown_prefix(state, theme, heading)
+        let width = tui_max(1, style.width.saturating_sub(2 + tui_width(rest)))
+        let lines: Vec<str> = []
+        match block {
+            .Heading { level, text } => {
+                state.section = true
+                let pieces = tui_inlines(mut parser, text.slice(batch.text), width.saturating_sub(if level == 1 { 1 } else { 0 }), theme)
+                for part in pieces {
+                    let label = if level == 1 { " $part" } else { part.clone() }
+                    lines.push(tui_paint(theme, .Bold, label))
+                }
+            }
+            .Para { text, .. } => lines = tui_inlines(mut parser, text.slice(batch.text), width, theme)
+            .Code { info, text } => {
+                let name = tui_single(std.text.from_utf8_lossy(info.slice(batch.text)).split_whitespace().get(0) ?? "")
+                let content = tui_sanitize(std.text.from_utf8_lossy(text.slice(batch.text)))
+                lines = tui_code_block(content, name, width, theme, tui_fence_closed(source, batch.sources[i]))
+            }
+            .Rule => lines.push(tui_paint(theme, .Rule, std.text.repeat("-", width)))
+            .Table { text, layout } => {
+                lines = tui_table(mut parser, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, width, theme)
+            }
+            .Raw { text } => {
+                let raw = std.text.from_utf8_lossy(text.slice(batch.text)).trim()
+                if raw.starts_with("<thinking>") {
+                    let body = raw.replace("<thinking>", "").replace("</thinking>", "").trim()
+                    for line in tui_wrap_line(body, width) { lines.push(tui_paint(theme, .Thinking, line)) }
+                }
+            }
+            _ => ()
+        }
+        if lines.is_empty() { continue }
+        if state.gap {
+            state.rows.push("")
+            if block is .Heading { level: 2, .. } { state.rows.push("") }
+        }
+        for k in 0..lines.len() {
+            state.rows.push(if k == 0 { "$first${lines[k]}" } else { "$rest${lines[k]}" })
+        }
+        state.marker = ""
+        state.gap = state.quote == 0 && state.widths.is_empty()
+    }
+}
+
+priv fn tui_markdown_rows(rows: Vec<str>, marker: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for line in rows {
+        if result.len() == 0 { result.push("$marker $line") }
+        else if line.trim() == "" { result.push("") }
+        else { result.push("  $line") }
+    }
+    result
+}
+
+priv fn tui_markdown(text: str, style: TuiStyle, marker: str) -> Vec<str> {
+    let body = tui_clean(text)
+    let state = TuiMarkup {}
+    md.parse_events(body, .Gfm) { batch, mut parser =>
+        tui_markdown_batch(mut state, batch, mut parser, style, body)
+    }
+    tui_markdown_rows(state.rows, marker)
+}
+
+// The parser commits closed blocks once. A snapshot previews only the open tail.
+priv struct TuiLiveMarkdown {
+    stream: md.EventStream = md.EventStream.new(.Gfm)
+    stable: TuiMarkup = TuiMarkup {}
+    source: str = ""
+    received: u64 = 0
+    escaped: bool = false
+    rows: Vec<str> = []
+}
+
+priv fn tui_live_markdown(mut cache: TuiLiveMarkdown, text: str, style: TuiStyle, replay: bool) {
+    if replay || text.len() < cache.received {
+        cache = TuiLiveMarkdown {}
+    }
+    if text.len() == cache.received { return }
+    let chunk = text[cache.received..].clone()
+    cache.received = text.len()
+    let marker = "●"
+    if cache.escaped || chunk.contains("\x1b") {
+        // An escape sequence may be split across network chunks.
+        cache.rows = tui_markdown(text, style, marker)
+        cache.escaped = true
+        return
+    }
+    let body = tui_sanitize(chunk)
+    cache.source.push(body)
+    cache.rows = tui_stream_step(mut cache.stream, mut cache.stable, cache.source, body, style, marker)
+}
+
+priv fn tui_stream_step(mut stream: md.EventStream, mut stable: TuiMarkup, source: str, chunk: str, style: TuiStyle, marker: str) -> Vec<str> {
+    stream.feed(chunk) { batch, mut parser =>
+        tui_markdown_batch(mut stable, batch, mut parser, style, source)
+    }
+    let preview = stream.clone()
+    let tail = stable.clone()
+    preview.finish { batch, mut parser =>
+        tui_markdown_batch(mut tail, batch, mut parser, style, source)
+    }
+    tui_markdown_rows(tail.rows, marker)
+}

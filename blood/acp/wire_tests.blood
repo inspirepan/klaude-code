@@ -1,0 +1,43 @@
+namespace acp
+
+priv fn acp_test_send(mut w: Wire, msg: str) -> std.json.Value {
+    if decode(mut w, msg) is .Send(reply) { return reply }
+    .Null
+}
+
+test "ACP negotiates v2 first and answers T3 JSON-RPC extensions without echoing them" {
+    let w = Wire {}
+    let a = acp_test_send(mut w, r#"{"jsonrpc":"2.0","id":0,"method":"session/new"}"#)
+    assert json.i64(json.get(a, "error"), "code") == -32600
+    let b = acp_test_send(mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#)
+    assert json.i64(json.get(b, "error"), "code") == -32022 && w.phase == .New
+    let c = acp_test_send(mut w, r#"{"jsonrpc":"2.0","id":1073741824,"method":"initialize","traceId":"trace","sampled":true,"params":{"protocolVersion":2,"info":{"name":"t3-code","version":"0.1.18"},"capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"t3-code","version":"0.1.18"},"clientCapabilities":{}}}"#)
+    assert json.u64(c, "id") == 1073741824 && !json.has(c, "traceId")
+    assert json.u64(json.get(c, "result"), "protocolVersion") == 2
+    assert json.str(json.get(json.get(c, "result"), "info"), "name") == "klaude"
+    assert w.phase == .Negotiated && w.client.forms
+    let d = acp_test_send(mut w, rpc("initialize", json.obj([("protocolVersion", json.u(3))]), json.s("hello")).encode())
+    assert json.str(d, "id") == "hello" && json.u64(json.get(d,"result"),"protocolVersion") == 2
+    let m = rpc("session/new", json.obj([("cwd", json.s("/tmp"))]), json.u(2))
+    assert decode(mut w, m.encode()) is .Call { op: .New, .. }
+    assert w.phase == .Active
+    assert decode(mut w, rpc("session/cancel", json.obj([])).encode()) is .Call { op: .Cancel, .. }
+    let e = acp_test_send(mut w, rpc("initialize", json.obj([]), json.u(3)).encode())
+    assert json.i64(json.get(e, "error"), "code") == -32600
+}
+
+test "ACP keystrokes, images and inline files remain in submission order" {
+    let p = json.parse(r#"{"prompt":[{"type":"text","text":"<user_request>提问</user_request>"},{"type":"image","mimeType":"image/png","data":"Zm9v"},{"type":"text","text":"<runtime_info>test</runtime_info>"},{"type":"resource","resource":{"uri":"file:///does/not/exist","text":"inline"}}],"idempotencyKey":"retry-1"}"#)
+    let .Some(prompt) = input(p) else { assert false; return }
+    let parts = prompt.parts.clone()
+    assert parts.len() == 4
+    assert json.str(parts[0], "text").contains("提问")
+    assert json.str(parts[1], "url") == "data:image/png;base64,Zm9v"
+    assert part_block(parts[1]) == json.array(p, "prompt")[1]
+    assert json.str(parts[2], "text").contains("runtime_info")
+    assert json.str(parts[3], "text").ends_with("inline")
+    let user = json.obj([("id", json.s("first-id")), ("acp_key", json.s(prompt.acp_key))])
+    assert prior([json.obj([("type", json.s("UserMessage")), ("data", user)])], "retry-1") == "first-id"
+    assert input(json.parse(r#"{"prompt":[]}"#)).is_none()
+    assert input(json.parse(r#"{"prompt":[{"type":"audio"}]}"#)).is_none()
+}

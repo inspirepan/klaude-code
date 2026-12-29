@@ -1,0 +1,22 @@
+namespace klaude
+
+pub bundle App = { runtime.Engine, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Tty, tui.KcTui }
+
+priv fn run_protocol(mut live: runtime.Live, mut locks: sessions.Locks) -> u8 needs { App } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return 1
+    defer signals.close() ?? ()
+    let data: Vec<u8> = []
+    let chunk = Vec.zeroed_u8(65536)
+    while !live.stopping {
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
+        live.wait_for_input(5)
+        let n = tui.KcTui.read(mut chunk.view_of_mut(), 0)
+        if n > 0 { data.push_bytes(chunk.view_of()[0..n.to_u64()]) }
+        if n != 0 {
+            for line in net.wire_lines(mut data, n < 0) { live.receive(mut locks, line) }
+            if n < 0 { break }
+        }
+        live.tick(mut locks)
+    }
+    0
+}

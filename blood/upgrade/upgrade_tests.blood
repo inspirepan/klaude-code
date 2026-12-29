@@ -1,0 +1,142 @@
+namespace upgrade
+
+test "upgrade compares stable numeric versions and never downgrades" {
+    assert upgrade_newer("2.9.99", "2.10.0")?
+    assert upgrade_newer("2.99.99", "3.0.0")?
+    assert !upgrade_newer("2.10.0", "2.9.99")?
+    assert !upgrade_newer("2.44.1", "2.44.1")?
+    for bad in ["", "2.0", "1..0", "2.0.0-rc1", "2.0.0+build", "02.0.0", "2.0.1/../../x", "1.2.18446744073709551616"] {
+        assert (try upgrade_newer("1.0.0", bad)).is_err()
+    }
+}
+
+test "upgrade maps only published platform names" {
+    assert upgrade_platform(.MacOs, .Aarch64)? == "macos-arm64"
+    assert upgrade_platform(.Linux, .Aarch64)? == "linux-arm64"
+    assert upgrade_platform(.Linux, .X86_64)? == "linux-x86_64"
+    assert (try upgrade_platform(.MacOs, .X86_64)).is_err()
+    assert (try upgrade_platform(.Windows, .X86_64)).is_err()
+}
+
+test "upgrade requires both native assets under the same stable repository tag" {
+    let name = "klaude-code-2.45.0-linux-x86_64.tar.gz"
+    let tar = json.obj([("name", json.s(name)), ("state", json.s("uploaded"))])
+    let sha = json.obj([("name", json.s("$name.sha256"))])
+    let data = json.obj([("tag_name", json.s("v2.45.0")), ("assets", json.arr([tar.clone(), sha.clone()]))])
+    let info = upgrade_release(data, "linux-x86_64", "2.44.0")?
+    assert info.newer && info.name == name && info.version == "2.45.0"
+    assert info.url == "https://github.com/inspirepan/klaude-code/releases/download/v2.45.0/$name"
+    assert (try upgrade_release(data, "linux-arm64", "2.44.0")).is_err()
+    json.set(mut data, "tag_name", json.s("2.45.0"))
+    assert !upgrade_release(data, "linux-x86_64", "2.46.0")?.newer
+    for field in ["draft", "prerelease"] {
+        json.set(mut data, field, json.b(true))
+        assert (try upgrade_release(data, "linux-x86_64", "2.44.0")).is_err()
+        json.remove(mut data, field)
+    }
+    for assets in [json.arr([]), json.arr([tar.clone()]), json.arr([sha.clone()])] {
+        json.set(mut data, "assets", assets)
+        assert (try upgrade_release(data, "linux-x86_64", "2.44.0")).is_err()
+    }
+    json.set(mut sha, "browser_download_url", json.s("https://other.example/$name.sha256"))
+    json.set(mut data, "assets", json.arr([tar.clone(), sha.clone()]))
+    assert (try upgrade_release(data, "linux-x86_64", "2.44.0")).is_err()
+}
+
+test "upgrade checks the exact digest line and archive basename" {
+    let digest = "aB".repeat(32)
+    assert upgrade_checksum("$digest  app.tar.gz\n", "app.tar.gz")? == digest.lower()
+    assert upgrade_checksum("$digest  app.tar.gz", "app.tar.gz")? == digest.lower()
+    for bad in ["$digest app.tar.gz", "$digest  old.tar.gz", "$digest  ../app.tar.gz", "$digest  app.tar.gz\nextra",
+                "${"z".repeat(64)}  app.tar.gz", "${"a".repeat(63)}  app.tar.gz"] {
+        assert (try upgrade_checksum(bad, "app.tar.gz")).is_err()
+    }
+}
+
+test "upgrade rejects paths outside the managed package" {
+    for name in ["bin/", "bin/klaude", "share/", "share/klaude-code/", "share/klaude-code/a b/c.txt"] {
+        assert upgrade_member(name)
+    }
+    for bad in ["", ".", "../bin/klaude", "/bin/klaude", "bin/other", "share/other", "share/klaude-code/..",
+                "share/klaude-code/../evil", "share/klaude-code//bad", "share/klaude-code/./a"] {
+        assert !upgrade_member(bad)
+    }
+}
+
+test "upgrade locally validates arguments before any upgrade operation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        assert cli(["--help"]) == 0
+        assert cli(["-h"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--check")
+        assert cli(["--force"]) == 2
+        assert cli(["--check", "extra"]) == 2
+    }
+}
+
+test "upgrade hashes the entire archive without following symlinks" {
+    provide { std.sys.MemFs } {
+        let data = "abc123".repeat(23_456)
+        std.sys.write_text("/archive", data)?
+        assert upgrade_hash("/archive")? == std.enc.hex_32(std.crypto.sha256(data))
+        std.sys.Fs.symlink("/archive", "/alias")?
+        assert (try upgrade_hash("/alias")).is_err()
+    }
+}
+
+test "upgrade layout requires real resources in the installation prefix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/local/bin")?
+        std.sys.write_text("/local/bin/klaude", "fixture")?
+        assert !upgrade_layout("/local")
+        std.sys.Fs.make_dir_all("/local/share/klaude-code/config/assets")?
+        std.sys.write_text("/local/share/klaude-code/config/assets/builtin_config.yaml", "fake")?
+        assert upgrade_layout("/local")
+        std.sys.Fs.rename("/local/share", "/elsewhere")?
+        std.sys.Fs.symlink("/elsewhere", "/local/share")?
+        assert !upgrade_layout("/local")
+    }
+}
+
+test "upgrade refuses a second installer before staging any files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let lock = std.sys.Fs.open(root, .Read)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let release = UpgradeRelease { version: "3.0.0", name: "fixture.tar.gz", url: "https://example.invalid", newer: true }
+        provide { std.sys.Process.Test } {
+            let message = try { upgrade_install(root, release)?; "" } catch {
+                UpgradeError { message } => message,
+                _ => ?,
+            }
+            assert message.contains("already running")
+        }
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "upgrade restores the original resources when executable replacement fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let temp = "$root/stage"
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.write_text("$root/bin/klaude", "old entry")?
+        std.sys.Fs.make_dir_all("$root/share/klaude-code")?
+        std.sys.write_text("$root/share/klaude-code/file", "original")?
+        std.sys.Fs.make_dir_all("$temp/next/share/klaude-code")?
+        std.sys.write_text("$temp/next/share/klaude-code/file", "replacement")?
+        provide { std.sys.Process.Test } {
+            let message = try { upgrade_replace(root, temp, "3.0.0")?; "" } catch {
+                UpgradeError { message } => message,
+                _ => ?,
+            }
+            assert message.contains("Restored")
+        }
+        assert std.sys.Fs.read_text("$root/bin/klaude")? == "old entry"
+        assert std.sys.Fs.read_text("$root/share/klaude-code/file")? == "original"
+    }
+}

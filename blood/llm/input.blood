@@ -1,0 +1,129 @@
+namespace llm
+
+// Message.data at the boundary. Keep the prefix and suffix separate until media budgeting finishes.
+priv struct LlmInput {
+    role: str,
+    parts: Vec<std.json.Value>,
+    phase: str = "",
+    prefix: str = "",
+    suffix: str = "",
+    attached: Vec<std.json.Value> = [],
+    output: str = "",
+    call_id: str = "",
+    tool_name: str = "",
+    failed: bool = false,
+}
+
+priv fn llm_is_image(part: std.json.Value) -> bool {
+    let kind = json.str(part, "type")
+    kind == "image_file" || kind == "image_url"
+}
+
+priv fn llm_image_path(part: std.json.Value) -> str {
+    if json.str(part, "type") == "image_file" { json.str(part, "file_path") }
+    else { json.str(part, "source_file_path") }
+}
+
+priv fn llm_no_vision(part: std.json.Value) -> str {
+    let source = llm_image_path(part)
+    let url = json.str(part, "url")
+    if source == "" && !url.starts_with("data:") { source = url.clone() }
+    let path = if source == "" { "" } else { " path=$source" }
+    "[image not sent: current model does not support image input;$path. Use the LookAt tool to view it.]"
+}
+
+priv fn llm_join_line(mut text: str, line: str) {
+    if line != "" {
+        if text != "" { text.push("\n") }
+        text.push(line)
+    }
+}
+
+priv fn llm_input(message: std.json.Value, vision: bool) -> LlmInput {
+    let role = json.str(message, "role")
+    let output = json.str(message, "output_text")
+    if role == "tool" && output == "" {
+        output = "<system-reminder>Tool ran without output or errors</system-reminder>"
+    }
+    let parts: Vec<std.json.Value> = []
+    for p in move json.array(message, "parts") {
+        if (role == "tool" || role == "user" || role == "developer") && !vision && llm_is_image(p) {
+            let note = llm_no_vision(p)
+            if role == "tool" { llm_join_line(mut output, note) }
+            else { parts.push(llm_text(note)) }
+        } else {
+            parts.push(move p)
+        }
+    }
+    LlmInput {
+        role, parts, output,
+        phase: json.str(message, "phase"),
+        call_id: json.str(message, "call_id"),
+        tool_name: json.str(message, "tool_name"),
+        failed: json.str(message, "status") != "success",
+    }
+}
+
+priv fn llm_attach(messages: Vec<std.json.Value>, vision: bool) -> Vec<LlmInput> {
+    let inputs: Vec<LlmInput> = []
+    for msg in messages { inputs.push(llm_input(msg, vision)) }
+    let missing = inputs.len()
+    let target = missing
+    let after_assistant = false
+    for i in 0..inputs.len() {
+        match inputs[i].role {
+            "assistant" => {
+                target = missing
+                after_assistant = true
+            },
+            "user" | "tool" => target = i,
+            "developer" => {
+                let text = ""
+                let images: Vec<std.json.Value> = []
+                for p in inputs[i].parts {
+                    if json.str(p, "type") == "text" {
+                        text.push(json.str(p, "text"))
+                        text.push("\n")
+                    } else if llm_is_image(p) { images.push(p.clone()) }
+                }
+                if text == "" && images.len() == 0 { continue }
+                if target == missing {
+                    if !after_assistant { continue }
+                    let next = i + 1
+                    while next < inputs.len() && inputs[next].role == "developer" { next += 1 }
+                    // Nothing may separate an assistant call from its tool results.
+                    if next == inputs.len() || inputs[next].role != "tool" {
+                        inputs[i].role = "user"
+                        target = i
+                        continue
+                    }
+                    target = next
+                }
+                if json.str(messages[i], "attachment_position") == "prepend" {
+                    inputs[target].prefix.push(text)
+                } else { inputs[target].suffix.push(text) }
+                inputs[target].attached.append_move(move images)
+            },
+            _ => ()
+        }
+    }
+    let result: Vec<LlmInput> = []
+    for input in move inputs {
+        if input.role != "developer" { result.push(move input) }
+    }
+    result
+}
+
+priv fn llm_merge_attachments(mut msg: LlmInput) {
+    if msg.role == "tool" {
+        let output = msg.prefix.clone()
+        llm_join_line(mut output, msg.output)
+        llm_join_line(mut output, msg.suffix)
+        msg.output = move output
+    } else if msg.role == "user" {
+        if msg.prefix != "" { msg.parts.insert(0, llm_text(msg.prefix)) ?? () }
+        if msg.suffix != "" { msg.parts.push(llm_text(msg.suffix)) }
+    }
+    msg.parts.append_move(move msg.attached)
+    msg.attached = []
+}

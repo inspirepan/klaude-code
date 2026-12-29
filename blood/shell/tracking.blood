@@ -1,0 +1,163 @@
+namespace shell
+
+// Track only explicit operands. A failed command never changes the file cache.
+priv fn shell_track_path(base: str, path: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) }
+}
+
+priv fn shell_rg_takes_value(flag: str) -> bool {
+    match flag {
+        "--after-context" | "--before-context" | "--color" | "--colors" | "--context" |
+        "--context-separator" | "--dfa-size-limit" | "--encoding" | "--engine" | "--field-context-separator" |
+        "--field-match-separator" | "--file" | "--glob" | "--hostname-bin" | "--hyperlink-format" |
+        "--iglob" | "--ignore-file" | "--max-columns" | "--max-count" | "--max-depth" | "--max-filesize" |
+        "--path-separator" | "--pre" | "--pre-glob" | "--regex-size-limit" | "--regexp" | "--replace" |
+        "--sort" | "--sortr" | "--threads" | "--type" | "--type-add" | "--type-clear" | "--type-not" => true,
+        _ => false,
+    }
+}
+
+priv fn shell_operands(cmd: str, words: Vec<str>, start: u64) -> Vec<str> {
+    let paths: Vec<str> = []
+    let options = true
+    let pattern = false
+    let skip = false
+    for i in start..words.len() {
+        let arg = words[i]
+        if skip { skip = false; continue }
+        match arg {
+            "&&" | "||" | "|" | ";" | "&" | ">" | ">>" | "<" => break,
+            _ => (),
+        }
+        if options && arg == "--" { options = false; continue }
+        if options && arg.starts_with("-") && arg != "-" {
+            if cmd == "rg" {
+                if arg.starts_with("--") {
+                    let name = arg[0..(arg.find("=") ?? arg.len)].clone()
+                    match name {
+                        "--files" | "--files-with-matches" | "--files-without-match" => return [],
+                        "--regexp" | "--file" => { pattern = true },
+                        _ => (),
+                    }
+                    skip = shell_rg_takes_value(name) && !arg.contains("=")
+                } else {
+                    for k in 1..arg.len {
+                        let c = arg.byte(k)
+                        if c == 'l' { return [] }
+                        let value_flags = "ABCEefgjMmrtT"
+                        if std.text.find_byte_in(value_flags, 0, value_flags.len, c) < value_flags.len {
+                            pattern = pattern || c == 'e' || c == 'f'
+                            skip = k + 1 == arg.len
+                            break
+                        }
+                    }
+                }
+            } else if cmd == "head" || cmd == "tail" {
+                skip = arg == "-n" || arg == "-c" || arg == "--lines" || arg == "--bytes"
+            }
+            continue
+        }
+        if cmd == "sed" && !pattern {
+            pattern = arg.starts_with("s/") || arg.starts_with("s|") || arg.ends_with("p")
+            continue
+        }
+        if arg != "" && arg != "-" { paths.push(arg.clone()) }
+    }
+    if cmd == "rg" && !pattern && !paths.is_empty() { paths.drop_front(1) }
+    paths
+}
+
+priv fn shell_track_text(data: [u8], utf16: bool) -> str {
+    if !utf16 { return std.text.from_utf8_lossy(data) }
+    let units = Vec.with_capacity<u16>(data.len / 2)
+    for i in 0..(data.len / 2) { units.push(std.bytes.load_u16_le(data, i * 2)) }
+    let text = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    if data.len % 2 == 1 { text.push("�") }
+    text
+}
+
+// Match Read's normalized digest without retaining the file in memory.
+priv fn shell_track_hash(fd: std.os.Fd, path: str, size: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = match (std.path.extension(path) ?? "").lower() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" => true,
+        _ => false,
+    }
+    let sha = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let utf16 = false
+    let last_cr = false
+    let at = 0u64
+    while at < size {
+        chunk.clear()
+        let want = std.num.min(size - at, 65536)
+        if std.sys.Fs.read_at(fd, at, want, mut chunk)? != want { fail std.sys.io(.Invalid, path) }
+        let data = chunk.view_of()
+        if raw { sha.update(data); at += want; continue }
+        if at == 0 { utf16 = want >= 2 && data[0] == 255 && data[1] == 254 }
+        let n = want
+        if at + n < size {
+            if !utf16 { n = std.bytes.utf8_safe_prefix_len(data, n) }
+            else if std.utf16.is_high_surrogate(std.bytes.load_u16_le(data, n - 2)) { n -= 2 }
+        }
+        let text = shell_track_text(data[0..n], utf16)
+        let start: u64 = if last_cr && text.starts_with("\n") { 1 } else { 0 }
+        last_cr = text.ends_with("\r")
+        if text.contains("\r") { text = text.replace("\r\n", "\n").replace("\r", "\n") }
+        sha.update(text[start..text.len])
+        at += n
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn shell_record_file(mut tracker: std.json.Value, path: str, previous: str) needs { std.sys.Fs } {
+    let old = json.get(tracker, previous)
+    if previous != path { json.remove(mut tracker, previous) }
+    let resolved = std.sys.Fs.resolve(path) ?? return
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return
+    if !(st.kind is .File) { return }
+    let digest = shell_track_hash(fd, path, st.len) ?? return
+    let ns = st.modified.ns
+    let mtime = (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+    json.set(mut tracker, path, json.obj([
+        ("mtime", json.f(mtime)), ("mtime_ns", json.i(ns)),
+        ("ctime_ns", json.i(st.changed.ns)), ("size", json.u(st.len)), ("content_sha256", json.s(digest)),
+        ("is_memory", json.b(json.bool(old, "is_memory"))), ("is_skill", json.b(json.bool(old, "is_skill"))),
+        ("is_directory", json.b(json.bool(old, "is_directory"))), ("read_complete", json.b(false)),
+    ]))
+}
+
+pub fn track(task: Task, mut tracker: std.json.Value) needs { std.sys.Fs } {
+    if task.snapshot.status != .Completed { return }
+    let .Some(words) = shell_words(task.snapshot.command) else { return }
+    let base = task.snapshot.work_dir.clone()
+    let i = 0u64
+    while i + 3 < words.len() && words[i] == "cd" && words[i + 2] == "&&" {
+        if words[i + 1] != "-" { base = shell_track_path(base, words[i + 1]) }
+        i += 3
+    }
+    if i >= words.len() { return }
+    let cmd = words[i]
+    match cmd {
+        "cat" | "head" | "tail" | "rg" | "sed" | "mv" => (),
+        _ => return,
+    }
+    let paths = shell_operands(cmd, words, i + 1)
+    if cmd == "mv" {
+        if paths.len() < 2 { return }
+        let dest = shell_track_path(base, paths.pop() ?? return)
+        let directory = (try std.sys.Fs.stat(dest)) is .Ok(st) && st.kind is .Dir
+        for path in paths {
+            let src = shell_track_path(base, path)
+            if directory { shell_record_file(mut tracker, std.path.join(dest, std.path.file_name(src) ?? ""), src) }
+            else { shell_record_file(mut tracker, dest, src) }
+        }
+    } else {
+        for arg in paths {
+            let path = shell_track_path(base, arg)
+            shell_record_file(mut tracker, path, path)
+        }
+    }
+}

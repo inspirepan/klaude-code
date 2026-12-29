@@ -1,0 +1,176 @@
+namespace files
+
+priv fn file_check_device(path: str, regular: bool = true) fails { FileError } {
+    if file_blocked(path) || (!regular && path != "/dev/null") {
+        fail file_problem("Cannot read '$path': this device file would block or produce infinite output.")
+    }
+}
+
+pub fn read_path(raw: str, root: str) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, FileError } {
+    file_check_device(raw)?
+    let path = file_resolve(raw, root, false)?
+    if file_exists(path) { return path }
+    let found: Option<std.sys.Stat> = .None
+    let recovered = ""
+    for variant in [path.replace(" AM", " AM").replace(" PM", " PM"), path.replace("'", "’")] {
+        if variant == path { continue }
+        let target = std.sys.Fs.resolve(variant) ?? continue
+        let st = std.sys.Fs.stat(target) ?? continue
+        if found is .Some(prev) {
+            if !file_same(st, prev) { return path }
+        } else {
+            found = .Some(st)
+            recovered = target
+        }
+    }
+    if found is .Some(_) { recovered } else { path }
+}
+
+priv fn file_rank_name(name: str, requested: str, stem: str) -> u64 {
+    if name == "__init__.py" { return 0 }
+    if name == requested { return 1 }
+    if stem != "" && name.contains(stem) { return 2 }
+    if name.ends_with(".py") { return 3 }
+    4
+}
+
+priv fn file_suggestions(dir: str, requested: str, stem: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return []
+    let files: Vec<str> = []
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir || (entry.kind == .Symlink && file_is_dir(path)) { continue }
+        files.push(path)
+    }
+    files.sort_by_key { path =>
+        let name = file_name(path).lower()
+        (file_rank_name(name, requested, stem), name)
+    }
+    files
+}
+
+priv fn file_missing(path: str) -> FileError needs { std.sys.Fs } {
+    let parent = file_parent(path)
+    let name = file_name(path)
+    let dot = name.rfind(".") ?? name.len
+    let stem = if dot > 0 { name[0..dot].clone() } else { name.clone() }
+    let dir = std.path.join(parent, stem)
+    let candidate = file_is_dir(dir)
+    let plain = file_problem("File does not exist.")
+    if !candidate {
+        if file_is_dir(parent) { return plain }
+        dir = file_parent(parent)
+        while dir != "" && !std.path.is_root(dir) && !file_is_dir(dir) { dir = file_parent(dir) }
+        if dir == "" || std.path.is_root(dir) { return plain }
+    }
+    let suggestions = file_suggestions(dir, name.lower(), stem.lower())
+    if !candidate && suggestions.is_empty() { return plain }
+    let out = if candidate { "File not found:\n$path\n\nDid you mean one of these?\n- $dir (directory)" }
+              else { "File does not exist.\nNearest existing directory: $dir\nDid you mean one of these?" }
+    for i in 0..std.num.min(suggestions.len(), 5u64) { out.push("\n- ${suggestions[i]}") }
+    if suggestions.len() > 5 {
+        let more = suggestions.len() - 5
+        if candidate { out.push("\n(+$more more files; use Bash ls for full listing)") }
+        else { out.push("\n(+$more more files in $dir)") }
+    }
+    if candidate { out.push("\n\nNote: Read cannot open directories. Use Bash `ls` or `tree` to browse.") }
+    file_problem(out)
+}
+
+priv fn file_notebook_string(value: std.json.Value) -> str fails { FileError } {
+    if value.as_str() is .Some(text) { return text.clone() }
+    if !value.is_array() { fail file_problem("Failed to read notebook: expected text or a list of strings") }
+    let out = ""
+    for s in json.items(value) {
+        let .Some(part) = s.as_str_view() else { fail file_problem("Failed to read notebook: invalid text") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn file_notebook(content: str) -> str fails { FileError } {
+    let notebook = std.json.Value.parse(content) ?? fail file_problem("Failed to read notebook: invalid JSON")
+    if !notebook.is_object() || (json.has(notebook, "cells") && !json.get(notebook, "cells").is_array()) {
+        fail file_problem("Failed to read notebook: invalid notebook structure")
+    }
+    let parts: Vec<str> = []
+    let n: u64 = 0
+    for cell in json.array(notebook, "cells") {
+        n += 1
+        if !cell.is_object() { fail file_problem("Failed to read notebook: invalid cell") }
+        let kind = json.get(cell, "cell_type").as_str() ?? "unknown"
+        let source = if json.has(cell, "source") { file_notebook_string(json.get(cell, "source"))? } else { "" }
+        parts.push("--- Cell $n [$kind] ---\n$source")
+        for item in json.array(cell, "outputs") {
+            let data = json.get(item, "data")
+            if json.has(item, "text") || json.has(data, "text/plain") {
+                let raw = if json.has(item, "text") { json.get(item, "text") } else { json.get(data, "text/plain") }
+                let text = file_notebook_string(raw)?
+                parts.push("[output]\n$text")
+            }
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn file_pdf_text(data: [u8]) -> str fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let bytes = std.bytes.Bytes.new()
+    pdf.extract_all_text(data, mut doc, pages.view_of(), mut bytes)?
+    let text = bytes.into_str_lossy()
+    let out = ""
+    let start: u64 = 0
+    for n in 0..pages.len() {
+        let end = text.find_byte_in(start, text.len, 12)
+        if n > 0 { out.push("\n\n") }
+        out.push("--- Page ${n + 1} ---\n")
+        let stop = if end > start && text.byte(end - 1) == 10 { end - 1 } else { end }
+        out.push(text[start..stop])
+        start = std.num.min(text.len, end + 1)
+    }
+    out
+}
+
+priv fn file_read_document(path: str, st: std.sys.Stat, kind: str, budget: u64, mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
+    let content = if kind == "PDF" {
+        let data = std.sys.Fs.read_regular_bounded(path, pdf.MAX_FILE_SIZE)?
+        file_pdf_text(data.view_of()) ?? fail file_problem("Failed to read PDF: invalid or unsupported PDF document")
+    } else {
+        let text = std.sys.Fs.read_text(path) ?? fail file_problem("Failed to read notebook: cannot read UTF-8 text")
+        file_notebook(text)?
+    }
+    let end = strings.offset(content, budget)
+    let output = "[$kind] ${file_name(path)}\n\n"
+    output.push(content[0..end])
+    if end < content.len { output.push("\n\n... (content truncated due to size limit)") }
+    file_record(mut tracker, path, st, "", false)
+    FileReply { output }
+}
+
+priv fn file_read(args: std.json.Value, root: str, session_id: str, mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    file_validate(args, ["file_path", "offset", "limit"])?
+    let offset = std.num.max(1u64, file_read_arg(args, "offset") ?? 1)
+    let limit = file_read_arg(args, "limit")
+    let path = read_path(json.str(args, "file_path"), root)?
+    file_check_device(path)?
+    let .Some(st) = file_stat(path)? else { fail file_missing(path) }
+    if st.kind == .Dir { fail file_problem("Illegal operation on a directory: read") }
+    file_check_device(path, st.kind == .File)?
+    let budget = file_env_limit("KLAUDE_READ_MAX_CHARS", 50000)
+    let ext = (std.path.extension(path) ?? "").lower()
+    if ext == "pdf" || ext == "ipynb" {
+        let kind = if ext == "pdf" { "PDF" } else { "Notebook" }
+        return file_read_document(path, st, kind, budget, mut tracker)?
+    }
+    if file_is_image(path) {
+        return file_read_image(path, st, root, session_id, mut tracker) catch {
+            std.sys.IoError { kind, path: p } => fail file_problem("Failed to read image file: ${file_io_message(kind, p)}"),
+            _ => ?,
+        }
+    }
+    file_read_text(path, st, offset, limit, budget, mut tracker)?
+}

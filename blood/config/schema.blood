@@ -1,0 +1,287 @@
+namespace cfg
+
+pub fn model_roles() -> Vec<str> {
+    ["finder", "general-purpose", "general-purpose-fork-context", "code-maintenance-reviewer", "code-reviewer"]
+}
+
+priv fn cfg_efforts() -> Vec<str> { ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+
+priv fn cfg_removed(provider: str) -> bool {
+    cfg_in(provider.lower(), ["github-copilot", "copilot"])
+}
+
+priv fn cfg_removed_error() -> str {
+    "GitHub Copilot provider support has been removed. Remove 'copilot' and 'github-copilot' from your klaude config."
+}
+
+priv fn cfg_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_bool() is .Some(b) { return if b { "True" } else { "False" } }
+    if v.is_null() { return "None" }
+    v.encode()
+}
+
+priv fn cfg_strings(v: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        if s.trim() != "" { result.push(s.trim()) }
+    } else {
+        for item in json.items(v) {
+            let s = cfg_text(item).trim()
+            if s != "" { result.push(s) }
+        }
+    }
+    result
+}
+
+priv fn cfg_list(values: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for item in values { items.push(json.s(item)) }
+    json.arr(items)
+}
+
+pub fn format_preference(v: std.json.Value) -> str {
+    std.text.join(cfg_strings(v), " > ")
+}
+
+pub fn prioritize(current: std.json.Value, selected: str) -> std.json.Value {
+    let name = selected.trim()
+    if name == "" { return current.clone() }
+    if !current.is_array() && (current.is_null() || current.as_str() == .Some(name.clone())) { return json.s(name) }
+    let values: Vec<std.json.Value> = [json.s(name)]
+    for item in cfg_strings(current) {
+        if item != name { values.push(json.s(item)) }
+    }
+    json.arr(values)
+}
+
+priv fn cfg_preference(value: std.json.Value, path: str) -> std.json.Value fails { Invalid } {
+    if !value.is_str() && !value.is_array() && !value.is_null() {
+        fail Invalid { detail: "$path: Input should be a valid string or list" }
+    }
+    let names = cfg_strings(value)
+    if names.is_empty() { return .Null }
+    if value.is_str() { return json.s(names[0]) }
+    cfg_list(names)
+}
+
+// Only declared fields enter the runtime or public model catalog.
+priv fn cfg_fields(group: str) -> Vec<str> {
+    match group {
+        "config" => ["main_model", "model_efforts", "fast_model", "compact_model", "sub_agent_models",
+            "sub_agent_model_decision_tree", "theme", "cache_warming", "web_search", "provider_list"],
+        "provider" => ["provider_name", "provider_label", "protocol", "disabled", "base_url", "api_key",
+            "aws_access_key", "aws_secret_key", "aws_region", "aws_session_token", "aws_profile", "model_list"],
+        "model" => ["model_name", "model_label", "model_alias", "model_id", "disabled", "temperature",
+            "max_tokens", "context_limit", "effort", "supported_efforts", "verbosity", "thinking",
+            "provider_routing", "fast_mode", "service_tier", "speed", "speeds", "cache_retention", "supports_vision", "cost"],
+        "speed" => ["fast_mode", "service_tier", "model_id", "provider_routing", "cost"],
+        "thinking" => ["reasoning_effort", "reasoning_mode", "reasoning_context", "reasoning_summary", "type", "budget_tokens"],
+        "cost" => ["input", "output", "cache_read", "cache_write", "cache_write_1h", "currency", "peak"],
+        "peak" => ["windows", "timezone", "input", "output", "cache_read", "cache_write"],
+        "provider_routing" => ["allow_fallbacks", "require_parameters", "data_collection", "order", "only",
+            "ignore", "quantizations", "sort", "max_price", "experimental"],
+        "max_price" => ["prompt", "completion", "image", "audio", "request"],
+        "web_search" => ["providers"],
+        "search" => ["provider", "api_key", "base_url", "model"],
+        _ => [],
+    }
+}
+
+priv fn cfg_choices(key: str) -> Vec<str> {
+    match key {
+        "protocol" => ["openai", "responses", "openrouter", "anthropic", "bedrock", "chatgpt_oauth", "google"],
+        "provider" => ["parallel", "exa", "brave", "deepseek", "openai"],
+        "effort" => ["low", "medium", "high", "xhigh", "max"],
+        "supported_efforts" | "model_efforts" => cfg_efforts(),
+        "verbosity" => ["low", "medium", "high", "max"],
+        "cache_retention" => ["none", "short", "long"],
+        "currency" => ["USD", "CNY"],
+        "reasoning_effort" => ["high", "medium", "low", "minimal", "none", "xhigh", "max"],
+        "reasoning_mode" => ["standard", "pro"],
+        "reasoning_context" => ["auto", "current_turn", "all_turns"],
+        "reasoning_summary" => ["auto", "concise", "detailed"],
+        "type" => ["enabled", "disabled", "adaptive"],
+        "data_collection" => ["deny", "allow"],
+        "sort" => ["price", "throughput", "latency"],
+        "quantizations" => ["int4", "int8", "fp4", "fp6", "fp8", "fp16", "bf16", "fp32", "unknown"],
+        _ => [],
+    }
+}
+
+priv fn cfg_valid_time(value: str) -> bool {
+    let pair = value.trim().split(":")
+    if pair.len() != 2 || pair[0].len() < 1 || pair[0].len() > 2 || pair[1].len() != 2 { return false }
+    for item in pair {
+        for i in 0..item.len() { if !std.text.is_ascii_digit(item.byte(i)) { return false } }
+    }
+    (std.num.parse_u64(pair[0]) ?? 25) <= 24 && (std.num.parse_u64(pair[1]) ?? 60) < 60
+}
+
+priv fn cfg_check_string(key: str, value: std.json.Value, path: str) fails { Invalid } {
+    let .Some(s) = value.as_str() else { fail Invalid { detail: "$path: Input should be a valid string" } }
+    let choices = cfg_choices(key)
+    if !choices.is_empty() && !choices.contains(s) {
+        let labels = std.text.join(choices, "', '")
+        fail Invalid { detail: "$path: Input should be one of '$labels'" }
+    }
+    if key == "windows" {
+        let bounds = s.split("-")
+        if bounds.len() != 2 || !cfg_valid_time(bounds[0]) || !cfg_valid_time(bounds[1]) {
+            fail Invalid { detail: "$path: invalid time window, expected 'HH:MM-HH:MM'" }
+        }
+    }
+}
+
+priv fn cfg_array_field(key: str, value: std.json.Value, path: str) -> std.json.Value fails { Invalid } {
+    if key == "model_alias" && value.is_null() { return json.arr([]) }
+    if !value.is_array() { fail Invalid { detail: "$path: Input should be a valid list" } }
+    if key == "model_alias" { return cfg_list(cfg_strings(value)) }
+    let child = match key {
+        "provider_list" => "provider", "model_list" => "model", "providers" => "search", _ => "",
+    }
+    let items: Vec<std.json.Value> = []
+    for entry in json.items(value) {
+        let item_path = "$path[${items.len()}]"
+        if child != "" { items.push(cfg_validate(entry, child, item_path)?) }
+        else if key == "supported_efforts" && entry.as_bool() == .Some(false) { items.push(json.s("off")) }
+        else {
+            cfg_check_string(key, entry, item_path)?
+            items.push(entry.clone())
+        }
+    }
+    json.arr(items)
+}
+
+priv fn cfg_map_field(key: str, value: std.json.Value, path: str) -> std.json.Value fails { Invalid } {
+    let out = json.obj([])
+    if key != "sub_agent_models" && !value.is_object() {
+        fail Invalid { detail: "$path: Input should be a valid dictionary" }
+    }
+    for k in json.keys(value) {
+        let entry = json.get(value, k)
+        if key == "sub_agent_models" {
+            let role = k.trim().lower()
+            if !model_roles().contains(role) { continue }
+            let pref = cfg_preference(entry, "$path.$role")?
+            if !pref.is_null() { json.set(mut out, role, pref) }
+        } else if key == "model_efforts" {
+            cfg_check_string(key, entry, "$path.$k")?
+            json.set(mut out, k, entry)
+        } else { json.set(mut out, k, cfg_validate(entry, "speed", "$path.$k")?) }
+    }
+    out
+}
+
+priv fn cfg_number(value: std.json.Value, path: str, integer: bool) -> std.json.Value fails { Invalid } {
+    if value.as_bool() is .Some(flag) { return json.u(if flag { 1 } else { 0 }) }
+    if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) { return value.clone() }
+    let s = cfg_text(value).trim()
+    if integer {
+        if (try s.split_once(".")) is .Ok(parts) && parts.after != "" && parts.after.replace("0", "") == "" {
+            s = parts.before.clone()
+        }
+        if !s.starts_with("_") && !s.ends_with("_") && !s.contains("__") &&
+            !s.starts_with("+_") && !s.starts_with("-_") { s = s.replace("_", "") }
+        let parsed = try { std.num.parse_i64(s)? } catch {
+            _ => {
+                if value.as_f64() is .Some(n) {
+                    if n.to_i64().to_f64() == n { return json.i(n.to_i64()) }
+                }
+                fail Invalid { detail: "$path: Input should be a valid integer" }
+            },
+        }
+        return json.i(parsed)
+    }
+    if !s.starts_with("_") && !s.ends_with("_") && !s.contains("__") { s = s.replace("_", "") }
+    let n = try { std.num.parse_f64(s)? } catch { _ => fail Invalid { detail: "$path: Input should be a valid number" } }
+    if !std.f64.is_finite(n) { fail Invalid { detail: "$path: Input should be a finite number" } }
+    json.f(n)
+}
+
+priv fn cfg_field(key: str, value: std.json.Value, path: str) -> std.json.Value fails { Invalid } {
+    if key == "cache_warming" {
+        if value.as_bool() == .Some(false) || value.as_str() == .Some("off") { return json.s("off") }
+        if value.as_str() == .Some("always") { return json.s("always") }
+        return json.s("streaming")
+    }
+    if value.is_null() && !cfg_in(key, ["provider_name", "provider", "provider_list", "model_list",
+        "model_alias", "disabled", "fast_mode", "supports_vision", "supported_efforts", "speeds", "model_efforts",
+        "providers", "windows", "timezone", "input", "output", "cache_read", "cache_write", "currency"]) {
+        return .Null
+    }
+    match key {
+        "main_model" | "fast_model" | "compact_model" => cfg_preference(value, path)?,
+        "model_efforts" | "sub_agent_models" | "speeds" => cfg_map_field(key, value, path)?,
+        "provider_list" | "model_list" | "providers" | "model_alias" | "supported_efforts" | "windows" |
+        "only" | "ignore" | "order" | "quantizations" => cfg_array_field(key, value, path)?,
+        "web_search" | "thinking" | "cost" | "peak" | "provider_routing" | "max_price" | "experimental" =>
+            cfg_validate(value, key, path)?,
+        "disabled" | "fast_mode" | "supports_vision" | "allow_fallbacks" | "require_parameters" => {
+            if value.as_f64() is .Some(n) && (n == 0.0 || n == 1.0) { json.b(n == 1.0) }
+            else {
+                match cfg_text(value).lower() {
+                    "y" | "yes" | "on" | "true" | "t" | "1" => json.b(true),
+                    "n" | "no" | "off" | "false" | "f" | "0" => json.b(false),
+                    _ => fail Invalid { detail: "$path: Input should be a valid boolean" },
+                }
+            }
+        },
+        "max_tokens" | "context_limit" | "budget_tokens" => cfg_number(value, path, true)?,
+        "input" | "output" | "cache_read" | "cache_write" | "cache_write_1h" | "temperature" => cfg_number(value, path, false)?,
+        _ => {
+            cfg_check_string(key, value, path)?
+            value.clone()
+        },
+    }
+}
+
+priv fn cfg_validate(v: std.json.Value, group: str, path: str) -> std.json.Value fails { Invalid } {
+    if !v.is_object() { fail Invalid { detail: "$path: Input should be a valid dictionary" } }
+    let fields = cfg_fields(group)
+    let result = json.obj([])
+    for key in json.keys(v) {
+        if !fields.contains(key) { continue }
+        let loc = if path == "" { key.clone() } else { "$path.$key" }
+        let value = json.get(v, key)
+        if key == "model_name" && json.str(v, "model_id") != "" && (value.as_bool() == .Some(false) ||
+            value.as_f64() == .Some(0.0) || ((value.is_array() || value.is_object()) && value.len() == 0)) { continue }
+        if group == "max_price" { json.set(mut result, key, value) }
+        else {
+            let checked = cfg_field(key, value, loc)?
+            if !checked.is_null() { json.set(mut result, key, checked) }
+        }
+    }
+    if group == "model" && json.str(result, "model_name") == "" {
+        let id = json.str(result, "model_id")
+        if id == "" { fail Invalid { detail: "$path.model_name: Value error, model_name or model_id must be provided" } }
+        json.set(mut result, "model_name", json.s(id))
+    }
+    if group == "provider" || group == "search" {
+        let key = if group == "provider" { "provider_name" } else { "provider" }
+        if !json.has(result, key) {
+            let message = "$path.$key: Field required"
+            let best = 0.6f64
+            let typo = ""
+            for k in json.keys(v) {
+                let ratio = cfg_similarity(k, key)
+                if ratio > best || (ratio == best && k > typo) {
+                    best = ratio
+                    typo = k.clone()
+                }
+            }
+            if typo != "" { message.push("\n    Hint: did you mean '$key'? (found '$typo')") }
+            fail Invalid { detail: message }
+        }
+        if group == "provider" && cfg_removed(json.str(result, key)) {
+            fail Invalid { detail: "$path: ${cfg_removed_error()}" }
+        }
+    }
+    result
+}
+
+pub fn parse_yaml(source: str, path: str) -> std.json.Value {
+    try { cfg_validate(read_yaml(source)?, "config", "")? }
+    catch { Invalid { detail } => cfg_validation_error(path, detail) }
+}
+

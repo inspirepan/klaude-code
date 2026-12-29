@@ -1,0 +1,148 @@
+namespace klaude
+
+priv const KC_HELP: str = r##"Usage: klaude [OPTIONS] [COMMAND]
+
+Run coding agents in independent local processes.
+Open an interactive conversation with `klaude`; exit saves history and
+stops this process's agents and tasks.
+
+Options:
+  -c, --continue       Resume the latest saved session in this directory
+  -r, --resume [ID]    Select saved history, or resume by id/name
+  -m, --model [MODEL]  Choose a model (see `klaude models`)
+      --skill          Print the CLI guide for coding agents
+      --vanilla        Basic tools only, without system prompts
+      --no-alt-screen  Keep the transcript in shell scrollback on exit
+      --alt-screen     Restore the original shell screen on exit (default)
+  -d, --debug          Enable debug logging
+  -V, --version        Show version and exit
+  -h, --help           Show this message and exit
+
+Sessions:
+  acp          Run the ACP v2 agent over stdio
+  run          Start a background process and print its session id
+  ps           List online sessions; --history includes exited sessions
+  brief        Show a compact summary of one session
+  output       Read saved or live session output
+  wait         Wait until sessions finish or need attention
+  send         Send a message to an online session
+
+Control:
+  interrupt    Interrupt root inference/wait; children and Bash continue
+  unpause      Allow an online session's pending work to continue
+  respond      Answer a pending question
+  dismiss      Acknowledge an error without unpausing
+  stop         Stop a session's child agents
+  tasks        List, inspect, wait for, or stop background tasks
+
+Setup:
+  login        Log in to a provider or configure credentials
+  logout       Log out or remove configured credentials
+  config       Open the configuration file in your editor
+  upgrade      Upgrade Klaude
+
+Inspect:
+  models       List configured models and role bindings
+  cost         Show usage and costs
+  web          Open a read-only viewer of saved history
+
+TARGET is a session id, unique prefix, or name set by `run --name`.
+Run `klaude COMMAND --help` for options.
+
+Agent? Run: klaude --skill
+"##
+
+pub fn cli_error(message: str, code: u8 = 1) -> u8 needs { std.sys.Stdio } {
+    kc.err("Error: $message\n")
+    code
+}
+
+priv fn init_assets() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, net.KcIO } {
+    if std.sys.Env.var_non_empty("KLAUDE_ASSETS") is .Some(_) { return true }
+    let exe = std.sys.Process.self_path() ?? return false
+    let bin = std.path.parent(exe) ?? return false
+    for location in ["../share/klaude-code", "../src/klaude_code", "assets"] {
+        let root = std.path.normalize("$bin/$location")
+        if std.sys.Fs.exists("$root/config/assets/builtin_config.yaml") ?? false { return net.KcIO.assets(root) }
+    }
+    false
+}
+
+priv fn run_app(home: str, move settings: cfg.Watch, command: str, args: Vec<str>, opts: Startup, cwd: str) -> u8 needs { App } {
+    let locks = sessions.new_locks()
+    defer sessions.unlock_all(move locks)
+    let live = runtime.Live { home: home.clone(), settings: move settings, peer: peer.start(home) }
+    let code = match command {
+        "acp" => {
+            prompts.sync(home)
+            run_protocol(mut live, mut locks)
+        }
+        "__worker" => run_worker(mut live, mut locks, args.get(0) ?? "")
+        _ => run_terminal(mut live, mut locks, opts, cwd)
+    }
+    live.close(mut locks)
+    if live.exit_dir != "" {
+        for row in live.created_sessions { let _ = sessions.trash_unused(home, row) }
+        let notice = sessions.exit_notice(home, live.exit_dir, live.active)
+        if notice != "" { kc.out(notice) }
+    }
+    code
+}
+
+priv fn cli() -> u8 needs { App } {
+    let entry = entry_parse(std.os.args()) catch { usage => return kc.cli_error("", move usage) }
+    let args = entry.rest
+    if !args.is_empty() && args[0] == "" { return kc.cli_usage("", "No such command ''.") }
+    let command = args.remove(0) ?? ""
+    match command {
+        "help" | "version" | "--help" | "-h" | "--version" | "-v" | "-V" => return entry_info(command, args)
+        _ => ()
+    }
+    let home = kc.home()
+    if !std.path.is_abs(home) { return cli_error("Set HOME to an absolute directory.") }
+    let cwd = std.sys.Fs.resolve(".") ?? return cli_error("Cannot determine the working directory")
+    if command != "" { net.KcIO.scrub() }
+    if command == "acp" && !args.is_empty() {
+        if args.contains("--help") || args.contains("-h") {
+            kc.out("Usage: klaude acp\n\nRun the Agent Client Protocol v2 provider over stdin/stdout.\n")
+            return 0
+        }
+        return cli_error("Usage: klaude acp", 2)
+    }
+    if !init_assets() { return cli_error("Cannot find Klaude resources. Set KLAUDE_ASSETS to the installation asset directory.") }
+    match command {
+        "run" | "ps" | "brief" | "output" | "wait" | "send" | "interrupt" | "unpause" | "dismiss" | "respond" | "stop" | "tasks" =>
+            return headless.cli(command, args, home, cwd)
+        "web" => return web.cli(args, home)
+        "cost" => return ctx.cost_cli(args, home)
+        "config" => return cfg.edit(args, home)
+        "upgrade" | "update" => return upgrade.cli(args, command)
+        "login" | "logout" => return auth.cli(command, args, home, .Null)
+        "models" | "acp" | "__worker" | "--skill" | "" => ()
+        _ => return kc.cli_usage("", "No such command '$command'.")
+    }
+    let settings = cfg.watch(home)
+    if command == "models" { return cfg.models(args, settings.config) }
+    if command == "--skill" {
+        if json.has(settings.config, "error") { kc.err("error: ${json.str(settings.config, "error")}\n"); return 1 }
+        kc.out("${prompts.guide(settings.config)}\n")
+        return 0
+    }
+    if command == "acp" && json.has(settings.config, "error") { return cli_error(json.str(settings.config, "error")) }
+    // A blocking picker cannot serve peer requests. Publish only once startup is complete.
+    let opts = if command == "" {
+        startup(home, cwd, entry.opts, mut settings) catch {
+            StartupExit { message, code } => {
+                if message != "" { kc.out("$message\n") }
+                return code
+            }
+        }
+    } else { Startup {} }
+    run_app(home, move settings, command, args, opts, cwd)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+        cli()
+    }
+}

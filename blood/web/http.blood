@@ -1,0 +1,145 @@
+namespace web
+
+priv const WEB_JSON: str = "application/json"
+priv const WEB_TEXT: str = "text/plain; charset=utf-8"
+priv const WEB_HTML: str = "text/html; charset=utf-8"
+
+priv fn web_reply(status: u16, mime: str, body: [u8], extra: str = "") -> std.bytes.Bytes {
+    let reason = match status {
+        421 => "Misdirected Request", 422 => "Unprocessable Entity",
+        200 | 206 | 307 | 400 | 403 | 404 | 405 | 413 | 415 | 416 | 503 => http.reason(status),
+        _ => http.reason(500),
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("HTTP/1.1 $status $reason\r\nConnection: close\r\n")
+    if !mime.is_empty() { out.push_str("Content-Type: $mime\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\n$extra\r\n")
+    out.push_bytes(body)
+    out
+}
+
+priv fn web_json(payload: std.json.Value) -> std.bytes.Bytes { web_reply(200, WEB_JSON, payload.encode()) }
+
+priv fn web_error(status: u16, message: str, extra: str = "") -> std.bytes.Bytes {
+    web_reply(status, WEB_JSON, json.obj([("detail", json.s(message))]).encode(), extra)
+}
+
+priv fn web_loopback(raw: str) -> bool {
+    let host = std.text.ascii_lower_str(raw.trim())
+    let split = host.find(":") ?? host.len()
+    let name = host[0..split]
+    if name != "localhost" && name != "127.0.0.1" { return false }
+    if split == host.len() { return true }
+    let port = host[split + 1..]
+    let parsed: Option<u16> = try std.num.parse_u16(port)
+    !port.starts_with("+") && parsed.is_some()
+}
+
+priv struct WebHeaders {
+    host: str = "",
+    range: str = "",
+    if_range: str = "",
+    websocket: bool = false,
+}
+
+priv fn web_request(mut state: WebState, head: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let bad = "Invalid HTTP request received."
+    let lines = head.split("\r\n")
+    if lines.is_empty() || head.contains("\x00") { return web_reply(400, WEB_TEXT, bad) }
+    let request = lines[0].split(" ")
+    if request.len() != 3 || !request[1].starts_with("/") || (request[2] != "HTTP/1.1" && request[2] != "HTTP/1.0") {
+        return web_reply(400, WEB_TEXT, bad)
+    }
+    let headers = WebHeaders {}
+    let has_host = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let sep = line.find(":") ?? 0
+        if sep == 0 || line.contains("\r") || line.contains("\n") || line[0..sep].trim() != line[0..sep] {
+            return web_reply(400, WEB_TEXT, bad)
+        }
+        let value = line[sep + 1..].trim()
+        let name = std.text.ascii_lower_str(line[0..sep].clone())
+        match name {
+            "host" => {
+                if has_host { return web_reply(400, WEB_TEXT, bad) }
+                headers.host = move value
+                has_host = true
+            },
+            "range" => { headers.range = move value },
+            "if-range" => { headers.if_range = move value },
+            "upgrade" => { headers.websocket = std.text.eq_ignore_ascii_case(value, "websocket") },
+            _ => (),
+        }
+    }
+    if headers.websocket { return web_reply(403, WEB_TEXT, "") }
+    if !web_loopback(headers.host) {
+        return web_reply(421, WEB_TEXT, "klaude history viewer only accepts Host: localhost or 127.0.0.1\n")
+    }
+    let target = request[1]
+    if target.contains("\r") || target.contains("\n") { return web_reply(400, WEB_TEXT, bad) }
+    let mark = target.find("?") ?? target.len()
+    let path = ""
+    std.url.decode_segment(target[0..mark], mut path) ?? return web_error(400, "invalid path")
+    if path.contains("\x00") { return web_error(400, "invalid path") }
+    let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+    let response = web_route(mut state, request[0], path, query, headers)
+    if request[0] == "HEAD" {
+        let end = std.bytes.find(response.view_of(), 0, response.len(), b"\r\n\r\n")
+        if end < response.len() { response.truncate(end + 4) }
+    }
+    response
+}
+
+priv fn web_endpoint(path: str) -> str {
+    match path {
+        "/" | "/favicon.svg" => "static",
+        "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => "docs",
+        "/api/web/file" => "file",
+        "/api/web/sessions" => "sessions",
+        _ => {
+            if path.starts_with("/assets/") { return "static" }
+            if !path.starts_with("/api/web/sessions/") { return "" }
+            let parts = path.split("/")
+            if parts.len() != 6 || parts[4].is_empty() { return "" }
+            match parts[5] {
+                "meta" | "history" | "children" | "search" | "system-context" => parts[5].clone(),
+                _ => "",
+            }
+        },
+    }
+}
+
+priv fn web_route(mut state: WebState, method: str, path: str, query: str, headers: WebHeaders) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let endpoint = web_endpoint(path)
+    if endpoint.is_empty() {
+        let other = path.strip_suffix("/") ?? "$path/"
+        if !web_endpoint(other).is_empty() {
+            let url = "http://${headers.host}"
+            let parts = other.split("/")
+            for i in 1..parts.len() {
+                url.push("/")
+                std.url.encode_component(mut url, parts[i])
+            }
+            if !query.is_empty() { url.push("?$query") }
+            return web_reply(307, "", "", "Location: $url\r\n")
+        }
+        return web_error(404, "Not Found")
+    }
+    if method != "GET" && !(method == "HEAD" && endpoint == "docs") {
+        let methods = if endpoint == "docs" { "GET, HEAD" } else { "GET" }
+        return web_error(405, "Method Not Allowed", "Allow: $methods\r\n")
+    }
+    match endpoint {
+        "static" => web_static(state.dist, path, headers),
+        "docs" => web_docs(path),
+        _ => {
+            let sid = if endpoint == "sessions" || endpoint == "file" { "" } else { path.split("/")[4].clone() }
+            web_api(mut state, endpoint, sid, query, headers)
+        },
+    }
+}

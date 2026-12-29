@@ -1,0 +1,229 @@
+namespace tui
+
+test "question drafts survive visiting other tabs while submission uses confirmed answers" {
+    let ui = new("", "/work", "main")
+    let request = json.parse(r#"{"request_id":"req","payload":{"kind":"ask_user_question","questions":[
+        {"id":"q1","header":"第一项 Question 1","question":"First?","multi_select":true,
+          "options":[{"id":"a","label":"Apple"},{"id":"b","label":"Berry"}]},
+        {"id":"q2","header":"第二项 Question 2","question":"Second?",
+          "options":[{"id":"c","label":"Cherry","markdown":"**Hello**"}]}
+    ]}}"#)
+    tui_set_request(mut ui, request)
+    let size = TuiSize { cols: 30, rows: 10 }
+    for key in [TuiKey.Enter, .Down, .Enter, .Down, .Text("other"), .Tab] {
+        assert tui_question_key(mut ui, key, 1) is .None
+    }
+    assert std.text.join(tui_question_rows(ui, size), "\n").contains("Question 2")
+    assert tui_question_key(mut ui, .Enter, 2) is .None
+    assert tui_question_key(mut ui, .Enter, 3) is .None
+    assert ui.toast.contains("Answer all")
+    assert tui_question_key(mut ui, .Tab, 4) is .None
+    let lines = tui_plain(std.text.join(tui_question_rows(ui, size), "\n"))
+    assert lines.contains("Other: other") && lines.contains("[x] Apple")
+    for key in [TuiKey.Down, .Enter, .Tab] {
+        assert tui_question_key(mut ui, key, 5) is .None
+    }
+    let .Respond(result) = tui_question_key(mut ui, .Enter, 6) else { assert false; return }
+    let .Fields(answers) = result.reply else { assert false; return }
+    assert result.request_id == "req" && result.choice == .Option && result.option == 1 && result.text == "other"
+    assert answers.len() == 2 && answers[0].selected == ["a", "b", "__other__"]
+    assert answers[0].other == "other"
+    assert answers[1].markdown == "**Hello**"
+    tui_set_request(mut ui, request)
+    assert ui.surface == .Prompt
+}
+
+test "free text answers keep their request identity and the full response" {
+    let ui = new("", "/work", "main")
+    tui_set_request(mut ui, json.parse(r#"{"request_id":"free","payload":{"questions":[
+        {"id":"q1","question":"Pick","options":[{"id":"a","label":"Apple"}]}]}}"#))
+    assert tui_question_key(mut ui, .Text("Pear"), 1) is .None
+    let .Respond(answer) = tui_question_key(mut ui, .Enter, 2) else { assert false; return }
+    assert answer.choice == .Text && answer.request_id == "free" && answer.option == 0 && answer.text == "Pear"
+    let .Fields(items) = answer.reply else { assert false; return }
+    assert items.len() == 1 && items[0].other == "Pear"
+}
+
+test "operation selectors filter entries and return model effort, speed and save preference" {
+    let ui = new("", "/work", "main")
+    tui_set_request(mut ui, json.parse(r#"{"request_id":"select","source":"operation_model","payload":{
+        "kind":"operation_select","question":"Choose your model","allow_save_default":true,"initial_value":"abc@lab",
+        "model_efforts":{"abc@lab":"medium"},"options":[{"id":"reset","label":"None"},
+        {"id":"legacy-id","model":{"model_name":"abc","selector":"abc@lab","provider":"lab","model_alias":["tiny"],
+        "supported_efforts":["low","medium","high"],"default_effort":"low","supported_speeds":["fast"]}}]}}"#))
+    assert ui.picker.selected == 1
+    for key in [TuiKey.Text("tiny"), .Right, .Tab] {
+        assert tui_question_key(mut ui, key, 1) is .None
+    }
+    let .Respond(result) = tui_question_key(mut ui, .Ctrl(19), 2) else { assert false; return }
+    let .Operation(selection) = result.reply else { assert false; return }
+    assert selection.id == "abc:high:fast@lab" && selection.save == .Some(true)
+    assert (selection.efforts.get("abc@lab") ?? "") == "high"
+    assert result.choice == .Option && result.option == 2 && ui.surface == .Prompt
+    tui_set_request(mut ui, json.parse(r#"{"request_id":"new","source":"operation_sub_agent_model","payload":{
+        "kind":"operation_select","initial_search_text":"parser","options":[{"id":"a","label":"Parser"}]}}"#))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"UserInteractionResolvedEvent","data":{"request_id":"select"}}"#)))
+    assert ui.surface == .Questions
+    assert tui_question_key(mut ui, .Esc, 3) is .None
+    let .Respond(cancel) = tui_question_key(mut ui, .Esc, 4) else { assert false; return }
+    assert cancel.choice == .Deny && cancel.request_id == "new"
+}
+
+test "a status patch can clear event-driven busy and close outstanding interactions" {
+    let ui = new("", "/work", "main")
+    status(mut ui, json.parse(r#"{"busy":false}"#))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"TaskStartEvent","data":{"session_id":"main"}}"#)))
+    assert ui.busy
+    status(mut ui, json.parse(r#"{"busy":false}"#))
+    assert !ui.busy
+}
+
+test "task pages carry the right identity and wait for confirmation before stopping" {
+    let ui = new("", "/work", "main")
+    status(mut ui, json.parse(r#"{"tasks":[{"ref":{"kind":"agent","task_id":"a"},"status":"running","description":"A"},
+        {"ref":{"kind":"shell","task_id":"s"},"status":"running","description":"S"}]}"#))
+    assert tui_task_status(ui) == "1 agent running · 1 background shell running"
+    assert tui_task_key(mut ui, .Right) is .None
+    assert tui_task_key(mut ui, .Enter) is .None
+    let page = tui_task_key(mut ui, .Enter)
+    assert page is .Command(.Tasks(.Output { task_id: "s", offset: 0, limit: 4096, preview: false }))
+    ui.surface = .Task
+    task_output(mut ui, TaskOutput { task_id: "s", output: "test", truncated: true, next_offset: 12 })
+    assert tui_task_key(mut ui, .Right) is .Command(.Tasks(.Output { task_id: "s", offset: 12, limit: 4096, preview: false }))
+    task_output(mut ui, TaskOutput { task_id: "s", output: "stale" })
+    task_output(mut ui, TaskOutput { task_id: "a", offset: 12, output: "other" })
+    task_output(mut ui, TaskOutput { task_id: "s", offset: 12, preview: true, output: "preview" })
+    assert ui.browser.page.is_none()
+    task_output(mut ui, TaskOutput { task_id: "s", offset: 12, output: "second" })
+    assert ui.browser.page is .Some(page) && page.output == "second"
+    assert tui_task_key(mut ui, .Left) is .Command(.Tasks(.Output { task_id: "s", offset: 0, limit: 4096, preview: false }))
+    for key in [TuiKey.Esc, .Down, .Down, .Enter] { assert tui_task_key(mut ui, key) is .None }
+    assert ui.browser.phase == .ConfirmStop
+    assert tui_task_key(mut ui, .Enter) is .Command(.Tasks(.Stop("s")))
+}
+
+test "native task snapshots share the protocol view and preserve previews across failed refreshes" {
+    let ui = new("", "/work", "main")
+    let task = Task { task_id: "worker", status: "running", session_id: "child", model_label: task_model("M", "high"),
+        tools: [TaskTool { name: "Bash", summary: "pwd" }], phase: "generating" }
+    tasks(mut ui, [task.clone()])
+    assert ui.tasks.len() == 1 && !json.has(ui.status, "tasks")
+    ui.screen.dirty = false
+    status(mut ui, json.parse(r#"{"tasks":[{"ref":{"task_id":"worker","session_id":"child"},"status":"running",
+        "model_label":"M","effort":"high","activity":{"phase":"generating","active_tools":[{"name":"Bash","summary":"pwd"}]}}]}"#))
+    assert !ui.screen.dirty && ui.tasks[0] == task
+    open_tasks(mut ui)
+    assert tui_task_refresh(mut ui, 1) is .Command(.Tasks(.Output { task_id: "worker", offset: 0, limit: 16384, preview: true }))
+    task_output(mut ui, TaskOutput { task_id: "worker", preview: true, output: "first" })
+    task_output(mut ui, TaskOutput { task_id: "worker", preview: true, error: "offline" })
+    assert ui.browser.page is .Some(page) && page.output == "first"
+    task_notice(mut ui, "other", "late")
+    assert ui.browser.notice.contains("Refresh failed")
+    status(mut ui, json.parse(r#"{"session_id":"next"}"#))
+    assert ui.tasks.is_empty() && ui.surface == .Prompt
+}
+
+test "provider management is transactional and preserves enabled search order" {
+    let status = json.parse(r#"{
+       "providers":[{"name":"local","source":"custom","model_count":4}],
+       "search_providers":[{"name":"A","enabled":true},{"name":"B","enabled":true},{"name":"C","enabled":false}]
+    }"#)
+    let picker = tui_provider_menu(status)
+    for key in [TuiKey.Text(" "), .Tab, .Text("j"), .Down, .Text(" "), .AltUp] {
+        assert tui_provider_key(mut picker, key) == .Changed
+    }
+    assert tui_provider_key(mut picker, .Text("s")) == .Accept
+    let saved = tui_provider_save(picker)
+    assert saved.disabled_by_name.get("local")?
+    assert saved.search_provider_names == .Some(["B", "C", "A"])
+    let original = tui_provider_menu(status)
+    assert tui_provider_key(mut original, .Esc) == .Cancel
+    assert tui_provider_save(original).search_provider_names == .Some(["A", "B"])
+    let none = tui_provider_menu(json.parse(r#"{"search_providers":[{"name":"A","enabled":false}]}"#))
+    assert tui_provider_save(none).search_provider_names == .Some([])
+    assert Providers {}.search_provider_names.is_none()
+}
+
+test "subagent target picker includes inherited defaults and respects per-agent choices" {
+    let menu = tui_subagent_menu(json.items(json.parse(r#"[{"id":"__fast__","label":"fast","models":[{"selector":"fast"}]}]"#)))
+    let models = tui_subagent_model(menu.items[0], [json.s("global")])
+    assert models.target == "__fast__" && models.items.len() == 2
+    assert models.items[0].id == "__default__" && models.items[1].id == "fast"
+    assert tui_pick_key(mut models, .Ctrl(19)) == .Changed
+    assert tui_command_line("/subagent") == ("sub-agent-model", "")
+}
+
+test "notifications skip replay, cancelled tasks and child results; questions notify only once" {
+    let ui = new("", "/tmp/demo", "main")
+    ui.alerts.enabled = true
+    let finish = json.parse(r#"{"type":"TaskFinishEvent","data":{"task_result":"Finished\n  now"}}"#)
+    history(mut ui, [finish.clone()])
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"TaskFinishEvent","data":{"task_result":"Task canceled"}}"#)))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"TaskFinishEvent","data":{"session_id":"child","task_result":"Child"}}"#)))
+    assert tui_alert_bytes(mut ui.alerts, 1) == ""
+    assert ui.alerts.delayed == ""
+    apply_event(mut ui, .Protocol(finish.clone()))
+    assert tui_alert_bytes(mut ui.alerts, 100) == ""
+    assert tui_alert_bytes(mut ui.alerts, 399) == ""
+    let prefix = "\x1b]777;notify;klaude;"
+    assert tui_alert_bytes(mut ui.alerts, 400) == "${prefix}Finished now\x1b\\"
+    assert tui_alert_bytes(mut ui.alerts, 401) == ""
+    let request = json.parse(r#"{"request_id":"q","payload":{"kind":"ask_user_question",
+        "questions":[{"header":"A","question":"First?"},{"header":"B","question":"Second?"}]}}"#)
+    tui_set_request(mut ui, request)
+    tui_set_request(mut ui, request)
+    assert tui_alert_bytes(mut ui.alerts, 500) == "${prefix}2 questions waiting for your answer: A / B\x1b\\"
+    assert tui_compact("${std.text.repeat("中", 162)}", 160, true) == "${std.text.repeat("中", 157)}…"
+    assert tui_compact("A\x1b]52;c;ignored\x07  B", 80, false) == "A B"
+}
+
+test "title spinner defers to native status and locator restores the current title" {
+    let ui = new("", "/tmp/demo", "main")
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SessionTitleChangedEvent","data":{"title":"New\n title"}}"#)))
+    set_busy(mut ui, true)
+    ui.started = 50
+    assert tui_title(mut ui, 50) == "◐ New title | demo"
+    assert tui_title(mut ui, 270) == "◓ New title | demo"
+    ui.terminal.capabilities = "?;states=working"
+    assert tui_title(mut ui, 270) == "New title | demo"
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"LocateSessionEvent"}"#)))
+    assert tui_title(mut ui, 300) == "● HERE New title | demo"
+    assert tui_alert_bytes(mut ui.alerts, 300) == ""
+    assert tui_title(mut ui, 800) == "○ HERE New title | demo"
+    assert tui_title(mut ui, 4300) == "New title | demo"
+    ui.terminal.capabilities = ""
+    set_busy(mut ui, false)
+    assert tui_title(mut ui, 4301) == "✅ New title | demo"
+}
+
+
+test "a retracted turn refills only its current idle prompt without overwriting a draft" {
+    let ui = new("/home", "/work", "main")
+    ui.store_invalidated = false
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"UserMessageEvent","data":{"content":"撤回"}} "#)))
+    retracted(mut ui, [], "撤回")
+    assert ui.tape.entries.is_empty() && ui.editor.text == "撤回" && ui.editor.cursor == "撤回".len()
+    tui_set_input(mut ui.editor, "new draft")
+    assert !can_retract(ui)
+    retracted(mut ui, [], "old")
+    assert ui.editor.text == "new draft"
+    tui_set_input(mut ui.editor, "")
+    status(mut ui, json.obj([("busy", json.b(true))]))
+    assert can_retract(ui)
+    retracted(mut ui, [], "never queue")
+    status(mut ui, json.obj([("busy", json.b(false))]))
+    assert ui.editor.text == "" && ui.prefill.is_none()
+    status(mut ui, json.obj([("session_id", json.s("new"))]))
+    assert !can_retract(ui)
+    retracted(mut ui, [], "previous chat")
+    assert ui.editor.text == "" && ui.prefill.is_none()
+}
+
+test "while working, only background commands, exit and read-only inspectors are dispatched" {
+    let allowed: Vec<str> = []
+    for command in tui_commands() {
+        if tui_command_during_turn(command.0) { allowed.push(command.0.clone()) }
+    }
+    assert allowed == ["status", "context", "btw", "tasks", "stop", "exit"]
+    assert !tui_command_during_turn("model") && !tui_command_during_turn("config")
+}

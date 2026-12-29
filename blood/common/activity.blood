@@ -1,0 +1,118 @@
+namespace flow
+
+pub enum TurnEnd {
+    Completed
+    Refused
+    MaxTokens(str)
+    Failed(str)
+    Interrupted(str)
+}
+
+@derive(Eq)
+pub struct RequestRef {
+    pub session_id: str
+    pub request_id: str
+    pub code: str = "tool"
+}
+
+@derive(Copy, Eq)
+pub enum Category { NeedsYou, Working, Idle }
+
+pub fn Category.name(category: Category) -> str {
+    match category {
+        .NeedsYou => "needs_you"
+        .Working => "working"
+        .Idle => "idle"
+    }
+}
+
+/// The same decision drives scheduling, peer presence and the exported session status.
+pub struct Activity {
+    pub running: bool = false
+    pub queued: bool = false
+    pub has_report: bool = false
+    pub agents: u64 = 0
+    pub shells: u64 = 0
+    pub pending: Vec<RequestRef> = []
+    pub pause: str = ""
+    pub failed: bool = false
+    pub peer_limited: bool = false
+    pub exited: bool = false
+}
+
+pub fn Activity.agent_result(a: Activity) -> bool { a.agents > 0 || a.has_report }
+
+pub fn Activity.limited(a: Activity) -> bool {
+    a.peer_limited && a.queued && !a.agent_result() && !a.failed && a.pause == ""
+}
+
+pub fn Activity.automatic(a: Activity) -> bool {
+    (a.queued || a.agent_result()) && a.pause == "" && !a.failed && !a.limited()
+}
+
+pub fn Activity.category(a: Activity) -> Category {
+    if a.exited || a.failed || !a.pending.is_empty()
+        || (a.queued || a.agent_result()) && !a.automatic() { return .NeedsYou }
+    if a.running || a.automatic() { return .Working }
+    .Idle
+}
+
+@derive(Copy, Eq)
+pub enum Execution { None, Running, Queued, WaitingAgents }
+
+pub fn Execution.name(e: Execution) -> str {
+    match e {
+        .None => "none"
+        .Running => "running"
+        .Queued => "queued"
+        .WaitingAgents => "waiting_agents"
+    }
+}
+
+/// A persisted continuation can describe work that is no longer running locally.
+pub struct Continuation {
+    pub automatic: bool
+    pub queue: bool
+    pub agent_result: bool
+    pub blocked_by: Vec<str> = []
+}
+
+pub fn Activity.continuation(a: Activity) -> Continuation {
+    let next = Continuation { automatic: a.automatic(), queue: a.queued, agent_result: a.agent_result() }
+    if a.pause != "" { next.blocked_by.push(a.pause.clone()) }
+    if a.failed { next.blocked_by.push("execution_failed") }
+    if a.limited() { next.blocked_by.push("peer_turn_limit") }
+    next
+}
+
+pub fn Activity.execution(a: Activity, next: Continuation) -> Execution {
+    if a.running { return .Running }
+    if !next.automatic { return .None }
+    if !a.queued && next.agent_result { .WaitingAgents } else { .Queued }
+}
+
+@derive(Eq)
+pub enum Attention {
+    Input(RequestRef)
+    Paused { session_id: str, code: str }
+    Error(str)
+}
+
+pub fn Attention.session(note: Attention) -> str {
+    match note {
+        .Input(request) => request.session_id.clone()
+        .Paused { session_id, .. } | .Error(session_id) => session_id.clone()
+    }
+}
+
+pub fn Activity.attention(a: Activity, id: str, next: Continuation, stored_error: bool = false) -> Vec<Attention> {
+    let notes: Vec<Attention> = []
+    for request in a.pending { notes.push(.Input(request.clone())) }
+    if a.exited { notes.push(.Paused { session_id: id.clone(), code: "process_exit" }) }
+    if a.failed || stored_error { notes.push(.Error(id.clone())) }
+    if (next.queue || next.agent_result) && !next.blocked_by.is_empty() {
+        let code = next.blocked_by[0]
+        if code != "execution_failed" { notes.push(.Paused { session_id: id.clone(), code: code.clone() }) }
+    }
+    notes
+}

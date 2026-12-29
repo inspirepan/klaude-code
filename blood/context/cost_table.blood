@@ -1,0 +1,171 @@
+namespace ctx
+
+priv struct CtxProvider {
+    total: CtxBill,
+    models: Vec<CtxBill> = [],
+    index: Map<str, u64> = Map<str, u64>.new(),
+}
+
+priv fn ctx_cost_order(a: CtxBill, b: CtxBill) -> std.Ordering {
+    if a.usd > b.usd { return .Less }
+    if a.usd < b.usd { return .Greater }
+    if a.cny > b.cny { return .Less }
+    if a.cny < b.cny { return .Greater }
+    .Equal
+}
+
+priv fn ctx_provider(provider: str) -> str {
+    let base = std.text.splitn(ctx_or(provider, "(unknown)"), "/", 2)
+    base[0].clone()
+}
+
+priv fn ctx_provider_add(mut group: CtxProvider, bill: CtxBill) {
+    ctx_sum_bill(mut group.total, bill)
+    if (try group.index.get(bill.model)) is .Ok(i) {
+        ctx_sum_bill(mut group.models[i], bill)
+    } else {
+        group.index.insert(bill.model.clone(), group.models.len())
+        group.models.push(bill.clone())
+    }
+}
+
+priv fn ctx_providers(bills: Vec<CtxBill>) -> Vec<CtxProvider> {
+    let groups: Vec<CtxProvider> = []
+    let index = Map<str, u64>.new()
+    for row in bills {
+        let name = ctx_provider(row.provider)
+        if !index.contains(name) {
+            index.insert(name.clone(), groups.len())
+            groups.push(CtxProvider { total: CtxBill { model: name.clone() } })
+        }
+        let n = index.get(name) ?? 0
+        ctx_provider_add(mut groups[n], row)
+    }
+    for group in mut groups { group.models.sort_by(ctx_cost_order) }
+    groups.sort_by { a, b => ctx_cost_order(a.total, b.total) }
+    groups
+}
+
+priv fn ctx_bill_label(config: std.json.Value, bill: CtxBill) -> str {
+    let base = ctx_provider(bill.provider)
+    let provider = bill.provider.clone()
+    if std.text.eq_fold(base, "openrouter") && provider.len() > base.len() + 1 {
+        let router = false
+        let custom = false
+        for p in json.array(config, "provider_list") {
+            let name = json.str(p, "provider_name")
+            if std.text.eq_fold(name, base) { router = true }
+            if std.text.eq_fold(name, provider) { custom = true }
+        }
+        if router && custom { return bill.model.clone() }
+        if router { provider = base }
+    }
+    cfg.model_id_label(config, bill.model, provider) ?? bill.model.clone()
+}
+
+priv fn ctx_bill_cells(bill: CtxBill, label: str) -> Vec<str> {
+    let input = bill.input.saturating_sub(bill.cached).saturating_sub(bill.written)
+    [
+        std.text.escape_term_hazards(label),
+        format_tokens(input), format_tokens(bill.cached), format_tokens(bill.output),
+        format_tokens(bill.input.saturating_add(bill.output)),
+        if bill.usd > 0.0 { format_cost(json.f(bill.usd), "USD") } else { "-" },
+        if bill.cny > 0.0 { format_cost(json.f(bill.cny), "CNY") } else { "-" },
+    ]
+}
+
+priv fn ctx_bill_group(mut table: Vec<Vec<str>>, bills: Vec<CtxBill>, config: std.json.Value, total_label: str) {
+    let total = CtxBill {}
+    for group in ctx_providers(bills) {
+        table.push(ctx_bill_cells(group.total, group.total.model))
+        ctx_sum_bill(mut total, group.total)
+        for i in 0..group.models.len() {
+            let bill = group.models[i]
+            let prefix = if i + 1 == group.models.len() { " ╰─ " } else { " ├─ " }
+            let name = ctx_bill_label(config, bill)
+            table.push(ctx_bill_cells(bill, "$prefix$name"))
+        }
+    }
+    table.push(ctx_bill_cells(total, total_label))
+}
+
+priv fn ctx_display_date(day: str) -> str {
+    let .Ok(date) = try std.time.parse_date(day) else { return day.clone() }
+    let weekday = std.text.upper(std.time.weekday_short(std.time.weekday(date)))
+    "${date.year} ${date.month.to_u64()}-${date.day.to_u64()} $weekday"
+}
+
+priv fn ctx_cost_rows(move bills: Vec<CtxBill>, config: std.json.Value) -> Vec<Vec<str>> {
+    let table: Vec<Vec<str>> = [["Model", "Input", "Cache", "Output", "Total", "USD", "CNY"]]
+    if bills.is_empty() { return table }
+    bills.sort_by { a, b => a.date.cmp(b.date) }
+    let global = CtxLedger {}
+    let start: u64 = 0
+    while start < bills.len() {
+        let day = bills[start].date
+        let end = start
+        while end < bills.len() && bills[end].date == day {
+            let copy = bills[end].clone()
+            copy.date = ""
+            ctx_add_bill(mut global, move copy)
+            end += 1
+        }
+        table.push([])
+        table.push([ctx_display_date(day)])
+        ctx_bill_group(mut table, bills.slice(start, end), config, "(subtotal)")
+        start = end
+    }
+    table.push([])
+    table.push(["Total"])
+    let first = ctx_display_date(bills[0].date)
+    let last = ctx_display_date(bills[bills.len() - 1].date)
+    if first != last { table.push(["$first ~"]) }
+    table.push([last])
+    ctx_bill_group(mut table, global.rows, config, "(total)")
+    table
+}
+
+priv fn ctx_clip_label(label: str, width: u64) -> str {
+    if std.text.str_width(label) <= width { return label.clone() }
+    let used: u64 = 1
+    let short = ""
+    for c in label.chars() {
+        used += std.text.char_width(c)
+        if used > width { break }
+        short.push_scalar(c)
+    }
+    short.push("…")
+    short
+}
+
+priv fn ctx_render_bills(move bills: Vec<CtxBill>, config: std.json.Value, columns: u64) -> str {
+    let table = ctx_cost_rows(move bills, config)
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    for row in table {
+        for i in 0..row.len() { widths[i] = std.num.max(widths[i], std.text.str_width(row[i])) }
+    }
+    let fixed: u64 = 14
+    for i in 1..widths.len() { fixed += widths[i] }
+    widths[0] = std.num.min(widths[0], std.num.max(12u64, columns.saturating_sub(fixed)))
+    let width = fixed + widths[0]
+    let rule = std.text.repeat("-", width)
+    let title = "Usage Statistics"
+    let pad = std.text.repeat(" ", (width - title.len()) / 2)
+    let result = "$pad$title\n$rule\n"
+    for row in table {
+        if row.is_empty() {
+            result.push("$rule\n")
+            continue
+        }
+        let line = ""
+        for i in 0..row.len() {
+            let cell = if i == 0 { ctx_clip_label(row[i], widths[i]) } else { row[i].clone() }
+            let spacing = std.text.repeat(" ", widths[i].saturating_sub(std.text.str_width(cell)))
+            if i == 0 { line.push(" $cell$spacing ") } else { line.push(" $spacing$cell ") }
+        }
+        result.push(std.text.trim_end(line))
+        result.push("\n")
+    }
+    result.push("$rule\n")
+    result
+}

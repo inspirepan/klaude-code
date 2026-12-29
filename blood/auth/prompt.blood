@@ -1,0 +1,93 @@
+namespace auth
+
+priv fn auth_prompt(prompt: str, secret: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { AuthError } {
+    let data = std.bytes.Bytes.with_capacity(128)
+    defer data.zeroize()
+    if secret && std.sys.Stdio.is_tty(0) {
+        data = std.sys.Tty.prompt_no_echo(prompt, 16_384) catch {
+            _ => fail auth_error("Could not read the hidden input."),
+        }
+    } else {
+        kc.err(prompt)
+        // Do not consume the next response when several answers arrive on the same pipe.
+        loop {
+            let n = std.sys.Stdio.read_in_max(mut data, 1) catch { _ => fail auth_error("Cannot read input.") }
+            if n == 0 || data.byte(data.len() - 1) == '\n' { break }
+            if data.len() > 16_384 { fail auth_error("Input is too long.") }
+        }
+    }
+    let value = data.to_str() catch { _ => fail auth_error("Invalid input encoding.") }
+    value.trim()
+}
+
+priv fn auth_confirm(prompt: str) -> bool needs { std.sys.Stdio, std.sys.Tty } fails { AuthError } {
+    let answer = auth_prompt("$prompt [y/N]: ", false)?.lower()
+    answer == "y" || answer == "yes"
+}
+
+priv fn auth_fit(text: str, width: u64) -> str {
+    let out = ""
+    let cells = 0u64
+    for c in text.chars() {
+        cells += std.text.char_width(c)
+        if cells > width { break }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+priv fn auth_pick_tty(prompt: str, choices: Vec<AuthChoice>) -> str
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } fails { AuthError } {
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    let saved = std.sys.Tty.raw_mode(input) catch { _ => fail auth_error("Cannot open the provider selector.") }
+    let size = std.sys.Tty.winsize(input) ?? .{ rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+    let count = choices.len()
+    let rows = std.num.min(count, if size.rows >= 4 { size.rows.to_u64() - 3 } else { count })
+    let width = if size.cols >= 4 { size.cols.to_u64() - 3 } else { 77 }
+    defer {
+        kc.err("\x1b[${rows + 1}A\r\x1b[J\x1b[0m\x1b[?25h")
+        let _ = try std.sys.Tty.restore(input, saved)
+    }
+    let selected = 0u64
+    kc.err("\x1b[?25l${auth_fit(prompt, width + 2)}\r\n")
+    loop {
+        let display = ""
+        let start = std.num.min(selected.saturating_sub(rows / 2), count - rows)
+        for i in start..start + rows {
+            let prefix = if i == selected { "\x1b[1;36m→ " } else { "  " }
+            display.push("\r\x1b[2K$prefix${auth_fit(choices[i].title, width)}\x1b[0m\r\n")
+        }
+        kc.err(display)
+        let keys = std.bytes.Bytes.with_capacity(3)
+        let n = std.sys.Stdio.read_in_max(mut keys, 1) catch { _ => fail auth_error("Cannot read selection.") }
+        if n == 0 { return "" }
+        while keys.byte(0) == 27 && keys.len() < 3 && (auth_readable(input, std.sys.Clock.now() + 50_000_000) ?? false) {
+            if (std.sys.Stdio.read_in_max(mut keys, 3 - keys.len()) ?? 0) == 0 { break }
+        }
+        match keys.to_str() ?? "" {
+            "\x1b" | "q" | "\x03" | "\x04" | "\x11" => return "",
+            "\r" | "\n" | "\t" => return choices[selected].provider.clone(),
+            "\x1b[A" | "\x1bOA" | "k" | "\x10" => { selected = (selected + count - 1) % count },
+            "\x1b[B" | "\x1bOB" | "j" | "\x0e" => { selected = (selected + 1) % count },
+            _ => (),
+        }
+        kc.err("\x1b[${rows}A")
+    }
+}
+
+priv fn auth_pick(store: std.json.Value, logout: bool) -> str
+    needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { AuthError } {
+    let choices = auth_choices(store, logout)
+    if choices.len() == 0 { return "" }
+    let prompt = if logout { "Select provider to logout:" } else { "Select provider to login:" }
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) { return auth_pick_tty(prompt, choices)? }
+    kc.err("$prompt\n")
+    for i in 0..choices.len() { kc.err("  ${i + 1}. ${choices[i].title}\n") }
+    let answer = auth_prompt("> ", false)?
+    if answer == "" { return "" }
+    let number = std.num.parse_u64(answer) ?? 0
+    if number > 0 && number <= choices.len() { return choices[number - 1].provider.clone() }
+    for item in choices { if item.provider.lower() == answer.lower() { return item.provider.clone() } }
+    fail auth_error("Invalid provider selection.")
+}

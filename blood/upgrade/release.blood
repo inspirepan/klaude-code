@@ -1,0 +1,98 @@
+namespace upgrade
+
+priv const UPGRADE_REPO: str = "inspirepan/klaude-code"
+priv const UPGRADE_API: str = "https://api.github.com/repos"
+
+priv struct UpgradeError { message: str }
+priv struct UpgradeRelease { version: str, name: str, url: str, newer: bool }
+
+priv fn upgrade_error(message: str) -> UpgradeError { UpgradeError { message: message.clone() } }
+
+priv fn upgrade_run(program: str, args: Vec<str>, action: str, seconds: u64 = 15) -> str
+    needs { std.sys.Process, std.sys.Env } fails { UpgradeError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some(["PATH=$path", "HOME=${kc.home()}", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"])
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail upgrade_error("$action: cannot run $program (${e.kind.message()})."),
+    }
+    if program == "curl" && out.status is .Code(22) {
+        let status = out.stderr.trim().parse_u64() ?? 0
+        if status >= 400 && status <= 599 { fail upgrade_error("$action failed (HTTP $status).") }
+    }
+    if !(out.status is .Code(0)) { fail upgrade_error("$action failed ($program).") }
+    out.stdout
+}
+
+priv fn upgrade_get(url: str, action: str, limit: u64, dest: str = "") -> str
+    needs { std.sys.Process, std.sys.Env } fails { UpgradeError } {
+    let seconds = if dest == "" { 15u64 } else { 180u64 }
+    let args: Vec<str> = ["--disable", "--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https",
+                          "--write-out", "%{stderr}%{http_code}", "--connect-timeout", "10",
+                          "--max-time", "$seconds", "--max-filesize", "$limit"]
+    if dest != "" { args.push("--output"); args.push(dest.clone()) }
+    args.push(url.clone())
+    upgrade_run("curl", args, action, seconds + 2)?
+}
+
+priv fn upgrade_platform(os: std.os.Os, arch: std.os.CpuArch) -> str fails { UpgradeError } {
+    if os is .MacOs && arch is .Aarch64 { return "macos-arm64" }
+    if os is .Linux { return if arch is .Aarch64 { "linux-arm64" } else { "linux-x86_64" } }
+    fail upgrade_error("No native Klaude release for this platform.")
+}
+
+priv fn upgrade_stable(raw: str) -> semver.Version fails { UpgradeError } {
+    let invalid = upgrade_error("Expected a stable Klaude version (X.Y.Z).")
+    let version = semver.Version.parse(raw) ?? fail invalid
+    if version.is_prerelease() || version.has_build() { fail invalid }
+    version
+}
+
+priv fn upgrade_newer(installed: str, version: str) -> bool fails { UpgradeError } {
+    upgrade_stable(installed)?.cmp_precedence(upgrade_stable(version)?) == .Less
+}
+
+priv fn upgrade_release(data: std.json.Value, platform: str, installed: str) -> UpgradeRelease fails { UpgradeError } {
+    let tag = json.str(data, "tag_name")
+    if tag == "" || json.bool(data, "draft") || json.bool(data, "prerelease") {
+        fail upgrade_error("No stable GitHub release found for $UPGRADE_REPO.")
+    }
+    let version = tag.strip_prefix("v") ?? tag.clone()
+    let newer = upgrade_newer(installed, version)?
+    let name = "klaude-code-$version-$platform.tar.gz"
+    let base = "https://github.com/$UPGRADE_REPO/releases/download/$tag"
+    let assets = json.array(data, "assets")
+    for expected in [name.clone(), "$name.sha256"] {
+        let found = false
+        for asset in assets {
+            if json.str(asset, "name") != expected { continue }
+            if json.has(asset, "state") && json.str(asset, "state") != "uploaded" { continue }
+            if json.has(asset, "browser_download_url") && json.str(asset, "browser_download_url") != "$base/$expected" {
+                fail upgrade_error("Unexpected download URL for $expected.")
+            }
+            found = true
+        }
+        if !found { fail upgrade_error("GitHub release $tag is missing the native release asset $expected.") }
+    }
+    UpgradeRelease { version, name: name.clone(), url: "$base/$name", newer }
+}
+
+priv fn upgrade_git_check(root: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { UpgradeError } {
+    // Compare locally, without sending unpublished commit IDs or fetching into the checkout.
+    let history = upgrade_run("git", ["-C", root.clone(), "rev-list", "HEAD"], "Reading the local Git history")?
+    let head = (history.split_once("\n") ?? fail upgrade_error("Cannot resolve local Git HEAD.")).before
+    let remote = upgrade_get("$UPGRADE_API/$UPGRADE_REPO/git/ref/heads/main", "Checking origin/main", 1_048_576)?
+    let sha = json.str(json.get(json.parse(remote), "object"), "sha")
+    for id in [head.clone(), sha.clone()] {
+        if id.len() != 40 || !std.enc.is_lower_hex(id.lower()) {
+            fail upgrade_error("Cannot resolve Git revisions. Update status is unknown.")
+        }
+    }
+    let behind = head != sha && !history.contains("\n$sha\n")
+    kc.out("klaude-code installed: ${kc.version()} (${head[0..7]})\nklaude-code origin/main: ${sha[0..7]}\n")
+    kc.out(if behind { "Status: update available\n" } else { "Status: up to date\n" })
+    kc.out("Install mode: local development checkout\n")
+    if behind { kc.out("Update your checkout manually and rebuild with `scripts/blood-build`.\n") }
+}

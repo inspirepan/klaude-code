@@ -1,0 +1,205 @@
+namespace runtime
+
+// A speculative job has no effect on the ledger until the next threshold check adopts it.
+priv enum SummaryPhase {
+    Idle
+    Reading(ctx.Plan)
+    Reformat(ctx.Plan, ctx.Answer)
+    Ready(ctx.Completed)
+    Failed(ctx.Mode, str)
+}
+
+pub struct SummaryJob {
+    pub log: Vec<std.json.Value> = []
+    priv client: AuxClient = AuxClient {}
+    priv record: Option<AuxRecord> = .None
+    priv phase: SummaryPhase = .Idle
+    priv source: ctx.SummarySource = ctx.SummarySource {}
+    priv candidates: Vec<std.json.Value> = []
+    priv candidate: u64 = 0
+    priv original_error: str = ""
+}
+
+pub fn SummaryJob.clear(mut job: SummaryJob) needs { net.KcIO } {
+    job.client.close()
+    job = SummaryJob {}
+}
+
+priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, move plan: ctx.Plan,
+                        move original: Option<ctx.Answer> = .None) needs { Engine } {
+    let model = if plan.request.fallback() { job.candidates[job.candidate].clone() } else { job.source.model.clone() }
+    let disabled = cfg.disabled_reason(config, json.str(model, "provider_name"), json.str(model, "model_name"))
+    if disabled != "" {
+        job.phase = .Failed(plan.mode, "model_not_available: ${json.str(model, "selector")}: $disabled (see /manage-providers)")
+        return
+    }
+    if plan.mode != .Handoff {
+        let kind = if plan.mode is .Rewind(_) { "fork" } else { "compaction" }
+        let record = aux_record(llm.call_model(model, plan.request.input), kind, plan.request.label(), std.sys.Clock.wall())
+        diagnostics.request(record.id, model, .Compact, job.candidate, plan.request.attempt)
+        job.record = .Some(move record)
+    }
+    job.client.start(home, model, plan.request.input)
+    job.phase = match move original {
+        .None => .Reading(move plan)
+        .Some(answer) => .Reformat(move plan, move answer)
+    }
+}
+
+priv fn SummaryJob.begin(mut job: SummaryJob, events: Vec<std.json.Value>, home: str, config: std.json.Value,
+                         mode: ctx.Mode, note: str) -> bool needs { Engine } {
+    let .Some(plan) = ctx.plan_summary(events, job.source, mode, note, job.candidates[job.candidate])
+        else { return false }
+    job.send(home, config, move plan)
+    true
+}
+
+priv fn SummaryJob.result(mut job: SummaryJob, reply: std.json.Value) -> Option<ctx.Answer> needs { std.sys.Clock } {
+    let answer = ctx.answer(reply)
+    let .Some(record) = std.mem.replace(mut job.record, .None) else { return move answer }
+    let error = if answer.is_some() || json.has(reply, "error") { "" } else { "Invalid summary (stop_reason=${json.str(reply, "stop_reason")})" }
+    job.log.push(record.entry(reply, if answer.is_some() { "completed" } else { "error" }, error))
+    let .Some(valid) = move answer else { return .None }
+    valid.request_id = .Some(record.id.clone())
+    .Some(move valid)
+}
+
+priv fn SummaryJob.accept(mut job: SummaryJob, home: str, config: std.json.Value,
+                          move plan: ctx.Plan, move answer: ctx.Answer) needs { Engine } {
+    let mode = plan.mode
+    match move ctx.consume(move plan, move answer) {
+        .Next(next) => job.send(home, config, move next)
+        .Done(result) => job.phase = .Ready(move result)
+        .Invalid => job.phase = .Failed(mode, "Could not summarize context.")
+    }
+}
+
+priv fn SummaryJob.advance(mut job: SummaryJob, events: Vec<std.json.Value>, home: str, config: std.json.Value,
+                           reply: std.json.Value) needs { Engine } {
+    let answer = job.result(reply)
+    let plan = match move std.mem.replace(mut job.phase, .Idle) {
+        .Reading(pending) => move pending
+        .Reformat(pending, original) => {
+            if answer is .Some(nudged) { original.text = ctx.choose_summary(original.text, nudged.text) }
+            job.accept(home, config, move pending, move original)
+            return
+        }
+        other => { job.phase = move other; return }
+    }
+    let message = json.str(reply, "error")
+    if plan.retry(events, job.candidates[job.candidate], json.str(reply, "stop_reason"), message) {
+        job.send(home, config, move plan)
+        return
+    }
+    if json.has(reply, "error") {
+        if !(plan.mode is .Precompact(_)) && plan.mode.compacting()
+            && llm.allows_fallback(reply) && job.candidate + 1 < job.candidates.len() {
+            let previous = job.candidates[job.candidate].clone()
+            job.candidate += 1
+            let next = job.candidates[job.candidate].clone()
+            job.log.push(envelope("FallbackModelConfigWarnEntry", fallback_record(previous, next, message)))
+            if job.begin(events, home, config, plan.mode, plan.focus) { return }
+        }
+        job.phase = .Failed(plan.mode, message)
+        return
+    }
+    let .Some(valid) = move answer else {
+        job.phase = .Failed(plan.mode, "Could not summarize context.")
+        return
+    }
+    if plan.nudge(valid.text) { job.send(home, config, move plan, .Some(move valid)) }
+    else { job.accept(home, config, move plan, move valid) }
+}
+
+pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, note: str = "",
+                         error: str = "") -> bool needs { Engine } {
+    let background = mode is .Precompact(_)
+    if background && !(c.aux.summary.phase is .Idle) { return false }
+    let adopt = false
+    if mode is .Auto(_) && c.aux.summary.phase is .Ready(result) {
+        adopt = result.current(c.session.history, c.model.current)
+    }
+    if !adopt {
+        c.aux.summary.clear()
+        c.aux.summary.source = ctx.SummarySource {
+            model: c.model.current.clone(), prompt: c.run.prompt.clone(),
+            tracker: json.get(c.session.meta, "file_tracker"), child: c.surface == .Child,
+        }
+        c.aux.summary.original_error = error.clone()
+        let choices = cfg.candidates(config, "", "compact")
+        if choices.is_empty() { choices.push(c.model.current.clone()) }
+        c.aux.summary.candidates = move choices
+        if !c.aux.summary.begin(c.session.history, c.session.home, config, mode, note) { c.aux.summary.clear(); return false }
+    }
+    if background { return true }
+    c.aux.warmer.cancel("conversation context changed")
+    c.run.purpose = .Compact
+    c.notify(if mode is .Rewind(_) { "Summarizing history…" } else { "Compacting context…" })
+    true
+}
+
+pub fn Chat.close_summary(mut c: Chat) needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    if c.run.purpose == .Compact {
+        if c.aux.summary.record is .Some(record) { c.aux.summary.log.push(record.entry(.Null, "interrupted")) }
+        for entry in move std.mem.take(mut c.aux.summary.log) { c.session.remember(entry) }
+    }
+    c.aux.summary.clear()
+}
+
+priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { Engine } {
+    if mode is .Auto(_) {
+        c.close_summary()
+        c.run.skip_threshold = true
+        c.run.purpose = .Reply
+        c.notify("Compaction failed, continuing without compaction: $message", true)
+        let _ = c.turn.accept(.NextStep)
+        return
+    }
+    let error = match mode {
+        .Overflow => "${c.aux.summary.original_error}\nCompaction failed while recovering from context overflow: $message"
+        .Handoff => "Handoff failed: $message"
+        _ => message.clone()
+    }
+    c.end_turn(.Failed(error))
+}
+
+priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) needs { Engine } {
+    if mode is .Rewind(pivot) { c.rewind_success(pivot, entry); return }
+    let cause = std.mem.take(mut c.aux.summary.original_error)
+    c.close_summary()
+    if c.session.fault != "" { return }
+    c.record("CompactionEntry", json.get(entry, "data"))
+    if c.session.fault != "" { return }
+    let tracker = json.get(c.session.meta, "file_tracker")
+    prompts.reset_attachments(mut tracker)
+    json.set(mut c.session.meta, "file_tracker", tracker)
+    c.run.purpose = .Reply
+    c.run.compacted = true
+    c.run.cache.reset()
+    json.remove(mut c.session.meta, "last_request_usage")
+    c.run.prompt.system = ""
+    c.notify("Context compacted.")
+    if mode == .Manual { c.end_turn(.Completed); return }
+    if mode == .Overflow && c.run.recovery.retry_step(cause) is .Some(error) {
+        c.end_turn(.Failed(error))
+        return
+    }
+    let _ = c.turn.accept(.NextStep)
+}
+
+pub fn Chat.poll_summary(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if c.aux.summary.phase is .Idle { return }
+    if c.aux.summary.client.active() {
+        if c.aux.summary.client.poll() is .Some(reply) { c.aux.summary.advance(c.session.history, c.session.home, config, reply) }
+    }
+    if c.run.purpose != .Compact {
+        if c.aux.summary.phase is .Failed(_, _) { c.aux.summary.clear() }
+        return
+    }
+    if c.turn.phase != .Streaming { return }
+    match move std.mem.replace(mut c.aux.summary.phase, .Idle) {
+        .Ready(result) => c.adopt_summary(result.mode, result.entry)
+        .Failed(mode, reason) => c.summary_failed(mode, reason)
+        pending => c.aux.summary.phase = move pending
+    }
+}

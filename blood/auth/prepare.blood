@@ -1,0 +1,108 @@
+namespace auth
+
+// Recognize dynamic profiles without retaining or evaluating their commands.
+priv fn auth_aws_section(path: str, profile: str, config: bool = false) -> std.json.Value
+    needs { std.sys.Fs } fails { AuthError } {
+    let file = std.sys.Fs.read_regular_bounded(path, 4_194_304) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return json.obj([]),
+        _ => fail auth_error("Cannot read the AWS profile."),
+    }
+    defer file.zeroize()
+    let text = file.to_str() catch { _ => fail auth_error("Invalid AWS profile encoding.") }
+    let found = false
+    let data = json.obj([])
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            found = if config {
+                (profile == "default" && line == "[default]") || line == "[profile $profile]" ||
+                    line == "[profile \"$profile\"]" || line == "[profile '$profile']"
+            } else { line == "[$profile]" }
+        } else if found && !line.starts_with("#") && !line.starts_with(";") {
+            let .Ok(pair) = try line.split_once("=") else { continue }
+            let field = match pair.before.trim().lower() {
+                "aws_access_key_id" => "aws_access_key",
+                "aws_secret_access_key" => "aws_secret_key",
+                "aws_session_token" | "aws_security_token" => "aws_session_token",
+                "credential_process" => { json.set(mut data, "process", json.b(true)); continue },
+                "role_arn" | "sso_session" | "sso_start_url" => { json.set(mut data, "dynamic", json.b(true)); continue },
+                _ => continue,
+            }
+            json.set(mut data, field, json.s(pair.after.trim()))
+        }
+    }
+    data
+}
+
+priv fn auth_validate_region(area: str) fails { AuthError } {
+    if area == "" { fail auth_error("AWS Bedrock requires aws_region.") }
+    for i in 0..area.len() {
+        let b = area.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || b == '-') {
+            fail auth_error("Invalid AWS Bedrock region.")
+        }
+    }
+}
+
+priv fn auth_aws_validate(data: std.json.Value) fails { AuthError } {
+    let key = json.str(data, "aws_access_key")
+    let secret = json.str(data, "aws_secret_key")
+    let session = json.str(data, "aws_session_token")
+    if !auth_header_value(key) || key.contains(":") || !auth_header_value(secret)
+        || (session != "" && !auth_header_value(session)) {
+        fail auth_error("AWS Bedrock credentials are missing or invalid. Run 'klaude login aws-bedrock'.")
+    }
+}
+
+// Null requests asynchronous resolution of this specific profile.
+priv fn auth_bedrock(home: str, model: std.json.Value) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { AuthError } {
+    auth_validate_region(json.str(model, "aws_region"))?
+    let profile = json.str(model, "aws_profile").trim()
+    let out = model.clone()
+    if json.has(model, "_aws_expires") && json.i64(model, "_aws_expires") <= auth_now() {
+        fail auth_error("The AWS profile credentials have expired.")
+    }
+    if profile != "" && json.str(model, "aws_access_key") == "" && json.str(model, "aws_secret_key") == "" {
+        if !std.path.is_abs(home) { fail auth_error("Cannot determine the home directory.") }
+        let shared = std.sys.Env.var_non_empty("AWS_SHARED_CREDENTIALS_FILE") ?? "$home/.aws/credentials"
+        let config = std.sys.Env.var_non_empty("AWS_CONFIG_FILE") ?? "$home/.aws/config"
+        let settings = auth_aws_section(config, profile, true)?
+        let credentials = auth_aws_section(shared, profile)?
+        if json.bool(settings, "dynamic") || json.bool(credentials, "dynamic") { return .None }
+        // The shared file has priority over credential_process, then static config.
+        if !json.has(credentials, "aws_access_key") && (json.bool(settings, "process") || json.bool(credentials, "process")) {
+            return .None
+        }
+        let values = if credentials.len() == 0 { settings } else { credentials }
+        for key in ["aws_access_key", "aws_secret_key", "aws_session_token"] {
+            if json.has(values, key) && json.str(model, key) == "" { json.set(mut out, key, json.get(values, key)) }
+        }
+    }
+    auth_aws_validate(out)?
+    .Some(move out)
+}
+
+priv fn auth_profile(model: std.json.Value, token: str) -> std.json.Value {
+    let prepared = model.clone()
+    json.set(mut prepared, "base_url", json.s(AUTH_RESOURCE))
+    json.set(mut prepared, "api_key", json.s(token))
+    prepared
+}
+
+priv fn auth_prepared(home: str, model: std.json.Value, token_url: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
+    match json.str(model, "protocol") {
+        "bedrock" => {
+            auth_bedrock(home, model)? ?? fail auth_error("AWS profile credentials require asynchronous resolution.")
+        },
+        "chatgpt_oauth" => auth_profile(model, auth_chatgpt_token(home, token_url)?),
+        _ => model.clone(),
+    }
+}
+
+/// Synchronous probes and cache refresh. Foreground requests use poll.
+pub fn prepare(home: str, model: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
+    auth_prepared(home, model, AUTH_TOKEN_URL)?
+}

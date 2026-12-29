@@ -1,0 +1,131 @@
+namespace sessions
+
+priv fn session_requires_text(data: std.json.Value, keys: Vec<str>) -> bool {
+    for key in keys {
+        let .Some(value) = data.get_view(key) else { return false }
+        if !value.is_str() { return false }
+    }
+    true
+}
+
+priv fn session_valid_parts(kind: str, data: std.json.Value) -> bool {
+    let .Some(parts) = data.get_view("parts") else { return kind == "ToolResultMessage" }
+    if !parts.is_array() { return false }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { return false }
+        let name = json.str(part, "type")
+        if kind == "SystemMessage" && name != "text" { return false }
+        if kind == "ToolResultMessage" && name == "text" { return false }
+        let valid = match name {
+            "text" | "thinking_text" => session_requires_text(part, ["text"]),
+            "image_file" => session_requires_text(part, ["file_path"]),
+            "image_url" => session_requires_text(part, ["url"]),
+            "thinking_signature" => session_requires_text(part, ["signature"]),
+            "tool_call" => session_requires_text(part, ["call_id", "tool_name", "arguments_json"]),
+            _ => false,
+        }
+        if !valid { return false }
+    }
+    true
+}
+
+pub fn valid_entry(kind: str, data: std.json.Value) -> bool {
+    if !data.is_object() { return false }
+    let role = session_role(kind)
+    if !role.is_empty() {
+        if json.has(data, "role") && json.str(data, "role") != role { return false }
+        if role == "tool" {
+            match json.str(data, "status") {
+                "success" | "error" | "aborted" => (),
+                _ => return false,
+            }
+            if !session_requires_text(data, ["output_text"]) { return false }
+        }
+        if role == "user" && !json.get(data, "source").is_null() {
+            match json.str(data, "source") {
+                "user" | "bash_mode" | "task_completion" | "shell_completion" | "peer_message" => (),
+                _ => return false,
+            }
+        }
+        return session_valid_parts(kind, data)
+    }
+    match kind {
+        "CompactionEntry" => json.get(data, "first_kept_index").as_i64().is_some() && session_requires_text(data, ["summary"]),
+        "RewindEntry" => json.get(data, "checkpoint_id").as_i64().is_some()
+            && json.get(data, "reverted_from_index").as_i64().is_some()
+            && session_requires_text(data, ["note", "rationale", "original_user_message"]),
+        "ForkSummaryEntry" => json.get(data, "source_pivot_index").as_i64().is_some()
+            && json.get(data, "source_message_count").as_i64().is_some()
+            && session_requires_text(data, ["summary", "source_session_id"]),
+        "RetractEntry" => session_requires_text(data, ["retracted_text"]),
+        "StreamErrorItem" => session_requires_text(data, ["error"]),
+        "SpawnSubAgentEntry" => session_requires_text(data, ["session_id", "sub_agent_type", "sub_agent_desc"]),
+        "LLMRequestEntry" => match json.str(data, "kind") {
+            "cache_warm" | "compaction" | "side_question" | "fork" | "memory" => true,
+            _ => false,
+        },
+        "SideQuestionEntry" => session_requires_text(data, ["question", "answer"]),
+        "AwaySummaryEntry" | "PromptSuggestionEntry" => session_requires_text(data, ["text"]),
+        "FallbackModelConfigWarnEntry" => session_requires_text(data, ["from_model", "to_model", "reason"]),
+        "CacheHitRateEntry" => json.has(data, "cache_hit_rate") && json.has(data, "cached_tokens")
+            && (json.has(data, "prev_step_input_tokens") || json.has(data, "prev_turn_input_tokens")),
+        _ => session_sidecar(kind),
+    }
+}
+
+priv fn session_known_tool_ui(data: std.json.Value) -> bool {
+    let .Some(ui) = data.get_view("ui_extra") else { return true }
+    if ui.is_null() { return true }
+    match json.str(ui, "type") {
+        "bash" => json.get(ui, "exit_code").as_i64().is_some(),
+        "diff" => json.has(ui, "files"),
+        "session_id" => session_requires_text(ui, ["session_id"]),
+        "web_search" => session_requires_text(ui, ["provider"]),
+        "image" | "markdown_doc" => session_requires_text(ui, ["file_path"]),
+        "multi" | "ask_user_question_summary" => json.has(ui, "items"),
+        "read_preview" => json.has(ui, "lines"),
+        "control" => json.has(ui, "data"),
+        "todo_list" => json.has(ui, "todo_list"),
+        "shell_task" => json.has(ui, "tasks"),
+        "session_stats" => json.has(ui, "usage"),
+        _ => false,
+    }
+}
+
+priv fn session_decode_legacy(bytes: [u8]) -> std.json.Value {
+    let text = strings.trim(std.bytes.to_str(bytes) ?? "")
+    if text.is_empty() { return .Null }
+    // Old Pydantic logs allowed non-JSON cache rates. A quoted float reloads in Python.
+    if text.contains("\"cache_hit_rate\"") {
+        for token in ["Infinity", "-Infinity", "NaN"] {
+            for gap in ["", " "] {
+                text = text.replace("\"cache_hit_rate\":$gap$token", "\"cache_hit_rate\":\"$token\"")
+            }
+        }
+    }
+    json.parse(text)
+}
+
+priv fn session_decode_event(bytes: [u8]) -> std.json.Value {
+    let row = std.json.Value.parse_bytes(bytes) ?? session_decode_legacy(bytes)
+    if !row.is_object() { return .Null }
+    if !json.has(row, "data") { json.set(mut row, "data", json.obj([])) }
+    let kind = entry_kind(row)
+    let .Some(data) = row.get_view("data") else { return .Null }
+    if !valid_entry(kind, data) { return .Null }
+    if kind == "ToolResultMessage" && (json.str(row, "type") != kind || !session_known_tool_ui(data)
+        || json.has(data, "output_path") || json.has(data, "continue_agent")) {
+        let cleaned = data.to_owned()
+        if !session_known_tool_ui(data) { json.remove(mut cleaned, "ui_extra") }
+        json.remove(mut cleaned, "output_path")
+        json.remove(mut cleaned, "continue_agent")
+        return json.obj([("type", json.s(kind)), ("data", move cleaned)])
+    }
+    if kind == "CacheHitRateEntry" && json.has(data, "prev_turn_input_tokens") {
+        let cleaned = data.to_owned()
+        if !json.has(data, "prev_step_input_tokens") { json.set(mut cleaned, "prev_step_input_tokens", json.get(data, "prev_turn_input_tokens")) }
+        json.remove(mut cleaned, "prev_turn_input_tokens")
+        return json.obj([("type", json.s(kind)), ("data", move cleaned)])
+    }
+    row
+}

@@ -1,0 +1,159 @@
+namespace shell
+
+priv const SHELL_PAGE_MAX: u64 = 1024 * 1024
+
+pub fn snapshot(task: Task) -> std.json.Value { snapshot_wire(task.snapshot) }
+
+priv fn shell_id_valid(id: str) -> bool {
+    if id.len != 32 { return false }
+    for i in 0..id.len {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn restore(raw: std.json.Value, session_dir: str) -> Option<Task> needs { std.sys.Clock } {
+    let .Some(snapshot) = snapshot_decode(raw) else { return .None }
+    let session_id = std.path.file_name(session_dir) ?? ""
+    if !session_dir.starts_with("/") || session_id == "" || session_id == "." || session_id == ".."
+        || !shell_id_valid(snapshot.task_id) || snapshot.session_id != session_id {
+        return .None
+    }
+    snapshot.output_path = std.path.join(session_dir, "shell_tasks/${snapshot.task_id}.log")
+    let task = Task { snapshot, recorded: true, released: true }
+    if task.active() {
+        task.recovered_active = true
+        shell_mark_lost(mut task)
+    }
+    .Some(task)
+}
+
+priv fn shell_log_base(task: Task) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = task.snapshot.output_path
+    let id = task.snapshot.task_id
+    let dir = std.path.parent(path) ?? ""
+    let session = std.path.parent(dir) ?? ""
+    if !shell_id_valid(id) || !path.starts_with("/") || path != "$dir/$id.log" || dir != "$session/shell_tasks"
+        || (std.path.file_name(session) ?? "") != task.snapshot.session_id || !(std.sys.Fs.lstat(dir)?.kind is .Dir) {
+        fail std.sys.io(.Invalid, "shell output path")
+    }
+    if task.snapshot.output_expired { fail std.sys.io(.NotFound, "shell output expired") }
+    "$dir/$id"
+}
+
+priv fn shell_plain(bytes: [u8]) -> str {
+    let pending = ansi.Pending.None
+    shell_strip(bytes, mut pending)
+}
+
+priv fn shell_strip(bytes: [u8], mut pending: ansi.Pending) -> str {
+    let plain = std.bytes.Bytes.new()
+    ansi.strip_into(bytes, mut pending, .All, mut plain)
+    plain.into_str_lossy()
+}
+
+priv fn shell_page(task: Task, offset: u64, limit: u64) -> OutputPage
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending = ansi.Pending.None
+    read_page(task, offset, limit, mut pending, false)?
+}
+
+// ansi.Pending carries control strings. Defer a split ESC or CSI to the next read.
+priv fn shell_escape_boundary(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    if ansi.find_control(bytes, 0, end) == end { return end }
+    let at = end
+    while at > 0 && bytes[at - 1] >= 0x20 && bytes[at - 1] <= 0x3f { at -= 1 }
+    if at >= 2 && ((bytes[at - 2] == 27 && bytes[at - 1] == '[') ||
+                   (bytes[at - 2] == 0xc2 && bytes[at - 1] == 0x9b)) { return at - 2 }
+    if at > 0 && bytes[at - 1] == 27 && (at == end || bytes[at] < 0x30) { return at - 1 }
+    end
+}
+
+pub fn read_page(task: Task, offset: u64, limit: u64, mut pending: ansi.Pending, stream: bool)
+    -> OutputPage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = shell_log_base(task)?
+    let fd = std.sys.Fs.open("$base.log", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || limit == 0 || limit > SHELL_PAGE_MAX {
+        fail std.sys.io(.Invalid, "shell output page")
+    }
+    if offset >= st.len { return OutputPage { output: "", next_offset: offset, truncated: false } }
+    let bytes = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, offset, std.num.min(limit + 3, st.len - offset), mut bytes)?
+    let used = std.num.min(limit, n)
+    while used < n && (bytes.byte(used) & 0xc0) == 0x80 { used += 1 }
+    let end = std.bytes.utf8_safe_prefix_len(bytes.view_of(), used)
+    if stream && (task.active() || offset + end < st.len) {
+        let boundary = shell_escape_boundary(bytes.view_range(0, end))
+        if boundary > 0 || end < limit { end = boundary }
+    }
+    let next = offset + end
+    OutputPage { output: shell_strip(bytes.view_range(0, end), mut pending), next_offset: next, truncated: next < st.len }
+}
+
+pub fn Task.output(task: Task, offset: u64, limit: u64) -> Read needs { std.sys.Fs } {
+    let page = shell_page(task, offset, limit) catch { e => return .Error("$e") }
+    .Page(page)
+}
+
+/// Release the result after consumption or cancellation. Active workers stay pinned.
+pub fn release(mut task: Task) { task.released = true }
+
+priv fn shell_remove_files(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["stdout", "stderr", "log"] {
+        std.sys.Fs.remove("$base.$suffix") catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => ?,
+        }
+    }
+}
+
+pub struct Prune {
+    pub expired: Vec<Snapshot> = []
+    pub error: Option<str> = .None
+}
+
+priv fn shell_prune_to(mut tasks: Vec<Task>, keep: u64) -> Prune needs { std.sys.Fs } {
+    let completed = 0u64
+    let candidates: Vec<u64> = []
+    for i in 0..tasks.len() {
+        let task = tasks[i]
+        if task.snapshot.session_id != tasks[0].snapshot.session_id {
+            return Prune { error: .Some("Expected shell tasks from one session") }
+        }
+        if task.active() || task.snapshot.output_expired { continue }
+        completed += 1
+        if task.snapshot.background || task.released { candidates.push(i) }
+    }
+    let result = Prune {}
+    if completed <= keep { return result }
+    candidates.sort_by { a, b =>
+        let left = tasks[a].snapshot.ended_at ?? tasks[a].snapshot.started_at
+        let right = tasks[b].snapshot.ended_at ?? tasks[b].snapshot.started_at
+        if left < right { .Less } else if left > right { .Greater } else { .Equal }
+    }
+    let remove: Vec<u64> = []
+    for i in candidates {
+        if completed <= keep { break }
+        try { shell_remove_files(shell_log_base(tasks[i])?)? } catch { e => { result.error = .Some("$e"); break } }
+        let snapshot = std.mem.replace(mut tasks[i].snapshot, Snapshot {})
+        snapshot.output_expired = true
+        result.expired.push(snapshot)
+        remove.push(i)
+        completed -= 1
+    }
+    remove.sort()
+    while !remove.is_empty() {
+        let i = remove.pop() ?? break
+        let _ = tasks.try_remove(i)
+    }
+    result
+}
+
+/// Return the expired snapshots for the runtime to persist, including on partial failure.
+pub fn prune(mut tasks: Vec<Task>) -> Prune needs { std.sys.Fs } {
+    shell_prune_to(mut tasks, 64)
+}

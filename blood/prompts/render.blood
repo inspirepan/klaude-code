@@ -1,0 +1,134 @@
+namespace prompts
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return ""
+    std.text.from_utf8_lossy(raw).replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn prompt_prefix_chars(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    for pair in text.char_indices() {
+        if count >= limit { return text[0..pair.0].clone() }
+        count += 1
+    }
+    text.clone()
+}
+
+priv fn prompt_xml(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn prompt_entry(skill: std.json.Value, include_description: bool) -> str {
+    let name = prompt_xml(json.str(skill, "name"))
+    let path = json.str(skill, "skill_path")
+    let base = json.str(skill, "base_dir")
+    let extra = if base == (std.path.parent(path) ?? "") || base == "" { "" }
+        else { " base_dir=\"${prompt_xml(base)}\"" }
+    let description = ""
+    if include_description {
+        description = json.str(skill, "description").replace("\n", " ").trim()
+        if description.char_count() > 1024 {
+            description = "${prompt_prefix_chars(description, 1023).trim_end()}…"
+        }
+    }
+    "  <skill name=\"$name\" path=\"${prompt_xml(path)}\"$extra>${prompt_xml(description)}</skill>"
+}
+
+pub fn skills_xml(skills: Vec<std.json.Value>, context_limit: u64) -> str {
+    let budget: u64 = if context_limit == 0 { 32000 }
+        else { std.num.max(512, std.num.min(context_limit, 500000) * 2 / 25) }
+    let visible = skills.filter { skill => !json.bool(skill, "disable_model_invocation") }
+    prompt_sort_skills(mut visible)
+    let entries: Vec<str> = []
+    for describe in [true, false] {
+        let used: u64 = 0
+        entries.clear()
+        for skill in visible {
+            let entry = prompt_entry(skill, describe)
+            used += entry.char_count() + 1
+            entries.push(move entry)
+        }
+        if used <= budget { return std.text.join(entries, "\n") }
+    }
+    let kept: u64 = 0
+    let used: u64 = 0
+    for entry in entries {
+        used += entry.char_count() + 1
+        if kept > 0 && used > budget - 72 { break }
+        kept += 1
+    }
+    let omitted = entries.len() - kept
+    entries.truncate(kept)
+    if omitted > 0 { entries.push("  <!-- $omitted additional skills omitted due to context budget -->") }
+    std.text.join(entries, "\n")
+}
+
+pub fn skill_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for token in text.split_whitespace() {
+        let name = token.strip_prefix("//skill:") ?? (token.strip_prefix("/skill:") ?? "")
+        if name != "" && !name.contains("/") && !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+priv fn prompt_companions(skill: std.json.Value, work_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = json.str(skill, "base_dir")
+    let own = json.str(skill, "skill_path")
+    let files: Vec<str> = []
+    if root == "" || root == kc.resolve(work_dir) { return files }
+    let pending: Vec<str> = [""]
+    let skipped: Vec<str> = ["node_modules", "__pycache__", "venv"]
+    let visited: u64 = 0
+    while !pending.is_empty() && visited < 200 {
+        let prefix = pending.pop() ?? ""
+        visited += 1
+        let entries = std.sys.Fs.list("$root/$prefix") ?? continue
+        entries.sort_by_key { entry => entry.name.clone() }
+        let children: Vec<str> = []
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let relative = "$prefix${entry.name}"
+            let path = "$root/$relative"
+            if entry.kind is .Dir {
+                if !skipped.contains(entry.name) { children.push("$relative/") }
+            } else if !(entry.kind is .Symlink && kc.is_dir(path)) && kc.resolve(path) != own {
+                files.push("- $relative")
+                if files.len() >= 10 { return files }
+            }
+        }
+        children.reverse()
+        pending.append_move(move children)
+    }
+    files
+}
+
+priv fn prompt_skill_block(skill: std.json.Value, text: str, work_dir: str, explicit: bool)
+    -> str needs { std.sys.Fs } {
+    let name = json.str(skill, "name")
+    let path = json.str(skill, "skill_path")
+    let base = json.str(skill, "base_dir")
+    let lines = text.lines()
+    let body = if lines.len() > 500 { std.text.join(lines.slice(0, 500), "\n") } else { text.clone() }
+    if lines.len() > 500 {
+        body.push(PROMPT_SKILL_CONTENT_TRUNCATED_TEMPLATE.replace("{max_lines}", "500")
+            .replace("{total_lines}", "${lines.len()}").replace("{path}", path))
+    }
+    if explicit {
+        let files = prompt_companions(skill, work_dir)
+        if !files.is_empty() {
+            body = "${body.trim_end()}\n\n<companion-files>\n${std.text.join(files, "\n")}\n</companion-files>"
+        }
+    }
+    let preface = if explicit { PROMPT_SKILL_EXPLICIT_PREFACE_TEMPLATE } else { PROMPT_SKILL_DISCOVERED_PREFACE_TEMPLATE }
+    PROMPT_SKILL_BLOCK_TEMPLATE.replace("{preface}", preface).replace("{skill_name}", name)
+        .replace("{skill_path}", path).replace("{base_dir}", base).replace("{skill_content}", body)
+}
+
+priv fn prompt_render_skill(skill: std.json.Value, work_dir: str) -> str needs { std.sys.Fs } {
+    let path = json.str(skill, "skill_path")
+    if !kc.is_file(path) { return "" }
+    let text = read_text(path)
+    if text == "" { return "" }
+    prompt_skill_block(skill, text, work_dir, true)
+}

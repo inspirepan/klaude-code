@@ -1,0 +1,71 @@
+namespace prompts
+
+// This entry point is built only in the isolated compatibility test package.
+priv fn prompt_probe(query: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let home = kc.home()
+    let config = json.get(query, "config")
+    let work = json.str(query, "work_dir")
+    let model = json.get(query, "model")
+    let agent = json.str(query, "agent")
+    let vanilla = json.bool(query, "vanilla")
+    match json.str(query, "action") {
+        "sync" => {
+            sync(home)
+            json.b(true)
+        },
+        "profile" => {
+            let system = system_prompt(model, agent, home, work, vanilla)
+            json.obj([
+                ("system", json.s(system)), ("stripped", json.s(kc.llm_system(system))),
+                ("tools", json.arr(if config.is_null() { prompt_tools(model, agent, vanilla) }
+                    else { configured_tools(model, agent, vanilla, config) })),
+            ])
+        },
+        "guide" => json.obj([
+            ("guide", json.s(guide(config))),
+            ("agents", json.arr(agent_inventory(config))),
+        ]),
+        "registry" => json.arr(prompt_schemas(json.keys(json.parse(PROMPT_SCHEMAS)), config)),
+        "fork" => json.s(fork_identity(agent, work)),
+        "skills" => {
+            let view = skill_view(home, work)
+            let skills = json.array(view, "skills")
+            let paths = prompt_strings(json.get(query, "paths"))
+            let xml = skills_xml(skills, json.u64(query, "context_limit"))
+            let render = resolve_skill(json.str(query, "render"), skills, [])
+            json.obj([
+                ("skills", json.arr(skills)), ("xml", json.s(xml)), ("warnings", json.get(view, "skill_warnings")),
+                ("nested", json.arr(skills_near(paths, work))), ("memory", memory_paths(home, work)),
+                ("rendered", json.s(prompt_render_skill(render, work))),
+            ])
+        },
+        "reset" => {
+            let tracker = json.get(query, "file_tracker")
+            reset_attachments(mut tracker)
+            tracker
+        },
+        "attachments" => {
+            let meta = json.get(query, "meta")
+            let messages = attachments(mut meta, home, json.array(query, "history"), json.array(query, "inputs"))
+            json.obj([("messages", json.arr(messages)), ("file_tracker", json.get(meta, "file_tracker"))])
+        },
+        "templates" => {
+            let lines = prompt_strings(json.get(query, "lines"))
+            let expanded = lines.map { s => json.s(expand_template(s, home, work)) }
+            json.obj([("templates", prompt_templates(home, work)), ("expanded", json.arr(expanded))])
+        },
+        _ => .Null,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let bytes = std.sys.Stdio.read_all_bytes(8 * 1024 * 1024) ?? return 2
+    let queries = std.json.Value.parse_bytes(bytes) ?? .Null
+    if !queries.is_array() { return 2 }
+    for query in json.items(queries) {
+        let result = prompt_probe(query)
+        kc.out("${result.encode()}\n")
+    }
+    0
+}

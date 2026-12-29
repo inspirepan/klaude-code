@@ -1,0 +1,153 @@
+namespace tui
+
+// Drafts are per-session. Input history is shared by the whole project.
+priv struct TuiStore {
+    dir: str = ""
+    draft: str = ""
+    history: Vec<str> = []
+    browsing: u64 = 0
+    edits: Map<u64, str> = Map.new()
+    saved: u64 = 0
+    save_at: u64 = 0
+    pastes: Vec<(str, str)> = []
+    paste_id: u64 = 0
+    editing_queue: bool = false
+}
+
+pub fn input_dir(home: str, work_dir: str) -> str {
+    let project = std.path.normalize(work_dir).trim_matches("/").replace("/", "-")
+    "$home/.klaude/projects/$project/input"
+}
+
+pub fn draft_path(dir: str, id: str) -> str {
+    if id == "" { return "" }
+    let safe = id.len() <= 128
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { safe = false }
+    }
+    let key = if safe { id.clone() } else { "id.${std.enc.hex_str(std.crypto.sha256(id))}" }
+    "$dir/drafts/$key.txt"
+}
+
+priv fn tui_history_entries(contents: str) -> Vec<str> {
+    let history: Vec<str> = []
+    let entry: Vec<str> = []
+    for line in contents.lines() {
+        if line.starts_with("+") { entry.push(line[1..].clone()) }
+        else if entry.len() > 0 {
+            history.push(std.text.join(entry, "\n"))
+            entry = []
+        }
+    }
+    if entry.len() > 0 { history.push(std.text.join(entry, "\n")) }
+    history
+}
+
+priv fn tui_protect_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir) ?? false { return }
+    if std.path.parent_view(dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+}
+
+priv fn tui_temp(dir: str, prefix: str, suffix: str) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    "$dir/$prefix$pid-${std.text.fmt_hex_u64(seed, 12)}$suffix"
+}
+
+priv fn tui_write_private(path: str, bytes: [u8], append: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.CreateNew }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 384)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+priv fn tui_save_draft(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file == "" || text.len() > 262144 { return }
+    if text.trim() == "" {
+        if std.sys.Fs.exists(file) ?? false { std.sys.Fs.remove(file)? }
+        return
+    }
+    let dir = std.path.parent(file) ?? ""
+    tui_protect_dir(dir)?
+    let temp = tui_temp(dir, ".draft-", ".tmp")
+    tui_write_private(temp, text, false)?
+    std.sys.Fs.rename(temp, file)?
+}
+
+priv fn tui_prune(dir: str, prefix: str) needs { std.sys.Fs, std.sys.Clock } {
+    let threshold = std.sys.Clock.wall().ns - 604800000000000
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .File) || !entry.name.starts_with(prefix) || !entry.name.ends_with(".txt") { continue }
+        let path = std.path.join(dir, entry.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(info) && info.modified.ns < threshold {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+priv fn tui_load_store(mut store: TuiStore, mut editor: TuiEditor, home: str, cwd: str, id: str)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let dir = input_dir(home, cwd)
+    if dir != store.dir {
+        store.dir = dir.clone()
+        store.history = tui_history_entries(std.sys.Fs.read_text("$dir/input_history.txt") ?? "")
+    }
+    let path = draft_path(dir, id)
+    let text = ""
+    if path != "" {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) && info.len <= 262144 {
+            text = tui_sanitize(std.sys.Fs.read_text(path) ?? "")
+        }
+    }
+    tui_restore_pastes(mut store, text, home)
+    tui_set_input(mut editor, text)
+    store.draft = path
+    store.saved = editor.revision
+    store.save_at = 0
+    store.browsing = 0
+    store.edits.clear()
+    store.editing_queue = false
+    tui_prune("$dir/drafts", "")
+}
+
+priv fn tui_remember(mut store: TuiStore, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    store.browsing = 0
+    store.edits.clear()
+    store.pastes.clear()
+    if text.trim() == "" || (!store.history.is_empty() && store.history[store.history.len() - 1] == text) { return }
+    store.history.push(text.clone())
+    if store.dir == "" { return }
+    let stamp = kc.iso().replace("T", " ")
+    let body = "\n# $stamp\n+${text.replace("\n", "\n+")}\n"
+    tui_protect_dir(store.dir)?
+    tui_write_private("${store.dir}/input_history.txt", body, true)?
+}
+
+priv fn tui_recall(mut store: TuiStore, mut editor: TuiEditor, older: bool) {
+    let at = store.browsing
+    let n = store.history.len()
+    if (older && at >= n) || (!older && at == 0) { return }
+    // Entry zero is the unsent draft. Keep only changes to recalled entries.
+    if at == 0 || editor.text != store.history[n - at] {
+        store.edits.put(at, std.mem.take(mut editor.text))
+    }
+    store.browsing = if older { at + 1 } else { at - 1 }
+    let text = store.edits.remove(store.browsing) ?? (store.history.get(n - store.browsing) ?? "")
+    tui_set_input(mut editor, text)
+    if older { editor.cursor = 0 }
+}
+
+priv fn tui_history_picker(store: TuiStore) -> TuiPicker {
+    let picker = TuiPicker { kind: .History, title: "Search input history" }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..store.history.len() {
+        let text = store.history[store.history.len() - 1 - i]
+        if text.trim() == "" || seen.contains(text) { continue }
+        seen.put(text.clone(), true)
+        picker.items.push(TuiItem { id: text.clone(), label: text.clone() })
+    }
+    tui_filter(mut picker)
+    picker
+}

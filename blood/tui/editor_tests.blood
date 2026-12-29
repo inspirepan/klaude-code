@@ -1,0 +1,143 @@
+namespace tui
+
+test "editing graphemes and undoing a clear preserve the cursor" {
+    let editor = TuiEditor {}
+    tui_edit(mut editor, .Text("中👩‍💻é\nend"))
+    tui_edit(mut editor, .Home)
+    tui_edit(mut editor, .Left)
+    tui_edit(mut editor, .Backspace)
+    assert editor.text == "中👩‍💻\nend"
+    tui_edit(mut editor, .Ctrl(24))
+    assert editor.text == ""
+    tui_edit(mut editor, .Ctrl(31))
+    assert editor.text == "中👩‍💻\nend"
+    tui_edit(mut editor, .Backspace)
+    assert editor.text == "中\nend"
+    tui_edit(mut editor, .Delete)
+    tui_edit(mut editor, .Ctrl(4))
+    assert editor.text == "中\nend"
+}
+
+test "multi-line cursor movement uses terminal cells" {
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "ab中文ef\na🌸")
+    let layout = tui_layout(editor, 4)
+    assert layout.lines == ["ab中", "文ef", "a🌸"]
+    assert layout.col == 3 && layout.row == 2
+    assert tui_vertical(mut editor, 4, true)
+    assert editor.text[0..editor.cursor] == "ab中文e"
+    assert tui_vertical(mut editor, 4, true)
+    assert editor.cursor == 2
+    assert !tui_vertical(mut editor, 4, true)
+}
+
+test "a short line preserves the preferred visual column until the next edit" {
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "a\n中你\nabcd")
+    assert tui_vertical(mut editor, 8, true)
+    assert tui_vertical(mut editor, 8, true)
+    assert editor.cursor == 1
+    assert tui_vertical(mut editor, 8, false)
+    assert tui_vertical(mut editor, 8, false)
+    assert editor.cursor == editor.text.len()
+    tui_edit(mut editor, .Left)
+    assert tui_vertical(mut editor, 8, true)
+    assert editor.text[0..editor.cursor] == "a\n中"
+    tui_edit(mut editor, .Backspace)
+    assert tui_vertical(mut editor, 8, false)
+    assert editor.text[0..editor.cursor] == "a\n你\n"
+}
+
+test "up stays on the target row when a wide grapheme forced a soft wrap" {
+    for wide in ["中", "👩🏽‍💻", "🇯🇵"] {
+        let editor = TuiEditor {}
+        tui_set_input(mut editor, "abc${wide}d")
+        assert tui_vertical(mut editor, 4, true)
+        assert editor.cursor == 2
+        assert tui_vertical(mut editor, 4, false)
+        assert editor.cursor == editor.text.len()
+    }
+}
+
+test "history edits survive navigation without changing saved entries" {
+    let store = TuiStore { history: ["one", "two"] }
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "draft")
+    tui_recall(mut store, mut editor, true)
+    tui_insert(mut editor, "改")
+    tui_recall(mut store, mut editor, true)
+    tui_edit(mut editor, .Ctrl(24))
+    tui_recall(mut store, mut editor, false)
+    assert editor.text == "改two" && editor.cursor == editor.text.len()
+    tui_recall(mut store, mut editor, false)
+    assert editor.text == "draft"
+    tui_recall(mut store, mut editor, true)
+    tui_recall(mut store, mut editor, true)
+    assert editor.text == ""
+    assert store.history == ["one", "two"]
+}
+
+test "pasted markers fold visually and erase as a unit" {
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "look [paste #1 +20 lines: /tmp/xyz.txt][image \"/tmp/x y.png\"]")
+    assert tui_layout(editor, 80).lines == ["look [paste #1 · +20 lines][image: x y.png]"]
+    tui_edit(mut editor, .Backspace)
+    assert editor.text == "look [paste #1 +20 lines: /tmp/xyz.txt]"
+    tui_edit(mut editor, .Left)
+    assert tui_layout(editor, 80).lines[0] == editor.text
+    tui_edit(mut editor, .Right)
+    tui_edit(mut editor, .Backspace)
+    assert editor.text == "look "
+}
+
+test "backspace treats only complete attachment markers as one unit" {
+    let editor = TuiEditor {}
+    for literal in ["[paste #12 placeholder example]", "[paste #3 +2 chars]", "[image ]", "[paste #5: ]"] {
+        tui_set_input(mut editor, literal)
+        assert tui_layout(editor, 80).lines[0] == literal
+        tui_edit(mut editor, .Backspace)
+        assert editor.text == literal[0..literal.len() - 1]
+    }
+    for marker in ["[paste #3]", "[paste #2 +20 lines: /tmp/[a.txt]", "[image \"[draft] 图片.png\"]"] {
+        tui_set_input(mut editor, "前$marker")
+        tui_edit(mut editor, .Backspace)
+        assert editor.text == "前"
+        tui_edit(mut editor, .Ctrl(31))
+        assert editor.text == "前$marker"
+    }
+}
+
+test "input styles keep raw offsets and visual width through CJK and folded spans" {
+    let text = "/model 查@\"two words.md\"，资料//skill:name [image x.png]"
+    let editor = TuiEditor { text: text.clone(), cursor: text.len() }
+    let plain = tui_layout(editor, 15)
+    let styled = tui_layout(editor, 15, .Dark)
+    assert plain.starts == styled.starts && plain.row == styled.row && plain.col == styled.col
+    for i in 0..styled.lines.len() { assert tui_plain(styled.lines[i]) == plain.lines[i] }
+    let wide = tui_layout(editor, 100, .Dark).lines[0]
+    assert wide.contains(tui_paint(.Dark, .Reference, "@\"two words.md\""))
+    assert wide.contains(tui_paint(.Dark, .BoldPurple, "/model"))
+    assert wide.contains(tui_paint(.Dark, .BoldPurple, "//skill:name"))
+    assert wide.contains(tui_paint(.Dark, .Blue, "[image: x.png]"))
+    let other = "user@example.org https://abc.com/a/b /other"
+    assert tui_layout(TuiEditor { text: other.clone() }, 100, .Dark).lines == [other]
+    let bash = tui_layout(TuiEditor { text: "！echo @file" }, 80, .Dark)
+    assert bash.lines[0] == "${tui_paint(.Dark, .Green, "！")}echo @file"
+}
+
+test "local commands preserve the user message background and color shell words" {
+    let entry = TuiEntry { kind: .User, text: "!git status && echo 'word'" }
+    let lines = tui_user_rows(entry, TuiStyle { theme: .Dark, width: 34 })
+    assert tui_plain(lines[0]).trim_end() == "❯ git status && echo 'word'"
+    assert lines[0].contains(tui_paint(.Dark, .ShellWord, "git"))
+    assert lines[0].contains(tui_paint(.Dark, .ShellWord, "status"))
+    assert lines[0].contains(tui_paint(.Dark, .ShellWord, "echo"))
+    assert lines[0].contains("\x1b[0m${tui_sgr(.Dark, .User)}")
+}
+
+
+test "input draft directory uses the normalized project path and the session id" {
+    let dir = input_dir("/home", "/projects/a/work/.././b/")
+    assert draft_path(dir, "id_7-main") == "/home/.klaude/projects/projects-a-b/input/drafts/id_7-main.txt"
+    assert draft_path(dir, "../escape").starts_with("$dir/drafts/id.")
+}

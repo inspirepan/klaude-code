@@ -1,0 +1,183 @@
+namespace shell
+
+priv const SHELL_WAIT_MS: u64 = 10_000
+priv const SHELL_TIMEOUT_MS: u64 = 1_800_000
+priv const SHELL_MAX_RUNNING: u64 = 16
+
+@derive(Copy, Eq)
+priv enum ShellMode { Bash, Local }
+
+priv struct ShellLaunch {
+    command: str
+    description: str = ""
+    mode: ShellMode = .Bash
+    background: bool = false
+    wait_ms: Option<u64> = .Some(SHELL_WAIT_MS)
+    timeout_ms: Option<u64> = .Some(SHELL_TIMEOUT_MS)
+    max_bytes: u64 = SHELL_OUTPUT_LIMIT
+}
+
+// Only this process holds the thread and the stop flag. A PID in JSON conveys no authority.
+priv struct ShellLive {
+    task_id: str
+    session_id: str
+    thread: std.sys.Thread<ShellOutcome>
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>
+}
+
+priv fn shell_environment(session_id: str, local: bool) -> Vec<str> needs { std.sys.Env } {
+    let overrides: Vec<(str, str)> = [
+        ("GIT_TERMINAL_PROMPT", "0"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("EDITOR", "true"),
+        ("VISUAL", "true"), ("GIT_EDITOR", "true"), ("JJ_EDITOR", "true"), ("TERM", "dumb"),
+    ]
+    if !local {
+        overrides.push(("PYTHONUNBUFFERED", "1"))
+        overrides.push(("KLAUDE_SESSION_ID", session_id.clone()))
+    }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key == "OSC7577_TOKEN" || overrides.any({ pair => pair.0 == key }) { continue }
+        env.push("$key=$value")
+    }
+    for (key, value) in overrides { env.push("$key=$value") }
+    env
+}
+
+priv fn shell_slot(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..SHELL_MAX_RUNNING {
+        if move std.sys.Fs.try_lock_path("$dir/slot-$i")? is .Some(slot) { return slot }
+    }
+    fail std.sys.io(.WouldBlock, dir)
+}
+
+priv fn shell_prepare(request: ShellLaunch, root: str, session_id: str, base: str)
+    -> ShellJob needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { fail std.sys.io(.NotDir, root) }
+    let dir = std.path.parent(base) ?? ""
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "")?
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir) },
+        _ => ?,
+    }
+    let slot = shell_slot(dir)?
+    errdefer std.sys.Fs.Lock.release(move slot)
+    let files = shell_create_files(base)?
+    errdefer {
+        shell_close_files(move files)
+        let _ = try shell_remove_files(base)
+    }
+    let local = request.mode is .Local
+    let program = "/bin/bash"
+    if local {
+        let login = std.sys.Env.var("SHELL") ?? ""
+        let name = std.path.file_name(login) ?? ""
+        if std.path.is_abs(login) && (name == "bash" || name == "zsh" || name == "fish") { program = login }
+    }
+    let cmd = std.sys.command(program)
+    let command = request.command
+    if local {
+        // Keep login aliases, but never let interactive job control move a child out of our group.
+        // Bash and zsh may continue the command list after TERM unless they explicitly exit.
+        let setup = if program.ends_with("/fish") { "status job-control none" } else { "set +m\ntrap 'exit 143' TERM" }
+        cmd.args = ["-ilc", "$setup\n$command"]
+    } else { cmd.args = ["-lc", "set -o pipefail\n$command"] }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(shell_environment(session_id, local))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: if local { .MergeStdout } else { .Capture }, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let started = shell_time_ms()
+    let child = std.sys.spawn_io(cmd, options)?
+    ShellJob {
+        child, files, slot, cancel: std.sync.Shared.new_atomic(SHELL_RUNNING), started,
+        timeout_ms: request.timeout_ms, max_bytes: request.max_bytes,
+    }
+}
+
+priv fn shell_failed(reason: str) -> Task {
+    Task { snapshot: Snapshot { reason: .Some(reason.clone()) } }
+}
+
+priv fn shell_unregistered(base: str, reason: str) -> Task needs { std.sys.Fs } {
+    shell_remove_files(base) catch { e => return shell_failed("Execution error: $reason. Output cleanup failed: $e") }
+    shell_failed("Execution error: $reason")
+}
+
+priv fn shell_dispose(move job: ShellJob) needs { std.sys.Fs, std.sys.Process } {
+    let ShellJob { child, files, slot, cancel, .. } = move job
+    std.sys.IoChild.abort(move child)
+    shell_close_files(move files)
+    std.sys.Fs.Lock.release(move slot)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+priv fn shell_join(move live: ShellLive) -> ShellOutcome {
+    let ShellLive { thread, cancel, .. } = move live
+    std.sync.Shared.release_atomic(move cancel)
+    std.sys.Thread.join(move thread)
+}
+
+pub fn start(args: std.json.Value, work_dir: str, session_dir: str) -> Task
+    needs { KcShell, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    match shell_request(args) {
+        .Ok(request) => shell_launch(request, work_dir, session_dir),
+        .Err(problem) => shell_failed(problem),
+    }
+}
+
+// Local mode is reserved for terminal input. A tool argument cannot select the login shell.
+pub fn start_local(command: str, work_dir: str, session_dir: str) -> Task
+    needs { KcShell, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    shell_launch(ShellLaunch {
+        command: command.clone(), mode: .Local, wait_ms: .None, timeout_ms: .None, max_bytes: 200 * 1024 * 1024,
+    }, work_dir, session_dir)
+}
+
+priv fn shell_launch(request: ShellLaunch, work_dir: str, session_dir: str) -> Task
+    needs { KcShell, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let problem = rejection(request.command, work_dir)
+    if problem != "" { return shell_failed("Command rejected: $problem") }
+    let session_id = std.path.file_name(session_dir) ?? ""
+    if !session_dir.starts_with("/") || session_id == "" || session_id == "." || session_id == ".." {
+        return shell_failed("Execution error: Invalid session ID")
+    }
+    if !work_dir.starts_with("/") { return shell_failed("Execution error: Expected absolute working directory") }
+    let root = std.sys.Fs.resolve(work_dir) ?? ""
+    if root == "" { return shell_failed("Execution error: Could not resolve working directory") }
+    let task_id = kc.id()
+    if task_id == "" { return shell_failed("Execution error: Could not allocate shell task ID") }
+    let base = std.path.join(session_dir, "shell_tasks/$task_id")
+    let job = shell_prepare(request, root, session_id, base) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return shell_failed("Execution error: Session running shell task limit reached"),
+        e => return shell_failed("Execution error: $e"),
+    }
+    let pid = job.child.pid()
+    let started = job.started
+    let cancel = job.cancel.share()
+    let spawned = std.sys.Thread.spawn(move job, shell_worker)
+    let thread = match move spawned {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            shell_dispose(move arg)
+            std.sync.Shared.release_atomic(move cancel)
+            return shell_unregistered(base, "$error")
+        }
+    }
+    let live = ShellLive { task_id: task_id.clone(), session_id: session_id.clone(), thread, cancel }
+    let boxed = std.hot.try_box_new_shared(move live)
+    let key = match move boxed {
+        .Ok(id) => id,
+        .Err(handle) => {
+            handle.cancel.with { flag => flag.store(SHELL_STOP, .Release) }
+            let _ = shell_join(move handle)
+            return shell_unregistered(base, "Could not register shell task")
+        }
+    }
+    let snapshot = Snapshot {
+        task_id, session_id, work_dir: root, command: request.command.clone(), description: request.description.clone(),
+        status: .Running, background: request.background, started_at: kc.now(), output_path: "$base.log", pid: .Some(pid.to_i64()),
+    }
+    let worker = ShellHandle { key, started, wait_ms: request.wait_ms }
+    Task { snapshot, worker: .Some(worker) }
+}

@@ -1,0 +1,60 @@
+namespace ctx
+
+priv const CTX_COST_HELP: str = r#"Usage: klaude cost [OPTIONS]
+
+Show usage stats
+
+  -d, --days, --recent INTEGER  Limit to last N days [default: 7]
+  --all                        Show all usage data
+  -h, --help                   Show this message and exit.
+"#
+
+priv fn ctx_cost_error(message: str) -> u8 needs { std.sys.Stdio } {
+    kc.err("Usage: klaude cost [OPTIONS]\nError: $message\n")
+    2
+}
+
+@derive(cli.Command)
+priv struct CtxCostArgs {
+    opts: kc.Options,
+    all: bool,
+    @cli.Command(short: "d", alias: "recent", default: "7", last_wins: true, allow_hyphen_values: true) days: str,
+}
+
+pub fn cost_cli(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let parsed = cli.parse<CtxCostArgs>(args) catch { usage => return kc.cli_error("cost", move usage) }
+    if kc.cli_info("cost", parsed.opts, CTX_COST_HELP) is .Some(code) { return code }
+    let all = parsed.all
+    let days = std.num.parse_i64(kc.cli_number(parsed.days)) ?? return kc.cli_usage("cost",
+        "Invalid value for '--days' / '-d' / '--recent': '${parsed.days}' is not a valid integer.")
+    let now = std.sys.Clock.wall()
+    let today = (std.time.local(now) ?? std.time.utc(now)).date
+    let cutoff = ""
+    if !all {
+        let .Ok(delta) = try days.checked_neg() else { return ctx_cost_error("Invalid number of days.") }
+        let .Some(day) = std.time.add_days_checked(today, delta) else { return ctx_cost_error("Invalid number of days.") }
+        cutoff = std.time.format_date(day)
+    }
+    let rows = ctx_cost_ledger(home, std.time.format_date(today)) catch {
+        std.sys.IoError { kind, .. } => {
+            kc.err("Error: Cannot write cost cache: $kind\n")
+            return 1
+        },
+    }
+    if rows.is_empty() {
+        kc.out("No usage data found.\n")
+        return 0
+    }
+    let selected: Vec<CtxBill> = []
+    for item in move rows {
+        if all || item.date >= cutoff { selected.push(move item) }
+    }
+    if selected.is_empty() {
+        kc.out("No usage data found in the last $days days.\n")
+        return 0
+    }
+    let config = cfg.load(home)
+    let width = std.num.parse_u64(std.sys.Env.var_non_empty("COLUMNS") ?? "") ?? 80
+    kc.out(ctx_render_bills(move selected, config, width))
+    0
+}

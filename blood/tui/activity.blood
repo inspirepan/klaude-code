@@ -1,0 +1,178 @@
+namespace tui
+
+priv fn tui_attention_label(note: flow.Attention) -> str {
+    match note {
+        .Input(_) => "Needs input"
+        .Paused { .. } => "Paused"
+        .Error(_) => "Error"
+    }
+}
+
+priv fn tui_task_footer(ui: Tui) -> str {
+    let labels: Vec<str> = []
+    for reason in ui.live.work.attention {
+        let label = tui_attention_label(reason)
+        if label != "" && !labels.contains(label) { labels.push(label) }
+    }
+    let tasks = tui_task_status(ui)
+    if tasks != "" { labels.push(tasks) }
+    if labels.is_empty() { "" } else { "◈ ${std.text.join(labels, " · ")}  /tasks" }
+}
+
+priv fn tui_agent_attention(task: Task, snapshot: Work) -> str {
+    let id = task.session_id
+    if id != "" {
+        for reason in snapshot.attention {
+            if reason.session() == id { return tui_attention_label(reason) }
+        }
+    }
+    tui_single(task.attention)
+}
+
+priv fn tui_agent_title(name: str) -> str {
+    let title = ""
+    for part in name.replace("_", " ").replace("-", " ").split_whitespace() {
+        let at = part.next_grapheme(0)
+        title.push(std.text.upper(part[0..at]))
+        title.push(part[at..])
+    }
+    tui_single(strings.or_else(title, "Tasking"))
+}
+
+priv fn tui_agent_rows(task: Task, attention: str, style: TuiStyle) -> Vec<str> {
+    let theme = style.theme
+    let title = tui_paint(theme, .Bold, tui_agent_title(task.agent_type))
+    let description = tui_single(task.description)
+    let line = "  $title"
+    if description != "" { line.push(" ${tui_paint(theme, .Emphasis, description)}") }
+    let model = task.model_label
+    if model != "" { line.push(tui_paint(theme, .Dim, " · $model")) }
+    let count = task.tool_count
+    if count > 0 { line.push(tui_paint(theme, .Dim, if count == 1 { " · 1 tool" } else { " · $count tools" })) }
+    let phase = if task.status == "queued" || task.status == "stopping" { task.status.clone() } else {
+        match task.phase {
+            "thinking" => "Thinking…"
+            "generating" => "Typing…"
+            _ => "Running…"
+        }
+    }
+    if attention != "" { line.push(tui_paint(theme, .Yellow, " · $attention")) }
+    else { line.push(tui_paint(theme, .Grey, " · $phase")) }
+    let rows: Vec<str> = [tui_clip(line, style.width)]
+    if style.expanded { return rows }
+    for i in task.tools.len().saturating_sub(4)..task.tools.len() {
+        let tool = task.tools[i]
+        let (mark, name) = tui_mark(tool.name)
+        let summary = tui_single(tool.summary)
+        let tone = if tool.error { TuiTone.Red } else { TuiTone.Grey }
+        rows.push(tui_paint(theme, tone, tui_clip("    $mark $name  $summary", style.width)))
+    }
+    rows
+}
+
+priv fn tui_children(ui: Tui, room: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if room == 0 { return rows }
+    let snapshot = ui.live.work
+    let groups: Vec<Vec<str>> = []
+    let regular: Vec<Vec<str>> = []
+    for task in ui.tasks {
+        if !task.active() || task.kind != .Agent { continue }
+        let attention = tui_agent_attention(task, snapshot)
+        let group = tui_agent_rows(task, attention, ui.style)
+        if attention != "" { groups.push(group) } else { regular.push(group) }
+    }
+    groups.append_move(move regular)
+    if groups.is_empty() { return rows }
+    let cap = if ui.style.expanded { 6u64 } else { tui_max(2, ui.screen.size.rows * 4 / 5) }
+    let budget = tui_min(room, cap)
+    let limit = if ui.style.expanded { 5u64 } else { budget }
+    for i in 0..groups.len() {
+        let left = groups.len() - i
+        let spare = budget.saturating_sub(rows.len())
+        if i >= limit || (spare <= 1 && left > 1) {
+            if spare > 0 {
+                let noun = if left == 1 { "agent" } else { "agents" }
+                rows.push(tui_paint(ui.style.theme, .Dim, "  … $left more $noun"))
+            }
+            break
+        }
+        let free = spare.saturating_sub(left)
+        let group = groups[i]
+        rows.push(group[0].clone())
+        for k in tui_max(1, group.len().saturating_sub(free))..group.len() { rows.push(group[k].clone()) }
+    }
+    rows
+}
+
+priv fn tui_thinking_rows(text: str, style: TuiStyle) -> Vec<str> {
+    let rows: Vec<str> = []
+    if style.expanded {
+        for line in tui_hanging(tui_clean(text).trim(), style.width, "∵ ", "  ") {
+            rows.push(tui_paint(style.theme, .Thinking, line))
+        }
+        return rows
+    }
+    // Only the most recent three physical rows fit in the compact preview.
+    let start = text.len()
+    for _ in 0..1200 {
+        if start == 0 { break }
+        start = text.char_start_before(start)
+    }
+    let clean = tui_clean(text[start..].clone())
+    let lines = clean.split("\n")
+    let i = lines.len()
+    while i > 0 && rows.len() < 3 {
+        i -= 1
+        let line = std.text.join(lines[i].split_whitespace(), " ")
+        if line == "" { continue }
+        let wrapped = tui_wrap_line(line, style.width.saturating_sub(2))
+        let n = wrapped.len()
+        while n > 0 && rows.len() < 3 {
+            n -= 1
+            let marker = if i == 0 && n == 0 { "∵ " } else { "  " }
+            rows.push(tui_paint(style.theme, .Thinking, "$marker${wrapped[n]}"))
+        }
+    }
+    rows.reverse()
+    rows
+}
+
+priv fn tui_activity_rows(ui: Tui, now: u64, room: u64) -> Vec<str> {
+    let style = ui.style
+    let stream = ui.tape.live[0]
+    let rows: Vec<str> = []
+    let execution = ui.live.work.execution
+    let fallback = match execution {
+        .WaitingAgents => "Waiting for agents"
+        .Queued => "Queued"
+        _ => ""
+    }
+    let blocking = ui.tape.calls.any({ call => call.child == "" && call.name == "Agent" && !json.bool(call.args, "run_in_background") })
+    let running = ui.busy && !blocking
+    if running {
+        let elapsed = (now.saturating_sub(ui.started)) / 1000
+        let status = tui_single(strings.or_else(json.str(ui.status, "status"), if stream.thinking != "" { "Thinking…" } else { "Working…" }))
+        let line = "${tui_spinner(now)} $status  ${tui_duration(elapsed)} · esc to interrupt"
+        rows.push(tui_paint(style.theme, .Grey, line))
+    } else if !ui.busy && fallback != "" { rows.push(tui_paint(style.theme, .Grey, "  $fallback")) }
+    if !ui.busy && ui.live.recapping { rows.push(tui_paint(style.theme, .Grey, "${tui_spinner(now)} Recapping…")) }
+    for question in ui.live.side {
+        let text = std.text.join(tui_single(question).split_whitespace(), " ")
+        let title = tui_paint(style.theme, .Grey, "${tui_spinner(now)} Side question:")
+        rows.push(tui_clip("$title ${tui_paint(style.theme, .Blue, text)}", style.width))
+    }
+    if stream.thinking != "" && !style.expanded {
+        tui_append(mut rows, tui_thinking_rows(stream.thinking, style))
+    }
+    if ui.tape.shell != "" { tui_append(mut rows, tui_shell_rows(ui.tape.shell, style, ui.tape.shell_lines)) }
+    let footer = tui_task_footer(ui)
+    let queued = tui_queue_rows(ui)
+    let used = rows.len() + queued.len() + (if footer != "" { 1u64 } else { 0u64 })
+    tui_append(mut rows, tui_children(ui, room.saturating_sub(used)))
+    if footer != "" { rows.push(tui_paint(style.theme, .Purple, footer)) }
+    tui_append(mut rows, queued)
+    // Reserve the last transcript line before adding a gap above the spinner.
+    if running && room >= rows.len() + 2 { rows.insert(0, "") ?? () }
+    rows
+}

@@ -1,0 +1,193 @@
+namespace cfg
+
+@derive(Show)
+pub struct Invalid { detail: str }
+
+priv fn cfg_error(message: str) -> std.json.Value {
+    json.obj([("error", json.s(message))])
+}
+
+priv fn cfg_validation_error(path: str, detail: str) -> std.json.Value {
+    cfg_error("Invalid config file: $path\n\n  • $detail\n\nFix the file and try again, or run: klaude config")
+}
+
+priv fn cfg_yaml_matches(value: str, pattern: str) -> bool {
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return false }
+    regex.is_match(matcher, value)
+}
+
+// PyYAML resolves some plain scalars differently from the YAML 1.2 core schema.
+priv fn cfg_yaml_number(value: str, tag: str) -> std.json.Value fails { Invalid } {
+    let text = value.replace("_", "")
+    let negative = text.starts_with("-")
+    let digits = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let sign = if negative { "-" } else { "" }
+    let floating = text.contains(".") || tag == "float"
+    if digits.len() >= 10 && digits.byte(4) == '-' && cfg_yaml_matches(digits,
+        r#"^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(\.[0-9]*)?([ \t]*(Z|[-+][0-9]{1,2}(:[0-9]{2})?))?)$"#) {
+        fail Invalid { detail: "YAML parse error: quote dates and timestamps to use them as strings" }
+    }
+    if digits.contains(":") && (floating || !digits.starts_with("0")) &&
+        cfg_yaml_matches(digits, r#"^[0-9]+(:[0-5]?[0-9])+(\.[0-9]*)?$"#) {
+        let total = 0.0f64
+        for part in digits.split(":") { total = total * 60.0 + (std.num.parse_f64(part) ?? 0.0) }
+        if !std.f64.is_finite(total) { fail Invalid { detail: "YAML parse error: number too large" } }
+        if negative { total = -total }
+        if !floating { return json.i(total.to_i64()) }
+        return json.f(total)
+    }
+    if !floating {
+        let radix: u8 = if digits.starts_with("0b") { 2 }
+            else if digits.starts_with("0x") { 16 }
+            else if digits.len() > 1 && digits.starts_with("0") { 8 } else { 10 }
+        let body = if radix == 2 || radix == 16 { digits[2..].clone() } else { digits.clone() }
+        let signed: Option<i64> = try std.num.parse_i64_radix("$sign$body", radix)
+        if signed is .Some(n) { return json.i(n) }
+        let unsigned: Option<u64> = try std.num.parse_u64_radix(body, radix)
+        if !negative && unsigned is .Some(n) { return json.u(n) }
+    } else if tag != "int" {
+        let lower = text.lower()
+        if tag == "" && lower.contains("e") && !lower.contains("e+") && !lower.contains("e-") { return json.s(value) }
+        if (try std.num.parse_f64(text)) is .Ok(n) {
+            if !std.f64.is_finite(n) { fail Invalid { detail: "YAML parse error: non-finite number" } }
+            return json.f(n)
+        }
+    }
+    if tag != "" { fail Invalid { detail: "YAML parse error: invalid numeric value" } }
+    json.s(value)
+}
+
+priv fn cfg_yaml_scalar(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { Invalid } {
+    let value = doc.as_str(id) ?? ""
+    if doc.tag(id) is .Some(tag) {
+        let name = std.text.from_utf8_lossy(tag)
+        let kind = name.strip_prefix("tag:yaml.org,2002:") ?? name.clone()
+        if kind == "str" { return json.s(value) }
+        if kind == "null" { return .Null }
+        if kind == "bool" {
+            if cfg_in(value.lower(), ["yes", "true", "on"]) { return json.b(true) }
+            if cfg_in(value.lower(), ["no", "false", "off"]) { return json.b(false) }
+            fail Invalid { detail: "YAML parse error: invalid boolean" }
+        }
+        if kind != "int" && kind != "float" {
+            fail Invalid { detail: "YAML parse error: unknown scalar tag" }
+        }
+        return cfg_yaml_number(value, kind)?
+    }
+    if doc.scalar_style(id) != .Plain { return json.s(value) }
+    if doc.is_null(id) { return .Null }
+    if doc.as_bool(id) is .Some(flag) { return json.b(flag) }
+    if cfg_in(value, ["off", "Off", "OFF", "no", "No", "NO"]) { return json.b(false) }
+    if cfg_in(value, ["on", "On", "ON", "yes", "Yes", "YES"]) { return json.b(true) }
+    if value.is_empty() { return json.s(value) }
+    let first = value.byte(0)
+    if !std.text.is_ascii_digit(first) && first != '+' && first != '-' && first != '.' { return json.s(value) }
+    if first >= '1' && first <= '9' && doc.as_i64(id) is .Some(n) { return json.i(n) }
+    if doc.as_f64(id) is .Some(n) && !std.f64.is_finite(n) { fail Invalid { detail: "YAML parse error: non-finite number" } }
+    cfg_yaml_number(value, "")?
+}
+
+priv fn cfg_extend(mut dest: std.json.Value, source: std.json.Value, replace: bool) {
+    for key in json.keys(source) {
+        if replace || !json.has(dest, key) { json.set(mut dest, key, json.get(source, key)) }
+    }
+}
+
+priv fn cfg_yaml_node(doc: yaml.Doc, raw: yaml.NodeId, depth: u64, mut budget: u64) -> std.json.Value fails { Invalid } {
+    let .Some(id) = doc.resolve_with_budget(raw, mut budget) else {
+        fail Invalid { detail: "YAML parse error: unresolved alias or alias limit exceeded" }
+    }
+    if depth > 128 { fail Invalid { detail: "YAML parse error: recursive or too deeply nested value" } }
+    if doc.kind(id) == .Scalar { return cfg_yaml_scalar(doc, id)? }
+    let child = doc.first_child(id)
+    if doc.kind(id) == .Seq {
+        let values: Vec<std.json.Value> = []
+        while child is .Some(item) {
+            values.push(cfg_yaml_node(doc, item, depth + 1, mut budget)?)
+            child = doc.next_child(id, item)
+        }
+        return json.arr(values)
+    }
+    let result = json.obj([])
+    while child is .Some(key_id) {
+        let .Some(key_node) = doc.resolve_with_budget(key_id, mut budget) else {
+            fail Invalid { detail: "YAML parse error: unresolved key" }
+        }
+        let .Some(key) = doc.as_str(key_node) else {
+            fail Invalid { detail: "YAML parse error: expected a scalar key" }
+        }
+        let .Some(next) = doc.next_child(id, key_id) else {
+            fail Invalid { detail: "YAML parse error: missing value" }
+        }
+        let v = cfg_yaml_node(doc, next, depth + 1, mut budget)?
+        if key == "<<" && doc.scalar_style(key_node) == .Plain {
+            // Explicit keys always win. Earlier aliases win within a merge list.
+            if v.is_object() { cfg_extend(mut result, v, false) }
+            else if v.is_array() {
+                for entry in json.items(v) {
+                    if !entry.is_object() { fail Invalid { detail: "YAML parse error: expected a mapping for merging" } }
+                    cfg_extend(mut result, entry, false)
+                }
+            } else { fail Invalid { detail: "YAML parse error: expected a mapping for merging" } }
+        } else {
+            json.set(mut result, key, v)
+        }
+        child = doc.next_child(id, next)
+    }
+    result
+}
+
+pub fn read_yaml(source: str) -> std.json.Value fails { Invalid } {
+    let doc = try { yaml.parse_with(source, yaml.Options { validate_aliases: true })? }
+    catch {
+        yaml.Error { line, col, msg, .. } => fail Invalid { detail: "YAML parse error: $msg (line $line, column $col)" },
+    }
+    let .Some(root) = doc.root_id() else { return json.obj([]) }
+    let budget = yaml.Options.default().max_alias_expansions
+    let parsed = cfg_yaml_node(doc, root, 0, mut budget)?
+    if parsed.is_null() { return json.obj([]) }
+    if !parsed.is_object() { fail Invalid { detail: "Input should be a valid dictionary" } }
+    parsed
+}
+
+// Keep block collections readable. Quote all strings whose YAML 1.1 type could change.
+priv fn cfg_yaml_string(s: str) -> str {
+    if s.is_empty() || cfg_in(s.lower(), ["true", "false", "on", "off", "yes", "no", "null"]) {
+        return json.s(s).encode()
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alpha(b) || b == '_' { continue }
+        if i > 0 && (std.text.is_ascii_digit(b) || b == '-' || b == '.' || b == '@' || b == ':' || b == '/') { continue }
+        return json.s(s).encode()
+    }
+    if s.ends_with(":") { return json.s(s).encode() }
+    s.clone()
+}
+
+priv fn cfg_yaml_write(mut output: str, v: std.json.Value, pad: str) {
+    if v.is_object() && v.len() > 0 {
+        for k in json.keys(v) {
+            output.push("$pad${cfg_yaml_string(k)}:")
+            cfg_yaml_write(mut output, json.get(v, k), "$pad  ")
+        }
+    } else if v.is_array() && v.len() > 0 {
+        for item in json.items(v) {
+            output.push("$pad-")
+            cfg_yaml_write(mut output, item, "$pad  ")
+        }
+    } else {
+        if !pad.is_empty() { output.push(" ") }
+        if v.as_str() is .Some(text) { output.push(cfg_yaml_string(text)) }
+        else { output.push(v.encode()) }
+    }
+}
+
+priv fn cfg_yaml_dump(v: std.json.Value) -> str {
+    let output = ""
+    cfg_yaml_write(mut output, v, "\n")
+    "${output.trim()}\n"
+}
+
+
+priv fn cfg_in(s: str, choices: Vec<str>) -> bool { choices.contains(s) }

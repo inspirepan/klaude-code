@@ -1,0 +1,190 @@
+namespace klaude
+
+priv fn ui_model_rows(config: std.json.Value, current: std.json.Value) -> Vec<std.json.Value> {
+    let rows = cfg.picker_rows(config)
+    let id = runtime.model_key(current)
+    for row in mut rows {
+        if json.str(row, "selector") != id { continue }
+        json.set(mut row, "current", json.b(true))
+        let effort = cfg.effective_effort(current)
+        if effort != "" { json.set(mut row, "effort", json.s(effort)) }
+        json.set(mut row, "speed", json.s(cfg.effective_speed(current)))
+    }
+    rows
+}
+
+priv fn ui_role_rows(config: std.json.Value, current: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let main = json.first(current, ["model_label", "model_name", "selector"])
+    let targets: Vec<str> = ["__compact__", "__fast__"]
+    targets.append_cloned(cfg.model_roles())
+    for id in targets {
+        let pref = cfg.role_preference(config, id)
+        let configured = cfg.preference_candidates(config, pref)
+        let name = id.trim_matches("_")
+        let fallback = if id.starts_with("__") { "inherit from main agent: $main" } else { "use default behavior: $main" }
+        let description = cfg.format_preference(pref)
+        let selector = "__default__"
+        if description == "" { description = "($fallback)" }
+        else if configured.len() == 0 { description.push(" (unavailable, inherits $main)") }
+        else { selector = runtime.model_key(configured[0]) }
+        rows.push(json.obj([("id", json.s(id)), ("label", json.s(name)), ("description", json.s(description)),
+            ("selector", json.s(selector)), ("default_description", json.s(fallback))]))
+    }
+    rows
+}
+
+/// Build the safe menu snapshot only at startup and when preferences change.
+pub fn ui_preferences(home: str, config: std.json.Value, current: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let result = cfg.provider_rows(home, config)
+    let auth = auth.menu_rows(home)
+    for key in ["login_providers", "logout_providers"] { json.set(mut result, key, json.get(auth, key)) }
+    json.set(mut result, "models", json.arr(ui_model_rows(config, current)))
+    json.set(mut result, "subagents", json.arr(ui_role_rows(config, current)))
+    json.set(mut result, "model", json.s(runtime.model_key(current)))
+    json.set(mut result, "model_name", json.s(json.first(current, ["base_model_name", "model_name"])))
+    for key in ["model_label", "provider_name", "provider_label"] {
+        json.set(mut result, key, json.get(current, key))
+    }
+    json.set(mut result, "effort", json.s(cfg.effective_effort(current)))
+    json.set(mut result, "speed", json.s(cfg.effective_speed(current)))
+    result
+}
+
+priv fn preference_update(mut live: runtime.Live, i: u64, config: std.json.Value, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    if json.has(config, "error") {
+        live.chats[i].notify(json.str(config, "error"), true)
+        return
+    }
+    cfg.saved(mut live.settings, config)
+    live.chats[i].model.reload()
+    live.apply_preferences(i)
+    if message != "" { live.chats[i].notify(message) }
+}
+
+priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action: tui.ModelCommand) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let selector = ""
+    let save = false
+    let efforts = Map<str, str>.new()
+    if action is .CycleEffort {
+        let queued = cfg.preference_candidates(live.settings.config, json.s(live.chats[i].model.queued()))
+        let current = queued.get(0) ?? live.chats[i].model.current.clone()
+        let next = cfg.next_effort(json.strings(current, "supported_efforts"), cfg.effective_effort(current))
+        if next == "" {
+            live.chats[i].notify("Current model does not support switching effort")
+            return
+        }
+        selector = runtime.model_variant(current, next, cfg.effective_speed(current))
+    } else if action is .Search(query) {
+        // An interactive query seeds the editable picker even for an exact match.
+        let rows = ui_model_rows(live.settings.config, live.chats[i].model.current)
+        if rows.is_empty() { live.chats[i].notify("No models available.", true); return }
+        let variants = cfg.search_modifiers(live.settings.config, query)
+        let desired = json.str(variants, "effort")
+        if desired != "" {
+            for row in mut rows {
+                let effort = cfg.clamp_effort(json.strings(row, "supported_efforts"), desired)
+                if effort != "" { json.set(mut row, "effort", json.s(effort)) }
+            }
+        }
+        tui.filtered_models(mut ui, rows, json.str(variants, "query"), json.str(variants, "speed"))
+        return
+    } else if action is .Select(model) {
+        selector = model.selector.clone()
+        save = model.save_default
+        efforts = model.model_efforts.clone()
+    }
+    let options = cfg.candidates(live.settings.config, selector, live.chats[i].session.agent)
+    if selector == "" || options.is_empty() { live.chats[i].notify("Model is unavailable: $selector", true); return }
+    if save || efforts.len() > 0 {
+        let level = cfg.effective_effort(options[0])
+        if save && level != "" && json.array(options[0], "supported_efforts").len() > 1 {
+            efforts.put(runtime.model_key(options[0]), level)
+        }
+        let saved = cfg.save_preferences(live.home, if save { selector.clone() } else { "" }, efforts)
+        if json.has(saved, "error") { live.chats[i].notify(json.str(saved, "error"), true); return }
+        cfg.saved(mut live.settings, saved)
+        if save { live.chats[i].notify("Saved default: $selector") }
+    }
+    live.chats[i].model.pending = .Select(selector.clone())
+    if live.chats[i].busy() { live.chats[i].notify("After this task: $selector") }
+    else { live.apply_preferences(i) }
+}
+
+priv fn ui_manage_providers(mut live: runtime.Live, i: u64, action: tui.Providers) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let changes = json.obj([])
+    for row in json.array(live.settings.config, "provider_list") {
+        let name = json.str(row, "provider_name")
+        if (try action.disabled_by_name.get(name)) is .Ok(disabled) && disabled != json.bool(row, "disabled") {
+            json.set(mut changes, name, json.b(disabled))
+        }
+    }
+    let active = json.array(json.get(live.settings.config, "web_search"), "providers").map { row => json.get(row, "provider") }
+    let order: std.json.Value = if action.search_provider_names is .Some(names) {
+        json.arr(names.map { name => json.s(name) })
+    } else { .Null }
+    if order == json.arr(active) { order = .Null }
+    if changes.len() == 0 && order.is_null() { live.chats[i].notify("No provider changes."); return }
+    let config = cfg.save_providers(live.home, changes, order)
+    let labels: Vec<str> = []
+    if changes.len() > 0 { labels.push("${changes.len()} provider(s)") }
+    if !order.is_null() {
+        let chain = std.text.join(action.search_provider_names ?? [], " > ")
+        labels.push("web search: ${strings.or_else(chain, "(none)")}")
+    }
+    preference_update(mut live, i, config, "Provider settings saved (${std.text.join(labels, "; ")}).")
+}
+
+// A pending command returns through tui_poll with its exit code.
+priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, action: tui.Foreground) -> Option<u64>
+    needs { App } {
+    let name = action.program.name()
+    if action.exit_code is .Some(code) {
+        return .Some(if action.program == .Config && code != 0 { 1 } else { code })
+    }
+    let args = action.args
+    let argv: Vec<str> = []
+    if action.program == .Config {
+        // Preparing an example file or reporting a CLI usage error writes to the TTY.
+        tui.pause(mut ui)
+        let options: Vec<str> = []
+        if args != "" { options.push(args.clone()) }
+        argv = cfg.edit_argv(options, home) catch {
+            cfg.EditExit { code } => {
+                let _ = tui.editor_resume(mut ui)
+                return .Some(code.to_u64())
+            }
+        }
+    } else {
+        let exe = std.sys.Process.self_path() ?? return .Some(1)
+        argv = [exe, name.clone()]
+        if args == "-h" || args == "--help" { argv.push(args.clone()) }
+        else if args != "" {
+            let provider = auth.menu_provider(args, action.program == .Logout)
+            if provider == "" { return .Some(if args.starts_with("-") { 2 } else { 1 }) }
+            argv.push(provider)
+        }
+    }
+    if tui.run_command(mut ui, mut editor, action.program, argv) { .None } else { .Some(1) }
+}
+
+priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if role != "__fast__" && role != "__compact__" && !cfg.model_roles().contains(role) {
+        live.chats[i].notify("Unknown sub-agent: $role", true)
+        return
+    }
+    let config = cfg.set_model(live.home, role, selector)
+    let label = if selector == "__default__" { "(use default behavior)" } else { selector.clone() }
+    preference_update(mut live, i, config, "${role.trim_matches("_")} model: $label (saved in ~/.klaude/klaude-config.yaml)")
+}
+
+priv fn ui_run_program(mut live: runtime.Live, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, action: tui.Foreground)
+    needs { App } {
+    let .Some(code) = ui_foreground(mut ui, mut editor, live.home, action) else { return }
+    let name = action.program.name()
+    if code == 0 {
+        let config = cfg.load(live.home)
+        preference_update(mut live, i, config, if action.program == .Config { "Configuration reloaded." } else { "$name flow completed." })
+    } else { live.chats[i].notify("$name failed (exit code: $code).", true) }
+}

@@ -1,0 +1,58 @@
+namespace tui
+
+test "compact tools separate neutral labels, arguments and status without moving the suffix" {
+    let entry = TuiEntry {
+        kind: .Tool, name: "Bash", args: json.parse(r#"{"description":"查看改动","command":"git status"}"#),
+        data: json.parse(r#"{"status":"success"}"#), text: "clean"
+    }
+    let style = TuiStyle { theme: .Light, width: 88 }
+    let success = tui_tool_rows(entry, style, false)[0]
+    assert success.contains(tui_paint(.Light, .Dim, "$$"))
+    assert success.contains(tui_paint(.Light, .BoldGrey, "Bash"))
+    assert success.contains("${tui_sgr(.Light, .Grey)}查看改动")
+    assert success.contains("\x1b[38;2;0;115;79mgit\x1b[0m")
+    assert success.ends_with("\x1b[38;2;150;160;150m✓\x1b[0m")
+    entry.data = json.parse(r#"{"status":"success","ui_extra":{"exit_code":2}}"#)
+    let failed = tui_tool_rows(entry, style, false)[0]
+    assert failed.contains(tui_paint(.Light, .BoldRed, "✘"))
+    assert failed.ends_with(tui_paint(.Light, .DimRed, " exit 2"))
+    for width in [18u64, 25, 48, 88] {
+        let plain = tui_tool_rows(entry, TuiStyle { theme: .Plain, width }, false)[0]
+        assert !plain.contains("\x1b") && tui_width(plain) <= width
+        for theme in [TuiTheme.Light, TuiTheme.Dark] {
+            assert tui_plain(tui_tool_rows(entry, TuiStyle { theme, width }, false)[0]) == plain
+        }
+    }
+}
+
+test "tool result rails and text keep separate colors for output, errors and interruption" {
+    let style = TuiStyle { theme: .Dark, width: 88, work_dir: "/work", expanded: true }
+    let entry = TuiEntry { kind: .Tool, name: "Read", text: "contents",
+        args: json.parse(r#"{"file_path":"/work/main.go","offset":7,"limit":2}"#) }
+    let read = tui_tool_rows(entry, style, false)
+    assert read[0].contains(tui_paint(.Dark, .Green, "main.go 7:8"))
+    assert read[1].contains(tui_paint(.Dark, .Rule, "│"))
+    assert read[1].ends_with(tui_paint(.Dark, .ToolResult, "contents"))
+    entry.name = "Edit"
+    entry.data = json.parse(r#"{"status":"error"}"#)
+    entry.text = "not found"
+    let edit = tui_tool_rows(entry, style, false)
+    assert edit[0].contains(tui_paint(.Dark, .Green, "main.go"))
+    assert edit[1].contains(tui_paint(.Dark, .DimRed, "│"))
+    assert edit[1].ends_with(tui_paint(.Dark, .Red, "not found"))
+    entry.data = json.parse(r#"{"status":"aborted"}"#)
+    assert tui_tool_rows(entry, style, false)[0].ends_with(tui_paint(.Dark, .Warning, " interrupted"))
+}
+
+test "Read previews and Edit diffs distinguish line numbers, file names and changes" {
+    let style = TuiStyle { theme: .Light, expanded: true }
+    let preview = json.parse(r#"{"type":"read_preview","lines":[{"line_no":7,"content":"print(42)"}],"remaining_lines":3}"#)
+    let read = tui_tool_extra(preview, style)
+    assert read[0].contains(tui_paint(.Light, .DimGrey, "7   "))
+    assert read[0].ends_with(tui_paint(.Light, .ToolResult, "print(42)"))
+    assert read[1].ends_with(tui_paint(.Light, .DimGrey, "… 3 more lines"))
+    let diff = json.parse(r#"{"file_path":"app.py","lines":[{"kind":"add","new_line_no":1,"content":"x"}]}"#)
+    let edit = tui_diff(diff, style)
+    assert edit[0].contains(tui_paint(.Light, .Blue, "app.py"))
+    assert edit[1].ends_with(tui_paint(.Light, .Added, "1    + x"))
+}

@@ -1,0 +1,332 @@
+namespace llm
+
+// Terminal frames still allow usage trailers. A closed or failed stream never reopens.
+@derive(Copy, Eq)
+priv enum LlmLife { Reading, Terminal, Failed, Closed }
+
+@derive(Copy, Eq)
+priv enum LlmFailureSource { Transport, Provider, Eof }
+
+@derive(Copy, Eq)
+priv enum LlmPieceKind { Text, Thought, Signature, Call, Discarded }
+
+priv struct LlmPiece {
+    kind: LlmPieceKind,
+    text: str = "",
+    phase: str = "",
+    index: u64 = 0,
+    tags: std.json.Value = .Null,
+}
+
+priv struct LlmCall {
+    index: u64,
+    call_id: str = "",
+    name: str = "",
+    item_id: str = "",
+    arguments: str = "",
+    custom: bool = false,
+    announced: bool = false,
+    committed: bool = false,
+    discarded: bool = false,
+    signature: str = "",
+    params: std.json.Value = .Null,
+    paths: std.json.Value = .Null,
+    continuing: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ContentIndex { output: u64, part: u64 }
+
+priv struct LlmOutputs {
+    phases: Map<u64, str> = Map.new(),
+    seen: Set<ContentIndex> = Set.new(),
+    interrupted: Set<u64> = Set.new(),
+    refusals: Set<u64> = Set.new(),
+    summaries: Set<ContentIndex> = Set.new(),
+    signatures: Set<u64> = Set.new(),
+    summary_count: u64 = 0,
+    fresh: bool = true,
+}
+
+pub struct Stream {
+    priv protocol: Protocol,
+    priv life: LlmLife = .Reading,
+    priv model_id: str,
+    priv idle_s: u64,
+    priv meter: LlmMeter,
+    priv response_id: str = "",
+    priv failure: std.json.Value = .Null,
+    priv initial_usage: std.json.Value = .Null,
+    priv parts: Vec<LlmPiece> = [],
+    priv calls: Vec<LlmCall> = [],
+    priv deltas: Vec<Delta> = [],
+    priv stop: str = "",
+    priv phase: str = "",
+    priv end_turn: std.json.Value = .Null,
+    priv event: str = "",
+    priv buffer: str = "",
+    priv details: bool = false,
+    priv sent_thought: bool = false,
+    priv reasoning_field: str = "",
+    priv deepseek_fallback: bool = false,
+    priv outputs: LlmOutputs = LlmOutputs {},
+    priv anonymous: str = "",
+    priv tail: Vec<str> = [],
+}
+
+pub fn new_stream(model: std.json.Value) -> Stream needs { std.sys.Clock, std.sys.Fs } {
+    let id = json.str(model, "model_id")
+    let thinking = json.get(model, "thinking")
+    let deepseek_fallback = id.starts_with("deepseek-") && thinking.is_object() && json.str(thinking, "type") != "disabled"
+    let protocol = protocol_of(model)
+    Stream { protocol, idle_s: llm_read_timeout(protocol, id), model_id: id, meter: llm_meter(model), deepseek_fallback }
+}
+
+pub fn has_reasoning(stream: Stream) -> bool {
+    if stream.life == .Failed { return json.bool(stream.failure, "had_reasoning") }
+    if stream.life == .Closed && stream.meter.reasoning > 0 { return true }
+    for part in stream.parts {
+        if part.kind == .Signature || (part.kind == .Thought && part.text != "") { return true }
+    }
+    false
+}
+
+// Keep refusal markers off the transcript and discard them with interrupted output items.
+priv fn llm_refusal(mut s: Stream, index: u64) {
+    let _ = s.outputs.refusals.insert(index)
+}
+
+pub fn refused(stream: Stream) -> bool {
+    if stream.life != .Closed || stream.outputs.refusals.len() == 0 { return false }
+    if stream.stop != "" && stream.stop != "stop" { return false }
+    for call in stream.calls { if call.committed && !call.discarded { return false } }
+    true
+}
+
+// Each wire protocol has a different vocabulary. Unknown values stay unset.
+priv fn llm_stop_reason(protocol: Protocol, raw: str) -> str {
+    if protocol is .Chat | .Router {
+        return match raw {
+            "stop" | "length" | "error" => raw.clone(),
+            "tool_calls" => "tool_use",
+            "content_filter" => "error",
+            "cancelled" => "aborted",
+            _ => ""
+        }
+    }
+    if protocol is .Responses | .ChatGPT {
+        return match std.text.ascii_lower_str(raw.trim()) {
+            "completed" => "stop",
+            "max_tokens" | "max_output_tokens" | "length" => "length",
+            "cancelled" | "canceled" | "aborted" | "interrupted" => "aborted",
+            "error" | "failed" | "content_filter" | "safety" => "error",
+            _ => ""
+        }
+    }
+    let reason = if protocol == .Google { std.text.ascii_lower_str(raw.trim()) } else { raw.clone() }
+    match reason {
+        "end_turn" => "stop",
+        "max_tokens" => "length",
+        "tool_use" => "tool_use",
+        "stop_sequence" if protocol is .Anthropic | .Bedrock => "stop",
+        "content_filter" if protocol is .Anthropic | .Google => "error",
+        "cancelled" | "canceled" | "aborted" if protocol is .Anthropic | .Google => "aborted",
+        "error" if protocol == .Anthropic => "error",
+        "model_context_window_exceeded" if protocol == .Bedrock => "length",
+        "content_filtered" | "guardrail_intervened" | "malformed_model_output" | "malformed_tool_use"
+            if protocol == .Bedrock => "error",
+        "stop" | "length" if protocol == .Google => reason.clone(),
+        "safety" | "recitation" | "other" | "blocked" | "blocklist" | "language" | "prohibited_content"
+            | "spii" | "malformed_function_call" | "malformed_response" | "unexpected_tool_call"
+            | "image_safety" | "image_prohibited_content" | "no_image" | "image_recitation" | "image_other"
+            if protocol == .Google => "error",
+        _ => ""
+    }
+}
+
+priv fn llm_fail(mut s: Stream, error: std.json.Value, source: LlmFailureSource = .Transport) {
+    if s.life is .Closed | .Failed { return }
+    // A provider error precedes final usage. A transport exception can see all retained parts.
+    let reasoning = if source == .Transport { has_reasoning(s) } else { s.sent_thought }
+    if source == .Eof && s.protocol != .Google && !reasoning {
+        for part in s.parts { if part.kind == .Thought { reasoning = true; break } }
+    }
+    s.life = .Failed
+    s.failure = error.clone()
+    json.set(mut s.failure, "had_reasoning", json.b(reasoning))
+}
+
+priv fn llm_terminal(mut s: Stream, reason: str) {
+    if s.life != .Reading { return }
+    if reason != "" { s.stop = reason.clone() }
+    s.life = .Terminal
+}
+
+priv fn llm_event(mut s: Stream, move change: Change) {
+    s.deltas.push(.{ response_id: s.response_id.clone(), change: move change })
+}
+
+priv fn llm_record(mut s: Stream, kind: LlmPieceKind, text: str, output: u64, phase: str,
+                   tags: std.json.Value, fresh: bool) needs { std.sys.Clock } {
+    if text == "" { return }
+    llm_token(mut s.meter)
+    let n = s.parts.len()
+    let merge = !fresh && n > 0 && s.parts[n - 1].kind == kind &&
+        s.parts[n - 1].phase == phase && (kind != .Text || s.parts[n - 1].index == output)
+    if merge {
+        s.parts[n - 1].text.push(text)
+        for key in json.keys(tags) { llm_option(mut s.parts[n - 1].tags, key, json.get(tags, key)) }
+    } else {
+        s.parts.push(LlmPiece { kind, text: text.clone(), index: output, phase: phase.clone(), tags: tags.clone() })
+    }
+}
+
+priv fn llm_emit(mut s: Stream, kind: LlmPieceKind, text: str, output: u64, phase: str,
+                 tags: std.json.Value, fresh: bool) needs { std.sys.Clock } {
+    if text == "" { return }
+    llm_record(mut s, kind, text, output, phase, tags, fresh)
+    if kind == .Thought && !s.sent_thought && text.trim_view() != "" { s.sent_thought = true }
+    if kind == .Text { llm_event(mut s, .Text { text: text.clone(), phase: phase.clone() }) }
+    else { llm_event(mut s, .Thinking(text.clone())) }
+}
+
+priv fn llm_emit_text(mut s: Stream, text: str) needs { std.sys.Clock } {
+    llm_emit(mut s, .Text, text, 0, "", .Null, false)
+}
+
+priv fn llm_emit_thought(mut s: Stream, text: str) needs { std.sys.Clock } {
+    llm_emit(mut s, .Thought, text, 0, "", .Null, false)
+}
+
+priv fn llm_signature(mut s: Stream, signature: str, format: str, id: str, standalone: bool) {
+    if signature == "" { return }
+    let tags = json.obj([])
+    llm_string(mut tags, "format", format)
+    llm_string(mut tags, "id", id)
+    if standalone { json.set(mut tags, "standalone", json.b(true)) }
+    s.parts.push(LlmPiece { kind: .Signature, text: signature.clone(), tags })
+}
+
+priv fn llm_call_for_index(s: Stream, index: u64) -> u64 {
+    for i in 0..s.calls.len() {
+        if s.calls[i].index == index && !s.calls[i].discarded { return i }
+    }
+    s.calls.len()
+}
+
+priv fn llm_call_for_id(s: Stream, id: str) -> u64 {
+    if id != "" {
+        for i in 0..s.calls.len() {
+            if s.calls[i].call_id == id && !s.calls[i].discarded { return i }
+        }
+    }
+    s.calls.len()
+}
+
+priv fn llm_register_call(mut s: Stream, slot: u64, index: u64, id: str, name: str) {
+    if slot == s.calls.len() { s.calls.push(LlmCall { index }) }
+    if s.calls[slot].call_id == "" { s.calls[slot].call_id = id.clone() }
+    if s.calls[slot].name == "" { s.calls[slot].name = name.clone() }
+}
+
+priv fn llm_call(mut s: Stream, slot: u64, index: u64, id: str, name: str) needs { std.sys.Clock } {
+    llm_register_call(mut s, slot, index, id, name)
+    if !s.calls[slot].announced && s.calls[slot].call_id != "" && s.calls[slot].name != "" {
+        s.calls[slot].announced = true
+        llm_token(mut s.meter)
+        llm_event(mut s, .Tool { id: s.calls[slot].call_id.clone(), name: s.calls[slot].name.clone() })
+    }
+}
+
+priv fn llm_call_delta(mut s: Stream, slot: u64, chunk: str) needs { std.sys.Clock } {
+    if slot >= s.calls.len() || chunk == "" || s.calls[slot].discarded { return }
+    llm_token(mut s.meter)
+    s.calls[slot].arguments.push(chunk)
+    if s.calls[slot].announced {
+        llm_event(mut s, .Arguments {
+            id: s.calls[slot].call_id.clone(), name: s.calls[slot].name.clone(), text: chunk.clone()
+        })
+    }
+}
+
+priv fn llm_commit_call(mut s: Stream, slot: u64) {
+    if slot >= s.calls.len() || s.calls[slot].committed || s.calls[slot].discarded { return }
+    s.calls[slot].committed = true
+    s.parts.push(LlmPiece { kind: .Call, index: slot })
+}
+
+priv fn llm_call_part(call: LlmCall) -> std.json.Value {
+    let part = json.obj([("type", json.s("tool_call")), ("call_id", json.s(call.call_id)), ("tool_name", json.s(call.name))])
+    llm_string(mut part, "id", call.item_id)
+    if call.custom {
+        let key = if call.name == "apply_patch" { "patch" } else { "input" }
+        let quoted = json.s(call.arguments).encode()
+        let args = "{\"$key\": $quoted}"
+        json.set(mut part, "arguments_json", json.s(args))
+        json.set(mut part, "custom_input", json.s(call.arguments))
+    } else { json.set(mut part, "arguments_json", json.s(call.arguments)) }
+    part
+}
+
+priv fn llm_parts(s: Stream, partial: bool) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    let insert_empty = s.deepseek_fallback && s.stop == "tool_use" && (s.protocol is .Anthropic | .Bedrock)
+    if insert_empty {
+        for part in s.parts { if part.kind == .Thought { insert_empty = false } }
+    }
+    for part in s.parts {
+        if partial && part.kind != .Text { continue }
+        match part.kind {
+            .Text => {
+                let block = llm_text(part.text)
+                llm_string(mut block, "phase", part.phase)
+                parts.push(move block)
+            },
+            .Thought | .Signature => {
+                let block = part.tags.clone()
+                let thought = part.kind == .Thought
+                json.set(mut block, "type", json.s(if thought { "thinking_text" } else { "thinking_signature" }))
+                json.set(mut block, "model_id", json.s(s.model_id))
+                json.set(mut block, if thought { "text" } else { "signature" }, json.s(part.text))
+                parts.push(move block)
+            },
+            .Call => {
+                if part.index >= s.calls.len() || s.calls[part.index].discarded { continue }
+                if insert_empty {
+                    parts.push(json.obj([("type", json.s("thinking_text")), ("model_id", json.s(s.model_id)), ("text", json.s(""))]))
+                    insert_empty = false
+                }
+                parts.push(llm_call_part(s.calls[part.index]))
+            },
+            .Discarded => ()
+        }
+    }
+    parts
+}
+
+priv fn llm_message(s: Stream, parts: Vec<std.json.Value>, partial: bool) -> std.json.Value {
+    let message = json.obj([("role", json.s("assistant")), ("parts", json.arr(parts))])
+    llm_string(mut message, "phase", s.phase)
+    llm_string(mut message, "response_id", s.response_id)
+    if partial { json.set(mut message, "stop_reason", json.s("aborted")) }
+    else {
+        llm_string(mut message, "stop_reason", s.stop)
+        llm_option(mut message, "end_turn", s.end_turn)
+        json.set(mut message, "usage", llm_usage(s.meter, s.response_id))
+    }
+    message
+}
+
+/// Read the display text without exposing signatures or in-flight tool arguments.
+pub fn Stream.thought_text(s: Stream) -> str {
+    let text = ""
+    for part in s.parts { if part.kind == .Thought { text.push(part.text) } }
+    text
+}
+
+/// Interrupted tool arguments and private reasoning must never enter a retry prefill.
+pub fn partial(stream: Stream) -> std.json.Value {
+    if stream.life == .Closed { return .Null }
+    let parts = llm_parts(stream, true)
+    if parts.len() == 0 { .Null } else { llm_message(stream, parts, true) }
+}

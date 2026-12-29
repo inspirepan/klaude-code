@@ -1,0 +1,151 @@
+namespace files
+
+// Keep fractional seconds separate until the final round, like os.stat().st_mtime.
+priv fn file_mtime(st: std.sys.Stat) -> f64 {
+    let ns = st.modified.ns
+    (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+}
+
+priv fn file_status_matches(status: std.json.Value, st: std.sys.Stat) -> bool {
+    json.get(status, "mtime_ns").as_i64() == .Some(st.modified.ns)
+        && json.get(status, "ctime_ns").as_i64() == .Some(st.changed.ns)
+        && json.get(status, "size").as_u64() == .Some(st.len)
+}
+
+priv fn file_record(mut tracker: std.json.Value, path: str, st: std.sys.Stat, digest: str, complete: bool) {
+    let prev = json.get(tracker, path)
+    let status = json.obj([
+        ("mtime", json.f(file_mtime(st))),
+        ("mtime_ns", json.i(st.modified.ns)), ("ctime_ns", json.i(st.changed.ns)), ("size", json.u(st.len)),
+        ("content_sha256", if digest == "" { .Null } else { json.s(digest) }),
+        ("is_memory", json.b(json.bool(prev, "is_memory"))), ("is_skill", json.b(json.bool(prev, "is_skill"))),
+        ("is_directory", json.b(json.bool(prev, "is_directory"))), ("read_complete", json.b(complete)),
+    ])
+    json.set(mut tracker, path, status)
+}
+
+priv fn file_track_saved(mut tracker: std.json.Value, path: str, content: str, format: FileFormat)
+    needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return
+    file_record(mut tracker, path, st, file_text_sha(content, format), false)
+}
+
+priv fn file_verified(path: str, action: str, st: std.sys.Stat, tracker: std.json.Value) -> FileText
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
+    if st.len > FILE_EDIT_MAX_BYTES {
+        let mb = file_decimal(st.len.to_f64() / 1_048_576.0, 0)
+        let noun = if action == "edit" { "editable file" } else { "file" }
+        fail file_problem("File is too large to $action (${mb}MB). Maximum $noun size is 1024MB.")
+    }
+    let status = json.get(tracker, path)
+    if status.is_null() { fail FileError { message: FILE_NEEDS_READ } }
+    let original = file_load(path, false)?
+    let digest = json.str(status, "content_sha256")
+    let changed = if digest != "" {
+        file_text_sha(original.content, original.format) != digest
+    } else {
+        json.f64(status, "mtime") != file_mtime(st)
+    }
+    if changed { fail FileError { message: FILE_CHANGED } }
+    original
+}
+
+pub fn empty_summary() -> std.json.Value {
+    json.obj([("created_files", json.arr([])), ("edited_files", json.arr([])), ("deleted_files", json.arr([])),
+        ("diff_lines_added", json.u(0)), ("diff_lines_removed", json.u(0)), ("file_diffs", json.obj([]))])
+}
+
+priv fn file_record_path(mut summary: std.json.Value, bucket: str, path: str) {
+    let paths = json.array(summary, bucket)
+    if !paths.contains(json.s(path)) {
+        paths.push(json.s(path))
+        json.set(mut summary, bucket, json.arr(paths))
+    }
+}
+
+priv fn file_add_stats(mut summary: std.json.Value, path: str, added: u64, removed: u64) {
+    let stats = json.get(summary, "file_diffs")
+    let prev = json.get(stats, path)
+    let plus = json.u64(summary, "diff_lines_added") + added
+    let minus = json.u64(summary, "diff_lines_removed") + removed
+    json.set(mut stats, path, json.obj([("added", json.u(json.u64(prev, "added") + added)),
+                              ("removed", json.u(json.u64(prev, "removed") + removed))]))
+    json.set(mut summary, "file_diffs", stats)
+    json.set(mut summary, "diff_lines_added", json.u(plus))
+    json.set(mut summary, "diff_lines_removed", json.u(minus))
+}
+
+priv fn file_summarize(mut summary: std.json.Value, path: str, kind: str, added: u64, removed: u64) {
+    if !json.has(summary, "created_files") { summary = empty_summary() }
+    let bucket = match kind { "add" => "created_files", "delete" => "deleted_files", _ => "edited_files" }
+    file_record_path(mut summary, bucket, path)
+    file_add_stats(mut summary, path, added, removed)
+}
+
+pub fn merge_changes(mut summary: std.json.Value, changes: Vec<std.json.Value>) {
+    if !json.has(summary, "created_files") { summary = empty_summary() }
+    for change in changes {
+        let path = json.str(change, "path")
+        for key in ["created", "edited", "deleted"] {
+            if json.bool(change, key) { file_record_path(mut summary, "${key}_files", path) }
+        }
+        let added = json.u64(change, "added")
+        let removed = json.u64(change, "removed")
+        if added > 0 || removed > 0 { file_add_stats(mut summary, path, added, removed) }
+    }
+}
+
+@derive(Copy)
+priv struct FileChangeState {
+    added: i64 = 0
+    removed: i64 = 0
+    created: bool = false
+    edited: bool = false
+    deleted: bool = false
+}
+
+// Index each snapshot once instead of rescanning the JSON arrays for each path.
+priv fn file_summary_index(summary: std.json.Value) -> Map<str, FileChangeState> {
+    let index = Map.new<str, FileChangeState>()
+    if summary.get_view("file_diffs") is .Some(stats) && stats is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let item = values.get(i)
+            let row = FileChangeState { added: json.i64(item, "added"), removed: json.i64(item, "removed") }
+            let _ = index.put(keys.get(i).clone(), row)
+        }
+    }
+    for key in ["created_files", "edited_files", "deleted_files"] {
+        for path in json.array(summary, key) {
+            let .Some(name) = path.as_str_view() else { continue }
+            let slot = index.ensure_str(name, FileChangeState {})
+            index.with_value_mut(slot, { mut entry =>
+                if key == "created_files" { entry.created = true }
+                else if key == "edited_files" { entry.edited = true }
+                else { entry.deleted = true }
+            })
+        }
+    }
+    index
+}
+
+pub fn changes_since(before: std.json.Value, after: std.json.Value) -> Vec<std.json.Value> {
+    let old = file_summary_index(before)
+    let new = file_summary_index(after)
+    let paths = new.keys()
+    paths.sort()
+    let changes: Vec<std.json.Value> = []
+    for path in paths {
+        let prev = old.get_cloned_str(path) ?? FileChangeState {}
+        let curr = new.get_cloned_str(path) ?? continue
+        let added = std.num.max(0i64, curr.added - prev.added)
+        let removed = std.num.max(0i64, curr.removed - prev.removed)
+        let created = curr.created && !prev.created
+        let edited = curr.edited && !prev.edited
+        let deleted = curr.deleted && !prev.deleted
+        if added > 0 || removed > 0 || created || edited || deleted {
+            changes.push(json.obj([("path", json.s(path)), ("added", json.i(added)), ("removed", json.i(removed)),
+                ("created", json.b(created)), ("edited", json.b(edited)), ("deleted", json.b(deleted))]))
+        }
+    }
+    changes
+}

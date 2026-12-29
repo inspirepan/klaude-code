@@ -1,0 +1,146 @@
+namespace web
+
+priv const WEB_IMAGE_CAP: u64 = 25 * 1024 * 1024
+
+priv fn web_inside(path: str, root: str) -> bool {
+    !root.is_empty() && (root == "/" || path == root || path.starts_with("$root/"))
+}
+
+priv fn web_mime(path: str, raster_only: bool) -> str {
+    let ext = (std.path.extension(path) ?? "").lower()
+    let mime = std.mime.from_extension(ext) ?? ""
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" => mime,
+        _ if raster_only => "",
+        "ico" => "image/vnd.microsoft.icon",
+        "html" | "js" | "mjs" | "css" | "txt" => "$mime; charset=utf-8",
+        "svg" | "json" | "map" | "wasm" | "woff" | "woff2" | "ttf" | "otf" => mime,
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn web_range(raw: str, mime: str, data: [u8], extra: str) -> std.bytes.Bytes {
+    let size = data.len()
+    let range = raw.split_once("=") ?? return web_reply(400, WEB_TEXT, "Malformed range header.")
+    if range.before.trim().lower() != "bytes" {
+        return web_reply(400, WEB_TEXT, "Only support bytes range")
+    }
+    let spans: Vec<(u64, u64)> = []
+    for part in range.after.split(",") {
+        let pair = part.split_once("-") ?? continue
+        let left = pair.before.trim()
+        let right = pair.after.trim()
+        let start = 0u64
+        let end = size
+        if left.is_empty() {
+            let suffix = std.num.parse_u64(right) ?? continue
+            start = if suffix > size { size } else { size - suffix }
+        } else {
+            start = std.num.parse_u64(left) ?? continue
+            if !right.is_empty() {
+                let last = std.num.parse_u64(right) ?? continue
+                if last < size { end = last + 1 }
+            }
+        }
+        if start >= size { return web_reply(416, WEB_TEXT, "", "Content-Range: */$size\r\n") }
+        if start > end { return web_reply(400, WEB_TEXT, "Range header: start must be less than end") }
+        spans.push((start, end))
+    }
+    if spans.is_empty() { return web_reply(400, WEB_TEXT, "Range header: range must be requested") }
+
+    // Merge overlapping ranges before copying any bytes.
+    spans.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let merged: Vec<(u64, u64)> = []
+    for span in spans {
+        if !merged.is_empty() && merged[merged.len()-1].1 >= span.0 {
+            let i = merged.len() - 1
+            merged[i] = (merged[i].0, std.num.max(merged[i].1, span.1))
+        } else { merged.push(span) }
+    }
+    if merged.len() == 1 {
+        let (start, end) = merged[0]
+        return web_reply(206, mime, data[start..end], "${extra}Content-Range: bytes $start-${end - 1}/$size\r\n")
+    }
+    let boundary = std.enc.hex_str(std.crypto.md5("$extra$raw"))
+    let body = std.bytes.Bytes.new()
+    for (start, end) in merged {
+        body.push_str("--$boundary\r\nContent-Type: $mime\r\nContent-Range: bytes $start-${end - 1}/$size\r\n\r\n")
+        body.push_bytes(data[start..end])
+        body.push_str("\r\n")
+    }
+    body.push_str("--$boundary--\r\n")
+    web_reply(206, "multipart/byteranges; boundary=$boundary", body.view_of(), extra)
+}
+
+priv fn web_file(target: str, mime: str, cache: str, headers: WebHeaders, image: bool) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { NotFound }
+{
+    let stat = std.sys.Fs.stat(target) catch { _ => fail NotFound {} }
+    if !(stat.kind is .File) { fail NotFound {} }
+    if image && stat.len > WEB_IMAGE_CAP {
+        return web_error(413, "file is larger than the viewer's 25 MB cap")
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(target, stat.len) catch { _ => fail NotFound {} }
+    let modified = http.format_date(stat.modified)
+    let ns = stat.modified.ns
+    let mtime = (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+    let tag = "\"${std.enc.hex_str(std.crypto.md5("$mtime-${stat.len}"))}\""
+    let extra = "Cache-Control: $cache\r\nAccept-Ranges: bytes\r\nLast-Modified: $modified\r\nETag: $tag\r\n"
+    if image { extra.push("X-Content-Type-Options: nosniff\r\n") }
+    if !headers.range.is_empty() && (headers.if_range == "" || headers.if_range == tag || headers.if_range == modified) {
+        return web_range(headers.range, mime, data.view_of(), extra)
+    }
+    web_reply(200, mime, data.view_of(), extra)
+}
+
+priv fn web_image(session: WebSession, home: str, path: str, headers: WebHeaders) -> std.bytes.Bytes
+    needs { std.sys.Fs }
+{
+    if path.contains("\0") { return web_error(400, "invalid path") }
+    let raw = if path.starts_with("~/") || path == "~" { "$home${path[1..]}" }
+              else if std.path.is_abs(path) { path.clone() }
+              else { "${session.work}/$path" }
+    let target = std.path.resolve(raw) catch { std.sys.IoError { .. } => return web_error(400, "invalid path") }
+    for root in [session.work.clone(), "${session.dir}/images", "/tmp"] {
+        if !web_inside(target, std.path.resolve(root) ?? "") { continue }
+        let mime = web_mime(target, true)
+        if mime == "" { return web_error(415, "only png/jpg/jpeg/gif/webp files are served") }
+        return web_file(target, mime, "private, max-age=60", headers, true) ?? web_error(404, "file not found")
+    }
+    web_error(403, "path is outside the session's readable roots")
+}
+
+priv fn web_missing_bundle(dist: str) -> std.bytes.Bytes {
+    let display = if dist.is_empty() { "src/klaude_code/server/web" }
+                  else { dist.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+    web_reply(503, WEB_HTML, """
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>klaude history viewer is not built</title></head>
+<body style="font-family: system-ui, sans-serif; margin: 3rem auto; max-width: 40rem; line-height: 1.6">
+<h1>Web bundle not built</h1>
+<p>The history viewer is running, but its static files are missing from
+<code>$display</code>.</p>
+<p>Build them from a source checkout:</p>
+<pre style="background:#f4f4f5;padding:0.75rem;border-radius:6px"><code>make web</code></pre>
+</body>
+</html>
+""")
+}
+
+priv fn web_static(dist: str, path: str, headers: WebHeaders) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let root = if dist.is_empty() { "" } else { std.path.resolve(dist) ?? "" }
+    let relative = if path == "/" { "/index.html" } else { path.clone() }
+    let target = std.path.resolve("$root$relative") ?? ""
+    if path == "/" {
+        if !web_inside(target, root) { return web_missing_bundle(dist) }
+        return web_file(target, WEB_HTML, "no-store", headers, false) ?? web_missing_bundle(dist)
+    }
+    if path == "/favicon.svg" {
+        if !web_inside(target, root) { return web_error(404, "favicon not found") }
+        return web_file(target, "image/svg+xml", "no-cache", headers, false) ?? web_error(404, "favicon not found")
+    }
+    if root == "" || !web_inside(target, "$root/assets") { return web_error(404, "asset not found") }
+    web_file(target, web_mime(target, false), "public, max-age=31536000, immutable", headers, false)
+        ?? web_error(404, "asset not found")
+}

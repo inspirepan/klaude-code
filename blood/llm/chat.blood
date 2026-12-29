@@ -1,0 +1,280 @@
+namespace llm
+
+priv fn llm_cache(mut block: std.json.Value, retention: str) {
+    if retention == "none" { return }
+    let cache = json.obj([("type", json.s("ephemeral"))])
+    if retention == "long" { json.set(mut cache, "ttl", json.s("1h")) }
+    json.set(mut block, "cache_control", cache)
+}
+
+priv fn llm_chat_reasoning(parts: Vec<std.json.Value>, id: str, router: bool) -> Vec<std.json.Value> {
+    let details: Vec<std.json.Value> = []
+    let claude = router && id.starts_with("anthropic/claude")
+    let summary = router && gpt5(id)
+    for p in parts {
+        if router && (!llm_native(p, id) || json.bool(p, "standalone")) { continue }
+        let kind = json.str(p, "type")
+        let item = json.obj([("index", json.u(details.len()))])
+        if router { json.set(mut item, "id", json.get(p, "id")) }
+        if kind == "thinking_text" {
+            if summary {
+                json.set(mut item, "type", json.s("reasoning.summary"))
+                json.set(mut item, "summary", json.get(p, "text"))
+                json.set(mut item, "format", json.s("openai-responses-v1"))
+            } else {
+                json.set(mut item, "type", json.s("reasoning.text"))
+                json.set(mut item, "text", json.get(p, "text"))
+                if !router { llm_string(mut item, "id", json.str(p, "id")) }
+                llm_string(mut item, "format", json.str(p, "format"))
+            }
+            details.push(move item)
+        } else if kind == "thinking_signature" && json.str(p, "signature") != "" {
+            if claude {
+                let count = details.len()
+                if count > 0 { json.set(mut details[count - 1], "signature", json.get(p, "signature")) }
+            } else {
+                json.set(mut item, "type", json.s("reasoning.encrypted"))
+                json.set(mut item, "data", json.get(p, "signature"))
+                json.set(mut item, "format", json.get(p, "format"))
+                details.push(move item)
+            }
+        }
+    }
+    details
+}
+
+priv fn llm_chat_assistant(msg: LlmInput, id: str, router: bool) -> std.json.Value {
+    let result = json.obj([("role", json.s("assistant"))])
+    let calls: Vec<std.json.Value> = []
+    let field = ""
+    let reasoning = ""
+    for p in msg.parts {
+        match json.str(p, "type") {
+            "tool_call" => {
+                let spec = json.obj([("name", json.get(p, "tool_name")), ("arguments", json.get(p, "arguments_json"))])
+                calls.push(json.obj([("type", json.s("function")), ("id", json.get(p, "call_id")), ("function", spec)]))
+            },
+            "thinking_text" if !router => {
+                if field == "" { field = json.str(p, "reasoning_field") }
+                reasoning.push(json.str(p, "text"))
+            },
+            _ => ()
+        }
+    }
+    let content = if router { llm_foreign_thoughts(msg.parts, id) } else { "" }
+    llm_join_line(mut content, llm_texts(msg.parts, ""))
+    if !router && content == "" && calls.len() == 0 { return .Null }
+    llm_string(mut result, "content", content)
+    if calls.len() > 0 { json.set(mut result, "tool_calls", json.arr(calls)) }
+    if router || field == "reasoning_details" {
+        let details = llm_chat_reasoning(msg.parts, id, router)
+        if details.len() > 0 { json.set(mut result, "reasoning_details", json.arr(details)) }
+    } else if strings.one_of(field, ["reasoning_content", "reasoning", "reasoning_text"]) {
+        llm_string(mut result, field, reasoning)
+    }
+    if !router && bare_id(id).starts_with("deepseek") && !json.has(result, "reasoning_content") {
+        json.set(mut result, "reasoning_content", json.s(""))
+    }
+    result
+}
+
+priv fn llm_chat_content(msg: LlmInput) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    for p in msg.parts {
+        if llm_is_image(p) {
+            if msg.role == "tool" && blocks.len() == 0 {
+                blocks.push(llm_text("Attached image(s) from tool result:"))
+            }
+            let image = json.obj([("url", json.get(p, "url"))])
+            blocks.push(json.obj([("type", json.s("image_url")), ("image_url", image)]))
+        } else if json.str(p, "type") == "text" && msg.role == "user" {
+            blocks.push(llm_text(json.str(p, "text")))
+        }
+    }
+    if blocks.len() == 0 && msg.role == "user" { blocks.push(llm_text("")) }
+    blocks
+}
+
+priv fn llm_chat_message(role: str, content: std.json.Value) -> std.json.Value {
+    json.obj([("role", json.s(role)), ("content", content.clone())])
+}
+
+priv fn llm_chat_cache(mut messages: Vec<std.json.Value>, system: bool) {
+    for offset in 0..messages.len() {
+        let i = messages.len() - offset - 1
+        let role = json.str(messages[i], "role")
+        if (system && role != "system") || (!system && role != "user" && role != "tool") { continue }
+        let content = json.array(messages[i], "content")
+        let n = content.len()
+        if n > 0 && json.str(content[n - 1], "type") == "text" {
+            llm_cache(mut content[n - 1], "short")
+            json.set(mut messages[i], "content", json.arr(content))
+        }
+        return
+    }
+}
+
+priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: bool) -> std.json.Value {
+    let claude = router && id.starts_with("anthropic/claude")
+    let messages: Vec<std.json.Value> = []
+    if claude {
+        let sections = kc.llm_system_parts(system)
+        // Preserve the two cache slots emitted by the original adapter for an unsplit prompt.
+        if system != "" && !system.contains(kc.PROMPT_BOUNDARY) { sections.push(system.clone()) }
+        for section in sections {
+            let block = llm_text(section)
+            llm_cache(mut block, "short")
+            messages.push(llm_chat_message("system", json.arr([block])))
+        }
+    } else {
+        let prompt = kc.llm_system(system)
+        if prompt != "" { messages.push(llm_chat_message("system", json.s(prompt))) }
+    }
+    let cache_history = claude && messages.len() == 0
+    let pending: Vec<std.json.Value> = []
+    for msg in history {
+        // Finish all parallel calls before emitting extracted tool images.
+        if msg.role != "tool" && pending.len() != 0 {
+            messages.append_move(move pending)
+            pending = []
+        }
+        match msg.role {
+            "system" => {
+                let text = llm_texts(msg.parts, "\n")
+                if text != "" {
+                    let content = if claude { json.arr([llm_text(text)]) } else { json.s(text) }
+                    messages.push(llm_chat_message("system", content))
+                }
+            },
+            "user" => messages.push(llm_chat_message("user", json.arr(llm_chat_content(msg)))),
+            "tool" => {
+                let content = if claude { json.arr([llm_text(msg.output)]) } else { json.s(msg.output) }
+                let reply = llm_chat_message("tool", content)
+                json.set(mut reply, "tool_call_id", json.s(msg.call_id))
+                messages.push(move reply)
+                let blocks = llm_chat_content(msg)
+                if blocks.len() > 0 { pending.push(llm_chat_message("user", json.arr(blocks))) }
+            },
+            "assistant" => {
+                let reply = llm_chat_assistant(msg, id, router)
+                if !(reply is .Null) { messages.push(move reply) }
+            },
+            _ => ()
+        }
+    }
+    messages.append_move(move pending)
+    if cache_history { llm_chat_cache(mut messages, true) }
+    if claude { llm_chat_cache(mut messages, false) }
+    json.arr(messages)
+}
+
+priv fn llm_openai_tools(tools: Vec<std.json.Value>, chat: bool, freeform: bool) -> std.json.Value {
+    let schemas: Vec<std.json.Value> = []
+    for tool in tools {
+        let spec = json.obj([("name", json.get(tool, "name")), ("description", json.get(tool, "description"))])
+        if freeform && json.get(tool, "freeform_format").is_object() {
+            json.set(mut spec, "type", json.s("custom"))
+            json.set(mut spec, "format", json.get(tool, "freeform_format"))
+        } else {
+            json.set(mut spec, "parameters", llm_schema(tool))
+            if chat { spec = json.obj([("type", json.s("function")), ("function", spec)]) }
+            else { json.set(mut spec, "type", json.s("function")) }
+        }
+        schemas.push(move spec)
+    }
+    json.arr(schemas)
+}
+
+priv fn llm_openai_base(id: str) -> std.json.Value {
+    json.obj([("model", json.s(id)), ("tool_choice", json.s("auto")), ("parallel_tool_calls", json.b(true)), ("stream", json.b(true))])
+}
+
+priv fn llm_reasoning(thinking: std.json.Value) -> std.json.Value {
+    let value = json.obj([])
+    for key in ["effort", "mode", "context"] {
+        llm_option(mut value, key, json.get(thinking, "reasoning_$key"))
+    }
+    value
+}
+
+priv fn llm_gemini4_effort(id: str, thinking: std.json.Value) -> str {
+    if json.str(thinking, "type") == "disabled" { return "low" }
+    match json.str(thinking, "reasoning_effort") {
+        "" => "medium",
+        "minimal" | "none" => "low",
+        "max" => "high",
+        "xhigh" if !strings.one_of(bare_id(id), ["gemini-4-neon", "gemini-4-hydrogen"]) => "high",
+        other => other.clone()
+    }
+}
+
+priv fn llm_router_options(mut body: std.json.Value, mut headers: std.json.Value, model: std.json.Value, id: str, thinking: std.json.Value) needs { std.sys.Env } {
+    let lower = std.text.ascii_lower_str(id)
+    let kind = json.str(thinking, "type")
+    let budget = json.get(thinking, "budget_tokens")
+    let reasoning = if lower.contains("gemini-4") {
+        json.obj([("effort", json.s(llm_gemini4_effort(id, thinking)))])
+    } else if thinking is .Null {
+        json.obj([("enabled", json.b(false))])
+    } else if kind == "adaptive" {
+        json.obj([("enabled", json.b(true))])
+    } else if kind != "disabled" && !(budget is .Null) {
+        json.obj([("max_tokens", budget), ("enabled", json.b(true))])
+    } else { llm_reasoning(thinking) }
+    if json.keys(reasoning).len() > 0 { json.set(mut body, "reasoning", reasoning) }
+    let provider = json.get(model, "provider_routing")
+    if provider.is_object() {
+        let route = json.obj([])
+        for key in ["allow_fallbacks", "require_parameters", "data_collection", "order", "only", "ignore",
+                    "quantizations", "sort"] {
+            llm_option(mut route, key, json.get(provider, key))
+        }
+        let prices = json.get(provider, "max_price")
+        if prices.is_object() {
+            let limits = json.obj([])
+            for key in ["prompt", "completion", "image", "audio", "request"] {
+                llm_option(mut limits, key, json.get(prices, key))
+            }
+            json.set(mut route, "max_price", limits)
+        }
+        if json.get(provider, "experimental").is_object() { json.set(mut route, "experimental", json.obj([])) }
+        json.set(mut body, "provider", route)
+    }
+    let claude = id.starts_with("anthropic/claude")
+    if claude && !(llm_adaptive(id) && kind == "adaptive") {
+        json.set(mut headers, "x-anthropic-beta", json.s("interleaved-thinking-2025-05-14"))
+    }
+    if id.starts_with("x-ai/") {
+        json.set(mut body, "plugins", json.arr([json.obj([("id", json.s("web")), ("engine", json.s("native"))])]))
+    }
+    if strings.contains_any(lower, ["glm-5", "glm-4.7"]) {
+        json.set(mut body, "thinking", json.obj([("clear_thinking", json.b(false))]))
+    }
+    if llm_temperature_supported(id) { json.set(mut body, "temperature", json.get(model, "temperature")) }
+    json.set(mut body, "verbosity", json.get(model, if claude { "effort" } else { "verbosity" }))
+    json.set(mut body, "usage", json.obj([("include", json.b(true))]))
+    if std.sys.Env.var_non_empty("KLAUDE_OPENROUTER_DEBUG_ECHO") is .Some(_) {
+        json.set(mut body, "debug", json.obj([("echo_upstream_body", json.b(true))]))
+    }
+}
+
+priv fn llm_chat(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>, mut headers: std.json.Value) -> std.json.Value needs { std.sys.Env } {
+    let router = protocol_of(model) == .Router
+    let id = json.str(model, "model_id")
+    let body = llm_openai_base(id)
+    let thinking = json.get(model, "thinking")
+    json.set(mut body, "max_tokens", llm_max_tokens(model))
+    if router { llm_router_options(mut body, mut headers, model, id, thinking) }
+    else {
+        llm_option(mut body, "temperature", json.get(model, "temperature"))
+        llm_option(mut body, "reasoning_effort", json.get(thinking, "reasoning_effort"))
+        llm_string(mut body, "verbosity", json.str(model, "verbosity"))
+        if json.str(thinking, "type") == "enabled" {
+            let cfg = json.obj([("type", json.s("enabled")), ("budget", json.get(thinking, "budget_tokens"))])
+            json.set(mut body, "thinking", cfg)
+        }
+    }
+    json.set(mut body, "tools", llm_openai_tools(tools, true, false))
+    json.set(mut body, "messages", llm_chat_history(history, system, id, router))
+    body
+}

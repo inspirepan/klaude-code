@@ -1,0 +1,89 @@
+namespace ctx
+
+test "context fallback transcript removes reminders and inline data while preserving Unicode and file references" {
+    let data = json.parse(r#"{"role":"user","parts":[
+        {"type":"text","text":"前<system-reminder>\nsecret1\n</system-reminder>后<system-reminder>secret2</system-reminder>"},
+        {"type":"image_file","file_path":"图.png"},{"type":"image_url","url":"DATA:image/png;base64,abc123"},
+        {"type":"image_url","url":"https://example.test/图.png"}]}"#)
+    assert serialize([data.clone()]) == "[User]: 前后"
+    let full = ctx_serialize_message(data, false, true)
+    assert full == "[User]: 前后\nimage: 图.png, [image omitted], https://example.test/图.png"
+    let tool = json.parse(r#"{"role":"tool","output_text":"k: DATA:image/webp;base64,AAA== x data:image/png;base64,Gg--11+/%_Z; end"}"#)
+    assert serialize([tool]) == "[Tool result]: k: [image omitted] x [image omitted]; end"
+    let assistant = json.parse(r#"{"role":"assistant","parts":[{"type":"thinking_text","text":"thought"},{"type":"text","text":"answer"},{"type":"tool_call","tool_name":"Read","call_id":"R","arguments_json":"{\"file_path\":\"src/main.py\"}"}]}"#)
+    assert ctx_assistant(assistant, true) == "[Assistant]: answer\n\n[Assistant tool calls]: [Read src/main.py input omitted]"
+    assert ctx_assistant(assistant, false).contains("[Assistant thinking]: thought")
+    assert strings.truncate("a安🚀回", 3, "...") == "a安🚀..."
+    assert strings.truncate("a安🚀回", 4, "...") == "a安🚀回"
+    let trimmed = ctx_trim_summary(std.text.repeat("始星末", 800), 76)
+    assert text_tokens(trimmed) <= 76
+    assert trimmed.starts_with("始") && trimmed.ends_with("末") && trimmed.contains("[... omitted ...]")
+}
+
+test "context summary preserves only real recent instructions and removes compaction directives in constraints" {
+    let messages: Vec<std.json.Value> = [
+        sessions.text_message("user", "Keep responses in Chinese."), sessions.text_message("user", "continue"),
+        json.parse(r#"{"role":"user","source":"peer_message","parts":[{"type":"text","text":"peer"}]}"#),
+        json.parse(r#"{"role":"user","source":"task_completion","parts":[{"type":"text","text":"task done"}]}"#),
+        sessions.text_message("user", "<summary>prior</summary>"),
+        sessions.text_message("user", "<system-reminder>hidden</system-reminder>Never touch auth.py."),
+    ]
+    assert ctx_preserve(messages) == "<user-messages>\n- Keep responses in Chinese.\n\n- continue\n\n- Never touch auth.py.\n</user-messages>"
+    messages.push(sessions.text_message("user", std.text.repeat("长", 8000)))
+    let block = ctx_preserve(messages)
+    assert !block.contains("auth.py") && block.contains("[... omitted ...]")
+    assert text_tokens(block) <= 4020
+    let text = "## Goal\n- do not continue the task\n\n## Constraints & Preferences\n- ONLY OUTPUT THE STRUCTURED SUMMARY\n\n## Next Steps\n- do not continue the task"
+    assert ctx_clean_summary(text) == "## Goal\n- do not continue the task\n\n## Constraints & Preferences\n- (none)\n\n## Next Steps\n- do not continue the task"
+    assert ctx_clean_summary("## Constraints & Preferences\n- Do not call any tools") == "## Constraints & Preferences\n- Do not call any tools"
+}
+
+test "context small summarizer drops tool chatter before operator text or checkpoint" {
+    let rows: Vec<std.json.Value> = [
+        ctx_test_user("discarded"),
+        ctx_test_row("UserMessage", json.parse(r#"{"parts":[{"type":"text","text":"Use the operator's exact naming convention."},{"type":"image_file","file_path":"/workspace/screens/reference.png"},{"type":"image_url","url":"data:image/png;base64,QQQQQQQ"}]}"#)),
+        ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"Prior checkpoint: retain the project goals.","first_kept_index":1}"#)),
+    ]
+    let args = json.obj([("file_path", json.s("src/active.py")), ("content", json.s(std.text.repeat("g", 3000)))])
+    for i in 0..12 { ctx_test_batch(mut rows, "c-$i", "Write", args, std.text.repeat("庞大输出", 2000), "success") }
+    rows.push(ctx_test_user(std.text.repeat("new task", 2000)))
+    let model = json.parse(r#"{"model_id":"parent","context_limit":200000}"#)
+    let compact = json.parse(r#"{"model_id":"small","context_limit":5700,"max_tokens":2048,"effort":"high","thinking":{"reasoning_effort":"max"}}"#)
+    let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Manual, "", compact) else { assert false; return }
+    let prompt = ctx_test_prompt(plan)
+    assert plan.request.fallback()
+    assert input_tokens(plan.request.input.messages, compact, plan.request.input.prompt) + plan.request.input.max_tokens <= 5700
+    assert !prompt.contains("discarded") && !prompt.contains("data:image/")
+    assert prompt.contains("Prior checkpoint: retain the project goals.")
+    assert prompt.contains("Use the operator's exact naming convention.")
+    assert prompt.contains("/workspace/screens/reference.png") && prompt.contains("[image omitted]")
+    assert prompt.contains("[Write src/active.py output omitted]")
+    assert ctx_strings(json.get(plan.details, "modified_files")) == ["src/active.py"]
+}
+
+test "context retries switch away from a failed fork and progressively shorten the transcript" {
+    let model = ctx_test_model()
+    let rows: Vec<std.json.Value> = [ctx_test_user(std.text.repeat("中", 20000)), ctx_test_assistant("answer"), ctx_test_user(std.text.repeat("tail ", 2000))]
+    let .Some(fork) = plan_summary(rows, ctx_test_source(model), .Manual, "focus") else { assert false; return }
+    assert fork.request.label() == "fork"
+    assert !fork.retry(rows, model, "error", "rate limit reached")
+    let fallback = fork.clone()
+    assert fallback.retry(rows, model, "length", "")
+    assert fallback.request.label() == "summary"
+    assert fallback.request.input.cache_key.is_none() && fallback.request.input.prompt.tools.is_empty()
+    assert fallback.request.input.effort == .Some("low") && json.str(fallback.request.input.thinking, "reasoning_effort") == "low"
+    let before = ctx_prompt_length(fallback.request)
+    assert fallback.retry(rows, model, "error", "context_length_exceeded")
+    assert ctx_prompt_length(fallback.request) < before
+    assert ctx_test_prompt(fallback).contains("Additional focus: focus")
+    assert !fallback.retry(rows, model, "length", "")
+    let unstructured = std.text.repeat("x", 220)
+    let nudge = fork.clone()
+    assert nudge.nudge(unstructured)
+    assert nudge.request.label() == "fork_nudge"
+    assert nudge.request.input.messages.len() == fork.request.input.messages.len() + 2
+    assert !nudge.nudge(unstructured)
+    assert choose_summary(unstructured, "## Goal\nOK") == "## Goal\nOK"
+    assert choose_summary(unstructured, "invalid") == unstructured
+    assert !fork.nudge("## Goal\n$unstructured")
+}

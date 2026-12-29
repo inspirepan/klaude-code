@@ -1,0 +1,26 @@
+namespace flow
+
+/// An idle owner batches reports for 500 ms from the first delivery.
+pub enum Reports { None, Pending { id: str, ready_at: u64 } }
+
+pub fn Reports.arrive(mut r: Reports, id: str, idle: bool, now: u64) {
+    let ready_at = if r is .Pending { ready_at: deadline, .. } { deadline }
+        else if idle { now.saturating_add(500_000_000) }
+        else { 0u64 }
+    r = .Pending { id: id.clone(), ready_at }
+}
+
+pub fn Reports.reconcile(mut r: Reports, id: str) {
+    if id == "" { r = .None }
+    else { r.arrive(id, false, 0) }
+}
+
+pub fn Reports.resume(mut r: Reports) {
+    if r is .Pending { id, .. } { r = .Pending { id: id.clone(), ready_at: 0 } }
+}
+
+pub fn Reports.pending(r: Reports) -> bool { r is .Pending { .. } }
+
+pub fn Reports.schedule(r: Reports, mut turn: Turn, now: u64) -> bool {
+    r is .Pending { id, ready_at } && now >= ready_at && turn.schedule(id, .TaskResult)
+}

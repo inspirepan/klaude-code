@@ -1,0 +1,29 @@
+#!/bin/sh
+# Keep the last working executable until linking succeeds.
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+output="$root/build/klaude"
+profile=--release
+usage() { echo "Usage: scripts/blood-build [--offline] [--dev|--release] [-o PATH]"; }
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --offline) export BLOOD_OFFLINE=1 ;;
+        --dev|--release) profile=$1 ;;
+        -o|--output)
+            [ -n "${2-}" ] || { usage >&2; exit 2; }
+            output=$2; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+case "$output" in /*) ;; *) output="$PWD/$output" ;; esac
+if [ -d "$output" ]; then echo "Output is a directory: $output" >&2; exit 1; fi
+dir=$(dirname "$output")
+mkdir -p "$dir"
+work=$(mktemp -d "$dir/.blood-build.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+"$root/scripts/blood-bootstrap" -- build "$profile" -o "$work/klaude"
+mv -f "$work/klaude" "$output"
+echo "Built $output"

@@ -1,0 +1,441 @@
+namespace tui
+
+priv struct TuiCandidate {
+    text: str
+    display: str
+    detail: str = ""
+    badge: TuiTone = .Grey
+    rank: u64 = 0
+    letters: u64 = 0
+    submit: bool = false
+}
+
+priv struct TuiCompletion {
+    from: u64 = 0
+    entries: Vec<TuiCandidate> = []
+    selected: u64 = 0
+}
+
+priv struct TuiFiles {
+    root: str = ""
+    // Git supplies the whole index. Filesystem scans prioritize the typed directory.
+    hint: Option<str> = .None
+    expires: u64 = 0
+    paths: Vec<str> = []
+}
+
+priv fn tui_commands() -> Vec<(str, str, str)> {
+    [
+        ("copy", "N | code [N]", "Select a code block or response to copy (/copy N, /copy code [N])"),
+        ("compact", "instructions", "Clear conversation history but keep a summary in context"),
+        ("config", "", "Edit configuration"),
+        ("fork-session", "", "Fork current session from a selected point"),
+        ("rewind", "", "Rewind to an earlier point (the discarded tail is summarized into a new session)"),
+        ("refresh-terminal", "", "Refresh terminal display"),
+        ("new", "", "Start a new session"),
+        ("model", "model name", "Switch model & effort"),
+        ("manage-providers", "", "Enable or disable providers"),
+        ("sub-agent-model", "", "Configure default sub-agent models"),
+        ("status", "", "Show session status"),
+        ("context", "", "Show context window usage"),
+        ("login", "provider", "Login to provider or configure API key"),
+        ("logout", "provider", "Logout from provider"),
+        ("continue", "", "Continue current session without a new user message"),
+        ("recap", "", "Generate a 'while you were away' recap for the current session"),
+        ("grill-me", "plan, decision, or idea", "Stress-test a plan, decision, or idea through relentless questions"),
+        ("btw", "question", "Ask a side question about the current context, without disturbing the task"),
+        ("tasks", "list | output TASK_ID [OFFSET [LIMIT]] | wait TASK_ID [OFFSET [LIMIT [WAIT_MS]]] | stop TASK_ID",
+            "Browse tasks with live output; list, read, wait for, or stop Agent and Bash tasks"),
+        ("stop", "", "Stop session tasks (including agents) and clear queued messages"),
+        ("exit", "", "Exit Klaude, stopping owned tasks after confirmation")
+    ]
+}
+
+priv fn tui_command_line(line: str) -> (str, str) {
+    let clean = line.trim()
+    let lower = std.text.lower(clean)
+    if lower == "exit" || lower == "quit" || lower == ":q" { return ("exit", "") }
+    if !clean.starts_with("/") || clean.len() < 2 { return ("", "") }
+    let token = clean.split_whitespace()[0].clone()
+    let prefix = token[1..].clone()
+    let args = clean[token.len()..].trim_start()
+    if prefix == "subagent" { return ("sub-agent-model", args) }
+    let name = ""
+    for command in tui_commands() {
+        if command.0 == prefix { return (command.0.clone(), args) }
+        if !command.0.starts_with(prefix) { continue }
+        if name != "" { return ("", "") }
+        name = command.0.clone()
+    }
+    (name, args)
+}
+
+priv fn tui_boundary(s: str, i: u64) -> bool {
+    i == 0 || kc.at_boundary(s.decode_char(s.char_start_before(i)).c)
+}
+
+priv fn tui_path_token(s: str) -> Option<u64> {
+    // An @ inside a valid path is part of that path, even after a CJK character.
+    let start = 0u64
+    while (try s.find_from("@", start)) is .Ok(at) {
+        start = at + 1
+        if !tui_boundary(s, at) { continue }
+        if s.matches_at(start, "\"") {
+            let close = s.find_from("\"", start + 1) ?? s.len()
+            if close >= s.len() - 1 && !s[start..].contains("\n") { return .Some(at) }
+        } else {
+            for c in s[start..].chars() {
+                if kc.at_stop(c) { break }
+            } else { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn tui_skill_rank(name: str, desc: str, q: str) -> Option<u64> {
+    if q == "" { return .Some(3) }
+    let token = "skill:$name"
+    let description = std.text.lower(desc).contains(q)
+    if !token.contains(q) && !description { return .None }
+    let segment = name.replace("_", "-").replace(":", "-").split("-").any { part => part.starts_with(q) }
+    // Preserve the Python tuple order before comparing name lengths.
+    let rank = 0u64
+    for hits in [name.starts_with(q), segment, token.starts_with(q), name.contains(q), token.contains(q), description] {
+        rank *= 2
+        if !hits { rank += 1 }
+    }
+    .Some(rank + 3)
+}
+
+priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiCompletion {
+    let at = s.rfind("/") ?? s.len()
+    if at == s.len() { return TuiCompletion {} }
+    let frag = s[at + 1..].clone()
+    if frag.trim() != frag || frag.split_whitespace().len() > 1 { return TuiCompletion {} }
+    let double = at > 0 && s.byte(at - 1) == '/'
+    if double { at -= 1 }
+    if !tui_boundary(s, at) { return TuiCompletion {} }
+    let leading = s[0..at].trim() == ""
+    let from = if leading { tui_line_start(s, at) } else { at }
+    let result = TuiCompletion { from }
+    let q = std.text.lower(frag)
+    if leading && !double {
+        for cmd in tui_commands() {
+            let prefix = cmd.0.starts_with(frag)
+            let any = q.char_count() > 4
+            let rank = if prefix { 0u64 } else if any && cmd.0.contains(q) { 1 }
+                else if any && std.text.lower(cmd.2).contains(q) { 2 } else { continue }
+            let hint = if cmd.1 == "" { "" } else { " [${cmd.1}]" }
+            result.entries.push(TuiCandidate {
+                text: "/${cmd.0} ", display: "• ${cmd.0}$hint", detail: cmd.2.clone(), rank,
+                submit: cmd.1 == "" || (cmd.0 == "tasks" && frag == cmd.0)
+            })
+        }
+    }
+    let prefix = if double { "//" } else { "/" }
+    for row in skills {
+        let name = strings.or_else(json.str(row, "name"), tui_string(row))
+        let desc = json.str(row, "description")
+        let lower = std.text.lower(name)
+        let location = json.first(row, ["location", "scope"])
+        let .Some(rank) = tui_skill_rank(lower, desc, q) else { continue }
+        let letters = if q == "" { 0u64 } else { lower.char_count() }
+        let display = if location == "" { "✦ $name" } else { "✦ $name · $location" }
+        let badge: TuiTone = match location {
+            "project" => .Magenta
+            "user" => .Blue
+            "system" => .Yellow
+            _ => .Grey
+        }
+        result.entries.push(TuiCandidate { text: "${prefix}skill:$name ", display, detail: desc, rank, letters, badge })
+    }
+    result.entries.sort_by { a, b => if a.rank == b.rank { a.letters.cmp(b.letters) } else { a.rank.cmp(b.rank) } }
+    result
+}
+
+priv fn tui_git_paths(cwd: str, nested: bool) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = if nested { ["git", "ls-files", "-z", "--recurse-submodules"] }
+        else { ["git", "ls-files", "-z", "-t", "--stage", "-co", "--exclude-standard"] }
+    let cmd = std.sys.argv_command(args)
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 3000000000
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    // Process.run fails with Nonzero outside a Git worktree.
+    let capture: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if capture is .Some(output) { return .Some(output.stdout.clone()) }
+    .None
+}
+
+priv fn tui_indexed_paths(cwd: str, files: str) -> Vec<str> needs { std.sys.Process } {
+    let paths: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let submodules = false
+    let source = files.clone()
+    for nested in [false, true] {
+        if nested && !submodules { break }
+        if nested { source = tui_git_paths(cwd, true) ?? "" }
+        for record in source.split("\x00") {
+            if record == "" { continue }
+            let name = if nested { record.clone() } else if (try record.strip_prefix("? ")) is .Ok(path) { path }
+                else {
+                    let .Ok(entry) = try record.split_once("\t") else { continue }
+                    if entry.before.contains(" 160000 ") {
+                        submodules = true
+                        "${entry.after}/"
+                    } else { entry.after.clone() }
+                }
+            if seen.contains(name) { continue }
+            seen.put(name.clone(), true)
+            paths.push(name.clone())
+            for i in 0..name.len() {
+                if name.byte(i) != '/' { continue }
+                let dir = name[0..i + 1].clone()
+                if !seen.contains(dir) {
+                    seen.put(dir.clone(), true)
+                    paths.push(dir)
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn tui_excluded_path(name: str) -> bool {
+    name == ".git" || name == ".venv" || name == "node_modules"
+}
+
+priv fn tui_file_hint(token: str) -> str {
+    let slash = token.rfind("/") ?? return ""
+    if slash == 0 { return "" }
+    let dir = token[0..slash + 1].clone()
+    if dir.split("/").any({ part => tui_excluded_path(part) }) { return "" }
+    dir.strip_prefix("./") ?? dir.clone()
+}
+
+priv fn tui_path_is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    let target = if std.path.is_abs(path) { path.clone() } else { std.path.join(cwd, path) }
+    let info = tui_path_stat(target) ?? return false
+    info.kind is .Dir
+}
+
+priv fn tui_scan_paths(cwd: str, hint: str, recursive: bool) -> Option<Vec<str>> needs { std.sys.Fs, KcTui } {
+    let paths: Vec<str> = []
+    let deadline = KcTui.millis() + 80
+    let queue: std.VecDeque<str> = std.VecDeque.new()
+    queue.push_back(hint.clone())
+    if recursive && hint != "" { queue.push_back("") }
+    while queue.pop_front() is .Some(prefix) {
+        if recursive && KcTui.millis() > deadline { break }
+        let root = if std.path.is_abs(prefix) { prefix.clone() } else { std.path.join(cwd, prefix) }
+        let .Ok(entries) = try std.sys.Fs.list(root) else {
+            if !recursive { return .None }
+            continue
+        }
+        for entry in entries {
+            if recursive && paths.len() >= 50000 { return .Some(paths) }
+            if tui_excluded_path(entry.name) { continue }
+            let path = "$prefix${entry.name}"
+            if entry.kind is .Dir {
+                path.push("/")
+                if recursive && path != hint { queue.push_back(path.clone()) }
+            } else if !recursive && entry.kind is .Symlink && tui_path_is_dir(root, entry.name) {
+                path.push("/")
+            }
+            paths.push(path)
+        }
+    }
+    .Some(paths)
+}
+
+priv fn tui_file_index(cwd: str, now: u64, hint: str) -> TuiFiles needs { std.sys.Fs, std.sys.Process, KcTui } {
+    let index = TuiFiles { root: cwd.clone(), expires: now + 30000 }
+    if tui_git_paths(cwd, false) is .Some(files) {
+        index.paths = tui_indexed_paths(cwd, files)
+        return index
+    }
+    index.expires = now + 1000
+    index.hint = .Some(hint.clone())
+    index.paths = tui_scan_paths(cwd, hint, true) ?? []
+    index
+}
+
+@derive(Copy, Eq, Ord)
+priv struct TuiMatchCost {
+    boundaries: i64 = 0
+    gap: u64 = 0
+    runs: u64 = 0
+    start: u64 = 0
+}
+
+@derive(Ord)
+priv struct TuiPathRank {
+    hidden: bool
+    test_path: bool
+    kind: u64 = 0
+    cost: TuiMatchCost = TuiMatchCost {}
+    depth: u64 = 0
+    length: u64 = 0
+    folded: str
+    path: str
+}
+
+priv fn tui_path_lower(text: str) -> str { std.text.lower(text.replace("İ", "i̇")) }
+
+// The catalog's path order prefers word boundaries over gaps and short runs.
+// Keep only adjacent and interrupted matches for each prefix of the query.
+priv fn tui_path_cost(path: str, folded: str, q: str) -> Option<TuiMatchCost> {
+    if !fuzzy.is_subseq(q, folded, .Fold) { return .None }
+    let chars: Vec<std.text.Char> = []
+    for c in q.chars() { chars.push(c) }
+    let n = chars.len()
+    if n == 0 { return .Some(TuiMatchCost {}) }
+    let miss = TuiMatchCost { boundaries: 1 }
+    let adjacent = Vec.filled(n, miss)
+    let interrupted = Vec.filled(n, miss)
+    let best = miss
+    let previous = std.text.Char(0)
+    let pos = 0u64
+    for (byte, c) in folded.char_indices() {
+        let original = if path.len() == folded.len() && path.is_char_boundary(byte) { path.decode_char(byte).c } else { c }
+        let boundary = pos == 0 || previous == '/' || previous == '\\' || previous == '.' ||
+            previous == '_' || previous == '-' || previous == ' ' ||
+            (std.text.lower_char(original) != original && std.text.upper_char(previous) != previous)
+        for k in 0..tui_min(n, pos + 1) {
+            let i = tui_min(n, pos + 1) - k - 1
+            let old = adjacent[i]
+            adjacent[i] = miss
+            if chars[i] == c {
+                let score = if i == 0 { TuiMatchCost { runs: 1, start: pos } }
+                    else if adjacent[i - 1].cmp(interrupted[i - 1]) == .Less { adjacent[i - 1] }
+                    else { interrupted[i - 1] }
+                if score.boundaries <= 0 {
+                    if boundary { score.boundaries -= 1 }
+                    adjacent[i] = score
+                    if i + 1 == n && score.cmp(best) == .Less { best = score }
+                }
+            }
+            old.runs += 1
+            if old.cmp(interrupted[i]) == .Less { interrupted[i] = old }
+            interrupted[i].gap += 1
+        }
+        previous = original
+        pos += 1
+    }
+    if best.boundaries > 0 || (best.boundaries == 0 && best.gap > tui_max(12, n * 4)) { return .None }
+    .Some(best)
+}
+
+priv fn tui_path_rank(name: str, q: str, immediate: bool = false) -> Option<TuiPathRank> {
+    let raw = name.strip_prefix("./") ?? (name.strip_prefix(".\\") ?? name.clone())
+    let path = raw.strip_suffix("/") ?? raw.clone()
+    let lower = tui_path_lower(path)
+    let at = if (try lower.rfind("/")) is .Ok(i) { i + 1 } else { 0u64 }
+    let leaf = lower[at..].clone()
+    let key = if immediate { leaf.clone() } else { lower.clone() }
+    let rank = TuiPathRank {
+        hidden: key.starts_with(".") || key.contains("/."), test_path: key.contains("test"),
+        folded: lower.clone(), path: name.clone()
+    }
+    if immediate {
+        rank.kind = if raw.ends_with("/") { 0 } else { 1 }
+        return .Some(rank)
+    }
+    rank.depth = path.count("/")
+    rank.length = raw.char_count()
+    let stem = if !leaf.starts_with(".") && (try leaf.rfind(".")) is .Ok(i) { leaf[0..i].clone() } else { leaf.clone() }
+    if q == "" { return .Some(rank) }
+    let base = lower[0..at].char_count()
+    if (try lower.find_from(q, at)) is .Ok(offset) {
+        rank.kind = if stem == q { 0 } else if offset == at { 1 } else { 2 }
+        rank.cost.start = lower[0..offset].char_count()
+    } else if (try lower.find(q)) is .Ok(offset) {
+        rank.kind = 3
+        rank.cost.start = lower[0..offset].char_count()
+    } else {
+        let .Some(cost) = tui_path_cost(path, lower, q) else { return .None }
+        rank.cost = cost
+        rank.kind = if cost.start >= base { 4 } else { 5 }
+    }
+    .Some(rank)
+}
+
+priv fn tui_file_completions(cwd: str, paths: Vec<str>, before: str, from: u64, immediate: bool = false) -> TuiCompletion
+    needs { std.sys.Fs } {
+    let token = before[from + 1..].clone()
+    let quoted = token.starts_with("\"")
+    let q = tui_path_lower(token.trim_matches("\"")).replace("\\", "/")
+    let keyword = q.strip_prefix("./") ?? q.clone()
+    let result = TuiCompletion { from }
+    let matches: Vec<TuiPathRank> = []
+    for path in paths {
+        let .Some(rank) = tui_path_rank(path, keyword, immediate) else { continue }
+        if path == keyword && path.ends_with("/") { continue }
+        matches.insert_top_k(rank, 20, { a, b => a.cmp(b) == .Less })
+    }
+    for item in matches {
+        let path = item.path.clone()
+        // Both Git and recursive scans leave links untouched until the shortlist.
+        if !immediate && !path.ends_with("/") && tui_path_is_dir(cwd, path) { path.push("/") }
+        let insert = if quoted { "\"$path\"" } else { tui_quote(path) }
+        let suffix = if path.ends_with("/") { "" } else { " " }
+        result.entries.push(TuiCandidate { text: "@$insert$suffix", display: path })
+    }
+    result
+}
+
+priv fn tui_accept_completion(mut editor: TuiEditor, menu: TuiCompletion) -> bool {
+    if menu.entries.len() == 0 { return false }
+    let item = menu.entries[menu.selected]
+    let end = editor.cursor
+    let submit = item.submit && end == editor.text.len()
+    let quoted = item.text.starts_with("@\"")
+    if quoted && editor.text.matches_at(end, "\"") { end += 1 }
+    if item.text.starts_with("/") {
+        while end < editor.text.len() {
+            let c = editor.text.decode_char(end).c
+            if c == '/' || std.text.is_whitespace(c) { break }
+            end = editor.text.next_grapheme(end)
+        }
+        if item.text.ends_with(" ") && editor.text.matches_at(end, " ") { end += 1 }
+    }
+    tui_splice(mut editor, menu.from, end, item.text)
+    if quoted && item.text.ends_with("/\"") { editor.cursor -= 1 }
+    submit
+}
+
+priv fn tui_completion_label(item: TuiCandidate, theme: TuiTheme) -> str {
+    let label = tui_single(item.display)
+    if item.text.starts_with("@") {
+        let path = label.strip_suffix("/") ?? label.clone()
+        let split = path.rfind("/") ?? return label
+        let prefix = tui_paint(theme, .Grey, label[..split + 1].clone())
+        return "$prefix${label[split + 1..]}"
+    }
+    let space = label.find(" ") ?? return label
+    let end = label.find(if label.starts_with("•") { " [" } else { " · " }) ?? label.len()
+    let badge = tui_paint(theme, item.badge, label[..space].clone())
+    let hint = tui_paint(theme, .Grey, label[end..].clone())
+    "$badge${label[space..end]}$hint"
+}
+
+priv fn tui_completion_rows(menu: TuiCompletion, theme: TuiTheme, size: TuiSize) -> Vec<str> {
+    let rows: Vec<str> = []
+    let n = tui_min(tui_min(menu.entries.len(), 10), size.rows.saturating_sub(5))
+    let start = tui_min(menu.selected.saturating_sub(n / 2), menu.entries.len() - n)
+    let width = 0u64
+    for i in start..start + n {
+        width = tui_max(width, tui_width(menu.entries[i].display))
+    }
+    width = tui_min(width, size.cols / 2)
+    for i in start..start + n {
+        let item = menu.entries[i]
+        let selected = i == menu.selected
+        let label = if selected { tui_single(item.display) } else { tui_completion_label(item, theme) }
+        let cell = if item.detail == "" { label.clone() } else { tui_pad(label, width) }
+        let entry = if selected { tui_paint(theme, .Green, "→ $cell") } else { "  $cell" }
+        let detail = tui_paint(theme, if selected { .Green } else { .Grey }, tui_single(item.detail))
+        rows.push(tui_clip("$entry  $detail", size.cols))
+    }
+    rows
+}

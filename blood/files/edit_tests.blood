@@ -1,0 +1,48 @@
+namespace files
+
+test "file Edit favors exact occurrences, refuses empty matches and preserves source context" {
+    let old = "def greet():\n    return \"hello - world\""
+    let before = "def greet():   \n    return “hello — world”\n"
+    let new = "def greet():\n    return \"hi\""
+    assert file_edit_content("a.py", before, .{ search: old, replacement: new })? == "def greet():   \n    return “hi”\n"
+    assert file_edit_content("a", "a—b\na-b", .{ search: "a-b", replacement: "changed" })? == "a—b\nchanged"
+    assert file_edit_content("a", "a—b\na–b\n", .{ search: "a-b", replacement: "c-d", all: true })? == "c-d\nc-d\n"
+    assert (try file_edit_content("a", "a—b\na–b\n", .{ search: "a-b", replacement: "c-d" })) is .Err(_)
+    assert (try file_edit_content("a", "\nkeep = 1\n", .{ search: "\t", replacement: "X", all: true })) is .Err(_)
+    assert (try file_edit_content("a", "x", .{ search: "x", replacement: "x   " })) is .Err(_)
+    assert file_edit_content("Readme.MDX", "x", .{ search: "x", replacement: "x   " })? == "x   "
+    assert file_edit_content("x", "one\ntwo\nthree\n", .{ search: "two", replacement: "" })? == "one\nthree\n"
+    assert file_edit_content("x", "one\ntwo\nthree\n", .{ search: "two", replacement: "", all: true })? == "one\n\nthree\n"
+    assert file_edit_content("x", "one\ntwo\nthree\n", .{ search: "two\r\n", replacement: "TWO  \r\n" })? == "one\nTWO\nthree\n"
+    assert file_miss_hint(before.lines_views(), "def greet(wrong_arg):\n    return 123", false).contains("Closest lines in file:")
+}
+
+test "file Write tracks creation, checks content before overwrite, and preserves the existing file format" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let path = "$root/docs/a.md"
+        let tracker = json.obj([])
+        let summary = json.obj([])
+        let args = json.obj([("file_path", json.s("docs/a.md")), ("content", json.s("one\r\ntwo\r\n"))])
+        let write = file_write(args, root, false, mut tracker, mut summary)?
+        assert write.output == "File created successfully at: $path"
+        assert json.str(write.extra, "type") == "markdown_doc"
+        assert json.str(write.extra, "content") == "one\r\ntwo\r\n"
+        assert !json.bool(json.get(tracker, path), "read_complete")
+        assert json.u64(summary, "diff_lines_added") == 2
+        let edit = json.obj([("file_path", json.s(path)), ("old_string", json.s("one")), ("new_string", json.s("ONE"))])
+        let result = file_write(edit, root, true, mut tracker, mut summary)?
+        assert json.str(result.extra, "type") == "diff"
+        assert std.sys.Fs.read_text(path)? == "ONE\r\ntwo\r\n"
+        assert json.u64(summary, "diff_lines_added") == 3 && json.u64(summary, "diff_lines_removed") == 1
+        std.sys.Fs.write_atomic(path, "edited outside")?
+        assert try {
+            let _ = file_write(args, root, false, mut tracker, mut summary)?
+            false
+        } catch { FileError { message } => message == FILE_CHANGED, _ => ? }
+        assert std.sys.Fs.read_text(path)? == "edited outside"
+        assert json.u64(summary, "diff_lines_added") == 3
+    }
+}

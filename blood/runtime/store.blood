@@ -1,0 +1,61 @@
+namespace runtime
+
+/// Persistent session identity, event log and pending writes.
+pub struct SessionLog {
+    pub home: str
+    pub id: str
+    pub cwd: str
+    pub dir: str
+    pub agent: str
+    pub vanilla: bool = false
+    pub meta: std.json.Value
+    pub history: Vec<std.json.Value> = []
+    pub fault: str = ""
+    pub dirty: bool = true
+    pub refresh: bool = false
+}
+
+pub fn SessionLog.remember(mut s: SessionLog, item: std.json.Value) needs { std.sys.Fs } {
+    if s.fault != "" { return }
+    sessions.append(s.dir, item) catch {
+        std.sys.IoError { kind, path } => { s.fault = "Cannot save history: $path: ${kind.message()}"; return }
+    }
+    s.history.push(item.clone())
+    s.refresh = true
+    s.dirty = true
+}
+
+priv fn save_session_meta(dir: str, meta: std.json.Value) -> str needs { std.sys.Fs } {
+    sessions.save(dir, meta) catch {
+        std.sys.IoError { kind, path } => return "Cannot save session: $path: ${kind.message()}"
+    }
+    ""
+}
+
+// A request can reject a proposed edit. Committed work cannot be rolled back.
+pub fn SessionLog.write_meta(s: SessionLog) -> str needs { std.sys.Fs } {
+    if s.fault != "" { s.fault.clone() } else { save_session_meta(s.dir, s.meta) }
+}
+
+pub fn SessionLog.prepare_action(s: SessionLog) -> str needs { std.sys.Fs } {
+    if !s.history.is_empty() {
+        sessions.check_history(s.dir) catch {
+            std.sys.IoError { kind, path } => return "Cannot save history: $path: ${kind.message()}"
+        }
+    }
+    s.write_meta()
+}
+
+pub fn SessionLog.flush(mut s: SessionLog, turn: flow.Turn, inbox: InputQueue) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.dirty || s.fault != "" { return }
+    if s.refresh { sessions.refresh(mut s.meta, s.history, kc.now()) }
+    sessions.sync_inputs(mut s.meta, turn.facts(), inbox.steer, inbox.follow)
+    let error = s.write_meta()
+    if error != "" { s.fault = move error; return }
+    s.dirty = false
+    s.refresh = false
+}
+
+pub fn Chat.save(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
+    c.session.flush(c.turn, c.inbox)
+}

@@ -1,0 +1,148 @@
+namespace tui
+
+// Keep each terminal line self-contained, including OSC 8 and SGR attributes.
+priv struct TuiInline {
+    width: u64
+    theme: TuiTheme
+    line: str = ""
+    lines: Vec<str> = []
+    col: u64 = 0
+    spaces: u64 = 0
+    bold: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    href: str = ""
+    image: str = ""
+}
+
+priv fn tui_link(dest: [u8], safe: bool) -> str {
+    let url = std.text.from_utf8_lossy(dest)
+    if url != tui_single(url) || url.len() > 2048 { return "" }
+    if safe || url.starts_with("file:///") { url } else { "" }
+}
+
+priv fn tui_inline_line(mut out: TuiInline) {
+    out.lines.push(move out.line)
+    out.line = ""
+    out.col = 0
+    out.spaces = 0
+}
+
+priv fn tui_inline_piece(mut out: TuiInline, text: str, code: bool) {
+    if text.is_empty() { return }
+    let styled = out.theme != .Plain
+    let href = styled && out.href != ""
+    let attrs = styled && (out.bold != 0 || out.italic != 0 || out.strike != 0 || href)
+    if href { out.line.push("\x1b]8;;${out.href}\x1b\\\x1b[4m") }
+    if styled && out.bold != 0 { out.line.push("\x1b[1m") }
+    if styled && out.italic != 0 { out.line.push("\x1b[3m") }
+    if styled && out.strike != 0 { out.line.push("\x1b[9m") }
+    if code { out.line.push(tui_paint(out.theme, .Cyan, text)) } else { out.line.push(text) }
+    if attrs { out.line.push("\x1b[0m") }
+    if href { out.line.push("\x1b]8;;\x1b\\") }
+}
+
+// Rich wraps Latin words at spaces and permits wrapping within long CJK runs.
+priv fn tui_inline_text(mut out: TuiInline, text: str, code: bool) {
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) == ' ' {
+            out.spaces += 1
+            at += 1
+            continue
+        }
+        let end = text.find_from(" ", at) ?? text.len()
+        let word = text[at..end].clone()
+        let width = std.text.str_width(word)
+        if out.col > 0 && out.col + out.spaces + width > out.width && width <= out.width {
+            tui_inline_line(mut out)
+        }
+        if out.col > 0 && out.spaces > 0 {
+            if out.col + out.spaces >= out.width { tui_inline_line(mut out) }
+            else {
+                out.line.push(std.text.repeat(" ", out.spaces))
+                out.col += out.spaces
+            }
+        }
+        out.spaces = 0
+        if out.col + width <= out.width {
+            tui_inline_piece(mut out, word, code)
+            out.col += width
+        } else {
+            let i = 0u64
+            let start = 0u64
+            while i < word.len() {
+                let next = word.next_grapheme(i)
+                let cells = std.text.grapheme_width(word[i..next])
+                if out.col > 0 && out.col + cells > out.width {
+                    tui_inline_piece(mut out, word[start..i], code)
+                    tui_inline_line(mut out)
+                    start = i
+                }
+                i = next
+                out.col += cells
+            }
+            tui_inline_piece(mut out, word[start..], code)
+        }
+        at = end
+    }
+}
+
+priv fn tui_inline_event(mut out: TuiInline, event: md.Inline) {
+    match event {
+        .Text { text } => tui_inline_text(mut out, tui_single(std.text.from_utf8_lossy(text)), false)
+        .Code { text } => tui_inline_text(mut out, tui_single(std.text.from_utf8_lossy(text)), true)
+        .Open { tag } => match tag {
+            .Strong => out.bold += 1
+            .Em => out.italic += 1
+            .Del => out.strike += 1
+        }
+        .Close { tag } => match tag {
+            .Strong => out.bold = out.bold.saturating_sub(1)
+            .Em => out.italic = out.italic.saturating_sub(1)
+            .Del => out.strike = out.strike.saturating_sub(1)
+        }
+        .Break { kind: .Hard } => tui_inline_line(mut out)
+        .Break { kind: .Soft } => out.spaces = 1
+        .Link { dest, safe, .. } => out.href = tui_link(dest, safe)
+        .EndLink => out.href = ""
+        .Image { dest, safe, .. } => {
+            out.image = tui_link(dest, safe)
+            tui_inline_text(mut out, if out.image.starts_with("/") { "![" } else { "[image:" }, false)
+        }
+        .EndImage => {
+            let suffix = if out.image.starts_with("/") { "](${out.image})" } else { "]" }
+            tui_inline_text(mut out, suffix, false)
+            out.image = ""
+        }
+        .Autolink { text, kind, safe } => {
+            let label = tui_single(std.text.from_utf8_lossy(text))
+            out.href = match kind {
+                .Email => "mailto:$label"
+                .Www => "http://$label"
+                _ => tui_link(text, safe)
+            }
+            tui_inline_text(mut out, label, false)
+            out.href = ""
+        }
+        .Html { text } => {
+            let tag = std.text.from_utf8_lossy(text).lower()
+            if tag == "<br>" || tag == "<br/>" || tag == "<br />" { tui_inline_line(mut out) }
+        }
+    }
+}
+
+priv fn tui_inlines(mut parser: md.Inlines, text: [u8], width: u64, theme: TuiTheme) -> Vec<str> {
+    let out = TuiInline { width: tui_max(1, width), theme }
+    parser.parse(text) { event => tui_inline_event(mut out, event) }
+    if out.line != "" || out.lines.is_empty() { tui_inline_line(mut out) }
+    out.lines
+}
+
+priv fn tui_table_cell(mut parser: md.Inlines, text: [u8], theme: TuiTheme) -> str {
+    let out = TuiInline { width: 65536, theme }
+    parser.parse_cell(text) { event => tui_inline_event(mut out, event) }
+    if out.lines.is_empty() { return out.line }
+    tui_inline_line(mut out)
+    std.text.join(out.lines, " ")
+}

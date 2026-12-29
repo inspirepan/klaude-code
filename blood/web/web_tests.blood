@@ -1,0 +1,158 @@
+namespace web
+
+priv fn web_test_body(response: std.bytes.Bytes) -> std.json.Value {
+    let raw = response.to_str() ?? ""
+    let parts = raw.split_once("\r\n\r\n") catch { NotFound {} => return .Null }
+    json.parse(parts.after)
+}
+
+test "the viewer limits static MIME types and only serves raster images from sessions" {
+    for (name, mime) in [("a.PNG", "image/png"), ("a.jpg", "image/jpeg"), ("a.JpEg", "image/jpeg"),
+                         ("a.gif", "image/gif"), ("a.webp", "image/webp")] {
+        assert web_mime(name, true) == mime && web_mime(name, false) == mime
+    }
+    for (name, mime) in [
+        ("a.html", "text/html; charset=utf-8"), ("a.svg", "image/svg+xml"), ("a.ICO", "image/vnd.microsoft.icon"),
+        ("a.js", "text/javascript; charset=utf-8"), ("a.mjs", "text/javascript; charset=utf-8"),
+        ("a.css", "text/css; charset=utf-8"), ("a.txt", "text/plain; charset=utf-8"),
+        ("a.json", "application/json"), ("a.js.map", "application/json"), ("a.wasm", "application/wasm"),
+        ("a.woff", "font/woff"), ("a.woff2", "font/woff2"), ("a.ttf", "font/ttf"), ("a.otf", "font/otf"),
+    ] {
+        assert web_mime(name, true) == "" && web_mime(name, false) == mime
+    }
+    for name in ["a.avif", "a.bmp", "a.htm", "a.cjs", "a.pdf", "a.unknown", "dir.png/noext"] {
+        assert web_mime(name, true) == "" && web_mime(name, false) == "application/octet-stream"
+    }
+}
+
+test "history serves only loopback hosts and the read-only routes" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        let state = WebState { home: "/unit", dist: "/dist" }
+        for host in ["127.0.0.1", "LocalHost:8765", "localhost", "localhost:0", "127.0.0.1:65535"] {
+            let reply = web_request(mut state, "GET /api/web/sessions HTTP/1.1\r\nhOst: $host")
+            assert web_test_body(reply) == json.parse(r#"{"sessions":[]}"#)
+        }
+        for host in ["", "127.0.0.2", "localhost.example", "localhost:8765@evil", "[::1]", "example.org",
+                     "localhost:", "localhost:+80", "localhost:65536"] {
+            let reply = web_request(mut state, "GET /api/web/sessions HTTP/1.1\r\nHost: $host")
+            assert reply.to_str()?.starts_with("HTTP/1.1 421 Misdirected Request\r\n")
+        }
+        let cases: Vec<(str, u16)> = [("POST /api/web/sessions", 405), ("GET /api/rpc", 404), ("GET /", 503),
+                     ("GET /api/web/sessions/?limit=10", 307),
+                     ("GET /api/web/sessions/s/history?before_line=2&after_line=0", 400),
+                     ("GET /api/web/sessions/s/search?q=", 422), ("GET /api/web/sessions/s/meta", 404)]
+        for pair in cases {
+            let raw = web_request(mut state, "${pair.0} HTTP/1.1\r\nHost: localhost").to_str()?
+            assert raw.starts_with("HTTP/1.1 ${pair.1} ")
+        }
+        let dup = web_request(mut state, "GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil")
+        assert dup.to_str()?.starts_with("HTTP/1.1 400 ")
+        let invalid = web_request(mut state, "GET /api/web/file HTTP/1.1\r\nHost: localhost")
+        assert invalid.to_str()?.starts_with("HTTP/1.1 422 Unprocessable Entity\r\n")
+        let redirect = web_request(mut state, "GET /api/web/sessions/a+b/meta/?q=A+B HTTP/1.1\r\nHost: LocalHost:80")
+        assert redirect.to_str()?.contains("Location: http://LocalHost:80/api/web/sessions/a%2Bb/meta?q=A+B\r\n")
+    }
+}
+
+test "a page keeps physical coordinates, global steps and status markers outside its window" {
+    let ledger = web_scan(sessions.decode_lines(r#"{"type":"UserMessage","data":{"parts":[{"type":"text","text":"first"}]}}
+{"type":"AssistantMessage","data":{"parts":[]}}
+{"type":"FutureEvent","data":{}}
+
+{"type":"AssistantMessage","data":{"parts":[]}}
+{"type":"UserMessage","data":{"parts":[{"type":"text","text":"undo"}]}}
+{"type":"RetractEntry","data":{"retracted_text":"undo","retracted_line":5}}
+{"type":"UserMessage","data":{"parts":[{"type":"text","text":"next"}]}}
+{"type":"CompactionEntry","data":{"first_kept_index":4,"first_kept_line":7,"summary":"summary"}}
+{"type":"UserMessage""#))
+    let page = web_test_body(web_history("s", ledger, .Some(6), .None, 4))
+    assert json.u64(page, "line_count") == 10
+    assert json.u64(page, "turn_count") == 3
+    assert json.bool(page, "has_more") && json.u64(page, "next_before_line") == 2
+    let rows = json.array(page, "rows")
+    assert rows.len() == 4
+    assert json.get(rows[0], "entry").is_null() && json.str(rows[1], "status") == "unknown"
+    assert json.u64(rows[2], "line_index") == 4 && json.u64(rows[2], "step_index") == 2
+    assert json.str(rows[2], "status") == "compacted" && json.u64(rows[2], "dropped_by") == 8
+    assert json.str(rows[3], "status") == "retracted" && json.u64(rows[3], "dropped_by") == 6
+    let tail = web_test_body(web_history("s", ledger, .None, .Some(5), 2))
+    assert json.bool(tail, "has_more") && json.get(tail, "next_before_line").is_null()
+    assert json.u64(json.array(tail, "rows")[1], "turn_index") == 3
+    let empty = web_test_body(web_history("s", ledger, .None, .Some(9), 500))
+    assert json.array(empty, "rows").is_empty() && !json.bool(empty, "has_more")
+}
+
+test "the disk index observes newly created, edited, archived and deleted sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = "/unit"
+        let index = WebIndex {}
+        let dir = sessions.dir(home, "/repo", "s")
+        assert web_session(mut index, home, "s").is_none()
+        let meta = json.parse(r#"{"id":"s","work_dir":"/repo","updated_at":3,"api_key":"secret",
+            "runtime":{"active_turn":{"id":"t","started":true}}}"#)
+        sessions.save(dir, meta)?
+        let rows = json.array(web_list(mut index, home, false, false, 200), "sessions")
+        assert rows.len() == 1 && json.str(rows[0], "state") == "working"
+        assert !rows[0].encode().contains("secret")
+        json.set(mut meta, "archived", json.b(true))
+        sessions.save(dir, meta)?
+        assert json.array(web_list(mut index, home, false, false, 200), "sessions").is_empty()
+        assert json.array(web_list(mut index, home, true, true, 200), "sessions").len() == 1
+        json.set(mut meta, "deleted_at", json.f(9.0))
+        sessions.save(dir, meta)?
+        assert web_session(mut index, home, "s").is_none()
+        assert json.array(web_list(mut index, home, true, true, 200), "sessions").is_empty()
+    }
+}
+
+test "search finds discarded text but ignores signatures and excludes response secrets" {
+    let ledger = web_scan(sessions.decode_lines(r#"{"type":"UserMessage","data":{"parts":[{"type":"text","text":"旧的 Café"}]}}
+{"type":"RetractEntry","data":{"retracted_text":"旧的 Café","retracted_line":0}}
+{"type":"AssistantMessage","data":{"parts":[{"type":"thinking_signature","signature":"secret"}]}}
+{"type":"LLMRequestEntry","data":{"kind":"cache_warm","model":{"api_key":"secret"},"options":{"model_id":"safe","api_key":"secret","thinking":{"type":"enabled","token":"secret"}}}}
+{"type":"FallbackModelConfigWarnEntry","data":{"from_model":"a","to_model":"b","reason":"busy","execution_model":{"model_id":"safe","aws_session_token":"secret"}}}"#))
+    let result = web_test_body(web_search("s", ledger, "CAFÉ　旧", 1))
+    assert json.array(result, "terms") == [json.s("café"), json.s("旧")]
+    assert json.u64(result, "total") == 2 && json.bool(result, "truncated")
+    let matches = json.array(result, "matches")
+    assert matches.len() == 1 && json.str(matches[0], "status") == "retracted"
+    assert json.u64(web_test_body(web_search("s", ledger, "secret", 2)), "total") == 0
+    for i in 3..5 {
+        let entry = ledger.events[i].encode()
+        assert entry.contains("safe") && !entry.contains("secret")
+    }
+    let model = web_cold_model(json.parse(r#"{"model_name":"safe","base_url":"secret",
+        "model_thinking":{"budget_tokens":123,"headers":{"key":"secret"}}}"#))
+    assert json.str(model, "model") == "safe" && !model.encode().contains("secret")
+}
+
+test "only the first spawn per child appears in file order" {
+    let ledger = web_scan(sessions.decode_lines(r#"{"type":"SpawnSubAgentEntry","data":{"session_id":"a","sub_agent_type":"finder","sub_agent_desc":"first","created_at":"2026-02-01T00:00:00Z"}}
+{"type":"SpawnSubAgentEntry","data":{"session_id":"a","sub_agent_type":"finder","sub_agent_desc":"duplicate"}}
+{"type":"SpawnSubAgentEntry","data":{"session_id":"b","sub_agent_type":"finder","sub_agent_desc":"second"}}"#))
+    let children = json.array(web_children("s", ledger), "children")
+    assert children.len() == 2
+    assert json.str(children[0], "sub_agent_desc") == "first"
+    assert json.str(children[0], "created_at") == "2026-02-01T00:00:00+00:00"
+    assert json.u64(children[1], "line_index") == 2
+}
+
+test "a rebuilt context expires after thirty seconds without touching the model runtime" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty } {
+        let session = WebSession {
+            id: "s", work: "/repo", dir: "/unit/s",
+            meta: json.parse(r#"{"vanilla":true,"model_name":"old"}"#),
+        }
+        let cache = Map.new<str, WebContext>()
+        let first = web_test_body(web_context(mut cache, session, "/unit"))
+        assert json.str(first, "source") == "rebuilt"
+        assert json.str(json.get(first, "model"), "model") == "old"
+        json.set(mut session.meta, "model_name", json.s("new"))
+        std.sys.Clock.Test.advance(std.time.seconds(29))
+        assert web_test_body(web_context(mut cache, session, "/unit")) == first
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let fresh = web_test_body(web_context(mut cache, session, "/unit"))
+        assert json.str(json.get(fresh, "model"), "model") == "new"
+        assert cache.len() == 1
+    }
+}

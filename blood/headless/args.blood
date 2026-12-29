@@ -1,0 +1,268 @@
+namespace headless
+
+@derive(cli.Command)
+@cli.Command(name: "klaude")
+priv enum HeadCommand {
+    Run { args: HeadRun },
+    Ps { args: HeadPs },
+    Brief { args: HeadBrief },
+    Output { args: HeadOutput },
+    Wait { args: HeadWait },
+    Send { args: HeadSend },
+    Respond { args: HeadRespond },
+    Unpause { args: HeadTarget },
+    Dismiss { args: HeadTarget },
+    Interrupt { args: HeadInterrupt },
+    Stop { args: HeadTarget, children: bool },
+    Tasks { cmd: HeadTasks },
+}
+
+@derive(cli.Command)
+priv struct HeadRun {
+    @cli.Command(positional: true) prompt: Option<str>,
+    @cli.Command(short: "C", last_wins: true, allow_hyphen_values: true) dir: Option<str>,
+    @cli.Command(short: "m", last_wins: true, allow_hyphen_values: true) model: Option<str>,
+    @cli.Command(default: "main", last_wins: true, allow_hyphen_values: true) agent: str,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) name: Option<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) group: Option<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) session: Option<str>,
+    wait: bool,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) timeout: Option<f64>,
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadTarget {
+    @cli.Command(positional: true) target: str,
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadSelection {
+    @cli.Command(positional: true, value_name: "TARGET") targets: Vec<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) group: Option<str>,
+}
+
+@derive(cli.Command)
+priv struct HeadPs {
+    selection: HeadSelection,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) dir: Option<str>,
+    @cli.Command(long: "state", allow_hyphen_values: true) states: Vec<str>,
+    @cli.Command(short: "n", default: "20", last_wins: true, allow_hyphen_values: true) limit: i64,
+    all: bool,
+    tree: bool,
+    watch: bool,
+    json: bool,
+    history: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadBrief {
+    session: HeadTarget,
+    @cli.Command(default: "4000", last_wins: true, allow_hyphen_values: true) max_chars: i64,
+    full_last: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadOutput {
+    selection: HeadSelection,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) turns: Option<i64>,
+    transcript: bool,
+    follow: bool,
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadWait {
+    selection: HeadSelection,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) timeout: Option<f64>,
+    any: bool,
+    quiet: bool,
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadSend {
+    session: HeadTarget,
+    @cli.Command(positional: true) text: Vec<str>,
+    steer: bool,
+    wait: bool,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) timeout: Option<f64>,
+    @cli.Command(long: "from", last_wins: true, allow_hyphen_values: true) sender: Option<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) message_id: Option<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) reply_to: Option<str>,
+}
+
+@derive(cli.Command)
+priv struct HeadRespond {
+    session: HeadTarget,
+    deny: bool,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) option: Option<i64>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) text: Option<str>,
+}
+
+@derive(cli.Command)
+priv struct HeadInterrupt {
+    selection: HeadSelection,
+    all: bool,
+}
+
+@derive(cli.Command)
+priv struct HeadTaskId {
+    owner: HeadTarget,
+    @cli.Command(positional: true) task_id: str,
+}
+
+@derive(cli.Command)
+priv struct HeadTaskPage {
+    task: HeadTaskId,
+    @cli.Command(default: "0", last_wins: true, allow_hyphen_values: true) offset: i64,
+    @cli.Command(default: "16384", last_wins: true, allow_hyphen_values: true) limit: i64,
+}
+
+@derive(cli.Command)
+priv enum HeadTasks {
+    List { owner: HeadTarget },
+    Output { page: HeadTaskPage },
+    Wait {
+        page: HeadTaskPage,
+        @cli.Command(last_wins: true, allow_hyphen_values: true) timeout: Option<f64>,
+    },
+    Stop { task: HeadTaskId },
+}
+
+priv fn head_split(values: Vec<str>) -> Vec<str> {
+    let targets: Vec<str> = []
+    for value in values {
+        for part in value.split(",") {
+            let name = part.trim()
+            if name != "" { targets.push(name) }
+        }
+    }
+    targets
+}
+
+// Only normalize a value already identified as numeric by the typed parser.
+priv fn head_retry_number(mut argv: Vec<str>, kind: cli.UsageKind) -> bool {
+    let .Error(.InvalidValue { flag, raw, .. }) = kind else { return false }
+    let number = kc.cli_number(raw)
+    if number == raw { return false }
+    if flag == "--timeout" {
+        if (try std.num.parse_f64(number)) is .Err(_) { return false }
+    } else {
+        let parsed: Option<i64> = try std.num.parse_i64(number)
+        if parsed is .None { return false }
+    }
+    for i in 1..argv.len() {
+        if argv[i] == "--" { break }
+        if argv[i - 1] == flag && argv[i] == raw { argv[i] = number; return true }
+        if argv[i] == "$flag=$raw" { argv[i] = "$flag=$number"; return true }
+        if flag == "-n" && argv[i] == "-n$raw" { argv[i] = "-n$number"; return true }
+    }
+    false
+}
+
+priv fn head_decode(argv: Vec<str>) -> HeadCommand fails { cli.Usage } {
+    let spec = cli.describe<HeadCommand>("klaude")
+    let parent = spec.find_child(cli.ROOT_CMD, argv[0]) ?? cli.ROOT_CMD
+    let cmd = spec.find_child(parent, argv.get(1) ?? "") ?? parent
+    // Help skips required operands and numeric decoding, but still checks later flags.
+    let _ = cli.arg(mut spec, cmd, "help", .Flag, .{
+        role: .Flag { short: "h" }, opts: .{ early_exit: true }, help: "Show this message and exit.",
+    })
+    let matched = cli.matches(move spec, argv)?
+    if cli.count_hits(matched, cmd, "help") > 0 {
+        fail cli.Usage {
+            message: cli.help(matched.spec, cmd, .Long), usage: cli.usage(matched.spec, cmd),
+            code: 0, kind: .Help { level: .Long },
+        }
+    }
+    cli.Command.decode<HeadCommand>(matched, cli.ROOT_CMD)?
+}
+
+priv fn head_parse(move argv: Vec<str>) -> HeadCommand fails { cli.Usage } {
+    if argv[0] == "tasks" {
+        // The group accepts only help. Its option scope ends at the subcommand.
+        if (argv.get(1) ?? "") == "--" { let _ = argv.remove(1) ?? "" }
+        let end = 1u64
+        while end < argv.len() && argv[end].starts_with("-") && argv[end] != "--" && argv[end] != "-" { end += 1 }
+        if end > 1 { argv.truncate(end) }
+    }
+    loop {
+        let command = head_decode(argv) catch {
+            usage => {
+                if head_retry_number(mut argv, usage.kind) { continue }
+                fail usage
+            },
+        }
+        break command
+    }
+}
+
+// Preserve the existing CLI diagnostics for callers that display stderr verbatim.
+priv fn head_usage(cmd: str, args: Vec<str>, message: str) -> u8 needs { std.sys.Stdio } {
+    let path = "klaude $cmd"
+    let parameters = match cmd {
+        "run" => "[PROMPT]",
+        "ps" | "wait" | "output" | "interrupt" => "[TARGET]...",
+        "send" => "TARGET TEXT...",
+        "tasks" => {
+            let sub = args.get(0) ?? ""
+            match sub {
+                "list" => {
+                    path.push(" list")
+                    "TARGET"
+                },
+                "output" | "wait" | "stop" => {
+                    path.push(" $sub")
+                    "TARGET TASK_ID"
+                },
+                _ => "COMMAND [ARGS]...",
+            }
+        },
+        _ => "TARGET",
+    }
+    kc.err("Usage: $path [OPTIONS] $parameters\nTry '$path -h' for help.\n\nError: $message\n")
+    2
+}
+
+priv fn head_parse_error(cmd: str, args: Vec<str>, move usage: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    if usage.kind is .Help { level: .All } { return head_usage(cmd, args, "No such option: --help-all") }
+    if usage.kind is .Completion { .. } || usage.kind is .Error(.MissingValue { flag: "--completions", .. }) {
+        return head_usage(cmd, args, "No such option: --completions")
+    }
+    if cmd == "run" && usage.kind is .Help { .. } {
+        kc.out("${head_run_help()}\n")
+        return 0
+    }
+    let .Error(err) = usage.kind else { return cli.report(move usage) }
+    let message = match err {
+        .MissingSubcommand { .. } => "Missing command.",
+        .UnknownSubcommand { name, .. } => "No such command '$name'.",
+        .MissingRequired { args: fields, .. } => {
+            let spec = cli.describe<HeadCommand>("klaude")
+            "Missing argument '${spec.field(fields[0]).upper()}'."
+        },
+        .MissingValue { flag, .. } => {
+            kc.err("Error: Option '$flag' requires an argument.\n")
+            return 2
+        },
+        .UnexpectedValue { flag, .. } => {
+            kc.err("Error: Option '$flag' does not take a value.\n")
+            return 2
+        },
+        .UnexpectedArgument { token, .. } => "Got unexpected extra argument ($token)",
+        .UnknownFlag { flag, suggestion, .. } => {
+            let hint = if cmd == "run" && flag == "--model-select" { " Did you mean --model?" }
+                else if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
+            "No such option: $flag$hint"
+        },
+        .InvalidValue { flag, raw, .. } => {
+            let name = if cmd == "ps" && (flag == "--limit" || flag == "-n") { "'--limit' / '-n'" } else { "'$flag'" }
+            let kind = if flag == "--timeout" { "float" } else { "integer" }
+            "Invalid value for $name: '$raw' is not a valid $kind."
+        },
+        _ => return cli.report(move usage),
+    }
+    head_usage(cmd, args, message)
+}

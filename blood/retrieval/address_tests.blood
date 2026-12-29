@@ -1,0 +1,67 @@
+namespace retrieval
+
+test "retrieval blocks private, reserved, link-local and mapped addresses" {
+    for ip in ["127.0.0.1", "10.0.0.1", "172.31.255.255", "192.168.1.5", "192.0.0.8", "169.254.169.254",
+        "198.18.1.129", "198.19.255.255", "0.0.0.0", "240.1.2.3", "::", "::1", "fe80::1", "fd00::abcd",
+        "::ffff:127.0.0.1", "2001:db8::1", "2001::1", "2002:0808::1", "3fff:0000::1", "4000::1", "2001:1::3"] {
+        assert http.parse_ip(ip) is .Some(addr) && retrieval_private_ip(addr)
+    }
+    for ip in ["93.184.216.34", "1.1.1.1", "8.8.8.8", "172.32.0.1", "192.0.0.9", "192.0.0.10",
+        "100.64.0.0", "100.127.255.255", "192.88.99.1", "224.0.0.1", "239.255.255.255", "::ffff:192.0.0.9",
+        "2607:f8b0:4004:800::200e", "::ffff:8.8.8.8", "2001:1::1", "2001:3::1", "2001:4:112::1", "2001:20::1", "2001:30::1"] {
+        assert http.parse_ip(ip) is .Some(addr) && !retrieval_private_ip(addr)
+    }
+}
+
+test "retrieval rejects a mixed DNS answer and pins only verified addresses" {
+    provide { std.sys.Dns.Memory } {
+        let page = retrieval_parse_url("https://public.test/a")?
+        assert (try retrieval_resolution(page)) is .Err(_)
+        std.sys.DnsTable.set("public.test", ["8.8.8.8", "127.0.0.1"])
+        let denied = try retrieval_resolution(page)
+        assert denied is .Err(e) && e.message.contains("resolves to private IP (127.0.0.1)")
+        std.sys.DnsTable.set("public.test", ["93.184.216.34", "2001:4860:4860::8888"])
+        assert retrieval_resolution(page)? == "public.test:443:93.184.216.34,[2001:4860:4860::8888]"
+        std.sys.DnsTable.set("public.test", ["198.18.1.129"])
+        assert retrieval_resolution(page)? == "public.test:443:198.18.1.129"
+        for invalid in ["::ffff:198.18.1.129", "127.1", "0x7f000001", "not-an-ip"] {
+            std.sys.DnsTable.set("public.test", ["8.8.8.8", invalid.clone()])
+            assert (try retrieval_resolution(page)) is .Err(_)
+        }
+        for host in ["198.18.1.129", "localhost", "sub.LOCALHOST.", "db.internal", "metadata.google.internal", "x.local",
+            "127.1", "0x7f000001", "0177.0.0.1", "[::1]", "[::ffff:127.0.0.1]"] {
+            let target = retrieval_parse_url("http://$host/x")?
+            let result = try retrieval_resolution(target)
+            assert result is .Err(e) && e.message.contains("Blocked:")
+                || result is .Err(e) && e.message.contains("Blocked hostname:")
+        }
+        assert (try retrieval_parse_url("http://")) is .Err(_)
+        assert (try retrieval_parse_url("file:///x")) is .Err(_)
+    }
+}
+
+test "retrieval encodes URL components once and resolves relative redirects" {
+    let start = retrieval_parse_url("https://accounts.feishu.cn/accounts/page/login?redirect_uri=https%3A%2F%2Fmy.feishu.cn%2Fwiki%2Fx")?
+    assert retrieval_encode_url(start) == start.text
+    let resolved = start.resolve("../a b/路径?a=x%2Fy&b=1+2?d#:ok")?
+    assert retrieval_encode_url(resolved) == "https://accounts.feishu.cn/accounts/a%20b/%E8%B7%AF%E5%BE%84?a=x%2Fy&b=1+2?d#:ok"
+    assert retrieval_encode_url(retrieval_parse_url("https://例子.test/hello:there?q=[]")?) == "https://xn--fsqu00a.test/hello%3Athere?q=%5B%5D"
+    let idn = start.resolve("//例子.test/a+b/[x];p=1?q=:a+?&y=%2F")?
+    assert retrieval_encode_url(idn) == "https://xn--fsqu00a.test/a%2Bb/%5Bx%5D;p=1?q=:a+?&y=%2F"
+    assert retrieval_raw_url("//docs.test/x?next=https://").path == "/x"
+    assert retrieval_raw_url("//Example.test:443?url=x/y#fragment").netloc == "Example.test:443"
+    assert retrieval_raw_url("https://Example.test/a;b/c.pdf;params?name=x/y#f").path == "/a;b/c.pdf"
+}
+
+test "retrieval curl config quotes a single request and rejects injected directives" {
+    let request = RetrievalRequest { url: "https://example.test/a?q=x", headers: ["Authorization: Bearer fake-\"x\\y"], body: "{\"q\":\"a\\nb\"}" }
+    let config = retrieval_curl_config(request) ?? ""
+    assert config.contains("header = \"Authorization: Bearer fake-\\\"x\\\\y\"")
+    assert config.contains("data-binary = \"{\\\"q\\\":\\\"a\\\\nb\\\"}\"")
+    assert !config.contains("location") && config.contains("max-time = \"30\"")
+    request.headers.push("X-H: bad\r\nurl = another")
+    assert retrieval_curl_config(request) is .None
+    let status = retrieval_http_head(b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain; charset=utf-8\r\nfoo: a:b")
+    assert status.status == 503 && status.reason == "Service Unavailable"
+    assert retrieval_header(status.headers, "Foo") == "a:b"
+}

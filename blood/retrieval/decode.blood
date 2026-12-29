@@ -1,0 +1,218 @@
+namespace retrieval
+
+priv struct RetrievalMedia {
+    mime: str = ""
+    charset: str = ""
+}
+
+priv fn retrieval_content_type(header: str) -> RetrievalMedia {
+    let parts = header.split(";")
+    let media = RetrievalMedia {}
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if i == 0 { media.mime = part.ascii_lower_str() }
+        else if part.ascii_lower_str().starts_with("charset=") {
+            media.charset = part[8..part.len].trim().trim_matches("\"'")
+            break
+        }
+    }
+    media
+}
+
+// Stop inflating once the caller's prefix is available, even for small compressed bodies.
+priv fn retrieval_gzip(data: [u8], limit: u64) -> Vec<u8> fails { std.compress.gzip.Error } {
+    let out: Vec<u8> = []
+    let decoder = std.compress.gzip.Decoder.new()
+    let _ = decoder.push_bounded(data, limit, mut out)?
+    while out.len() < limit && !decoder.is_finished() {
+        let _ = decoder.finish_bounded(limit - out.len(), mut out)?
+    }
+    out
+}
+
+priv fn retrieval_deflate(data: [u8], limit: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: limit }
+    if (try std.compress.deflate.inflate_zlib_prefix_into(data, options, mut out)) is .Ok(status) {
+        if !(status is .NeedInput { .. }) { return .Some(out) }
+        out.clear()
+    }
+    let raw = std.compress.deflate.inflate_prefix_into(data, options, 32768, mut out) ?? return .None
+    if raw is .NeedInput { .. } { return .None }
+    .Some(out)
+}
+
+priv fn retrieval_decompress(data: [u8], encoding: str, limit: u64 = RETRIEVAL_FETCH_LIMIT) -> Vec<u8> {
+    if limit == 0 { return [] }
+    match encoding.trim().ascii_lower_str() {
+        "gzip" => if (try retrieval_gzip(data, limit)) is .Ok(inflated) { return inflated },
+        "deflate" => if retrieval_deflate(data, limit) is .Some(inflated) { return inflated },
+        _ => (),
+    }
+    data[0..std.num.min(data.len, limit)].to_vec()
+}
+
+priv fn retrieval_meta_charset(data: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(data[0..std.num.min(data.len, 2048)]).ascii_lower_str()
+    let i = 0u64
+    while i < head.len {
+        let pos = head.find_from("charset=", i) ?? break
+        i = pos + 8
+        let prefix = head[0..pos].clone()
+        let tag = prefix.rfind("<") ?? 0
+        if !prefix[tag..pos].starts_with("<meta") && !prefix[tag..pos].contains("content=") { continue }
+        if head.matches_at(i, "\"") || head.matches_at(i, "'") { i += 1 }
+        let start = i
+        while i < head.len {
+            let b = head.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { break }
+            i += 1
+        }
+        if i > start { return head[start..i].clone() }
+    }
+    ""
+}
+
+priv fn retrieval_detect_encoding(data: [u8]) -> str {
+    let declared = retrieval_meta_charset(data)
+    if declared != "" { return declared }
+    if std.bytes.starts_with(data, b"\xef\xbb\xbf") { return "utf-8-sig" }
+    if std.bytes.starts_with(data, b"\x00\x00\xfe\xff") || std.bytes.starts_with(data, b"\xff\xfe\x00\x00") {
+        return "utf-32"
+    }
+    if std.bytes.starts_with(data, b"\xff\xfe") || std.bytes.starts_with(data, b"\xfe\xff") { return "utf-16" }
+    // Both zero-padded ASCII and ISO-2022-JP can pass UTF-8 validation.
+    let n = std.num.min(data.len, 4096)
+    if n >= 40 && std.bytes.find(data, 0, n, b"\x00") < n {
+        for width in [4u64, 2u64] {
+            let count = n / width
+            if count < 20 { continue }
+            let le = 0u64
+            let be = 0u64
+            for i in 0..count {
+                let at = i * width
+                if width == 4 && (data[at + 1] != 0 || data[at + 2] != 0) { continue }
+                let last = data[at + width - 1]
+                if data[at] != 0 && last == 0 { le += 1 }
+                if data[at] == 0 && last != 0 { be += 1 }
+            }
+            if le * 100 > count * 94 { return "utf-${width * 8}le" }
+            if be * 100 > count * 94 { return "utf-${width * 8}be" }
+        }
+    }
+    let esc = std.bytes.find(data, 0, n, b"\x1b\x24")
+    if esc + 2 < n && (data[esc + 2] == 'B' || data[esc + 2] == '@') { return "iso-2022-jp" }
+    if std.bytes.is_valid_utf8(data) { return "utf-8" }
+    return retrieval_guess_legacy(data)
+}
+
+// Recognize common byte patterns only when the document lacks an encoding declaration.
+priv fn retrieval_guess_legacy(data: [u8]) -> str {
+    let pairs = 0u64
+    let kana = 0u64
+    let shifted = 0u64
+    let low = 0u64
+    let groups = 0u64
+    let korean = true
+    let euc = true
+    let big5 = true
+    let sjis = true
+    let i = 0u64
+    let run = 0u64
+    let western = true
+    while i < data.len {
+        let a = data[i]
+        if a < 128 { run = 0; i += 1; continue }
+        if run == 0 { groups += 1 }
+        run += 1
+        if run > 2 || a == 0x81 || a == 0x8d || a == 0x8f || a == 0x90 || a == 0x9d { western = false }
+        if i + 1 == data.len { euc = false; big5 = false; sjis = false; break }
+        let b = data[i + 1]
+        let ascii_tail = b >= 0x40 && b <= 0x7e
+        let high_tail = b >= 0xa1 && b <= 0xfe
+        euc = euc && a >= 0xa1 && a <= 0xfe && high_tail
+        big5 = big5 && a >= 0xa1 && a <= 0xf9 && (ascii_tail || high_tail)
+        sjis = sjis && ((a >= 0x81 && a <= 0x9f) || (a >= 0xe0 && a <= 0xfc))
+            && (ascii_tail || (b >= 0x80 && b <= 0xfc))
+        if !euc && !big5 && !sjis { i += 1; continue }
+        korean = korean && a >= 0xb0 && a <= 0xc8
+        if a == 0xa4 || a == 0xa5 { kana += 1 }
+        if (a == 0x82 && b >= 0x9f && b <= 0xf1) || (a == 0x83 && b <= 0x96) { shifted += 1 }
+        if ascii_tail { low += 1; run = 0 } else { run += 1 }
+        pairs += 1
+        i += 2
+    }
+    if pairs >= 7 {
+        if sjis && shifted >= 3 { return "shift-jis" }
+        if euc && kana >= 3 { return "euc-jp" }
+        if euc && korean && groups >= 2 { return "euc-kr" }
+        if big5 && low >= 2 { return "big5" }
+        if euc { return "gb18030" }
+    }
+    if western { "windows-1252" } else { "utf-8" }
+}
+
+priv fn retrieval_legacy_encoding(name: str) -> str {
+    match name {
+        "gb2312" | "gb-2312" | "gb_2312-80" | "gbk" | "cp936" | "gb18030" => "GB18030",
+        "big5" | "big-5" | "cp950" => "BIG5",
+        "big5-hkscs" => "BIG5-HKSCS",
+        "shift-jis" | "sjis" | "cp932" => "SHIFT_JIS",
+        "utf16" => "UTF-16",
+        "utf32" => "UTF-32",
+        "utf-16-le" => "UTF-16LE",
+        "utf-16-be" => "UTF-16BE",
+        "utf-32-le" => "UTF-32LE",
+        "utf-32-be" => "UTF-32BE",
+        "euc-jp" | "euc-kr" | "iso-2022-jp" | "iso-2022-kr" | "koi8-r" | "koi8-u" |
+        "utf-16" | "utf-16le" | "utf-16be" | "utf-32" | "utf-32le" | "utf-32be" => name.ascii_upper_str(),
+        _ => {
+            for i in 1..17 {
+                if name == "iso-8859-$i" || name == "iso8859-$i" { return "ISO-8859-$i" }
+            }
+            for i in 1250..1259 {
+                if name == "windows-$i" || name == "cp$i" { return "CP$i" }
+            }
+            ""
+        }
+    }
+}
+
+// Only a canonical encoding from the table above may enter argv. The bytes use stdin.
+priv fn retrieval_iconv(data: [u8], name: str) -> Option<str> needs { std.sys.Process } {
+    let encoding = retrieval_legacy_encoding(name)
+    if encoding == "" { return .None }
+    let cmd = std.sys.command("/usr/bin/iconv")
+    cmd.args = ["-f", encoding, "-t", "UTF-8"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    child.write_all(data) catch {
+        std.sys.IoError { .. } => { child.abort(); return .None }
+    }
+    child.close_stdin()
+    let result = child.close() ?? return .None
+    if result.status is .Code(0) && !result.timed_out { return .Some(result.stdout) }
+    .None
+}
+
+priv fn retrieval_decode(data: [u8], declared: str) -> str needs { std.sys.Process } {
+    let name = if declared != "" { declared.trim().ascii_lower_str() } else { retrieval_detect_encoding(data) }
+    let label = name.replace("_", "-")
+    match label {
+        "utf-8" | "utf8" | "ascii" | "us-ascii" => std.text.from_utf8_lossy(data),
+        "utf-8-sig" => {
+            let start = if std.bytes.starts_with(data, b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+            std.text.from_utf8_lossy(data[start..data.len])
+        }
+        "iso-8859-1" | "iso8859-1" | "latin-1" | "latin1" => {
+            let text = ""
+            for b in data { text.push_scalar(b.to_u32()) }
+            text
+        }
+        "windows-1252" | "cp1252" => std.text.from_windows_1252(data),
+        _ => retrieval_iconv(data, label) ?? std.text.from_utf8_lossy(data),
+    }
+}

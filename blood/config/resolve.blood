@@ -1,0 +1,310 @@
+namespace cfg
+
+priv struct CfgSelector {
+    name: str
+    provider: str = ""
+    error: str = ""
+}
+
+priv struct CfgMatch {
+    model: std.json.Value
+    effort: str = ""
+    speed: str = ""
+}
+
+priv fn cfg_split(selector: str) -> CfgSelector {
+    let trimmed = selector.trim()
+    let pair = trimmed.rsplit_once("@") catch { std.NotFound {} => return CfgSelector { name: trimmed } }
+    let name = pair.before.trim()
+    let provider = pair.after.trim()
+    let error = if cfg_removed(provider) { cfg_removed_error() }
+        else if name == "" || provider == "" { "Invalid model selector: '$selector'" }
+        else { "" }
+    CfgSelector { name, provider, error }
+}
+
+priv fn cfg_provider_matches(p: std.json.Value, requested: str) -> bool {
+    requested == "" || std.text.eq_fold(json.str(p, "provider_name"), requested)
+}
+
+priv fn cfg_model_lookup(p: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Some(rows) = p.get_view("model_list") else { return .None }
+    let alias: Option<u64> = .None
+    for i in 0..rows.len() {
+        let .Some(m) = rows.at_view(i) else { continue }
+        if json.str(m, "model_name") == name { return .Some(m.to_owned()) }
+        if alias is .None {
+            for a in json.array(m, "model_alias") {
+                if a.as_str() == .Some(name.clone()) { alias = .Some(i) }
+            }
+        }
+    }
+    if alias is .Some(i) { return .Some(rows.at(i) ?? .Null) }
+    .None
+}
+
+pub fn effective_effort(model: std.json.Value) -> str {
+    let thinking = json.get(model, "thinking")
+    let reasoning = json.str(thinking, "reasoning_effort")
+    let off = cfg_strings(json.get(model, "supported_efforts")).contains("off")
+    if reasoning == "none" && off { return "off" }
+    if reasoning != "" { return reasoning }
+    let effort = json.str(model, "effort")
+    if effort != "" { return effort }
+    if json.str(thinking, "type") == "disabled" && off { return "off" }
+    ""
+}
+
+pub fn effective_speed(model: std.json.Value) -> str {
+    let speed = json.str(model, "speed")
+    if speed == "" && json.bool(model, "fast_mode") { "fast" } else { speed }
+}
+
+pub fn clamp_effort(levels: Vec<str>, requested: str) -> str {
+    let order = cfg_efforts()
+    let start = order.index_of(requested) catch {
+        std.NotFound {} => {
+            for level in levels { if order.contains(level) { return level.clone() } }
+            return ""
+        },
+    }
+    for i in start..order.len() { if levels.contains(order[i]) { return order[i].clone() } }
+    for i in 0..start {
+        let level = order[start - i - 1].clone()
+        if levels.contains(level) { return level }
+    }
+    ""
+}
+
+pub fn next_effort(levels: Vec<str>, current: str) -> str {
+    let valid: Vec<str> = []
+    for level in levels { if cfg_efforts().contains(level) { valid.push(level.clone()) } }
+    if valid.len() < 2 { return "" }
+    if current == "" { return valid[0].clone() }
+    let i = valid.index_of(clamp_effort(valid, current)) ?? 0
+    valid[(i + 1) % valid.len()].clone()
+}
+
+priv fn cfg_accepts_effort(model: std.json.Value, level: str) -> bool {
+    cfg_efforts().contains(level) && (json.get(model, "supported_efforts").len() > 0 || effective_effort(model) == level)
+}
+
+// A colon can be part of a real name or alias, including a two-part suffix.
+priv fn cfg_resolve_in(provider: std.json.Value, name: str) -> Option<CfgMatch> {
+    if cfg_model_lookup(provider, name) is .Some(model) { return .Some(CfgMatch { model }) }
+    let last = name.rsplit_once(":") catch { std.NotFound {} => return .None }
+    if last.before == "" || last.after == "" { return .None }
+    if cfg_model_lookup(provider, last.before) is .Some(model) {
+        if cfg_accepts_effort(model, last.after) {
+            return .Some(CfgMatch { model, effort: last.after.clone() })
+        }
+        if json.has(json.get(model, "speeds"), last.after) {
+            return .Some(CfgMatch { model, speed: last.after.clone() })
+        }
+    }
+    let prev = last.before.rsplit_once(":") catch { std.NotFound {} => return .None }
+    if prev.before == "" || prev.after == "" { return .None }
+    let .Some(model) = cfg_model_lookup(provider, prev.before) else { return .None }
+    let speeds = json.get(model, "speeds")
+    if cfg_accepts_effort(model, prev.after) && json.has(speeds, last.after) {
+        return .Some(CfgMatch { model, effort: prev.after, speed: last.after })
+    }
+    if cfg_accepts_effort(model, last.after) && json.has(speeds, prev.after) {
+        return .Some(CfgMatch { model, effort: last.after, speed: prev.after })
+    }
+    .None
+}
+
+priv fn cfg_adaptive(id: str) -> bool {
+    let normalized = id.lower().replace(".", "-")
+    for family in ["opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-4-6", "sonnet-5", "haiku-5", "fable-5"] {
+        if normalized.contains(family) { return true }
+    }
+    false
+}
+
+priv fn cfg_target_effort(model: std.json.Value, requested: str) -> str {
+    if requested == "" { return "" }
+    let levels = cfg_strings(json.get(model, "supported_efforts"))
+    if levels.is_empty() { return if cfg_efforts().contains(requested) { requested.clone() } else { "" } }
+    clamp_effort(levels, requested)
+}
+
+priv fn cfg_map_effort(mut model: std.json.Value, level: str) {
+    if level == "" { return }
+    let protocol = json.str(model, "protocol")
+    let id = json.str(model, "model_id")
+    let thinking = json.get(model, "thinking")
+    if protocol == "anthropic" || protocol == "bedrock" ||
+       (protocol == "openrouter" && id.starts_with("anthropic/claude")) {
+        if level == "off" {
+            json.remove(mut model, "effort")
+            json.set(mut model, "thinking", json.obj([("type", json.s("disabled"))]))
+        } else {
+            if cfg_choices("effort").contains(level) { json.set(mut model, "effort", json.s(level)) }
+            if id.starts_with("deepseek-") {
+                json.set(mut model, "thinking", json.obj([("type", json.s("enabled"))]))
+            } else if json.str(thinking, "type") == "disabled" {
+                let kind = if cfg_adaptive(id) { "adaptive" } else { "enabled" }
+                json.set(mut model, "thinking", json.obj([("type", json.s(kind))]))
+            }
+        }
+        return
+    }
+    if level == "off" {
+        if cfg_in(protocol, ["openai", "chatgpt_oauth", "responses"]) {
+            json.remove(mut thinking, "type")
+            json.set(mut thinking, "reasoning_effort", json.s("none"))
+        } else {
+            json.set(mut thinking, "type", json.s("disabled"))
+            json.remove(mut thinking, "reasoning_effort")
+        }
+    } else {
+        if json.str(thinking, "type") == "disabled" { json.remove(mut thinking, "type") }
+        json.set(mut thinking, "reasoning_effort", json.s(level))
+    }
+    json.set(mut model, "thinking", thinking)
+    json.remove(mut model, "effort")
+}
+
+priv fn cfg_map_speed(mut model: std.json.Value, name: str) {
+    if name == "" { return }
+    let tier = json.get(json.get(model, "speeds"), name)
+    if !tier.is_object() { return }
+    json.set(mut model, "speed", json.s(name))
+    if json.bool(tier, "fast_mode") || json.has(tier, "service_tier") { json.set(mut model, "fast_mode", json.b(true)) }
+    for key in ["service_tier", "model_id", "provider_routing", "cost"] {
+        if json.has(tier, key) { json.set(mut model, key, json.get(tier, key)) }
+    }
+}
+
+pub struct Variant {
+    effort: str = ""
+    speed: str = ""
+    provider: str = ""
+}
+
+pub fn format_selector(base: str, variant: Variant, default_effort: str = "") -> str {
+    let name = base.clone()
+    if variant.effort != "" && variant.effort != default_effort { name.push(":${variant.effort}") }
+    if variant.speed != "" { name.push(":${variant.speed}") }
+    if variant.provider != "" { name.push("@${variant.provider}") }
+    name
+}
+
+priv fn cfg_candidate(p: std.json.Value, found: CfgMatch) -> std.json.Value {
+    let row = found.model.clone()
+    let provider = json.str(p, "provider_name")
+    let base = json.str(row, "model_name")
+    let original = effective_effort(row)
+    let effort = cfg_target_effort(row, found.effort)
+    let name = format_selector(base, Variant { effort: effort.clone(), speed: found.speed.clone() }, original)
+    for key in json.keys(p) {
+        if key != "model_list" && key != "disabled" { json.set(mut row, key, json.get(p, key)) }
+    }
+    json.set(mut row, "selector", json.s("$name@$provider"))
+    json.set(mut row, "provider", json.s(provider))
+    json.set(mut row, "model_name", json.s(name))
+    json.set(mut row, "base_model_name", json.s(base))
+    if original != "" { json.set(mut row, "default_effort", json.s(original)) }
+    cfg_map_effort(mut row, effort)
+    cfg_map_speed(mut row, found.speed)
+    row
+}
+
+pub fn preference_candidates(config: std.json.Value, preference: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    let .Some(providers) = config.get_view("provider_list") else { return result }
+    let seen: Vec<str> = []
+    for selector in cfg_strings(preference) {
+        let query = cfg_split(selector)
+        if cfg_removed(query.provider) { return [] }
+        if query.error != "" { continue }
+        for i in 0..providers.len() {
+            let .Some(p) = providers.at_view(i) else { continue }
+            if !cfg_provider_matches(p, query.provider) || !provider_available(p) { continue }
+            let .Some(found) = cfg_resolve_in(p, query.name) else { continue }
+            if json.bool(found.model, "disabled") { continue }
+            let row = cfg_candidate(p, found)
+            let canonical = json.str(row, "selector")
+            if !seen.contains(canonical) {
+                seen.push(canonical)
+                result.push(row)
+            }
+        }
+    }
+    result
+}
+
+priv fn cfg_role(agent: str) -> str {
+    let name = agent.trim().lower()
+    match name {
+        "" | "main" | "main_model" => "main_model",
+        "fast" | "__fast__" | "fast_model" => "fast_model",
+        "compact" | "__compact__" | "compact_model" => "compact_model",
+        _ => name.strip_prefix("sub_agent_models.") ?? name.clone(),
+    }
+}
+
+pub fn role_preference(config: std.json.Value, agent: str) -> std.json.Value {
+    let role = cfg_role(agent)
+    if cfg_in(role, ["main_model", "fast_model", "compact_model"]) { json.get(config, role) }
+    else { json.get(json.get(config, "sub_agent_models"), role) }
+}
+
+priv fn cfg_first_model(config: std.json.Value) -> Vec<std.json.Value> {
+    for p in json.array(config, "provider_list") {
+        if !provider_available(p) { continue }
+        for model in json.array(p, "model_list") {
+            if !json.bool(model, "disabled") { return [cfg_candidate(p, CfgMatch { model: model.clone() })] }
+        }
+    }
+    []
+}
+
+priv fn cfg_has_removed(preference: std.json.Value) -> bool {
+    for item in cfg_strings(preference) {
+        if cfg_removed(cfg_split(item).provider) { return true }
+    }
+    false
+}
+
+/// Explicit selectors never silently switch models. Resume the configured tail when matched.
+pub fn candidates(config: std.json.Value, selector: str, agent: str) -> Vec<std.json.Value> {
+    let role = cfg_role(agent)
+    if role == "general-purpose-fork-context" && selector.trim() == "" { return candidates(config, "", "main") }
+    let pref = role_preference(config, role)
+    if selector.trim() != "" {
+        let direct = preference_candidates(config, json.s(selector))
+        if direct.is_empty() || !role.ends_with("_model") || pref.is_null() { return direct }
+        if cfg_has_removed(pref) { return [] }
+        let chain = preference_candidates(config, pref)
+        for i in 0..chain.len() {
+            for entry in direct {
+                if json.str(entry, "selector") == json.str(chain[i], "selector") { return chain.slice(i, chain.len()) }
+            }
+        }
+        return direct
+    }
+    if cfg_has_removed(pref) { return [] }
+    let configured = preference_candidates(config, pref)
+    if !configured.is_empty() {
+        if model_roles().contains(role) && pref.is_array() {
+            for tail in preference_candidates(config, json.get(config, "main_model")) {
+                let name = json.str(tail, "selector")
+                if !(configured.any { row => json.str(row, "selector") == name }) { configured.push(tail.clone()) }
+            }
+        }
+        return configured
+    }
+    if role == "main_model" && pref.is_null() { return [] }
+    if role.ends_with("_model") {
+        let builtin = json.get(json.get(config, "_builtin"), role)
+        if builtin != pref {
+            let fallback = preference_candidates(config, builtin)
+            if !fallback.is_empty() { return fallback }
+        }
+    }
+    if role == "main_model" { return cfg_first_model(config) }
+    candidates(config, "", "main")
+}

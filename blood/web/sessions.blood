@@ -1,0 +1,157 @@
+namespace web
+
+priv struct WebSession {
+    id: str, work: str, dir: str, meta: std.json.Value,
+}
+
+priv struct WebSummary {
+    stamp: WebStamp, data: std.json.Value,
+}
+
+priv struct WebIndex {
+    by_dir: Map<str, WebSummary> = Map.new(),
+    by_id: Map<str, str> = Map.new(),
+}
+
+priv struct WebState {
+    home: str, dist: str,
+    index: WebIndex = WebIndex {},
+    ledger: WebLedger = WebLedger {},
+    contexts: Map<str, WebContext> = Map.new(),
+}
+
+priv fn web_model(meta: std.json.Value) -> std.json.Value {
+    let preferred = web_str(meta, "model_config_name")
+    if preferred.is_null() { web_str(meta, "model_name") } else { preferred }
+}
+
+priv fn web_time(meta: std.json.Value, key: str) -> std.json.Value {
+    let value = json.get(meta, key)
+    if value.is_number() { return value }
+    let .Some(s) = value.as_str() else { return .Null }
+    let n = std.num.parse_f64(s.trim()) catch { std.Malformed {} => return .Null }
+    if n.is_finite() { json.f(n) } else { .Null }
+}
+
+priv fn web_meta(session: WebSession, count: u64) -> std.json.Value {
+    let meta = session.meta
+    let status = sessions.persisted_status(meta)
+    json.obj([
+        ("session_id", json.s(session.id)), ("title", web_str(meta, "title")), ("work_dir", json.s(session.work)),
+        ("model", web_model(meta)), ("parent_session_id", web_str(meta, "parent_session_id")),
+        ("created_at", web_time(meta, "created_at")), ("updated_at", web_time(meta, "updated_at")),
+        ("state", json.get(status, "category")), ("status", move status), ("line_count", json.u(count)),
+    ])
+}
+
+priv fn web_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .Dir
+}
+
+priv fn web_bases(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = "$home/.klaude/projects"
+    let bases: Vec<str> = []
+    for dir in std.sys.Fs.list(root) ?? [] {
+        if !(dir.kind is .Dir) { continue }
+        let base = "$root/${dir.name}/sessions"
+        if web_is_dir(base) { bases.push(move base) }
+    }
+    bases
+}
+
+priv fn web_read_session(dir: str, id: str) -> Option<WebSession> needs { std.sys.Fs } {
+    if !web_is_dir(dir) || web_stamp("$dir/meta.json").is_none() { return .None }
+    let meta = sessions.read_meta(dir)
+    if !meta.is_object() || !json.get(meta, "deleted_at").is_null() { return .None }
+    let stored = if json.has(meta, "id") { json.str(meta, "id") } else { std.path.file_name(dir) ?? "" }
+    let work = json.str(meta, "work_dir")
+    if stored != id || !std.path.is_abs(work) || work.contains("\0") { return .None }
+    if !json.has(meta, "id") { json.set(mut meta, "id", json.s(id)) }
+    .Some(WebSession { id: id.clone(), work: move work, dir: dir.clone(), meta: move meta })
+}
+
+priv fn web_session(mut index: WebIndex, home: str, id: str) -> Option<WebSession>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    if id == "" || id == "." || id == ".." || id.contains("/") || id.contains("\\") || id.contains("\0") {
+        return .None
+    }
+    if index.by_id.lookup(id) is .Some(cached) {
+        if web_read_session(cached, id) is .Some(hit) { return .Some(move hit) }
+    }
+    // Look up a newly created session without loading every project's metadata.
+    for base in web_bases(home) {
+        let dir = "$base/$id"
+        if web_read_session(dir, id) is .Some(hit) {
+            index.by_id.insert(id.clone(), move dir)
+            return .Some(move hit)
+        }
+    }
+    // Some legacy folders do not have the same name as the stored id.
+    web_reindex(mut index, home)
+    let .Some(dir) = index.by_id.lookup(id) else { return .None }
+    web_read_session(dir, id)
+}
+
+priv fn web_public_summary(raw: std.json.Value, fallback: str, now: f64) -> std.json.Value {
+    let summary = sessions.summary(raw, fallback, now)
+    if summary.is_null() { return .Null }
+    let out = std.json.object()
+    for key in ["id", "created_at", "updated_at", "work_dir", "title", "user_messages",
+                "messages_count", "model_name", "archived", "todos", "file_change_summary",
+                "unattended", "runtime"] {
+        out.push(key, json.get(summary, key))
+    }
+    for key in ["name", "group", "agent_type", "spawn_kind", "model_config_name", "parent_session_id"] {
+        out.push(key, web_str(summary, key))
+    }
+    out.finish()
+}
+
+// Refresh the directory list on every poll, retaining only unchanged public summaries.
+priv fn web_reindex(mut index: WebIndex, home: str) needs { std.sys.Fs, std.sys.Clock } {
+    let updated = WebIndex {}
+    let now = kc.now()
+    for base in web_bases(home) {
+        for folder in std.sys.Fs.list(base) ?? [] {
+            if !(folder.kind is .Dir) { continue }
+            let dir = "$base/${folder.name}"
+            let .Some(stamp) = web_stamp("$dir/meta.json") else { continue }
+            let row = match index.by_dir.remove(dir) {
+                .Some(hit) if hit.stamp == stamp => move hit,
+                _ => WebSummary { stamp, data: web_public_summary(sessions.read_meta(dir), folder.name, now) },
+            }
+            if !row.data.is_null() { updated.by_id.insert(json.str(row.data, "id"), dir.clone()) }
+            updated.by_dir.insert(move dir, move row)
+        }
+    }
+    index = move updated
+}
+
+priv fn web_list(mut index: WebIndex, home: str, children: bool, archived: bool, limit: i64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    web_reindex(mut index, home)
+    let order: Vec<(f64, str)> = []
+    for dir in index.by_id.values_view() {
+        let .Some(entry) = index.by_dir.get_view(dir) else { continue }
+        if !children && !json.str(entry.data, "parent_session_id").is_empty() { continue }
+        if !archived && json.bool(entry.data, "archived") { continue }
+        order.push((json.f64(entry.data, "updated_at"), dir.clone()))
+    }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let rows: Vec<std.json.Value> = []
+    for item in order {
+        if limit > 0 && rows.len() >= limit.to_u64() { break }
+        let .Some(entry) = index.by_dir.get_view(item.1) else { continue }
+        let row = entry.data.clone()
+        let status = sessions.persisted_status(row)
+        let model = web_model(row)
+        json.set(mut row, "state", json.get(status, "category"))
+        json.set(mut row, "status", status)
+        json.set(mut row, "model", model)
+        rows.push(move row)
+    }
+    json.obj([("sessions", json.arr(rows))])
+}

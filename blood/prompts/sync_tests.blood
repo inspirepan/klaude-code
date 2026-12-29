@@ -1,0 +1,113 @@
+namespace prompts
+
+test "prompts hash sorted directory entries exactly as Python" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.write_text("$root/SKILL.md", "one")?
+        std.sys.Fs.create_dir("$root/空")?
+        std.sys.Fs.write("$root/file", [0, 255])?
+        std.sys.Fs.create_dir("$root/nested")?
+        std.sys.write_text("$root/nested/a", "b")?
+        assert prompt_directory_hash(root)? == "dd16c8217a3fa2e5e3212e5cf2574f4174b1b77f9d84402fd98ec5f3c91d2a3e"
+        std.sys.Fs.symlink("SKILL.md", "$root/link")?
+        assert (try prompt_directory_hash(root)) is .Err(_)
+    }
+}
+
+test "prompts sync upgrades untouched bundles, restores interruptions and respects local edits and deletion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("source")?
+        let dest = dir.join("dest")?
+        let config = "klaude-config"
+        let logs = "klaude-session-logs"
+        for name in [config.clone(), logs.clone()] {
+            std.sys.Fs.make_dir_all("$src/$name")?
+            std.sys.write_text("$src/$name/SKILL.md", "v1")?
+        }
+        prompt_sync_from(src, dest)?
+        let manifest = prompt_manifest("$dest/$PROMPT_MANIFEST")?
+        assert json.keys(manifest).len() == 2
+        let target = "$dest/$config"
+        let old = std.sys.Fs.lstat(target)?
+        prompt_sync_from(src, dest)?
+        assert old.inode == std.sys.Fs.lstat(target)?.inode
+        let interrupted = "$dest/.builtin-skill-interrupted"
+        std.sys.Fs.create_dir(interrupted)?
+        std.sys.Fs.rename(target, "$interrupted/backup-$config")?
+        prompt_sync_from(src, dest)?
+        assert std.sys.Fs.read_text("$target/SKILL.md")? == "v1"
+        std.sys.write_text("$src/$config/SKILL.md", "v2")?
+        prompt_sync_from(src, dest)?
+        assert std.sys.Fs.read_text("$target/SKILL.md")? == "v2"
+        std.sys.write_text("$target/user-file", "mine")?
+        std.sys.write_text("$src/$config/SKILL.md", "v3")?
+        std.sys.Fs.remove_tree("$dest/$logs")?
+        prompt_sync_from(src, dest)?
+        assert std.sys.Fs.read_text("$target/SKILL.md")? == "v2"
+        assert std.sys.Fs.read_text("$target/user-file")? == "mine"
+        assert !std.sys.Fs.exists("$dest/$logs")?
+    }
+}
+
+test "prompts protect unowned targets, invalid manifests and symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let src = dir.join("source")?
+        let dest = dir.join("dest")?
+        let file = "$dest/$PROMPT_MANIFEST"
+        std.sys.Fs.make_dir_all("$src/klaude-config")?
+        std.sys.write_text("$src/klaude-config/SKILL.md", "bundle")?
+        std.sys.Fs.make_dir_all("$dest/klaude-config")?
+        std.sys.write_text("$dest/klaude-config/SKILL.md", "mine")?
+        prompt_sync_from(src, dest)?
+        assert std.sys.Fs.read_text("$dest/klaude-config/SKILL.md")? == "mine"
+        std.sys.Fs.rename("$dest/klaude-config", "$dest/external")?
+        std.sys.Fs.symlink("external", "$dest/klaude-config")?
+        prompt_sync_from(src, dest)?
+        assert std.sys.Fs.read_text("$dest/external/SKILL.md")? == "mine"
+        assert !std.sys.Fs.exists(file)?
+        for raw in ["invalid", "[]", r#"{"bad":true}"#] {
+            std.sys.write_text(file, raw)?
+            assert (try prompt_sync_from(src, dest)) is .Err(_)
+            assert std.sys.Fs.read_text(file)? == raw
+        }
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("external/SKILL.md", file)?
+        assert (try prompt_sync_from(src, dest)) is .Err(_)
+        assert std.sys.Fs.read_text("$dest/external/SKILL.md")? == "mine"
+        std.sys.Fs.remove(file)?
+        std.sys.write_text("$dest/.builtin-sync.lock", "invalid")?
+        assert (try prompt_sync_from(src, dest)) is .Err(_)
+    }
+}
+
+test "prompts roll back both initial install and upgrade on manifest failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let staged = "$root/staged"
+        let target = "$root/target"
+        let backup = "$root/backup"
+        let bad_manifest = "$root/directory"
+        std.sys.Fs.create_dir(bad_manifest)?
+        std.sys.Fs.create_dir(staged)?
+        std.sys.write_text("$staged/SKILL.md", "v2")?
+        let hash = prompt_directory_hash(staged)?
+        let paths = PromptInstall {
+            staged: move staged, target: target.clone(), backup: backup.clone(), manifest: move bad_manifest,
+        }
+        assert (try prompt_install(paths, json.obj([]), hash, false)) is .Err(_)
+        assert !std.sys.Fs.exists(target)?
+        std.sys.Fs.create_dir(target)?
+        std.sys.write_text("$target/SKILL.md", "v1")?
+        assert (try prompt_install(paths, json.obj([]), hash, true)) is .Err(_)
+        assert std.sys.Fs.read_text("$target/SKILL.md")? == "v1"
+        assert !std.sys.Fs.exists(backup)?
+    }
+}

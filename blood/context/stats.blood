@@ -1,0 +1,156 @@
+namespace ctx
+
+/// Sum counters while keeping unpriced and mixed-currency totals unknown.
+pub fn sum_usage(items: Vec<std.json.Value>) -> std.json.Value {
+    let total = json.obj([])
+    let currencies = Set<str>.new()
+    let currency = "USD"
+    for usage in items {
+        if !usage.is_object() { continue }
+        tokens.merge(mut total, usage)
+        currency = tokens.currency(usage)
+        currencies.insert(currency.clone())
+    }
+    if currencies.len() > 1 {
+        for key in tokens.CTX_COST_KEYS { json.set(mut total, key, .Null) }
+    } else { json.set(mut total, "currency", json.s(currency)) }
+    display_usage(total)
+}
+
+priv struct CtxModelUsage {
+    meta: flow.ModelStats = flow.ModelStats {}
+    usage: std.json.Value
+    tracked: u64 = 0
+    weighted: f64 = 0.0
+}
+
+priv fn ctx_main_metrics(mut group: CtxModelUsage, source: flow.ModelStats) {
+    group.meta.steps = group.meta.steps.saturating_add(source.steps)
+    if source.duration is .Some(seconds) {
+        group.meta.duration = .Some((group.meta.duration ?? 0.0) + seconds)
+    }
+    group.track_step(source.usage)
+}
+
+priv fn CtxModelUsage.track_step(mut group: CtxModelUsage, usage: std.json.Value) {
+    for key in ["context_size", "context_limit", "max_tokens"] {
+        let value = json.get(usage, key)
+        if !value.is_null() { json.set(mut group.usage, key, value) }
+    }
+    if json.get(usage, "throughput_tps").as_f64() is .Some(rate) {
+        let count = json.u64(usage, "output_tokens")
+        group.tracked = group.tracked.saturating_add(count)
+        group.weighted += rate * count.to_f64()
+    }
+}
+
+priv fn CtxModelUsage.finish(mut group: CtxModelUsage) -> std.json.Value {
+    if group.tracked > 0 {
+        json.set(mut group.usage, "throughput_tps", json.f(group.weighted / group.tracked.to_f64()))
+    }
+    display_usage(group.usage)
+}
+
+/// Weigh throughput by generated tokens. Latency gets one sample per timed request.
+pub fn task_usage(steps: Vec<std.json.Value>, hit_rate: Option<f64>) -> std.json.Value {
+    let group = CtxModelUsage { usage: sum_usage(steps) }
+    let samples = 0u64
+    let latency = 0.0
+    for step in steps {
+        group.track_step(step)
+        if json.get(step, "first_token_latency_ms").as_f64() is .Some(ms) {
+            latency += ms
+            samples += 1
+        }
+    }
+    if samples > 0 { json.set(mut group.usage, "first_token_latency_ms", json.f(latency / samples.to_f64())) }
+    json.set(mut group.usage, "cache_hit_rate", if hit_rate is .Some(rate) { json.f(rate) } else { .Null })
+    group.finish()
+}
+
+priv fn ctx_group_models(items: Vec<flow.ModelStats>, main: bool) -> Vec<flow.ModelStats> {
+    let groups: Vec<CtxModelUsage> = []
+    let index = Map<(str, Option<str>, str), u64>.new()
+    for item in items {
+        if !item.usage.is_object() { continue }
+        let key = (item.model_name.clone(), item.provider.clone(), tokens.currency(item.usage))
+        let i = index.get(key) ?? groups.len()
+        if i == groups.len() {
+            let meta = flow.ModelStats { model_name: item.model_name.clone(), provider: item.provider.clone() }
+            groups.push(CtxModelUsage { meta, usage: json.obj([("currency", json.s(key.2))]) })
+            index.insert(move key, i)
+        }
+        if item.model_label != "" { groups[i].meta.model_label = item.model_label.clone() }
+        if item.provider_label != "" { groups[i].meta.provider_label = item.provider_label.clone() }
+        tokens.merge(mut groups[i].usage, item.usage)
+        if main { ctx_main_metrics(mut groups[i], item) }
+    }
+    let rows: Vec<flow.ModelStats> = []
+    for group in move groups {
+        group.meta.usage = group.finish()
+        rows.push(move group.meta)
+    }
+    rows.sort_by { a, b =>
+        let x = json.f64(a.usage, "total_cost")
+        let y = json.f64(b.usage, "total_cost")
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    rows
+}
+
+/// SessionStatsUIExtra counts active history. Billing uses the raw ledger separately.
+pub fn session_stats(events: Vec<std.json.Value>, meta: std.json.Value, home: str) -> flow.SessionStats {
+    let scan = sessions.scan(events)
+    let main: Vec<flow.ModelStats> = []
+    let children: Vec<flow.ModelStats> = []
+    let warm: Vec<std.json.Value> = []
+    let users: u64 = 0
+    let assistants: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    let tasks: u64 = 0
+    for line in scan.active {
+        let row = events[line]
+        let .Some(data) = row.get_view("data") else { continue }
+        match sessions.entry_kind(row) {
+            "UserMessage" => match json.str(data, "source") {
+                "peer_message" | "task_completion" | "shell_completion" => (),
+                _ => users += 1,
+            },
+            "AssistantMessage" => {
+                assistants += 1
+                if data.get_view("parts") is .Some(parts) {
+                    if parts is .List { items } {
+                        for i in 0..items.len() { if json.str(items.get(i), "type") == "tool_call" { calls += 1 } }
+                    }
+                }
+            },
+            "ToolResultMessage" => results += 1,
+            "TaskMetadataItem" => {
+                let sub = json.array(data, "sub_agent_task_metadata")
+                if json.get(data, "background_task_id").is_null() { tasks += 1 }
+                else if sub.is_empty() { children.push(.{ agent: "agent" }) }
+                main.push(flow.model_stats(json.get(data, "main_agent")))
+                for row in sub { children.push(flow.model_stats(row)) }
+            },
+            _ => (),
+        }
+    }
+    for line in scan.cache_warm {
+        let usage = json.get(json.get(events[line], "data"), "usage")
+        if usage.is_object() { warm.push(display_usage(usage)) }
+    }
+    let main_groups = ctx_group_models(main, true)
+    main.append_move(children.clone())
+    let all_groups = ctx_group_models(main, false)
+    let totals: Vec<std.json.Value> = []
+    for group in all_groups { totals.push(group.usage.clone()) }
+    totals.append_move(warm.clone())
+    let id = json.str(meta, "id")
+    let dir = sessions.dir(home, json.str(meta, "work_dir"), id)
+    flow.SessionStats {
+        session_id: id, events_path: "$dir/events.jsonl", users, assistants, calls, results, tasks,
+        usage: sum_usage(totals), by_model: all_groups, main: main_groups, children, warm_usage: warm,
+        warming: flow.warm_status(json.get(meta, "cache_warming")),
+    }
+}

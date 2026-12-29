@@ -1,0 +1,184 @@
+namespace peer
+
+priv struct PeerIdentity {
+    home: str,
+    record: std.json.Value = .Null,
+    parents: Map<str, str> = Map<str, str>.new(),
+}
+
+pub struct Server {
+    pub error: str = "",
+    pub accepting_input: bool = true,
+    priv local: PeerIdentity,
+    priv listener: i32 = -1,
+    priv published: str = "",
+    priv next_handle: u64 = 1,
+    priv clients: Vec<PeerClient> = [],
+}
+
+priv fn peer_directory(home: str) -> str { "$home/.klaude/run/peers" }
+priv fn peer_path(local: PeerIdentity) -> str { "${peer_directory(local.home)}/${json.str(local.record, "id")}.json" }
+
+priv fn peer_mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        _ => ?,
+    }
+}
+
+priv fn peer_publish(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    std.sys.AtomicFile.write_all(file, data) catch {
+        err => {
+            std.sys.AtomicFile.abort(move file)
+            fail err
+        },
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn peer_info(session: std.json.Value) -> std.json.Value {
+    let id = json.get(session, "session_id").as_str() ?? json.str(session, "id")
+    let description = json.str(session, "description")
+    if description == "" { description = json.str(json.get(session, "sub_agent_state"), "sub_agent_desc") }
+    if description == "" { description = json.str(session, "title") }
+    json.obj([
+        ("session_id", json.s(id)), ("name", json.get(session, "name")), ("state", json.s(json.str(session, "state"))),
+        ("description", json.s(description)), ("work_dir", json.s(json.str(session, "work_dir"))),
+    ])
+}
+
+pub fn refresh(mut server: Server, sessions: Vec<std.json.Value>) needs { std.sys.Fs } {
+    if server.listener < 0 { return }
+    let peers: Vec<std.json.Value> = []
+    let parents = Map<str, str>.new()
+    for session in sessions {
+        let info = peer_info(session)
+        let id = json.str(info, "session_id")
+        if id.is_empty() { continue }
+        parents.insert(id, json.str(session, "parent_session_id"))
+        peers.push(move info)
+    }
+    // Parent links only have authority inside the owning runtime.
+    server.local.parents = move parents
+    json.set(mut server.local.record, "sessions", .List(peers.items))
+    let data = server.local.record.encode()
+    if data == server.published {
+        server.error = ""
+        return
+    }
+    peer_publish(peer_path(server.local), data) catch {
+        err => {
+            server.error = "Cannot publish peer endpoint: ${err.kind.message()}"
+            return
+        },
+    }
+    server.published = move data
+    server.error = ""
+}
+
+priv fn peer_open(mut server: Server) needs { std.sys.Fs, std.sys.Process, std.sys.Random, KcHost } fails { std.sys.IoError } {
+    let home = server.local.home
+    if !std.path.is_abs(home) { fail std.sys.io(.Invalid, home) }
+    let id = kc.id()
+    let secret = std.sys.Random.bytes(32) ?? []
+    if id.is_empty() || secret.len() != 32 {
+        server.error = "Cannot create peer credentials"
+        return
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(home))
+    let root = "/tmp/klaude-${KcHost.uid()}-${digest[0..12]}"
+    let socket = "$root/${id[0..16]}.sock"
+    std.sys.Fs.make_dir_all(home)?
+    peer_mkdir("$home/.klaude")?
+    peer_mkdir("$home/.klaude/run")?
+    peer_mkdir(peer_directory(home))?
+    peer_mkdir(root)?
+    server.local.record = json.obj([
+        ("id", json.s(id)), ("pid", json.u(std.sys.Process.pid().to_u64())),
+        ("socket_path", json.s(socket)), ("token", json.s(std.enc.hex_str(secret))), ("sessions", json.arr([])),
+    ])
+    server.listener = KcHost.listen(socket)
+    if server.listener < 0 {
+        server.error = "Cannot listen on peer socket (errno ${-server.listener})"
+        return
+    }
+    refresh(mut server, [])
+    if server.error != "" { close(mut server) }
+}
+
+pub fn Server.new(home: str) -> Server { Server { local: PeerIdentity { home: home.clone() } } }
+
+pub fn start(home: str) -> Server needs { std.sys.Fs, std.sys.Process, std.sys.Random, KcHost } {
+    let server = Server.new(home)
+    peer_open(mut server) catch {
+        err => { server.error = "Cannot start peer endpoint: ${err.kind.message()}" },
+    }
+    server
+}
+
+pub fn close(mut server: Server) needs { std.sys.Fs, KcHost } {
+    if server.listener < 0 { return }
+    KcHost.close(server.listener)
+    server.listener = -1
+    for client in mut server.clients {
+        peer_disconnect(mut client.wire)
+        peer_disconnect(mut client.check)
+    }
+    server.clients.clear()
+    let paths: Vec<str> = [json.str(server.local.record, "socket_path")]
+    if !server.published.is_empty() { paths.push(peer_path(server.local)) }
+    for path in paths {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            err => { server.error = "Cannot remove peer endpoint: ${err.kind.message()}" },
+        }
+    }
+    server.local.record = .Null
+    server.published = ""
+}
+
+priv fn peer_valid_record(record: std.json.Value) -> bool {
+    if json.str(record, "id").is_empty() || json.u64(record, "pid") == 0 || json.str(record, "token").is_empty()
+        || json.str(record, "socket_path").is_empty() || !json.get(record, "sessions").is_array() { return false }
+    for item in json.array(record, "sessions") {
+        if json.str(item, "session_id").is_empty() || !json.get(item, "state").is_str() || !json.get(item, "work_dir").is_str() {
+            return false
+        }
+        let name = json.get(item, "name")
+        if !name.is_null() && !name.is_str() { return false }
+        if json.has(item, "description") && !json.get(item, "description").is_str() { return false }
+    }
+    true
+}
+
+priv fn peer_registered(home: str, deadline: u64 = 0)
+    -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = peer_directory(home)
+    let records: Vec<std.json.Value> = []
+    let pid = std.sys.Process.pid().to_u64()
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if deadline != 0 && peer_now() >= deadline { break }
+        if !entry.name.ends_with(".json") { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/${entry.name}", PEER_LIMIT) ?? continue
+        let record = std.json.Value.parse_bytes(bytes) ?? continue
+        if !peer_valid_record(record) || json.u64(record, "pid") == pid { continue }
+        std.sys.Process.kill(json.u64(record, "pid"), 0) ?? continue
+        records.push(move record)
+    }
+    records
+}
+
+priv fn peer_verified(record: std.json.Value, info: std.json.Value) -> bool {
+    peer_valid_record(info) && json.str(info, "id") == json.str(record, "id")
+        && json.u64(info, "pid") == json.u64(record, "pid")
+        && json.str(info, "socket_path") == json.str(record, "socket_path")
+        && std.crypto.ct_eq(json.str(info, "token"), json.str(record, "token"))
+}
+
+priv fn peer_find(record: std.json.Value, id: str) -> std.json.Value {
+    for info in json.array(record, "sessions") {
+        if json.str(info, "session_id") == id { return info.clone() }
+    }
+    .Null
+}

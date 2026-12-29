@@ -1,0 +1,150 @@
+namespace shell
+
+priv fn shell_test_manage(args: std.json.Value, mut tasks: Vec<Task>) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } {
+    let until = shell_time_ms() + 5000
+    loop {
+        let reply = shell_manage(args, mut tasks)
+        if !reply.is_null() { return reply }
+        shell_test_tick(until)
+    }
+}
+
+priv fn shell_test_request(action: str, task: Task) -> std.json.Value {
+    json.obj([("action", json.s(action)), ("task_id", json.s(task.snapshot.task_id))])
+}
+
+test "ManageShell wait and list follow one original process through automatic handoff" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s(r#"echo $$; echo once >> calls; sleep 0.25; echo $$"#)),
+                       ("description", json.s("Build\n   package")), ("wait_ms", json.u(10))])
+        let task = start(args, tmp.path(), tmp.join("owner")?)
+        let pid = task.snapshot.pid ?? 0
+        assert !task.snapshot.background
+        assert tool_result(task).is_none()
+        let until = shell_time_ms() + 2000
+        while !task.snapshot.background {
+            assert !task.poll()
+            shell_test_tick(until)
+        }
+        assert task.snapshot.background
+        let receipt = json.str(tool_result(task) ?? .Null, "output_text")
+        assert receipt.contains("Shell task ${task.snapshot.task_id} is running in background.")
+        assert receipt.contains("Log: ${task.snapshot.output_path}")
+        assert receipt.contains("ManageShell")
+        task.cancel()
+        let tasks: Vec<Task> = [task]
+        let list = shell_manage(json.obj([("action", json.s("list"))]), mut tasks)
+        assert json.str(list, "output_text") == "Task ${tasks[0].snapshot.task_id} [running]: Build package"
+        assert !list.encode().contains("_shell")
+        let wait = shell_test_request("wait", tasks[0])
+        assert shell_manage(wait, mut tasks).is_null()
+        let interrupted = shell_manage(wait, mut tasks, true)
+        assert json.str(interrupted, "output_text").starts_with("interrupted-wait; still-running.\n")
+        let brief = wait.clone()
+        json.set(mut brief, "wait_ms", json.u(5))
+        let short = shell_test_manage(brief, mut tasks)
+        assert json.str(short, "output_text").contains("[running]")
+        let finished = shell_test_manage(wait, mut tasks)
+        assert json.str(finished, "output_text").contains("[completed, exit 0]")
+        assert std.sys.Fs.read_text(tmp.join("calls")?)? == "once\n"
+        let read = shell_test_request("output", tasks[0])
+        let reply = shell_manage(read, mut tasks)
+        let extra = json.get(reply, "ui_extra")
+        assert json.str(extra, "output") == "$pid\n$pid\n"
+        assert !json.bool(extra, "truncated")
+        assert json.str(extra, "type") == "shell_task"
+        assert json.array(extra, "tasks") == [snapshot(tasks[0])]
+    }
+}
+
+test "ManageShell consumes byte offsets through UTF-8 split across process writes" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s(r#"printf '\344'; while [ ! -f release ]; do sleep 0.01; done; printf '\275\240a🌺b'"#)), ("run_in_background", json.b(true))])
+        let task = start(args, tmp.path(), tmp.join("owner")?)
+        let raw = "${shell_log_base(task)?}.stdout"
+        let deadline = shell_time_ms() + 2000
+        while std.sys.Fs.stat(raw)?.len == 0 { shell_test_tick(deadline) }
+        let first = shell_test_page(task, 0, 1)
+        assert first.output == ""
+        assert first.next_offset == 0
+        std.sys.write_text(tmp.join("release")?, "ok")?
+        shell_test_join(mut task)
+        let tasks: Vec<Task> = [task]
+        let request = shell_test_request("output", tasks[0])
+        json.set(mut request, "limit", json.u(1))
+        let offset = 0u64
+        for want in ["你", "a", "🌺", "b", ""] {
+            json.set(mut request, "offset", json.u(offset))
+            let reply = shell_manage(request, mut tasks)
+            let page = json.get(reply, "ui_extra")
+            assert json.str(page, "output") == want
+            offset += want.len
+            assert json.u64(page, "next_offset") == offset
+            assert json.bool(page, "truncated") == (offset < 9)
+            assert json.str(reply, "output_text").contains("next_offset=$offset; truncated=${offset < 9}")
+        }
+    }
+}
+
+test "ManageShell stop is idempotent, scoped, preserves output, and returns a terminal snapshot" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s("echo ready; sleep 4")), ("timeout_ms", .Null), ("wait_ms", json.u(0))])
+        let task = start(args, tmp.path(), tmp.join("owner")?)
+        let tasks: Vec<Task> = [task]
+        let stop = shell_test_request("stop", tasks[0])
+        let other: Vec<Task> = []
+        assert json.str(shell_manage(stop, mut other), "status") == "error"
+        assert json.str(shell_manage(json.obj([("action", json.s("list"))]), mut other), "output_text") == "No background shell tasks."
+        shell_test_ready(tasks[0])
+        let start = shell_time_ms()
+        assert shell_manage(stop, mut tasks).is_null()
+        assert tasks[0].snapshot.status == .Stopping
+        let result = shell_test_manage(stop, mut tasks)
+        assert shell_time_ms() - start < 2300
+        assert json.str(result, "status") == "success"
+        assert json.str(result, "output_text").contains("Stopped by user.")
+        assert tasks[0].snapshot.status == .Stopped
+        assert shell_manage(stop, mut tasks) == result
+        assert shell_test_page(tasks[0], 0, 100).output == "ready\n"
+        assert close(mut tasks)
+    }
+}
+
+test "ManageShell lists visible snapshots in launch order without changing scheduler order" {
+    provide { std.sys.Host } {
+        let tasks: Vec<Task> = []
+        for order in [3u64, 1u64, 2u64] {
+            tasks.push(Task { snapshot: Snapshot {
+                task_id: "$order", session_id: "owner", command: "echo $order", status: .Completed,
+                started_at: order.to_f64(), background: order != 2, exit_code: .Some(0),
+            } })
+        }
+        let args = json.obj([("action", json.s("list"))])
+        let reply = shell_manage(args, mut tasks)
+        assert json.str(reply, "output_text") == "Task 1 [completed, exit 0]: echo 1\nTask 3 [completed, exit 0]: echo 3"
+        assert tasks[0].snapshot.task_id == "3" && tasks[1].snapshot.task_id == "1"
+        assert json.array(json.get(reply, "ui_extra"), "tasks") == [snapshot(tasks[1]), snapshot(tasks[0])]
+        tasks[2].snapshot.session_id = "other"
+        assert json.str(shell_manage(args, mut tasks), "status") == "error"
+    }
+}
+
+test "ManageShell validates actions and bounded input without touching unknown tasks" {
+    provide { std.sys.Host } {
+        let tasks: Vec<Task> = []
+        for raw in [r#"{"action":"wait"}"#, r#"{"action":"invalid"}"#, r#"{"action":"list","limit":0}"#,
+                    r#"{"action":"list","offset":-1}"#, r#"{"action":"list","wait_ms":300001}"#,
+                    r#"{"action":"list","limit":1048577}"#, r#"{"action":"stop","task_id":"unknown"}"#] {
+            let reply = shell_manage(json.parse(raw), mut tasks)
+            assert json.str(reply, "status") == "error"
+            assert json.get(reply, "ui_extra").is_null()
+        }
+    }
+}

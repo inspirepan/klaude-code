@@ -1,0 +1,142 @@
+namespace llm
+
+priv fn llm_bad_frame(mut s: Stream) needs { std.sys.Clock } {
+    llm_fail(mut s, llm_failure(0, "invalid_response", "Invalid JSON in model response.", "", false))
+}
+
+priv fn llm_dispatch(mut s: Stream, frame: std.json.Value) needs { std.sys.Clock } {
+    if s.life is .Closed | .Failed { return }
+    if !frame.is_object() {
+        llm_bad_frame(mut s)
+        return
+    }
+    let kind = json.str(frame, "type")
+    if kind == "error" || json.get(frame, "error").is_object() || json.str(frame, "error") != "" {
+        if (s.protocol is .Responses | .ChatGPT) && kind == "error" {
+            llm_response_failed(mut s, frame)
+        } else {
+            let status = json.u64(frame, "status")
+            let error = llm_provider_error(status, frame, "", json.str(frame, "retry_after"), false)
+            llm_fail(mut s, error)
+        }
+        return
+    }
+    match s.protocol {
+        .Chat | .Router => llm_chat_chunk(mut s, frame),
+        .Responses | .ChatGPT => llm_responses_chunk(mut s, frame),
+        .Anthropic | .Bedrock => llm_claude_chunk(mut s, frame),
+        .Google => llm_google_chunk(mut s, frame),
+        .Unknown => llm_fail(mut s, llm_invalid("Unknown LLM protocol."))
+    }
+}
+
+priv fn llm_read_line(mut s: Stream, line: str) needs { std.sys.Clock } {
+    let start = if line.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let text = line[start..].trim_view()
+    if text == "" {
+        if s.buffer != "" { llm_bad_frame(mut s) }
+        s.event = ""
+        return
+    }
+    if text.starts_with(":") { return }
+
+    // Keep plain JSON and NDJSON intact. Ignore SSE extension fields between data lines.
+    let offset = 0u64
+    if std.text.is_ascii_alpha(text.byte(0)) {
+        let colon = text.find(":") ?? text.len
+        if colon < text.len && !text[0..colon].contains(" ") {
+            if text[0..colon] == "event" { s.event = text[colon + 1..].trim() }
+            if text[0..colon] != "data" { return }
+            offset = colon + 1
+        }
+    }
+    let data = text[offset..].trim_start_view()
+    if data == "" || data == "[DONE]" || data == "ping" { return }
+    if s.buffer != "" { s.buffer.push("\n") }
+    s.buffer.push(data)
+
+    // Some gateways stream adjacent data records without an empty separator.
+    let value = std.json.Value.parse(s.buffer) catch { std.json.Bad { .. } => { return } }
+    s.buffer = ""
+    if value.is_array() {
+        for item in json.items(value) { llm_dispatch(mut s, item) }
+    } else {
+        if value.is_object() && s.event != "" && !json.has(value, "type") { json.set(mut value, "type", json.s(s.event)) }
+        llm_dispatch(mut s, value)
+    }
+    s.event = ""
+}
+
+/// A new HTTP attempt has its own idle timeout. Keep elapsed request time for billing and latency.
+pub fn Stream.restart_timeout(mut stream: Stream) needs { std.sys.Clock } {
+    stream.meter.last = stream.meter.started.elapsed_ns()
+}
+
+/// Check between reads. Keepalives and usage trailers cannot extend a generation lease.
+pub fn failed(mut stream: Stream) -> bool needs { std.sys.Clock } {
+    if stream.life == .Reading {
+        let elapsed = stream.meter.started.elapsed_ns()
+        if elapsed >= stream.meter.last + stream.idle_s * 1_000_000_000u64 {
+            let message = "No stream progress for ${stream.idle_s}s"
+            llm_fail(mut stream, llm_failure(0, "timeout", message, "", true))
+        }
+    }
+    stream.life == .Failed
+}
+
+/// Accept one SSE line or plain JSON record. A final data marker alone is insufficient.
+pub fn feed(mut stream: Stream, line: str) -> Vec<Delta> needs { std.sys.Clock } {
+    if stream.life == .Closed || failed(mut stream) { return [] }
+    llm_read_line(mut stream, line)
+    let result = move stream.deltas
+    stream.deltas = []
+    result
+}
+
+priv fn llm_premature(protocol: Protocol) -> str {
+    match protocol {
+        .Anthropic | .Bedrock => "Anthropic stream ended before message_stop",
+        .Google => "Gemini stream ended before completing the response and its tool calls",
+        .Chat | .Router => "Chat Completions stream ended before finish_reason",
+        .Responses | .ChatGPT => "Responses stream ended before response.completed or response.incomplete",
+        .Unknown => "Unknown LLM protocol."
+    }
+}
+
+priv fn llm_close(mut s: Stream) needs { std.sys.Clock } {
+    if s.life is .Failed | .Closed { return }
+    if s.buffer != "" {
+        llm_bad_frame(mut s)
+        return
+    }
+    if s.life != .Terminal {
+        let error = llm_failure(0, "premature_eof", llm_premature(s.protocol), "", false)
+        llm_fail(mut s, error, .Eof)
+        return
+    }
+    if s.protocol == .Google {
+        llm_google_end(mut s)
+        if s.life == .Failed { return }
+    }
+    if s.stop != "aborted" && s.stop != "error" && s.stop != "length" {
+        for call in s.calls {
+            if call.discarded || !call.committed { continue }
+            if call.call_id == "" || call.name == "" {
+                let message = "Model response ended before the tool call ID and name were received."
+                let error = llm_failure(0, "premature_eof", message, "", false)
+                llm_fail(mut s, error, .Eof)
+                return
+            }
+        }
+    }
+    if s.parts.len() > 0 { llm_token(mut s.meter) }
+    s.life = .Closed
+}
+
+/// Idempotent. On failure, callers can ask for llm_partial before retrying.
+pub fn finish(mut stream: Stream) -> std.json.Value needs { std.sys.Clock } {
+    if !failed(mut stream) { llm_close(mut stream) }
+    if stream.life == .Failed { return stream.failure.clone() }
+    let plain = stream.stop == "error" || (stream.stop == "aborted" && stream.protocol == .Google)
+    llm_message(stream, llm_parts(stream, plain), false)
+}

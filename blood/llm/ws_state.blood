@@ -1,0 +1,117 @@
+namespace llm
+
+// Keep only fingerprints of the accepted transcript, including generated output.
+priv struct LlmWsHistory {
+    id: str = ""
+    signature: str = ""
+    items: Vec<str> = []
+}
+
+priv fn llm_ws_fingerprint(value: std.json.Value) -> str {
+    std.enc.hex_32(std.hash.blake3(json.canonical(value).encode()))
+}
+
+priv fn llm_ws_item(item: std.json.Value) -> str {
+    let kind = json.str(item, "type")
+    let normalized = json.obj([("type", json.s(kind))])
+    if kind == "message" && json.str(item, "role") == "assistant" {
+        let parts: Vec<std.json.Value> = []
+        for part in json.array(item, "content") {
+            if json.str(part, "type") == "output_text" {
+                parts.push(llm_responses_text("output_text", json.str(part, "text")))
+            } else { parts.push(part.clone()) }
+        }
+        json.set(mut normalized, "role", json.s("assistant"))
+        json.set(mut normalized, "content", json.arr(parts))
+        llm_option(mut normalized, "phase", json.get(item, "phase"))
+    } else if kind == "function_call" || kind == "custom_tool_call" {
+        let args = if kind == "function_call" { "arguments" } else { "input" }
+        for key in ["call_id", "name", args] { json.set(mut normalized, key, json.get(item, key)) }
+    } else if kind == "reasoning" {
+        for key in ["encrypted_content", "summary"] { llm_option(mut normalized, key, json.get(item, key)) }
+    } else { return llm_ws_fingerprint(item) }
+    llm_ws_fingerprint(normalized)
+}
+
+priv fn llm_ws_history(body: std.json.Value) -> LlmWsHistory {
+    let opts = std.json.object()
+    for key in json.keys(body) {
+        if !strings.one_of(key, ["input", "previous_response_id", "stream", "generate"]) { opts.push(key, json.get(body, key)) }
+    }
+    let history = LlmWsHistory { signature: llm_ws_fingerprint(opts.finish()) }
+    for item in json.array(body, "input") { history.items.push(llm_ws_item(item)) }
+    history
+}
+
+priv fn llm_ws_prefix(previous: LlmWsHistory, next: LlmWsHistory) -> u64 {
+    let n = previous.items.len()
+    if previous.id == "" || previous.signature != next.signature || n == 0 || n >= next.items.len() { return 0 }
+    for i in 0..n { if previous.items[i] != next.items[i] { return 0 } }
+    n
+}
+
+priv fn llm_ws_frame(body: std.json.Value, previous: str, offset: u64, prewarm: bool) -> str {
+    let ordered = std.json.object()
+    ordered.push("type", json.s("response.create"))
+    for key in ["model", "service_tier", "store"] { if json.has(body, key) { ordered.push(key, json.get(body, key)) } }
+    if offset > 0 { ordered.push("previous_response_id", json.s(previous)) }
+    if json.has(body, "prompt_cache_key") { ordered.push("prompt_cache_key", json.get(body, "prompt_cache_key")) }
+    if prewarm { ordered.push("generate", json.b(false)) }
+    for key in json.keys(body) {
+        if !strings.one_of(key, ["type", "model", "service_tier", "store", "previous_response_id",
+                         "prompt_cache_key", "stream", "input", "generate"]) {
+            ordered.push(key, json.get(body, key))
+        }
+    }
+    let input = json.array(body, "input")
+    if offset > 0 { ordered.push("input", json.arr(input.slice(offset, input.len()))) }
+    else { ordered.push("input", json.arr(input)) }
+    ordered.finish().encode()
+}
+
+@derive(Copy, Eq)
+priv enum LlmWsPhase { Idle, Connecting, Handshake, First, Receiving, Complete, Fallback, Failed }
+
+@derive(Copy, Eq)
+priv enum LlmWsAction { Ignore, Deliver, Retry, Commit, Reject }
+
+priv struct LlmWsTurn {
+    request: std.json.Value = .Null
+    history: LlmWsHistory = LlmWsHistory {}
+    output: Vec<str> = []
+    prewarm: bool = false
+    interrupted: bool = false
+    retried: bool = false
+    offset: u64 = 0
+    since: u64 = 0
+}
+
+priv fn llm_ws_event(mut turn: LlmWsTurn, first: bool, data: std.json.Value) -> LlmWsAction {
+    let kind = json.str(data, "type")
+    if strings.one_of(kind, ["response.interrupt.accepted", "response.interrupt.failed", "codex.rate_limits",
+                     "responsesapi.websocket_timing", "response.metadata"]) { return .Ignore }
+    if kind == "error" || kind == "response.failed" {
+        let code = strings.or_else(json.str(json.get(data, "error"), "code"), json.str(data, "code"))
+        let stale = strings.one_of(code, ["previous_response_not_found", "websocket_connection_limit_reached"])
+        if first && !turn.retried && !turn.prewarm && (stale || turn.offset > 0) { return .Retry }
+        return .Reject
+    }
+    if kind == "response.output_item.done" {
+        let item = json.get(data, "item")
+        if item.is_object() { turn.output.push(llm_ws_item(item)) }
+    }
+    if kind == "response.created" || kind == "response.completed" || kind == "response.incomplete" {
+        let response = json.get(data, "response")
+        let id = json.str(response, "id")
+        if id != "" { turn.history.id = id }
+        if kind != "response.created" {
+            if !turn.prewarm {
+                if json.get(response, "output").is_array() {
+                    for item in json.array(response, "output") { turn.history.items.push(llm_ws_item(item)) }
+                } else { turn.history.items.append_move(std.mem.replace(mut turn.output, [])) }
+            }
+            return .Commit
+        }
+    }
+    .Deliver
+}

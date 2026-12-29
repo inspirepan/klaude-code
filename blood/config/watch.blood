@@ -1,0 +1,81 @@
+namespace cfg
+
+// The caller owns the polling schedule and receives each change once.
+pub struct Watch {
+    pub revision: u64 = 0,
+    pub config: std.json.Value = .Null,
+    priv home: str = "",
+    priv stamp: str = "",
+    priv reported: std.json.Value = .Null,
+    priv pending: std.json.Value = .Null,
+}
+
+priv fn cfg_snapshot(config: std.json.Value) -> std.json.Value {
+    let snapshot = json.obj([])
+    for key in ["main_model", "fast_model", "compact_model", "sub_agent_models"] {
+        json.set(mut snapshot, key, json.get(config, key))
+    }
+    snapshot
+}
+
+priv fn cfg_loaded(mut watch: Watch, config: std.json.Value, external: bool) {
+    watch.config = config.clone()
+    if external { watch.revision += 1 }
+    let current = cfg_snapshot(config)
+    if watch.reported.is_null() || (!external && watch.pending.is_null()) {
+        watch.reported = current
+    } else { watch.pending = current }
+}
+
+priv fn cfg_poll(mut watch: Watch) needs { std.sys.Fs, std.sys.Env } {
+    if watch.home == "" { return }
+    let stamp = if std.path.is_abs(watch.home) { fingerprint(watch.home) } else { "-" }
+    if stamp == watch.stamp { return }
+    let files = cfg_files(watch.home) catch {
+        Invalid { detail } => {
+            watch.stamp = stamp
+            watch.config = cfg_error(detail)
+            return
+        },
+    }
+    let current = cfg_combined(files)
+    // A local write is acknowledged only after observing that exact state on disk.
+    let own_save = watch.stamp == "" && watch.revision > 0 && watch.config == current
+    watch.stamp = files.stamp
+    if !own_save { cfg_loaded(mut watch, current, true) }
+}
+
+pub fn refresh(mut watch: Watch) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    cfg_poll(mut watch)
+    watch.config.clone()
+}
+
+pub fn watch(home: str) -> Watch needs { std.sys.Fs, std.sys.Env } {
+    let watch = Watch { home: home.clone() }
+    cfg_poll(mut watch)
+    watch
+}
+
+pub fn saved(mut watch: Watch, config: std.json.Value) {
+    cfg_loaded(mut watch, config, false)
+    watch.stamp = ""
+}
+
+pub fn watch_update(mut watch: Watch, patch: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let latest = refresh(mut watch)
+    if json.has(latest, "error") { return latest }
+    let updated = update(watch.home, patch)
+    if !json.has(updated, "error") {
+        saved(mut watch, updated)
+    }
+    updated
+}
+
+pub fn check_change(mut watch: Watch) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if watch.pending.is_null() { cfg_poll(mut watch) }
+    if watch.pending.is_null() { return .Null }
+    let summary = reload_summary(watch.reported, watch.pending)
+    watch.reported = watch.pending.clone()
+    watch.pending = .Null
+    json.obj([("revision", json.u(watch.revision)), ("summary", json.s(summary))])
+}

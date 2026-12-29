@@ -1,0 +1,125 @@
+namespace tasks
+
+priv fn tasks_deliverable(task: Record) -> bool {
+    !task.active() && !tasks_delivered(task)
+        && !task.expected_stop && !task.output_unavailable
+}
+
+pub fn pending_indices(tasks: Vec<Record>) -> Vec<u64> {
+    let pending: Vec<u64> = []
+    for i in 0..tasks.len() {
+        if tasks_deliverable(tasks[i]) { pending.push(i) }
+    }
+    pending
+}
+
+// A restored Agent needs explicit resume. Background shells never wake the owner.
+pub fn pending_agent(tasks: Vec<Record>) -> str {
+    for task in tasks {
+        if tasks_deliverable(task) && task.reference.kind == .Agent {
+            return task.delivery_id.clone()
+        }
+    }
+    ""
+}
+
+priv struct TasksReceipt {
+    notification: bool = false,
+    read: bool = false,
+    ranges: Vec<Range> = [],
+}
+
+// Merge overlapping or adjacent byte ranges. A gap prevents a full receipt.
+priv fn tasks_cover(mut receipt: TasksReceipt, task: Record) -> Vec<Range> {
+    let total = if task.result is .Some(result) { result.text.len().to_i64() } else { 0i64 }
+    receipt.ranges.append_cloned(task.result_read_ranges)
+    receipt.ranges.sort_by_key { pair => pair.start }
+    let merged: Vec<Range> = []
+    for pair in receipt.ranges {
+        if pair.start < 0 || pair.start >= pair.end || pair.end > total { continue }
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            if pair.start <= merged[last].end {
+                if merged[last].end < pair.end { merged[last].end = pair.end }
+                continue
+            }
+        }
+        merged.push(pair)
+    }
+    receipt.read = !merged.is_empty() && merged[0].start == 0 && merged[0].end == total
+    merged
+}
+
+priv fn tasks_apply_receipt(mut task: Record, mut receipt: TasksReceipt) -> bool {
+    let changed = false
+    if receipt.notification && !task.notification_delivered {
+        task.notification_delivered = true
+        changed = true
+    }
+    if task.result_read { return changed }
+    if !receipt.read && !receipt.ranges.is_empty() {
+        let merged = tasks_cover(mut receipt, task)
+        if !receipt.read && merged != task.result_read_ranges {
+            task.result_read_ranges = move merged
+            changed = true
+        }
+    }
+    if receipt.read {
+        task.result_read = true
+        task.result_read_ranges.clear()
+        changed = true
+    }
+    changed
+}
+
+// Only durable tool results and owned completion notifications can acknowledge a task.
+pub fn reconcile(mut tasks: Vec<Record>, events: Vec<std.json.Value>) -> Vec<u64> {
+    let receipts: Vec<TasksReceipt> = []
+    let lookup = Map<str, u64>.new()
+    for i in 0..tasks.len() {
+        receipts.push(TasksReceipt {})
+        if tasks[i].active() || tasks[i].result_read { continue }
+        let id = tasks[i].delivery_id.clone()
+        if !id.is_empty() { lookup.insert(move id, i) }
+    }
+    let changed: Vec<u64> = []
+    if lookup.is_empty() { return changed }
+    for row in events {
+        let .Some(data) = row.get_view("data") else { continue }
+        match json.str(row, "type") {
+            "ToolResultMessage" => {
+                if (try lookup.get(json.str(data, "task_delivery_id"))) is .Ok(i) { receipts[i].read = true }
+                let .Some(page) = data.get_view("task_result_page") else { continue }
+                let .Ok(i) = try lookup.get(json.str(page, "delivery_id")) else { continue }
+                let .Some(start) = json.get(page, "start").as_i64() else { continue }
+                let .Some(end) = json.get(page, "end").as_i64() else { continue }
+                if start < 0 || end < 0 { continue }
+                receipts[i].ranges.push(Range { start, end })
+            },
+            "UserMessage" if json.str(data, "source") == "task_completion" => {
+                let id = json.str(data, "id")
+                let .Ok(i) = try lookup.get(id) else { continue }
+                receipts[i].notification = true
+                if json.str(json.get(data, "task_response"), "delivery_id") == id { receipts[i].read = true }
+            },
+            _ => (),
+        }
+    }
+    for i in 0..tasks.len() {
+        if tasks_apply_receipt(mut tasks[i], mut receipts[i]) { changed.push(i) }
+    }
+    changed
+}
+
+pub fn delivery_error(task: Record, events: Vec<std.json.Value>) -> str {
+    let id = task.delivery_id
+    if id.is_empty() || tasks_delivered(task) { return "" }
+    for row in events {
+        if json.str(row, "type") != "UserMessage" { continue }
+        let .Some(data) = row.get_view("data") else { continue }
+        if json.str(data, "id") == id && json.str(data, "source") != "task_completion" {
+            return "Task delivery ID '$id' already belongs to a different source"
+        }
+    }
+    ""
+}

@@ -1,0 +1,178 @@
+namespace sessions
+
+priv fn session_one_line(s: str) -> str {
+    let text = ""
+    let between = false
+    for ch in std.text.chars(s) {
+        if strings.space(ch) {
+            between = !text.is_empty()
+        } else {
+            if between { text.push(" ") }
+            std.text.push_scalar(mut text, ch)
+            between = false
+        }
+    }
+    text
+}
+
+priv fn session_label(s: str, limit: u64) -> str {
+    if limit == 0 { return "" }
+    if std.text.char_count(s) <= limit { return s.clone() }
+    let label = s[0..strings.offset(s, limit - 1)].clone()
+    label.push("…")
+    label
+}
+
+priv fn session_middle(s: str) -> str {
+    let n = std.text.char_count(s)
+    if n <= 300 { return s.clone() }
+    let marker = "\n… [middle truncated] …\n"
+    let keep = (300 - std.text.char_count(marker)) / 2
+    let text = s[0..strings.offset(s, keep)].clone()
+    text.push(marker)
+    text.push(s[strings.offset(s, n - keep)..])
+    text
+}
+
+pub fn tool_activity(name: str, args: str, limit: u64 = 80) -> str {
+    let parsed = json.parse(args)
+    let detail = ""
+    if parsed.is_object() {
+        for key in ["command", "file_path", "path", "pattern", "prompt", "description", "url", "question", "skill"] {
+            detail = strings.trim(json.str(parsed, key))
+            if detail != "" { break }
+        }
+        if detail == "" {
+            detail = std.json.encode_pretty_with(parsed, .{ indent: 0 })
+                .replace("{\n", "{").replace("\n}", "}").replace("[\n", "[").replace("\n]", "]")
+        }
+    } else { detail = args.clone() }
+    detail = session_one_line(detail)
+    let label = if detail.is_empty() { name.clone() } else { "$name: $detail" }
+    session_label(label, limit)
+}
+
+priv fn session_call_activity(part: std.json.Value) -> str {
+    tool_activity(json.str(part, "tool_name"), json.str(part, "arguments_json"), 120)
+}
+
+pub fn last_assistant(events: Vec<std.json.Value>, active: Vec<u64>) -> str {
+    let i = active.len()
+    while i > 0 {
+        i -= 1
+        let line = active[i]
+        if json.str(events[line], "type") != "AssistantMessage" { continue }
+        let .Some(data) = events[line].get_view("data") else { continue }
+        let text = kc.session_text(data)
+        if !strings.trim(text).is_empty() { return text }
+    }
+    ""
+}
+
+priv fn session_turn_start(events: Vec<std.json.Value>, active: Vec<u64>, turns: i64) -> u64 {
+    if turns <= 0 { return 0 }
+    let i = active.len()
+    let count: i64 = 0
+    while i > 0 {
+        i -= 1
+        let line = active[i]
+        if json.str(events[line], "type") != "UserMessage" { continue }
+        let .Some(data) = events[line].get_view("data") else { continue }
+        if json.str(data, "source") == "bash_mode" { continue }
+        count += 1
+        if count == turns { return i }
+    }
+    0
+}
+
+priv fn session_transcript_from(events: Vec<std.json.Value>, active: Vec<u64>, turns: i64) -> str {
+    let blocks: Vec<str> = []
+    let start = session_turn_start(events, active, turns)
+    for i in start..active.len() {
+        let line = active[i]
+        let .Some(data) = events[line].get_view("data") else { continue }
+        match entry_kind(events[line]) {
+            "UserMessage" => {
+                let text = kc.session_text(data)
+                if !strings.trim(text).is_empty() { blocks.push("user> $text") }
+            },
+            "AssistantMessage" => {
+                let text = kc.session_text(data)
+                if !strings.trim(text).is_empty() { blocks.push(move text) }
+                for part in json.array(data, "parts") {
+                    if json.str(part, "type") == "tool_call" {
+                        let label = session_call_activity(part)
+                        blocks.push("[$label]")
+                    }
+                }
+            },
+            "ToolResultMessage" => {
+                let output = session_label(session_one_line(json.str(data, "output_text")), 200)
+                if !output.is_empty() { blocks.push("  -> $output") }
+            },
+            _ => (),
+        }
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+pub fn transcript(events: Vec<std.json.Value>, turns: i64 = -1) -> str {
+    let scan = scan(events)
+    session_transcript_from(events, scan.active, turns)
+}
+
+priv fn session_activity(events: Vec<std.json.Value>, active: Vec<u64>, streaming: str) -> std.json.Value {
+    let results = Map<str, str>.new()
+    let calls: Vec<std.json.Value> = []
+    let assistant: Vec<std.json.Value> = []
+    let last_user = ""
+    let is_streaming = !strings.trim(streaming).is_empty()
+    if is_streaming { assistant.push(json.s(streaming)) }
+    let i = active.len()
+    while i > 0 {
+        i -= 1
+        let line = active[i]
+        let .Some(data) = events[line].get_view("data") else { continue }
+        match entry_kind(events[line]) {
+            "UserMessage" if !auto_user(data) => {
+                last_user = session_label(session_one_line(kc.session_text(data)), 300)
+                break
+            },
+            "ToolResultMessage" => results.insert(json.str(data, "call_id"), json.str(data, "status")),
+            "AssistantMessage" => {
+                if assistant.len() < 5 {
+                    let text = kc.session_text(data)
+                    if !strings.trim(text).is_empty() {
+                        if assistant.is_empty() { assistant.push(json.s(text)) }
+                        else { assistant.push(json.s(session_middle(text))) }
+                    }
+                }
+                if calls.len() < 5 {
+                    let parts = json.array(data, "parts")
+                    let k = parts.len()
+                    while k > 0 && calls.len() < 5 {
+                        k -= 1
+                        if json.str(parts[k], "type") != "tool_call" { continue }
+                        let id = json.str(parts[k], "call_id")
+                        calls.push(json.obj([
+                            ("call_id", json.s(id)), ("activity", json.s(session_call_activity(parts[k]))),
+                            ("status", json.s(results.get(id) ?? "pending")),
+                        ]))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    assistant.reverse()
+    calls.reverse()
+    json.obj([
+        ("last_user_message", json.s(last_user)), ("recent_tool_calls", json.arr(calls)),
+        ("recent_assistant_messages", json.arr(assistant)), ("assistant_streaming", json.b(is_streaming)),
+    ])
+}
+
+pub fn brief(events: Vec<std.json.Value>, streaming: str = "") -> std.json.Value {
+    let scan = scan(events)
+    session_activity(events, scan.active, streaming)
+}

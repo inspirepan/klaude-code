@@ -1,0 +1,137 @@
+namespace headless
+
+priv bundle HeadRuntime = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, peer.KcHost, std.sys.Stdio, std.sys.Random }
+priv bundle HeadCli = { HeadRuntime, std.sys.Tty, std.sys.Signals, std.sys.Poll }
+
+priv struct HeadFailure {
+    message: str,
+    code: u8 = 1,
+}
+
+priv fn head_report(err: HeadFailure) -> u8 needs { std.sys.Stdio } {
+    kc.err("error: ${err.message}\n")
+    err.code
+}
+
+priv fn head_invalid(message: str) -> HeadFailure {
+    HeadFailure { message: message.clone(), code: 2 }
+}
+
+priv fn head_checked(move body: std.json.Value) -> std.json.Value fails { HeadFailure } {
+    if json.get(body, "error").is_str() {
+        let message = json.str(body, "error")
+        let candidates = json.array(body, "candidates")
+        if candidates.len() > 0 {
+            message.push("\ncandidates:")
+            for candidate in candidates { message.push("\n  ${candidate.as_str() ?? ""}") }
+        }
+        fail HeadFailure { message }
+    }
+    body
+}
+
+priv fn head_call(home: str, op: str, params: std.json.Value) -> std.json.Value needs { HeadRuntime } fails { HeadFailure } {
+    head_checked(peer.query(home, op, params))?
+}
+
+priv fn head_str(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { json.s(s) } else { .Null }
+}
+
+priv fn head_int(value: Option<i64>) -> std.json.Value {
+    if value is .Some(n) { json.i(n) } else { .Null }
+}
+
+priv fn head_or(s: str, fallback: str) -> str {
+    if s == "" { fallback.clone() } else { s.clone() }
+}
+
+priv fn head_field(body: std.json.Value, key: str) -> str {
+    let value = json.get(body, key)
+    if value.is_null() { "None" } else { value.as_str() ?? value.encode() }
+}
+
+priv fn head_json(body: std.json.Value) needs { std.sys.Stdio } {
+    kc.out(json.pretty(body))
+    kc.out("\n")
+}
+
+priv struct HeadList {
+    targets: Vec<str>,
+    group: Option<str> = .None,
+    dir: Option<str> = .None,
+    states: Vec<str> = [],
+    limit: i64 = 0,
+    archived: bool = false,
+    children: bool = false,
+    history: bool = true,
+    model_source: bool = false,
+}
+
+priv fn head_list_params(query: HeadList) -> std.json.Value {
+    let states: std.json.Value = if query.states.len() == 0 { .Null } else { json.arr(query.states.map { s => json.s(s) }) }
+    json.obj([
+        ("targets", json.arr(query.targets.map { s => json.s(s) })),
+        ("group", head_str(query.group)), ("dir_", head_str(query.dir)),
+        ("states", states), ("limit", json.i(query.limit)),
+        ("include_archived", json.b(query.archived)), ("include_children", json.b(query.children)),
+        ("include_history", json.b(query.history)), ("include_model_source", json.b(query.model_source)),
+    ])
+}
+
+priv fn head_rows(home: str, query: HeadList) -> Vec<std.json.Value> needs { HeadRuntime } fails { HeadFailure } {
+    let result = head_call(home, "list", head_list_params(query))?
+    if !result.is_array() { fail HeadFailure { message: "expected a session list" } }
+    if move result is .List { items } { Vec<std.json.Value> { items } } else { [] }
+}
+
+@derive(Copy)
+priv struct HeadSnapshot {
+    turns: Option<i64> = .None,
+    transcript: bool = false,
+    model_source: bool = false,
+}
+
+priv fn head_snapshot(home: str, target: str, query: HeadSnapshot) -> std.json.Value needs { HeadRuntime } fails { HeadFailure } {
+    head_call(home, "snapshot", json.obj([
+        ("target", json.s(target)), ("turns", head_int(query.turns)),
+        ("transcript", json.b(query.transcript)), ("include_model_source", json.b(query.model_source)),
+    ]))?
+}
+
+priv fn head_elapsed(start: std.time.Timer) -> f64 needs { std.sys.Clock } {
+    start.elapsed_ns().to_f64() / 1_000_000_000.0
+}
+
+priv fn head_dispatch(command: HeadCommand, home: str, work_dir: str) -> u8
+    needs { HeadCli } fails { HeadFailure, std.sys.IoError } {
+    match command {
+        .Run(args) => head_run(home, work_dir, args)?,
+        .Ps(args) => head_ps(home, work_dir, args)?,
+        .Brief(args) => head_brief(home, args)?,
+        .Output(args) => head_output(home, args)?,
+        .Wait(args) => head_wait(home, args, .Null)?,
+        .Send(args) => head_send(home, args)?,
+        .Respond(args) => head_respond(home, args)?,
+        .Unpause(args) => head_control(home, args, "resume")?,
+        .Dismiss(args) => head_control(home, args, "dismiss")?,
+        .Interrupt(args) => head_interrupt(home, args)?,
+        .Stop { args, .. } => head_stop(home, args)?,
+        .Tasks(cmd) => head_tasks(home, cmd)?,
+    }
+}
+
+pub fn cli(cmd: str, args: Vec<str>, home: str, work_dir: str) -> u8 needs { HeadCli } {
+    let argv: Vec<str> = [cmd.clone()]
+    argv.append_cloned(args)
+    if cmd == "run" { head_run_options(mut argv) }
+    try {
+        let command = head_parse(move argv)?
+        head_dispatch(command, home, work_dir)?
+    } catch {
+        HeadFailure { message, code: 2 } => head_usage(cmd, args, message),
+        HeadFailure { message, code } => head_report(HeadFailure { message, code }),
+        std.sys.IoError { kind, path } => head_report(HeadFailure { message: "$path: ${kind.message()}" }),
+        usage => head_parse_error(cmd, args, move usage),
+    }
+}

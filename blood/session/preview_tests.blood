@@ -1,0 +1,43 @@
+namespace sessions
+
+test "resume preview only reads complete assistant text in the last window" {
+    provide { std.sys.MemFs } {
+        let path = "/events.jsonl"
+        let previous = test_text("AssistantMessage", "old").encode()
+        let gap = "x".repeat(SESSION_PREVIEW_BYTES)
+        let text = "$previous\n$gap\n"
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), false) == ""
+        assert preview(path, text.len(), true) == ""
+        let parts = r#"{"parts":[{"type":"text","text":"  first  "},{"type":"thinking_text","text":"secret"},{"type":"text","text":"second"}]}"#
+        text.push("${session_test_event("AssistantMessage", json.parse(parts)).encode()}\n$previous")
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), false) == "first second"
+        let reply = test_text("AssistantMessage", "中".repeat(2050)).encode()
+        text.push("\n$reply\n")
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), false) == "中".repeat(2048)
+    }
+}
+
+test "resume preview prefers an assistant and never finds a command across rewind" {
+    provide { std.sys.MemFs } {
+        let path = "/events.jsonl"
+        let record = test_text("UserMessage", "<bash-input>cmd</bash-input><bash-stdout>hidden</bash-stdout>")
+        let data = json.get(record, "data")
+        json.set(mut data, "source", json.s("bash_mode"))
+        let command = session_test_event("UserMessage", data).encode()
+        let assistant = test_text("AssistantMessage", "answer").encode()
+        let text = "$assistant\n$command\n"
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), true) == "answer"
+        let gap = "x".repeat(SESSION_PREVIEW_BYTES * 2)
+        text.push("$gap\n")
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), false) == ""
+        assert preview(path, text.len(), true) == "!cmd"
+        text.push("${session_test_event("RewindEntry", json.obj([])).encode()}\n$gap\n")
+        std.sys.write_text(path, text)?
+        assert preview(path, text.len(), true) == ""
+    }
+}

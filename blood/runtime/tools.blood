@@ -1,0 +1,154 @@
+namespace runtime
+
+pub fn Chat.reap(mut c: Chat) needs { std.sys.Clock } {
+    let i = c.jobs.retired.len()
+    while i > 0 {
+        i -= 1
+        if retrieval.poll(mut c.jobs.retired[i]) { let _ = c.jobs.retired.swap_remove(i) ?? return }
+    }
+}
+
+pub fn tool_args(call: flow.ToolCall) -> std.json.Value {
+    let raw = call.raw
+    if raw == "" && strings.one_of(call.name, ["Read", "Write", "Edit", "apply_patch", "WebFetch"]) {
+        return .Null
+    }
+    let parsed = call.parsed
+    if call.name == "apply_patch" && !parsed.is_object() {
+        return json.obj([("patch", if parsed.is_str() { parsed.clone() } else { json.s(raw) })])
+    }
+    if raw.trim() == "" { return json.obj([]) }
+    parsed.clone()
+}
+
+pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, retrieval.Cache } {
+    let name = c.plan.calls[index].name.clone()
+    let call_id = c.plan.calls[index].id.clone()
+    let data = raw.clone()
+    json.remove(mut data, "continue_agent")
+    json.set(mut data, "role", json.s("tool"))
+    json.set(mut data, "call_id", json.s(call_id))
+    json.set(mut data, "tool_name", json.s(name))
+    json.set(mut data, "created_at", json.s(kc.iso()))
+    if !json.has(data, "parts") { json.set(mut data, "parts", json.arr([])) }
+    if name != "Bash" && name != "Read" && data.get_view("output_text") is .Some(raw_text)
+        && raw_text.as_str_view() is .Some(output) {
+        let path = if name == "WebFetch" || name == "WebSearch" { retrieval.output_path(data) } else { "" }
+        let log = files.Log { cwd: c.session.cwd.clone(), session_id: c.session.id.clone(), existing: path }
+        if move files.offload(output, name, log) is .Some(excerpt) {
+            if log.existing == "" { retrieval.prune(retrieval.directory()) }
+            json.set(mut data, "output_text", .Str(move excerpt.text))
+        }
+    }
+    c.record("ToolResultMessage", data)
+    // A cancelled later group or rejected call has no matching start event yet.
+    if c.jobs.child is .Some(_) && index >= c.plan.batch.end() {
+        c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
+    }
+    if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_end(data)) }
+    if name == "ManageTasks" { c.reconcile_tasks() }
+    if c.acp.sid != "" { c.acp.frames.push(acp.tool_result(c.acp.sid, data)) }
+}
+
+pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value) needs { Engine } {
+    if c.plan.cursor >= c.plan.calls.len() || c.turn.phase != .Tools || raw.is_null() { return }
+    let probe = if c.plan.batch.slots.is_empty() { ReadProbe.Other }
+        else { std.mem.replace(mut c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].probe, .Other) }
+    c.run.read_repeat.observe(move probe, raw)
+    c.record_call(c.plan.cursor, raw)
+    let more = json.get(raw, "continue_agent").as_bool() ?? true
+    c.plan.cursor += 1
+    if c.plan.cursor >= c.plan.batch.end() { c.plan.batch = ToolBatch {} }
+    if !more { c.end_turn(.Interrupted("input_cancelled")) }
+}
+
+priv fn Chat.local_file(mut c: Chat, name: str, args: std.json.Value) -> std.json.Value needs { Engine } {
+    let tracker = json.get(c.session.meta, "file_tracker")
+    let summary = json.get(c.session.meta, "file_change_summary")
+    if !json.has(summary, "created_files") { summary = files.empty_summary() }
+    let result = files.call_session(name, args, c.session.cwd, c.session.id, mut tracker, mut summary)
+    json.set(mut c.session.meta, "file_tracker", tracker)
+    json.set(mut c.session.meta, "file_change_summary", summary)
+    result
+}
+
+priv fn Chat.ask(mut c: Chat, args: std.json.Value) -> ToolWork needs { std.sys.Random } {
+    if c.acp.sid != "" && !c.acp.client.forms { return .Ready(tool_error("The client does not support questions.")) }
+    let .Some(form) = question_form(args) else { return .Ready(tool_error("Invalid arguments: expected 1-4 questions with 2-4 options each")) }
+    if !c.suspend_for(.Questions(move form)) { return .Ready(tool_error("Could not start interaction")) }
+    .Question
+}
+
+priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
+    c.plan = ToolPlan {}
+    if !c.inbox.steer.is_empty() { c.insert(false) }
+    else if !c.session.vanilla {
+        for note in prompts.attachments(mut c.session.meta, c.session.home, sessions.messages(c.session.history), []) {
+            c.record("DeveloperMessage", note)
+        }
+    }
+    if std.mem.replace(mut c.run.handoff, .None) is .Some(goal) {
+        if !c.context_plan(config, .Handoff, goal) { c.notify("Could not start handoff.", true) }
+    }
+    let _ = c.turn.accept(.NextStep)
+}
+
+priv fn Chat.has_tool(c: Chat, name: str) -> bool {
+    c.run.prompt.tools.any({ t => json.str(t, "name") == name })
+}
+
+priv fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall, args: std.json.Value) {
+    if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_start(call)) }
+    if c.surface == .Terminal {
+        c.show(.Tool { id: call.id.clone(), name: call.name.clone(), args: args.clone() })
+    }
+    if c.acp.sid != "" { c.acp.frames.push(acp.update(c.acp.sid, "tool_call_update", acp.tool_call(call, "in_progress"))) }
+}
+
+// ACP approvals belong to individual calls. Never pre-authorize another member of a group.
+pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engine } {
+    if c.plan.cursor >= c.plan.calls.len() { c.next_step(config); return false }
+    if !c.plan.batch.slots.is_empty() { return true }
+    let name = c.plan.calls[c.plan.cursor].name.clone()
+    if !c.has_tool(name) { c.finish_call(tool_error("Tool $name not exists")); return false }
+    if c.acp.sid != "" && c.plan.approved != .Some(c.plan.cursor) && name != "AskUserQuestion" && name != "TodoWrite"
+        && tool_args(c.plan.calls[c.plan.cursor]).is_object() {
+        if !c.suspend_for(.Permission) { c.finish_call(tool_error("Could not request permission")) }
+        return false
+    }
+    let policy = tool_policy(name)
+    c.plan.batch = ToolBatch { start: c.plan.cursor, since: std.sys.Clock.now() }
+    for index in c.plan.cursor..c.plan.calls.len() {
+        let call = c.plan.calls[index].clone()
+        if index > c.plan.cursor {
+            let next = call.name.clone()
+            if policy == .Serial || c.acp.sid != "" || tool_policy(next) != policy || !c.has_tool(next) { break }
+        }
+        let args = tool_args(call)
+        let probe = read_probe(call, args)
+        let after = index > c.plan.cursor && !(probe is .Other) && c.plan.batch.slots[index - c.plan.cursor - 1].probe == probe
+        c.announce_tool(call, args)
+        c.plan.batch.slots.push(ToolSlot { probe, after, work: .Start(args) })
+    }
+    true
+}
+
+pub fn Chat.local_tool(mut c: Chat, name: str, args: std.json.Value) -> ToolWork needs { Engine } {
+    let result = match name {
+        "Read" | "Write" | "Edit" | "apply_patch" => c.local_file(name, args)
+        "Bash" => return c.start_bash(args)
+        "TodoWrite" => c.todos(args)
+        "Handoff" => {
+            if c.run.handoff is .Some(_) { tool_error("Only one handoff can be pending at a time") }
+            else if json.get(args, "goal").as_str() is .Some(goal) {
+                c.run.handoff = .Some(goal)
+                tool_reply("Handoff scheduled")
+            } else { tool_error("Invalid arguments: expected goal") }
+        }
+        "AskUserQuestion" => return c.ask(args)
+        _ if name.starts_with("mcp__") => return mcp_work(mcp.call(mut c.acp.mcp, name, args))
+        _ => tool_error("Unknown tool: $name")
+    }
+    .Ready(move result)
+}

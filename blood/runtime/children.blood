@@ -1,0 +1,351 @@
+namespace runtime
+
+pub struct ChildRun {
+    pub owner: str
+    pub task: str
+    pub description: str
+    pub follow_up: bool
+    pub terminal: bool = false
+    pub baseline: std.json.Value
+    pub start_line: u64
+    pub checkout: Option<tasks.Checkout>
+}
+
+pub struct LaunchError { pub message: str }
+
+@derive(Eq)
+pub enum ChildContext { Independent, Fork, Directory(str), Worktree }
+
+pub struct ChildRequest {
+    pub kind: str
+    pub description: str
+    pub prompt: str
+    pub model: str = ""
+    pub context: ChildContext = .Independent
+    pub batch: tasks.Batch = tasks.Batch {}
+}
+
+// Only the child's metadata contains its prompt. The parent's history carries a reference.
+priv fn ChildRequest.wire(request: ChildRequest, history: bool = false) -> std.json.Value {
+    let row = json.obj([("sub_agent_type", json.s(request.kind)), ("sub_agent_desc", json.s(request.description)),
+        ("fork_context", json.b(request.context is .Fork))])
+    if !history {
+        json.set(mut row, "sub_agent_prompt", json.s(request.prompt))
+        if request.context is .Worktree { json.set(mut row, "isolation", json.s("worktree")) }
+        if request.context is .Directory(path) { json.set(mut row, "work_dir", json.s(path)) }
+    }
+    if request.model != "" { json.set(mut row, "model", json.s(request.model)) }
+    if request.batch.id is .Some(id) { json.set(mut row, "parent_tool_batch_id", json.s(id)) }
+    if request.batch.index is .Some(n) { json.set(mut row, "parent_tool_batch_index", json.i(n)) }
+    if request.batch.size is .Some(n) { json.set(mut row, "parent_tool_batch_size", json.i(n)) }
+    row
+}
+
+priv fn child_directory(c: Chat, raw: str) -> str needs { std.sys.Fs } fails { LaunchError } {
+    let path = if raw == "~" { c.session.home.clone() }
+        else if raw.starts_with("~/") { std.path.join(c.session.home, raw[2..].clone()) }
+        else if std.path.is_abs(raw) { raw.clone() } else { std.path.join(c.session.cwd, raw) }
+    let dir = std.sys.Fs.resolve(path) ?? fail LaunchError { message: "workdir does not exist: $path" }
+    let entry = std.sys.Fs.stat(dir) ?? fail LaunchError { message: "workdir does not exist: $path" }
+    if entry.kind != .Dir { fail LaunchError { message: "workdir is not a directory: $dir" } }
+    dir
+}
+
+// Batch only Agent calls, including single launches. Replays use the same fallback ID.
+priv fn child_batch(c: Chat, call_index: u64) -> tasks.Batch {
+    let size = 0u64
+    let index = 0u64
+    let first = ""
+    for i in 0..c.plan.calls.len() {
+        if c.plan.calls[i].name != "Agent" { continue }
+        if size == 0 { first = c.plan.calls[i].id.clone() }
+        if i < call_index { index += 1 }
+        size += 1
+    }
+    if size == 0 { return tasks.Batch {} }
+    let batch = ""
+    let cursor = c.session.history.len()
+    while cursor > 0 {
+        cursor -= 1
+        if json.str(c.session.history[cursor], "type") != "AssistantMessage" { continue }
+        if c.session.history[cursor].get_view("data") is .Some(reply) { batch = json.str(reply, "response_id") }
+        break
+    }
+    if batch == "" { batch = "tool-step:$first" }
+    tasks.Batch { id: .Some(batch), index: .Some(index.to_i64()), size: .Some(size.to_i64()) }
+}
+
+priv fn child_request(c: Chat, call_index: u64, args: std.json.Value, config: std.json.Value) -> ChildRequest needs { std.sys.Fs } fails { LaunchError } {
+    let kind = json.str(args, "type").trim()
+    if kind == "" { kind = "general-purpose" }
+    let profile = prompts.profile(kind)
+    if kind == "main" || profile.is_null() { fail LaunchError { message: "Unknown Agent type '$kind'." } }
+    let fork = json.bool(profile, "fork_context")
+    let directory = json.get(args, "workdir")
+    let workdir = (directory.as_str() ?? "").trim()
+    let isolation = json.get(args, "isolation")
+    let mode = isolation.as_str() ?? ""
+    if !isolation.is_null() && (!isolation.is_str() || mode.trim() != "" && mode != "worktree") {
+        fail LaunchError { message: "isolation must be \"worktree\" or null." }
+    }
+    if mode == "worktree" {
+        if fork { fail LaunchError { message: "isolation=\"worktree\" requires an independent-context Agent type." } }
+        if workdir != "" || !directory.is_null() && !directory.is_str() {
+            fail LaunchError { message: "Omit workdir when using isolation=\"worktree\"." }
+        }
+    }
+    if fork && workdir != "" { fail LaunchError { message: "workdir is not supported for fork-context agent type '$kind'." } }
+    let context: ChildContext = if fork { .Fork }
+        else if mode == "worktree" { .Worktree }
+        else if workdir == "" { .Independent }
+        else { .Directory(child_directory(c, workdir)?) }
+    let model = json.str(args, "model").trim()
+    if model != "" && cfg.candidates(config, model, kind).is_empty() { fail LaunchError { message: "Unknown model: $model" } }
+    ChildRequest {
+        kind, description: json.str(args, "description"), prompt: json.str(args, "prompt"), model, context,
+        batch: child_batch(c, call_index)
+    }
+}
+
+priv fn child_fork_end(history: Vec<std.json.Value>) -> i64 {
+    let active = sessions.scan(history).active
+    let cursor = active.len()
+    while cursor > 0 {
+        cursor -= 1
+        if json.str(history[active[cursor]], "type") == "AssistantMessage" { return cursor.to_i64() }
+    }
+    active.len().to_i64()
+}
+
+// Persist the configured selector. Provider qualification belongs to resolution.
+pub fn child_role_model(config: std.json.Value, kind: str) -> str {
+    let preference = cfg.role_preference(config, kind)
+    if preference.as_str() is .Some(selector) { return selector }
+    for item in json.items(preference) {
+        if !cfg.preference_candidates(config, item).is_empty() { return item.as_str() ?? "" }
+    }
+    ""
+}
+
+priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: str, id: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { LaunchError } {
+    let kind = state.kind.clone()
+    let fork = state.context is .Fork
+    let meta = sessions.new(id, cwd, kc.now())
+    if fork {
+        meta = sessions.fork(c.session.home, c.session.meta, c.session.history, id, child_fork_end(c.session.history), kc.now()) catch {
+            std.sys.IoError { kind: failure, path } => fail LaunchError { message: "Cannot fork $path: ${failure.message()}" }
+        }
+        json.set(mut meta, "vanilla", json.b(c.session.vanilla))
+    }
+    json.set(mut meta, "sub_agent_state", state.wire())
+    json.set(mut meta, "parent_session_id", json.s(c.session.id))
+    json.set(mut meta, "agent_type", json.s(kind))
+    json.set(mut meta, "spawn_kind", json.s("subagent"))
+    json.set(mut meta, "unattended", json.b(json.bool(c.session.meta, "unattended")))
+    let model = state.model.clone()
+    if model == "" && !fork {
+        model = child_role_model(config, kind)
+        if model != "" { json.set(mut meta, "model_from_role", json.b(true)) }
+    }
+    if model == "" { model = json.str(c.session.meta, "model_config_name") }
+    if model != "" { json.set(mut meta, "model_config_name", json.s(model)) }
+    if fork {
+        sessions.save(sessions.dir(c.session.home, cwd, id), meta) catch {
+            std.sys.IoError { kind: failure, path } => fail LaunchError { message: "Cannot save $path: ${failure.message()}" }
+        }
+    }
+    meta
+}
+
+priv fn Live.resume_meta(live: Live, i: u64, id: str, existing: Option<u64>) -> std.json.Value needs { std.sys.Fs } fails { LaunchError } {
+    let cwd = live.chats[i].session.cwd.clone()
+    let cursor = live.chats[i].session.history.len()
+    while cursor > 0 {
+        cursor -= 1
+        if json.str(live.chats[i].session.history[cursor], "type") != "SpawnSubAgentEntry" { continue }
+        let spawn = json.get(live.chats[i].session.history[cursor], "data")
+        if json.str(spawn, "session_id") != id { continue }
+        if json.get(spawn, "work_dir").as_str() is .Some(path) && !path.is_empty() { cwd = path }
+        break
+    }
+    if !kc.directory(cwd) {
+        fail LaunchError { message: "Sub-agent workspace no longer exists (e.g. cleaned worktree): $cwd" }
+    }
+    if existing is .Some(j) {
+        if live.chats[j].surface != .Child || live.chats[j].session.cwd != cwd || live.chats[j].closing
+            || json.str(live.chats[j].session.meta, "parent_session_id") != live.chats[i].session.id {
+            fail LaunchError { message: "Sub-agent session $id is not available under workspace $cwd." }
+        }
+        if live.chats[j].busy() || live.chats[j].jobs.child is .Some(_) {
+            fail LaunchError { message: "Sub-agent session $id is already running." }
+        }
+        return live.chats[j].session.meta.clone()
+    }
+    let meta = sessions.read_meta(sessions.dir(live.home, cwd, id))
+    if json.str(meta, "parent_session_id") != live.chats[i].session.id || json.str(meta, "id") != id {
+        fail LaunchError { message: "Sub-agent session $id metadata not found under workspace $cwd." }
+    }
+    meta
+}
+
+priv fn Chat.launch_failed(mut c: Chat, index: u64, reason: str, checkout: Option<tasks.Checkout>,
+    worktree: Option<tasks.Worktree> = .None) -> LaunchError needs { Engine } {
+    let result = tasks.Result { error: true, text: "Agent launch/run failed: $reason",
+        worktree: if checkout is .Some(tree) { tasks.checkout_finish(tree) } else { worktree.clone() } }
+    tasks.finish(mut c.jobs.tasks[index], .Failed, result)
+    c.save_task(index)
+    LaunchError { message: reason.clone() }
+}
+
+pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: ChildRequest, resume: str = "")
+    -> u64 needs { Engine } fails { LaunchError } {
+    let owner = live.chats[i].session.id.clone()
+    let kind = state.kind.clone()
+    let description = state.description.clone()
+    let label = description.clone()
+    let id = if resume == "" { kc.id() } else { resume.clone() }
+    let meta = std.json.Value.Null
+    let existing: Option<u64> = .None
+    if resume != "" {
+        existing = live.index(id)
+        meta = live.resume_meta(i, id, existing)?
+        label = if description.is_empty() { "Sub-agent follow-up" } else { "Follow-up: $description" }
+        if kind.is_empty() { kind = json.get(meta, "agent_type").as_str() ?? "general" }
+    }
+    let operation = kc.id()
+    let .Some(task) = tasks.prepare(owner, label, kind, state.batch) else { fail LaunchError { message: "Could not allocate task id" } }
+    if id == "" || operation == "" { fail LaunchError { message: "Could not allocate task id" } }
+    let task_id = tasks.id(task)
+    let index = live.chats[i].jobs.tasks.len()
+    live.chats[i].jobs.tasks.push(move task)
+    live.chats[i].save_task(index)
+    if live.chats[i].session.fault != "" { fail LaunchError { message: live.chats[i].session.fault.clone() } }
+    let cwd = if state.context is .Directory(dir) { dir.clone() } else { live.chats[i].session.cwd.clone() }
+    let checkout: Option<tasks.Checkout> = .None
+    if state.context is .Worktree {
+        let tree = tasks.checkout(live.home, cwd, live.chats[i].jobs.tasks[index].reference) catch {
+            err => fail live.chats[i].launch_failed(index, err.message, .None, err.worktree)
+        }
+        cwd = tree.work_dir.clone()
+        checkout = .Some(move tree)
+    }
+    if resume == "" {
+        meta = child_meta(live.chats[i], live.settings.config, state, cwd, id) catch {
+            err => fail live.chats[i].launch_failed(index, err.message, checkout)
+        }
+    }
+    let j = existing ?? live.chats.len()
+    if existing.is_none() {
+        let error = live.open(mut locks, meta, .Child)
+        if error != "" { fail live.chats[i].launch_failed(index, error, checkout) }
+        let acp = live.chats[i].acp.sid.clone()
+        live.chats[j].acp.sid = acp
+        live.chats[j].session.vanilla = json.bool(meta, "vanilla")
+    }
+    if resume == "" {
+        if state.context is .Fork {
+            let reminder = sessions.text_message("user", prompts.fork_identity(kind, cwd))
+            json.set(mut reminder, "created_at", json.s(kc.iso()))
+            live.chats[j].session.remember(envelope("UserMessage", reminder))
+        }
+        let spawn = state.wire(true)
+        json.set(mut spawn, "session_id", json.s(id))
+        json.set(mut spawn, "work_dir", json.s(cwd))
+        json.set(mut spawn, "created_at", json.s(kc.iso()))
+        live.chats[i].record("SpawnSubAgentEntry", spawn)
+    }
+    let terminal = live.chats[i].terminal_feed()
+    let run = ChildRun { owner, task: task_id, description, follow_up: resume != "", terminal, checkout, start_line: live.chats[j].session.history.len(),
+        baseline: json.get(live.chats[j].session.meta, "file_change_summary") }
+    live.chats[j].jobs.metadata = .Null
+    live.chats[j].jobs.child = .Some(move run)
+    tasks.started(mut live.chats[i].jobs.tasks[index], id, operation)
+    live.chats[i].save_task(index)
+    if live.chats[i].session.fault != "" || live.chats[j].offer(chat_text(state.prompt), false, operation) != "" {
+        live.chats[j].shutdown()
+        fail LaunchError { message: "Could not start child session $id" }
+    }
+    if terminal {
+        live.chats[j].terminal.events.push(.ChildStart { session_id: id.clone(), name: kind.clone(), description: label.clone() })
+    }
+    index
+}
+
+pub fn Live.agent_tool(mut live: Live, mut locks: sessions.Locks, i: u64, args: std.json.Value, call_index: u64 = 0)
+    -> std.json.Value needs { Engine } {
+    let state = child_request(live.chats[i], call_index, args, live.settings.config) catch {
+        err => return tool_error(err.message)
+    }
+    let index = live.launch(mut locks, i, state) catch {
+        err => return tool_error("Failed to run sub-agent: ${err.message}")
+    }
+    tasks.agent_result(live.chats[i].jobs.tasks[index])
+}
+
+pub fn Chat.child_result(c: Chat, run: ChildRun) -> tasks.Result needs { std.sys.Env, std.sys.Process } {
+    let answer = ""
+    let declined = c.turn.last is .Some(last) && last.reason == "input_cancelled"
+    let cursor = c.session.history.len()
+    while cursor > run.start_line {
+        cursor -= 1
+        if json.str(c.session.history[cursor], "type") == "AssistantMessage" {
+            answer = message_text(json.get(c.session.history[cursor], "data"))
+            if declined || answer != "" { break }
+        }
+    }
+    let success = c.turn.last is .Some(last) && last.result == .Succeeded
+    let failed = c.session.fault != "" || c.turn.error.is_some() || !success
+    if c.session.fault != "" { answer = c.session.fault.clone() }
+    else if c.turn.error is .Some(problem) { answer = problem.message.clone() }
+    else if declined {
+        if answer == "" {
+            let kind = if run.follow_up { "follow-up" } else { "task" }
+            answer = "Sub-agent $kind completed before completion"
+        }
+    }
+    else if c.turn.interrupted() { answer = "task cancelled" }
+    else if failed && answer == "" { answer = "Agent interrupted." }
+    let changes = files.changes_since(run.baseline, json.get(c.session.meta, "file_change_summary"))
+    tasks.Result {
+        text: answer, error: failed, metadata: c.jobs.metadata.clone(), file_changes: .Some(move changes),
+        worktree: if run.checkout is .Some(tree) { tasks.checkout_finish(tree) } else { .None }
+    }
+}
+
+pub fn Chat.stop_owned(mut c: Chat, all: bool) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..c.jobs.tasks.len() {
+        if !c.jobs.tasks[i].active() || c.jobs.tasks[i].status == .Stopping { continue }
+        if !all && c.jobs.tasks[i].reference.kind != .Agent { continue }
+        c.jobs.tasks[i].stop()
+        c.save_task(i)
+    }
+    if all { for job in mut c.jobs.shells { job.stop() } }
+}
+
+// Detached shells from earlier runs can share the same child session.
+priv fn Chat.stop_shells_for(mut c: Chat, kind: tasks.Kind, id: str) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..c.jobs.shells.len() {
+        if c.jobs.shells[i].snapshot.status != .Running { continue }
+        let owner = if kind == .Agent { c.jobs.shells[i].agent_task } else { c.jobs.shells[i].snapshot.task_id }
+        if owner != id { continue }
+        c.jobs.shells[i].stop()
+        c.shell_snapshot_at(i)
+    }
+}
+
+pub fn Live.stop_jobs(mut live: Live) needs { Engine } {
+    for i in 0..live.chats.len() {
+        for ref in tasks.stops(live.chats[i].jobs.tasks) {
+            if ref.kind == .Shell {
+                live.chats[i].stop_shells_for(.Shell, ref.task_id)
+            } else if live.index(ref.session_id ?? "") is .Some(child) {
+                if live.chats[child].jobs.child is .Some(run) && run.task == ref.task_id {
+                    if live.chats[child].busy() { live.chats[child].interrupt("user_interrupt") }
+                    live.chats[child].stop_owned(false)
+                    live.chats[child].stop_shells_for(.Agent, run.task)
+                }
+            }
+        }
+    }
+}

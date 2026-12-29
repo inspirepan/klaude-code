@@ -1,0 +1,221 @@
+namespace ctx
+
+priv fn ctx_dead_length(msg: std.json.Value) -> bool {
+    if json.str(msg, "role") != "assistant" || json.str(msg, "stop_reason") != "length" { return false }
+    for part in json.array(msg, "parts") {
+        let kind = json.str(part, "type")
+        if kind == "tool_call" || (kind == "text" && !json.str(part, "text").trim().is_empty()) { return false }
+    }
+    true
+}
+
+priv fn ctx_envelope(kind: str, data: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    let body = data.clone()
+    json.set(mut body, "created_at", json.s(kc.iso()))
+    json.obj([("type", json.s(kind)), ("data", move body)])
+}
+
+priv struct CtxEdits {
+    folded_writes: std.json.Value = .Null,
+    pruned_outputs: std.json.Value = .Null,
+}
+
+priv fn ctx_merge_fields(mut dest: std.json.Value, fields: std.json.Value) {
+    for key in json.keys(fields) { json.set(mut dest, key, json.get(fields, key)) }
+}
+
+// The active boundary invalidates older projections. Restore only later edits.
+priv fn ctx_restore_edits(events: Vec<std.json.Value>) -> CtxEdits {
+    let scan = sessions.scan(events)
+    let edits = CtxEdits {}
+    for line in scan.active {
+        let row = events[line]
+        match sessions.entry_kind(row) {
+            "CompactionEntry" => { edits = CtxEdits {} },
+            "ContextEditEntry" => {
+                let data = json.get(row, "data")
+                ctx_merge_fields(mut edits.folded_writes, json.get(data, "folded_writes"))
+                ctx_merge_fields(mut edits.pruned_outputs, json.get(data, "pruned_outputs"))
+            },
+            _ => (),
+        }
+    }
+    edits
+}
+
+priv fn ctx_signed_prefix(messages: Vec<std.json.Value>) -> u64 {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if json.str(messages[i], "role") != "assistant" { continue }
+        for part in json.array(messages[i], "parts") {
+            if json.str(part, "type") != "thinking_signature" || json.str(part, "signature").is_empty() { continue }
+            let format = json.str(part, "format")
+            if format.is_empty() || format == "anthropic" || std.text.lower(json.str(part, "model_id")).contains("claude") {
+                return i + 1
+            }
+        }
+    }
+    0
+}
+
+priv fn ctx_apply_edits(move messages: Vec<std.json.Value>, edits: CtxEdits) -> Vec<std.json.Value> {
+    let signed = ctx_signed_prefix(messages)
+    let projected: Vec<std.json.Value> = []
+    for msg in move messages {
+        if projected.len() < signed {
+            projected.push(move msg)
+            continue
+        }
+        if ctx_dead_length(msg) { continue }
+        let role = json.str(msg, "role")
+        if role == "assistant" && !edits.folded_writes.is_null() {
+            let parts = json.array(msg, "parts")
+            let changed = false
+            for part in mut parts {
+                let id = json.str(part, "call_id")
+                if json.str(part, "type") == "tool_call" && json.has(edits.folded_writes, id) {
+                    json.set(mut part, "arguments_json", json.get(edits.folded_writes, id))
+                    changed = true
+                }
+            }
+            if changed { json.set(mut msg, "parts", json.arr(parts)) }
+        } else if role == "tool" {
+            let id = json.str(msg, "call_id")
+            if json.has(edits.pruned_outputs, id) { json.set(mut msg, "output_text", json.get(edits.pruned_outputs, id)) }
+        }
+        projected.push(move msg)
+    }
+    projected
+}
+
+pub fn project(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.json.Value> {
+    ctx_apply_edits(sessions.messages_until(events, until_index), ctx_restore_edits(events))
+}
+
+priv fn ctx_write_path(raw: str, work_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if raw.is_empty() { return "" }
+    let path = if raw.starts_with("~/") {
+        std.path.join(kc.home(), raw[2..raw.len()].clone())
+    } else if std.path.is_abs(raw) { raw.clone() } else { std.path.join(work_dir, raw) }
+    std.path.resolve(path) ?? ""
+}
+
+priv fn ctx_fold_writes(messages: Vec<std.json.Value>, start: u64, work_dir: str, existing: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let pending = Map<str, std.json.Value>.new()
+    let latest = Map<str, str>.new()
+    let confirmed = Map<str, std.json.Value>.new()
+    let folds = json.obj([])
+    let chars: u64 = 0
+    for i in start..messages.len() {
+        let msg = messages[i]
+        if json.str(msg, "role") == "assistant" {
+            for part in json.array(msg, "parts") {
+                if json.str(part, "type") != "tool_call" || json.str(part, "tool_name") != "Write" { continue }
+                let id = json.str(part, "call_id")
+                if !id.is_empty() { pending.insert(move id, json.parse(json.str(part, "arguments_json"))) }
+            }
+        } else if json.str(msg, "role") == "tool" {
+            let id = json.str(msg, "call_id")
+            let .Some(args) = pending.remove(id) else { continue }
+            if json.str(msg, "status") != "success" { continue }
+            let path = ctx_write_path(json.str(args, "file_path"), work_dir)
+            if path.is_empty() { continue }
+            let prior = latest.get(path) ?? ""
+            latest.insert(move path, id.clone())
+            confirmed.insert(move id, move args)
+            if prior.is_empty() { continue }
+            let .Some(old) = confirmed.remove(prior) else { continue }
+            if json.has(existing, prior) { continue }
+            let size = std.text.char_count(json.str(old, "content"))
+            if size < 2000 { continue }
+            chars += size
+            json.set(mut old, "content", json.s("[Content omitted because a later successful Write replaced this file.]"))
+            json.set(mut folds, prior, json.s(old.encode()))
+        }
+    }
+    if chars >= 40000 { folds } else { json.obj([]) }
+}
+
+priv fn ctx_offload_path(output: str) -> str {
+    let prefix = "<system-reminder>Output truncated due to length. "
+    if !output.starts_with(prefix) { return "" }
+    let key = "Full output saved to: "
+    let at = std.text.find_from(output, key, prefix.len()) ?? output.len()
+    if at == output.len() { return "" }
+    let start = at + key.len()
+    let end = std.text.find_from(output, " </system-reminder>\n\n", start) ?? output.len()
+    if start >= end || end == output.len() || output[0..end].contains("\n") { return "" }
+    output[start..end].clone()
+}
+
+priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.json.Value)
+    -> u64 needs { std.sys.Fs } {
+    let skills = Set<str>.new()
+    let batches: Vec<u64> = []
+    for i in 0..messages.len() {
+        if json.str(messages[i], "role") != "assistant" { continue }
+        let called = false
+        for part in json.array(messages[i], "parts") {
+            if json.str(part, "type") != "tool_call" { continue }
+            called = true
+            if std.text.lower(json.str(part, "arguments_json")).contains("skill.md") {
+                skills.insert(json.str(part, "call_id"))
+            }
+        }
+        if called && i >= signed { batches.push(i) }
+    }
+    if batches.len() < 2 { return 0 }
+    let pending = json.obj([])
+    let saved: u64 = 0
+    for i in signed..batches[batches.len() - 2] {
+        let msg = messages[i]
+        if json.str(msg, "role") != "tool" || json.str(msg, "tool_name") == "Read" { continue }
+        let id = json.str(msg, "call_id")
+        if id.is_empty() || skills.contains(id) { continue }
+        let output = json.str(msg, "output_text")
+        let path = ctx_offload_path(output)
+        if path.is_empty() || std.text.lower(output).contains("<skill") { continue }
+        let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { continue }
+        if !(info.kind is .File) { continue }
+        let pointer = "[Full tool output saved to: $path]"
+        let reduction = std.text.char_count(output).saturating_sub(std.text.char_count(pointer))
+        if reduction == 0 { continue }
+        saved += reduction
+        json.set(mut pending, id, json.s(pointer))
+    }
+    if saved < 16000 { return 0 }
+    pruned = move pending
+    saved
+}
+
+/// Only the caller appends entries. Signed prefixes and raw events remain unchanged.
+pub struct Projection {
+    pub messages: Vec<std.json.Value>
+    pub entries: Vec<std.json.Value>
+    pub saved_chars: u64
+}
+
+pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool) -> Projection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let messages = sessions.messages(events)
+    let edits = ctx_restore_edits(events)
+    let start = ctx_signed_prefix(messages)
+    let folds = ctx_fold_writes(messages, start, work_dir, edits.folded_writes)
+    let entries: Vec<std.json.Value> = []
+    if !json.keys(folds).is_empty() {
+        ctx_merge_fields(mut edits.folded_writes, folds)
+        entries.push(ctx_envelope("ContextEditEntry", json.obj([("folded_writes", move folds), ("pruned_outputs", json.obj([]))])))
+    }
+    let saved: u64 = 0
+    if prune && json.keys(edits.pruned_outputs).is_empty() {
+        saved = ctx_prune(messages, start, mut edits.pruned_outputs)
+        if saved > 0 {
+            let entry = json.obj([("folded_writes", json.obj([])), ("pruned_outputs", edits.pruned_outputs.clone())])
+            entries.push(ctx_envelope("ContextEditEntry", entry))
+        }
+    }
+    let projected = ctx_apply_edits(move messages, edits)
+    Projection { messages: move projected, entries: move entries, saved_chars: saved }
+}

@@ -1,0 +1,123 @@
+namespace shell
+
+priv const SHELL_LOST: str = "Klaude process restarted; shell ownership was lost."
+
+// The key owns a linear thread and cancellation token in std.hot until joined.
+@derive(Copy)
+priv struct ShellHandle {
+    key: u64
+    started: u64
+    wait_ms: Option<u64>
+}
+
+pub struct Task {
+    pub snapshot: Snapshot
+    pub agent_task: str = ""
+    pub recorded: bool = false
+    pub interrupted: bool = false
+    pub recovered_active: bool = false
+    priv released: bool = false
+    priv worker: Option<ShellHandle> = .None
+    priv elapsed_ms: u64 = 0
+    priv wait_until: Option<u64> = .None
+}
+
+pub fn Task.active(task: Task) -> bool {
+    task.snapshot.status is .Running | .Stopping
+}
+
+priv fn shell_mark_lost(mut task: Task) needs { std.sys.Clock } {
+    task.snapshot.status = .Lost
+    task.snapshot.reason = .Some(SHELL_LOST)
+    task.snapshot.ended_at = .Some(kc.now())
+    task.snapshot.exit_code = .None
+    task.worker = .None
+    task.wait_until = .None
+}
+
+priv fn shell_finish(mut task: Task, done: ShellOutcome) {
+    task.snapshot.status = match done.cause {
+        .Stop => .Stopped,
+        .Timeout(_) => .TimedOut,
+        .Exit if done.code is .Some(0) => .Completed,
+        _ => .Failed,
+    }
+    task.snapshot.reason = match done.cause {
+        .Exit => .None,
+        .Stop => .Some("Stopped by user."),
+        .Timeout(ms) => .Some("Timeout after $ms ms running: ${task.snapshot.command}"),
+        .Quota(limit) => .Some("Output quota exceeded ($limit bytes)."),
+        .Storage => .Some("Could not write shell output to persistent storage."),
+        .Escaped => .Some("Output streams did not close after shell cleanup; escaped descendants may still be running."),
+        .Process(problem) => .Some("Shell task management failed: $problem"),
+    }
+    task.snapshot.exit_code = done.code
+    task.snapshot.ended_at = .Some(done.ended)
+    task.elapsed_ms = done.elapsed_ms
+    task.worker = .None
+    task.wait_until = .None
+}
+
+@derive(Copy)
+priv enum ShellObservation { Missing, Running, Captured, Finished }
+
+priv fn shell_observe(task: Task, request_stop: bool) -> ShellObservation {
+    let .Some(worker) = task.worker else { return .Missing }
+    std.hot.try_with_box<ShellLive, ShellObservation>(worker.key, { live =>
+        if task.snapshot.task_id != live.task_id || task.snapshot.session_id != live.session_id { return .Missing }
+        if live.thread.is_finished() { return .Finished }
+        live.cancel.with { flag =>
+            if request_stop { let _ = flag.compare_exchange(SHELL_RUNNING, SHELL_STOP, .AcqRel, .Acquire) }
+            if flag.load(.Acquire) == SHELL_CAPTURED { ShellObservation.Captured } else { ShellObservation.Running }
+        }
+    }) ?? .Missing
+}
+
+priv fn shell_handoff(mut task: Task, worker: ShellHandle, elapsed: u64) {
+    if task.snapshot.background || task.snapshot.status != .Running { return }
+    if worker.wait_ms is .Some(ms) && elapsed >= ms { task.snapshot.background = true }
+}
+
+pub fn Task.poll(mut task: Task) -> bool needs { std.sys.Clock } {
+    if !task.active() { return true }
+    let .Some(worker) = task.worker else { shell_mark_lost(mut task); return true }
+    match shell_observe(task, false) {
+        .Missing => shell_mark_lost(mut task),
+        .Running | .Captured => {
+            shell_handoff(mut task, worker, shell_time_ms().saturating_sub(worker.started))
+            return false
+        }
+        .Finished => {
+            let live = std.hot.try_box_into_inner<ShellLive>(worker.key)
+            if move live is .Some(handle) {
+                let done = shell_join(move handle)
+                shell_handoff(mut task, worker, done.elapsed_ms)
+                shell_finish(mut task, done)
+            } else { shell_mark_lost(mut task) }
+        }
+    }
+    true
+}
+
+pub fn Task.stop(mut task: Task) needs { std.sys.Clock } {
+    if !task.active() { return }
+    if shell_observe(task, true) is .Running | .Captured {
+        task.snapshot.status = .Stopping
+        task.snapshot.reason = .Some("Stopped by user.")
+    } else { let _ = task.poll() }
+}
+
+pub fn Task.cancel(mut task: Task) needs { std.sys.Clock } {
+    if task.snapshot.background || !task.active() { return }
+    task.stop()
+    if task.snapshot.status == .Stopping { task.interrupted = true }
+}
+
+pub fn close(mut tasks: Vec<Task>) -> bool needs { std.sys.Clock } {
+    let done = true
+    for task in mut tasks {
+        if task.snapshot.status == .Running { task.stop() }
+        if !task.poll() { done = false }
+    }
+    done
+}

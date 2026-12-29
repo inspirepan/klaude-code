@@ -1,0 +1,65 @@
+namespace peer
+
+test "peer target uses exact name or id before unique id prefix" {
+    let peers = json.items(json.parse(r#"[{"session_id":"peerA","name":"alpha"},{"session_id":"peerB","name":"peer"}]"#))
+    assert peer_target(peers, "alpha") == "peerA"
+    assert peer_target(peers, "peer") == "peerB"
+    assert peer_target(peers, "pe") == ""
+    assert peer_target(peers, "peera") == ""
+    peers.push(json.parse(r#"{"session_id":"chosen","name":"peerA"}"#))
+    assert peer_target(peers, "peerA") == ""
+    assert peer_target(peers, "cho") == "chosen"
+}
+
+test "peer agent metadata keeps the parent link and private fields off the wire" {
+    let item = json.parse(r#"{"id":"child","parent_session_id":"parent","other":"private","title":"inherited","sub_agent_state":{"sub_agent_desc":"task"},"state":"idle","work_dir":"/tmp"}"#)
+    let info = peer_info(item)
+    assert info == json.parse(r#"{"session_id":"child","name":null,"state":"idle","description":"task","work_dir":"/tmp"}"#)
+    json.set(mut item, "sub_agent_state", .Null)
+    assert json.str(peer_info(item), "description") == "inherited"
+}
+
+test "peer task deadline leaves a transport margin after the full owner wait" {
+    let request = json.parse(r#"{"method":"tasks","request":{"wait_ms":300000}}"#)
+    assert peer_timeout(request) == 315000
+    json.set(mut request, "request", json.parse(r#"{"wait_ms":10000}"#))
+    assert peer_timeout(request) == 35000
+    json.set(mut request, "request", json.parse(r#"{"wait_ms":20123}"#))
+    assert peer_timeout(request) == 35123
+    json.set(mut request, "method", json.s("snapshot"))
+    assert peer_timeout(request) == 35000
+}
+
+test "peer endpoint probe accepts session changes but requires registered identity" {
+    let registration = json.parse(r#"{"id":"e","pid":1,"token":"secret","socket_path":"s","sessions":[]}"#)
+    let info = registration.clone()
+    json.set(mut info, "sessions", json.parse(r#"[{"session_id":"a","state":"idle","work_dir":"/tmp"}]"#))
+    assert peer_verified(registration, info)
+    for key in ["id", "pid", "token", "socket_path"] {
+        let changed = info.clone()
+        json.set(mut changed, key, json.s("other"))
+        assert !peer_verified(registration, changed)
+    }
+    json.set(mut info, "sessions", json.parse(r#"[{"session_id":"a"}]"#))
+    assert !peer_verified(registration, info)
+}
+
+test "peer json framing keeps newlines inside UTF-8 messages escaped" {
+    let text = "中\n文🙂\r\n"
+    let frame = peer_line(json.obj([("body", json.s(text))]))
+    let end = std.bytes.find_byte(frame, 0, frame.len(), '\n')
+    assert end + 1 == frame.len()
+    assert json.str(std.json.Value.parse_bytes(frame[0..end])?, "body") == text
+}
+
+test "peer receipt keeps the transport fields and rejects malformed acknowledgements" {
+    let row = json.parse(r#"{"message_id":"m","target":"receiver","extra":"private"}"#)
+    assert peer_receipt(row) == json.parse(r#"{"message_id":"m","target":"receiver","accepted":true,"mode":"queued"}"#)
+    json.set(mut row, "accepted", json.b(false))
+    assert !json.bool(peer_receipt(row), "accepted")
+    json.set(mut row, "accepted", .Null)
+    assert json.has(peer_receipt(row), "error")
+    json.set(mut row, "accepted", json.b(true))
+    json.set(mut row, "mode", .Null)
+    assert json.has(peer_receipt(row), "error")
+}

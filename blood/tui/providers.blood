@@ -1,0 +1,135 @@
+namespace tui
+
+// Authentication choices are already redacted by the auth layer.
+priv fn tui_auth_menu(rows: Vec<std.json.Value>, login: bool) -> TuiPicker {
+    let title = if login { "Select provider to login:" } else { "Select provider to logout:" }
+    let picker = TuiPicker { kind: if login { .Login } else { .Logout }, title }
+    for row in rows {
+        let id = json.first(row, ["provider", "id", "name"])
+        let label = strings.or_else(json.first(row, ["title", "label"]), id)
+        if id != "" { picker.items.push(TuiItem { search: "$id $label", id, label }) }
+    }
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_subagent_menu(rows: Vec<std.json.Value>) -> TuiPicker {
+    let picker = TuiPicker { kind: .Subagents, title: "Select sub-agent to configure:" }
+    for row in rows {
+        let id = json.first(row, ["id", "name"])
+        if id == "" { continue }
+        let label = strings.or_else(json.str(row, "label"), id)
+        let detail = json.str(row, "description")
+        let data = PickerData.Subagent {
+            models: if json.has(row, "models") { .Some(json.array(row, "models")) } else { .None },
+            current: json.str(row, "selector"), description: json.str(row, "default_description")
+        }
+        picker.items.push(TuiItem { search: "$label $detail", id, label, detail, data })
+    }
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_subagent_model(item: TuiItem, models: Vec<std.json.Value>) -> TuiPicker {
+    let .Subagent { models: options, current, description } = item.data else { return tui_models(models, "", "") }
+    let picker = tui_models(options ?? models.clone(), "", current)
+    picker.title = "Select model for ${tui_single(item.label)}:"
+    picker.target = item.id.clone()
+    picker.allow_save = false
+    let fallback = TuiItem { id: "__default__", label: "(Use default behavior)",
+        detail: description.clone(), current: current == "" || current == "__default__" }
+    picker.items.insert(0, fallback) ?? ()
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_provider_menu(status: std.json.Value) -> TuiPicker {
+    let picker = TuiPicker { kind: .Providers, title: "Manage providers" }
+    for row in json.array(status, "providers") {
+        let id = json.first(row, ["name", "provider_name"])
+        if id == "" { continue }
+        let label = strings.or_else(json.first(row, ["label", "provider_label"]), id)
+        let detail = "${json.str(row, "source")}  ${json.u64(row, "model_count")} models"
+        picker.items.push(TuiItem { id, label, detail, current: !json.bool(row, "disabled") })
+    }
+    picker.split = picker.items.len()
+    for row in json.array(status, "search_providers") {
+        let name = json.first(row, ["name", "provider"])
+        if name == "" { continue }
+        let detail = json.str(row, "model")
+        if !json.bool(row, "has_api_key") { detail.push("  no API key") }
+        picker.items.push(TuiItem { id: name.clone(), label: name, detail: detail.trim(), current: json.bool(row, "enabled") })
+    }
+    picker
+}
+
+priv fn tui_provider_save(picker: TuiPicker) -> Providers {
+    let flags: Map<str, bool> = Map.new()
+    let order: Vec<str> = []
+    for i in 0..picker.items.len() {
+        let item = picker.items[i]
+        if i < picker.split { flags.put(item.id.clone(), !item.current) }
+        else if item.current { order.push(item.id.clone()) }
+    }
+    Providers { disabled_by_name: flags, search_provider_names: .Some(order) }
+}
+
+priv fn tui_provider_key(mut picker: TuiPicker, key: TuiKey) -> TuiPick {
+    let i = picker.selected
+    let end = picker.items.len()
+    let first = picker.split
+    match key {
+        .Esc | .Eof | .Ctrl(3) | .Ctrl(17) => return .Cancel
+        .Down => picker.selected = (i + 1) % (end + 1)
+        .Up => picker.selected = (i + end) % (end + 1)
+        .Tab => picker.selected = if i == end { 0 } else if i < first { first } else { end }
+        .Backtab => picker.selected = if i == 0 { end } else if i >= end && first != end { first } else { 0 }
+        .Text("s") => return .Accept
+        .Text(" ") | .Enter if i == end => return .Accept
+        .Text(" ") => picker.items[i].current = !picker.items[i].current
+        .AltUp | .AltDown | .Text("j") | .Text("k") | .Text("J") | .Text("K") if i >= first && i < end => {
+            let next = if key is .AltDown | .Text("j") | .Text("J") { i + 1 } else { i.saturating_sub(1) }
+            if next >= first && next < end {
+                let item = picker.items[i].clone()
+                picker.items[i] = picker.items[next].clone()
+                picker.items[next] = item
+                picker.selected = next
+            }
+        }
+        _ => ()
+    }
+    .Changed
+}
+
+priv fn tui_provider_rows(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
+    let body: Vec<str> = []
+    let focus = 0u64
+    let label_width = 0u64
+    for item in picker.items { label_width = tui_max(label_width, tui_width(item.label)) }
+    for i in 0..=picker.items.len() {
+        let selected = i == picker.selected
+        if i < picker.items.len() {
+            if i == 0 && picker.split > 0 { body.push(tui_paint(theme, .Bold, "  LLM providers")) }
+            if i == picker.split { body.push(tui_paint(theme, .Bold, "  Web search providers (priority order)")) }
+        }
+        if selected { focus = body.len() }
+        let marker = if selected { "  → " } else { "    " }
+        if i == picker.items.len() {
+            body.push("$marker${tui_paint(theme, .Green, "Save changes")}")
+            break
+        }
+        let item = picker.items[i]
+        let status = if item.current { tui_paint(theme, .Green, "enabled   ") } else { tui_paint(theme, .Red, "disabled  ") }
+        let name = tui_paint(theme, if selected { .Selected } else { .Normal }, tui_pad(tui_single(item.label), label_width))
+        body.push("$marker$status$name  ${tui_paint(theme, .Grey, tui_single(item.detail))}")
+    }
+    let rows: Vec<str> = []
+    let limit = tui_max(1, size.rows.saturating_sub(6))
+    let start = tui_min(focus.saturating_sub(limit / 2), body.len().saturating_sub(limit))
+    for i in start..tui_min(start + limit, body.len()) { rows.push(body[i].clone()) }
+    for line in ["↑/↓ to select · space to toggle · tab to switch sections",
+        "j/k or alt-↑/↓ to reorder search", "s to save · enter on save changes · esc to cancel"] {
+        rows.push(tui_paint(theme, .Grey, line))
+    }
+    tui_border(theme, size.cols, picker.title, rows)
+}

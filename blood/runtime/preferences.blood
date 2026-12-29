@@ -1,0 +1,62 @@
+namespace runtime
+
+priv fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let explicit = c.model.pending is .Select(_)
+    let selector = if explicit { c.model.queued() } else { json.str(c.session.meta, "model_config_name") }
+    if !explicit && selector == "" && !json.bool(c.session.meta, "model_from_role") {
+        selector = json.str(c.model.current, "selector")
+    }
+    let effort = c.model.effort.clone()
+    let speed = c.model.speed.clone()
+    if c.select(config, selector) {
+        if !explicit && (effort != "" || speed != "") {
+            let variant = model_variant(c.model.current, effort, speed)
+            let matches = cfg.candidates(config, variant, c.session.agent)
+            if !matches.is_empty() { c.model.current = matches[0].clone() }
+        }
+        c.model.effort = cfg.effective_effort(c.model.current)
+        c.model.speed = cfg.effective_speed(c.model.current)
+        json.set(mut c.session.meta, "model_name", json.get(c.model.current, "model_id"))
+        json.set(mut c.session.meta, "model_effort", json.s(c.model.effort))
+        json.set(mut c.session.meta, "model_effort_recorded", json.b(true))
+        json.set(mut c.session.meta, "model_speed", json.s(c.model.speed))
+        if explicit { c.notify("Model: ${cfg.display_selector(config, selector)}") }
+    } else {
+        c.model = ModelChoice {}
+        if selector != "" { c.notify("Model is unavailable: $selector. Use /model to choose another model.", true) }
+    }
+    c.run.prompt.system = ""
+    c.session.dirty = true
+    c.save()
+    c.terminal.menu_dirty = true
+}
+
+/// Never replace the client or model in the middle of a streamed turn.
+pub fn Live.apply_preferences(mut live: Live, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if i >= live.chats.len() { return }
+    if !(live.chats[i].turn.phase is .Idle | .Queued) { return }
+    if !(live.chats[i].model.pending is .None) {
+        live.chats[i].preferences_changed(live.settings.config)
+    }
+}
+
+/// New sessions use the latest configuration. Active model clients keep their resolved settings.
+pub fn Live.check_config(mut live: Live, force: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let now = std.sys.Clock.now()
+    if !force && now < live.check_config_at { return }
+    live.check_config_at = now.saturating_add(1_000_000_000)
+    let notice = cfg.check_change(mut live.settings)
+    if notice.is_null() { return }
+    let summary = json.str(notice, "summary")
+    for c in mut live.chats {
+        if c.surface == .Terminal {
+            c.terminal.menu_dirty = true
+            if summary != "no model changes" {
+                c.notify("Config reloaded (revision ${json.u64(notice, "revision")}): $summary")
+            }
+        } else if c.surface == .Acp {
+            let options = acp_config_options(live.settings.config, c.chosen(live.settings.config))
+            c.acp.frames.push(acp.update(c.session.id, "config_option_update", json.obj([("configOptions", options)])))
+        }
+    }
+}

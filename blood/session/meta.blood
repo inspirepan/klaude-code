@@ -1,0 +1,199 @@
+namespace sessions
+
+pub fn time_value(value: std.json.Value) -> Option<f64> {
+    if value.as_str() is .Some(s) {
+        let .Ok(n) = try std.num.parse_f64(strings.trim(s)) else { return .None }
+        return .Some(n)
+    }
+    if value.as_bool() is .Some(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    value.as_f64()
+}
+
+priv fn session_timestamp(value: std.json.Value, fallback: f64) -> f64 {
+    time_value(value) ?? fallback
+}
+
+priv fn session_integer(value: std.json.Value, fallback: i64) -> i64 {
+    if value.as_i64() is .Some(n) { return n }
+    if value.as_str() is .Some(s) { return std.num.parse_i64(strings.trim(s)) ?? fallback }
+    fallback
+}
+
+pub fn unattended(meta: std.json.Value) -> bool {
+    if json.get(meta, "unattended").as_bool() is .Some(b) { b } else { json.str(meta, "spawn_kind") == "headless" }
+}
+
+priv fn session_empty_runtime() -> std.json.Value {
+    json.obj([
+        ("control", json.obj([("paused", json.b(false)), ("reason", .Null)])),
+        ("error", .Null), ("active_turn", .Null), ("last_turn", .Null),
+        ("completed_input_id", .Null), ("peer_turns", json.i(0)),
+    ])
+}
+
+priv fn session_invalid_runtime() -> std.json.Value {
+    let facts = session_empty_runtime()
+    json.set(mut facts, "error", json.obj([
+        ("code", json.s("invalid_runtime_metadata")), ("message", json.s("Saved runtime metadata is invalid.")),
+    ]))
+    facts
+}
+
+priv fn session_queue_item(item: std.json.Value, now: f64) -> std.json.Value {
+    let .Some(payload) = item.get_view("input") else { return .Null }
+    if !json.get(payload, "text").is_str() { return .Null }
+    if !json.get(payload, "source").is_null() {
+        match json.str(payload, "source") {
+            "user" | "peer_message" | "task_completion" | "shell_completion" => (),
+            _ => return .Null,
+        }
+    }
+    if json.has(item, "id") && !json.get(item, "id").is_str() { return .Null }
+    let time = now
+    if item.get_view("enqueued_at") is .Some(raw) { time = time_value(raw) ?? return .Null }
+    let row = item.clone()
+    json.set(mut row, "enqueued_at", json.f(time))
+    row
+}
+
+priv fn session_queued_turn(meta: std.json.Value, fallback: f64, now: f64) -> std.json.Value {
+    let queued = json.get(meta, "headless_queued_turn")
+    if queued.is_object() { return session_queue_item(queued, now) }
+    let id = json.str(meta, "headless_queued_turn_id")
+    if id.is_empty() { return .Null }
+    let time = json.get(meta, "headless_queued_at").as_f64() ?? fallback
+    let item = json.obj([("id", json.s(id)), ("input", json.get(meta, "headless_queued_prompt"))])
+    session_queue_item(item, time)
+}
+
+priv fn session_restore_queue(items: Vec<std.json.Value>, updated_at: f64, now: f64) -> std.json.Value needs { std.sys.Random } {
+    let queue: Vec<std.json.Value> = []
+    for item in items {
+        let row = if json.has(item, "input") { session_queue_item(item, now) }
+            else { session_queue_item(json.obj([("input", item.clone())]), updated_at) }
+        if row.is_null() { continue }
+        if !json.has(row, "id") { json.set(mut row, "id", json.s(kc.id())) }
+        queue.push(move row)
+    }
+    if queue.is_empty() { .Null } else { json.arr(queue) }
+}
+
+priv fn session_legacy_runtime(meta: std.json.Value) -> std.json.Value {
+    let facts = session_empty_runtime()
+    if json.bool(meta, "headless_failed") {
+        json.set(mut facts, "error", json.obj([
+            ("code", json.s("execution_failed")), ("message", json.s("The previous execution failed.")),
+        ]))
+    }
+    let completed = json.str(meta, "headless_completed_turn_id")
+    if completed != "" { json.set(mut facts, "completed_input_id", json.s(completed)) }
+    let queued = session_queued_turn(meta, 0.0, 0.0)
+    if !queued.is_null() && (completed.is_empty() || json.str(queued, "id") != completed) {
+        json.set(mut facts, "control", json.obj([("paused", json.b(true)), ("reason", json.s("legacy_execution_unknown"))]))
+    }
+    facts
+}
+
+pub fn runtime(meta: std.json.Value) -> std.json.Value {
+    let raw = json.get(meta, "runtime")
+    if !raw.is_object() { return session_legacy_runtime(meta) }
+    let facts = session_empty_runtime()
+    let control = json.get(raw, "control")
+    if json.has(raw, "control") {
+        if !control.is_object() || (json.has(control, "paused") && !json.get(control, "paused").is_bool())
+            || !json.optional_str(json.get(control, "reason")) { return session_invalid_runtime() }
+        json.set(mut facts, "control", json.obj([("paused", json.b(json.bool(control, "paused"))), ("reason", json.get(control, "reason"))]))
+    }
+    let error = json.get(raw, "error")
+    if !error.is_null() {
+        if !json.get(error, "message").is_str() || (json.has(error, "code") && !json.get(error, "code").is_str()) {
+            return session_invalid_runtime()
+        }
+        let code = json.get(error, "code").as_str() ?? "execution_failed"
+        json.set(mut facts, "error", json.obj([("code", json.s(code)), ("message", json.get(error, "message"))]))
+    }
+    let active = json.get(raw, "active_turn")
+    if !active.is_null() {
+        if !json.get(active, "id").is_str() || (json.has(active, "started") && !json.get(active, "started").is_bool()) {
+            return session_invalid_runtime()
+        }
+        json.set(mut facts, "active_turn", json.obj([("id", json.get(active, "id")), ("started", json.b(json.bool(active, "started")))]))
+    }
+    let last = json.get(raw, "last_turn")
+    if !last.is_null() {
+        let result = json.str(last, "result")
+        if !json.get(last, "id").is_str() || !json.optional_str(json.get(last, "reason"))
+            || (result != "succeeded" && result != "failed" && result != "interrupted") {
+            return session_invalid_runtime()
+        }
+        json.set(mut facts, "last_turn", json.obj([
+            ("id", json.get(last, "id")), ("result", json.s(result)), ("reason", json.get(last, "reason")),
+        ]))
+    }
+    let completed = json.get(raw, "completed_input_id")
+    if !json.optional_str(completed) { return session_invalid_runtime() }
+    json.set(mut facts, "completed_input_id", completed)
+    if json.has(raw, "peer_turns") {
+        let .Some(turns) = json.get(raw, "peer_turns").as_i64() else { return session_invalid_runtime() }
+        json.set(mut facts, "peer_turns", json.i(turns))
+    }
+    facts
+}
+
+pub fn new(id: str, work_dir: str, now: f64) -> std.json.Value {
+    json.obj([
+        ("id", json.s(id)), ("work_dir", json.s(work_dir)), ("created_at", json.f(now)), ("updated_at", json.f(now)),
+        ("file_tracker", json.obj([])), ("file_change_summary", json.obj([])), ("todos", json.arr([])),
+        ("background_task_ids", json.arr([])), ("user_messages", json.arr([])), ("user_messages_filtered", json.b(true)),
+        ("messages_count", json.u(0)), ("archived", json.b(false)), ("model_from_role", json.b(false)),
+        ("model_effort_recorded", json.b(true)), ("prompt_cache_key", json.s(id)), ("runtime", session_empty_runtime()),
+    ])
+}
+
+priv fn session_restore_files(tracker: std.json.Value) -> std.json.Value {
+    let files = std.json.object()
+    let .Object { keys, values } = tracker else { return files.finish() }
+    for i in 0..keys.len() {
+        let status = values.get(i)
+        let .Some(mtime) = time_value(json.get(status, "mtime")) else { continue }
+        if json.get(status, "mtime").is_str() { json.set(mut status, "mtime", json.f(mtime)) }
+        files.push(keys.get(i), status)
+    }
+    files.finish()
+}
+
+// Preserve extension keys. Only normalize fields owned by the session loader.
+pub fn restore(raw: std.json.Value, id: str, work_dir: str, now: f64) -> std.json.Value needs { std.sys.Random } {
+    if !raw.is_object() { return new(id, work_dir, now) }
+    let meta = raw.clone()
+    let created = session_timestamp(json.get(raw, "created_at"), now)
+    let updated = session_timestamp(json.get(raw, "updated_at"), created)
+    json.set(mut meta, "id", json.s(id))
+    if json.str(raw, "work_dir").is_empty() { json.set(mut meta, "work_dir", json.s(work_dir)) }
+    if !json.get(raw, "prompt_cache_key").is_str() { json.set(mut meta, "prompt_cache_key", json.s(id)) }
+    json.set(mut meta, "created_at", json.f(created))
+    json.set(mut meta, "updated_at", json.f(updated))
+    json.set(mut meta, "runtime", runtime(raw))
+    json.set(mut meta, "unattended", json.b(unattended(raw)))
+    json.set(mut meta, "todos", session_todos(raw, true))
+    json.set(mut meta, "background_task_ids", session_strings(json.array(raw, "background_task_ids")))
+    json.set(mut meta, "file_tracker", session_restore_files(json.get(raw, "file_tracker")))
+    if !json.bool(raw, "model_effort_recorded") && !json.get(raw, "model_effort").is_str() {
+        let effort = json.get(json.get(raw, "model_thinking"), "reasoning_effort")
+        if effort.is_str() { json.set(mut meta, "model_effort", effort) }
+    }
+    json.set(mut meta, "model_effort_recorded", json.b(true))
+    for key in ["pending_follow_ups", "follow_up_queue"] {
+        let queue = session_restore_queue(json.array(raw, key), updated, now)
+        if queue.is_null() { json.remove(mut meta, key) } else { json.set(mut meta, key, queue) }
+    }
+    let turn = session_queued_turn(raw, updated, now)
+    if turn.is_null() { json.remove(mut meta, "headless_queued_turn") } else {
+        if !json.has(turn, "id") { json.set(mut turn, "id", json.s(kc.id())) }
+        json.set(mut meta, "headless_queued_turn", turn)
+    }
+    for key in ["headless_queued_prompt", "headless_queued_turn_id", "headless_queued_at", "headless_failed", "headless_completed_turn_id"] {
+        json.remove(mut meta, key)
+    }
+    meta
+}

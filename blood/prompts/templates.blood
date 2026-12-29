@@ -1,0 +1,113 @@
+namespace prompts
+
+priv fn prompt_template_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    .Some(raw.replace("\r\n", "\n").replace("\r", "\n").trim())
+}
+
+priv fn prompt_templates(home: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let templates = json.obj([])
+    for scope in [("user", home.clone()), ("project", kc.resolve(work_dir))] {
+        let root = std.path.join(scope.1, ".klaude/prompts")
+        let entries = std.sys.Fs.list(root) ?? continue
+        entries.sort_by_key { entry => entry.name.clone() }
+        for entry in entries {
+            if entry.name.starts_with(".") || !entry.name.ends_with(".md") { continue }
+            let path = std.path.join(root, entry.name)
+            if !kc.is_file(path) { continue }
+            let .Some(content) = prompt_template_text(path) else { continue }
+            if content.is_empty() { continue }
+            let name = entry.name[0..entry.name.len() - 3].clone()
+            json.set(mut templates, name, json.obj([
+                ("name", json.s(name)), ("path", json.s(kc.resolve(path))),
+                ("content", json.s(content)), ("location", json.s(scope.0)),
+            ]))
+        }
+    }
+    templates
+}
+
+// Strip shell-style quotes without evaluating expansions or running a shell.
+priv fn prompt_template_args(raw: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let word = ""
+    let quote = std.text.Char(0u32)
+    let escaped = false
+    let started = false
+    let text = raw.trim()
+    for c in text.chars() {
+        if escaped {
+            if quote == 34 && c != 34 && c != 92 { word.push("\\") }
+            word.push_char(c)
+            escaped = false
+        } else if c == 92 && quote != 39 {
+            escaped = true
+            started = true
+        } else if quote != 0 {
+            if c == quote { quote = std.text.Char(0u32) } else { word.push_char(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            started = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started {
+                args.push(move word)
+                word = ""
+                started = false
+            }
+        } else {
+            word.push_char(c)
+            started = true
+        }
+    }
+    if escaped || quote != 0 { return text.split_whitespace() }
+    if started { args.push(move word) }
+    args
+}
+
+priv fn prompt_substitute(template: str, args: Vec<str>) -> str {
+    let matcher = regex.Matcher.compile(PROMPT_PLACEHOLDER_RE, .{}) catch {
+        regex.Refused { .. } => return template.clone(),
+    }
+    let joined = std.text.join(args, " ")
+    let out = ""
+    let cursor: u64 = 0
+    for item in matcher.captures_all(template) {
+        let .Some(span) = item.get(0) else { continue }
+        out.push(template[cursor..span.lo])
+        cursor = span.hi
+        if item.text(template, 1) is .Some(index) {
+            let i = index.parse_u64() ?? 0
+            if i > 0 && i <= args.len() && args[i - 1] != "" { out.push(args[i - 1]) }
+            else { out.push(item.text(template, 2) ?? "") }
+        } else if item.text(template, 3) is .Some(fallback) {
+            if joined == "" { out.push(fallback) } else { out.push(joined) }
+        } else if item.text(template, 4) is .Some(index) {
+            let start = std.num.min(args.len(), std.num.max(1u64, index.parse_u64() ?? args.len() + 1) - 1)
+            let count = (item.text(template, 5) ?? "").parse_u64() ?? args.len()
+            let end = start + std.num.min(args.len() - start, count)
+            out.push(std.text.join(args.slice(start, end), " "))
+        } else if item.text(template, 6) is .Some(index) {
+            let i = index.parse_u64() ?? 0
+            if i > 0 && i <= args.len() { out.push(args[i - 1]) }
+        } else { out.push(joined) }
+    }
+    out.push(template[cursor..template.len()])
+    out
+}
+
+pub fn expand_template(text: str, home: str, work_dir: str) -> str needs { std.sys.Fs } {
+    let raw = text.trim()
+    if !raw.starts_with("/") || raw.starts_with("/skill:") || raw.starts_with("//skill:") { return text.clone() }
+    let matcher = regex.Matcher.compile(PROMPT_INVOCATION_RE, .{}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let .Some(groups) = matcher.captures(raw) else { return text.clone() }
+    let .Some(name) = groups.text(raw, 1) else { return text.clone() }
+    for base in [kc.resolve(work_dir), home.clone()] {
+        let path = std.path.join(base, ".klaude/prompts/$name.md")
+        if !kc.is_file(path) { continue }
+        let .Some(content) = prompt_template_text(path) else { return text.clone() }
+        if !content.is_empty() { return prompt_substitute(content, prompt_template_args(groups.text(raw, 2) ?? "")) }
+    }
+    text.clone()
+}

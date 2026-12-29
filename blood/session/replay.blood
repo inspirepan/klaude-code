@@ -1,0 +1,188 @@
+namespace sessions
+
+// A corrected timestamp only orders frames. Consumers receive the original timestamp.
+priv struct SessionFrame {
+    at: f64,
+    event: std.json.Value,
+}
+
+@derive(Copy, Eq)
+priv enum SessionReplayTurn { Ready, Pending, Interrupted, Cancelled }
+
+priv struct SessionReplay {
+    id: str,
+    parent: std.json.Value,
+    time: f64,
+    floor: f64,
+    index: u64 = 0,
+    line: u64 = 0,
+    had_step: bool = false,
+    turn: SessionReplayTurn = .Ready,
+    last_answer: str = "",
+    waiting: Vec<std.json.Value> = [],
+    children: Set<str> = Set<str>.new(),
+    frames: Vec<SessionFrame> = [],
+}
+
+pub fn replay_time(value: std.json.Value, fallback: f64) -> f64 needs { std.sys.Clock } {
+    if value.as_f64() is .Some(n) { return n }
+    let .Some(text) = value.as_str() else { return fallback }
+    if (try std.time.parse_rfc3339(text)) is .Ok(t) {
+        return t.ns.to_f64() / 1_000_000_000.0
+    }
+    // Python writes naive datetime.now() in the current local zone.
+    let local = text.clone()
+    local.push("Z")
+    let .Ok(t) = try std.time.parse_rfc3339(local) else { return fallback }
+    let offset = std.sys.Clock.zone_offset(t) ?? 0
+    let instant = std.time.add(t, std.time.seconds(-offset)) ?? t
+    let actual = std.sys.Clock.zone_offset(instant) ?? offset
+    t.ns.to_f64() / 1_000_000_000.0 - actual.to_f64()
+}
+
+priv fn session_record(tape: SessionReplay, kind: str, fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let payload = std.json.object()
+    payload.push("session_id", json.s(tape.id))
+    payload.push("timestamp", json.f(tape.time))
+    for pair in fields { payload.push(pair.0, pair.1) }
+    json.obj([
+        ("type", json.s(kind)), ("raw_index", json.u(tape.index)), ("line_index", json.u(tape.line)),
+        ("data", payload.finish()),
+    ])
+}
+
+priv fn session_push_record(mut tape: SessionReplay, move record: std.json.Value) {
+    if record.get_view("data") is .Some(data) {
+        tape.floor = std.num.max(tape.floor, json.f64(data, "timestamp"))
+    }
+    tape.frames.push(SessionFrame { at: tape.floor, event: move record })
+}
+
+priv fn session_emit(mut tape: SessionReplay, kind: str, fields: Vec<(str, std.json.Value)>) {
+    let record = session_record(tape, kind, fields)
+    session_push_record(mut tape, move record)
+}
+
+priv fn session_start(mut tape: SessionReplay, meta: std.json.Value) {
+    let parent = tape.parent.clone()
+    session_emit(mut tape, "TaskStartEvent", [
+        ("sub_agent_state", json.get(meta, "sub_agent_state")), ("model_id", json.get(meta, "model_name")),
+        ("model_label", .Null), ("effort", json.get(meta, "model_effort")), ("parent_session_id", move parent),
+    ])
+}
+
+priv fn session_finish(mut tape: SessionReplay) {
+    if tape.turn == .Pending {
+        let result = json.s(tape.last_answer)
+        session_emit(mut tape, "TaskFinishEvent", [("task_result", move result)])
+    }
+    tape.turn = .Ready
+    tape.last_answer = ""
+}
+
+priv fn session_interrupt(mut tape: SessionReplay, show: bool) {
+    tape.turn = if tape.turn == .Pending || tape.turn == .Interrupted { .Interrupted } else { .Cancelled }
+    session_emit(mut tape, "InterruptEvent", [("show_notice", json.b(show)), ("resume_follow_ups", json.b(false))])
+}
+
+priv fn session_step_start(previous: str) -> bool {
+    match previous {
+        "" | "UserMessage" | "ToolResultMessage" | "DeveloperMessage" | "CacheHitRateEntry"
+        | "FallbackModelConfigWarnEntry" | "SideQuestionEntry" | "CompactionEntry"
+        | "InterruptEntry" | "RewindEntry" | "RetractEntry" => true,
+        _ => false,
+    }
+}
+
+priv fn session_replay_turn(mut tape: SessionReplay, meta: std.json.Value, data: std.json.Value) {
+    let source = json.str(data, "source")
+    if source == "task_completion" { return }
+    if tape.turn == .Pending && source != "bash_mode" && !operator_input(data) { return }
+    if tape.had_step {
+        session_finish(mut tape)
+        session_start(mut tape, meta)
+    }
+    tape.turn = .Ready
+}
+
+priv fn session_replay_sidecar(mut tape: SessionReplay, kind: str, data: std.json.Value) {
+    match kind {
+        "TaskMetadataItem" => {
+            let background = !json.get(data, "background_task_id").is_null()
+            let partial = json.bool(data, "is_partial")
+            session_emit(mut tape, "TaskMetadataEvent", [("metadata", data.clone()), ("is_partial", json.b(!background && partial))])
+            if !background && !partial { session_finish(mut tape) }
+        },
+        "TaskFileChangeSummaryEntry" => session_emit(mut tape, "TaskFileChangeSummaryEvent", [("summary", data.clone())]),
+        "DeveloperMessage" => session_emit(mut tape, "DeveloperMessageEvent", [("item", data.clone())]),
+        "InterruptEntry" => session_interrupt(mut tape, json.get(data, "show_notice").as_bool() ?? true),
+        "RewindEntry" => session_emit(mut tape, "RewindEvent", [
+            ("checkpoint_id", json.get(data, "checkpoint_id")), ("note", json.get(data, "note")),
+            ("rationale", json.get(data, "rationale")), ("original_user_message", json.get(data, "original_user_message")),
+            ("messages_discarded", .Null),
+        ]),
+        "CompactionEntry" => {
+            session_emit(mut tape, "CompactionStartEvent", [("reason", json.s("threshold"))])
+            session_emit(mut tape, "CompactionEndEvent", [
+                ("reason", json.s("threshold")), ("aborted", json.b(false)), ("will_retry", json.b(false)),
+                ("tokens_before", json.get(data, "tokens_before")), ("kept_from_index", json.get(data, "first_kept_index")),
+                ("summary", json.get(data, "summary")), ("kept_items_brief", json.arr(json.array(data, "kept_items_brief"))),
+            ])
+        },
+        "ForkSummaryEntry" => session_emit(mut tape, "ForkSummaryEvent", [
+            ("summary", json.get(data, "summary")), ("source_message_count", json.get(data, "source_message_count")),
+            ("tokens_before", json.get(data, "tokens_before")), ("cache_hit_rate", json.get(data, "cache_hit_rate")),
+        ]),
+        "CacheHitRateEntry" => session_emit(mut tape, "CacheHitRateEvent", [
+            ("cache_hit_rate", json.get(data, "cache_hit_rate")), ("cached_tokens", json.get(data, "cached_tokens")),
+            ("prev_step_input_tokens", json.get(data, "prev_step_input_tokens")),
+        ]),
+        "FallbackModelConfigWarnEntry" => session_emit(mut tape, "FallbackModelConfigWarnEvent", [
+            ("sub_agent_type", json.get(data, "sub_agent_type")), ("from_model", json.get(data, "from_model")),
+            ("from_provider", json.get(data, "from_provider")), ("to_model", json.get(data, "to_model")),
+            ("to_provider", json.get(data, "to_provider")), ("reason", json.get(data, "reason")),
+            ("execution_model", json.get(data, "execution_model")),
+        ]),
+        "AwaySummaryEntry" => {
+            if tape.had_step { session_finish(mut tape) }
+            session_emit(mut tape, "AwaySummaryEvent", [("text", json.get(data, "text"))])
+        },
+        "SideQuestionEntry" => session_emit(mut tape, "SideQuestionEvent", [
+            ("question", json.get(data, "question")), ("answer", json.get(data, "answer")),
+            ("cache_hit_rate", json.get(data, "cache_hit_rate")), ("request_id", json.s("")),
+        ]),
+        "PromptSuggestionEntry" => session_emit(mut tape, "PromptSuggestionReadyEvent", [("text", json.get(data, "text"))]),
+        _ => (),
+    }
+}
+
+priv fn session_user_event(mut tape: SessionReplay, data: std.json.Value, text: str, images: std.json.Value) {
+    session_emit(mut tape, "UserMessageEvent", [
+        ("content", json.s(text)), ("images", images.clone()), ("source", json.get(data, "source")),
+        ("peer_message", json.get(data, "peer_message")), ("shell_tasks", json.get(data, "shell_tasks")),
+        ("task_response", json.get(data, "task_response")),
+    ])
+}
+
+priv fn session_replay_user(mut tape: SessionReplay, data: std.json.Value) {
+    let text = kc.session_text(data)
+    if json.str(data, "source") == "bash_mode" {
+        let cmd = kc.bash_input(text)
+        if !cmd.is_empty() {
+            session_user_event(mut tape, .Null, "!$cmd", .Null)
+            session_emit(mut tape, "BashCommandStartEvent", [("command", json.s(cmd))])
+        }
+        let result = kc.bash_result(text)
+        if result.output != "" {
+            session_emit(mut tape, "BashCommandOutputDeltaEvent", [("content", json.s(result.output))])
+        }
+        session_emit(mut tape, "BashCommandEndEvent", [("exit_code", if result.code is .Some(rc) { json.i(rc) } else { .Null }), ("cancelled", json.b(result.cancelled))])
+        return
+    }
+    let images: Vec<std.json.Value> = []
+    for part in json.array(data, "parts") {
+        let kind = json.str(part, "type")
+        if kind == "image_url" || kind == "image_file" { images.push(part.clone()) }
+    }
+    session_user_event(mut tape, data, text, if images.is_empty() { .Null } else { json.arr(images) })
+}

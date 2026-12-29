@@ -1,0 +1,166 @@
+namespace llm
+
+priv fn llm_google_content(role: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    json.obj([("role", json.s(role)), ("parts", json.arr(parts))])
+}
+
+priv fn llm_google_mime(uri: str) -> str {
+    let url = std.text.ascii_lower_str(uri)
+    if url.ends_with(".jpg") || url.ends_with(".jpeg") { return "image/jpeg" }
+    for ext in ["png", "gif", "webp", "avif", "heic"] {
+        if url.ends_with(".$ext") { return "image/$ext" }
+    }
+    ""
+}
+
+priv fn llm_google_image(url: str, tool: bool) -> std.json.Value {
+    // The SDK serializes nested Blob and FunctionResponsePart with their Python field names.
+    if url.starts_with("data:") {
+        let pair = llm_inline(url)
+        let blob = json.obj([("mime_type", json.s(pair.0)), ("data", json.s(pair.1))])
+        if tool { return json.obj([("inline_data", blob)]) }
+        return json.obj([("inlineData", blob)])
+    }
+    let file = json.obj([("file_uri", json.s(url))])
+    if tool {
+        let mime = llm_google_mime(url)
+        if mime == "" && !url.contains("generativelanguage.googleapis.com/") { return .Null }
+        llm_string(mut file, "mime_type", mime)
+        return json.obj([("file_data", file)])
+    }
+    json.obj([("fileData", file)])
+}
+
+priv fn llm_google_user(msg: LlmInput) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    for p in msg.parts {
+        if json.str(p, "type") == "text" { parts.push(json.obj([("text", json.get(p, "text"))])) }
+        else if llm_is_image(p) { parts.push(llm_google_image(json.str(p, "url"), false)) }
+    }
+    if parts.len() == 0 { parts.push(json.obj([("text", json.s(""))])) }
+    llm_google_content("user", parts)
+}
+
+priv fn llm_google_assistant(msg: LlmInput, id: str) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    for p in msg.parts {
+        match json.str(p, "type") {
+            "thinking_text" if llm_native(p, id) => {
+                parts.push(json.obj([("thought", json.b(true)), ("text", json.get(p, "text"))]))
+            },
+            "thinking_signature" if llm_native(p, id) && json.str(p, "format") == "google" => {
+                let bytes = std.enc.base64_decode_vec(json.str(p, "signature"), .Standard) ?? []
+                if bytes.len() == 0 { continue }
+                if json.bool(p, "standalone") { parts.push(json.obj([("text", json.s(""))])) }
+                let n = parts.len()
+                if n > 0 { json.set(mut parts[n - 1], "thoughtSignature", json.s(std.enc.base64_str(bytes.view_of(), .Standard))) }
+            },
+            "text" => parts.push(json.obj([("text", json.get(p, "text"))])),
+            "tool_call" => {
+                let call = json.obj([("name", json.get(p, "tool_name")), ("args", llm_args(p))])
+                parts.push(json.obj([("functionCall", call)]))
+            },
+            _ => ()
+        }
+    }
+    let foreign = llm_foreign_thoughts(msg.parts, id)
+    if foreign != "" { parts.insert(0, json.obj([("text", json.s(foreign))])) ?? () }
+    if parts.len() == 0 { .Null } else { llm_google_content("model", parts) }
+}
+
+priv fn llm_google_tool(msg: LlmInput, native: bool, mut extras: Vec<std.json.Value>) -> std.json.Value {
+    let images: Vec<std.json.Value> = []
+    for part in msg.parts {
+        if !llm_is_image(part) { continue }
+        let url = json.str(part, "url")
+        let nested = llm_google_image(url, true)
+        if nested is .Null { continue }
+        if native { images.push(move nested) }
+        else { images.push(llm_google_image(url, false)) }
+    }
+    let result = if msg.output.trim() != "" { msg.output.clone() }
+        else if images.len() > 0 { "(see attached image)" } else { "" }
+    let response = if msg.failed { json.obj([("error", json.s(result))]) } else { json.obj([("output", json.s(result))]) }
+    let item = json.obj([("name", json.s(msg.tool_name)), ("response", response)])
+    if images.len() > 0 {
+        if native { json.set(mut item, "parts", json.arr(images)) }
+        else {
+            images.insert(0, json.obj([("text", json.s("Tool result image:"))])) ?? ()
+            extras.push(llm_google_content("user", images))
+        }
+    }
+    json.obj([("functionResponse", item)])
+}
+
+priv fn llm_google_history(history: Vec<LlmInput>, id: str) -> std.json.Value {
+    let contents: Vec<std.json.Value> = []
+    let tools: Vec<std.json.Value> = []
+    let extras: Vec<std.json.Value> = []
+    let native = strings.contains_any(std.text.ascii_lower_str(id), ["gemini-3", "gemini-4"])
+    for msg in history {
+        if msg.role == "tool" {
+            tools.push(llm_google_tool(msg, native, mut extras))
+            continue
+        }
+        if msg.role != "user" && msg.role != "assistant" { continue }
+        if tools.len() > 0 {
+            contents.push(llm_google_content("user", tools))
+            contents.append_move(move extras)
+            tools = []
+            extras = []
+        }
+        if msg.role == "user" { contents.push(llm_google_user(msg)) }
+        else {
+            let reply = llm_google_assistant(msg, id)
+            if !(reply is .Null) { contents.push(move reply) }
+        }
+    }
+    if tools.len() > 0 {
+        contents.push(llm_google_content("user", tools))
+        contents.append_move(move extras)
+    }
+    json.arr(contents)
+}
+
+priv fn llm_google(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>) -> std.json.Value {
+    let id = json.str(model, "model_id")
+    let lower = std.text.ascii_lower_str(id)
+    let g4 = lower.contains("gemini-4")
+    let config = json.obj([("maxOutputTokens", llm_max_tokens(model))])
+    if !g4 { llm_option(mut config, "temperature", json.get(model, "temperature")) }
+    if g4 || strings.contains_any(lower, ["gemini-3", "gemini-2.5-pro"]) {
+        let thinking = json.get(model, "thinking")
+        let options = json.obj([("include_thoughts", json.b(true))])
+        let effort = if g4 { llm_gemini4_effort(id, thinking) } else { json.str(thinking, "reasoning_effort") }
+        if !g4 && json.i64(thinking, "budget_tokens") != 0 {
+            json.set(mut options, "thinking_budget", json.get(thinking, "budget_tokens"))
+        }
+        if !g4 && effort == "xhigh" { effort = "high" }
+        if effort == "none" { effort = "minimal" }
+        if strings.one_of(effort, ["minimal", "low", "medium", "high", "xhigh"]) {
+            json.set(mut options, "thinking_level", json.s(std.text.ascii_upper_str(effort)))
+        }
+        json.set(mut config, "thinkingConfig", options)
+    }
+    let body = json.obj([("generationConfig", config)])
+    let prompt = kc.llm_system(system)
+    if prompt != "" {
+        let instruction = llm_google_content("user", [json.obj([("text", json.s(prompt))])])
+        json.set(mut body, "systemInstruction", instruction)
+    }
+    if tools.len() > 0 {
+        let declarations: Vec<std.json.Value> = []
+        for tool in tools {
+            declarations.push(json.obj([
+                ("name", json.get(tool, "name")), ("description", json.get(tool, "description")),
+                ("parameters_json_schema", llm_schema(tool)),
+            ]))
+        }
+        json.set(mut body, "tools", json.arr([json.obj([("functionDeclarations", json.arr(declarations))])]))
+        json.set(mut body, "toolConfig", json.obj([("functionCallingConfig", json.obj([("mode", json.s("AUTO"))]))]))
+    }
+    let contents = llm_google_history(history, id)
+    if contents.len() == 0 { return llm_invalid("contents are required.") }
+    json.set(mut body, "contents", contents)
+    body
+}

@@ -1,0 +1,14 @@
+namespace json
+
+test "object access preserves null, empty arrays and nested JSON" {
+    let v = obj([("a", s("原文")), ("b", arr([u(12), b(true)])), ("c", .Null)])
+    assert has(v, "c") && !has(v, "missing")
+    set(mut v, "a", s("edited"))
+    set(mut v, "d", arr([]))
+    remove(mut v, "c")
+    assert v.encode() == r#"{"a":"edited","b":[12,true],"d":[]}"#
+    assert parse(pretty(v)) == v
+    assert array(v, "b").len() == 2
+    assert str(v, "a") == "edited"
+    assert keys(v).len() == 3
+}

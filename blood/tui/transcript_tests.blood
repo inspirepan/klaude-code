@@ -1,0 +1,236 @@
+namespace tui
+
+test "final assistant supersedes deltas and compact tools stay contiguous" {
+    let ui = new("/tmp", "/work", "main")
+    let events = json.items(json.parse(r#"[
+      {"type":"UserMessage","data":{"parts":[{"type":"text","text":"local-play"}]}},
+      {"type":"thinking","text":"thinking"},
+      {"type":"text","text":"an"},
+      {"type":"text","text":"swer"},
+      {"type":"AssistantMessage","data":{"parts":[{"type":"thinking_text","text":"thinking"},{"type":"text","text":"answer"},{"type":"tool_call","tool_name":"Bash","call_id":"one","arguments_json":"{\"command\":\"pwd\",\"description\":\"List output\"}"}]}},
+      {"type":"ToolResultMessage","data":{"call_id":"one","status":"success","output_text":"/work"}},
+      {"type":"ThinkingDeltaEvent","data":{"content":"between"}},
+      {"type":"ThinkingEndEvent","data":{}},
+      {"type":"ToolCallEvent","data":{"tool_name":"Read","tool_call_id":"two","arguments":"{\"file_path\":\"/work/README.md\"}"}},
+      {"type":"ToolResultEvent","data":{"tool_call_id":"two","status":"success","result":"contents"}},
+      {"type":"ErrorEvent","data":{"can_retry":true,"error_message":"Retrying"}},
+      {"type":"UserMessageEvent","data":{"content":"raw","source":"peer_message","peer_message":{"body":"ready","sender_label":"peer"}}},
+      {"type":"AssistantTextDeltaEvent","data":{"content":"all done"}}
+    ]"#))
+    history(mut ui, events)
+    let style = TuiStyle { theme: .Plain, width: 100, work_dir: "/work" }
+    let group = TuiGroup.Empty
+    let rows: Vec<str> = []
+    for e in ui.tape.entries { tui_append(mut rows, tui_render_entry(e, style, mut group)) }
+    let text = std.text.join(rows, "\n")
+    assert text.count("answer") == 1
+    assert !text.contains("thinking") && !text.contains("between")
+    assert text.contains("pwd ✓\n  → Read    README.md ✓\n✘ Retrying\n  › peer · Received")
+    assert text.contains("ready")
+    assert text.ends_with("\n\n● all done")
+    assert ui.tape.users == 1 && ui.tape.calls.len() == 0
+}
+
+test "native deltas and protocol events flush only their own session" {
+    let ui = new("", "", "main")
+    ui.screen.dirty = false
+    apply_event(mut ui, .Thinking { session_id: "main", text: "plan" })
+    apply_event(mut ui, .Text { session_id: "", text: "answer" })
+    apply_event(mut ui, .Thinking { session_id: "child", text: "check" })
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"AssistantTextDeltaEvent","data":{"session_id":"child","content":"read"}}"#)))
+    apply_event(mut ui, .Error { session_id: "child", text: "failed" })
+    assert ui.screen.dirty && ui.tape.last_error == "" && ui.tape.live.len() == 1
+    assert ui.tape.live[0].text == "answer" && ui.tape.live[0].thinking == "plan"
+    assert ui.tape.entries.len() == 3 && ui.tape.entries[0].kind == .Thinking && ui.tape.entries[0].text == "check"
+    assert ui.tape.entries[1].kind == .Assistant && ui.tape.entries[1].text == "read"
+    assert ui.tape.entries[2].kind == .Error && ui.tape.entries[2].child == "child"
+    apply_event(mut ui, .Notice { session_id: "main", text: "done" })
+    assert ui.tape.entries.len() == 6 && ui.tape.entries[5].kind == .Notice && ui.tape.entries[5].child == ""
+    assert ui.tape.live[0].text == "" && ui.tape.last_error == ""
+    apply_event(mut ui, .Error { session_id: "main", text: "main error" })
+    assert ui.tape.last_error == "main error" && ui.tape.raw == 0
+}
+
+test "child tools preserve the main stream and child rows use the margin" {
+    let ui = new("", "", "main")
+    apply_event(mut ui, .Text { session_id: "", text: "main " })
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","session_id":"child","name":"Read","call_id":"x","args":{"path":"x.md"}}"#)))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool_result","session_id":"child","call_id":"x","status":"success","text":"child"}"#)))
+    apply_event(mut ui, .Text { session_id: "", text: "answer" })
+    assert ui.tape.live[0].text == "main answer"
+    let style = TuiStyle { theme: .Plain, expanded: true }
+    let group = TuiGroup.Empty
+    let lines = tui_render_entry(ui.tape.entries[0], style, mut group)
+    assert lines[0].starts_with("▌ → Read")
+    assert lines[1].starts_with("▌ ")
+}
+
+test "summary and diff expansion are independent of transcript detail" {
+    let entry = TuiEntry { kind: .Summary, text: std.text.repeat("line  \n", 17) }
+    assert tui_summary(entry, TuiStyle { expanded: true, theme: .Plain }).len() == 17
+    assert tui_summary(entry, TuiStyle { details: true, theme: .Plain }).len() == 18
+    let diff = json.parse(r#"{"file_path":"file.blood","change_type":"add","lines":[{},{}]}"#)
+    assert tui_fold_limit(diff, true) == 0
+    assert tui_fold_limit(diff, false) == 2
+    let message = std.text.repeat("error\n", 8)
+    assert tui_errors(message, TuiStyle { theme: .Plain })[3] == "  … (more 2 lines)"
+}
+
+test "streamed Markdown code fences and injected terminal controls" {
+    let style = TuiStyle { theme: .Plain, width: 40 }
+    let open = tui_markdown("## Answer\n\n**Hi**\n\n```go\nfmt.Println(\"中\")", style, "●")
+    assert open[0] == "● ▶ Answer"
+    assert open[2] == "    Hi"
+    assert open[open.len() - 1].contains("中")
+    let closed = tui_markdown("```\nhello\n```", style, "●")
+    assert closed.len() == 3 && closed[2].contains("─")
+    let safe = tui_markdown("visible\x1b]52;c;DO_NOT_COPY\x07\x1b[2J", style, "●")
+    assert safe == ["● visible"]
+}
+
+test "inclusive usage and legacy Bedrock records remain distinct" {
+    let usage = json.parse(r#"{"input_tokens":1400,"cached_tokens":500,"cache_write_tokens":300,"output_tokens":300,"reasoning_tokens":30}"#)
+    assert tui_usage(usage, true) == "↑600 ◎500 ⊕300 ↓270 ∵30"
+    json.set(mut usage, "input_tokens", json.u(300))
+    assert tui_usage(usage, true) == "↑300 ◎500 ⊕300 ↓270 ∵30"
+}
+
+test "resume token is validated and only the MAC reaches the terminal" {
+    assert tui_resume_token("short") == ""
+    assert tui_resume_token("invalid value with whitespace") == ""
+    let token = "fake-test-token-abcdefghijklmnop"
+    assert tui_resume_token(token) == token
+    let clear = tui_resume_sequence(token, 1234, 1700000000, "")
+    assert clear.starts_with("\x1b]7577;pid=1234:time=1700000000:clear=1:mac=")
+    assert !clear.contains(token)
+    assert tui_supports("7501;?:states=idle,done", "states", "idle")
+    assert !tui_supports("7501;?:states=idle,done", "states", "blocked")
+}
+
+test "rewind and compaction handle both raw and replayed summaries" {
+    let ui = new("", "/work", "main")
+    let style = TuiStyle { theme: .Plain }
+    let data = json.parse(r#"{"summary":"**plan**","tokens_before":1000,"cache_hit_rate":0,"source_message_count":1}"#)
+    for kind in ["ForkSummaryEvent", "ForkSummaryEntry"] {
+        history(mut ui, [json.obj([("type", json.s(kind)), ("data", data.clone())])])
+        let lines = tui_entry_body(ui.tape.entries[0], style)
+        assert tui_width(lines[0]) == style.width && lines[0].contains("Rewind Summary")
+        assert lines[2] == "  Summarized 1 message · ~1k tokens"
+        assert lines[4] == "    plan" && lines[6] == "  cache hit 0%"
+    }
+    let summary = json.parse(r#"{"type":"CompactionEndEvent","data":{"summary":"<summary>plan</summary>",
+        "kept_items_brief":[["User",1,"a"],["Read",1,"a"],["Assistant",1,"b"],["Bash",1,"foo"],["Read",1,"b"]]}}"#)
+    history(mut ui, [summary])
+    assert tui_entry_body(ui.tape.entries[0], style) == [
+        "※ Context Compacted", "  plan", "  Kept uncompacted: Read x 2, Bash"
+    ]
+}
+
+test "ToolLongRunningEvent keeps the current tool active and suppresses Agent warnings" {
+    let ui = new("", "/work", "main")
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","name":"Bash","call_id":"one"}"#)))
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolLongRunningEvent","data":{"tool_name":"Agent","elapsed_seconds":300}}"#)))
+    assert ui.tape.entries.is_empty()
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolLongRunningEvent","data":{"tool_name":"Bash","tool_call_id":"one","elapsed_seconds":300.9}}"#)))
+    assert ui.tape.entries.len() == 1 && ui.tape.entries[0].kind == .Notice
+    assert ui.tape.entries[0].text == "Warning: Bash has been running for 5m00s"
+    assert ui.tape.calls.len() == 1
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolResultEvent","data":{"tool_call_id":"one","status":"success","result":"done"}}"#)))
+    assert ui.tape.calls.is_empty() && ui.tape.entries.len() == 2
+}
+
+
+test "footer accumulates settled main responses and uses only the latest context window" {
+    let ui = new("", "", "main")
+    let first = json.parse(r#"{"type":"AssistantMessage","data":{"session_id":"main","usage":{
+        "input_tokens":300,"cached_tokens":500,"cache_write_tokens":100,"output_tokens":100,"reasoning_tokens":45,
+        "context_limit":96000,"context_size":3000,"input_cost":0.125}}}"#)
+    let second = json.parse(r#"{"type":"AssistantMessage","data":{"session_id":"main","usage":{
+        "input_tokens":1100,"cached_tokens":600,"output_tokens":120,"reasoning_tokens":25,
+        "context_limit":12000,"max_tokens":2000,"context_size":2000,"output_cost":0.075}}}"#)
+    let events: Vec<std.json.Value> = [first.clone(), json.parse(r#"{"type":"CompactionEntry","data":{"summary":"done"}}"#), second.clone(),
+        json.parse(r#"{"type":"AssistantMessage","data":{"session_id":"child","usage":{"input_tokens":4012}}}"#),
+        json.parse(r#"{"type":"AssistantMessage","data":{"stop_reason":"error","usage":{"output_tokens":100}}}"#),
+        json.parse(r#"{"type":"CacheHitRateEntry","data":{"cache_hit_rate":0.78}}"#),
+        json.parse(r#"{"type":"TaskMetadataItem","data":{"main_agent":{"usage":{"input_tokens":8000}}}}"#)]
+    let expected = "in 800 · cache 1.1k (78%) · cache+ 100 · out 150 · thought 70 · 2k/10k (20.0%) · compact 1 · cost $$0.2000"
+    for event in events { apply_event(mut ui, .Protocol(event.clone())) }
+    let fallback = json.get(json.get(second, "data"), "usage")
+    assert tui_footer_usage(ui.tape.usage, fallback, 160) == expected
+    assert tui_footer_usage(ui.tape.usage, fallback, 80).starts_with("↑800 ◎1.1k ⊕100 ↓150 ∵70 · 2k/10k")
+    history(mut ui, events)
+    assert tui_footer_usage(ui.tape.usage, fallback, 160) == expected
+    retracted(mut ui, [first], "")
+    assert tui_footer_usage(ui.tape.usage, fallback, 160).starts_with("in 300 · cache 500")
+    assert ui.tape.usage.compactions == 0
+    status(mut ui, json.obj([("usage", fallback)]))
+    status(mut ui, json.obj([("session_id", json.s("new"))]))
+    assert tui_footer_usage(ui.tape.usage, ui.live.usage, 160) == ""
+}
+
+test "replay usage events exclude child tokens and replace a repeated child cost snapshot" {
+    let ui = new("", "", "main")
+    let update = json.parse(r#"{"type":"TaskMetadataEvent","data":{"metadata":{"background_task_id":"child",
+        "sub_agent_task_metadata":[{"usage":{"currency":"CNY","output_cost":0.4}}]}}}"#)
+    history(mut ui, [
+        json.parse(r#"{"type":"UsageEvent","data":{"usage":{"input_tokens":100,"output_tokens":32,"input_cost":0.03}}}"#),
+        json.parse(r#"{"type":"UsageEvent","data":{"session_id":"child","usage":{"input_tokens":100,"input_cost":0.2}}}"#),
+        json.parse(r#"{"type":"TaskMetadataEvent","data":{"metadata":{"background_task_id":"child",
+            "sub_agent_task_metadata":[{"usage":{"currency":"CNY","output_cost":0.1}}]}}}"#),
+        update.clone(), update.clone()
+    ])
+    assert tui_footer_usage(ui.tape.usage, .Null, 100) == "in 100 · out 32 · cost ¥0.4000 $$0.0300"
+}
+
+test "legacy rewind previews preserve the target and crop at Unicode character boundaries" {
+    let ui = new("", "/work", "main")
+    let style = TuiStyle { theme: .Plain }
+    let data = json.parse(r#"{"checkpoint_id":3,"note":"**First**","rationale":"**Why**","original_user_message":"**literal**","messages_discarded":5}"#)
+    for kind in ["RewindEntry", "RewindEvent"] {
+        history(mut ui, [json.obj([("type", json.s(kind)), ("data", data.clone())])])
+        let rows = tui_entry_body(ui.tape.entries[0], style)
+        assert tui_width(rows[0]) == style.width && rows[0].contains("Rewound to Checkpoint 3")
+        assert rows[2] == "  Discarded 5 messages"
+        assert rows[3] == "  Rationale:" && rows[4] == "    Why"
+        assert rows[5] == "  Returned to:" && rows[6] == "    **literal**"
+        assert rows[7] == "  Summary:" && rows[8] == "    First"
+    }
+    let boundary = std.text.repeat("界", 200)
+    assert tui_rewind_preview(boundary, 200) == boundary
+    assert tui_rewind_preview("${boundary}过长", 200) == "$boundary..."
+}
+
+test "interleaved agents keep separate parser tails and same-ID calls through out-of-order finishes" {
+    let ui = new("", "/work", "main")
+    ui.style = TuiStyle { theme: .Plain, expanded: true }
+    ui.screen.replay = false
+    status(mut ui, json.obj([("busy", json.b(true))]))
+    for id in ["main","alpha","beta"] {
+        apply_event(mut ui, .Text { session_id: id.clone(), text: "**$id" })
+    }
+    assert tui_live_content(mut ui) == ["● **main", "▌ ● **alpha", "▌ ● **beta"]
+    for id in ["beta", "alpha"] {
+        apply_event(mut ui, .Text { session_id: id.clone(), text: "**" })
+    }
+    assert tui_live_content(mut ui) == ["● **main", "▌ ● alpha", "▌ ● beta"]
+    for id in ["alpha","beta"] {
+        let args = json.obj([("file_path", json.s("$id.md"))])
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("tool")), ("session_id", json.s(id)), ("name", json.s("Read")),
+            ("args", args), ("call_id", json.s("one"))])))
+    }
+    for id in ["beta","alpha"] {
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("tool_result")), ("session_id", json.s(id)), ("call_id", json.s("one")),
+            ("status", json.s("success")), ("text", json.s(id))])))
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("TaskFinishEvent")), ("session_id", json.s(id))])))
+    }
+    assert ui.busy && ui.tape.live.len() == 1 && ui.tape.calls.is_empty()
+    assert ui.tape.entries.len() == 4 && ui.tape.raw == 0
+    for i in 2..4 {
+        let row = ui.tape.entries[i]
+        assert json.str(row.args, "file_path") == "${row.child}.md" && row.text == row.child
+    }
+    assert tui_live_content(mut ui) == ["● **main"]
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"text_end"}"#)))
+    apply_event(mut ui, .Text { session_id: "", text: "second" })
+    assert tui_live_content(mut ui) == ["● second"]
+}

@@ -1,0 +1,52 @@
+namespace retrieval
+
+priv fn retrieval_test_join(mut task: Task) needs { std.sys.Clock, std.test.Asserts } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !poll(mut task) {
+        assert std.sys.Clock.now() < deadline
+        std.time.sleep(std.time.millis(2))
+    }
+    assert poll(mut task)
+    assert task.state is .Ready(_)
+}
+
+test "retrieval workers share a cache across fetch and search while exposing opaque handles" {
+    provide { std.sys.Host, std.sys.Threads.Live, Cache.Memory } {
+        let config = retrieval_test_config(["exa"])
+        let jobs: Vec<Task> = []
+        // A blocked URL and an invalid key cannot make remote requests even on a cache miss.
+        let url = "http://127.0.0.1/test"
+        let safe = json.parse(r#"{"web_search":{"providers":[{"provider":"exa","api_key":"invalid\nkey"}]}}"#)
+        Cache.set("fetch|$url", "cached page", std.sys.Clock.now())
+        Cache.set("search|exa|words|10", "cached matches", std.sys.Clock.now())
+        for _ in 0..6 {
+            jobs.push(start("WebSearch", json.obj([("query", json.s("Words"))]), safe, "/fixture"))
+            jobs.push(start("WebFetch", json.obj([("url", json.s(url))]), config, "/fixture"))
+        }
+        for i in 0..jobs.len() {
+            assert jobs[i].state is .Running(_)
+            retrieval_test_join(mut jobs[i])
+            let result = jobs[i].result()
+            assert json.str(result, "status") == "success"
+            if i % 2 == 0 {
+                assert json.str(result, "output_text") == "cached matches"
+                assert json.str(json.get(result, "ui_extra"), "provider") == "exa"
+            } else {
+                assert json.str(result, "output_text") == "cached page"
+            }
+            cancel(jobs[i])
+        }
+    }
+}
+
+test "retrieval worker thread failures and blocked addresses are complete tool results" {
+    provide { std.sys.Host, Cache.Memory } {
+        let args = json.obj([("url", json.s("http://127.0.0.1/"))])
+        let denied = provide { std.sys.Threads.Denied } { start("WebFetch", args, .Null, "/fixture") }
+        assert poll(mut denied) && json.str(denied.result(), "status") == "error"
+        assert json.str(denied.result(), "output_text").contains("Could not start")
+        let blocked = provide { std.sys.Threads.Live } { start("WebFetch", args, .Null, "/fixture") }
+        retrieval_test_join(mut blocked)
+        assert json.str(blocked.result(), "output_text").contains("Blocked by security policy")
+    }
+}

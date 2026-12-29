@@ -1,0 +1,94 @@
+namespace shell
+
+priv const SHELL_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024
+
+priv struct ShellFiles {
+    log: std.os.Fd
+    out: std.os.Fd
+    err: std.os.Fd
+}
+
+priv fn shell_open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+}
+
+priv fn shell_create_files(base: str) -> ShellFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = shell_open_file("$base.log")?
+    errdefer {
+        std.sys.Fs.close_quiet(move log)
+        let _ = try std.sys.Fs.remove("$base.log")
+    }
+    let out = shell_open_file("$base.stdout")?
+    errdefer {
+        std.sys.Fs.close_quiet(move out)
+        let _ = try std.sys.Fs.remove("$base.stdout")
+    }
+    let err = shell_open_file("$base.stderr")?
+    ShellFiles { log, out, err }
+}
+
+priv fn shell_close_files(move files: ShellFiles) needs { std.sys.Fs } {
+    let ShellFiles { log, out, err } = move files
+    std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.close_quiet(move err)
+}
+
+priv fn shell_sync(files: ShellFiles) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(files.log, .Ordered)?
+    std.sys.Fs.sync(files.out, .Ordered)?
+    std.sys.Fs.sync(files.err, .Ordered)?
+}
+
+priv struct ShellStream {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+}
+
+@derive(Copy)
+priv struct ShellQuota {
+    raw: u64 = 0
+    merged: u64 = 0
+    limit: u64 = SHELL_OUTPUT_LIMIT
+    exceeded: bool = false
+}
+
+priv fn shell_merge(mut stream: ShellStream, log: std.os.Fd, mut quota: ShellQuota, flush: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = stream.bytes.view_of()
+    let end = if flush { data.len } else { std.bytes.utf8_safe_prefix_len(data, data.len) }
+    if end == 0 { return }
+    let text = std.text.from_utf8_lossy(data[0..end])
+    let space = quota.limit - quota.merged
+    let take = if text.len > space { text.floor_char_boundary(space) } else { text.len }
+    if take < text.len { quota.exceeded = true }
+    std.sys.Fs.write_all(log, text[0..take])?
+    quota.merged += take
+    stream.bytes.consume(end)
+}
+
+priv fn shell_drain(mut child: std.sys.IoChild, mut stream: ShellStream, stderr: bool, files: ShellFiles, mut quota: ShellQuota)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if stream.eof || quota.exceeded { return false }
+    let before = stream.bytes.len()
+    let n = try {
+        if stderr { child.read_stderr_within(mut stream.bytes, 0)? }
+        else { child.read_stdout_within(mut stream.bytes, 0)? }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        _ => ?,
+    }
+    stream.eof = n == 0
+    let used = std.num.min(n, quota.limit - quota.raw)
+    if n > used {
+        quota.exceeded = true
+        stream.bytes.truncate(before + used)
+    }
+    if used > 0 {
+        let raw = stream.bytes.view_range(before, before + used)
+        if stderr { std.sys.Fs.write_all(files.err, raw)? } else { std.sys.Fs.write_all(files.out, raw)? }
+        quota.raw += used
+    }
+    shell_merge(mut stream, files.log, mut quota, stream.eof || quota.exceeded)?
+    n > 0
+}

@@ -26,12 +26,32 @@ jobs:
         run: make ruff-check typecheck imports
 
       - name: Python format
-        run: |
-          uv run ruff check --fix .
-          uv run ruff format .
-
-      - name: Verify formatting changes committed
-        run: git diff --exit-code
+        run: make format-check
 
       - name: Python test
-        run: uv run pytest -m "not network"
+        run: make test
+
+  blood:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "12.31.0"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+
+      - name: Build, test and package the native CLI
+        run: make blood-check test-blood blood-package
+
+      - name: Check the shared viewer
+        run: |
+          pnpm --dir web run typecheck
+          pnpm --dir web run test

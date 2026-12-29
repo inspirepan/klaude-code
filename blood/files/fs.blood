@@ -1,0 +1,274 @@
+namespace files
+
+priv struct FileError { message: str }
+priv const FILE_EDIT_MAX_BYTES: u64 = 1_073_741_824
+priv const FILE_NEEDS_READ: str = "File has not been read yet. Read it first before writing to it."
+priv const FILE_CHANGED: str = "File has been modified externally. Either by user or a linter. Read it first before writing to it."
+priv const FILE_BOM: str = "\u{feff}"
+
+priv fn file_problem(message: str) -> FileError {
+    FileError { message: "<tool_use_error>$message</tool_use_error>" }
+}
+
+priv fn file_io_message(kind: std.sys.IoKind, path: str) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT, .Denied => std.os.EACCES, .NotPermitted => std.os.EPERM,
+        .Exists => std.os.EEXIST, .NotDir => std.os.ENOTDIR, .IsDir => std.os.EISDIR,
+        .NotEmpty => std.os.ENOTEMPTY, .Invalid => std.os.EINVAL, .Other { code } => code,
+        _ => return "$kind: $path",
+    }
+    let escaped = path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    let quoted = if escaped.contains("'") && !escaped.contains("\"") { "\"$escaped\"" }
+                 else { let body = escaped.replace("'", "\\'"); "'$body'" }
+    "[Errno $code] $kind: $quoted"
+}
+
+priv fn file_decimal(n: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(n, places)
+}
+
+priv fn file_env_limit(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return fallback }
+    let n = raw.trim().parse_i64() ?? return fallback
+    std.num.max(n, 0).to_u64()
+}
+
+priv fn file_parent(path: str) -> str { std.path.parent(path) ?? "" }
+priv fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn file_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .Dir
+}
+
+priv fn file_same(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id() is .Some(id) && b.file_id() == .Some(id)
+}
+
+priv fn file_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => .None,
+        e => fail e,
+    }
+}
+
+priv fn file_ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            // Distinguish a conflicting leaf from an intermediate non-directory.
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            if st.kind != .Dir { fail std.sys.io(.Exists, path) }
+        },
+        _ => ?,
+    }
+}
+
+// Path.resolve(strict=False) also handles a missing or non-directory component before '..'.
+priv fn file_realpath(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(full) => return full,
+        .Err(err) => if !(err.kind is .NotFound | .NotDir) { fail err },
+    }
+    let walk = std.path.resolve_start_in(std.path.host_flavor(), "", path)
+    while std.path.resolve_next(mut walk) is .Some(part) {
+        let st = std.sys.Fs.lstat(part) catch {
+            std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => continue,
+            e => fail e,
+        }
+        if st.kind == .Symlink { std.path.resolve_link(mut walk, std.sys.Fs.read_link(part)?, path)? }
+    }
+    std.path.resolve_finish(walk)
+}
+
+// Only a relative patch path must remain inside the resolved workspace.
+priv fn file_resolve(raw: str, root: str, strict: bool) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+    if !std.path.is_abs(root) { fail file_problem("Expected an absolute work_dir") }
+    let absolute = std.path.is_abs(raw)
+    let home_path = raw == "~" || raw.starts_with("~/")
+    let joined = if absolute { raw.clone() } else if home_path {
+        let home = kc.home()
+        if !std.path.is_abs(home) { fail file_problem("Cannot resolve home directory") }
+        if raw == "~" { home } else { std.path.join(home, raw[2..raw.len].clone()) }
+    } else {
+        std.path.join(root, raw)
+    }
+    let path = file_realpath(joined)?
+    if strict && !absolute && !home_path {
+        let base = std.sys.Fs.resolve(root)?
+        if path != base && !std.path.is_under_in(std.path.host_flavor(), path, base) {
+            fail FileError { message: "Path escapes workspace: $raw" }
+        }
+    }
+    path
+}
+
+priv fn file_session_dir(root: str, session_id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if session_id == "" || session_id == "." || session_id == ".." || file_name(session_id) != session_id {
+        return ""
+    }
+    if !std.path.is_abs(root) { return "" }
+    let resolved = std.sys.Fs.resolve(root) ?? return ""
+    let key = resolved.trim_matches("/").replace("/", "-")
+    let home = kc.home()
+    if !std.path.is_abs(home) { return "" }
+    std.path.join(home, ".klaude/projects/$key/sessions/$session_id")
+}
+
+priv fn file_blocked(path: str) -> bool {
+    if path.starts_with("/proc/") {
+        return path.ends_with("/fd/0") || path.ends_with("/fd/1") || path.ends_with("/fd/2")
+    }
+    match path {
+        "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/full" | "/dev/stdin" |
+        "/dev/tty" | "/dev/console" | "/dev/stdout" | "/dev/stderr" | "/dev/fd/0" |
+        "/dev/fd/1" | "/dev/fd/2" => true,
+        _ => false,
+    }
+}
+
+priv fn file_is_image(path: str) -> bool {
+    match (std.path.extension(path) ?? "").lower() {
+        "jpg" | "jpeg" | "gif" | "webp" | "png" => true,
+        _ => false,
+    }
+}
+
+priv fn file_lf(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn file_sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+@derive(Copy)
+priv struct FileFormat {
+    bom: bool = false
+    utf16: bool = false
+    crlf: bool = false
+}
+
+priv struct FileText { content: str = "", format: FileFormat = FileFormat {} }
+
+priv fn file_decode_utf16(data: [u8], strict: bool) -> str fails { std.Malformed } {
+    let units = Vec.with_capacity<u16>(data.len / 2)
+    for i in 0..(data.len / 2) { units.push(std.bytes.load_u16_le(data, i * 2)) }
+    if strict {
+        let decoded = std.utf16.utf16_to_utf8_strict(units.view_of())?
+        if data.len % 2 != 0 { fail std.Malformed { at: units.len() } }
+        return decoded
+    }
+    let result = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    if data.len % 2 != 0 && (units.is_empty() || !std.utf16.is_high_surrogate(units[units.len() - 1])) {
+        result.push("�")
+    }
+    result
+}
+
+priv fn file_decode_error(bytes: [u8], at: u64, utf16: bool) -> FileError {
+    let codec = if utf16 { "utf-16-le" } else { "utf-8" }
+    let start = if utf16 { at * 2 } else { std.bytes.utf8_safe_prefix_len(bytes, at) }
+    if start >= bytes.len { return FileError { message: "invalid text encoding" } }
+    let stop = start + 1
+    let reason = if utf16 {
+        if start + 1 == bytes.len { "truncated data" }
+        else {
+            stop = start + 2
+            let high = std.utf16.is_high_surrogate(std.bytes.load_u16_le(bytes, start))
+            if !high { "illegal encoding" }
+            else if start + 4 > bytes.len { stop = bytes.len; "unexpected end of data" }
+            else { "illegal UTF-16 surrogate" }
+        }
+    } else if start == at { "invalid start byte" }
+    else { stop = at; if at == bytes.len { "unexpected end of data" } else { "invalid continuation byte" } }
+    let where = if stop == start + 1 {
+        let hex = std.enc.hex_str(bytes[start..stop])
+        "byte 0x$hex in position $start"
+    } else { "bytes in position $start-${stop - 1}" }
+    FileError { message: "'$codec' codec can't decode $where: $reason" }
+}
+
+priv fn file_load(path: str, strict: bool) -> FileText
+    needs { std.sys.Fs } fails { std.sys.IoError, FileError } {
+    let data = std.sys.Fs.read_regular_bounded(path, FILE_EDIT_MAX_BYTES)?
+    let bs = data.view_of()
+    let utf16 = bs.len >= 2 && bs[0] == 255 && bs[1] == 254
+    let bom = utf16 || std.bytes.starts_with(bs, FILE_BOM)
+    let start: u64 = if utf16 { 2 } else if bom { 3 } else { 0 }
+    let body = bs[start..bs.len]
+    let text = try {
+        if utf16 { file_decode_utf16(body, strict)? }
+        else if strict { std.bytes.to_str(body)? } else { std.text.from_utf8_lossy(body) }
+    } catch {
+        std.Malformed { at } => fail file_decode_error(body, at, utf16),
+    }
+    let pairs = text.count("\r\n")
+    let format = FileFormat { bom, utf16, crlf: pairs > text.count("\n") - pairs }
+    let content = if text.contains("\r") { file_lf(text) } else { text }
+    FileText { content, format }
+}
+
+// Hash decoded, newline-normalized bytes, including a decoded BOM.
+priv fn file_text_sha(content: str, format: FileFormat) -> str {
+    let sha = std.crypto.Sha256.new()
+    if format.bom { sha.update(FILE_BOM) }
+    sha.update(content)
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn file_encoded(content: str, format: FileFormat) -> std.bytes.Bytes {
+    let text = if format.crlf { content.replace("\n", "\r\n") } else { content.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len + 3)
+    if format.utf16 {
+        out.push_u16_le(0xfeffu16)
+        for unit in std.utf16.utf8_to_utf16(text) { out.push_u16_le(unit) }
+    } else {
+        if format.bom { out.push_str(FILE_BOM) }
+        out.push_str(text)
+    }
+    out
+}
+
+// Stage in the same directory and replace only after a complete write.
+priv fn file_save(path: str, content: str, format: FileFormat) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let mode: Option<u32> = .None
+    if file_stat(path)? is .Some(st) {
+        if st.kind != .File { fail std.sys.io(.Invalid, path) }
+        let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+        std.sys.Fs.close(move fd)?
+        if st.mode != 0 { mode = .Some(st.mode.to_u32() & 0o777u32) }
+    } else {
+        file_ensure_dir(file_parent(path))?
+    }
+    let staged = std.sys.AtomicFile.create(path, mode ?? 0o666u32)?
+    try {
+        if format.bom || format.crlf {
+            let bytes = file_encoded(content, format)
+            staged.write_all(bytes.view_of())?
+        } else {
+            staged.write_all(content)?
+        }
+        // umask applies to new files, but must not narrow an existing file's permissions.
+        if mode is .Some(want) {
+            let tmp = staged.temp_path()
+            if (std.sys.Fs.stat_os(tmp)?.mode.to_u32() & 0o777u32) != want {
+                let fd = std.sys.Fs.open_mode_os(tmp, .WriteOnlyNoFollow, 0)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, want) catch { e => fail e.with_path(path) }
+            }
+        }
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+pub fn write_snapshot(directory: str, task_id: str, payload: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(directory, "$task_id.json")
+    std.sys.Fs.write_durable(path, payload, .Ordered)?
+}

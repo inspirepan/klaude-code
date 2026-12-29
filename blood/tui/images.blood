@@ -1,0 +1,182 @@
+namespace tui
+
+priv struct TuiPicture {
+    id: u64
+    path: str
+    start: u64
+    cols: u64
+    rows: u64
+    height: u64
+    shown: str = ""
+    sent: bool = false
+}
+
+priv struct TuiGallery {
+    enabled: bool = false
+    base: u64 = 0
+    pictures: Vec<TuiPicture> = []
+}
+
+priv fn tui_graphics() -> bool needs { std.sys.Env } {
+    let app = tui_env("TERM_PROGRAM").lower()
+    let term = tui_env("TERM").lower()
+    if term == "dumb" { return false }
+    for name in ["kitty", "ghostty"] {
+        if app.contains(name) || term.contains(name) { return true }
+    }
+    app == "rex" || app.contains("wezterm") || app.contains("warp") || app.contains("herdr") ||
+        tui_env("HERDR_ENV") == "1" || tui_env("KONSOLE_VERSION") != ""
+}
+
+// One cell is approximately 9 by 18 pixels. Keep tall diagrams readable.
+priv fn tui_picture_size(w: u64, h: u64, width: u64) -> (u64, u64) {
+    let limit = tui_max(1, tui_min(100, width))
+    let cols = tui_min(limit, (w + 8) / 9)
+    let rows = (h * cols + 2 * w - 1) / (2 * w)
+    if rows > 35 && (w / 9 > limit || h / 18 > 120) {
+        let fit = (70 * w + h - 1) / h
+        if fit >= 50 { cols = fit; rows = 35 }
+    }
+    if rows > 35 && cols < 50 {
+        let readable = tui_min(50, limit)
+        let tall = (h * readable + 2 * w - 1) / (2 * w)
+        if tall <= 120 { cols = readable; rows = tall }
+    }
+    if rows > 120 { rows = 120; cols = (240 * w + h - 1) / h }
+    (tui_max(1, tui_min(cols, limit)), tui_max(1, rows))
+}
+
+priv fn tui_picture_paths(entry: TuiEntry) -> Vec<str> {
+    let paths: Vec<str> = []
+    if entry.child != "" { return paths }
+    match entry.kind {
+        .Assistant if entry.text.contains("![") => {
+            md.parse_events(entry.text, .Gfm) { batch, mut parser =>
+                for block in batch.events {
+                    if block is .Para { text, .. } {
+                        parser.parse(text.slice(batch.text)) { tag =>
+                            if tag is .Image { dest, .. } {
+                                let path = std.text.from_utf8_lossy(dest)
+                                if path.starts_with("/") && path == tui_single(path) && !paths.contains(path) {
+                                    paths.push(path)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Tool => {
+            let extra = json.get(entry.data, "ui_extra")
+            if json.str(extra, "type") == "image" { paths.push(json.str(extra, "file_path")) }
+        }
+        .Developer => {
+            for item in json.array(entry.data, "items") {
+                if json.str(item, "type") == "user_images" || json.str(item, "type") == "at_file_images" {
+                    tui_append(mut paths, json.strings(item, "paths"))
+                }
+            }
+        }
+        .User => {
+            for name in ["images", "parts"] {
+                for part in json.array(entry.data, name) {
+                    let path = json.first(part, ["file_path", "path", "source_file_path"])
+                    if path != "" && !paths.contains(path) { paths.push(path) }
+                }
+            }
+        }
+        _ => ()
+    }
+    paths
+}
+
+priv fn tui_picture_rows(mut gallery: TuiGallery, mut rows: Vec<str>, entry: TuiEntry, style: TuiStyle, offset: u64)
+    needs { std.sys.Fs } {
+    if !tui_entry_visible(entry, style.expanded) { return }
+    for path in tui_picture_paths(entry) {
+        if path == "" { continue }
+        let file = if std.path.is_abs(path) { path.clone() } else { std.path.join(style.work_dir, path) }
+        let fallback = "  [[Image: ${tui_single(path)}]]"
+        if gallery.enabled {
+            let body = std.sys.Fs.read_regular_bounded(file, 67_108_864) ?? {
+                rows.push("  Image not found: ${tui_single(path)}")
+                continue
+            }
+            if image.probe(body.view_of(), image.Caps {}) is .Some(header) {
+                let (cols, count) = tui_picture_size(header.w.to_u64(), header.h.to_u64(), style.width)
+                rows.push("")
+                let id = gallery.base + gallery.pictures.len() + 1
+                gallery.pictures.push(TuiPicture { id, path: file, start: offset + rows.len(), cols,
+                    rows: count, height: header.h.to_u64() })
+                for _ in 0..count { rows.push("") }
+                continue
+            }
+        }
+        rows.push(tui_paint(style.theme, .Dim, fallback))
+    }
+}
+
+priv fn tui_picture_payload(mut pic: TuiPicture) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(pic.path, 67_108_864) ?? return ""
+    let caps = image.Caps {}
+    let header = image.inspect(bytes.view_of(), caps) ?? return ""
+    if header.format == .Png && bytes.len() <= 262144 {
+        return std.enc.base64_str(bytes.view_of(), .Standard)
+    }
+    let pixels = image.decode(bytes.view_of(), caps) ?? return ""
+    let longest = tui_max(header.w.to_u64(), header.h.to_u64())
+    if longest > 1024 {
+        let w = tui_max(1, header.w.to_u64() * 1024 / longest)
+        let h = tui_max(1, header.h.to_u64() * 1024 / longest)
+        pixels = image.resize_with_cap(pixels, w.to_u32(), h.to_u32(), caps.max_pixels) ?? return ""
+    }
+    pic.height = pixels.h.to_u64()
+    let png = image.png_encode(pixels) ?? return ""
+    std.enc.base64_str(png.view_of(), .Standard)
+}
+
+priv fn tui_kitty_chunks(control: str, data: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < data.len() {
+        let end = tui_min(at + 4096, data.len())
+        let more = if end < data.len() { "1" } else { "0" }
+        if at == 0 { out.push("\x1b_Ga=T,f=100,$control,") }
+        else { out.push("\x1b_G") }
+        out.push("m=$more;${data[at..end]}\x1b\\")
+        at = end
+    }
+    out
+}
+
+priv fn tui_place_picture(mut pic: TuiPicture, top: u64, page: u64, inline: bool) -> str needs { std.sys.Fs } {
+    let begin = tui_max(top, pic.start)
+    let end = tui_min(top + page, pic.start + pic.rows)
+    let stamp = if begin < end { "${begin - top},${begin - pic.start},${end - begin}" } else { "" }
+    if stamp == pic.shown { return "" }
+    let out = ""
+    if pic.shown != "" { out.push("\x1b_Ga=d,d=i,i=${pic.id},q=2;\x1b\\") }
+    pic.shown = stamp
+    if begin >= end { return out }
+    if !inline { out.push("\x1b[${begin - top + 1};1H") }
+    let payload = if pic.sent { "" } else { tui_picture_payload(mut pic) }
+    if !pic.sent && payload == "" { return "$out[[Image unavailable]]" }
+    let ctrl = "i=${pic.id},q=2,c=${pic.cols},r=${end - begin},C=1"
+    if end - begin != pic.rows {
+        let y = (begin - pic.start) * pic.height / pic.rows
+        let bottom = (end - pic.start) * pic.height / pic.rows
+        ctrl.push(",y=$y,h=${tui_max(1, bottom - y)}")
+    }
+    if pic.sent { out.push("\x1b_Ga=p,$ctrl;\x1b\\") }
+    else { out.push(tui_kitty_chunks(ctrl, payload)); pic.sent = true }
+    out
+}
+
+priv fn tui_clear_images(mut gallery: TuiGallery) -> str {
+    let out = ""
+    for pic in gallery.pictures {
+        if pic.sent { out.push("\x1b_Ga=d,d=I,i=${pic.id},q=2;\x1b\\") }
+    }
+    gallery.pictures = []
+    out
+}

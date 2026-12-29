@@ -1,0 +1,140 @@
+namespace headless
+
+priv fn head_abbrev(path: str, home: str) -> str {
+    if path == home { return "~" }
+    if path.starts_with("$home/") { return "~${path[home.len..path.len]}" }
+    path.clone()
+}
+
+priv fn head_truncate(text: str, limit: u64) -> str {
+    if text.char_count() <= limit { return text.clone() }
+    if limit == 0 { return "" }
+    let marker = "\n… [middle truncated] …\n"
+    let size = marker.char_count()
+    if limit <= size { return "${text[0..strings.offset(text, limit - 1)]}…" }
+    let keep = limit - size
+    let front = strings.offset(text, (keep + 1) / 2)
+    let back = text.len
+    for _ in 0..(keep / 2) { back = std.text.char_start_before(text, back) }
+    "${text[0..front]}$marker${text[back..text.len]}"
+}
+
+priv fn head_messages(mut lines: Vec<str>, body: std.json.Value, max_chars: i64, full_last: bool) {
+    let latest = json.str(body, "last_assistant_message")
+    if latest == "" { return }
+    let label = if json.bool(body, "assistant_streaming") { "last message (streaming):" } else { "last message:" }
+    let available = max_chars - label.char_count().to_i64() - 2
+    for line in lines { available -= line.char_count().to_i64() + 1 }
+    if !full_last { latest = head_truncate(latest, std.num.max(200i64, available).to_u64()) }
+    let earlier = "earlier messages:"
+    let remaining = available - latest.char_count().to_i64() - earlier.char_count().to_i64() - 1
+    if remaining >= 80 {
+        let messages = json.array(body, "recent_assistant_messages")
+        let previews: Vec<str> = []
+        let i = messages.len()
+        while i > 1 && remaining >= 80 {
+            i -= 1
+            let text = messages[i - 1].as_str() ?? ""
+            let preview = head_truncate(text, std.num.min(300u64, remaining.to_u64() - 5))
+            previews.push("  > $preview")
+            remaining -= preview.char_count().to_i64() + 5
+        }
+        if !previews.is_empty() {
+            lines.push(earlier)
+            previews.reverse()
+            lines.append_move(move previews)
+        }
+    }
+    lines.push(label)
+    lines.push(latest)
+}
+
+priv fn head_changes(mut lines: Vec<str>, body: std.json.Value, home: str) {
+    let changes = json.get(body, "file_change_summary")
+    let added = json.i64(changes, "diff_lines_added")
+    let removed = json.i64(changes, "diff_lines_removed")
+    let dir = json.str(body, "work_dir")
+    let prefix = "${dir[0..std.path.trim_slashes(dir)]}/"
+    let seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for key in ["edited_files", "created_files"] {
+        for value in json.array(changes, key) {
+            let path = value.as_str() ?? ""
+            if seen.insert(path.clone()) && files.len() < 8 {
+                files.push(head_abbrev(path.strip_prefix(prefix) ?? path.clone(), home))
+            }
+        }
+    }
+    if files.is_empty() && added == 0 && removed == 0 { return }
+    let more = if seen.len() > 8 { ", … ${seen.len() - 8} more" } else { "" }
+    lines.push("files: +$added/-$removed (${std.text.join(files, ", ")}$more)")
+}
+
+priv fn head_summary(body: std.json.Value, home: str, args: HeadBrief, model: str) -> str {
+    let name = json.str(body, "name")
+    let header = head_short(json.str(body, "id"))
+    if name != "" { header.push(" ($name)") }
+    let lines: Vec<str> = ["session: $header", "state: ${head_field(body, "state")}"]
+    let status = json.get(body, "status")
+    let execution = json.str(status, "execution")
+    if execution != "" && execution != "none" { lines.push("execution: $execution") }
+    for reason in json.array(status, "attention") {
+        lines.push("attention: ${head_field(reason, "kind")} — ${head_or(json.str(reason, "message"), head_field(reason, "code"))}")
+    }
+    let last = json.get(status, "last_turn")
+    if last.is_object() { lines.push("last turn: ${head_field(last, "result")}") }
+    let count = json.u64(body, "background_agent_count")
+    if count > 0 { lines.push("background agents: $count running") }
+    let title = json.str(body, "title")
+    if title != "" { lines.push("title: $title") }
+    lines.push("model: $model")
+    lines.push("dir: ${head_abbrev(head_or(json.str(body, "work_dir"), "-"), home)}")
+    let agent = json.str(body, "agent_type")
+    if agent != "" { lines.push("agent: $agent") }
+    let request = json.str(body, "last_user_message")
+    if request != "" { lines.push("request: $request") }
+
+    let todos = json.array(body, "todos")
+    if !todos.is_empty() { lines.push("todos:") }
+    for todo in todos {
+        let marker = match json.str(todo, "status") {
+            "completed" => "x", "in_progress" => ">", _ => " ",
+        }
+        lines.push("  [$marker] ${head_field(todo, "content")}")
+    }
+    let current = json.str(body, "current_tool_call")
+    if current != "" { lines.push("current tool: $current") }
+    let tools = json.array(body, "recent_tool_calls")
+    if !tools.is_empty() { lines.push("recent tools:") }
+    for tool in tools {
+        lines.push("  [${head_field(tool, "status")}] ${head_field(tool, "activity")}")
+    }
+    let pending = json.get(body, "pending_request")
+    if pending.is_object() { lines.append_move(head_pending(pending, args.session.target)) }
+    let usage = json.get(body, "usage")
+    if usage.is_object() {
+        let size = json.u64(usage, "context_size")
+        let limit = json.u64(usage, "context_limit")
+        let context = if size > 0 && limit > 0 { ", context $size/$limit" } else { "" }
+        let input = head_field(usage, "input_tokens")
+        let output = head_field(usage, "output_tokens")
+        lines.push("tokens: in $input, out $output, cached ${head_field(usage, "cached_tokens")}$context")
+    }
+    head_changes(mut lines, body, home)
+    head_messages(mut lines, body, args.max_chars, args.full_last)
+    std.text.join(lines, "\n")
+}
+
+priv fn head_brief(home: str, args: HeadBrief) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+    if args.max_chars < 1 {
+        fail head_invalid("Invalid value for '--max-chars': ${args.max_chars} is not in the range x>=1.")
+    }
+    let body = head_snapshot(home, args.session.target, .{ model_source: !args.session.json })?
+    if args.session.json {
+        head_json(body)
+    } else {
+        let model = head_model(body, cfg.load(home))
+        kc.out("${head_summary(body, home, args, model)}\n")
+    }
+    0
+}

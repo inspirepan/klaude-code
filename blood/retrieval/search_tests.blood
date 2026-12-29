@@ -1,0 +1,168 @@
+namespace retrieval
+
+priv fn retrieval_test_json(text: str, status: u64 = 200) -> RetrievalResponse {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    RetrievalResponse { status, body: bytes }
+}
+
+priv fn retrieval_test_entry(provider: str) -> std.json.Value {
+    json.obj([("provider", json.s(provider)), ("api_key", json.s("fake-key"))])
+}
+
+priv fn retrieval_test_config(names: Vec<str>) -> std.json.Value {
+    let providers = names.map { name => retrieval_test_entry(name) }
+    json.obj([("web_search", json.obj([("providers", json.arr(providers))]))])
+}
+
+test "retrieval builds the five original provider requests" {
+    let parallel = retrieval_search_request(retrieval_test_entry("parallel"), "rust async", 5)?
+    assert parallel.timeout == 30
+    assert parallel.url == "https://api.parallel.ai/v1/search"
+    assert parallel.headers.contains("User-Agent: klaude-code/2")
+    assert parallel.headers.contains("x-api-key: fake-key")
+    assert json.parse(parallel.body) == json.parse(r#"{"mode":"fast","objective":"rust async","search_queries":["rust async"],"advanced_settings":{"max_results":5}}"#)
+    let exa = retrieval_search_request(retrieval_test_entry("exa"), "q", 5)?
+    assert exa.url == "https://api.exa.ai/search"
+    assert json.parse(exa.body) == json.parse(r#"{"query":"q","type":"auto","numResults":5,"contents":{"highlights":{"maxCharacters":4000}}}"#)
+    let brave = retrieval_search_request(retrieval_test_entry("brave"), "C++ 中*~&", 3)?
+    assert brave.url == "https://api.search.brave.com/res/v1/llm/context?q=C%2B%2B+%E4%B8%AD%2A~%26&count=3"
+    assert brave.body == "" && brave.headers.contains("X-Subscription-Token: fake-key")
+    for suffix in ["", "/v1", "/v1/", "/anthropic", "/v1/anthropic///"] {
+        let deepseek = retrieval_test_entry("deepseek")
+        json.set(mut deepseek, "base_url", json.s("https://proxy.example/deepseek$suffix"))
+        let request = retrieval_search_request(deepseek, "q", 3)?
+        assert request.url == "https://proxy.example/deepseek/v1/tools/search"
+        assert request.headers.contains("Authorization: Bearer fake-key")
+        assert json.parse(request.body) == json.parse(r#"{"query":"q","count":3,"need_content":false}"#)
+    }
+    let openai = retrieval_test_entry("openai")
+    json.set(mut openai, "base_url", json.s("https://proxy.example/v1/"))
+    json.set(mut openai, "model", json.s("test-model"))
+    let request = retrieval_search_request(openai, "q", 2)?
+    assert request.url == "https://proxy.example/v1/responses"
+    assert request.timeout == 60
+    assert json.parse(request.body) == json.parse(r#"{"model":"test-model","tools":[{"type":"web_search"}],"input":"Perform a web search for the query: q"}"#)
+}
+
+test "retrieval parses Parallel excerpts and DeepSeek nullable dates, caps after deduplication" {
+    let parallel = retrieval_parse_search("parallel", json.parse(r#"{"results":[{"url":""},{"url":"https://a.com","title":"A","publish_date":"2026","excerpts":["x",1,"y"]},{"url":"https://b.com","title":null}]}"#), 1)?
+    assert retrieval_format_search(parallel) == "<search_results>\n<result position=\"1\">\n<title>A</title>\n<url>https://a.com</url>\n<snippet>x\ny</snippet>\n<published>2026</published>\n</result>\n</search_results>"
+    let deepseek = retrieval_parse_search("deepseek", json.parse(r#"{"results":[{"url":"https://a.com","summary":"ok","snippet":"no","date":"today"},{"url":"https://a.com","summary":"ignored"},{"url":"https://b.com:8080/page","title":null,"date":null,"snippet":"other"}]}"#), 2)?
+    assert deepseek.results.len() == 2 && deepseek.results[0].snippet == "ok"
+    assert deepseek.results[1].snippet == "other" && deepseek.results[1].published == ""
+    assert retrieval_format_search(deepseek).contains("<title>b.com:8080</title>")
+    assert retrieval_snippet("中".repeat(2001)) == "${"中".repeat(1999)}…"
+    assert retrieval_snippet("💡".repeat(2000)).char_count() == 2000
+    assert (try retrieval_parse_search("parallel", json.parse(r#"{"results":[]}"#), 10)) is .Err(_)
+    assert (try retrieval_parse_search("deepseek", json.obj([]), 10)) is .Err(_)
+}
+
+test "retrieval preserves Exa and Brave source numbering and title fallbacks" {
+    let exa = retrieval_parse_search("exa", json.parse(r#"{"results":[{},{"url":"a","highlights":["first",{}, "second"]},{"url":"b","summary":"fallback"}]}"#), 1)?
+    assert exa.results.len() == 2 && exa.results[0].position == 2
+    assert exa.results[0].snippet == "first\nsecond" && exa.results[1].snippet == "fallback"
+    let brave = retrieval_parse_search("brave", json.parse(r#"{"grounding":{"generic":[{},{"url":"x","snippets":["line 1","line 2"]}]},"sources":{"x":{"title":"from source"}}}"#), 10)?
+    assert brave.results[0].title == "from source" && brave.results[0].snippet == "line 1\nline 2"
+    assert brave.results[0].position == 2
+}
+
+test "retrieval OpenAI citations use Unicode indices, dedupe, and retain all answer parts" {
+    let data = json.parse(r#"{"output":[{"type":"web_search_call"},{"type":"message","content":[{"type":"output_text","text":"A中文 end","annotations":[{"type":"url_citation","url":"https://a","start_index":1,"end_index":3},{"type":"url_citation","url":"https://a"},{"type":"file_citation","url":"ignored"},{"type":"url_citation","url":"https://b","end_index":10}]},{"type":"output_text","text":"more"}]}]}"#)
+    let outcome = retrieval_parse_search("openai", data, 10)?
+    assert outcome.answer == "A中文 end\n\nmore" && outcome.results.len() == 2
+    assert outcome.results[0].snippet == "中文" && outcome.results[1].snippet == ""
+    assert retrieval_format_search(outcome).starts_with("<answer>\nA中文 end\n\nmore\n</answer>\n<search_results>")
+    let limited = retrieval_parse_search("openai", data, 1)?
+    assert limited.results.len() == 1 && limited.answer == outcome.answer
+    assert (try retrieval_parse_search("openai", json.obj([]), 10)) is .Err(_)
+}
+
+test "retrieval only caches successful providers, and DeepSeek empty results stop fallback" {
+    provide { std.sys.Clock.Test, Cache.Memory } {
+        let config = retrieval_test_config(["parallel", "deepseek", "brave"])
+        let requests: Vec<str> = []
+        for query in ["  CASE ", "case"] {
+            let value = retrieval_search(json.obj([("query", json.s(query))]), config) { req =>
+                requests.push(req.url.clone())
+                retrieval_test_json(r#"{"results":[]}"#)
+            }
+            assert json.str(value, "status") == "success"
+            assert json.get(value, "ui_extra") == json.parse(r#"{"type":"web_search","provider":"deepseek"}"#)
+            assert json.str(value, "output_text").contains("No results were found")
+        }
+        assert requests == ["https://api.parallel.ai/v1/search", "https://api.deepseek.com/v1/tools/search", "https://api.parallel.ai/v1/search"]
+        std.sys.Clock.Test.advance(std.time.seconds(901))
+        let result = retrieval_search(json.obj([("query", json.s("case"))]), config) { req =>
+            requests.push(req.url.clone())
+            retrieval_test_json(r#"{"results":[]}"#)
+        }
+        assert json.str(result, "status") == "success" && requests.len() == 5
+    }
+}
+
+test "retrieval fallback preserves query, skips missing keys and rejects redirects" {
+    provide { std.sys.Clock.Fixed, Cache.Memory } {
+        let config = json.parse(r#"{"web_search":{"providers":[{"provider":"exa","api_key":null},{"provider":"deepseek","api_key":"fake-key"},{"provider":"brave","api_key":"fake-key"}]}}"#)
+        let requests: Vec<str> = []
+        let result = retrieval_search(json.obj([("query", json.s("中".repeat(129))), ("max_results", json.u(100))]), config) { req =>
+            requests.push(req.url.clone())
+            retrieval_test_json(r#"{"error":{"message":"bad fake-key"}}"#, 302)
+        }
+        assert requests.len() == 1 && requests[0].ends_with("${"%E4%B8%AD".repeat(129)}&count=20")
+        assert json.str(result, "status") == "error" && !json.has(result, "ui_extra")
+        assert json.str(result, "output_text") == "Search failed: deepseek: DeepSeek search query must contain at most 128 characters; brave: HTTP 302: bad [REDACTED]"
+        let errors = retrieval_search(json.obj([("query", json.s("q"))]), config) { req =>
+            if req.body != "" { RetrievalResponse { timeout: true } }
+            else { retrieval_test_json(r#"{"error":"bad input"}"#, 401) }
+        }
+        assert json.str(errors, "output_text") == "Search failed: deepseek: timed out; brave: HTTP 401: bad input"
+    }
+}
+
+test "retrieval validates arguments before dispatch" {
+    provide { std.sys.Clock.Fixed, Cache.Memory } {
+        let args = json.obj([("query", json.s("q"))])
+        let r = retrieval_search(args, json.obj([])) { _ => RetrievalResponse {} }
+        assert json.str(r, "output_text") == RETRIEVAL_NO_KEYS
+        assert json.str(retrieval_search(json.obj([]), json.obj([])) { _ => RetrievalResponse {} }, "output_text").contains("Field required")
+        assert json.str(retrieval_search(json.obj([("query", json.s("　 \t"))]), json.obj([])) { _ => RetrievalResponse {} }, "output_text") == "Query cannot be empty"
+        assert retrieval_count(args) == 10
+        assert retrieval_count(json.parse(r#"{"max_results":"-42"}"#)) == 1
+        assert retrieval_count(json.parse(r#"{"max_results":"5.0"}"#)) == 5
+        assert retrieval_count(json.parse(r#"{"max_results":12.3}"#)) == 0
+        assert retrieval_count(json.parse(r#"{"max_results":1e3}"#)) == 20
+        assert retrieval_count(json.parse(r#"{"max_results":null}"#)) == 0
+    }
+}
+
+test "retrieval keeps credentials out of command lines and redacts response echoes before caching" {
+    let command = retrieval_curl_command(30)
+    assert command.args == ["-q", "--config", "-"]
+    assert command.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    provide { std.sys.Clock.Fixed, Cache.Memory } {
+        let requests = 0u64
+        for _ in 0..2 {
+            let result = retrieval_search(json.obj([("query", json.s("q"))]), retrieval_test_config(["deepseek"])) { _ =>
+                requests += 1
+                retrieval_test_json(r#"{"results":[{"url":"https://example.org","summary":"fake-key"}]}"#)
+            }
+            assert !result.encode().contains("fake-key") && json.str(result, "output_text").contains("[REDACTED]")
+        }
+        assert requests == 1
+    }
+}
+
+test "retrieval cancellation stops the provider chain and retries" {
+    provide { std.sys.Clock.Fixed, std.sys.Dns.Memory, Cache.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stopped = scope {
+            std.tasks.scope_token().cancel()
+            let result = retrieval_search(json.obj([("query", json.s("query"))]), retrieval_test_config(["exa"])) { _ =>
+                RetrievalResponse { status: 200 }
+            }
+            let fetch = try { retrieval_download("https://public.test") { _ => RetrievalResponse { status: 200 } }? }
+            json.str(result, "status") == "aborted" && fetch is .Err(e) && e.cancelled
+        }
+        assert stopped
+    }
+}

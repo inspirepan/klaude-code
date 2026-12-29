@@ -1,0 +1,294 @@
+namespace tui
+
+priv fn tui_message(mut ui: Tui, text: str, error: bool) {
+    ui.tape.entries.push(TuiEntry { kind: if error { .Error } else { .Notice }, text: text.clone() })
+    ui.screen.dirty = true
+}
+
+priv fn tui_exit(mut ui: Tui) -> Action {
+    if ui.busy || tui_task_status(ui) != "" {
+        ui.surface = .Exit(false)
+        return .None
+    }
+    .Exit { eof: false }
+}
+
+priv fn tui_boundaries(tape: TuiTape, rewind: bool) -> TuiPicker {
+    let title = if rewind { "Select rewind point" } else { "Select fork point" }
+    let picker = TuiPicker { kind: if rewind { .Rewind } else { .Fork }, title }
+    let last_summary = tape.entries.len()
+    for i in 0..tape.entries.len() {
+        if tape.entries[i].child == "" && tape.entries[i].kind == .Summary { last_summary = i }
+    }
+    let end = TuiItem { id: "-1", label: if rewind { "Rewind entire conversation (summarize everything)" }
+        else { "Fork entire conversation" } }
+    if rewind && tape.users > 0 { picker.items.push(end.clone()) }
+    let first = true
+    for i in 0..tape.entries.len() {
+        let entry = tape.entries[i]
+        if entry.child != "" { continue }
+        if i == last_summary {
+            picker.items.push(TuiItem { id: "${entry.raw + 1}", label: "Context compacted", detail: entry.text.clone() })
+            continue
+        }
+        if entry.kind != .User { continue }
+        let reply = ""
+        let tools: Vec<str> = []
+        let counts: Map<str, u64> = Map.new()
+        for j in i + 1..tape.entries.len() {
+            let next = tape.entries[j]
+            if next.child != "" { continue }
+            if next.kind == .User { break }
+            if next.kind == .Assistant { reply = next.text.clone() }
+            if next.kind == .Tool {
+                if !counts.contains(next.name) { tools.push(next.name.clone()) }
+                counts.put(next.name.clone(), 1 + (counts.get(next.name) ?? 0))
+            }
+        }
+        let label = strings.or_else(entry.text, "(empty)")
+        for name in mut tools { name.push(" × ${counts.get(name) ?? 0}") }
+        let detail = if tools.len() > 0 { "${std.text.join(tools, ", ")} · $reply" } else { reply.clone() }
+        picker.items.push(TuiItem {
+            id: "${entry.raw}", label, detail, disabled: first, data: .Pivot(entry.text.clone())
+        })
+        first = false
+    }
+    if !rewind && picker.items.len() > 0 { picker.items.push(end) }
+    tui_filter(mut picker)
+    if picker.visible.len() > 0 { picker.selected = picker.visible.len() - 1 }
+    if tui_chosen(picker) is .None { tui_focus(mut picker, false) }
+    picker
+}
+
+priv fn tui_code_items(text: str) -> Vec<TuiItem> {
+    let blocks: Vec<TuiItem> = []
+    if !text.contains("```") && !text.contains("~~~") { return [] }
+    md.parse_events(text, .Gfm) { batch, mut _parser =>
+        for i in 0..batch.events.len() {
+            let .Code { info, text: body } = batch.events[i] else { continue }
+            // Indented blocks have no fence in the source.
+            let start = batch.sources[i].start
+            if !text[start..].starts_with("```") && !text[start..].starts_with("~~~") { continue }
+            let raw = std.text.from_utf8_lossy(body.slice(batch.text))
+            let code = raw[..std.text.rskip_bytes(raw, raw.len(), { c => c == 10u8 })].clone()
+            if code.trim() == "" { continue }
+            let language = std.text.from_utf8_lossy(info.slice(batch.text)).split_whitespace().get(0) ?? ""
+            let label = if language == "" { "code block" } else { "$language code block" }
+            blocks.push(TuiItem { id: code.clone(), label, detail: code, group: "Code" })
+        }
+    }
+    blocks
+}
+
+@derive(Copy, Eq)
+priv enum TuiCopy { Choose, Code, Response }
+
+priv fn tui_copy_items(tape: TuiTape, filter: TuiCopy, limit: u64 = 0) -> TuiPicker {
+    let picker = TuiPicker { kind: .Copy, title: "Select to copy" }
+    let seen: Set<str> = Set.new()
+    for i in 0..tape.entries.len() {
+        let entry = tape.entries[tape.entries.len() - 1 - i]
+        if entry.child != "" || !(entry.kind is .Assistant | .SideQuestion) { continue }
+        if filter != .Response {
+            let blocks = tui_code_items(entry.text)
+            for j in 0..blocks.len() {
+                let block = blocks[blocks.len() - 1 - j]
+                if seen.contains(block.id) { continue }
+                seen.insert(block.id.clone())
+                picker.items.push(block.clone())
+                if picker.items.len() == limit { return picker }
+            }
+        }
+        if filter == .Code { continue }
+        let text = entry.text.trim()
+        if (filter == .Response && entry.kind == .Assistant) || (filter == .Choose && text.char_count() > 200) {
+            let label = if entry.kind == .Assistant { "assistant message" } else { "btw answer" }
+            picker.items.push(TuiItem { id: text.clone(), label, search: text.clone(), detail: text, group: "Response" })
+            if picker.items.len() == limit { return picker }
+        }
+    }
+    tui_filter(mut picker)
+    picker
+}
+
+priv fn tui_copy_command(mut ui: Tui, args: str, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args == "" {
+        let picker = tui_copy_items(ui.tape, .Choose)
+        if picker.items.len() == 0 {
+            tui_message(mut ui, "(no code block or response longer than 200 characters to copy)", true)
+        } else { tui_menu(mut ui, picker) }
+        return
+    }
+    let parts = args.split_whitespace()
+    let first = std.text.lower(parts[0])
+    let code = first == "code" || first == "c"
+    let n = if code && parts.len() == 1 { 1u64 } else { parts[parts.len() - 1].parse_u64() ?? 0 }
+    if n == 0 || parts.len() > (if code { 2 } else { 1 }) {
+        tui_message(mut ui, "Invalid /copy argument: '$args' (expected N, or 'code [N]').", true)
+        return
+    }
+    let picker = tui_copy_items(ui.tape, if code { .Code } else { .Response }, n)
+    if n > picker.items.len() {
+        let label = if code { "code block" } else { "assistant message" }
+        let suffix = if !code || picker.items.len() > 0 { " (only ${picker.items.len()} available)" } else { "" }
+        tui_message(mut ui, "(no $label to copy$suffix)", true)
+        return
+    }
+    let label = picker.items[n - 1].label
+    let name = if n == 1 { "last $label" } else { "$label #$n from the end" }
+    tui_copy(mut ui, picker.items[n - 1].id, name, now)
+}
+
+priv fn tui_model_command(mut ui: Tui, query: str) -> Action {
+    let models = json.array(ui.status, "models")
+    if models.len() == 0 || query != "" { return .Command(.Model(.Search(query.clone()))) }
+    let picker = tui_models(models, "", ui.live.model.selector)
+    tui_menu(mut ui, picker)
+    .None
+}
+
+pub fn filtered_models(mut ui: Tui, rows: Vec<std.json.Value>, query: str, speed: str) {
+    let picker = tui_models(rows, query, ui.live.model.selector)
+    if speed != "" { picker.speed = speed.clone() }
+    tui_menu(mut ui, picker)
+}
+
+priv fn tui_foreground(program: Program, args: str) -> Action {
+    .Command(.Foreground(Foreground { program, args: args.clone() }))
+}
+
+priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if ui.busy && !tui_command_during_turn(name) {
+        tui_message(mut ui, "This command cannot be queued; press esc to interrupt first.", false)
+        return .None
+    }
+    match name {
+        "exit" => return tui_exit(mut ui)
+        "new" => return .Command(.New)
+        "status" => return .Command(.Status)
+        "context" => return .Command(.Context)
+        "btw" => return .Command(.Btw(args.clone()))
+        "recap" => return .Command(.Recap)
+        "compact" => return .Command(.Compact(args.clone()))
+        "continue" => return .Command(.Continue)
+        "stop" => return .Command(.Stop)
+        "config" => return tui_foreground(.Config, args)
+        "refresh-terminal" => ui.screen.replay = true
+        "model" => return tui_model_command(mut ui, args)
+        "login" | "logout" => {
+            let field = "${name}_providers"
+            if args != "" || !json.has(ui.status, field) {
+                return tui_foreground(if name == "login" { .Login } else { .Logout }, args)
+            }
+            let picker = tui_auth_menu(json.array(ui.status, field), name == "login")
+            if picker.items.len() > 0 { tui_menu(mut ui, picker) }
+            else { tui_message(mut ui, "(cancelled)", false) }
+        }
+        "manage-providers" => {
+            if !json.has(ui.status, "providers") && !json.has(ui.status, "search_providers") {
+                return .Command(.Providers(Providers {}))
+            }
+            let picker = tui_provider_menu(ui.status)
+            if picker.items.len() > 0 { tui_menu(mut ui, picker) }
+            else { tui_message(mut ui, "No configured providers to manage.", false) }
+        }
+        "sub-agent-model" => {
+            let picker = tui_subagent_menu(json.array(ui.status, "subagents"))
+            if args != "" || picker.items.is_empty() {
+                return .Command(.Subagent { target: "", selector: args.clone() })
+            }
+            tui_menu(mut ui, picker)
+        }
+        "tasks" if args == "" => open_tasks(mut ui)
+        "tasks" => return .Command(.Tasks(.Line(args.clone())))
+        "rewind" | "fork-session" => {
+            if ui.busy || tui_task_status(ui) != "" {
+                tui_message(mut ui, "Stop active tasks before switching sessions.", true)
+                return .None
+            }
+            let rewind = name == "rewind"
+            let picker = tui_boundaries(ui.tape, rewind)
+            if picker.items.len() == 0 {
+                let action = if rewind { "rewind" } else { "fork" }
+                tui_message(mut ui, "(no messages to $action)", true)
+            } else { tui_menu(mut ui, picker) }
+        }
+        "grill-me" => {
+            let images = tui_images(args, ui.home, ui.work_dir)
+            return .Command(.Grill { text: args.clone(), images })
+        }
+        "copy" => tui_copy_command(mut ui, args, now)
+        _ => tui_message(mut ui, "Unknown command: /$name", true)
+    }
+    .None
+}
+
+priv fn tui_command_during_turn(name: str) -> bool {
+    match name {
+        "btw" | "tasks" | "stop" | "exit" | "status" | "context" => true
+        _ => false
+    }
+}
+
+priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if ui.picker.kind == .Providers {
+        let result = TuiPick.Changed
+        if key is .Text(chars) {
+            for c in chars.chars() {
+                result = tui_provider_key(mut ui.picker, .Text(std.text.from_scalar(c)))
+                if result != .Changed { break }
+            }
+        } else { result = tui_provider_key(mut ui.picker, key) }
+        if result == .Changed { return .None }
+        let action: Action = if result == .Accept { .Command(.Providers(tui_provider_save(ui.picker))) } else { .None }
+        tui_dismiss(mut ui)
+        if result == .Cancel { tui_message(mut ui, "(cancelled)", false) }
+        return action
+    }
+    match tui_pick_key(mut ui.picker, key) {
+        .Changed => return .None
+        .Cancel => {
+            tui_dismiss(mut ui)
+            return .None
+        }
+        .Accept => ()
+    }
+    let .Some(item) = tui_chosen(ui.picker) else { return .None }
+    let kind = ui.picker.kind
+    let save = ui.picker.save_default
+    let speed = ui.picker.speed.clone()
+    let target = ui.picker.target.clone()
+    let efforts = ui.picker.efforts.clone()
+    tui_dismiss(mut ui)
+    match kind {
+        .Model => {
+            let selector = tui_model_selector(item, speed)
+            if target != "" { return .Command(.Subagent { target, selector }) }
+            return .Command(.Model(.Select(ModelSelection {
+                selector, save_default: save, model_efforts: efforts, speed, effort: if item.data is .Model(model) { model.effort.clone() } else { "" }
+            })))
+        }
+        .Rewind | .Fork => {
+            let index = item.id.parse_i64() ?? -1
+            let pivot_text = if item.data is .Pivot(text) { text.clone() } else { "" }
+            if kind == .Fork { return .Command(.Fork { index, pivot_text }) }
+            return .Command(.Rewind { index, pivot_text })
+        }
+        .Copy => tui_copy(mut ui, item.id, "selected ${item.label}", now)
+        .History => {
+            let end = ui.editor.text.len()
+            tui_splice(mut ui.editor, 0, end, item.id)
+        }
+        .Session => return .Command(.Resume(item.id))
+        .Login => return tui_foreground(.Login, item.id)
+        .Logout => return tui_foreground(.Logout, item.id)
+        .Subagents => {
+            let picker = tui_subagent_model(item, json.array(ui.status, "models"))
+            tui_menu(mut ui, picker)
+        }
+        _ => ()
+    }
+    .None
+}

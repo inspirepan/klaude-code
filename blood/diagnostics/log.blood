@@ -1,0 +1,72 @@
+namespace diagnostics
+
+pub fn config(home: str) -> log.File.Config needs { std.sys.Clock, std.sys.Process } {
+    let t = std.sys.Clock.wall()
+    let stamp = std.time.format_civil(std.time.local(t) ?? std.time.utc(t), "%F/%H%M%S")
+    log.File.Config {
+        path: "$home/.klaude/logs/$stamp-${std.sys.Process.pid()}.log",
+        min_level: .Debug, max_bytes: 50 * 1024 * 1024, keep: 10, create_parent_dir: true
+    }
+}
+
+priv fn debug_private(path: str, mode: u32) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode) ?? ()
+}
+
+pub fn started(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log } {
+    let day = std.path.parent(path) ?? return
+    let root = std.path.parent(day) ?? return
+    debug_private(root, 0o700)
+    debug_private(day, 0o700)
+    debug_private(path, 0o600)
+    let latest = "$root/debug.log"
+    if (try std.sys.Fs.read_link(latest)) is .Ok(_) { std.sys.Fs.remove(latest) ?? () }
+    std.sys.Fs.symlink(path, latest) ?? ()
+    debug_prune(root, path, 500 * 1024 * 1024)
+    kc.out("Debug log: $path\n")
+    std.Log.log(.Debug, "EXECUTION", "terminal.start")
+}
+
+pub fn stopped() needs { std.Log } {
+    std.Log.log(.Debug, "EXECUTION", "terminal.stop")
+}
+
+// Only record known actions and runtime metadata. Provider errors may echo the request.
+pub fn action(kind: str) needs { std.Log } {
+    if !std.Log.enabled(.Debug, "UI_EVENT") { return }
+    match kind {
+        "submit" | "command" | "exit" | "interrupt" | "respond" | "dequeue" =>
+            std.Log.log(.Debug, "UI_EVENT", kind)
+        _ => ()
+    }
+}
+
+pub fn request(id: str, model: std.json.Value, purpose: llm.Inference, candidate: u64, retries: u64) needs { std.Log } {
+    if !std.Log.enabled(.Debug, "LLM_CONFIG") { return }
+    let label = "$purpose"
+    let protocol = if llm.protocol_of(model) == .Unknown { "unknown" } else { json.str(model, "protocol") }
+    std.Log.log(.Debug, "LLM_CONFIG", "request.start", [
+        .Str("request_id", id), .Str("purpose", label), .Str("protocol", protocol),
+        .Uint("candidate", candidate), .Uint("retries", retries)
+    ])
+}
+
+pub fn response(request_id: str, started: f64, reply: std.json.Value) needs { std.Log, std.sys.Clock } {
+    if !std.Log.enabled(.Debug, "RESPONSE") { return }
+    let ms = std.f64.max(0.0, (kc.now() - started) * 1000.0).to_u64()
+    if json.has(reply, "error") {
+        std.Log.log(.Debug, "RESPONSE", "request.error", [
+            .Str("request_id", request_id), .Uint("elapsed_ms", ms),
+            .Uint("status_code", json.u64(reply, "status_code")), .Bool("retryable", json.bool(reply, "retryable"))
+        ])
+        return
+    }
+    let usage = json.get(reply, "usage")
+    std.Log.log(.Debug, "RESPONSE", "request.complete", [
+        .Str("request_id", request_id), .Uint("elapsed_ms", ms),
+        .Uint("input_tokens", json.u64(usage, "input_tokens")), .Uint("output_tokens", json.u64(usage, "output_tokens")),
+        .Uint("cached_tokens", json.u64(usage, "cached_tokens"))
+    ])
+}

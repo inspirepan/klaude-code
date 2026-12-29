@@ -1,0 +1,170 @@
+namespace flow
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WaitFor { Permission, Question, Shell, Children, TaskOutput, Auxiliary }
+
+/// Only one foreground operation can own a turn. Child tasks have independent lifetimes.
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase {
+    Idle
+    Queued
+    Preparing
+    Streaming
+    Backoff { until_ns: u64 }
+    Tools
+    Waiting(WaitFor)
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TurnEvent {
+    Schedule
+    Begin
+    Connect
+    Retry { until_ns: u64 }
+    ToolCalls
+    Suspend(WaitFor)
+    Wake(WaitFor)
+    NextStep
+    Succeed
+    Fail
+    Interrupt
+    Close
+}
+
+pub fn Phase.running(p: Phase) -> bool {
+    !(p is .Idle | .Queued | .Closed)
+}
+
+/// Invalid transitions are rejected, including late completions after an interrupt.
+pub fn next_phase(p: Phase, event: TurnEvent) -> Option<Phase> {
+    if p is .Closed { return .None }
+    match event {
+        .Close => .Some(.Closed)
+        .Interrupt => if p is .Idle { .None } else { .Some(.Idle) }
+        .Schedule => if p is .Idle { .Some(.Queued) } else { .None }
+        .Begin => if p is .Queued { .Some(.Preparing) } else { .None }
+        .Connect => if p is .Preparing { .Some(.Streaming) } else { .None }
+        .Retry { until_ns } => if p is .Streaming { .Some(.Backoff { until_ns }) } else { .None }
+        .ToolCalls => if p is .Streaming { .Some(.Tools) } else { .None }
+        .Suspend(reason) => if p is .Tools { .Some(.Waiting(reason)) } else { .None }
+        .Wake(reason) => if p is .Waiting(wait) && wait == reason { .Some(.Tools) } else { .None }
+        .NextStep => if p is .Tools | .Backoff { .. } | .Streaming { .Some(.Preparing) } else { .None }
+        .Succeed => if p is .Streaming | .Tools | .Preparing { .Some(.Idle) } else { .None }
+        .Fail => if p.running() || p is .Queued { .Some(.Idle) } else { .None }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TurnOrigin { Operator, Queue, AgentPeer, TaskResult }
+
+@derive(Copy, Eq)
+pub enum Outcome { Succeeded, Failed, Interrupted }
+
+pub struct LastTurn {
+    pub id: str
+    pub result: Outcome
+    pub reason: str = ""
+}
+
+pub struct Failure {
+    pub code: str
+    pub message: str
+}
+
+pub struct Turn {
+    priv phase: Phase = .Idle
+    priv origin: TurnOrigin = .Operator
+    priv id: str = ""
+    priv pending: Option<Interaction> = .None
+    priv last: Option<LastTurn> = .None
+    priv error: Option<Failure> = .None
+    priv pause_reason: str = ""
+    priv completed_input: str = ""
+    priv peer_turns: u64 = 0
+}
+
+pub fn Turn.new() -> Turn { Turn {} }
+
+priv fn advance(mut t: Turn, event: TurnEvent) -> bool {
+    let .Some(phase) = next_phase(t.phase, event) else { return false }
+    if phase is .Closed | .Idle { t.pending = .None }
+    t.phase = phase
+    true
+}
+
+/// Scheduling and completion also update the durable receipt. Never skip that work.
+pub fn Turn.accept(mut t: Turn, event: TurnEvent) -> bool {
+    if event is .Schedule | .Succeed | .Fail | .Interrupt { return false }
+    if event is .Suspend(wait) && (wait is .Question | .Permission) { return false }
+    if event is .Wake(_) && t.pending.is_some() { return false }
+    advance(mut t, event)
+}
+
+pub fn Turn.schedule(mut t: Turn, id: str, origin: TurnOrigin) -> bool {
+    if origin != .Operator && t.blocked() { return false }
+    if !advance(mut t, .Schedule) { return false }
+    if origin == .Operator { t.resume() }
+    if origin == .AgentPeer { t.peer_turns += 1 }
+    t.id = id.clone()
+    t.origin = origin
+    true
+}
+
+pub fn TurnEnd.event(end: TurnEnd) -> TurnEvent {
+    match end {
+        .Completed | .Refused => .Succeed
+        .Interrupted(_) => .Interrupt
+        .MaxTokens(_) | .Failed(_) => .Fail
+    }
+}
+
+pub fn TurnEnd.reason(end: TurnEnd) -> str {
+    match end {
+        .Completed => ""
+        .Refused => "refusal"
+        .Interrupted(why) => why.clone()
+        .Failed(error) => error.clone()
+        .MaxTokens(notice) => notice.clone()
+    }
+}
+
+pub fn Turn.finish(mut t: Turn, end: TurnEnd) -> bool {
+    let event = end.event()
+    if !advance(mut t, event) { return false }
+    let reason = end.reason()
+    let result: Outcome = if event is .Interrupt { .Interrupted } else if event is .Fail { .Failed } else { .Succeeded }
+    if event is .Fail { t.error = .Some(.{ code: "execution_failed", message: reason.clone() }) }
+    if event is .Interrupt && reason != "input_cancelled" { t.pause() }
+    if t.origin is .Queue | .AgentPeer { t.completed_input = t.id.clone() }
+    t.last = .Some(.{ id: std.mem.take(mut t.id), result, reason: if event is .Fail { "" } else { reason.clone() } })
+    true
+}
+
+pub fn Turn.interrupted(t: Turn) -> bool { t.last is .Some(last) && last.result == .Interrupted }
+pub fn Turn.blocked(t: Turn) -> bool { t.pause_reason != "" || t.error.is_some() }
+pub fn Turn.pause(mut t: Turn) { t.pause_reason = "user_interrupt" }
+
+pub fn Turn.recovered_work(mut t: Turn) {
+    if !t.blocked() { t.pause_reason = "process_restart" }
+}
+
+pub fn Turn.resume(mut t: Turn) {
+    t.error = .None
+    t.pause_reason = ""
+    t.peer_turns = 0
+}
+
+pub fn Turn.dismiss(mut t: Turn, has_work: bool) {
+    if t.error.is_none() { return }
+    t.error = .None
+    if has_work { t.pause_reason = "dismissed_error" }
+}
+
+/// Shell ownership alone does not start inference.
+pub fn Turn.activity(t: Turn, queued: bool = false) -> Activity {
+    Activity {
+        running: t.phase.running(), queued: queued || t.phase is .Queued,
+        pause: t.pause_reason.clone(), failed: t.error.is_some()
+    }
+}

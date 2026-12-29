@@ -1,0 +1,160 @@
+namespace tui
+
+test "streaming previews exactly match final markdown at every chunk boundary" {
+    let style = TuiStyle { theme: .Plain, width: 24 }
+    let cache = TuiLiveMarkdown {}
+    let text = ""
+    for piece in [
+        "# 启动", "选项\n", "\n中文", " `flag` **标", "题**\n跨行\n\n", "- [", " ] first\n- [x] second",
+        "\n  - inside\n", "\n> 引用\n", "\n| left | right |\n|:---|---:|\n", "| **X** | 中文文 |\n\n",
+        "```go\n", "fmt.Println(\"中\")\n``", "`\n\n", "[Ref][id]\n\n", "[id]: https://example.com/\n\n",
+        "\tindent\n", "\x1b]52;c;", "IGNORE\x07 visible"
+    ] {
+        text.push(piece)
+        tui_live_markdown(mut cache, text, style, false)
+        assert cache.rows == tui_markdown(text, style, "●")
+    }
+    tui_live_markdown(mut cache, "next reply", style, false)
+    assert cache.rows == ["● next reply"]
+    style.width = 8
+    tui_live_markdown(mut cache, "next reply", style, true)
+    assert cache.rows == ["● next", "  reply"]
+    tui_live_markdown(mut cache, "", style, false)
+    assert cache.rows.is_empty()
+}
+
+test "Rich paragraphs, task markers, nesting and quotations share the measured margin" {
+    let style = TuiStyle { theme: .Plain, width: 34 }
+    let source = "# First\none\ntwo  \nthree\n\n## Next\n\n- [ ] pending\n- [x] done\n  - nested\n\n> quote\n> line"
+    let lines = tui_markdown(source, style, "●")
+    assert lines == [
+        "● ▶  First", "", "    one two", "    three", "", "", "  ▶ Next", "",
+        "     ☐ pending", "     ✓ done", "        • nested", "", "    ▌ quote line"
+    ]
+    assert tui_markdown("a\nb\nc", style, "●") == ["● a b c"]
+    let table = tui_markdown("| First | Last | Num |\n|:---|---:|:---:|\n| abc | 标题 | 2 |\n| longsample | z | 2 |", style, "●")
+    assert table == [
+        "●  First      │ Last │ Num", "  ────────────┼──────┼─────",
+        "   abc        │ 标题 │  2", "   longsample │    z │  2"
+    ]
+}
+
+test "wrapped links are self-contained and terminal codes from the document stay inert" {
+    let style = TuiStyle { theme: .Dark, width: 16 }
+    let url = "https://example.com"
+    let lines = tui_markdown("[中文链接 English words]($url)\n\n[here](file:///tmp/a)\n\n[payload](javascript:evil)", style, "●")
+    let visited = 0u64
+    for line in lines {
+        assert tui_width(line) <= style.width
+        assert !line.contains("javascript:")
+        if line.contains(url) {
+            assert line.count("\x1b]8;;$url\x1b\\") == line.count("\x1b]8;;\x1b\\")
+            visited += 1
+        }
+    }
+    assert visited > 1
+    assert std.text.join(lines, "\n").contains("\x1b]8;;file:///tmp/a")
+    let clipped = tui_clip(lines[0], 6)
+    assert clipped.contains("\x1b]8;;\x1b\\")
+    assert tui_width(clipped) <= 6
+    let narrow = tui_markdown("```typescript\nlet a = 1\n```", TuiStyle { theme: .Plain, width: 8 }, "●")
+    for line in narrow { assert tui_width(line) <= 8 }
+}
+
+test "syntax spans survive soft wrapping and carry lexical state into the next physical line" {
+    let rows = tui_highlight("/* note\n中文 */ int n = 4;", "c", 5, .Dark)
+    assert rows[0] == tui_paint(.Dark, .Dim, "/* no")
+    assert rows[1] == tui_paint(.Dark, .Dim, "te")
+    assert rows[2] == tui_paint(.Dark, .Dim, "中文 ")
+    assert rows[3].starts_with(tui_paint(.Dark, .Dim, "*/"))
+    assert tui_plain(std.text.join(rows, "")) == "/* note中文 */ int n = 4;"
+    for row in rows { assert tui_width(row) <= 5 }
+    assert tui_highlight("+中文\n-旧", "diff", 14, .Light) == [
+        tui_paint(.Light, .Added, "+中文"), tui_paint(.Light, .Removed, "-旧")
+    ]
+}
+
+test "Mermaid waits for a closing fence and uses a bounded text diagram" {
+    let style = TuiStyle { theme: .Plain, width: 60 }
+    let src = "```mermaid\nflowchart LR\nA[Left] --> B[Right]\n"
+    assert std.text.join(tui_markdown(src, style, "●"), "\n").contains("A[Left] --> B[Right]")
+    let closed = std.text.join(tui_markdown("$src```", style, "●"), "\n")
+    assert closed.contains("Left") && closed.contains("Right") && closed.contains("▶")
+    assert !closed.contains("flowchart")
+    let unsupported = tui_diagram("erDiagram\n  CAT }o--o{ DOG", 48, .Plain)
+    assert unsupported[0].starts_with("╭ mermaid: erDiagram ")
+    assert unsupported[2].contains("CAT }o--o{ DOG")
+    let narrow = tui_diagram("flowchart LR\nA[Left] --> B[Right]", 11, .Plain)
+    for line in narrow { assert tui_width(line) <= 11 }
+    let large = tui_diagram("flowchart LR\n${std.text.repeat("A --> B\n", 550)}B --> END", 48, .Plain)
+    assert large[0].starts_with("╭ mermaid: flowchart ")
+    assert large[large.len() - 2].contains("B --> END")
+}
+
+
+test "document write previews preserve source lines and expand Markdown on Ctrl-O or Ctrl-T" {
+    let content = std.text.repeat("远", 35)
+    for i in 2..18 { content.push("\n# Line $i") }
+    let doc = json.obj([("type", json.s("markdown_doc")), ("content", json.s(content)), ("file_path", json.s("doc.md"))])
+    let items = json.obj([("type", json.s("multi")), ("items", json.arr([doc.clone()]))])
+    for extra in [doc, items] {
+        let rows = tui_tool_extra(extra, TuiStyle { theme: .Plain, width: 44 })
+        assert rows.len() == 16 && rows[0].ends_with("…") && rows[1] == "    # Line 2"
+        assert rows[14] == "    # Line 15" && rows[15] == "    … 2 more lines · ctrl-t"
+        for full in [true, false] {
+            let view = TuiStyle { theme: .Plain, details: full, expanded: !full }
+            let rendered = std.text.join(tui_tool_extra(extra, view), "\n")
+            assert rendered.contains("Line 17") && !rendered.contains("more lines")
+        }
+    }
+}
+
+test "copy uses Markdown fence boundaries, including lists, quotes, and nested backticks" {
+    let blocks = tui_code_items(r#"- item
+  ```bash
+  echo in-list
+  ```
+
+> ```python
+> def g():
+>     return 2
+> ```
+
+`````markdown
+```go
+func hi() {}
+```
+`````
+
+~~~
+plain tilde
+~~~
+
+    just indented
+
+```bash
+
+```
+"#)
+    assert blocks.len() == 4
+    assert blocks[0].id == "echo in-list" && blocks[0].label == "bash code block"
+    assert blocks[1].id == "def g():\n    return 2"
+    assert blocks[2].id == "```go\nfunc hi() {}\n```"
+    assert blocks[3].id == "plain tilde"
+}
+
+test "copy numbers search newest first and skip duplicate code, child agents and side answers for /copy N" {
+    let tape = TuiTape { entries: [
+        TuiEntry { kind: .Assistant, text: "first" },
+        TuiEntry { kind: .Assistant, text: "```bash\necho ok\n```" },
+        TuiEntry { kind: .SideQuestion, text: "```sh\necho ok\n```\n\n```\nsecond\n```" },
+        TuiEntry { kind: .Assistant, text: "```\nchild\n```", child: "child" }
+    ] }
+    let recent = tui_copy_items(tape, .Code, 1)
+    assert recent.items.len() == 1 && recent.items[0].id == "second"
+    let all = tui_copy_items(tape, .Choose)
+    assert all.items.len() == 2 && all.items[1].label == "sh code block"
+    let reply = tui_copy_items(tape, .Response, 2)
+    assert reply.items.len() == 2 && reply.items[1].id == "first"
+    assert outputs.commas(1234567) == "1,234,567"
+}

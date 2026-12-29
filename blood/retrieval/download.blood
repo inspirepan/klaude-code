@@ -1,0 +1,73 @@
+namespace retrieval
+
+priv const RETRIEVAL_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+priv fn retrieval_fetch_request(url: std.url.Url, cookies: Vec<RetrievalCookie>) -> RetrievalRequest
+    needs { std.sys.Dns, std.sys.Clock } fails { RetrievalFetchError } {
+    let resolve = retrieval_resolution(url)?
+    let headers: Vec<str> = [
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language: en-US,en;q=0.9",
+        "Accept-Encoding: gzip, deflate",
+        "User-Agent: $RETRIEVAL_USER_AGENT",
+        "Sec-Fetch-Dest: document",
+        "Sec-Fetch-Mode: navigate",
+        "Sec-Fetch-Site: none",
+        "Upgrade-Insecure-Requests: 1",
+    ]
+    let cookie = retrieval_cookie_header(cookies, url, std.time.wall_ns() / 1_000_000_000)
+    if cookie != "" { headers.push("Cookie: $cookie") }
+    RetrievalRequest { url: retrieval_encode_url(url), headers, resolve, fetch: true, timeout: RETRIEVAL_FETCH_TIMEOUT }
+}
+
+priv fn retrieval_fetch_once(url: str, send: RetrievalRequest -> RetrievalResponse)
+    -> RetrievalResponse needs { std.sys.Dns, std.sys.Clock, Cache } fails { RetrievalFetchError } {
+    let current = retrieval_parse_url(url)?
+    let cookies: Vec<RetrievalCookie> = []
+    for hop in 0..=RETRIEVAL_MAX_REDIRECTS {
+        if Cache.cancelled() { fail RetrievalFetchError { message: "", cancelled: true } }
+        if current.scheme != "http" && current.scheme != "https" { fail retrieval_url_error("Unsupported URL scheme") }
+        let request = retrieval_fetch_request(current, cookies)?
+        let response = send(request)
+        if response.cancelled || Cache.cancelled() {
+            fail RetrievalFetchError { message: "", cancelled: true }
+        }
+        if response.timeout {
+            fail RetrievalFetchError { message: "Request timed out after $RETRIEVAL_FETCH_TIMEOUT seconds", retry: true }
+        }
+        if response.error != "" { fail retrieval_url_error(response.error) }
+        let status = response.status
+        if status >= 200 && status < 300 { return response }
+        if !http.is_redirect(status.to_u16()) {
+            let retry = status == 500 || status == 502 || status == 503 || status == 504
+            fail RetrievalFetchError { message: "HTTP error $status: ${response.reason}", retry }
+        }
+        let location = retrieval_header(response.headers, "Location")
+        if location == "" { fail retrieval_url_error("Redirect without Location header") }
+        if hop == RETRIEVAL_MAX_REDIRECTS { break }
+        retrieval_update_cookies(mut cookies, current, response.headers, std.time.wall_ns() / 1_000_000_000)
+        // http.resolve_location rejects spaces and IDN hosts accepted by the Python tool.
+        current = current.resolve(location) ?? fail retrieval_url_error("Invalid redirect URL")
+    }
+    fail retrieval_url_error("Too many redirects (max $RETRIEVAL_MAX_REDIRECTS)")
+}
+
+priv fn retrieval_download(url: str, send: RetrievalRequest -> RetrievalResponse)
+    -> RetrievalResponse needs { std.sys.Dns, std.sys.Clock, Cache } fails { RetrievalFetchError } {
+    let retries = 0u64
+    loop {
+        let response = retrieval_fetch_once(url, send) catch {
+            err => {
+                if !err.retry || retries >= 2 { fail err }
+                let delay = if retries == 0 { 1i64 } else { 2i64 }
+                for _ in 0..delay * 20 {
+                    if Cache.cancelled() { fail RetrievalFetchError { message: "", cancelled: true } }
+                    std.time.sleep(std.time.millis(50))
+                }
+                retries += 1
+                continue
+            }
+        }
+        return response
+    }
+}

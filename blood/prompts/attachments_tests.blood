@@ -1,0 +1,101 @@
+namespace prompts
+
+test "prompts file references resolve quoted paths, ranges, CJK and explicit sources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$work/a.txt", "one\ntwo\nthree\n")?
+        std.sys.write_text("$work/a.txt#L1", "literal")?
+        std.sys.write_text("$work/中 文.txt", "quoted file")?
+        std.sys.write_text("$home/path", "user file")?
+        let input = prompt_test_input("x@y 请看@a.txt#L2-3，@lost @./a.txt#L2-3 →@a.txt#L1 @\"中 文.txt\" @~/path", "user")
+        let refs = prompt_at_refs(home, work, [input.clone(), prompt_test_input("@a.txt", "task_completion")])
+        assert refs.len() == 4
+        assert json.u64(refs[0], "offset") == 2 && json.u64(refs[0], "limit") == 2
+        assert json.str(refs[1], "file_path").ends_with("a.txt#L1") && !json.has(refs[1], "offset")
+        let tracker = json.obj([])
+        let first = references(mut tracker, home, work, "", [input], false)
+        let body = prompt_join_parts(first)
+        assert body.contains("two") && body.contains("three") && !body.contains("one\n")
+        assert body.contains("literal") && body.contains("quoted file") && body.contains("user file")
+        let next = prompt_test_input("@~/path", "user")
+        let repeat = references(mut tracker, home, work, "", [next.clone()], false)
+        assert prompt_join_parts(repeat).contains("already in context and unchanged")
+        let refreshed = references(mut tracker, home, work, "", [next], true)
+        assert prompt_join_parts(refreshed).contains("user file")
+        assert prompt_quoted_path("a'b") == "'a'\"'\"'b'"
+    }
+}
+
+test "prompts collect references before discoveries and do not replay old activations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        let _ = prompt_test_skill("$work/.agents/skills", "global", "global", "root skill")?
+        let _ = prompt_test_skill("$work/app/.agents/skills", "local", "local", "nested skill")?
+        std.sys.Fs.make_dir_all("$work/.git")?
+        std.sys.write_text("$work/AGENTS.md", "root memory")?
+        std.sys.write_text("$work/app/AGENTS.md", "nested memory")?
+        std.sys.write_text("$work/app/a", "payload")?
+        let meta = json.obj([("work_dir", json.s(work)), ("unattended", json.b(true)), ("created_at", json.f(12345678.0))])
+        assert baseline_date(meta).starts_with("1970-")
+        let input = prompt_test_input("@app/a /skill:local", "user")
+        let messages = attachments(mut meta, home, [], [input.clone()])
+        assert messages.len() == 8
+        assert prompt_join_parts(messages[0]).contains("payload")
+        assert prompt_join_parts(messages[1]).contains("nested memory")
+        assert prompt_join_parts(messages[2]).contains("nested skill")
+        assert prompt_join_parts(messages[3]) == PROMPT_AUTONOMY
+        assert prompt_join_parts(messages[4]).contains("Current date is now")
+        assert prompt_join_parts(messages[5]).contains("root memory")
+        assert prompt_join_parts(messages[6]).contains("root skill")
+        assert prompt_join_parts(messages[7]).contains("Body of local")
+        assert attachments(mut meta, home, messages, []).is_empty()
+        let peer = prompt_test_input("/skill:local @app/a", "peer_message")
+        assert attachments(mut meta, home, messages, [peer]).is_empty()
+        let tracker = json.get(meta, "file_tracker")
+        reset_attachments(mut tracker)
+        json.set(mut meta, "file_tracker", tracker)
+        let compacted = attachments(mut meta, home, [], [])
+        assert compacted.len() == 5
+        assert prompt_join_parts(compacted[1]) == PROMPT_AUTONOMY
+        json.set(mut meta, "vanilla", json.b(true))
+        let before = meta.clone()
+        assert attachments(mut meta, home, [], [input]).is_empty()
+        assert before == meta
+    }
+}
+
+test "prompts directory references group dynamic metadata and user image notices stay UI only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        let _ = prompt_test_skill("$work/sub/.agents/skills", "nearby", "nearby", "description")?
+        std.sys.write_text("$work/sub/AGENTS.md", "discovered rule")?
+        let meta = json.obj([("work_dir", json.s(work))])
+        let input = prompt_test_input("@sub", "user")
+        let parts = json.array(input, "parts")
+        parts.push(json.obj([("type", json.s("image_file")), ("file_path", json.s("/image.jpg"))]))
+        parts.push(json.obj([("type", json.s("image_url")), ("source_file_path", json.s("/image.png"))]))
+        json.set(mut input, "parts", json.arr(parts))
+        let messages = attachments(mut meta, home, [], [input])
+        assert messages.len() == 3
+        assert prompt_join_parts(messages[0]).contains("discovered rule")
+        assert prompt_join_parts(messages[0]).contains("description")
+        assert !prompt_join_parts(messages[0]).contains("Body of nearby")
+        let items = json.array(json.get(messages[0], "ui_extra"), "items")
+        assert json.str(items[0], "type") == "at_file_ops" && json.str(items[1], "type") == "skill_discovered"
+        assert json.str(items[2], "type") == "memory_loaded"
+        let images = json.array(json.get(messages[2], "ui_extra"), "items")
+        assert json.array(messages[2], "parts").is_empty() && json.u64(images[0], "count") == 2
+        assert prompt_images([prompt_test_input("@sub", "user"), json.obj([("role", json.s("tool"))])]).is_null()
+    }
+}

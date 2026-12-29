@@ -1,0 +1,169 @@
+namespace prompts
+
+priv const PROMPT_SKILL_MARKER: str = ".klaude-system-skill-listing"
+
+priv fn prompt_xml_decode(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&apos;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+}
+
+priv fn prompt_between(text: str, left: str, right: str) -> str {
+    let start = text.find(left) ?? return ""
+    let content = start + left.len()
+    let end = text.find_from(right, content) ?? return ""
+    text[content..end].clone()
+}
+
+// Both historical nested listings and current single-line listings can be resumed.
+priv fn prompt_parse_listing(text: str) -> std.json.Value {
+    let out = json.obj([])
+    for block in text.split("</skill>") {
+        let at = block.rfind("<skill") ?? continue
+        let entry = block[at..block.len()]
+        let legacy = entry.starts_with("<skill>")
+        let key = if legacy { prompt_between(entry, "<name>", "</name>") }
+            else { prompt_between(entry, "name=\"", "\"") }
+        let path = if legacy { prompt_between(entry, "<location>", "</location>") }
+            else { prompt_between(entry, "path=\"", "\"") }
+        if key == "" || path == "" { continue }
+        let description = if legacy {
+            prompt_between(entry, "<description>", "</description>")
+        } else {
+            let pair = entry.split_once(">") ?? continue
+            pair.after
+        }
+        let value = json.obj([
+            ("path", json.s(prompt_xml_decode(path))),
+            ("description", json.s(prompt_xml_decode(description).replace("\n", " ").trim())),
+        ])
+        json.set(mut out, prompt_xml_decode(key), value)
+    }
+    out
+}
+
+priv fn prompt_listing_history(history: Vec<std.json.Value>) -> std.json.Value {
+    let inventory: std.json.Value = .Null
+    for message in history {
+        if json.str(message, "role") != "developer" { continue }
+        for item in json.array(json.get(message, "ui_extra"), "items") {
+            if json.str(item, "type") != "skill_listing" { continue }
+            let entries = prompt_parse_listing(prompt_join_parts(message))
+            let incremental = !inventory.is_null() && json.bool(item, "incremental")
+            if !incremental { inventory = json.obj([]) }
+            let removed = prompt_strings(json.get(item, "removed_names"))
+            for name in removed { json.remove(mut inventory, name) }
+            for name in prompt_strings(json.get(item, "names")) {
+                if json.has(entries, name) { json.set(mut inventory, name, json.get(entries, name)) }
+                else if incremental && removed.is_empty() { json.remove(mut inventory, name) }
+            }
+        }
+    }
+    inventory
+}
+
+priv fn prompt_previous_inventory(marker: std.json.Value, history: Vec<std.json.Value>) -> std.json.Value {
+    if !json.bool(marker, "is_skill_listing") { return .Null }
+    let paths = json.get(marker, "skill_listing_paths_by_name")
+    let descriptions = json.get(marker, "skill_listing_descriptions_by_name")
+    let legacy: std.json.Value = .Null
+    if !paths.is_object() || !descriptions.is_object() {
+        legacy = prompt_listing_history(history)
+        if !paths.is_object() { paths = json.parse(json.str(marker, "cached_content")) }
+        if !paths.is_object() { return legacy }
+    }
+    let previous = json.obj([])
+    for name in json.keys(paths) {
+        let path = json.get(paths, name)
+        let desc = json.get(descriptions, name)
+        let prior = json.get(legacy, name)
+        if desc.is_null() && path == json.get(prior, "path") { desc = json.get(prior, "description") }
+        json.set(mut previous, name, json.obj([("path", path), ("description", desc)]))
+    }
+    previous
+}
+
+priv fn prompt_ascii_literal(value: std.json.Value) -> str {
+    std.json.encode_pretty_with(value, std.json.PrettyOptions { escape_non_ascii: true })
+}
+
+priv fn prompt_inventory_hash(paths: std.json.Value, descriptions: std.json.Value) -> str {
+    let names = json.keys(paths)
+    names.sort()
+    let fields: Vec<str> = []
+    for name in names {
+        let key = prompt_ascii_literal(json.s(name))
+        let path = prompt_ascii_literal(json.get(paths, name))
+        let desc = prompt_ascii_literal(json.get(descriptions, name))
+        fields.push("$key: [$path, $desc]")
+    }
+    kc.sha256("{${std.text.join(fields, ", ")}}")
+}
+
+pub fn skill_listing(mut tracker: std.json.Value, work_dir: str, skills: Vec<std.json.Value>,
+    history: Vec<std.json.Value>, context_limit: u64) -> std.json.Value needs { std.sys.Fs } {
+    let path = kc.resolve(std.path.join(work_dir, PROMPT_SKILL_MARKER))
+    let marker = json.get(tracker, path)
+    let old = prompt_previous_inventory(marker, history)
+    let initial = old.is_null()
+    let paths = json.obj([])
+    let descriptions = json.obj([])
+    let added: Vec<str> = []
+    let updated: Vec<str> = []
+    let removed: Vec<str> = []
+    let names: Vec<str> = []
+    let changed: Vec<std.json.Value> = []
+    let ordered = skills.clone()
+    prompt_sort_skills(mut ordered)
+    for skill in move ordered {
+        let name = json.str(skill, "name")
+        if json.bool(skill, "disable_model_invocation") {
+            json.remove(mut old, name)
+            continue
+        }
+        let file = json.str(skill, "skill_path")
+        let desc = json.str(skill, "description").replace("\n", " ").trim()
+        json.set(mut paths, name, json.s(file))
+        json.set(mut descriptions, name, json.s(desc))
+        let previous = json.get(old, name)
+        if previous.is_null() { added.push(name.clone()) }
+        else if json.str(previous, "path") != file ||
+            (!json.get(previous, "description").is_null() && json.str(previous, "description") != desc) {
+            updated.push(name.clone())
+        } else { continue }
+        names.push(move name)
+        changed.push(move skill)
+    }
+    if initial && changed.is_empty() { return .Null }
+    for name in json.keys(old) {
+        if !json.has(paths, name) { removed.push(name.clone()) }
+    }
+    removed.sort()
+    names.append_cloned(removed)
+    if !names.is_empty() || !json.get(marker, "skill_listing_descriptions_by_name").is_object()
+        || json.get(marker, "skill_listing_paths_by_name").len() != paths.len() {
+        json.set(mut marker, "mtime", json.f(0.0))
+        json.set(mut marker, "is_skill_listing", json.b(true))
+        json.set(mut marker, "content_sha256", json.s(prompt_inventory_hash(paths, descriptions)))
+        json.set(mut marker, "skill_listing_paths_by_name", paths)
+        json.set(mut marker, "skill_listing_descriptions_by_name", descriptions)
+        json.set(mut tracker, path, marker)
+    }
+    if names.is_empty() { return .Null }
+    let sections: Vec<str> = []
+    if !changed.is_empty() {
+        let template = if initial { PROMPT_AVAILABLE_SKILLS_TEMPLATE } else { PROMPT_AVAILABLE_SKILLS_ADDED_TEMPLATE }
+        sections.push(template.replace("{skills_xml}", skills_xml(changed, context_limit)))
+    }
+    if !initial {
+        if !added.is_empty() { sections.push("Added skills: ${std.text.join(added, ", ")}.") }
+        if !updated.is_empty() { sections.push("Updated skills: ${std.text.join(updated, ", ")}.") }
+        if !removed.is_empty() {
+            sections.push("Removed skills: ${std.text.join(removed, ", ")}. Remove these entries from the available skills.")
+        }
+    }
+    let ui = json.obj([
+        ("type", json.s("skill_listing")), ("names", prompt_string_array(names)),
+        ("incremental", json.b(!initial)), ("removed_names", prompt_string_array(removed)),
+    ])
+    prompt_developer("<system-reminder>${std.text.join(sections, "\n\n")}\n</system-reminder>", "prepend", [ui])
+}

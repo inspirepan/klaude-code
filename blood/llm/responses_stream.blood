@@ -1,0 +1,215 @@
+namespace llm
+
+priv fn llm_output_phase(mut s: Stream, index: u64, phase: str) {
+    if !strings.one_of(phase, ["commentary", "partial_answer", "final_answer"]) { return }
+    s.outputs.phases.insert(index, phase.clone())
+    if s.phase == "" || phase == "final_answer" || (phase == "partial_answer" && s.phase != "final_answer") {
+        s.phase = phase.clone()
+    }
+    for piece in mut s.parts {
+        if piece.kind == .Text && piece.index == index && piece.phase == "" { piece.phase = phase.clone() }
+    }
+}
+
+priv fn llm_output_discard(mut s: Stream, index: u64) {
+    let _ = s.outputs.interrupted.insert(index)
+    let _ = s.outputs.refusals.remove(index)
+    for piece in mut s.parts {
+        if piece.kind != .Call && piece.index == index { piece.kind = .Discarded }
+    }
+    for call in mut s.calls { if call.index == index { call.discarded = true } }
+}
+
+priv fn llm_output_text(mut s: Stream, index: u64, content: u64, text: str, done: bool) needs { std.sys.Clock } {
+    let key = ContentIndex { output: index, part: content }
+    if text == "" || (!s.outputs.seen.insert(key) && done) { return }
+    let phase = s.outputs.phases.get(index) ?? ""
+    llm_emit(mut s, .Text, text, index, phase, .Null, false)
+}
+
+priv fn llm_output_message(mut s: Stream, item: std.json.Value, index: u64, done: bool) needs { std.sys.Clock } {
+    let content = json.array(item, "content")
+    let text = ""
+    for i in 0..content.len() {
+        if json.str(content[i], "type") == "refusal" { llm_refusal(mut s, index); continue }
+        if !done { continue }
+        let key = ContentIndex { output: index, part: i }
+        if s.outputs.seen.contains(key) { continue }
+        let block = content[i]
+        if json.str(block, "type") == "output_text" && json.str(block, "text") != "" {
+            llm_join_line(mut text, json.str(block, "text"))
+            let _ = s.outputs.seen.insert(key)
+        }
+    }
+    let phase = s.outputs.phases.get(index) ?? ""
+    llm_emit(mut s, .Text, text, index, phase, .Null, false)
+}
+
+priv fn llm_output_summary(mut s: Stream, index: u64, summary: u64, text: str, done: bool) needs { std.sys.Clock } {
+    let key = ContentIndex { output: index, part: summary }
+    if text == "" { return }
+    let fresh = s.outputs.summaries.insert(key)
+    if !fresh && done { return }
+    let split = s.outputs.fresh || fresh
+    if done { llm_record(mut s, .Thought, text, index, "", .Null, split) }
+    else { llm_emit(mut s, .Thought, text, index, "", .Null, split) }
+    s.outputs.fresh = false
+}
+
+priv fn llm_output_reasoning(mut s: Stream, item: std.json.Value, index: u64) {
+    let signature = json.str(item, "encrypted_content")
+    if signature != "" && s.outputs.signatures.insert(index) {
+        llm_signature(mut s, signature, "openai-responses", "", false)
+        let n = s.parts.len()
+        s.parts[n - 1].index = index
+    }
+}
+
+priv fn llm_output_call(mut s: Stream, item: std.json.Value, index: u64, done: bool) needs { std.sys.Clock } {
+    let custom = json.str(item, "type") == "custom_tool_call"
+    let call_id = json.str(item, "call_id")
+    let slot = llm_call_for_id(s, call_id)
+    if slot == s.calls.len() {
+        let existing = llm_call_for_index(s, index)
+        if existing < s.calls.len() && s.calls[existing].call_id == "" { slot = existing }
+    }
+    if slot < s.calls.len() && s.calls[slot].committed { return }
+    if done {
+        llm_register_call(mut s, slot, index, call_id, json.str(item, "name"))
+        llm_token(mut s.meter)
+    } else { llm_call(mut s, slot, index, call_id, json.str(item, "name")) }
+    s.calls[slot].custom = custom
+    if json.str(item, "id") != "" { s.calls[slot].item_id = json.str(item, "id") }
+    // A final empty value revokes any previously streamed arguments.
+    if json.has(item, if custom { "input" } else { "arguments" }) {
+        s.calls[slot].arguments = if custom { json.str(item, "input") } else { json.str(item, "arguments").trim() }
+    }
+    if done { llm_commit_call(mut s, slot) }
+}
+
+priv fn llm_output_item(mut s: Stream, item: std.json.Value, index: u64, done: bool) needs { std.sys.Clock } {
+    if s.outputs.interrupted.contains(index) { return }
+    match json.str(item, "type") {
+        "message" => {
+            llm_output_phase(mut s, index, json.str(item, "phase"))
+            llm_output_message(mut s, item, index, done)
+        },
+        "reasoning" if done => llm_output_reasoning(mut s, item, index),
+        "function_call" | "custom_tool_call" => llm_output_call(mut s, item, index, done),
+        _ => ()
+    }
+}
+
+priv fn llm_output_arguments(mut s: Stream, event: std.json.Value, index: u64, done: bool) needs { std.sys.Clock } {
+    let slot = llm_call_for_index(s, index)
+    if slot == s.calls.len() || s.calls[slot].committed { return }
+    if done {
+        let field = if s.calls[slot].custom { "input" } else { "arguments" }
+        if json.has(event, field) { s.calls[slot].arguments = json.str(event, field) }
+    } else { llm_call_delta(mut s, slot, json.str(event, "delta")) }
+}
+
+priv fn llm_response_failed(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    let detail = json.get(event, "error")
+    let raw = strings.or_else(json.str(event, "message"), strings.or_else(json.str(detail, "message"), "LLM response failed"))
+    let code = strings.or_else(json.str(event, "code"), json.str(detail, "code"))
+    let message = if code == "" { raw.clone() } else { "$raw ($code)" }
+    llm_fail(mut s, llm_failure(json.u64(event, "status"), code, message, "", false), .Provider)
+}
+
+priv fn llm_response_end(mut s: Stream, response: std.json.Value, fallback: str, full: bool) needs { std.sys.Clock } {
+    if s.response_id == "" { s.response_id = json.str(response, "id") }
+    llm_meter_openai(mut s.meter, json.get(response, "usage"), false)
+    if json.get(response, "end_turn").as_bool() is .Some(value) { s.end_turn = json.b(value) }
+    let reason = json.str(json.get(response, "incomplete_details"), "reason")
+    let status = strings.or_else(json.str(response, "status"), fallback)
+    if status == "failed" || status == "error" || json.get(response, "error").is_object() {
+        llm_response_failed(mut s, response)
+        return
+    }
+    let stop = llm_stop_reason(.Responses, strings.or_else(reason, status))
+    if stop != "length" && stop != "aborted" && status != "completed" {
+        let message = "LLM response finished with status '$status'"
+        if reason != "" { message.push(": $reason") }
+        llm_fail(mut s, json.obj([("error", json.s(message))]), .Provider)
+        return
+    }
+    let output = json.array(response, "output")
+    if stop == "aborted" {
+        // Discard uncommitted deltas and reconstruct exactly the server-retained items.
+        s.parts = []
+        s.calls = []
+        s.outputs.seen.clear()
+        s.outputs.summaries.clear()
+        s.outputs.signatures.clear()
+    }
+    for i in 0..output.len() {
+        if stop == "aborted" && strings.one_of(json.str(output[i], "status"), ["incomplete", "in_progress"]) { continue }
+        if json.str(output[i], "type") == "reasoning" {
+            if !full && stop != "aborted" { continue }
+            if full {
+                let summaries = json.array(output[i], "summary")
+                for k in 0..summaries.len() {
+                    llm_output_summary(mut s, i, k, json.str(summaries[k], "text"), false)
+                }
+            }
+        }
+        llm_output_item(mut s, output[i], i, true)
+    }
+    if stop == "aborted" { s.deltas = [] }
+    if stop == "length" {
+        for slot in 0..s.calls.len() { llm_commit_call(mut s, slot) }
+    }
+    llm_terminal(mut s, stop)
+}
+
+priv fn llm_responses_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clock } {
+    if s.life != .Reading { return }
+    let kind = json.str(event, "type")
+    let index = json.u64(event, "output_index")
+    if json.has(event, "output_index") && s.outputs.interrupted.contains(index) && !json.has(event, "response") { return }
+    match kind {
+        "response.created" | "response.in_progress" => {
+            if s.response_id == "" { s.response_id = json.str(json.get(event, "response"), "id") }
+        },
+        "response.output_item.added" | "response.output_item.done" => {
+            llm_output_item(mut s, json.get(event, "item"), index, kind.ends_with(".done"))
+        },
+        "response.output_item.interrupted" => llm_output_discard(mut s, index),
+        "response.refusal.delta" | "response.refusal.done" => llm_refusal(mut s, index),
+        "response.content_part.added" | "response.content_part.done" => {
+            if json.str(json.get(event, "part"), "type") == "refusal" { llm_refusal(mut s, index) }
+        },
+        "response.output_text.delta" | "response.output_text.done" => {
+            let done = kind.ends_with(".done")
+            let text = json.str(event, if done { "text" } else { "delta" })
+            llm_output_text(mut s, index, json.u64(event, "content_index"), text, done)
+        },
+        "response.reasoning_summary_part.added" => {
+            s.outputs.fresh = true
+            if s.outputs.summary_count > 0 {
+                llm_event(mut s, .Thinking("  \n  \n"))
+            }
+            s.outputs.summary_count += 1
+        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+            let done = kind.ends_with(".done")
+            let text = json.str(event, if done { "text" } else { "delta" })
+            llm_output_summary(mut s, index, json.u64(event, "summary_index"), text, done)
+        },
+        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta"
+        | "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+            llm_output_arguments(mut s, event, index, kind.ends_with(".done"))
+        },
+        "response.completed" | "response.incomplete" | "response.failed" | "response.cancelled" | "response.done" => {
+            let status = if kind == "response.done" { "completed" } else { kind.strip_prefix("response.") ?? "" }
+            llm_response_end(mut s, json.get(event, "response"), status, false)
+        },
+        _ => {
+            if json.has(event, "output") || json.str(event, "object") == "response" {
+                llm_response_end(mut s, event, "completed", true)
+            }
+        }
+    }
+}

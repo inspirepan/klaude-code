@@ -1,0 +1,69 @@
+namespace strings
+
+// Limits count Unicode scalar values. Slice strings at byte boundaries.
+pub fn offset(text: str, chars: u64) -> u64 {
+    if chars >= text.len() { return text.len() }
+    let pos = 0u64
+    for _ in 0..chars {
+        if pos == text.len() { break }
+        pos += std.text.scalar_len(text.byte(pos))
+    }
+    pos
+}
+
+pub fn truncate(text: str, n: u64, suffix: str) -> str {
+    let end = offset(text, n)
+    if end == text.len() { return text.clone() }
+    let result = text[0..end].clone()
+    result.push(suffix)
+    result
+}
+
+pub fn substitute(pattern: str, text: str, replacement: str) -> str {
+    let re = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return text.clone() }
+    let result = ""
+    let pos: u64 = 0
+    let spans = regex.find_all(re, text)
+    for i in 0..spans.len() {
+        let span = spans.get(i)
+        result.push(text[pos..span.lo])
+        result.push(replacement)
+        pos = span.hi
+    }
+    result.push(text[pos..text.len()])
+    result
+}
+
+pub fn space(ch: std.text.Char) -> bool {
+    std.text.is_whitespace(ch) || (ch >= 28 && ch <= 31)
+}
+
+// Python strip() recognizes Unicode whitespace, including CJK full-width space.
+pub fn trim(text: str) -> str {
+    if std.text.is_ascii(text) { return std.text.trim(text) }
+    let start = text.len()
+    let end = text.len()
+    for (at, ch) in std.text.char_indices(text) {
+        if space(ch) {
+            if start < at && end == text.len() { end = at }
+        } else {
+            if start == text.len() { start = at }
+            end = text.len()
+        }
+    }
+    text[start..end].clone()
+}
+
+pub fn or_else(s: str, fallback: str) -> str {
+    if s == "" { fallback.clone() } else { s.clone() }
+}
+
+pub fn contains_any(s: str, patterns: Vec<str>) -> bool {
+    for part in patterns { if s.contains(part) { return true } }
+    false
+}
+
+pub fn one_of(s: str, values: Vec<str>) -> bool {
+    for value in values { if s == value { return true } }
+    false
+}

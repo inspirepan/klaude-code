@@ -1,0 +1,119 @@
+namespace runtime
+
+pub fn tool_reply(text: str, status: str = "success") -> std.json.Value {
+    json.obj([("role", json.s("tool")), ("status", json.s(status)), ("output_text", json.s(text)), ("parts", json.arr([]))])
+}
+
+pub fn tool_error(text: str) -> std.json.Value { tool_reply(text, "error") }
+
+// Parent views follow registration order. The owning turn always validates the response.
+pub fn Live.question_index(live: Live, root: u64, wanted: Option<str> = .None) -> Option<u64> {
+    for j in root..live.chats.len() {
+        let .Some(pending) = live.chats[j].turn.pending else { continue }
+        if wanted is .Some(id) && id != pending.id { continue }
+        if live.belongs(root, j) { return .Some(j) }
+    }
+    .None
+}
+
+pub fn Chat.suspend_for(mut c: Chat, move prompt: flow.Prompt) -> bool needs { std.sys.Random } {
+    let id = kc.id()
+    if !c.turn.suspend(id, move prompt) { return false }
+    if c.acp.sid != "" {
+        if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .RequiresAction)) }
+        let .Some(pending) = c.turn.pending else { return false }
+        let call = c.plan.calls[c.plan.cursor]
+        let request = match pending.prompt {
+            .Permission => acp.permission(c.acp.sid, id, call, c.session.cwd)
+            .Questions(form) => acp.elicit(c.acp.sid, id, call, form)
+        }
+        c.acp.frames.push(move request)
+    }
+    c.session.dirty = true
+    true
+}
+
+// Preflight disk writes before consuming an answer. A rejected edit must leave the form available.
+pub fn Chat.accept_answer(mut c: Chat, id: str, move answer: flow.FormAnswer) -> str needs { std.sys.Fs } {
+    if c.acp.sid != "" { return "This request must be answered by the ACP client" }
+    let error = c.session.prepare_action()
+    if error != "" { return error }
+    if !c.turn.respond(id, .Form(move answer)) { return "Pending interaction request not found: $id" }
+    ""
+}
+
+pub fn Chat.answer_headless(mut c: Chat, response: std.json.Value) -> str needs { Engine } {
+    if c.acp.sid != "" { return "This request must be answered by the ACP client" }
+    let .Some(request) = c.turn.pending else { return "Session has no pending interaction request" }
+    let answer: flow.FormAnswer = match json.str(response, "action") {
+        "option" => {
+            let number = json.i64(response, "option")
+            if number < 1 { return "--option requires a 1-based option number" }
+            let .Questions(form) = request.prompt else { return "Invalid response action" }
+            let count = form[0].options.len()
+            if number.to_u64() > count { return "option out of range (1-$count)" }
+            .Option(number.to_u64())
+        }
+        "text" => {
+            let text = json.str(response, "text").trim()
+            if text == "" { return "--text requires a non-empty answer" }
+            .Text(text)
+        }
+        "deny" => .Decline
+        _ => return "Invalid response action"
+    }
+    let id = request.id.clone()
+    let error = c.accept_answer(id, move answer)
+    if error != "" { return error }
+    c.resolve_question()
+    ""
+}
+
+pub fn Chat.resolve_question(mut c: Chat) needs { Engine } {
+    let .Some(resolved) = c.turn.resolve() else {
+        if c.turn.phase is .Waiting(.Question) { c.warn_slow_tools(std.sys.Clock.now()) }
+        return
+    }
+    if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .Running)) }
+    match resolved {
+        .Permission { allowed, .. } => {
+            if allowed { c.plan.approved = .Some(c.plan.cursor) }
+            else { c.finish_call(tool_error("The user declined this tool call.")) }
+        }
+        .Questions { id, questions, answer } => {
+            c.show(.Resolved(id.clone()))
+            c.finish_call(question_answer(questions, answer))
+        }
+    }
+    c.session.dirty = true
+}
+
+pub fn Chat.todos(mut c: Chat, args: std.json.Value) -> std.json.Value {
+    if !json.get(args, "todos").is_array() { return tool_error("Invalid arguments: expected todos") }
+    let before = json.array(c.session.meta, "todos")
+    let todos = json.array(args, "todos")
+    let completed: Vec<std.json.Value> = []
+    let rows: Vec<str> = []
+    for todo in todos {
+        let text = json.str(todo, "content")
+        let status = json.str(todo, "status")
+        if !json.get(todo, "content").is_str() || (status != "completed" && status != "in_progress" && status != "pending") {
+            return tool_error("Invalid arguments: expected todo content and status")
+        }
+        rows.push("[$status] $text")
+        if status == "completed" {
+            let known = false
+            for old in before {
+                if json.str(old, "content") == text && json.str(old, "status") == "completed" { known = true }
+            }
+            if !known { completed.push(json.s(text)) }
+        }
+    }
+    json.set(mut c.session.meta, "todos", json.arr(todos))
+    if c.surface == .Acp { c.acp.frames.push(acp.plan(c.session.id, todos)) }
+    let summary = std.text.join(rows, "\n")
+    let result = tool_reply("Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable\n\n<system-reminder>\nYour todo list has changed. DO NOT mention this explicitly to the user. Here are the latest contents of your todo list:\n\n[$summary]\n\n\nContinue on with the tasks at hand if applicable.\n</system-reminder>")
+    let extra = json.obj([("todos", json.arr(todos)), ("new_completed", json.arr(completed))])
+    json.set(mut result, "ui_extra", json.obj([("type", json.s("todo_list")), ("todo_list", extra)]))
+    result
+}

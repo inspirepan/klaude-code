@@ -1,0 +1,153 @@
+namespace tui
+
+test "only unambiguous command prefixes dispatch" {
+    assert tui_command_line(" /mode local-high ") == ("model", "local-high")
+    assert tui_command_line("/co") == ("", "")
+    assert tui_command_line("/file/path") == ("", "")
+    assert tui_command_line("quit") == ("exit", "")
+    assert tui_command_line("/grill-me 一起想想") == ("grill-me", "一起想想")
+}
+
+test "slash completion preserves inline skills and only sends argument-free commands" {
+    let skills: Vec<std.json.Value> = [json.obj([("name", json.s("report"))])]
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "\n  /stat")
+    let commands = tui_slash_completions(editor.text, skills)
+    assert tui_accept_completion(mut editor, commands)
+    assert editor.text == "\n/status "
+    tui_set_input(mut editor, "这是//rep")
+    let inline = tui_slash_completions(editor.text, skills)
+    assert !tui_accept_completion(mut editor, inline)
+    assert editor.text == "这是//skill:report "
+    assert tui_slash_completions("hello/rep", skills).entries.len() == 0
+    assert tui_slash_completions("/model ", skills).entries.len() == 0
+    assert !tui_slash_completions("/compact", skills).entries[0].submit
+}
+
+test "completion boundaries distinguish CJK paths, emails, quotes and spaces" {
+    assert tui_path_token("see@host") == .None
+    assert tui_path_token("→@readme") == .None
+    assert tui_path_token("see @readme，") == .None
+    assert tui_path_token("看@readme") == .Some(3)
+    assert tui_path_token("看@\"two words") == .Some(3)
+    assert tui_path_token("@Project@V") == .Some(0)
+    assert tui_path_token("@old 看@\"team @report") == .Some(8)
+    assert tui_path_token("看@中文@V") == .Some(3)
+    assert tui_path_token("contact user@example.com") == .None
+    let menu = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["src/two words", "test/words", "unmatched"], "看@wd", 3)
+    }
+    assert menu.entries[0].text == "@\"src/two words\" "
+    assert menu.entries.len() == 2
+}
+
+test "typed directories retain global fuzzy matches without walking directory links" {
+    provide { std.sys.MemFs, KcTui } {
+        for dir in ["src", "src/nested", "source"] {
+            std.sys.Fs.make_dir_all("/work/$dir")?
+            std.sys.write_text("/work/$dir/target.py", "test")?
+        }
+        std.sys.Fs.symlink("src", "/work/link")?
+        assert tui_file_hint("./src/tar") == "src/"
+        assert tui_file_hint("lib/node_modules/sub/tar") == ""
+        let paths = tui_scan_paths("/work", "src/", true) ?? []
+        assert !paths.contains("link/target.py")
+        assert tui_file_completions("/work", paths, "@link", 0).entries[0].text == "@link/"
+        let results = tui_file_completions("/work", paths, "@src/target", 0)
+        let names = results.entries.map { item => item.display.clone() }
+        names.sort()
+        assert names == ["source/target.py", "src/nested/target.py", "src/target.py"]
+    }
+}
+
+test "history format and draft paths match the Python client" {
+    let data = "\n# 2025-01-01\n+first\n\n# 2025-01-02\n+second\n+中文\n"
+    assert tui_history_entries(data) == ["first", "second\n中文"]
+    assert input_dir("/home/dev", "/a/b/") == "/home/dev/.klaude/projects/a-b/input"
+    assert draft_path("/in", "abc-12_X") == "/in/drafts/abc-12_X.txt"
+    assert draft_path("/in", "../x").starts_with("/in/drafts/id.")
+    let history = TuiStore { history: tui_history_entries(data) }
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "draft")
+    tui_recall(mut history, mut editor, true)
+    assert editor.text == "second\n中文" && editor.cursor == 0
+    tui_recall(mut history, mut editor, false)
+    assert editor.text == "draft" && editor.cursor == 5
+}
+
+test "dropped paths and editor argument quoting are parsed without execution" {
+    assert tui_words("a b\\ c 'd f' \"x y\"") == ["a", "b c", "d f", "x y"]
+    assert tui_words("unmatched '") == []
+    assert tui_is_image("截图.PNG")
+    assert !tui_is_image("file.txt")
+}
+
+test "local file URLs decode the path without query or fragment" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/work")?
+        std.sys.write_text("/work/image 1.png", "image")?
+        std.sys.Fs.symlink("/work", "/work/link")?
+        assert tui_drop("file:///work/link", "/home", "/work", false) == "@link/"
+        let urls = "file:///work/a+b%23c%3F.txt?view=raw#L10 file://localhost/work/image%201.png#preview"
+        assert tui_drop(urls, "/home", "/work", false) == "@a+b#c?.txt [image \"image 1.png\"]"
+        assert tui_drop("(file:///work/report.pdf#page=2).", "/home", "/work", false) == "(@report.pdf)."
+        assert tui_drop("file://server/path", "/home", "/work", false) == "file://server/path"
+    }
+}
+
+test "path ranking preserves the Python basename, word boundary and gap order" {
+    for (path, query, category, hits, gap, runs, first) in [
+        (".\\src/Tools/open_File.py/", "of", 4u64, -2i64, 4u64, 2u64, 10u64),
+        ("crates/workspace/src/file_system/fuzzy.rs", "fsfz", 5, -3, 11, 4, 21),
+        ("docs/工具/配置说明.md", "具说", 5, 0, 3, 2, 6),
+        ("src/RepeatRepeat/repair.py", "rpr", 5, -2, 4, 3, 4),
+        ("src/RepeatRepeat/repair.py", "rrp", 5, -3, 12, 3, 10),
+        ("src/ẞ/İstanbul.py", "i̇st", 1, 0, 0, 0, 6)
+    ] {
+        let .Some(rank) = tui_path_rank(path, query) else { assert false; continue }
+        assert rank.kind == category
+        assert rank.cost == TuiMatchCost { boundaries: hits, gap, runs, start: first }
+    }
+    assert tui_path_rank("src/RepeatRepeat/repair.py", "rzp") is .None
+    assert tui_path_rank("abcdeeeffgghhiijjkklllmnopqrst", "bq") is .None
+    assert tui_path_rank("src/zzabcdefghijklmnopv.py", "av") is .None
+    let menu = provide { std.sys.MemFs } {
+        tui_file_completions("/work", [".hidden/tool.py","tests/tool.py","src/tooling/helper.py",
+            "src/deep/tool.py","tool.py"], "@tool", 0)
+    }
+    assert menu.entries.map({ entry => entry.display.clone() }) == [
+        "tool.py","src/deep/tool.py","src/tooling/helper.py","tests/tool.py",".hidden/tool.py"
+    ]
+    let root = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["tests/", ".hidden", "README.md", "src/"], "@", 0, true)
+    }
+    assert root.entries.map({ entry => entry.text.clone() }) == ["@src/", "@README.md ", "@tests/", "@.hidden "]
+}
+
+
+test "accepting a completion inside a token leaves its arguments and caret editable" {
+    let command = TuiEditor { text: "/stale existing", cursor: 4 }
+    assert !tui_accept_completion(mut command, tui_slash_completions("/sta", []))
+    assert command.text == "/status existing" && command.cursor == 8
+    tui_undo(mut command)
+    assert command.text == "/stale existing" && command.cursor == 4
+    let dir = TuiEditor { text: "@\"dir\" next", cursor: 5 }
+    let paths = provide { std.sys.MemFs } { tui_file_completions("/work", ["dir words/"], "@\"dir", 0) }
+    assert !tui_accept_completion(mut dir, paths)
+    tui_insert(mut dir, "文件")
+    assert dir.text == "@\"dir words/文件\" next"
+}
+
+test "slash skills rank name and segment prefixes before substring and description" {
+    let skills: Vec<std.json.Value> = [
+        json.s("abcfo"), json.s("a_foo"), json.obj([("name", json.s("Z")), ("description", json.s("FO today"))]),
+        json.s("f-o"), json.s("foobar"), json.s("foo")
+    ]
+    let menu = tui_slash_completions("//fo", skills)
+    assert menu.entries.map({ item => item.text.clone() }) == [
+        "//skill:foo ", "//skill:foobar ", "//skill:a_foo ", "//skill:abcfo ", "//skill:Z "
+    ]
+    let exact = tui_slash_completions("text /skill:foo", skills)
+    assert exact.entries.map({ item => item.text.clone() }) == ["/skill:foo ", "/skill:foobar "]
+    assert tui_slash_completions("//", skills).entries[0].text == "//skill:abcfo "
+}

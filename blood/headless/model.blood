@@ -1,0 +1,14 @@
+namespace headless
+
+// A live model can be either a selector or an API ID. Preserve ambiguous names.
+priv fn head_model(row: std.json.Value, config: std.json.Value) -> str {
+    let raw = json.str(row, "model")
+    if raw == "" { return "-" }
+    let source = json.str(row, "_model_source")
+    if source == "selector" { return cfg.display_selector(config, raw) }
+    let .Some(label) = cfg.model_id_label(config, raw, "") else { return raw }
+    if source == "api_id" { return label }
+    let selector = cfg.model_info(config, raw, true)
+    if !selector.is_null() && json.str(selector, "display") != label { return raw }
+    label
+}

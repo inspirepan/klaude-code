@@ -1,0 +1,118 @@
+namespace shell
+
+// These tests observe real pipes and process groups on a separate worker thread.
+priv fn shell_test_tick(deadline: u64) needs { std.sys.Clock, std.test.Asserts } {
+    assert shell_time_ms() < deadline
+    std.sys.Clock.sleep(std.time.millis(5))
+}
+
+priv fn shell_test_join(mut task: Task) needs { std.sys.Clock, std.test.Asserts } {
+    let until = shell_time_ms() + 5000
+    while !task.poll() { shell_test_tick(until) }
+}
+
+priv fn shell_test_page(task: Task, offset: u64, limit: u64) -> OutputPage needs { std.sys.Fs, std.test.Asserts } {
+    let .Page(page) = task.output(offset, limit) else { assert false; return OutputPage {} }
+    page
+}
+
+test "shell starts in work_dir with separate streams and exposes a nonzero exit" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s("printf hello; printf world >&2; exit 7"))])
+        let task = start(args, tmp.path(), tmp.join("one")?)
+        assert task.snapshot.status == .Running
+        shell_test_join(mut task)
+        assert task.snapshot.status == .Failed
+        assert task.snapshot.exit_code == .Some(7)
+        let id = task.snapshot.task_id
+        let dir = tmp.join("one/shell_tasks")?
+        assert std.sys.Fs.read_text("$dir/$id.stdout")? == "hello"
+        assert std.sys.Fs.read_text("$dir/$id.stderr")? == "world"
+        assert task.worker is .None
+        assert task.poll()
+    }
+}
+
+test "shell policy mirrors the deletion checks without executing commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.create_dir(tmp.join("a dir")?)?
+        std.sys.Fs.symlink("a dir", tmp.join("link")?)?
+        std.sys.Fs.symlink("..", tmp.join("outside")?)?
+        for cmd in ["ls", "rm", "rm file", "rm -Rf 'a dir'", "rm -r a\\ dir", "trash file",
+                    "echo 'oops", "rm 'oops", "true && rm /a", "RM /a", "/bin/rm /a"] {
+            assert rejection(cmd, tmp.path()) == ""
+        }
+        for cmd in ["", "  ", "rm /abs", "trash ~/file", "rm *", "rm a/", "rm -R link", "rm ../escape",
+                    "trash outside/file", "rm --recursive missing", "rm -- /abs", "rm /abs | cat"] {
+            assert rejection(cmd, tmp.path()) != ""
+        }
+    }
+}
+
+test "Bash returns stdout and stderr, preserving exit status and pipefail" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let args = json.obj([("command", json.s("printf ok; printf warn >&2; false | true"))])
+        let task = start(args, tmp.path(), tmp.join("one")?)
+        shell_test_join(mut task)
+        let reply = tool_result(task) ?? .Null
+        assert json.str(reply, "status") == "success"
+        assert json.str(reply, "output_text") == "Command exited with code 1\n[stdout]\nok\n[stderr]\nwarn"
+        assert json.get(reply, "ui_extra") == json.parse(r#"{"type":"bash","exit_code":1}"#)
+        let second = start(json.obj([("command", json.s("printf 'abc\\n'; printf warn >&2"))]), tmp.path(), tmp.join("one")?)
+        shell_test_join(mut second)
+        assert json.str(tool_result(second) ?? .Null, "output_text") == "abc\n\n[stderr]\nwarn"
+    }
+}
+
+test "Bash normalizes pipeline SIGPIPE and preserves other signal exits" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let session = tmp.join("owner")?
+        let piped = start(json.obj([("command", json.s("exit 141"))]), tmp.path(), session)
+        shell_test_join(mut piped)
+        assert piped.snapshot.status == .Completed
+        assert piped.snapshot.exit_code == .Some(0)
+        let killed = start(json.obj([("command", json.s(r#"kill -TERM $$"#))]), tmp.path(), session)
+        shell_test_join(mut killed)
+        assert killed.snapshot.status == .Failed
+        assert killed.snapshot.exit_code == .Some(-15)
+        assert json.str(tool_result(killed) ?? .Null, "output_text") == "Command exited with code -15"
+    }
+}
+
+test "Concurrent writes larger than both pipes are drained without a polling host" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        // On macOS Bash 3.2, SIGCHLD can interrupt a foreground printf blocked on a full pipe.
+        let cmd = r#"
+            printf 'out%655360sZ' a & out_pid=$!
+            printf 'err%655360sY' b >&2 & err_pid=$!
+            wait "$out_pid"; out_status=$?
+            wait "$err_pid"; echo "$out_status $?" > done
+        "#
+        let task = start(json.obj([("command", json.s(cmd))]), tmp.path(), tmp.join("owner")?)
+        let done = tmp.join("done")?
+        let deadline = shell_time_ms() + 4000
+        while !std.sys.Fs.exists(done)? { shell_test_tick(deadline) }
+        shell_test_join(mut task)
+        assert task.snapshot.status == .Completed
+        assert std.sys.Fs.read_text(done)? == "0 0\n"
+        let base = shell_log_base(task)?
+        let out = std.sys.Fs.read_text("$base.stdout")?
+        let err = std.sys.Fs.read_text("$base.stderr")?
+        assert out.len == 655364
+        assert err.len == 655364
+        let padding = " ".repeat(655359)
+        assert out == "out${padding}aZ"
+        assert err == "err${padding}bY"
+        assert std.sys.Fs.stat("$base.log")?.len == out.len + err.len
+    }
+}

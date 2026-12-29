@@ -1,0 +1,170 @@
+namespace peer
+
+@derive(Copy)
+priv enum PeerPhase { Reading, Verifying, Ready, Dispatched, Writing }
+
+priv struct PeerClient {
+    handle: u64,
+    wire: PeerWire,
+    phase: PeerPhase = .Reading,
+    check: PeerWire = PeerWire {},
+    origin: std.json.Value = .Null,
+    request: std.json.Value = .Null,
+}
+
+priv fn peer_write_reply(mut client: PeerClient, result: std.json.Value) needs { KcHost, std.sys.Clock } {
+    let envelope = if json.get(result, "error").is_str() { peer_error(json.str(result, "error")) }
+        else { json.obj([("result", result.clone())]) }
+    client.wire.output = peer_line(envelope)
+    if client.wire.output.len() > PEER_LIMIT + 1 {
+        client.wire.output = peer_line(peer_error("Peer frame is too large"))
+    }
+    client.wire.deadline = peer_now() + 35000
+    client.phase = .Writing
+    if peer_flush(mut client.wire) { peer_disconnect(mut client.wire) }
+}
+
+pub fn reply(mut server: Server, handle: u64, result: std.json.Value) needs { KcHost, std.sys.Clock } {
+    for client in mut server.clients {
+        if client.handle == handle && client.phase is .Dispatched {
+            peer_write_reply(mut client, result)
+            return
+        }
+    }
+}
+
+priv fn peer_receive(local: PeerIdentity, accepting: bool, mut client: PeerClient, raw: std.json.Value)
+    needs { PeerRuntime } {
+    if !std.crypto.ct_eq(json.str(local.record, "token"), json.str(raw, "token")) {
+        return peer_write_reply(mut client, peer_error("Invalid endpoint credentials"))
+    }
+    let method = json.str(raw, "method")
+    if method == "info" { return peer_write_reply(mut client, local.record) }
+    if !accepting && method != "snapshot" {
+        return peer_write_reply(mut client, peer_error("Session process is shutting down; input was not accepted"))
+    }
+    if method != "deliver" {
+        if peer_find(local.record, json.str(raw, "session_id")).is_null() {
+            return peer_write_reply(mut client, peer_error("Session is offline"))
+        }
+        match method {
+            "snapshot" | "tasks" | "locate-session" | "control" | "respond" | "interrupt" | "stop" | "stop-children" => (),
+            _ => return peer_write_reply(mut client, peer_error("Unknown endpoint method")),
+        }
+        if method == "control" && json.str(raw, "action") != "resume" && json.str(raw, "action") != "dismiss" {
+            return peer_write_reply(mut client, peer_error("Invalid control action"))
+        }
+        client.request = raw.clone()
+        json.remove(mut client.request, "token")
+        json.remove(mut client.request, "origin")
+        client.phase = .Ready
+        return
+    }
+    let message = peer_message(json.get(raw, "message"))
+    if json.has(message, "error") { return peer_write_reply(mut client, message) }
+    if peer_find(local.record, json.str(message, "recipient")).is_null() {
+        return peer_write_reply(mut client, peer_error("Recipient is offline"))
+    }
+    let origin = json.get(raw, "origin")
+    if origin.is_null() {
+        json.set(mut message, "sender_session_id", .Null)
+        client.phase = .Ready
+    } else {
+        client.origin = peer_origin(local.home, origin)
+        if client.origin.is_null() {
+            return peer_write_reply(mut client, peer_error("Unverified sender endpoint"))
+        }
+        client.check = peer_connect(client.origin, json.obj([("method", json.s("info"))]))
+        client.phase = .Verifying
+    }
+    client.request = json.obj([
+        ("method", json.s("deliver")), ("message", move message),
+        ("expected_operation_id", json.get(raw, "expected_operation_id")),
+    ])
+}
+
+priv fn peer_step(local: PeerIdentity, accepting: bool, mut client: PeerClient) needs { PeerRuntime } {
+    match client.phase {
+        .Reading => {
+            if peer_now() >= client.wire.deadline {
+                return peer_write_reply(mut client, peer_error("Peer request timed out"))
+            }
+            match peer_read(mut client.wire) {
+                .Pending => (),
+                .Invalid(error) => peer_write_reply(mut client, peer_error(error)),
+                .Ready(request) => peer_receive(local, accepting, mut client, request),
+            }
+        },
+        .Verifying => {
+            let info = peer_advance(mut client.check)
+            if info.is_null() { return }
+            if !peer_verified(client.origin, info) {
+                return peer_write_reply(mut client, peer_error("Unverified sender endpoint"))
+            }
+            let error = peer_sender_error(local, json.get(client.request, "message"), info)
+            if !error.is_empty() { return peer_write_reply(mut client, peer_error(error)) }
+            client.origin = .Null
+            client.phase = .Ready
+        },
+        .Writing => {
+            if peer_now() >= client.wire.deadline || peer_flush(mut client.wire) {
+                peer_disconnect(mut client.wire)
+            }
+        },
+        .Ready | .Dispatched => (),
+    }
+}
+
+// A sender waiting for a delivery receipt must still answer the recipient's info callback.
+priv fn peer_pump(mut server: Server) needs { PeerRuntime } {
+    if server.listener < 0 { return }
+    for _ in 0..32 {
+        let fd = KcHost.accept(server.listener)
+        if fd < 0 { break }
+        let wire = PeerWire { fd, deadline: peer_now() + 10000 }
+        server.clients.push(PeerClient { handle: server.next_handle, wire: move wire })
+        server.next_handle += 1
+    }
+    for client in mut server.clients {
+        if client.wire.fd >= 0 { peer_step(server.local, server.accepting_input, mut client) }
+    }
+    server.clients.retain { client => client.wire.fd >= 0 }
+}
+
+pub fn poll(mut server: Server) -> std.json.Value needs { PeerRuntime } {
+    peer_pump(mut server)
+    for client in mut server.clients {
+        if client.phase is .Ready {
+            client.phase = .Dispatched
+            let request = std.mem.replace(mut client.request, .Null)
+            return json.obj([("handle", json.u(client.handle)), ("request", move request)])
+        }
+    }
+    .Null
+}
+
+priv fn peer_wait_io(server: Server, mut wait: PeerWait) needs { std.sys.Clock, KcHost } {
+    if server.listener >= 0 { wait.readers.push(server.listener) }
+    for client in server.clients {
+        if client.wire.fd < 0 { continue }
+        match client.phase {
+            .Reading | .Writing => peer_watch(mut wait, client.wire),
+            .Verifying => peer_watch(mut wait, client.check),
+            .Ready | .Dispatched => (),
+        }
+    }
+    peer_block(wait)
+}
+
+// The host owns other deadlines and decides when the terminal is available.
+pub fn wait(server: Server, timeout_ms: u64, stdin: bool = false) needs { std.sys.Clock, KcHost } {
+    if server.clients.any({ client => client.phase is .Ready }) { return }
+    let wait = PeerWait { deadline: peer_now().saturating_add(timeout_ms) }
+    if stdin { wait.readers.push(0) }
+    peer_wait_io(server, mut wait)
+}
+
+// Do not close a worker while an accepted request still needs a response.
+pub fn responding(server: Server) -> bool {
+    server.clients.any({ client => client.wire.fd >= 0 && client.phase is .Writing | .Ready | .Dispatched })
+}

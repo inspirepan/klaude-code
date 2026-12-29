@@ -1,0 +1,49 @@
+namespace shell
+
+priv fn shell_test_alive(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+}
+
+@timeout(ms: 15000)
+test "Escaped descendants cannot hold a shell task open and must not receive group signals" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let source = std.path.normalize(std.path.join(kc.asset_root(), "../../tests/blood/shell/escaped.c"))
+        let cc = std.sys.command("/usr/bin/cc")
+        cc.args = ["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", "$root/escaped"]
+        cc.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "TMPDIR=$root", "CLANG_MODULE_CACHE_PATH=$root/cache"])
+        let built = std.sys.Process.run_status(cc)?
+        assert built.status is .Code(0)
+        for action in ["natural", "stop", "close", "timeout"] {
+            let work = tmp.join(action)?
+            std.sys.Fs.create_dir(work)?
+            let args = json.obj([("command", json.s("exec ../escaped")), ("run_in_background", json.b(true)),
+                           ("timeout_ms", if action == "timeout" { json.u(250) } else { .Null })])
+            let task = start(args, work, "$work/owner")
+            shell_test_ready(task)
+            let pid = std.sys.Fs.read_text("$work/escaped.pid")?.trim().parse_u64()?
+            let start = shell_time_ms()
+            let tasks: Vec<Task> = [task]
+            if action == "stop" { tasks[0].stop() }
+            if action == "close" { let _ = close(mut tasks) }
+            shell_test_join(mut tasks[0])
+            let elapsed = shell_time_ms() - start
+            let alive = shell_test_alive(pid)
+            std.sys.write_text("$work/release", "done")?
+            assert alive
+            if action == "natural" {
+                assert elapsed < 2800
+                assert tasks[0].snapshot.status == .Failed
+                assert (tasks[0].snapshot.reason.clone() ?? "").contains("escaped descendants")
+            } else {
+                assert elapsed < 1000
+                assert tasks[0].snapshot.status == (if action == "timeout" { Status.TimedOut } else { Status.Stopped })
+            }
+            assert shell_test_page(tasks[0], 0, 1024).output == "escaped-ready\n"
+            let deadline = shell_time_ms() + 1000
+            while shell_test_alive(pid) { shell_test_tick(deadline) }
+        }
+    }
+}

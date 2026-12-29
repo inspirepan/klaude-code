@@ -1,0 +1,127 @@
+namespace tui
+
+priv fn tui_context_path(ui: Tui, path: str) -> str {
+    let clean = tui_single(path)
+    if (try clean.strip_prefix("${ui.work_dir}/")) is .Ok(file) { return file }
+    if ui.home != "" && (try clean.strip_prefix("${ui.home}/")) is .Ok(file) { return "~/$file" }
+    clean
+}
+
+// Keep up to four whole items per row. Only names longer than a row can wrap.
+priv fn tui_context_columns(items: Vec<str>, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let line = ""
+    let columns = 0u64
+    for item in items {
+        if columns > 0 && (columns == 4 || tui_width(line) + 3 + tui_width(item) > width) {
+            tui_append(mut rows, tui_wrap_line(line, width))
+            line = ""
+            columns = 0
+        }
+        if columns > 0 { line.push(" | ") }
+        line.push(item)
+        columns += 1
+    }
+    if columns > 0 { tui_append(mut rows, tui_wrap_line(line, width)) }
+    rows
+}
+
+priv struct TuiSkillWarning {
+    title: str
+    paths: Vec<str> = []
+}
+
+priv fn tui_skill_warnings(ui: Tui) -> Vec<TuiSkillWarning> {
+    let warnings: Vec<TuiSkillWarning> = []
+    let seen = Map.new<str, u64>()
+    let raw = json.get(ui.status, "skill_warnings")
+    for scope in ["user", "project"] {
+        for warning in json.strings(raw, scope) {
+            let lines = tui_clean(warning).lines()
+            if lines.is_empty() { continue }
+            let fields = lines[0].split("\"")
+            let duplicate = fields.len() == 3 && fields[0] == "duplicate " && fields[2] == " skill:" && lines.len() == 3
+            let mismatch = fields.len() == 5 && fields[0] == "skill name " && fields[2] == " should match directory name " && lines.len() == 2
+            if !duplicate && !mismatch {
+                warnings.push(TuiSkillWarning { title: tui_context_path(ui, warning) })
+                continue
+            }
+            let title = if duplicate { fields[1].clone() } else { "${fields[1]} ≠ ${fields[3]}" }
+            let index = if duplicate { seen.get(title) ?? warnings.len() } else { warnings.len() }
+            if index == warnings.len() {
+                if duplicate { seen.insert(title.clone(), index) }
+                warnings.push(TuiSkillWarning { title })
+            }
+            for i in 1..lines.len() {
+                let .Ok(item) = try std.text.split_once(lines[i], "] ") else { continue }
+                let label = item.before.strip_prefix("- ") ?? item.before.clone()
+                let path = item.after.strip_suffix(" (using this)") ?? item.after.clone()
+                let short = path.strip_suffix("/SKILL.md") ?? path.clone()
+                let value = "$label] ${tui_context_path(ui, short)}"
+                if !warnings[index].paths.contains(value) { warnings[index].paths.push(value) }
+            }
+        }
+    }
+    warnings
+}
+
+priv fn tui_context_rows(ui: Tui, bar: str) -> Vec<str> {
+    let theme = ui.style.theme
+    let rows: Vec<str> = []
+    let groups: Vec<(str, Vec<str>)> = []
+    let memory = json.get(ui.status, "memory")
+    for scope in ["user", "project"] {
+        let paths = json.strings(memory, scope)
+        if scope == "user" && !memory.is_object() { paths = json.strings(ui.status, "memory") }
+        if !paths.is_empty() {
+            groups.push(("$scope memory", paths.map { path => tui_context_path(ui, path) }))
+        }
+    }
+    let skills = json.array(ui.status, "skills")
+    for scope in ["user", "project"] {
+        let names: Vec<str> = []
+        for skill in skills {
+            if strings.or_else(json.str(skill, "location"), "user") != scope { continue }
+            names.push(tui_single(strings.or_else(json.str(skill, "name"), tui_string(skill))))
+        }
+        if !names.is_empty() { groups.push(("$scope skills", names)) }
+    }
+    if !groups.is_empty() {
+        rows.push(if ui.style.expanded { bar.clone() } else { "" })
+        rows.push("$bar ${tui_paint(theme, .Blue, "context")}")
+    }
+    for i in 0..groups.len() {
+        let last = i + 1 == groups.len()
+        let branch = tui_paint(theme, .Rule, if last { "╰──" } else { "├──" })
+        let (scope, items) = groups[i]
+        let label = tui_paint(theme, .Green, scope)
+        if !ui.style.expanded && scope.ends_with("skills") {
+            let count = tui_paint(theme, .Grey, "${items.len()}")
+            rows.push("$bar $branch $label  $count${tui_paint(theme, .Rule, " · ")}${tui_paint(theme, .Grey, "ctrl-o to expand")}")
+            continue
+        }
+        rows.push("$bar $branch $label")
+        let guide = if last { " " } else { tui_paint(theme, .Rule, "│") }
+        for line in tui_context_columns(items, ui.style.width.saturating_sub(8)) {
+            rows.push("$bar $guide     ${tui_paint(theme, .Grey, line)}")
+        }
+    }
+    let warnings = tui_skill_warnings(ui)
+    if warnings.is_empty() { return rows }
+    rows.push(if ui.style.expanded { bar.clone() } else { "" })
+    if !ui.style.expanded {
+        let label = if warnings.len() == 1 { "1 skill warning" } else { "${warnings.len()} skill warnings" }
+        rows.push("$bar ${tui_paint(theme, .Yellow, label)}${tui_paint(theme, .Grey, " · ctrl-o to expand")}")
+        return rows
+    }
+    rows.push("$bar ${tui_paint(theme, .Yellow, "skill warnings")}")
+    for i in 0..warnings.len() {
+        let branch = if i + 1 == warnings.len() { "╰── " } else { "├── " }
+        let label = warnings[i].title.clone()
+        if !warnings[i].paths.is_empty() { label.push("  ${std.text.join(warnings[i].paths, " → ")}") }
+        for line in tui_hanging(label, ui.style.width.saturating_sub(2), branch, "    ") {
+            rows.push("$bar ${tui_paint(theme, .Yellow, line)}")
+        }
+    }
+    rows
+}
