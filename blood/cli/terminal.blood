@@ -194,7 +194,7 @@ priv fn interrupt_ui(mut c: runtime.Chat, mut ui: tui.Tui) needs { App } {
     let error = c.session.prepare_action()
     if error != "" { c.notify(error, true); return }
     let text = if tui.can_retract(ui) { unanswered(c) } else { "" }
-    c.interrupt("user_interrupt", .ResumeQueue)
+    c.interrupt(.Terminal)
     if text.trim() == "" || c.busy() || c.session.fault != "" { return }
     let marker = sessions.retract(c.session.history, text)
     if marker.is_null() { return }

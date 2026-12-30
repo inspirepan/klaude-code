@@ -27,7 +27,7 @@ pub fn Chat.load_shells(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
-pub fn Chat.poll_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
+pub fn Chat.collect_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
     let changed = false
     for i in 0..c.jobs.shells.len() {
         if c.jobs.shells[i].recorded { continue }
@@ -36,7 +36,6 @@ pub fn Chat.poll_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
         if done || bg != c.jobs.shells[i].snapshot.background { c.shell_snapshot_at(i) }
         if !done { continue }
         c.jobs.shells[i].recorded = true
-        if c.jobs.shells[i].interrupted { shell.release(mut c.jobs.shells[i]) }
         let tracker = json.get(c.session.meta, "file_tracker")
         shell.track(c.jobs.shells[i], mut tracker)
         json.set(mut c.session.meta, "file_tracker", tracker)

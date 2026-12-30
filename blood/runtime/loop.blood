@@ -28,7 +28,7 @@ priv fn Chat.poll_services(mut c: Chat) needs { Engine } {
 priv fn Chat.flush(mut c: Chat) needs { Engine } {
     c.save()
     if c.session.fault != "" && !c.closing {
-        if c.busy() { c.interrupt("save_error") }
+        if c.busy() { c.interrupt(.SaveError) }
         c.notify(c.session.fault, true)
         if c.surface == .Headless { kc.err("${c.session.fault}\n") }
         c.shutdown()
@@ -68,7 +68,7 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
                     if why == .Question || why == .Permission { live.chats[i].resolve_question() }
                     else if live.chats[i].turn.accept(.Wake(why)) { live.do_tool(mut locks, i) }
                 }
-                .Closed => ()
+                .Stopping(_) | .Closed => ()
             }
         }
         if live.chats[i].surface == .Terminal { live.chats[i].poll_side(live.settings.config) }

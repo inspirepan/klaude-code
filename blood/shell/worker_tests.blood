@@ -44,12 +44,7 @@ test "Bash timeout and foreground cancellation preserve partial output and retur
                            ("timeout_ms", if interrupt { .Null } else { json.u(180) })])
             let task = start(args, tmp.path(), tmp.join("owner")?)
             shell_test_ready(task)
-            if interrupt {
-                task.cancel()
-                let partial = interrupted_output(task)
-                assert partial.contains("[stdout before interrupt]\nready")
-                assert partial.contains("[stderr before interrupt]\nwarning")
-            }
+            if interrupt { task.cancel() }
             shell_test_join(mut task)
             shell_test_group_gone(task)
             let reply = tool_result(task) ?? .Null

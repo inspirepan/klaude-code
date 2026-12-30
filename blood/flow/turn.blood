@@ -4,6 +4,17 @@ namespace flow
 pub enum WaitFor { Permission, Question, Shell, Children, TaskOutput, Auxiliary }
 
 @derive(Copy, Eq, Hash, Show)
+pub enum StopCause { User, Terminal, SessionClosed, SaveError }
+
+pub fn StopCause.reason(cause: StopCause) -> str {
+    match cause {
+        .User | .Terminal => "user_interrupt"
+        .SessionClosed => "session_closed"
+        .SaveError => "save_error"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub enum Phase {
     Idle
     Queued
@@ -12,6 +23,7 @@ pub enum Phase {
     Backoff { until_ns: u64 }
     Tools
     Waiting(WaitFor)
+    Stopping(StopCause)
     Closed
 }
 
@@ -27,6 +39,7 @@ pub enum TurnEvent {
     NextStep
     Succeed
     Fail
+    Stop(StopCause)
     Interrupt
     Close
 }
@@ -37,7 +50,9 @@ pub fn Phase.running(p: Phase) -> bool {
 
 pub fn next_phase(p: Phase, event: TurnEvent) -> Option<Phase> {
     if p is .Closed { return .None }
+    if p is .Stopping(_) { return if event is .Interrupt { .Some(.Idle) } else { .None } }
     match event {
+        .Stop(cause) => if p is .Preparing | .Tools | .Waiting(.Shell) { .Some(.Stopping(cause)) } else { .None }
         .Close => .Some(.Closed)
         .Interrupt => if p is .Idle { .None } else { .Some(.Idle) }
         .Schedule => if p is .Idle { .Some(.Queued) } else { .None }

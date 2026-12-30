@@ -83,11 +83,6 @@ pub fn rejection(command: str, work_dir: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-pub fn safety(command: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
-    let error = rejection(command, work_dir)
-    json.obj([("is_safe", json.b(error == "")), ("error_msg", json.s(error))])
-}
-
 priv fn shell_natural(args: std.json.Value, key: str, fallback: u64) -> Option<u64> {
     if !json.has(args, key) { return .Some(fallback) }
     json.get(args, key).as_u64()

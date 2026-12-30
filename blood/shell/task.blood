@@ -58,17 +58,15 @@ priv fn shell_finish(mut task: Task, done: ShellOutcome) {
 }
 
 @derive(Copy)
-priv enum ShellObservation { Missing, Running, Captured, Finished }
+priv enum ShellObservation { Missing, Running, Finished }
 
 priv fn shell_observe(task: Task, request_stop: bool) -> ShellObservation {
     let .Some(worker) = task.worker else { return .Missing }
     std.hot.try_with_box<ShellLive, ShellObservation>(worker.key, { live =>
         if task.snapshot.task_id != live.task_id || task.snapshot.session_id != live.session_id { return .Missing }
         if live.thread.is_finished() { return .Finished }
-        live.cancel.with { flag =>
-            if request_stop { let _ = flag.compare_exchange(SHELL_RUNNING, SHELL_STOP, .AcqRel, .Acquire) }
-            if flag.load(.Acquire) == SHELL_CAPTURED { ShellObservation.Captured } else { ShellObservation.Running }
-        }
+        if request_stop { live.cancel.with { flag => flag.store(SHELL_STOP, .Release) } }
+        ShellObservation.Running
     }) ?? .Missing
 }
 
@@ -82,7 +80,7 @@ pub fn Task.poll(mut task: Task) -> bool needs { std.sys.Clock } {
     let .Some(worker) = task.worker else { shell_mark_lost(mut task); return true }
     match shell_observe(task, false) {
         .Missing => shell_mark_lost(mut task),
-        .Running | .Captured => {
+        .Running => {
             shell_handoff(mut task, worker, shell_time_ms().saturating_sub(worker.started))
             return false
         }
@@ -100,7 +98,7 @@ pub fn Task.poll(mut task: Task) -> bool needs { std.sys.Clock } {
 
 pub fn Task.stop(mut task: Task) needs { std.sys.Clock } {
     if !task.active() { return }
-    if shell_observe(task, true) is .Running | .Captured {
+    if shell_observe(task, true) is .Running {
         task.snapshot.status = .Stopping
         task.snapshot.reason = .Some("Stopped by user.")
     } else { let _ = task.poll() }

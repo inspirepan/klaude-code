@@ -40,24 +40,44 @@ pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value
     ""
 }
 
-@derive(Copy, Eq)
-pub enum InterruptPolicy { Pause, ResumeQueue }
-
 pub fn Chat.has_visible_output(c: Chat) -> bool {
     c.run.visible || (c.turn.phase == .Streaming && c.run.purpose == .Reply && llm.has_output(c.step.stream))
 }
 
-pub fn Chat.interrupt(mut c: Chat, reason: str, policy: InterruptPolicy = .Pause)
+pub fn Chat.interrupt(mut c: Chat, cause: flow.StopCause)
     needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Fs } {
-    if c.cancel_local(reason) { return }
-    c.link.auth = .None
-    c.aux.warmer.cancel("agent run interrupted")
-    if policy == .Pause {
+    if cause != .Terminal || c.jobs.local.id != "" {
         json.remove(mut c.session.meta, "headless_queued_turn")
         c.inbox.steer.clear()
         c.inbox.follow.clear()
+        c.reject_held(-32800, "Request cancelled")
     }
     c.session.dirty = true
+    if c.turn.phase is .Stopping(_) { return }
+    for task in mut c.jobs.shells { task.cancel() }
+    if c.stopping_shell() && c.turn.accept(.Stop(cause)) { return }
+    c.finish_interrupt(cause)
+}
+
+priv fn Chat.stopping_shell(c: Chat) -> bool {
+    c.jobs.shells.any { task => task.interrupted && task.active() }
+}
+
+pub fn Chat.poll_shells(mut c: Chat)
+    needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    c.collect_shells()
+    if c.turn.phase is .Stopping(cause) && !c.stopping_shell() {
+        c.finish_interrupt(cause)
+        if c.closing { let _ = c.turn.accept(.Close) }
+    }
+}
+
+priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
+    needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let reason = cause.reason()
+    if c.cancel_local(reason) { return }
+    c.link.auth = .None
+    c.aux.warmer.cancel("agent run interrupted")
     if c.acp.sid != "" && c.turn.pending is .Some(waiting) {
         c.acp.frames.push(acp.rpc("$/cancel_request", json.obj([("requestId", json.s(waiting.id))])))
     }
@@ -75,14 +95,14 @@ pub fn Chat.interrupt(mut c: Chat, reason: str, policy: InterruptPolicy = .Pause
     if c.link.ws.active { let _ = c.link.ws.interrupt(); c.link.ws.close() }
     mcp.cancel(mut c.acp.mcp)
     let foreground = c.plan.batch.cancel(mut c.jobs.retired)
-    for i in 0..c.jobs.shells.len() { c.jobs.shells[i].cancel() }
     for i in c.plan.cursor..c.plan.calls.len() {
         if c.plan.batch.take(i) is .Some(completed) { c.record_call(i, completed); continue }
         let text = "[Request interrupted by user for tool use]"
         if i == c.plan.cursor && foreground is .Some(shell_id) {
-            for task in c.jobs.shells {
+            for task in mut c.jobs.shells {
                 if task.snapshot.task_id == shell_id && !task.snapshot.background {
-                    text = shell.interrupted_output(task)
+                    if shell.tool_result(task) is .Some(reply) { text = json.str(reply, "output_text") }
+                    shell.release(mut task)
                     break
                 }
             }
@@ -94,10 +114,10 @@ pub fn Chat.interrupt(mut c: Chat, reason: str, policy: InterruptPolicy = .Pause
         if c.turn.phase.running() && c.run.purpose == .Reply && !partial_saved {
             c.record("InterruptEntry", json.obj([("show_notice", json.b(c.has_visible_output())), ("created_at", json.s(kc.iso()))]))
         }
-        c.end_turn(.Interrupted(reason.clone()), policy)
+        let resume = cause == .Terminal || c.inbox.steer.any({ row => row.input.from_user() })
+        c.end_turn(.Interrupted(reason), resume)
     } else {
         if reason == "user_interrupt" { c.turn.pause() }
-        c.reject_held(-32800, "Request cancelled")
         c.save()
     }
 }
@@ -107,7 +127,7 @@ pub fn Chat.shutdown(mut c: Chat) needs { net.KcIO, mcp.KcMcp, llm.KcWs, retriev
     c.closing = true
     c.link.auth = .None
     c.aux.close()
-    if c.busy() { c.interrupt("session_closed") }
+    if c.busy() { c.interrupt(.SessionClosed) }
     c.link.http.close()
     c.link.ws.close()
     mcp.close(mut c.acp.mcp)
@@ -126,9 +146,9 @@ pub fn Live.release(mut live: Live, mut locks: sessions.Locks, i: u64)
     needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if i >= live.chats.len() { return }
     live.chats[i].shutdown()
-    live.chats[i].drain_wire()
     while !shell.close(mut live.chats[i].jobs.shells) { std.sys.Clock.sleep(std.time.millis(5)) }
     live.chats[i].poll_shells()
+    live.chats[i].drain_wire()
     live.chats[i].save()
     while !live.chats[i].jobs.retired.is_empty() {
         live.chats[i].reap()

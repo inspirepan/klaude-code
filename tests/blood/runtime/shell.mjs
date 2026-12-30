@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, readFileSync, readdirSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fixture } from "../acp/harness.mjs";
 
 async function bash(t, command) {
@@ -19,6 +19,29 @@ function result(c, sid) {
   assert.equal(calls.length, 1);
   return calls[0].data;
 }
+
+function assertReaped(c) {
+  const pid = Number(readFileSync(join(c.cwd, "shell.pid"), "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 1);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
+
+async function waitForFile(c, name) {
+  const watcher = watch(c.cwd);
+  const signal = AbortSignal.timeout(4000);
+  try {
+    while (!existsSync(join(c.cwd, name))) await once(watcher, "change", { signal });
+  } finally { watcher.close(); }
+}
+
+test("Bash is reaped before the model receives its result", async t => {
+  const { c, sid } = await bash(t, 'echo "$$" > shell.pid; printf complete');
+  const next = await c.model();
+  assertReaped(c);
+  assert.equal(result(c, sid).output_text, "complete");
+  next.finish("done");
+  await c.idle(sid);
+});
 
 test("a 2005-line Bash result points to one original log across ACP, disk and model", async t => {
   const { c, sid } = await bash(t, "awk 'BEGIN {for (i=1; i<=2005; i++) print i}'");
@@ -40,12 +63,11 @@ test("a 2005-line Bash result points to one original log across ACP, disk and mo
 });
 
 test("cancelling a running Bash command preserves both partial streams and the next turn", async t => {
-  const { c, sid } = await bash(t, "printf '半条 🐰'; printf 'warning' >&2; touch ready; sleep 30");
-  const ready = join(c.cwd, "ready");
-  for (let i = 0; i < 200 && !existsSync(ready); ++i) await delay(10);
-  assert.ok(existsSync(ready));
+  const { c, sid } = await bash(t, "printf '半条 🐰'; printf 'warning' >&2; echo $$ > shell.pid; touch ready; sleep 30");
+  await waitForFile(c, "ready");
   c.send({ method: "session/cancel", params: { sessionId: sid } });
   await c.idle(sid, "cancelled");
+  assertReaped(c);
   const { output_text: text, status } = result(c, sid);
   assert.equal(status, "aborted");
   assert.match(text, /\[stdout before interrupt\]\n半条 🐰/);
@@ -57,6 +79,50 @@ test("cancelling a running Bash command preserves both partial streams and the n
   next.finish("continued");
   await c.idle(sid, "end_turn", start);
   assert.equal(result(c, sid).output_text, text);
+});
+
+test("a stopping shell releases other sessions and the next prompt waits for final output", async t => {
+  const { c, sid } = await bash(t, `
+    trap 'touch stopping; while [ ! -f release ]; do sleep 0.01; done; printf cleaned; exit 0' TERM
+    echo $$ > shell.pid
+    touch ready
+    sleep 30
+  `);
+  const other = await c.session();
+  await waitForFile(c, "ready");
+  const start = c.frames.length;
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  const follow = c.prompt(sid, "submitted after cancellation");
+  await waitForFile(c, "stopping");
+  await c.reply(c.prompt(other, "unrelated turn"));
+  const request = await c.model();
+  assert.match(JSON.stringify(request.body.messages), /unrelated turn/);
+  request.finish("independent");
+  await c.idle(other);
+  assert.equal(c.updates(sid, "state_update", start).some(u => u.state === "idle"), false);
+  assert.equal(c.frames.some(f => f.id === follow), false);
+  writeFileSync(join(c.cwd, "release"), "");
+  await c.idle(sid, "cancelled", start);
+  assertReaped(c);
+  await c.reply(follow);
+  const next = await c.model();
+  assert.match(next.body.messages.find(m => m.tool_call_id === "exec").content, /cleaned/);
+  assert.match(JSON.stringify(next.body.messages), /submitted after cancellation/);
+  const resumed = c.frames.length;
+  next.finish("finished");
+  await c.idle(sid, "end_turn", resumed);
+  assert.equal(result(c, sid).status, "aborted");
+});
+
+test("closing the session during a cancellation finishes one tool result and reaps Bash", async t => {
+  const { c, sid } = await bash(t, 'echo "$$" > shell.pid; touch ready; sleep 30');
+  await waitForFile(c, "ready");
+  const start = c.frames.length;
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.call("session/close", { sessionId: sid });
+  assertReaped(c);
+  assert.equal(result(c, sid).status, "aborted");
+  assert.deepEqual(c.updates(sid, "state_update", start).filter(u => u.state === "idle").map(u => u.stopReason), ["cancelled"]);
 });
 
 for (const name of ["ManageShell", "ManageTasks"]) {

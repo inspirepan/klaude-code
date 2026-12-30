@@ -9,7 +9,6 @@ priv const SHELL_CLEANUP_MS: u64 = SHELL_TERM_MS + 200
 
 priv const SHELL_RUNNING: u8 = 0
 priv const SHELL_STOP: u8 = 1
-priv const SHELL_CAPTURED: u8 = 2
 
 priv struct ShellJob {
     child: std.sys.IoChild
@@ -67,7 +66,6 @@ priv fn shell_worker(move job: ShellJob) -> ShellOutcome
         } catch {
             std.sys.IoError { .. } => { cause = .Storage; break }
         }
-        if stop && !progress { cancel.with { c => c.store(SHELL_CAPTURED, .Release) } }
         if code is .None {
             let exit = child.try_wait() catch { e => { cause = .Process("wait: $e"); break } }
             if exit is .Some(rc) {

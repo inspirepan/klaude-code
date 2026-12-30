@@ -119,6 +119,13 @@ pub fn Live.snapshot(live: Live, root: u64, request: std.json.Value) -> std.json
     let summary = json.bool(request, "summary")
     let activity = live.tree_activity(root)
     let status = live.chats[root].turn.status(live.chats[root].session.id, activity)
+    if live.chats[root].run.purpose != .Compact {
+        match live.chats[root].aux.summary.phase {
+            .Reading(_) | .Reformat(_, _) => json.set(mut status, "precompaction", json.s("running"))
+            .Ready(_) => json.set(mut status, "precompaction", json.s("ready"))
+            _ => ()
+        }
+    }
     let pending = live.chats[root].turn.phase == .Queued || activity.automatic()
     let turns = if json.bool(request, "transcript") { -1 } else { json.i64(request, "turns") }
     let view: sessions.Output = if summary { .Summary } else { .Turns(turns) }
@@ -164,7 +171,7 @@ pub fn Live.control(mut live: Live, root: u64, request: std.json.Value) -> std.j
         "interrupt" => {
             let error = live.chats[root].commit_input(.Cancel)
             if error != "" { return rpc.failure(error) }
-            live.chats[root].interrupt("user_interrupt")
+            live.chats[root].interrupt(.User)
         }
         _ => return rpc.failure("Unknown endpoint method")
     }

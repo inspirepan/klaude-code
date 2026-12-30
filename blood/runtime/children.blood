@@ -337,7 +337,7 @@ pub fn Live.stop_jobs(mut live: Live) needs { Engine } {
                 live.chats[i].stop_shells_for(.Shell, ref.task_id)
             } else if live.index(ref.session_id ?? "") is .Some(child) {
                 if live.chats[child].jobs.child is .Some(run) && run.task == ref.task_id {
-                    if live.chats[child].busy() { live.chats[child].interrupt("user_interrupt") }
+                    if live.chats[child].busy() { live.chats[child].interrupt(.User) }
                     live.chats[child].stop_owned(false)
                     live.chats[child].stop_shells_for(.Agent, run.task)
                 }

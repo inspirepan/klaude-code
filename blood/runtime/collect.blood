@@ -99,14 +99,14 @@ pub fn Live.close_branch(mut live: Live, mut locks: sessions.Locks, root: u64) n
 pub fn Live.stop_branch(mut live: Live, root: u64, all: bool) needs { Engine } {
     let owner = live.chats[root].session.id.clone()
     live.chats[root].stop_owned(all)
-    if all { live.chats[root].interrupt("user_interrupt") }
+    if all { live.chats[root].interrupt(.User) }
     for j in root + 1..live.chats.len() {
         if all {
             if !live.belongs(root, j) { continue }
             live.chats[j].stop_owned(true)
         } else if live.chats[j].surface != .Child || json.str(live.chats[j].session.meta, "parent_session_id") != owner { continue }
         if all || live.chats[j].busy() || !live.chats[j].inbox.steer.is_empty() || !live.chats[j].inbox.follow.is_empty() {
-            live.chats[j].interrupt("user_interrupt")
+            live.chats[j].interrupt(.User)
         }
     }
     live.stop_jobs()

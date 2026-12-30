@@ -100,11 +100,8 @@ pub fn Chat.poll_local(mut c: Chat) -> bool needs { std.sys.Clock, std.sys.Fs } 
 
 pub fn Chat.cancel_local(mut c: Chat, reason: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     if c.jobs.local.id == "" { return false }
-    c.inbox.steer.clear()
-    c.inbox.follow.clear()
     for task in mut c.jobs.shells {
         if task.snapshot.task_id == c.jobs.local.id {
-            task.cancel()
             shell.release(mut task)
         }
     }

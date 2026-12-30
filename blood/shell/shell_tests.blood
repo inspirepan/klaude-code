@@ -42,7 +42,7 @@ test "shell policy mirrors the deletion checks without executing commands" {
         std.sys.Fs.symlink("a dir", tmp.join("link")?)?
         std.sys.Fs.symlink("..", tmp.join("outside")?)?
         for cmd in ["ls", "rm", "rm file", "rm -Rf 'a dir'", "rm -r a\\ dir", "trash file",
-                    "echo 'oops", "rm 'oops", "true && rm /a", "RM /a", "/bin/rm /a"] {
+                    "true && rm /a", "RM /a", "/bin/rm /a"] {
             assert rejection(cmd, tmp.path()) == ""
         }
         for cmd in ["", "  ", "rm /abs", "trash ~/file", "rm *", "rm a/", "rm -R link", "rm ../escape",
@@ -50,6 +50,13 @@ test "shell policy mirrors the deletion checks without executing commands" {
             assert rejection(cmd, tmp.path()) != ""
         }
     }
+}
+
+test "incomplete quoting has no parsed command or operands" {
+    for text in ["echo 'oops", "rm 'oops", "trash \"unfinished", "echo a\\"] {
+        assert shell_words(text) is .None
+    }
+    assert shell_words("echo 'ok'") == .Some(["echo", "ok"])
 }
 
 test "Bash returns stdout and stderr, preserving exit status and pipefail" {

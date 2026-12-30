@@ -87,21 +87,6 @@ priv fn shell_interrupt_text(task: Task, out: str, err: str, elapsed: u64) -> st
     text
 }
 
-pub fn interrupted_output(task: Task) -> str needs { std.sys.Fs, std.sys.Clock } {
-    if task.interrupted {
-        let deadline = shell_time_ms() + 40
-        while shell_time_ms() < deadline && shell_observe(task, false) is .Running {
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-    }
-    let base = shell_log_base(task) ?? return "[Request interrupted by user for tool use]"
-    let out = shell_stream_text("$base.stdout") ?? ""
-    let err = shell_stream_text("$base.stderr") ?? ""
-    let elapsed = if task.worker is .Some(worker) { shell_time_ms().saturating_sub(worker.started) } else { task.elapsed_ms }
-    let text = shell_interrupt_text(task, out, err, elapsed)
-    bounded_result(task.snapshot, text) ?? text
-}
-
 priv fn shell_foreground(task: Task) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
     let base = shell_log_base(task)?
     let out = shell_stream_text("$base.stdout")?

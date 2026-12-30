@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { fixture } from "../acp/harness.mjs";
@@ -28,7 +29,24 @@ async function parallel(t) {
   const a = await c.model();
   const b = await c.model();
   assert.notEqual(fork(a), fork(b));
+  assert.equal((await c.cli("brief", state.sid)).status.precompaction, "running");
   return { ...state, main: fork(a) ? b : a, summary: fork(a) ? a : b };
+}
+
+async function ready(c, sid, summary) {
+  summary.finish("## Ready\nbackground summary");
+  const deadline = AbortSignal.timeout(6000);
+  for (;;) {
+    deadline.throwIfAborted();
+    const { status } = await c.cli("brief", sid);
+    if (status.precompaction === "ready") break;
+    assert.equal(status.precompaction, "running");
+  }
+  assert.deepEqual(summaries(c, sid), []);
+}
+
+function closed({ response }) {
+  if (!response.closed) return once(response, "close", { signal: AbortSignal.timeout(6000) });
 }
 
 function crossThreshold(main) {
@@ -38,13 +56,11 @@ function crossThreshold(main) {
 
 test("early compaction runs alongside the agent and commits once on crossing the threshold", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
-  summary.finish("## Ready\nbackground summary");
-  await c.call("session/list", {});
-  await c.call("session/list", {});
-  assert.deepEqual(summaries(c, sid), []);
+  await ready(c, sid, summary);
   crossThreshold(main);
   const next = await c.model();
   assert.equal(fork(next), false);
+  assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
   const body = JSON.stringify(next.body.messages);
   assert.match(body, /background summary/);
   assert.match(body, /current C{200}/);
@@ -66,6 +82,8 @@ test("unfinished precompaction is discarded at the threshold, never delaying the
   crossThreshold(main);
   const retry = await c.model();
   assert.equal(fork(retry), true);
+  await closed(summary);
+  assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
   retry.finish("## Actual\nforeground answer");
   const next = await c.model();
   assert.match(JSON.stringify(next.body.messages), /foreground answer/);
@@ -77,9 +95,20 @@ test("unfinished precompaction is discarded at the threshold, never delaying the
 
 test("a finished turn discards its unused speculative log and summary", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
-  summary.finish("## Discarded");
+  await ready(c, sid, summary);
   main.finish("all done");
   await c.idle(sid, "end_turn", start);
+  assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
+  assert.deepEqual(summaries(c, sid), []);
+});
+
+test("cancelling after precompaction is ready discards the summary and its log", async (t) => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  await ready(c, sid, summary);
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled", start);
+  await closed(main);
+  assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
   assert.deepEqual(summaries(c, sid), []);
 });
 
@@ -87,7 +116,7 @@ test("cancelling the foreground while a speculative summary reads closes both st
   const { c, sid, start, main, summary } = await parallel(t);
   c.send({ method: "session/cancel", params: { sessionId: sid } });
   await c.idle(sid, "cancelled", start);
-  await c.call("session/list", {});
+  await Promise.all([closed(main), closed(summary)]);
   assert.ok(main.response.destroyed && summary.response.destroyed);
   assert.deepEqual(summaries(c, sid), []);
 });

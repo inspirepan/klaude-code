@@ -187,12 +187,13 @@ pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.E
     c.save()
 }
 
-pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, policy: InterruptPolicy = .Pause)
+pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    let stopping = c.turn.phase is .Stopping(_)
     if !c.turn.finish(end) { return }
     let event = end.event()
     let reason = end.reason()
-    if event is .Interrupt && policy == .ResumeQueue { c.turn.resume() }
+    if event is .Interrupt && resume { c.turn.resume() }
     c.close_summary()
     if c.surface == .Terminal && c.run.started > 0.0 {
         let result = if event is .Interrupt { "Task cancelled" }
@@ -211,7 +212,7 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, policy: InterruptPolicy = .
     c.task_activity(.Phase(.Finished))
     if c.surface == .Acp {
         if event is .Fail { c.reject_held(-32603, reason) }
-        if event is .Interrupt { c.reject_held(-32800, "Request cancelled") }
+        if event is .Interrupt && !stopping { c.reject_held(-32800, "Request cancelled") }
         if !(event is .Succeed) || (c.inbox.follow.is_empty() && c.inbox.steer.is_empty() && !c.jobs.reports.pending()) {
             c.acp.frames.push(acp.state(c.session.id, .Finished(end.clone())))
         }

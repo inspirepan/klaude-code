@@ -78,6 +78,7 @@ priv struct TurnModel {}
 priv fn turn_actions() -> Vec<TurnEvent> {
     let all_actions: Vec<TurnEvent> = [.Schedule, .Begin, .Connect, .ToolCalls, .NextStep, .Succeed,
         .Retry { until_ns: 1 }, .Interrupt, .Fail, .Close]
+    for cause in [StopCause.User, .Terminal, .SessionClosed, .SaveError] { all_actions.push(.Stop(cause)) }
     let waits: Vec<WaitFor> = [.Permission, .Question, .Shell, .Children, .TaskOutput, .Auxiliary]
     for reason in waits {
         all_actions.push(.Suspend(reason))
@@ -105,7 +106,10 @@ impl verify.Model<Phase, TurnEvent> for TurnModel {
             if p is .Closed {
                 broken.push(verify.FailureId.invariant("turn", .Custom("reopened")))
             }
-            if p is .Waiting(reason) && to.running() && event != .Wake(reason) {
+            if p is .Stopping(_) && event != .Interrupt {
+                broken.push(verify.FailureId.invariant("turn", .Custom("unfinished cancellation")))
+            }
+            if p is .Waiting(reason) && to.running() && event != .Wake(reason) && !(to is .Stopping(_)) {
                 broken.push(verify.FailureId.invariant("turn", .Custom("spurious wake")))
             }
             if p.running() && to is .Queued {
@@ -119,7 +123,7 @@ test "the finite turn model covers every phase and all wait reasons" {
     let spec = verify.spec<TurnModel, Phase, TurnEvent>(TurnModel {})
     let report = spec.try_explore(.{ name: "turn" })
     assert report.verdict is .Proved { .. }
-    assert report.verdict is .Proved { stats: .Graph { states: 13, .. } }
+    assert report.verdict is .Proved { stats: .Graph { states: 17, .. } }
 }
 
 test "only the first reply for the current operation can resume a tool" {

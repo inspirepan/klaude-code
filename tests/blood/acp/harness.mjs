@@ -248,13 +248,14 @@ class Client extends EventEmitter {
   }
 }
 
-export async function fixture(t, { initialize = true, protocol = "openai" } = {}) {
+export async function fixture(t, { initialize = true, protocol = "openai", environment = {} } = {}) {
   const root = mkdtempSync(join(stage, "run-"));
   const cwd = join(root, "work");
   const home = join(root, "home");
   mkdirSync(cwd);
   mkdirSync(join(home, ".klaude"), { recursive: true });
   const env = {
+    ...environment,
     HOME: home, TMPDIR: root, LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     KLAUDE_ASSETS: join(repo, "assets"),
   };
