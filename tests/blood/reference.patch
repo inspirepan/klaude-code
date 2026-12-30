@@ -319,10 +319,29 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 @@ -1899 +1913 @@
 -        t.expect("※ Recap")
 +        t.expect("※ recap")
+diff --git a/tests/blood/session/test_process.py b/tests/blood/session/test_process.py
+--- a/tests/blood/session/test_process.py
++++ b/tests/blood/session/test_process.py
+@@ -156 +156 @@
+-            assert b"Stopped session tasks" not in screen[start:]
++            assert b"stopped session tasks" not in screen[start:].lower()
+@@ -179 +179 @@
+-            wait_for_screen(screen, b"Stopped session tasks", start)
++            wait_for_screen(screen, b"stopped session tasks", start)
 diff --git a/tests/blood/entry/compare_entry.py b/tests/blood/entry/compare_entry.py
 --- a/tests/blood/entry/compare_entry.py
 +++ b/tests/blood/entry/compare_entry.py
-@@ -178 +178 @@
+@@ -6,0 +7 @@
++import re
+@@ -13,0 +15 @@
++from importlib.metadata import version
+@@ -89 +91,4 @@
+-        assert actual.stdout.split()[:2] == expected.stdout.split()[:2]
++        assert expected.stdout.split()[:2] == ["klaude-code", version("klaude-code")]
++        manifest = (ROOT / "blood/package.blood").read_text()
++        declared = re.search(r'^\s*version:\s*"([^"]+)"', manifest, re.MULTILINE)
++        assert declared and actual.stdout == f"klaude-code {declared[1]}\n"
+@@ -178 +183 @@
 -            read_until(fd, "Switch Model")
 +            read_until(fd, "switch model" if cli is pair[1] else "Switch Model")
 diff --git a/tests/blood/inspector/compare.py b/tests/blood/inspector/compare.py

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.45.0] - 2026-12-30
+
+### Added
+
+- 首次提供 Blood 原生安装包，支持 macOS Apple 芯片、Linux ARM64 和 x86-64。随包提供 Web 查看器、内置资源和 SHA-256 校验文件。
+- `klaude acp` 支持通过 ACP v2 接入 T3 Code，支持会话回放、模型切换、权限确认和按会话注入的 stdio MCP 工具。
+- 备用屏幕支持滚轮浏览、拖选复制和返回最新输出。在 Rex 中也可以用 `⌘C` 复制选区。
+
+### Changed
+
+- `make install` 默认安装原生版，沿用原有配置与会话。PyPI 保留 Python 版。
+- 终端默认在退出时恢复原屏幕。使用 `--no-alt-screen` 可把对话留在终端回滚区。
+- 子任务在启动行下显示最近的工具调用。思考中显示最近三行，结束后收成一行。`Ctrl-O` 可展开思考、工具详情和用量。
+- 回合结束后只显示耗时和净输入、输出。模型信息保留在底栏，切换模型与保存默认模型使用相同的显示名。
+
+### Fixed
+
+- 统一实时输出和历史回放的间距，避免子任务结束时正文跳行。修正窄屏中文标点换行和模型选择器抖动。
+- 修复长会话 Web 刷新、后台压缩、部分模型用量计价和 Bash 中断状态。
+
 ## [2.44.0] - 2026-11-03
 
 ### Added
@@ -3001,7 +3021,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - centralize constants into dedicated module (`06e26ec`)
 - simplify skill loading by consolidating directory management (`586edf2`)
 
-[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v2.44.0...HEAD
+[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v2.45.0...HEAD
+[2.45.0]: https://github.com/inspirepan/klaude-code/compare/v2.44.0...v2.45.0
 [2.44.0]: https://github.com/inspirepan/klaude-code/compare/v2.43.1...v2.44.0
 [2.43.1]: https://github.com/inspirepan/klaude-code/compare/v2.43.0...v2.43.1
 [2.43.0]: https://github.com/inspirepan/klaude-code/compare/v2.42.0...v2.43.0

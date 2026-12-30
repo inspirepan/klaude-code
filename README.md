@@ -6,6 +6,10 @@ Use models from Anthropic, OpenAI, Google, OpenRouter, and other providers, or s
 
 ## Run the native Blood CLI
 
+Download the [latest native release](https://github.com/inspirepan/klaude-code/releases/latest) for Apple silicon or Linux (arm64 or x86-64). Verify the archive against its matching `.sha256` file, extract it into an empty directory and run `./bin/klaude` there. Keep the adjacent `share/` directory in place. Run `klaude upgrade --check` to check for updates or `klaude upgrade` to install one.
+
+### Build from source
+
 Build from a checkout on Apple silicon or Linux (arm64 or x86-64). You need Clang, curl, libcurl development headers, Git, Node.js and pnpm or npm. The build downloads Blood 0.0.26 and checks its SHA-256.
 
 ```bash
