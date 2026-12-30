@@ -16,11 +16,12 @@ test "Escaped descendants cannot hold a shell task open and must not receive gro
         cc.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "TMPDIR=$root", "CLANG_MODULE_CACHE_PATH=$root/cache"])
         let built = std.sys.Process.run_status(cc)?
         assert built.status is .Code(0)
+        let timeout_before_cleanup = SHELL_TERM_MS
         for action in ["natural", "stop", "close", "timeout"] {
             let work = tmp.join(action)?
             std.sys.Fs.create_dir(work)?
             let args = json.obj([("command", json.s("exec ../escaped")), ("run_in_background", json.b(true)),
-                           ("timeout_ms", if action == "timeout" { json.u(250) } else { .Null })])
+                           ("timeout_ms", if action == "timeout" { json.u(timeout_before_cleanup) } else { .Null })])
             let task = start(args, work, "$work/owner")
             shell_test_ready(task)
             let pid = std.sys.Fs.read_text("$work/escaped.pid")?.trim().parse_u64()?
@@ -37,9 +38,13 @@ test "Escaped descendants cannot hold a shell task open and must not receive gro
                 assert elapsed < 2800
                 assert tasks[0].snapshot.status == .Failed
                 assert (tasks[0].snapshot.reason.clone() ?? "").contains("escaped descendants")
+            } else if action == "timeout" {
+                assert tasks[0].snapshot.status == .TimedOut
+                assert tasks[0].elapsed_ms >= timeout_before_cleanup
+                assert tasks[0].elapsed_ms < timeout_before_cleanup + 1000
             } else {
                 assert elapsed < 1000
-                assert tasks[0].snapshot.status == (if action == "timeout" { Status.TimedOut } else { Status.Stopped })
+                assert tasks[0].snapshot.status == .Stopped
             }
             assert shell_test_page(tasks[0], 0, 1024).output == "escaped-ready\n"
             let deadline = shell_time_ms() + 1000

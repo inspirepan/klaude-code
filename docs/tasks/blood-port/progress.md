@@ -44,7 +44,8 @@
 ## 5. 验收范围
 
 - 审计包内 `program.sha256` 和 `verification.tsv` 对应修复前的快照。当时三平台各通过 526 项原生测试、37 项 ACP 和 25 项运行时测试，macOS 另通过 453 项新旧对照和 158 项 Web 测试。
-- 本轮 macOS arm64、Linux arm64、Linux x86-64 仿真各通过 542 项原生测试、37 项 ACP 和 34 项运行时测试。Linux 在断网、无挂载的非特权容器分别通过 29 组和 14 组检查。macOS 和 Linux arm64 各有 55 个 PTY 场景恢复终端。
+- 本轮 macOS arm64、Linux arm64、Linux x86-64 仿真各通过 543 项原生测试、37 项 ACP 和 34 项运行时测试。Linux 在断网、无挂载的非特权容器分别通过 29 组和 14 组检查。macOS 和 Linux arm64 各有 55 个 PTY 场景恢复终端。
+- 三平台额外验证了 Bash 启动延迟 350 毫秒的场景。部分输出测试先核对命令就绪，独立的 150 毫秒超时测试验证启动脚本也计入时限。
 - 干净目录 `make pre-push` 通过，含 453 项新旧行为对照、178 项 Web 测试。模型对照覆盖 1,690 份请求体、237 组流式事件、290 组错误续写和 396 组 HTTP 错误。补强长会话用例后复跑 `make lint test build` 通过。另在临时目录构建并核验冻结版 wheel 和源码包。
 - 真实生成 11 次。9 次通过 Blood 模型与网络模块，覆盖 Gemini、DeepSeek 直连和 OpenRouter 三个模型，含两组双轮工具图片。另 2 次从 ACP v2 进入，Gemini Hydrogen 直连、OpenRouter DeepSeek V4.1 Flash 均返回正确结果，主回复和用量已核对。隔离配置、合成输入，合计输入 23,071、输出 289 tokens，未对账。
 - 本机两个入口与 macOS 发行包内程序逐字节一致。安装后重跑 71 项 ACP 和运行时测试、5 个模拟计价边界、8 个终端场景。T3 Code Beta 0.1.18 适配器连接回环模型，7 组场景共 514 帧通过 ACP v2 校验。未实测 T3 图形界面、Bedrock 云端、OAuth 登录或线上升级。

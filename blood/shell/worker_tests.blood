@@ -1,7 +1,10 @@
 namespace shell
 
+priv const SHELL_TEST_READY_MS: u64 = 2_000
+priv const SHELL_TEST_TIMEOUT_MS: u64 = SHELL_TEST_READY_MS + 250
+
 priv fn shell_test_ready(task: Task) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } {
-    let deadline = shell_time_ms() + 2000
+    let deadline = shell_time_ms() + SHELL_TEST_READY_MS
     while !shell_test_page(task, 0, 1024).output.contains("ready") {
         shell_test_tick(deadline)
     }
@@ -16,20 +19,42 @@ priv fn shell_test_group_gone(task: Task) needs { KcShell, std.sys.Clock, std.te
     }
 }
 
+test "Bash hard timeout includes startup before the first command" {
+    provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let hook = tmp.join("hook")?
+        std.sys.write_text(hook, "sleep 4\n")?
+        let task = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("BASH_ENV", hook)
+            start(json.obj([("command", json.s("touch leaked")), ("timeout_ms", json.u(150))]), tmp.path(), tmp.join("owner")?)
+        }
+        shell_test_join(mut task)
+        assert task.snapshot.status == .TimedOut
+        assert task.elapsed_ms >= 150 && task.elapsed_ms < 2000
+        assert !std.sys.Fs.exists(tmp.join("leaked")?)?
+        shell_test_group_gone(task)
+    }
+}
+
 test "Bash hard timeout still runs while the host does not poll, including after handoff" {
     provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
-        let args = json.obj([("command", json.s("(sleep 0.45; echo leaked > leaked) & echo ready; wait")),
-                       ("wait_ms", json.u(10)), ("timeout_ms", json.u(150))])
+        let args = json.obj([("command", json.s("(sleep 4; echo leaked > leaked) & echo ready; wait")),
+                       ("wait_ms", json.u(10)), ("timeout_ms", json.u(SHELL_TEST_TIMEOUT_MS))])
         let task = start(args, tmp.path(), tmp.join("owner")?)
-        let until = shell_time_ms() + 2000
+        let until = shell_time_ms() + SHELL_TEST_TIMEOUT_MS + 1000
+        shell_test_ready(task)
         while shell_observe(task, false) is .Running { shell_test_tick(until) }
         shell_test_join(mut task)
         assert !std.sys.Fs.exists(tmp.join("leaked")?)?
         assert task.snapshot.background
         assert task.snapshot.status == .TimedOut
-        assert (task.snapshot.reason.clone() ?? "").contains("150 ms")
+        assert task.elapsed_ms >= SHELL_TEST_TIMEOUT_MS
+        assert (task.snapshot.reason.clone() ?? "").contains("$SHELL_TEST_TIMEOUT_MS ms")
         assert shell_test_page(task, 0, 1024).output == "ready\n"
         shell_test_group_gone(task)
     }
@@ -41,7 +66,7 @@ test "Bash timeout and foreground cancellation preserve partial output and retur
         defer std.r#test.TempDir.close(move tmp)?
         for interrupt in [true, false] {
             let args = json.obj([("command", json.s("printf warning >&2; echo ready; sleep 4")),
-                           ("timeout_ms", if interrupt { .Null } else { json.u(180) })])
+                           ("timeout_ms", if interrupt { .Null } else { json.u(SHELL_TEST_TIMEOUT_MS) })])
             let task = start(args, tmp.path(), tmp.join("owner")?)
             shell_test_ready(task)
             if interrupt { task.cancel() }
@@ -56,7 +81,7 @@ test "Bash timeout and foreground cancellation preserve partial output and retur
                 assert text.contains("[stderr before interrupt]\nwarning")
             } else {
                 assert json.str(reply, "status") == "error"
-                assert text.starts_with("Timeout after 180 ms running: ")
+                assert text.starts_with("Timeout after $SHELL_TEST_TIMEOUT_MS ms running: ")
                 assert text.contains("[stdout before timeout]\nready")
                 assert text.contains("[stderr before timeout]\nwarning")
             }
