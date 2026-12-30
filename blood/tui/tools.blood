@@ -65,19 +65,22 @@ priv fn tui_tool_prefix(theme: TuiTheme, mark: str, label: str) -> str {
     tui_pad(prefix, tui_max(12, tui_width(prefix) + 1))
 }
 
-priv fn tui_tool_subject(entry: TuiEntry, style: TuiStyle) -> str {
+priv fn tui_tool_subject(entry: TuiEntry, style: TuiStyle, width: u64) -> str {
     let theme = style.theme
     if entry.name != "Bash" {
         let tone: TuiTone = if entry.name == "AskUserQuestion" { .DimGrey } else { .Green }
         return tui_paint(theme, tone, tui_single(tui_subject(entry, style)))
     }
-    let desc = json.str(entry.args, "description")
-    if style.expanded { return tui_paint(theme, .Grey, tui_single(desc)) }
+    let desc = tui_single(json.str(entry.args, "description")).trim()
+    if style.expanded { return tui_paint(theme, .Grey, desc) }
     let command = json.str(entry.args, "command")
     if desc == "" { return tui_paint(theme, .BashArgument, tui_single(command.lines().get(0) ?? "")) }
     let first = tui_single(command.split_whitespace().get(0) ?? "")
-    let body = tui_single(tui_pad(desc, tui_min(34, style.width.saturating_sub(24))))
-    "${tui_paint(theme, .Grey, body)}${tui_paint(theme, .BashArgument, first)}"
+    if first == "" || tui_width(first) > width { return tui_paint(theme, .Grey, desc) }
+    let room = width.saturating_sub(tui_width(first) + 3)
+    let cmd = tui_paint(theme, .BashArgument, first)
+    if room < 4 || desc == first { return cmd }
+    "${tui_paint(theme, .Grey, tui_clip(desc, room))}${tui_paint(theme, .DimGrey, " · ")}$cmd"
 }
 
 priv fn tui_todo(data: std.json.Value, style: TuiStyle) -> Vec<str> {
@@ -224,7 +227,6 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     let exit_code = if json.has(extra, "exit_code") { json.i64(extra, "exit_code") } else { json.i64(entry.data, "exit_code") }
     let failed = status == "error" || status == "aborted" || exit_code != 0
     let start = tui_tool_prefix(theme, mark, label)
-    let subject = tui_tool_subject(entry, style)
     let result = tui_clean(entry.text).trim_matches("\n")
     let tail = if active { tui_paint(theme, .Blue, " …") }
         else if status == "aborted" { tui_paint(theme, .Warning, " interrupted") }
@@ -239,7 +241,8 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     }
     let width = style.width.saturating_sub(tui_width(start))
     let suffix = tui_clip(tail, width)
-    let body = tui_clip(subject, width.saturating_sub(tui_width(suffix)))
+    let room = width.saturating_sub(tui_width(suffix))
+    let body = tui_clip(tui_tool_subject(entry, style, room), room)
     rows.push("$start$body$suffix")
     if entry.name == "Bash" && style.expanded {
         let command = tui_clean(json.str(entry.args, "command"))

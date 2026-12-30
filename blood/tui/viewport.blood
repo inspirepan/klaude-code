@@ -178,6 +178,10 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
         ui.viewport.starts = []
         ui.viewport.selection = .None
         ui.viewport.previous = []
+    } else if !ui.style.expanded && ui.screen.rendered == 0 && !ui.tape.entries.is_empty() {
+        ui.viewport.stable = 0
+        ui.viewport.selection = .None
+        ui.screen.group = .Empty
     }
     let stable = tui_scrollback(mut ui)
     let count = ui.viewport.stable
@@ -195,9 +199,13 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     let activity = tui_activity_rows(ui, now, size.rows.saturating_sub(prompt.lines.len()))
     let n = tui_min(activity.len(), size.rows.saturating_sub(prompt.lines.len()))
     let page = size.rows.saturating_sub(prompt.lines.len() + n)
+    let previous_page = ui.viewport.page
     ui.viewport.page = page
     let bottom = ui.viewport.rows.len().saturating_sub(page)
     if ui.viewport.follow || ui.viewport.top > bottom { ui.viewport.top = bottom }
+    if !ui.viewport.follow && page != previous_page && ui.surface == .Prompt {
+        prompt = tui_prompt(mut ui)
+    }
     let screen: Vec<str> = []
     for i in 0..page { screen.push(tui_view_line(ui.viewport, ui.viewport.top + i)) }
     for i in activity.len() - n..activity.len() { screen.push(activity[i].clone()) }

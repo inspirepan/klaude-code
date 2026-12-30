@@ -25,6 +25,20 @@ test "compact tools separate neutral labels, arguments and status without moving
     }
 }
 
+test "compact shell rows always separate description, command and result" {
+    let entry = TuiEntry { kind: .Tool, name: "Bash",
+        args: json.parse(r#"{"description":"Print sample","command":"printf ok"}"#),
+        data: json.parse(r#"{"status":"success"}"#) }
+    let style = TuiStyle { theme: .Plain, width: 36 }
+    assert tui_tool_rows(entry, style, false) == ["  $$ Bash    Print sample · printf ✓"]
+    entry.args = json.parse(r#"{"description":"检查本地工作区改动","command":"git status"}"#)
+    assert tui_tool_rows(entry, style, false)[0].ends_with("… · git ✓")
+    entry.data = json.parse(r#"{"status":"error","exit_code":2}"#)
+    assert tui_tool_rows(entry, style, false)[0].ends_with("… · git ✘ exit 2")
+    style.width = 24
+    assert tui_tool_rows(entry, style, false)[0].ends_with("git ✘ exit 2")
+}
+
 test "tool result rails and text keep separate colors for output, errors and interruption" {
     let style = TuiStyle { theme: .Dark, width: 88, work_dir: "/work", expanded: true }
     let entry = TuiEntry { kind: .Tool, name: "Read", text: "contents",

@@ -35,6 +35,25 @@ priv fn tui_wrap_line(s: str, width: u64) -> Vec<str> {
 
 priv fn tui_clean(s: str) -> str { tui_sanitize(tui_plain(s)) }
 
+priv fn tui_flow_text(parts: Vec<str>, separator: str, room: u64) -> str {
+    let gap = tui_width(separator)
+    let text = ""
+    let cells = 0u64
+    for part in parts {
+        if part == "" { continue }
+        let size = tui_width(part)
+        if cells > 0 {
+            if cells + gap + size > room { text.push("\n"); cells = 0 }
+            else { text.push(separator); cells += gap }
+        }
+        if size > room && separator != " " && part.contains(" ") {
+            text.push(tui_flow_text(part.split(" "), " ", room))
+        } else { text.push(part) }
+        cells += size
+    }
+    text
+}
+
 priv fn tui_hanging(s: str, width: u64, prefix: str, continuation: str) -> Vec<str> {
     let rows: Vec<str> = []
     let available = width.saturating_sub(tui_width(continuation))

@@ -1,5 +1,42 @@
 namespace tui
 
+priv fn tui_welcome(ui: Tui) -> Vec<str> {
+    if json.has(ui.status, "welcome") && !json.bool(ui.status, "welcome") { return [] }
+    if ui.viewport.active && !ui.style.expanded && !ui.tape.entries.is_empty() { return [] }
+    let theme = ui.style.theme
+    let width = ui.style.width.saturating_sub(2)
+    let version = tui_single(strings.or_else(json.str(ui.status, "version"), kc.version()))
+    let debug = json.bool(ui.status, "debug")
+    let title = tui_paint(theme, if debug { .BoldPurple } else { .Bold }, "Klaude Code")
+    let bar = tui_paint(theme, if debug { .Purple } else { .Rule }, "▌")
+    let rows: Vec<str> = ["", "$bar $title ${tui_paint(theme, .Grey, "v$version")}"]
+    let keys: Vec<str> = []
+    let help = tui_key_hint(theme, "?", "help")
+    let used = tui_width(help)
+    for item in [("@", "files"), ("/", "commands"), ("//", "skills"), ("!", "shell"), ("ctrl-l", "model")] {
+        let key = tui_key_hint(theme, item.0, item.1)
+        let size = tui_width(key) + 3
+        if used + size > width { continue }
+        used += size
+        keys.push(key)
+    }
+    keys.push(help)
+    rows.push("  ${std.text.join(keys, "   ")}")
+    tui_append(mut rows, tui_context_rows(ui, bar))
+    rows
+}
+
+priv fn tui_welcome_summary(ui: Tui, files: u64, skills: u64, warnings: u64) -> Vec<str> {
+    let theme = ui.style.theme
+    let parts: Vec<str> = []
+    if files > 0 { parts.push(tui_paint(theme, .Grey, tui_count_label(files, "memory file"))) }
+    if skills > 0 { parts.push(tui_paint(theme, .Grey, tui_count_label(skills, "skill"))) }
+    if warnings > 0 { parts.push(tui_paint(theme, .Yellow, tui_count_label(warnings, "skill warning"))) }
+    parts.push(tui_key_hint(theme, "ctrl-o", "details"))
+    let text = tui_flow_text(parts, tui_paint(theme, .DimGrey, " · "), ui.style.width.saturating_sub(2))
+    tui_hanging(text, ui.style.width, "  ", "  ")
+}
+
 priv fn tui_context_path(ui: Tui, path: str) -> str {
     let clean = tui_single(path)
     if (try clean.strip_prefix("${ui.work_dir}/")) is .Ok(file) { return file }
@@ -69,14 +106,18 @@ priv fn tui_context_rows(ui: Tui, bar: str) -> Vec<str> {
     let rows: Vec<str> = []
     let groups: Vec<(str, Vec<str>)> = []
     let memory = json.get(ui.status, "memory")
+    let files = 0u64
     for scope in ["user", "project"] {
         let paths = json.strings(memory, scope)
         if scope == "user" && !memory.is_object() { paths = json.strings(ui.status, "memory") }
-        if !paths.is_empty() {
+        files += paths.len()
+        if ui.style.expanded && !paths.is_empty() {
             groups.push(("$scope memory", paths.map { path => tui_context_path(ui, path) }))
         }
     }
     let skills = json.array(ui.status, "skills")
+    let warnings = tui_skill_warnings(ui)
+    if !ui.style.expanded { return tui_welcome_summary(ui, files, skills.len(), warnings.len()) }
     for scope in ["user", "project"] {
         let names: Vec<str> = []
         for skill in skills {
@@ -86,7 +127,7 @@ priv fn tui_context_rows(ui: Tui, bar: str) -> Vec<str> {
         if !names.is_empty() { groups.push(("$scope skills", names)) }
     }
     if !groups.is_empty() {
-        rows.push(if ui.style.expanded { bar.clone() } else { "" })
+        rows.push(bar.clone())
         rows.push("$bar ${tui_paint(theme, .Blue, "context")}")
     }
     for i in 0..groups.len() {
@@ -94,25 +135,14 @@ priv fn tui_context_rows(ui: Tui, bar: str) -> Vec<str> {
         let branch = tui_paint(theme, .Rule, if last { "╰──" } else { "├──" })
         let (scope, items) = groups[i]
         let label = tui_paint(theme, .Green, scope)
-        if !ui.style.expanded && scope.ends_with("skills") {
-            let count = tui_paint(theme, .Grey, "${items.len()}")
-            rows.push("$bar $branch $label  $count${tui_paint(theme, .Rule, " · ")}${tui_paint(theme, .Grey, "ctrl-o to expand")}")
-            continue
-        }
         rows.push("$bar $branch $label")
         let guide = if last { " " } else { tui_paint(theme, .Rule, "│") }
         for line in tui_context_columns(items, ui.style.width.saturating_sub(8)) {
             rows.push("$bar $guide     ${tui_paint(theme, .Grey, line)}")
         }
     }
-    let warnings = tui_skill_warnings(ui)
     if warnings.is_empty() { return rows }
-    rows.push(if ui.style.expanded { bar.clone() } else { "" })
-    if !ui.style.expanded {
-        let label = if warnings.len() == 1 { "1 skill warning" } else { "${warnings.len()} skill warnings" }
-        rows.push("$bar ${tui_paint(theme, .Yellow, label)}${tui_paint(theme, .Grey, " · ctrl-o to expand")}")
-        return rows
-    }
+    rows.push(bar.clone())
     rows.push("$bar ${tui_paint(theme, .Yellow, "skill warnings")}")
     for i in 0..warnings.len() {
         let branch = if i + 1 == warnings.len() { "╰── " } else { "├── " }

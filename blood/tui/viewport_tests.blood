@@ -55,6 +55,25 @@ test "stable rows and the scroll anchor survive stream growth and a resize" {
     }
 }
 
+test "a resize reports the new number of unseen lines on the first frame" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("assistant")), ("text", json.s(std.text.repeat("正文\n\n", 60)))])))
+        let _ = tui_alt_frame(mut ui, 1)
+        tui_scroll(mut ui.viewport, false, 17)
+        let before = tui_alt_frame(mut ui, 2)
+        assert before.contains("17 lines below")
+        let top = ui.viewport.top
+        tui_resize(mut ui, TuiSize { cols: 54, rows: 18 })
+        let after = tui_alt_frame(mut ui, 3)
+        assert ui.viewport.top == top && after.contains("23 lines below")
+        set_busy(mut ui, true)
+        assert tui_alt_frame(mut ui, 4).contains("25 lines below")
+    }
+}
+
 test "a session switch clears stale picks and only main history entries can be rewind points" {
     let ui = new("", "/work", "main")
     history(mut ui, json.items(json.parse(r#"[

@@ -69,7 +69,7 @@ priv fn tui_picture_paths(entry: TuiEntry) -> Vec<str> {
             let extra = json.get(entry.data, "ui_extra")
             if json.str(extra, "type") == "image" { paths.push(json.str(extra, "file_path")) }
         }
-        .Developer => {
+        .Developer { .. } => {
             for item in json.array(entry.data, "items") {
                 if json.str(item, "type") == "user_images" || json.str(item, "type") == "at_file_images" {
                     tui_append(mut paths, json.strings(item, "paths"))

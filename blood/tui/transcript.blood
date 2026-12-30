@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiKind {
-    User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer, Error, Retry, Notice
+    User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer { initial: bool }, Error, Retry, Notice
     Recap, Summary, RewindSummary, Metadata, Todo, Interrupt, SideQuestion, Child
 }
 
@@ -271,7 +271,9 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
         "ToolResultMessage" | "ToolResultEvent" | "tool_result" => tui_result(mut tape, data, child)
         "DeveloperMessage" | "DeveloperMessageEvent" => {
             let item = if json.has(data, "item") { json.get(data, "item") } else { data.clone() }
-            tape.entries.push(TuiEntry { kind: .Developer, child, data: json.get(item, "ui_extra") })
+            let n = tape.entries.len()
+            let initial = tape.users <= 1 && (n == 0 || tape.entries[n - 1].kind is .User | .Developer { initial: true })
+            tape.entries.push(TuiEntry { kind: .Developer { initial }, child, data: json.get(item, "ui_extra") })
         }
         "TaskMetadataItem" | "TaskMetadataEvent" => {
             tui_flush(mut tape, child)

@@ -63,6 +63,34 @@ test "footer location drops workspace branch and organization in display-cell or
     assert tui_location(ui, 100) == "repo"
 }
 
+test "the footer preserves the input row, workspace and model as a session grows" {
+    let ui = new("/home", "/work/klaude-code", "main")
+    status(mut ui, json.parse(r#"{"model_label":"GPT 6.3 Astra","effort":"low","provider_label":"ChatGPT"}"#))
+    ui.style.theme = .Plain
+    let start = tui_prompt(mut ui)
+    assert start.lines[3].ends_with("enter to send")
+    let usage = json.parse(r#"{"input_tokens":18300,"output_tokens":12,"context_size":18312,"context_limit":304000,"input_cost":0.1471}"#)
+    tui_add_usage(mut ui.tape.usage, usage)
+    tui_add_usage(mut ui.tape.usage, usage)
+    let done = tui_prompt(mut ui)
+    assert start.lines.len() == done.lines.len() && start.row == done.row
+    assert done.lines[4].starts_with("  session  ↑36.6k ↓24")
+    assert done.lines[4].ends_with("context 6.7% · $$0.2942")
+    set_busy(mut ui, true)
+    let working = tui_prompt(mut ui)
+    assert working.lines.len() == done.lines.len() && working.row == done.row
+    assert working.lines[4].contains("alt-enter task end") && working.lines[4].contains("tab side question")
+    set_busy(mut ui, false)
+    for (cols, expected) in [(54u64, "klaude-code · GPT 6.3 Astra low via ChatGPT"), (36, "klaude-code · GPT 6.3 Astra low")] {
+        ui.screen.size.cols = cols
+        let footer = tui_footer(ui)
+        assert footer[0].trim() == expected && footer[1].contains("context 6.7%")
+        for row in footer { assert tui_width(row) <= cols && !row.contains("…") }
+    }
+    ui.toast = "Saved"
+    assert tui_footer(ui)[0].trim() == "Saved"
+}
+
 test "welcome preserves both memory scopes and expands skill conflicts in override order" {
     let ui = new("/home", "/work", "main")
     ui.style.theme = .Plain
@@ -75,12 +103,12 @@ test "welcome preserves both memory scopes and expands skill conflicts in overri
                      "skill name \"two\" should match directory name \"three\":\n- [project] /work/three/SKILL.md"]}
     }"#))
     let compact = std.text.join(tui_welcome(ui), "\n")
-    assert compact.contains("~/.klaude/user.md") && compact.contains("AGENTS.md") && !compact.contains("/work/")
-    assert compact.contains("├── user skills  2 · ctrl-o to expand")
-    assert compact.contains("╰── project skills  1 · ctrl-o to expand")
-    assert compact.contains("2 skill warnings · ctrl-o to expand") && !compact.contains("draft")
+    assert compact.contains("2 memory files · 3 skills · 2 skill warnings · ctrl-o details")
+    assert !compact.contains("user.md") && !compact.contains("draft") && compact.count("ctrl-o") == 1
     ui.style.expanded = true
     let full = std.text.join(tui_welcome(ui), "\n")
+    assert full.contains("~/.klaude/user.md") && full.contains("AGENTS.md") && !full.contains("/work/")
+    assert full.contains("├── user skills") && full.contains("╰── project skills")
     assert full.contains("draft | playwright") && !full.contains("ctrl-o to expand")
     assert full.contains("pdf  [user] /legacy-user/pdf → [user] ~/pdf → [project] pdf")
     assert full.contains("two ≠ three  [project] three")
@@ -126,7 +154,7 @@ test "work status, prompt and footer keep independent colors and identical cell 
     status(mut ui, json.parse(r#"{"repo_display":"org/repo","model_label":"GPT 6.3 Astra","effort":"low","provider_label":"ChatGPT","busy":true}"#))
     ui.style.theme = .Plain
     let plain = tui_prompt(mut ui)
-    assert plain.lines[3] == "  org/repo > GPT 6.3 Astra low via ChatGPT"
+    assert plain.lines[3] == "  org/repo · GPT 6.3 Astra low via ChatGPT"
     assert plain.lines[4] == "  alt-enter task end · tab side question"
     assert !std.text.join(plain.lines, "").contains("\x1b")
     let status = tui_activity_rows(ui, 2000, 8)[1]

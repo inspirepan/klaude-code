@@ -90,9 +90,56 @@ test "streamed Markdown code fences and injected terminal controls" {
 
 test "inclusive usage and legacy Bedrock records remain distinct" {
     let usage = json.parse(r#"{"input_tokens":1400,"cached_tokens":500,"cache_write_tokens":300,"output_tokens":300,"reasoning_tokens":30}"#)
-    assert tui_usage(usage, true) == "↑600 ◎500 ⊕300 ↓270 ∵30"
+    assert tui_usage(usage, .Compact) == "↑600 ◎500 ⊕300 ↓270 ∵30"
     json.set(mut usage, "input_tokens", json.u(300))
-    assert tui_usage(usage, true) == "↑300 ◎500 ⊕300 ↓270 ∵30"
+    assert tui_usage(usage, .Compact) == "↑300 ◎500 ⊕300 ↓270 ∵30"
+}
+
+test "turn summary attaches one line to prose and expands the original accounting" {
+    let entry = TuiEntry { kind: .Metadata, data: json.parse(r#"{
+        "created_at":"2026-12-30T20:07:00","main_agent":{"model_name":"Astra","provider":"ChatGPT","step_count":2,
+        "task_duration_s":5.4,"usage":{"input_tokens":19100,"cached_tokens":500,"cache_write_tokens":300,
+        "output_tokens":42,"reasoning_tokens":30,"throughput_tps":8.5,"input_cost":0.125}},
+        "sub_agent_task_metadata":[{"sub_agent_name":"finder","model_name":"Scout"}]}"#) }
+    let group = TuiGroup.Text
+    let style = TuiStyle { theme: .Plain, width: 100 }
+    assert tui_render_entry(entry, style, mut group) == ["  5s · ↑18.3k ↓12"]
+    assert tui_render_entry(TuiEntry { kind: .User, text: "next" }, style, mut group)[0] == ""
+    style.expanded = true
+    let full = std.text.join(tui_render_entry(entry, style, mut group), "\n")
+    assert full.contains("Astra via ChatGPT · 20:07") && full.contains("↳ finder  Scout")
+    assert full.contains("in 18.3k cache 500 cache+ 300 out 12 thought 30 5s 8.5 tok/s 2 steps $$0.1250")
+    style.width = 54
+    let narrow = tui_render_entry(entry, style, mut group)
+    for line in narrow { assert tui_width(line) <= style.width }
+    assert std.text.join(narrow, "\n").contains("2 steps")
+}
+
+test "partial and historical metadata never create a dangling separator" {
+    let style = TuiStyle { theme: .Plain, width: 80 }
+    let group = TuiGroup.Text
+    let entry = TuiEntry { kind: .Metadata, data: json.parse(r#"{"model_name":"old"}"#) }
+    assert tui_render_entry(entry, style, mut group) == []
+    entry.data = json.parse(r#"{"task_duration_s":0.1,"usage":{}}"#)
+    assert tui_render_entry(entry, style, mut group) == ["  <1s"]
+    entry.data = json.parse(r#"{"usage":{"input_tokens":300,"cached_tokens":500,"output_tokens":12}}"#)
+    assert tui_render_entry(entry, style, mut group) == ["  ↑300 ↓12"]
+    entry.data = json.parse(r#"{"usage":{"output_tokens":3}}"#)
+    assert tui_render_entry(entry, style, mut group) == ["  ↓3"]
+}
+
+test "newly discovered memory and skill changes stay visible after startup" {
+    let ui = new("", "", "main")
+    history(mut ui, json.items(json.parse(r#"[
+        {"type":"user","text":"start"},
+        {"type":"assistant","text":"done"},
+        {"type":"DeveloperMessage","data":{"ui_extra":{"items":[
+            {"type":"memory_loaded","files":[{"path":"nested/AGENTS.md"}]},
+            {"type":"skill_listing","names":["new","updated","old"],"incremental":true,"removed_names":["old"]},
+            {"type":"skill_activated","name":"check"}]}}}
+    ]"#)))
+    let rows = tui_entry_body(ui.tape.entries[2], TuiStyle { theme: .Plain })
+    assert rows == ["  + Memory  nested/AGENTS.md","  + 2 available skills","  - 1 removed skill","  + Skill  check"]
 }
 
 test "resume token is validated and only the MAC reaches the terminal" {

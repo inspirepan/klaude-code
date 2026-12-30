@@ -6,6 +6,7 @@
 - [会话](../../../blood/runtime/chat.blood)从 79 个顶层字段收至 14 个。[回合](../../../blood/flow/turn.blood)独立管理审批、中断和恢复。内部消息逐步改成具体类型，协议、持久化和部分内部数据仍用 JSON。见[决策记录](../../adr/0001-native-runtime.md)。
 - [模型客户端](../../../blood/llm/request.blood)直接组装 Chat Completions 和 Responses 请求。[流式事件](../../../blood/llm/responses_stream.blood)由 Blood 归并，HTTP 连接由 libcurl 处理。覆盖推理所需接口，未实现完整 OpenAI SDK。
 - 保留 T3 的 ACP v2 和按会话注入的 stdio MCP 工具。默认备用屏幕，`--no-alt-screen` 切回。Bash 继承环境，保留登录脚本。补丁同路径移动不再删掉原文件。
+- [终端](../../../blood/tui/screen.blood)在备用屏幕首次显示对话时收起欢迎区。[回合摘要](../../../blood/tui/metadata.blood)只显示时长和净输入、输出。底栏保留当前模型和会话累计，`Ctrl-O` 展开来源与用量明细。
 - 旧版 92,590 行 Python。审计时 44,368 行原生代码，修复十项问题后 43,767 行 Blood 加 766 行 C，合计 44,533 行，净减 48,057 行（51.9%）。按生产源码物理行计，含空行和包声明，排除测试、共用前端和产品资源。
 - 审计时在 Apple M4 Pro 上隔离 HOME，使用回环配置和 120 × 30 PTY，预热后交替启动各 24 次。输入回显中位数由 484.09 ms 降至 12.47 ms，峰值 RSS 中位数由 86.45 降至 12.27 MiB。未测云端推理速度。
 
@@ -49,4 +50,5 @@
 - 干净目录 `make pre-push` 通过，含 453 项新旧行为对照、178 项 Web 测试。模型对照覆盖 1,690 份请求体、237 组流式事件、290 组错误续写和 396 组 HTTP 错误。补强长会话用例后复跑 `make lint test build` 通过。另在临时目录构建并核验冻结版 wheel 和源码包。
 - 真实生成 11 次。9 次通过 Blood 模型与网络模块，覆盖 Gemini、DeepSeek 直连和 OpenRouter 三个模型，含两组双轮工具图片。另 2 次从 ACP v2 进入，Gemini Hydrogen 直连、OpenRouter DeepSeek V4.1 Flash 均返回正确结果，主回复和用量已核对。隔离配置、合成输入，合计输入 23,071、输出 289 tokens，未对账。
 - 本机两个入口与 macOS 发行包内程序逐字节一致。安装后重跑 71 项 ACP 和运行时测试、5 个模拟计价边界、8 个终端场景。T3 Code Beta 0.1.18 适配器连接回环模型，7 组场景共 514 帧通过 ACP v2 校验。未实测 T3 图形界面、Bedrock 云端、OAuth 登录或线上升级。
+- TUI 精简在 macOS 的 Rex 中用回环模型核对浅色、深色、36 至 108 列、两轮工具用量与长回复滚动。备用屏幕和 `--no-alt-screen` 均走原生入口。[终端回归](../../../blood/tui/emulator_tests.blood)检查首屏、展开及恢复。
 - [ ] 打磨内容处理。用同一批样例对照 Python 的网页正文提取、复杂 Markdown 与 Mermaid 排版、PDF 文本提取和图片重编码。

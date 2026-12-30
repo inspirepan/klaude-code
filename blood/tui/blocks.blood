@@ -5,7 +5,7 @@ priv enum TuiGroup { Empty, Tools, Text }
 
 priv fn tui_group(kind: TuiKind) -> TuiGroup {
     match kind {
-        .Tool | .Peer | .Callback | .Developer | .Todo | .Child | .Retry => .Tools
+        .Tool | .Peer | .Callback | .Developer { .. } | .Todo | .Child | .Retry => .Tools
         _ => .Text
     }
 }
@@ -111,20 +111,26 @@ priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     rows
 }
 
-priv fn tui_developer(data: std.json.Value, style: TuiStyle) -> Vec<str> {
+priv fn tui_developer(data: std.json.Value, style: TuiStyle, initial: bool) -> Vec<str> {
     let lines: Vec<(str, str)> = []
     for item in json.array(data, "items") {
         let name = tui_single(json.str(item, "name"))
         match json.str(item, "type") {
             "skill_listing" => {
-                let n = json.array(item, "names").len()
-                let removed = json.array(item, "removed_names").len()
-                if n > 0 { lines.push(("+", "$n available skills")) }
-                if removed > 0 { lines.push(("-", "$removed removed skills")) }
+                let removed = json.strings(item, "removed_names")
+                if style.expanded || json.bool(item, "incremental") {
+                    let available = 0u64
+                    for skill in json.strings(item, "names") {
+                        if !removed.contains(skill) { available += 1 }
+                    }
+                    if available > 0 { lines.push(("+", tui_count_label(available, "available skill"))) }
+                }
+                if !removed.is_empty() { lines.push(("-", tui_count_label(removed.len(), "removed skill"))) }
             }
             "skill_activated" => lines.push(("+", "Skill  $name"))
             "skill_discovered" => lines.push(("+", "Discovered skill  $name"))
             "memory_loaded" => {
+                if initial && !style.expanded { continue }
                 for file in json.array(item, "files") {
                     lines.push(("+", "Memory  ${tui_single(json.str(file, "path"))}"))
                 }
@@ -147,7 +153,11 @@ priv fn tui_developer(data: std.json.Value, style: TuiStyle) -> Vec<str> {
     }
     let rows: Vec<str> = []
     for (mark, text) in lines {
-        rows.push("  ${tui_paint(style.theme, .Dim, mark)} ${tui_paint(style.theme, .Grey, text)}")
+        let prefix = "  ${tui_paint(style.theme, .Dim, mark)} "
+        for part in tui_wrap_line(text, style.width.saturating_sub(4)) {
+            rows.push("$prefix${tui_paint(style.theme, .Grey, part)}")
+            prefix = "    "
+        }
     }
     rows
 }
@@ -201,9 +211,9 @@ priv fn tui_side_question(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
 
 priv fn tui_user_rows(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     let rows: Vec<str> = []
-    let stamp = json.str(entry.data, "created_at")
-    if style.expanded && stamp.len() >= 16 && stamp.is_char_boundary(11) && stamp.is_char_boundary(16) {
-        rows.push(tui_paint(style.theme, .Grey, "⏱ ${tui_single(stamp[11..16].clone())}"))
+    let stamp = tui_clock(entry.data)
+    if style.expanded && stamp != "" {
+        rows.push(tui_paint(style.theme, .Grey, "⏱ $stamp"))
         rows.push("")
     }
     let text = tui_clean(entry.text).trim()
@@ -229,7 +239,7 @@ priv fn tui_entry_body(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> 
         .Shell => tui_shell_rows(entry.text, style)
         .Tool => tui_tool_rows(entry, style, false, history)
         .Peer | .Callback => tui_callback(entry, style, history)
-        .Developer => tui_developer(entry.data, style)
+        .Developer { initial } => tui_developer(entry.data, style, initial)
         .Notice => {
             let details = tui_tool_extra(entry.data, style)
             let rows = tui_hanging(tui_clean(entry.text).trim_matches("\n"), style.width, "  ", "  ")
@@ -272,7 +282,8 @@ priv fn tui_render_entry(entry: TuiEntry, style: TuiStyle, mut previous: TuiGrou
     if lines.len() == 0 { return [] }
     let group = tui_group(entry.kind)
     let rows: Vec<str> = []
-    if previous != .Empty && !(previous == .Tools && group == .Tools) { rows.push("") }
+    let attached = (previous == .Tools && group == .Tools) || (entry.kind == .Metadata && !style.expanded)
+    if previous != .Empty && !attached { rows.push("") }
     previous = group
     if child { tui_child_lines(mut rows, lines, style) }
     else { for line in lines { rows.push(tui_clip(line, style.width)) } }

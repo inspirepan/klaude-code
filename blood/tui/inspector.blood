@@ -16,25 +16,6 @@ priv fn tui_inspect_right(s: str, width: u64) -> str {
     "${std.text.repeat(" ", width.saturating_sub(tui_width(s)))}$s"
 }
 
-priv fn tui_inspect_join(parts: Vec<str>, separator: str, room: u64) -> str {
-    let gap = tui_width(separator)
-    let text = ""
-    let cells = 0u64
-    for part in parts {
-        if part == "" { continue }
-        let size = tui_width(part)
-        if cells > 0 {
-            if cells + gap + size > room { text.push("\n"); cells = 0 }
-            else { text.push(separator); cells += gap }
-        }
-        if size > room && separator != " " && part.contains(" ") {
-            text.push(tui_inspect_join(part.split(" "), " ", room))
-        } else { text.push(part) }
-        cells += size
-    }
-    text
-}
-
 priv fn TuiInspector.flow(mut out: TuiInspector, prefix: str, parts: Vec<str>, separator: str = " · ") {
     let start = prefix.clone()
     if tui_width(start) + 2 > out.width {
@@ -42,7 +23,7 @@ priv fn TuiInspector.flow(mut out: TuiInspector, prefix: str, parts: Vec<str>, s
         start = ""
     }
     let indent = tui_width(start)
-    let text = tui_inspect_join(parts, separator, out.width.saturating_sub(indent))
+    let text = tui_flow_text(parts, separator, out.width.saturating_sub(indent))
     tui_append(mut out.rows, tui_hanging(text, out.width, start, std.text.repeat(" ", indent)))
 }
 

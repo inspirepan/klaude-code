@@ -63,3 +63,28 @@ diff --git a/tests/blood/retrieval/compare.py b/tests/blood/retrieval/compare.py
 @@ -666 +673 @@
 -            f"native prose overlap (avg) {statistics.mean(overlap):.2%}, links retained (min) {min(link_coverage):.2%}"
 +            f"source-backed prose (min) {min(grounded):.2%}, native prose overlap (avg) {statistics.mean(overlap):.2%}, links retained (min) {min(link_coverage):.2%}"
+diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
+--- a/tests/blood/tui/check.py
++++ b/tests/blood/tui/check.py
+@@ -327 +327 @@
+-        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "Switch Model", "Keyboard:")]
++        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "Switch Model", "enter select", "esc cancel")]
+@@ -776,4 +776,2 @@
+-    t.expect("user memory")
+-    t.expect("project memory")
+-    t.expect("project skills  1 · ctrl-o to expand")
+-    t.expect("1 skill warning · ctrl-o to expand")
++    t.expect("2 memory files · 2 skills · 1 skill warning · ctrl-o details")
++    assert t.screen().count("ctrl-o") == 1 and "AGENTS.md" not in t.screen()
+@@ -781,0 +780,4 @@
++    t.expect("user memory")
++    t.expect("project memory")
++    t.expect("project skills")
++    t.expect("AGENTS.md")
+@@ -1370 +1372 @@
+-            assert screen.count("+ 2 available skills") == 1
++            assert "+ 2 available skills" not in screen and "Klaude Code" not in screen
+@@ -1373,0 +1376 @@
++            assert detail.splitlines().count("  + 2 available skills") == 1
+@@ -1396,0 +1400 @@
++            assert expanded.splitlines().count("  + 2 available skills") == 1

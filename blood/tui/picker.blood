@@ -247,11 +247,6 @@ priv fn tui_picker_query(picker: TuiPicker, theme: TuiTheme, hint: str) -> str {
     "${tui_paint(theme, .Grey, "/ ")}$value"
 }
 
-priv fn tui_picker_key_hint(theme: TuiTheme, key: str, action: str, enabled: bool = true) -> str {
-    if !enabled { return std.text.repeat(" ", tui_width("$key $action")) }
-    "${tui_paint(theme, .Blue, key)}${tui_paint(theme, .Grey, " $action")}"
-}
-
 priv fn tui_model_start(picker: TuiPicker, end: u64, cap: u64) -> u64 {
     let i = end
     let used = 0u64
@@ -311,16 +306,28 @@ priv fn tui_picker_layout(mut picker: TuiPicker, size: TuiSize) -> TuiPickerLayo
     TuiPickerLayout { cap, offset: picker.top, effort: effort_row, speed: speed_row, hints: reserved >= 1, gap: reserved == 2 }
 }
 
+priv fn tui_picker_guide(picker: TuiPicker, theme: TuiTheme, options: Vec<(str, str, bool)>, width: u64) -> str {
+    let accept = if picker.kind == .Rewind || picker.kind == .Fork { "enter/tab" } else { "enter" }
+    let select = tui_key_hint(theme, accept, "select")
+    let cancel = tui_key_hint(theme, "esc", "cancel")
+    let guide = "  ${tui_key_hint(theme, "↑↓", "move")}  $select"
+    for (key, action, enabled) in options {
+        let hint = if enabled { tui_key_hint(theme, key, action) } else { std.text.repeat(" ", tui_width("$key $action")) }
+        if tui_width("$guide  $hint  $cancel") <= width { guide.push("  $hint") }
+    }
+    if tui_width("$guide  $cancel") <= width { return "$guide  $cancel" }
+    if tui_width("  $select  $cancel") <= width { return "  $select  $cancel" }
+    tui_paint(theme, .Cyan, "  $accept  esc")
+}
+
 priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
     if picker.kind == .Providers { return tui_provider_rows(picker, theme, size) }
     if picker.kind == .Session { return tui_session_rows(picker, theme, size) }
     let hint = if picker.kind == .Model { "type to filter models" } else { "type to filter" }
     let rows: Vec<str> = [tui_picker_query(picker, theme, hint)]
-    let accept = if picker.kind == .Rewind || picker.kind == .Fork { "enter/tab" } else { "enter" }
-    let footer = tui_paint(theme, .BoldGrey, "  Keyboard: ")
-    footer.push(tui_picker_key_hint(theme, "↑/↓", "Navigate"))
-    footer.push(tui_picker_key_hint(theme, "  $accept", "Select"))
+    let width = size.cols.saturating_sub(4)
     let extra: Vec<str> = []
+    let options: Vec<(str, str, bool)> = []
     let layout = tui_picker_layout(mut picker, size)
     let cap = layout.cap
     if picker.kind == .Model {
@@ -339,6 +346,10 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
                     slider.push(tui_paint(theme, if selected { .BoldYellow } else { .Grey }, "${tui_single(level)}  "))
                 }
                 slider.push(tui_paint(theme, if efforts[efforts.len() - 1] == active { .Rule } else { .Blue }, "›"))
+                if tui_width(slider) > width {
+                    let chosen = tui_single(strings.or_else(active, "default"))
+                    slider = "${tui_paint(theme, .Grey, "  Effort  ")}‹ ${tui_paint(theme, .BoldYellow, chosen)} ›"
+                }
                 effort = move slider
             }
             if layout.speed && speeds.len() > 0 {
@@ -350,19 +361,21 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
                     if choice != "standard" { speed.push(tui_paint(theme, .Rule, " · ")) }
                     speed.push(tui_paint(theme, if choice == active { .BoldYellow } else { .Grey }, tui_single(choice)))
                 }
+                if tui_width(speed) > width {
+                    speed = "${tui_paint(theme, .Grey, "  Speed   ")}${tui_paint(theme, .BoldYellow, active)}"
+                }
             }
         }
         if layout.effort {
-            footer.push(tui_picker_key_hint(theme, "  ←/→", "Effort", effort != ""))
+            options.push(("←→", "effort", effort != ""))
             extra.push(move effort)
         }
         if layout.speed {
-            footer.push(tui_picker_key_hint(theme, "  tab", "Speed", speed != ""))
+            options.push(("tab", "speed", speed != ""))
             extra.push(move speed)
         }
-        if picker.allow_save { footer.push(tui_picker_key_hint(theme, "  ctrl-s", "Save default")) }
+        if picker.allow_save { options.push(("ctrl-s", "default", true)) }
     }
-    footer.push(tui_picker_key_hint(theme, "  esc", "Cancel"))
     let group = ""
     for i in layout.offset..picker.visible.len() {
         if rows.len() > cap { break }
@@ -386,7 +399,10 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
                 label.push(tui_paint(theme, .Yellow, tui_single(picker.speed)))
             }
         }
-        if item.current { label.push(tui_paint(theme, .Grey, " · (current)")) }
+        if item.current {
+            if tui_width("$label · (current)") <= width { label.push(tui_paint(theme, .Grey, " · (current)")) }
+            else { label = "${tui_clip(label, width.saturating_sub(2))}${tui_paint(theme, .Green, " ✓")}" }
+        }
         rows.push(label)
         if item.detail != "" && rows.len() <= cap {
             rows.push(tui_paint(theme, .Grey, "     ${tui_single(item.detail)}"))
@@ -399,7 +415,7 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
     }
     tui_append(mut rows, extra)
     if layout.gap { rows.push("") }
-    if layout.hints { rows.push(footer) }
+    if layout.hints { rows.push(tui_picker_guide(picker, theme, options, width)) }
     tui_border(theme, size.cols, picker.title, rows)
 }
 

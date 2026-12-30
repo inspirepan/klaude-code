@@ -13,6 +13,10 @@ priv fn tui_count(n: u64) -> str {
 
 priv fn tui_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+priv fn tui_count_label(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
 priv fn tui_duration(seconds: u64) -> str {
     if seconds < 60 { return "${seconds}s" }
     let end = "${tui_two(seconds % 60)}s"
@@ -36,13 +40,18 @@ priv fn tui_model_label(data: std.json.Value, theme: TuiTheme = .Plain, metadata
     model.render(theme, metadata)
 }
 
-pub fn Model.render(model: Model, theme: TuiTheme, metadata: bool = false) -> str {
+priv fn tui_model_name(model: Model, theme: TuiTheme) -> str {
     let name = strings.or_else(model.label, strings.or_else(model.name, model.selector))
-    let provider = strings.or_else(model.provider_label, model.provider)
     let speed = tui_single(model.speed)
     let label = tui_paint(theme, .Blue, task_model(name, model.effort))
     if speed != "" && !name.contains(":$speed") { label.push(tui_paint(theme, .Yellow, " $speed")) }
-    if provider != "" && !name.contains("@$provider") {
+    label
+}
+
+pub fn Model.render(model: Model, theme: TuiTheme, metadata: bool = false) -> str {
+    let label = tui_model_name(model, theme)
+    let provider = strings.or_else(model.provider_label, model.provider)
+    if provider != "" && !label.contains("@$provider") {
         label.push(tui_paint(theme, if metadata { .DimBlue } else { .Context }, " via ${tui_single(provider)}"))
     }
     label
@@ -100,7 +109,10 @@ priv fn tui_money(currency: str, amount: f64) -> str {
     "$symbol${std.text.fmt_f64_fixed_ties_even(amount, 4)}"
 }
 
-priv fn tui_usage(usage: std.json.Value, compact: bool) -> str {
+@derive(Copy, Eq)
+priv enum TuiUsageFormat { Brief, Compact, Full }
+
+priv fn tui_usage(usage: std.json.Value, format: TuiUsageFormat) -> str {
     if !(usage is .Object { .. }) { return "" }
     let output = json.u64(usage, "output_tokens")
     let read = json.u64(usage, "cached_tokens")
@@ -109,7 +121,12 @@ priv fn tui_usage(usage: std.json.Value, compact: bool) -> str {
     let net = tokens.net(usage)
     let content = output.saturating_sub(reasoning)
     let values: Vec<str> = []
-    if compact {
+    if format == .Brief {
+        if json.get(usage, "input_tokens").is_number() { values.push("↑${tui_count(net)}") }
+        if json.get(usage, "output_tokens").is_number() { values.push("↓${tui_count(content)}") }
+        return std.text.join(values, " ")
+    }
+    if format == .Compact {
         values.push("↑${tui_count(net)}")
         if read > 0 { values.push("◎${tui_count(read)}") }
         if write > 0 { values.push("⊕${tui_count(write)}") }
@@ -131,27 +148,32 @@ priv fn tui_usage(usage: std.json.Value, compact: bool) -> str {
     std.text.join(values, " · ")
 }
 
-priv fn tui_context_count(usage: std.json.Value) -> str {
+priv fn tui_context_count(usage: std.json.Value, brief: bool = false) -> str {
     let reserved = json.u64(usage, "max_tokens")
     let limit = json.u64(usage, "context_limit").saturating_sub(if reserved > 0 { reserved } else { 32000 })
     let size = json.u64(usage, "context_size")
     if limit > 0 && size > 0 {
         let percent = std.text.fmt_f64_fixed(size.to_f64() * 100.0 / limit.to_f64(), 1)
+        if brief { return "context $percent%" }
         return "${tui_count(size)}/${tui_count(limit)} ($percent%)"
     }
     ""
+}
+
+priv fn tui_session_cost(stats: TuiUsage) -> str {
+    let amounts: Vec<str> = []
+    let currencies = stats.costs.keys()
+    currencies.sort()
+    for code in currencies { amounts.push(tui_money(code, stats.costs.get(code) ?? 0.0)) }
+    std.text.join(amounts, " ")
 }
 
 priv fn tui_footer_usage(stats: TuiUsage, fallback: std.json.Value, width: u64) -> str {
     let totals = if stats.total.is_object() { stats.total.clone() } else { fallback.clone() }
     let tail: Vec<str> = []
     if stats.compactions > 0 && tui_context_count(totals) != "" { tail.push("compact ${stats.compactions}") }
-    let amounts: Vec<str> = []
-    let currencies = stats.costs.keys()
-    currencies.sort()
-    for code in currencies { amounts.push(tui_money(code, stats.costs.get(code) ?? 0.0)) }
-    let cost = std.text.join(amounts, " ")
-    let values = tui_usage(totals, false)
+    let cost = tui_session_cost(stats)
+    let values = tui_usage(totals, .Full)
     let parts: Vec<str> = []
     if values != "" { parts.push(values) }
     parts.append_cloned(tail)
@@ -159,7 +181,7 @@ priv fn tui_footer_usage(stats: TuiUsage, fallback: std.json.Value, width: u64) 
     let text = std.text.join(parts, " · ")
     if tui_width(text) <= width { return text }
     let compact: Vec<str> = []
-    let tokens = tui_usage(totals, true)
+    let tokens = tui_usage(totals, .Compact)
     if tokens != "" { compact.push(tokens) }
     let context = tui_context_count(totals)
     if context != "" { compact.push(context) }
@@ -168,19 +190,32 @@ priv fn tui_footer_usage(stats: TuiUsage, fallback: std.json.Value, width: u64) 
     std.text.join(compact, " · ")
 }
 
+priv fn tui_clock(data: std.json.Value) -> str {
+    let dt = json.str(data, "created_at")
+    if dt.len() < 16 || !dt.is_char_boundary(11) || !dt.is_char_boundary(16) { return "" }
+    tui_single(dt[11..16].clone())
+}
+
+priv fn tui_elapsed(agent: std.json.Value) -> str {
+    let .Some(seconds) = json.get(agent, "task_duration_s").as_f64() else { return "" }
+    if seconds < 0.0 || seconds >= 1000000000.0 { return "" }
+    if seconds < 1.0 { "<1s" } else { tui_duration(seconds.to_u64()) }
+}
+
 priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     let item = entry.data
     let main = if json.has(item, "main_agent") { json.get(item, "main_agent") } else { item.clone() }
     let rows: Vec<str> = []
-    let elapsed = json.f64(main, "task_duration_s")
-    let duration = tui_duration(if elapsed >= 0.0 && elapsed < 1000000000.0 { elapsed.to_u64() } else { 0 })
-    let dt = json.str(item, "created_at")
-    if !style.expanded && json.has(main, "task_duration_s") {
-        let time = if dt.len() >= 16 && dt.is_char_boundary(11) && dt.is_char_boundary(16) {
-            " · ${tui_single(dt[11..16].clone())}"
-        } else { "" }
-        rows.push("${tui_paint(style.theme, .Grey, "  Worked for $duration")}${tui_paint(style.theme, .DimGrey, time)}")
+    if !style.expanded {
+        let parts: Vec<str> = []
+        let duration = tui_elapsed(main)
+        let usage = tui_usage(json.get(main, "usage"), .Brief)
+        if duration != "" { parts.push(duration) }
+        if usage != "" { parts.push(usage) }
+        if parts.is_empty() { return [] }
+        return [tui_paint(style.theme, if style.theme == .Dark { .Dim } else { .Grey }, "  ${std.text.join(parts, " · ")}")]
     }
+    let time = tui_clock(item)
     let agents: Vec<std.json.Value> = []
     if json.str(item, "background_task_id") == "" && main.is_object() { agents.push(main) }
     for agent in json.array(item, "sub_agent_task_metadata") { agents.push(agent.clone()) }
@@ -188,26 +223,32 @@ priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         let identity = tui_model_label(agent, style.theme, true)
         if identity == "" { identity = tui_paint(style.theme, .Blue, style.model) }
         let usage = json.get(agent, "usage")
-        let values = tui_usage(usage, !style.expanded)
-        if identity == "" && values == "" { continue }
+        let values = tui_usage(usage, .Full)
+        let duration = tui_elapsed(agent)
+        if identity == "" && values == "" && duration == "" { continue }
         let agent_name = tui_single(json.str(agent, "sub_agent_name"))
         let mark = tui_paint(style.theme, .DimGrey, if agent_name == "" { "• " } else { "  ↳ " })
         let first = if agent_name == "" { "$mark$identity" } else { "$mark${tui_paint(style.theme, .BoldPurple, agent_name)}  $identity" }
-        if style.expanded {
-            rows.push(first)
-            let details = values.replace(" · ", " ")
-            let steps = json.u64(agent, "step_count")
-            if json.has(agent, "task_duration_s") {
-                let seconds = json.f64(agent, "task_duration_s")
-                if seconds >= 0.0 && seconds < 1000000000.0 { details.push(" ${tui_duration(seconds.to_u64())}") }
+        let details = values.split(" · ")
+        if rows.is_empty() && time != "" {
+            if tui_width("$first · $time") <= style.width { first.push(tui_paint(style.theme, .Grey, " · $time")) }
+            else { details.push(time.clone()) }
+        }
+        if tui_width(first) <= style.width { rows.push(first) }
+        else { tui_append(mut rows, tui_hanging(first, style.width, "", "  ")) }
+        let steps = json.u64(agent, "step_count")
+        if duration != "" { details.push(duration) }
+        let tps = json.f64(usage, "throughput_tps")
+        if tps > 0.0 { details.push("${std.text.fmt_f64_fixed(tps, 1)} tok/s") }
+        if steps > 0 { details.push(tui_count_label(steps, "step")) }
+        let total = tokens.total_cost(usage).as_f64() ?? 0.0
+        if total > 0.0 { details.push(tui_money(tokens.currency(usage), total)) }
+        let text = tui_flow_text(details, " ", style.width.saturating_sub(2))
+        if text != "" {
+            for line in tui_hanging(text, style.width, "  ", "  ") {
+                rows.push(tui_paint(style.theme, .Grey, line))
             }
-            let tps = json.f64(usage, "throughput_tps")
-            if tps > 0.0 { details.push(" ${std.text.fmt_f64_fixed(tps, 1)} tok/s") }
-            if steps > 0 { details.push(if steps == 1 { " 1 step" } else { " $steps steps" }) }
-            let total = tokens.total_cost(usage).as_f64() ?? 0.0
-            if total > 0.0 { details.push(" ${tui_money(tokens.currency(usage), total)}") }
-            if details != "" { rows.push(tui_paint(style.theme, .Grey, "  $details")) }
-        } else { rows.push("$first ${tui_paint(style.theme, .DimGrey, values)}") }
+        }
     }
     rows
 }

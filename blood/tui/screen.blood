@@ -7,34 +7,26 @@ priv struct TuiFrame {
     cursor: bool = true
 }
 
-priv fn tui_welcome(ui: Tui) -> Vec<str> {
-    if json.has(ui.status, "welcome") && !json.bool(ui.status, "welcome") { return [] }
-    let theme = ui.style.theme
-    let version = tui_single(strings.or_else(json.str(ui.status, "version"), kc.version()))
-    let debug = json.bool(ui.status, "debug")
-    let title = tui_paint(theme, if debug { .BoldPurple } else { .Bold }, "Klaude Code")
-    let bar = tui_paint(theme, if debug { .Purple } else { .Rule }, "▌")
-    let branch = tui_paint(theme, .Rule, "├──")
-    let last = tui_paint(theme, .Rule, "╰──")
-    let prefixes: Vec<str> = []
-    for item in [("@", "files"), ("/", "commands"), ("//", "skills"), ("!", "shell")] {
-        prefixes.push("${tui_paint(theme, .Green, item.0)} ${tui_paint(theme, .Grey, item.1)}")
-    }
-    let rows: Vec<str> = [
-        "", "$bar $title ${tui_paint(theme, .Grey, "v$version")}", bar.clone(),
-        "$bar ${tui_paint(theme, .Blue, "shortcuts")}",
-        "$bar $branch ${std.text.join(prefixes, tui_paint(theme, .Rule, " · "))}"
-    ]
-    for item in [("ctrl-l", "change model"), ("ctrl-o", "toggle transcript detail"), ("?", "see all shortcuts")] {
-        let guide = if item.0 == "?" { last } else { branch }
-        rows.push("$bar $guide ${tui_paint(theme, .Green, item.0)} ${tui_paint(theme, .Grey, "to ${item.1}")}")
-    }
-    tui_append(mut rows, tui_context_rows(ui, bar))
-    rows
-}
-
 priv fn tui_copy_keys(ui: Tui) -> str {
     if ui.terminal.rex { "⌘C / ctrl-c" } else { "ctrl-c" }
+}
+
+priv fn tui_shortcut(mut rows: Vec<str>, ui: Tui, key: str, meaning: str) {
+    let width = ui.screen.size.cols
+    let theme = ui.style.theme
+    if width >= 58 {
+        rows.push("  ${tui_paint(theme, .Cyan, tui_pad(key, 22))}│ $meaning")
+        return
+    }
+    let label = tui_paint(theme, .Cyan, key)
+    let room = width.saturating_sub(4)
+    if tui_width(key) + tui_width(meaning) <= room {
+        rows.push("  $label  $meaning")
+    } else {
+        rows.push("  $label")
+        let text = tui_flow_text(meaning.split(" "), " ", room)
+        tui_append(mut rows, tui_hanging(text, width, "    ", "    "))
+    }
 }
 
 priv fn tui_shortcuts(ui: Tui) -> Vec<str> {
@@ -48,16 +40,14 @@ priv fn tui_shortcuts(ui: Tui) -> Vec<str> {
         rows.push(tui_paint(theme, .Bold, "  ${group.0}"))
         for item in group.1.lines() {
             let fields = item.split("|")
-            let key = tui_paint(theme, .Cyan, tui_pad(fields[0], 22))
-            rows.push("  $key│ ${fields[1]}")
+            tui_shortcut(mut rows, ui, fields[0], fields[1])
         }
     }
     if ui.viewport.active {
         rows.push(tui_paint(theme, .Bold, "  Alternate Screen"))
         for item in [("pgup / pgdn", "scroll the transcript"), ("ctrl-home / ctrl-end", "top / follow output"),
             ("drag · ${tui_copy_keys(ui)}", "select · copy"), ("ctrl-]", "toggle native selection")] {
-            let key = tui_paint(theme, .Cyan, tui_pad(item.0, 22))
-            rows.push("  $key│ ${item.1}")
+            tui_shortcut(mut rows, ui, item.0, item.1)
         }
     }
     rows
@@ -70,7 +60,9 @@ priv fn tui_shortcut_rows(ui: Tui, area: TuiSize, page: u64) -> Vec<str> {
     let index = tui_min(last, page)
     let start = index * n
     let result = rows.slice(start, tui_min(rows.len(), start + n))
-    let hint = if last == 0 { "any key to close" } else { "${index + 1}/${last + 1} · pgup / pgdn · esc to close" }
+    let hint = if last == 0 { "any key to close" } else if area.cols < 35 { "${index + 1}/${last + 1}  pgup/pgdn  esc" }
+        else { "${index + 1}/${last + 1} · pgup / pgdn · esc to close" }
+    if last > 0 { for _ in result.len()..n { result.push("") } }
     result.push(tui_paint(ui.style.theme, .Grey, "  $hint"))
     result
 }
@@ -101,7 +93,7 @@ priv fn tui_suggestion(ui: Tui) -> str {
     tui_single(strings.or_else(ui.hint.current, ui.hint.legacy))
 }
 
-priv fn tui_location(ui: Tui, width: u64, theme: TuiTheme = .Plain) -> str {
+priv fn tui_location(ui: Tui, width: u64, theme: TuiTheme = .Plain, allow_clip: bool = true) -> str {
     let cwd = tui_single(std.path.file_name(ui.work_dir) ?? ui.work_dir.clone())
     let repo = tui_single(strings.or_else(json.str(ui.status, "repo_display"), cwd))
     let name = std.path.file_name(repo) ?? repo.clone()
@@ -111,6 +103,7 @@ priv fn tui_location(ui: Tui, width: u64, theme: TuiTheme = .Plain) -> str {
     if tui_width("$repo$local$suffix") > width { local = "" }
     if tui_width("$repo$suffix") > width { suffix = "" }
     if tui_width(repo) <= width { return "${tui_paint(theme, .Context, repo)}${tui_paint(theme, .ItalicContext, "$local$suffix")}" }
+    if !allow_clip && tui_width(name) > width { return "" }
     let shortened = tui_clip(name, width)
     if shortened == "…" { "" } else { tui_paint(theme, .Context, shortened) }
 }
@@ -119,40 +112,90 @@ priv fn tui_key_hint(theme: TuiTheme, key: str, meaning: str) -> str {
     "${tui_paint(theme, .Cyan, key)} ${tui_paint(theme, .Context, meaning)}"
 }
 
-priv fn tui_footer(ui: Tui) -> Vec<str> {
+priv fn tui_sides(left: str, right: str, width: u64) -> str {
+    if left == "" { return tui_clip(right, width) }
+    let room = width.saturating_sub(tui_width(right))
+    if right == "" || tui_width(left) + 2 > room { return tui_clip(left, width) }
+    "${tui_pad(left, room)}$right"
+}
+
+priv fn tui_workspace(ui: Tui, width: u64) -> str {
     let theme = ui.style.theme
-    let width = ui.screen.size.cols.saturating_sub(2)
-    let completing = ui.completion.entries.len() != 0
     let label = ui.live.model.render(theme)
-    let hint = if ui.toast != "" { tui_single(ui.toast) }
-        else if completing { "enter to accept" } else if !ui.busy { "enter to send" } else { "" }
-    if hint != "" {
-        if label == "" || (ui.toast != "" && tui_width("$label · $hint") > width) { label = tui_paint(theme, .Grey, hint) }
-        else if tui_width("$label · $hint") <= width { label.push(tui_paint(theme, .Grey, " · $hint")) }
+    if label == "" { return tui_location(ui, width, theme) }
+    let room = width.saturating_sub(tui_width(label) + 3)
+    let folder = tui_location(ui, room, theme, false)
+    if folder == "" {
+        label = tui_model_name(ui.live.model, theme)
+        let remaining = width.saturating_sub(tui_width(label) + 3)
+        folder = tui_location(ui, remaining, theme, remaining >= 6)
     }
-    let separator = if ui.style.model != "" { " > " } else if label != "" { " · " } else { "" }
-    let folder = tui_location(ui, width.saturating_sub(tui_width("$separator$label")), theme)
-    let status = if folder == "" { "  $label" } else { "  $folder${tui_paint(theme, .Grey, separator)}$label" }
+    if folder == "" { return label }
+    "$folder${tui_paint(theme, .DimGrey, " · ")}$label"
+}
+
+priv fn tui_footer_status(ui: Tui, width: u64) -> str {
+    let theme = ui.style.theme
+    if ui.viewport.selection is .Some(_) {
+        let keys = tui_copy_keys(ui)
+        let full = "Selection · $keys to copy · esc to clear"
+        return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "$keys copy · esc clear" })
+    }
     if ui.viewport.active && !ui.viewport.follow && ui.toast == "" {
         let below = ui.viewport.rows.len().saturating_sub(ui.viewport.top + ui.viewport.page)
-        status = tui_paint(theme, .Grey, "  ↑ $below lines below · ctrl-end to follow")
+        let full = "↑ ${tui_count_label(below, "line")} below · ctrl-end to follow"
+        return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "↑ $below below · ctrl-end" })
     }
-    if ui.viewport.selection is .Some(_) {
-        status = tui_paint(theme, .Grey, "  Selection · ${tui_copy_keys(ui)} to copy · esc to clear")
+    let workspace = tui_workspace(ui, width)
+    let hint = if ui.toast != "" { tui_single(ui.toast) }
+        else if !ui.completion.entries.is_empty() { "enter to accept" }
+        else if !ui.busy { "enter to send" } else { "" }
+    if ui.toast == "" && (ui.style.expanded || ui.style.details) {
+        let mode = if ui.style.expanded && ui.style.details { "expanded · diffs" }
+            else if ui.style.expanded { "ctrl-o collapse" } else { "ctrl-t fold diffs" }
+        hint = if hint != "" && tui_width("$workspace  $mode · $hint") <= width { "$mode · $hint" } else { mode }
     }
-    if ui.style.expanded { status.push(tui_paint(theme, .Grey, " · expanded · ctrl-o")) }
-    if ui.style.details { status.push(tui_paint(theme, .Grey, " · diffs · ctrl-t")) }
-    let rows: Vec<str> = [status]
-    if ui.busy && !completing {
-        let question = ui.editor.text.starts_with("/btw ")
-        let first = if question { tui_key_hint(theme, "enter", "ask") } else { tui_key_hint(theme, "alt-enter", "task end") }
-        let tab = tui_key_hint(theme, "tab", if question { "task input" } else { "side question" })
-        rows.push("  $first${tui_paint(theme, .Grey, " · ")}$tab")
+    let action = tui_paint(theme, .Grey, hint)
+    if ui.toast != "" && tui_width(workspace) + tui_width(action) + 2 > width { return action }
+    tui_sides(workspace, action, width)
+}
+
+priv fn tui_queue_hint(ui: Tui, width: u64) -> str {
+    let theme = ui.style.theme
+    let question = ui.editor.text.starts_with("/btw ")
+    let first = if question { tui_key_hint(theme, "enter", "ask") } else { tui_key_hint(theme, "alt-enter", "task end") }
+    let tab = tui_key_hint(theme, "tab", if question { "task input" } else { "side question" })
+    if tui_width(first) + 3 + tui_width(tab) > width { return first }
+    "$first${tui_paint(theme, .Grey, " · ")}$tab"
+}
+
+priv fn tui_footer_summary(ui: Tui, width: u64) -> str {
+    let theme = ui.style.theme
+    let stats = ui.tape.usage
+    let totals = if stats.total.is_object() { stats.total.clone() } else { ui.live.usage.clone() }
+    let queuing = ui.busy && ui.completion.entries.is_empty()
+    if ui.style.expanded {
+        let full = tui_footer_usage(stats, totals, width)
+        if full != "" && tui_width(full) <= width { return tui_paint(theme, .Grey, full) }
     }
-    let stats = tui_footer_usage(ui.tape.usage, ui.live.usage, width)
-    if stats != "" { rows.push(tui_paint(theme, .Dim, "  $stats")) }
-    else if !ui.busy { rows.push("") }
-    rows
+    let usage = tui_usage(totals, .Brief)
+    let left = if queuing { tui_queue_hint(ui, width) }
+        else if usage != "" { tui_paint(theme, .Grey, "session  $usage") } else { "" }
+    let context = tui_context_count(totals, true)
+    let cost = tui_session_cost(stats)
+    let right = if context == "" { cost.clone() } else if cost == "" { context.clone() } else { "$context · $cost" }
+    if tui_width(left) + tui_width(right) + 2 > width {
+        if !queuing && right != "" { left = "" }
+        else { right = move context }
+    }
+    tui_sides(left, tui_paint(theme, .Grey, right), width)
+}
+
+priv fn tui_footer(ui: Tui) -> Vec<str> {
+    let width = ui.screen.size.cols.saturating_sub(4)
+    let status = tui_clip(tui_footer_status(ui, width), width)
+    let summary = tui_clip(tui_footer_summary(ui, width), width)
+    ["  $status", if summary == "" { "" } else { "  $summary" }]
 }
 
 priv fn tui_prompt(mut ui: Tui) -> TuiFrame {

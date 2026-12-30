@@ -60,6 +60,8 @@ Klaude can search the codebase, edit files, run tests, and search the web. Speci
 
 While Klaude works, you can send more input. `enter` queues a message for the next safe step boundary. `alt-enter` queues a follow-up for after the current turn.
 
+Below each reply, `5s · ↑18.3k ↓12` shows elapsed time, input tokens excluding cache reads and writes, and output tokens excluding reasoning. The footer tracks session totals. Press `ctrl-o` to see the model, timestamp, token breakdown, and loaded files.
+
 ### Choose a model
 
 ```bash

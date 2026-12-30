@@ -94,6 +94,36 @@ test "model rows keep provider headings with their models and preserve the panel
     }
 }
 
+test "narrow model and help panels keep the active value and complete instructions" {
+    let rows = json.items(json.parse(r#"[
+        {"selector":"sample","model_label":"GPT 6.3 Astra","effort":"high","supported_efforts":["low","medium","high"],
+          "supported_speeds":["fast","faster"],"speed":"fast"},
+        {"selector":"tiny"}
+    ]"#))
+    let picker = tui_models(rows, "", "sample")
+    let ui = new("", "", "main")
+    ui.viewport.active = true
+    for cols in [36u64, 54, 80] {
+        let size = TuiSize { cols, rows: 15 }
+        tui_resize(mut ui, size)
+        let lines = tui_picker_rows(mut picker, .Plain, size)
+        let guide = lines[lines.len() - 2]
+        assert guide.contains("enter select") && guide.contains("esc cancel") && !guide.contains("…")
+        for label in ["Effort","Speed","high","fast"] { assert std.text.join(lines, "\n").contains(label) }
+        assert tui_pick_key(mut picker, .Down) == .Changed
+        let next = tui_picker_rows(mut picker, .Plain, size)
+        let plain = next[next.len() - 2]
+        assert next.len() == lines.len() && !plain.contains("effort")
+        assert tui_width(plain[..plain.find("esc cancel")?]) == tui_width(guide[..guide.find("esc cancel")?])
+        assert tui_pick_key(mut picker, .Up) == .Changed
+        let area = TuiSize { cols, rows: 11 }
+        let first = tui_shortcut_rows(ui, area, 0)
+        let last = tui_shortcut_rows(ui, area, 100)
+        assert first.len() == last.len()
+        for line in tui_shortcuts(ui) { assert tui_width(line) <= cols }
+    }
+}
+
 test "model scroll stops at the ends and only shifts the list when focus leaves it" {
     let picker = tui_models(json.items(json.parse(r#"["a",{"selector":"b","disabled":true},"c","d","e"]"#)), "", "a")
     let size = TuiSize { cols: 50, rows: 7 }
@@ -141,7 +171,7 @@ test "model selector filters punctuation, qualifier and label fallback without r
 }
 
 
-test "welcome debug colors mark the whole quote and title across both palettes" {
+test "welcome debug colors mark the title across both palettes" {
     let ui = new("", "/work", "s")
     status(mut ui, json.parse(r#"{"skills":["find"],"version":"1.2.3"}"#))
     let normal = tui_welcome(ui)
@@ -150,15 +180,13 @@ test "welcome debug colors mark the whole quote and title across both palettes" 
     for palette in [(TuiTheme.Dark,"144;144;204"), (TuiTheme.Light,"95;95;183")] {
         ui.style.theme = palette.0
         let rows = tui_welcome(ui)
-        for row in rows {
-            if row != "" { assert row.starts_with("\x1b[38;2;${palette.1}m▌\x1b[0m") }
-        }
+        assert rows[1].starts_with("\x1b[38;2;${palette.1}m▌\x1b[0m")
         assert rows[1].contains("\x1b[1;38;2;${palette.1}mKlaude Code\x1b[0m")
     }
     ui.style.theme = .Plain
     let plain = std.text.join(tui_welcome(ui), "\n")
     assert plain == tui_plain(std.text.join(normal, "\n"))
-    assert plain.contains("▌ Klaude Code v1.2.3") && plain.contains("▌ context")
+    assert plain.contains("▌ Klaude Code v1.2.3") && plain.contains("1 skill · ctrl-o details")
 }
 
 test "history boundaries count repeated tools and accept the pointed turn with Tab" {
