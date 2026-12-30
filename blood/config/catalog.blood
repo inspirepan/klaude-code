@@ -85,7 +85,6 @@ priv fn cfg_label(found: CfgMatch, p: std.json.Value, selector: str, qualified: 
     display
 }
 
-/// Return display and modifier metadata only. Look up unavailable selectors for diagnostics.
 pub fn model_info(config: std.json.Value, selector: str, prefer_available: bool) -> std.json.Value {
     let query = cfg_split(selector)
     if query.error != "" { return .Null }

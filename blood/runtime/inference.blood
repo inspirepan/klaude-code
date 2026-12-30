@@ -1,13 +1,11 @@
 namespace runtime
 
-/// Transport can survive a retry or a tool call.
 pub struct ModelLink {
     pub auth: Option<ModelAuth> = .None
     pub http: net.Http = net.Http {}
     pub ws: llm.Ws = llm.Ws.new()
 }
 
-/// Replaced for each request, except a resumed Bedrock stream.
 pub struct ModelStep {
     pub stream: llm.Stream
     pub id: str = ""

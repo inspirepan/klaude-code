@@ -1,7 +1,6 @@
 namespace runtime
 
 priv fn aux_options(model: std.json.Value) -> std.json.Value {
-    // Allow only LLMCallParameter options. Provider credentials and the prompt stay in memory.
     let options = llm.configure(json.obj([("fast_mode", json.b(false)), ("supports_vision", json.b(true))]), model)
     json.remove(mut options, "session_id")
     json.remove(mut options, "prompt_cache_key")

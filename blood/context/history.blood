@@ -1,6 +1,5 @@
 namespace ctx
 
-// Keep both coordinates without copying the entire event log.
 priv struct CtxHistory {
     events: [std.json.Value],
     lines: Vec<u64>,
@@ -55,7 +54,6 @@ priv fn ctx_collect(h: CtxHistory, start: u64, end: u64) -> Vec<std.json.Value> 
     messages
 }
 
-// The historical cut heuristic deliberately differs from request preflight.
 priv fn ctx_history_size(row: std.json.Value) -> u64 {
     let kind = sessions.entry_kind(row)
     if kind == "ForkSummaryEntry" {

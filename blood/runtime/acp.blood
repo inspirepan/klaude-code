@@ -9,7 +9,6 @@ pub struct AcpChannel {
     pub mcp_reported: bool = false
 }
 
-/// A prompt is acknowledged at insertion, not on receipt or at end of generation.
 pub struct HeldPrompt {
     pub input_id: str
     pub request: std.json.Value
@@ -25,7 +24,6 @@ priv fn acp_stored(dir: str, sid: str) -> std.json.Value needs { std.sys.Fs } {
     meta
 }
 
-// Keep the current title on a rejected write, even during an active turn.
 priv fn acp_store_title(dir: str, mut meta: std.json.Value, title: str) -> str needs { std.sys.Fs } {
     let next = meta.clone()
     json.set(mut next, "title", json.s(title))
@@ -49,7 +47,6 @@ priv fn Live.acp_title(mut live: Live, id: std.json.Value, p: std.json.Value) ->
         if error != "" { return acp.acp_error(id, -32603, error) }
         acp.write(acp.update(sid, "session_info_update", value))
     } else {
-        // Renaming from history must not resume a turn or run startup hooks.
         let .Some(dir) = sessions.locate(live.home, sid) else { return acp_not_found(id, sid) }
         let lease = sessions.acquire(live.home, sid) catch {
             std.sys.IoError { kind, .. } => return acp.acp_error(id, -32603, "Cannot lock session: ${kind.message()}")
@@ -110,7 +107,6 @@ priv fn acp_snapshot(c: Chat, replay: bool) needs { std.sys.Stdio } {
         for line in sessions.scan(c.session.history).active {
             for msg in acp.entry(c.session.id, c.session.history[line], line) { acp.write(msg) }
         }
-        // The active step is persisted only after the stream ends.
         if c.turn.phase == .Streaming && c.run.purpose == .Reply {
             if c.step.sent_thought {
                 let thought = c.step.stream.thought_text()
@@ -147,7 +143,6 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
     -> std.json.Value needs { Engine } {
     let path = json.str(p, "cwd")
     if !std.path.is_abs(path) || !kc.directory(path) { return acp.invalid(id, "Expected an existing absolute working directory") }
-    // We do not advertise additionalDirectories, so only cwd is a workspace root.
     if !json.get(p, "systemPrompt").is_null() { return acp.invalid(id, "Unsupported system prompt") }
     let cwd = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
     if op == .Options { return acp_preview(live, cwd, id, p) }
@@ -186,7 +181,6 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
     for change in options { let _ = live.chats[index].configure(live.settings.config, change) }
     live.chats[index].save()
     if live.chats[index].session.fault != "" { return acp.acp_error(id, -32603, live.chats[index].session.fault) }
-    // A stdio server needs a home and PATH even when the client supplies only its bridge variables.
     for server in mut servers {
         let env = json.array(server, "env")
         for key in ["HOME", "PATH", "TMPDIR", "LANG"] {

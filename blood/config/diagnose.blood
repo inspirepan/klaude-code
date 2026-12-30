@@ -14,7 +14,6 @@ priv fn cfg_chars(s: str) -> Vec<std.text.Char> {
     out
 }
 
-// SequenceMatcher chooses the earliest longest block, then repeats on either side.
 priv fn cfg_matching_size(a: [std.text.Char], b: [std.text.Char]) -> u64 {
     if a.len() == 0 || b.len() == 0 { return 0 }
     let left: u64 = 0
@@ -119,7 +118,6 @@ pub fn diagnose(config: std.json.Value, selector: str) -> std.json.Value {
     cfg_diagnosis(status, detail, suggestions(config, query.name, query.provider, 3))
 }
 
-/// An existing client keeps its snapshot unless a current entry explicitly disables it.
 pub fn disabled_reason(config: std.json.Value, provider: str, name: str) -> str {
     let reason = ""
     for p in json.array(config, "provider_list") {
@@ -163,7 +161,6 @@ pub fn resolution_error(config: std.json.Value, pref: std.json.Value) -> str {
     detail
 }
 
-/// User-facing startup warnings. Missing builtin credentials are expected.
 pub fn model_warnings(config: std.json.Value) -> Vec<str> {
     if json.has(config, "error") { return [json.str(config, "error")] }
     let warnings: Vec<str> = []
@@ -192,4 +189,3 @@ pub fn model_warnings(config: std.json.Value) -> Vec<str> {
     }
     warnings
 }
-

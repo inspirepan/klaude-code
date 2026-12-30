@@ -6,7 +6,6 @@ pub fn tool_reply(text: str, status: str = "success") -> std.json.Value {
 
 pub fn tool_error(text: str) -> std.json.Value { tool_reply(text, "error") }
 
-// Parent views follow registration order. The owning turn always validates the response.
 pub fn Live.question_index(live: Live, root: u64, wanted: Option<str> = .None) -> Option<u64> {
     for j in root..live.chats.len() {
         let .Some(pending) = live.chats[j].turn.pending else { continue }
@@ -33,7 +32,6 @@ pub fn Chat.suspend_for(mut c: Chat, move prompt: flow.Prompt) -> bool needs { s
     true
 }
 
-// Preflight disk writes before consuming an answer. A rejected edit must leave the form available.
 pub fn Chat.accept_answer(mut c: Chat, id: str, move answer: flow.FormAnswer) -> str needs { std.sys.Fs } {
     if c.acp.sid != "" { return "This request must be answered by the ACP client" }
     let error = c.session.prepare_action()

@@ -59,7 +59,6 @@ priv fn llm_retry_message(message: str) -> f64 {
 }
 
 priv fn llm_error_text(raw: str) -> str {
-    // Providers sometimes echo credentials in a diagnostic. Avoid propagating them to the transcript.
     let pattern = r#"(?i)(?:(?:bearer|basic)\s+|(?:x-(?:api-key|goog-api-key|amz-security-token)|api[_ -]?key(?: provided)?|(?:refresh|access)[_-]token)["']?\s*[:=]\s*["']?|sk-|AIza)[^\s,;"']+"#
     let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return "Model request failed." }
     let spans = regex.find_all(matcher, raw)
@@ -120,7 +119,6 @@ priv fn llm_provider_error(status: u64, value: std.json.Value, fallback: str, re
     llm_failure(http, code, message, retry_after, network && http == 0)
 }
 
-/// For a transport error pass status 0 and the transport diagnostic. HTTP failures take the raw body.
 pub fn response_error(status: u64, body: str, retry_after: str) -> std.json.Value needs { std.sys.Clock } {
     http_error(.Null, status, body, retry_after)
 }
@@ -138,7 +136,6 @@ priv fn llm_http_exception(status: u64) -> str {
     }
 }
 
-// Only project scalar diagnostic fields. Providers can echo credentials or entire request payloads.
 priv fn llm_http_details(detail: std.json.Value, api_key: str) -> std.json.Value {
     let fields = std.json.object()
     for key in json.keys(detail) {
@@ -155,7 +152,6 @@ priv fn llm_http_details(detail: std.json.Value, api_key: str) -> std.json.Value
     fields.finish()
 }
 
-/// Preserve SDK diagnostics for OpenAI-compatible HTTP errors without retaining the response.
 pub fn http_error(model: std.json.Value, status: u64, body: str, retry_after: str) -> std.json.Value needs { std.sys.Clock } {
     let value = json.parse(body)
     let protocol = protocol_of(model)
@@ -163,7 +159,6 @@ pub fn http_error(model: std.json.Value, status: u64, body: str, retry_after: st
     let detail = llm_error_detail(value)
     let plan = sdk && llm_plan_limit(json.str(detail, "code"))
     let failure = if plan {
-        // Plan errors in HTTP responses use the status. Stream errors use the provider code.
         llm_failure(status, "", json.str(detail, "message"), retry_after, false)
     } else {
         let fallback = if value.is_object() { "" } else { body.trim() }

@@ -1,6 +1,5 @@
 namespace tui
 
-/// One poll yields at most one request for the host.
 pub enum Action {
     None
     Exit { eof: bool }
@@ -82,7 +81,6 @@ pub struct ModelSelection {
 
 pub struct Providers {
     pub disabled_by_name: Map<str, bool> = Map<str, bool>.new()
-    // None leaves the search order unchanged. Some([]) disables every provider.
     pub search_provider_names: Option<Vec<str>> = .None
 }
 

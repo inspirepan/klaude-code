@@ -13,7 +13,6 @@ pub fn pending_indices(tasks: Vec<Record>) -> Vec<u64> {
     pending
 }
 
-// A restored Agent needs explicit resume. Background shells never wake the owner.
 pub fn pending_agent(tasks: Vec<Record>) -> str {
     for task in tasks {
         if tasks_deliverable(task) && task.reference.kind == .Agent {
@@ -29,7 +28,6 @@ priv struct TasksReceipt {
     ranges: Vec<Range> = [],
 }
 
-// Merge overlapping or adjacent byte ranges. A gap prevents a full receipt.
 priv fn tasks_cover(mut receipt: TasksReceipt, task: Record) -> Vec<Range> {
     let total = if task.result is .Some(result) { result.text.len().to_i64() } else { 0i64 }
     receipt.ranges.append_cloned(task.result_read_ranges)
@@ -72,7 +70,6 @@ priv fn tasks_apply_receipt(mut task: Record, mut receipt: TasksReceipt) -> bool
     changed
 }
 
-// Only durable tool results and owned completion notifications can acknowledge a task.
 pub fn reconcile(mut tasks: Vec<Record>, events: Vec<std.json.Value>) -> Vec<u64> {
     let receipts: Vec<TasksReceipt> = []
     let lookup = Map<str, u64>.new()

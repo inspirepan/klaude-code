@@ -74,7 +74,6 @@ priv fn auth_target(peer: std.os.Fd, deadline: u64) -> str
 
 priv fn auth_reply(peer: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
     let response = "HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
-    // A closed browser tab cannot invalidate an already received grant.
     std.sys.Net.send(peer, response) catch { std.sys.IoError { .. } => return }
 }
 
@@ -85,7 +84,6 @@ priv fn auth_callback(browser: AuthBrowser, authorize: str, state: str) -> AuthG
         _ => fail auth_error("Port $port is in use. Cancel any pending login in another session and try again."),
     }
     defer std.sys.Net.close_quiet(move listener)
-    // Only the loopback URL reaches argv. Send state and nonce in the browser redirect.
     let start = "http://127.0.0.1:$port/auth/start"
     let opener = if browser.opener != "" { browser.opener.clone() }
         else if std.os.target() is .MacOs { "/usr/bin/open" } else { "/usr/bin/xdg-open" }

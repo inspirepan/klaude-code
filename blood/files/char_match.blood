@@ -6,7 +6,6 @@ priv fn file_same_prefix(x: [std.text.Char], y: [std.text.Char]) -> u64 {
     n
 }
 
-// Containment wins outright. Otherwise test the two quarter-length seeds of a half match.
 priv fn file_middle_run(x: [std.text.Char], y: [std.text.Char]) -> Option<FileWindow> {
     for i in 0..(x.len - y.len + 1) {
         if file_same_prefix(x[i..x.len], y) == y.len {
@@ -31,7 +30,6 @@ priv fn file_middle_run(x: [std.text.Char], y: [std.text.Char]) -> Option<FileWi
     best
 }
 
-// Meet the forward and backward Myers frontiers. Both share a single linear buffer.
 priv fn file_midpoint(a: [std.text.Char], b: [std.text.Char]) -> Option<(u64, u64)> {
     let n = a.len.to_i64()
     let m = b.len.to_i64()

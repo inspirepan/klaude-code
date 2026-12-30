@@ -1,8 +1,3 @@
-/**
- * Conversation contract barrel: the seam the vendored trajectory UI imports
- * instead of the upstream ui-conversation client package.
- */
-
 export type {
   ImageAttachmentRef,
   ImageMediaType,

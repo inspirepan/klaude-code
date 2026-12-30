@@ -29,7 +29,7 @@ make install PREFIX="$HOME/.local/klaude-blood"
 "$HOME/.local/klaude-blood/bin/klaude"
 ```
 
-The installed program runs without Python, Node.js or the Blood compiler. `make blood-package` creates a relocatable archive and SHA-256 file in `dist/`. See [installation](docs/tasks/blood-port/packaging.md) and [compatibility notes](docs/tasks/blood-port/progress.md).
+The installed program runs without Python, Node.js or the Blood compiler. `make blood-package` creates a relocatable archive and SHA-256 file in `dist/`. Keep `bin/` and `share/` together when moving an extracted release.
 
 ### Connect T3 Code over ACP v2
 
@@ -135,6 +135,8 @@ Shared user skills can live in `~/.agents/skills/`. Project skills can live in `
 
 Type `//` for skill-only completion. Use `/skill:name` or `//skill:name` to invoke a skill explicitly. The agent can also select a skill from its description and read its instructions.
 
+Set `metadata.klaude-command` to `"true"` in a skill’s YAML frontmatter to accept `/name` at the start of a message. This repository’s [`/delete-comment`](.claude/skills/delete-comment/SKILL.md) uses that shortcut and stays out of the automatic skill list.
+
 ## Configure providers and models
 
 Run `klaude config` to edit `~/.klaude/klaude-config.yaml`. You can add providers, override built-in models, and set model fallback lists.
@@ -152,7 +154,7 @@ klaude wait "$id" --timeout 600
 klaude output "$id"
 ```
 
-`run` returns a session ID immediately. `wait` returns when the session finishes or needs attention. The default approval policy holds permission requests for your response. Use `klaude respond` to answer pending approvals or questions.
+`run` returns a session ID immediately. `wait` returns when the session finishes or needs attention. For a pending question, use `klaude respond SESSION_ID` with one of `--option N`, `--text TEXT` or `--deny`.
 
 Use `klaude ps` to list online sessions and `klaude send SESSION_ID "message"` to message one. Messages require an online process. For one command that waits and prints the result, use `klaude run --wait "your task"`.
 
@@ -169,38 +171,16 @@ klaude cost --all      # All recorded usage
 
 ## Develop Klaude
 
-The native build uses the [Blood toolchain](https://github.com/anomalyco/blood). To run from a checkout without installing, use `make blood` followed by `./build/klaude`. Run `make install` again to pick up source changes. Use `make blood-check test-blood` to check the package and test the native program. Run `make compare-blood` with Python 3.13+, uv and tmux to compare it with the original implementation.
+Run `make blood` and launch `./build/klaude` to try a change without installing it. The [Blood compiler](https://github.com/anomalyco/blood) and locked dependencies are cached after the first build. Use `BLOOD_OFFLINE=1` to rebuild from that cache.
 
-To switch the commands back to an editable Python checkout, use Python 3.13 or later and uv. Building the shared web viewer requires Node.js and either pnpm or npm.
-
-```bash
-git clone https://github.com/inspirepan/klaude-code.git
-cd klaude-code
-uv sync
-make install-python
+```sh
+make lint
+make test
+make build
 ```
 
-For automatic upgrades of an editable Python install, set the following option in its clone.
+`make pre-push` also runs `make compare-blood`. This checks the native CLI against a frozen Python reference extracted from Git history into a temporary directory. It needs a full clone, uv, Python 3.13 and tmux. The reference shares the viewer and tool text with the native build.
 
-```bash
-git config --local klaude.autoUpgrade true
-```
+`make build-python` rebuilds the reference wheel and source archive in `dist/`. To install the reference alongside the native CLI, use `make install-python PREFIX="$HOME/.local/klaude-python"`. Without a separate prefix it replaces the same two commands.
 
-Interactive `klaude` launches then check `origin/main` and start the new version
-when the installed clone can fast-forward. A dirty checkout, a different branch,
-or divergent history skips the upgrade. Close other Klaude processes before
-launching to update the shared install. Other clones keep manual upgrades. Set
-`klaude.autoUpgrade` to `false` in the clone to turn it off.
-
-Use the following checks during development:
-
-```bash
-make format      # Apply Python formatting and lint fixes
-make lint        # Run ruff, ty, and import-linter
-make test        # Run the Python non-network test suite
-make build       # Build the web viewer and Python distributions
-make verify-blood # Run native and comparison tests and create an archive
-make pre-push    # Check and build both implementations
-```
-
-See [AGENTS.md](AGENTS.md) for repository conventions, [the model checklist](docs/add-model.md) to add or upgrade a model, and [CHANGELOG.md](CHANGELOG.md) for release history.
+See the [release history](CHANGELOG.md) and [migration checks](docs/tasks/blood-port/progress.md).

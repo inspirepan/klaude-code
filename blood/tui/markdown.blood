@@ -87,7 +87,6 @@ priv fn tui_shell_tone(mut next: TuiShellWord, token: syntax.Tone, word: str) ->
     .ShellWord
 }
 
-// Lex each physical line once. Reopen styles on each wrapped row.
 priv fn tui_highlight(text: str, language: str, width: u64, theme: TuiTheme, command: bool = false) -> Vec<str> {
     let rows: Vec<str> = []
     let color = theme != .Plain && language != ""
@@ -122,7 +121,6 @@ priv fn tui_highlight(text: str, language: str, width: u64, theme: TuiTheme, com
 }
 
 priv fn tui_diagram(body: str, width: u64, theme: TuiTheme) -> Vec<str> {
-    // A spare column and row expose clipped diagrams without hiding their source.
     let graph = mermaid.render_text(body, mermaid.TextOptions {
         max_cols: width + 1, max_rows: 121
         limits: mermaid.Limits { max_input_bytes: 65536, max_nodes: 128, max_edges: 512, max_subgraphs: 24, max_depth: 6 }
@@ -317,7 +315,6 @@ priv fn tui_markdown(text: str, style: TuiStyle, marker: str) -> Vec<str> {
     tui_markdown_rows(state.rows, marker)
 }
 
-// The parser commits closed blocks once. A snapshot previews only the open tail.
 priv struct TuiLiveMarkdown {
     stream: md.EventStream = md.EventStream.new(.Gfm)
     stable: TuiMarkup = TuiMarkup {}
@@ -336,7 +333,6 @@ priv fn tui_live_markdown(mut cache: TuiLiveMarkdown, text: str, style: TuiStyle
     cache.received = text.len()
     let marker = "●"
     if cache.escaped || chunk.contains("\x1b") {
-        // An escape sequence may be split across network chunks.
         cache.rows = tui_markdown(text, style, marker)
         cache.escaped = true
         return

@@ -18,7 +18,6 @@ priv struct TuiCompletion {
 
 priv struct TuiFiles {
     root: str = ""
-    // Git supplies the whole index. Filesystem scans prioritize the typed directory.
     hint: Option<str> = .None
     expires: u64 = 0
     paths: Vec<str> = []
@@ -75,7 +74,6 @@ priv fn tui_boundary(s: str, i: u64) -> bool {
 }
 
 priv fn tui_path_token(s: str) -> Option<u64> {
-    // An @ inside a valid path is part of that path, even after a CJK character.
     let start = 0u64
     while (try s.find_from("@", start)) is .Ok(at) {
         start = at + 1
@@ -98,7 +96,6 @@ priv fn tui_skill_rank(name: str, desc: str, q: str) -> Option<u64> {
     let description = std.text.lower(desc).contains(q)
     if !token.contains(q) && !description { return .None }
     let segment = name.replace("_", "-").replace(":", "-").split("-").any { part => part.starts_with(q) }
-    // Preserve the Python tuple order before comparing name lengths.
     let rank = 0u64
     for hits in [name.starts_with(q), segment, token.starts_with(q), name.contains(q), token.contains(q), description] {
         rank *= 2
@@ -147,7 +144,9 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
             "system" => .Yellow
             _ => .Grey
         }
-        result.entries.push(TuiCandidate { text: "${prefix}skill:$name ", display, detail: desc, rank, letters, badge })
+        let submit = leading && !double && frag == name && kc.skill_command(row)
+        let text = if submit { "/$name " } else { "${prefix}skill:$name " }
+        result.entries.push(TuiCandidate { text, display, detail: desc, rank, letters, badge, submit })
     }
     result.entries.sort_by { a, b => if a.rank == b.rank { a.letters.cmp(b.letters) } else { a.rank.cmp(b.rank) } }
     result
@@ -161,7 +160,6 @@ priv fn tui_git_paths(cwd: str, nested: bool) -> Option<str> needs { std.sys.Pro
     cmd.timeout_ns = 3000000000
     cmd.stdout = .Capture
     cmd.stderr = .Null
-    // Process.run fails with Nonzero outside a Git worktree.
     let capture: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if capture is .Some(output) { return .Some(output.stdout.clone()) }
     .None
@@ -282,8 +280,6 @@ priv struct TuiPathRank {
 
 priv fn tui_path_lower(text: str) -> str { std.text.lower(text.replace("İ", "i̇")) }
 
-// The catalog's path order prefers word boundaries over gaps and short runs.
-// Keep only adjacent and interrupted matches for each prefix of the query.
 priv fn tui_path_cost(path: str, folded: str, q: str) -> Option<TuiMatchCost> {
     if !fuzzy.is_subseq(q, folded, .Fold) { return .None }
     let chars: Vec<std.text.Char> = []
@@ -375,7 +371,6 @@ priv fn tui_file_completions(cwd: str, paths: Vec<str>, before: str, from: u64, 
     }
     for item in matches {
         let path = item.path.clone()
-        // Both Git and recursive scans leave links untouched until the shortlist.
         if !immediate && !path.ends_with("/") && tui_path_is_dir(cwd, path) { path.push("/") }
         let insert = if quoted { "\"$path\"" } else { tui_quote(path) }
         let suffix = if path.ends_with("/") { "" } else { " " }

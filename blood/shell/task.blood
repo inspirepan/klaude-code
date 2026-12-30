@@ -2,7 +2,6 @@ namespace shell
 
 priv const SHELL_LOST: str = "Klaude process restarted; shell ownership was lost."
 
-// The key owns a linear thread and cancellation token in std.hot until joined.
 @derive(Copy)
 priv struct ShellHandle {
     key: u64

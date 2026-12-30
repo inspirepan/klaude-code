@@ -315,7 +315,6 @@ test "Bash caps running tasks per session and releases all slots on close" {
     }
 }
 
-// A leaked child writes after 150 ms. Observe the entire window on the real clock.
 priv fn shell_test_no_late_write(path: str) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     let until = shell_time_ms() + 250
     while shell_time_ms() < until {

@@ -1,6 +1,5 @@
 namespace headless
 
-// Python counts Unicode scalars. Blood string slices take UTF-8 byte offsets.
 priv fn head_short(id: str) -> str { id[0..strings.offset(id, 8)].clone() }
 
 priv fn head_pending(request: std.json.Value, target: str) -> Vec<str> {

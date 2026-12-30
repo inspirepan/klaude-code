@@ -50,7 +50,6 @@ priv fn shell_worker(move job: ShellJob) -> ShellOutcome
     defer std.sys.Fs.Lock.release(move slot)
     defer std.sync.Shared.release_atomic(move cancel)
     defer shell_close_files(move files)
-    // abort also closes pipe readers held open by descendants outside our group.
     defer std.sys.IoChild.abort(move child)
     let pid = child.pid().to_i32()
     let out = ShellStream {}
@@ -60,7 +59,6 @@ priv fn shell_worker(move job: ShellJob) -> ShellOutcome
     let cause: ShellCause = .Exit
     let code: Option<i64> = .None
     loop {
-        // Sample before draining so a stop cannot acknowledge an earlier, empty read.
         let stop = cancel.with({ c => c.load(.Acquire) }) == SHELL_STOP
         let progress = try {
             let a = shell_drain(mut child, mut out, false, files, mut quota)?

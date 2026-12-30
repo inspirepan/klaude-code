@@ -1,6 +1,5 @@
 namespace files
 
-// Keep fractional seconds separate until the final round, like os.stat().st_mtime.
 priv fn file_mtime(st: std.sys.Stat) -> f64 {
     let ns = st.modified.ns
     (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
@@ -104,7 +103,6 @@ priv struct FileChangeState {
     deleted: bool = false
 }
 
-// Index each snapshot once instead of rescanning the JSON arrays for each path.
 priv fn file_summary_index(summary: std.json.Value) -> Map<str, FileChangeState> {
     let index = Map.new<str, FileChangeState>()
     if summary.get_view("file_diffs") is .Some(stats) && stats is .Object { keys, values } {

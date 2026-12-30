@@ -55,4 +55,3 @@ test "config YAML preserves YAML 1.1 numbers, quoted scalars, booleans and tagge
     assert json.get(doc, "flags") == json.parse("[true,true,false,false,false]")
     assert read_yaml(cfg_yaml_dump(doc))? == doc
 }
-

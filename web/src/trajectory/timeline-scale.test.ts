@@ -1,9 +1,3 @@
-/**
- * klaude: UX spec D1 — the timeline scroller's scale model.
- * Upstream had no equivalent (it fitted the whole domain into the container), so
- * these are all fork tests.
- */
-
 import { describe, expect, it } from 'vitest'
 import {
   timelineEarlierScrollLeft,
@@ -114,8 +108,6 @@ describe('timelineZoomPxPerUnit', () => {
   })
 
   it('uses the same exponent upstream applied to the domain duration', () => {
-    // Upstream: nextDuration = duration * exp(deltaY * 0.0015). px per unit is
-    // the reciprocal of the duration the container shows.
     expect(timelineZoomPxPerUnit(scale, -100))
       .toBeCloseTo(TIMELINE_PX_PER_RECORD / Math.exp(-100 * 0.0015), 10)
   })

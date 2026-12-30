@@ -1,5 +1,4 @@
 #!/bin/sh
-# Exercise the native CLI and real JSONL codec with an isolated home and no inherited credentials.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/klaude-context.XXXXXXXX")
@@ -13,7 +12,7 @@ esac
 export HOME="$stage/context-smoke-home"
 mkdir -p "$HOME"
 run_context() {
-    env -i PATH="$PATH" HOME="$HOME" KLAUDE_ASSETS="$root/src/klaude_code" COLUMNS=120 "$stage/context" "$@"
+    env -i PATH="$PATH" HOME="$HOME" KLAUDE_ASSETS="$root/assets" COLUMNS=120 "$stage/context" "$@"
 }
 [ "$(run_context price)" = "¥12.02
 ¥6.01

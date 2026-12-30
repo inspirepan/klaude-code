@@ -47,21 +47,21 @@ test "background cache uses inclusive token counts and reprices idle, peak and h
         let at = std.time.Timestamp { ns: 0 }
         let usage = json.parse(r#"{"input_tokens":6000,"cached_tokens":19000,"cache_write_tokens":1000}"#)
         let model = warm_test_model("bedrock")
-        let live = warm_savings(model, usage, false, at) ?? 0.0
-        let idle = warm_savings(model, usage, true, at) ?? 0.0
+        let live = warm_savings(model, tokens.normalized(usage), false, at) ?? 0.0
+        let idle = warm_savings(model, tokens.normalized(usage), true, at) ?? 0.0
         assert (live - 0.104975).abs() < 0.000001 && (idle - 0.007225).abs() < 0.000001
         json.set(mut model, "cache_retention", json.s("long"))
-        assert ((warm_savings(model, usage, false, at) ?? 0.0) - 0.179975).abs() < 0.000001
+        assert ((warm_savings(model, tokens.normalized(usage), false, at) ?? 0.0) - 0.179975).abs() < 0.000001
         json.set(mut model, "cache_retention", json.s("short"))
         json.set(mut model, "cost", json.parse(r#"{"input":7,"output":25,"cache_read":1,"peak":{"timezone":"UTC","windows":["01:00-02:00"],"input":20}}"#))
-        let small = json.obj([("input_tokens", json.u(10004))])
+        let small = 10004u64
         assert warm_economics(warm_savings(model, small, false, at)) == "expected savings below threshold"
-        assert warm_economics(warm_savings(model, json.obj([("input_tokens", json.u(10005))]), false, at)) == ""
+        assert warm_economics(warm_savings(model, 10005, false, at)) == ""
         assert warm_economics(warm_savings(model, small, false, std.time.Timestamp { ns: 3600_000_000_000 })) == ""
-        assert warm_savings(model, .Null, false, at) is .None
+        assert warm_savings(model, 0, false, at) is .None
         for cost in [r#"{}"#, r#"{"input":5,"output":25,"cache_read":1,"currency":"CNY"}"#, r#"{"input":5,"cache_read":1}"#] {
             json.set(mut model, "cost", json.parse(cost))
-            assert warm_savings(model, usage, false, at) is .None
+            assert warm_savings(model, tokens.normalized(usage), false, at) is .None
         }
     }
 }
@@ -69,16 +69,26 @@ test "background cache uses inclusive token counts and reprices idle, peak and h
 test "background cache requires evidence from this request and preserves original safety windows" {
     provide { std.sys.Host } {
         let usage = json.parse(r#"{"input_tokens":120000,"provider":"test","model_name":"gpt-4o"}"#)
-        let run = WarmRun { model: warm_test_model(), ttl: 300.0, delay: 270.0, next: 270.0, previous: usage.clone() }
-        assert warm_check(run, .Streaming, 270.0) == "cache economics unavailable"
-        run.origin = usage.clone()
-        run.previous = .Null
-        assert warm_check(run, .Streaming, 270.0) == "request did not establish a prompt cache"
-        run.model = warm_test_model("responses", "gpt-4o")
-        assert warm_check(run, .Streaming, 270.0) == ""
-        run.previous = usage
-        assert warm_check(run, .Streaming, 270.0) == "request did not establish a prompt cache"
-        json.set(mut run.origin, "cache_write_tokens", json.u(120000))
+        let w = CacheWarmer { state: .Scheduled,
+            run: WarmRun { model: warm_test_model(), ttl: 300.0, delay: 270.0, next: 270.0 } }
+        w.usage(.Null)
+        assert warm_check(w.run, .Streaming, 270.0) == "cache economics unavailable"
+        w.usage(usage)
+        assert warm_check(w.run, .Streaming, 270.0) == "request did not establish a prompt cache"
+        w.run.model = warm_test_model("responses", "gpt-4o")
+        for earlier in [std.json.Value.Null, json.parse(r#"{"provider":"other","model_name":"gpt-4o"}"#),
+                        json.parse(r#"{"provider":"test","model_name":"other"}"#)] {
+            w.run.evidence = .Waiting(warm_route(earlier))
+            w.usage(usage)
+            assert warm_check(w.run, .Streaming, 270.0) == ""
+        }
+        w.run.evidence = .Waiting(warm_route(usage))
+        w.usage(usage)
+        assert warm_check(w.run, .Streaming, 270.0) == "request did not establish a prompt cache"
+        w.run.evidence = .Waiting(warm_route(usage))
+        json.set(mut usage, "cache_write_tokens", json.u(120000))
+        w.usage(usage)
+        let run = move w.run
         assert warm_check(run, .Streaming, 285.0) == ""
         assert warm_check(run, .Streaming, 285.001) == "cache refresh deadline missed"
         assert warm_check(run, .Off, 270.0) == "cache warming disabled"

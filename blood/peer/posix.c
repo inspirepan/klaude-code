@@ -1,4 +1,3 @@
-// Only POSIX calls and the C ABI live here. Blood owns connections and frames.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -83,7 +82,6 @@ int32_t kc_peer_accept(int32_t listener) {
     return peer_nonblocking(accept(listener, NULL, NULL));
 }
 
-// Zero means retry on readiness. EOF and errors are negative.
 static int64_t peer_transfer(ssize_t count) {
     if (count > 0) return count;
     if (!count) return -EPIPE;
@@ -111,7 +109,6 @@ void kc_peer_wait(const int32_t *readers, size_t nr, const int32_t *writers, siz
     for (size_t i = 0; i < nr; i++) items[i] = (struct pollfd){.fd = readers[i], .events = POLLIN};
     for (size_t i = 0; i < nw; i++) items[nr + i] = (struct pollfd){.fd = writers[i], .events = POLLOUT};
     int ready = poll(items, (nfds_t)count, timeout_ms);
-    // macOS cannot poll /dev/tty. Wait for peers without spinning until the next input check.
     if (ready == 1 && nr && items[0].fd == STDIN_FILENO && (items[0].revents & POLLNVAL)) {
         (void)poll(items + 1, (nfds_t)(count - 1), timeout_ms < 10 ? timeout_ms : 10);
     }

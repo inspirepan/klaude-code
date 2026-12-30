@@ -96,7 +96,6 @@ priv fn memory_summary(raw: str) -> str {
     text[0..strings.offset(text, lo)].trim_end()
 }
 
-// Rebuild after rewinds first. Take whole turns from the tail, redacting before either cut.
 priv fn memory_transcript(events: Vec<std.json.Value>) -> str {
     let active = sessions.scan(events).active
     let kept: Vec<str> = []
@@ -149,7 +148,6 @@ priv fn memory_valid_record(rec: std.json.Value) -> bool {
     !json.has(rec, "last_usage") || json.get(rec, "last_usage").is_number()
 }
 
-// Null means unreadable, never an empty store. Missing v1 schema versions default to 1.
 priv fn memory_state(dir: str) -> std.json.Value needs { std.sys.Fs } {
     let path = "$dir/consolidation_state.json"
     let state = json.obj([])
@@ -182,7 +180,6 @@ priv fn memory_save(dir: str, state: std.json.Value) needs { std.sys.Fs } fails 
     std.sys.Fs.write_atomic("$dir/consolidation_state.json", json.pretty(state))?
 }
 
-// Match Python FileLock on the same inode. Only disk workers wait for contended locks.
 priv fn memory_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.lock_path_within("$dir/consolidation", std.time.millis(5000))?
@@ -294,7 +291,6 @@ priv fn memory_active(state: std.json.Value, cwd: str, now: f64) -> Vec<std.json
     active
 }
 
-// Match Python json.dumps(sort_keys=True, ensure_ascii=False), including the spaces.
 priv fn memory_fingerprint(active: Vec<std.json.Value>) -> str {
     if active.is_empty() { return "" }
     let ordered = active.clone()
@@ -391,7 +387,6 @@ priv struct MemorySnapshot {
 
 priv enum MemoryPlan { Idle, Expire, Publish(MemorySnapshot) }
 
-// The initial scan is read-only. Recheck pending work under Python's lock before dispatch.
 priv fn memory_plan(store: MemoryStore, state: std.json.Value) -> MemoryPlan needs { std.sys.Fs, std.sys.Clock } {
     let active = memory_active(state, store.cwd, kc.now())
     let path = "${store.dir}/memory_summary.md"
@@ -491,7 +486,6 @@ priv fn memory_advance(move job: MemoryJob) -> Option<MemoryRequest>
     memory_consolidate(store)?
 }
 
-// Only disk work crosses the thread boundary. No client or provider secrets enter the job.
 priv fn memory_worker(move job: MemoryJob) -> Option<MemoryRequest> needs { std.sys.Fs, std.sys.Clock } {
     memory_advance(move job) ?? .None
 }
@@ -572,7 +566,6 @@ priv fn MemoryConsolidation.advance(mut m: MemoryConsolidation, move job: Memory
 pub fn Chat.poll_memory(mut c: Chat, config: std.json.Value) needs { Engine } {
     if c.closing || c.session.fault != "" { return }
     if !c.aux.memory.cited.is_empty() || !c.aux.memory.writers.is_empty() { c.poll_citations() }
-    // Citation feedback is independent of extraction, including when consolidation is disabled.
     if c.aux.memory.phase is .Idle { return }
     if c.aux.memory.phase is .Initial {
         c.aux.memory.phase = .Idle

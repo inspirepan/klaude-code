@@ -106,7 +106,6 @@ priv fn tui_editor_program() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 
 priv enum TuiJobTarget { Idle, Draft { path: str, session: str }, Command(Program) }
 
-// IoChild is linear. The event loop owns one slot until the process is reaped.
 pub linear struct EditorJob {
     priv child: Vec<std.sys.IoChild>
     priv target: TuiJobTarget = .Idle

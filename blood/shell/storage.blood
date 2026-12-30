@@ -59,7 +59,6 @@ priv fn shell_page(task: Task, offset: u64, limit: u64) -> OutputPage
     read_page(task, offset, limit, mut pending, false)?
 }
 
-// ansi.Pending carries control strings. Defer a split ESC or CSI to the next read.
 priv fn shell_escape_boundary(bytes: [u8]) -> u64 {
     let end = bytes.len()
     if ansi.find_control(bytes, 0, end) == end { return end }
@@ -99,7 +98,6 @@ pub fn Task.output(task: Task, offset: u64, limit: u64) -> Read needs { std.sys.
     .Page(page)
 }
 
-/// Release the result after consumption or cancellation. Active workers stay pinned.
 pub fn release(mut task: Task) { task.released = true }
 
 priv fn shell_remove_files(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -153,7 +151,6 @@ priv fn shell_prune_to(mut tasks: Vec<Task>, keep: u64) -> Prune needs { std.sys
     result
 }
 
-/// Return the expired snapshots for the runtime to persist, including on partial failure.
 pub fn prune(mut tasks: Vec<Task>) -> Prune needs { std.sys.Fs } {
     shell_prune_to(mut tasks, 64)
 }

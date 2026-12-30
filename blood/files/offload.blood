@@ -36,7 +36,6 @@ priv fn Log.save(log: Log, output: str, name: str) -> str
     ""
 }
 
-// An unchanged result stays in its original message.
 pub fn offload(output: str, name: str, log: Log, limits: outputs.Limits = outputs.Limits {}) -> Option<Excerpt>
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     if name == "Read" || output.len <= std.num.min(limits.max_lines, limits.max_chars) { return .None }

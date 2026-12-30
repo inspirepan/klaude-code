@@ -271,7 +271,6 @@ priv fn llm_anthropic(model: std.json.Value, system: str, history: Vec<LlmInput>
     body
 }
 
-// Hash the exact post-budget wire images, including images nested in tool results.
 priv fn llm_claude_hashes(content: std.json.Value, mut hashes: Vec<std.json.Value>) {
     if content is .List { items } {
         for i in 0..items.len() {

@@ -31,7 +31,6 @@ priv fn tui_form(id: str, move questions: Vec<flow.Question>) -> TuiQuestion {
     }
 }
 
-// Recorded requests can contain legacy option IDs and operation selectors.
 priv fn tui_question_new(request: std.json.Value) -> TuiQuestion {
     let questions: Vec<flow.Question> = []
     let selected = 0u64

@@ -46,7 +46,6 @@ priv fn retrieval_fetch_once(url: str, send: RetrievalRequest -> RetrievalRespon
         if location == "" { fail retrieval_url_error("Redirect without Location header") }
         if hop == RETRIEVAL_MAX_REDIRECTS { break }
         retrieval_update_cookies(mut cookies, current, response.headers, std.time.wall_ns() / 1_000_000_000)
-        // http.resolve_location rejects spaces and IDN hosts accepted by the Python tool.
         current = current.resolve(location) ?? fail retrieval_url_error("Invalid redirect URL")
     }
     fail retrieval_url_error("Too many redirects (max $RETRIEVAL_MAX_REDIRECTS)")

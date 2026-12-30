@@ -1,4 +1,3 @@
-// Exercise approval, foreground capture, persistence and model continuation together.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";

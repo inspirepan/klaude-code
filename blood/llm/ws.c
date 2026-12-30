@@ -1,4 +1,3 @@
-// Single-threaded CONNECT_ONLY sockets. Blood owns the handshake and message framing.
 #include <curl/curl.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -78,7 +77,6 @@ uint64_t kc_ws_open(const unsigned char *url, size_t n) {
     return s->id;
 }
 
-// Keep the easy handle attached until close, including after CONNECT_ONLY completes.
 int32_t kc_ws_poll(uint64_t id) {
     KcWsSocket *s = ws_lookup(id);
     if (!s) return -1;
@@ -95,7 +93,6 @@ int32_t kc_ws_poll(uint64_t id) {
     return running ? 0 : -1;
 }
 
-// Zero means would block. A negative result signals failure or EOF.
 int64_t kc_ws_send(uint64_t id, const unsigned char *data, size_t n) {
     KcWsSocket *s = ws_lookup(id);
     if (!s || !s->connected) return -1;

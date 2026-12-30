@@ -14,7 +14,6 @@ test "retrieval workers share a cache across fetch and search while exposing opa
     provide { std.sys.Host, std.sys.Threads.Live, Cache.Memory } {
         let config = retrieval_test_config(["exa"])
         let jobs: Vec<Task> = []
-        // A blocked URL and an invalid key cannot make remote requests even on a cache miss.
         let url = "http://127.0.0.1/test"
         let safe = json.parse(r#"{"web_search":{"providers":[{"provider":"exa","api_key":"invalid\nkey"}]}}"#)
         Cache.set("fetch|$url", "cached page", std.sys.Clock.now())

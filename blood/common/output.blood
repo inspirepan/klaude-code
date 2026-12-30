@@ -20,7 +20,6 @@ pub struct Limits {
     tail_lines: u64 = 1000
 }
 
-// Python's splitlines also recognizes Unicode line separators and control separators.
 pub fn split_lines(text: str) -> Vec<view str> {
     let lines: Vec<view str> = []
     let start: u64 = 0
@@ -49,7 +48,6 @@ priv struct OutputClip {
     body: str
 }
 
-// Decide whether to preserve a full log before the caller touches the filesystem.
 pub fn clip(output: str, count: u64, opts: Limits) -> Option<OutputClip> {
     let chars = count > opts.max_chars
     if !chars && count <= opts.max_lines { return .None }
@@ -81,7 +79,6 @@ pub fn render(clip: OutputClip, path: str) -> str {
     text
 }
 
-/// Let the runtime schedule pruning. Only remove expired fallback artifacts.
 pub fn prune(directory: str, now_seconds: f64) -> u64 needs { std.sys.Fs } {
     if !std.path.is_abs(directory) { return 0 }
     let entries = std.sys.Fs.list(directory) ?? return 0

@@ -1,6 +1,5 @@
 namespace llm
 
-// Test-only JSONL bridge. The process has no network services.
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let buf = std.sys.Stdio.read_all_bytes(128 * 1024 * 1024)?
     let input = buf.to_str()?

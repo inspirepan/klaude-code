@@ -19,7 +19,6 @@ priv fn retrieval_content_type(header: str) -> RetrievalMedia {
     media
 }
 
-// Stop inflating once the caller's prefix is available, even for small compressed bodies.
 priv fn retrieval_gzip(data: [u8], limit: u64) -> Vec<u8> fails { std.compress.gzip.Error } {
     let out: Vec<u8> = []
     let decoder = std.compress.gzip.Decoder.new()
@@ -81,7 +80,6 @@ priv fn retrieval_detect_encoding(data: [u8]) -> str {
         return "utf-32"
     }
     if std.bytes.starts_with(data, b"\xff\xfe") || std.bytes.starts_with(data, b"\xfe\xff") { return "utf-16" }
-    // Both zero-padded ASCII and ISO-2022-JP can pass UTF-8 validation.
     let n = std.num.min(data.len, 4096)
     if n >= 40 && std.bytes.find(data, 0, n, b"\x00") < n {
         for width in [4u64, 2u64] {
@@ -106,7 +104,6 @@ priv fn retrieval_detect_encoding(data: [u8]) -> str {
     return retrieval_guess_legacy(data)
 }
 
-// Recognize common byte patterns only when the document lacks an encoding declaration.
 priv fn retrieval_guess_legacy(data: [u8]) -> str {
     let pairs = 0u64
     let kana = 0u64
@@ -178,7 +175,6 @@ priv fn retrieval_legacy_encoding(name: str) -> str {
     }
 }
 
-// Only a canonical encoding from the table above may enter argv. The bytes use stdin.
 priv fn retrieval_iconv(data: [u8], name: str) -> Option<str> needs { std.sys.Process } {
     let encoding = retrieval_legacy_encoding(name)
     if encoding == "" { return .None }

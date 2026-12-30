@@ -2,7 +2,6 @@ namespace auth
 
 priv const AUTH_TOKEN_URL: str = "https://auth.openai.com/api/accounts/oauth/token"
 
-// In particular, keep provider keys and SSLKEYLOGFILE out of child environments.
 priv fn auth_child_env(names: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["PATH=/usr/bin:/bin"]
     for name in names {
@@ -41,7 +40,6 @@ priv fn auth_run(cmd: std.sys.Command, body: str, stop: std.tasks.CancelSource) 
     }
     child.close_stdin()
     loop {
-        // On process shutdown, give a pending token rotation a short chance to finish.
         let stopping = stop.is_cancelled()
         let interval = if stopping { 250_000_000u64 } else { 25_000_000u64 }
         match try child.wait_within(interval) {
@@ -59,13 +57,11 @@ priv fn auth_run(cmd: std.sys.Command, body: str, stop: std.tasks.CancelSource) 
 }
 
 priv fn auth_retry_connect(code: u8, stats: Vec<str>) -> bool {
-    // A timeout after sending the authorization code must never replay the request.
     (code == 5 || code == 6 || code == 7 || code == 28 || code == 35)
         && stats.len() == 3 && stats[0] == "000" && stats[1] == "0" && stats[2] == "0"
 }
 
 priv fn auth_token_failure(action: str, status: u64, data: std.json.Value) -> AuthError {
-    // A provider can echo a submitted credential. Never print the response body.
     let code = json.str(json.get(data, "error"), "code")
     if code == "" { code = json.str(data, "error") }
     let message = "$action failed (HTTP $status)"
@@ -98,7 +94,6 @@ priv fn auth_exchange(url: str, body: str, action: str, env: Vec<str>, stop: std
         if stop.is_cancelled() { fail auth_error("$action interrupted.") }
         let cmd = std.sys.command("/usr/bin/curl")
         cmd.env = .Some(env.clone())
-        // -q must be first. Ignore .curlrc and pass sensitive form data only over stdin.
         cmd.args = [
             "-q", "--silent", "--proto", "=https", "--connect-timeout", "$timeout",
             "--max-time", "${timeout + 30}", "--max-filesize", "1048576",

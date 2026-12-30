@@ -1,6 +1,5 @@
 namespace json
 
-/// Use at tolerant read boundaries. Protocol decoders validate strictly.
 pub fn parse(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
 pub fn pretty(v: std.json.Value) -> str { std.json.encode_pretty(v) }
 pub fn s(s: str) -> std.json.Value { .Str(s.clone()) }
@@ -54,7 +53,6 @@ pub fn set(mut v: std.json.Value, k: str, value: std.json.Value) {
     } else { v = obj([(k.clone(), value.clone())]) }
 }
 
-/// Render a projected JSON value for Python-compatible diagnostics.
 pub fn repr(input: std.json.Value) -> str {
     match input {
         .Null => "None",

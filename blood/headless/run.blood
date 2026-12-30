@@ -1,6 +1,5 @@
 namespace headless
 
-// The original root parser rewrites a missing model value before dispatch.
 priv fn head_run_options(mut argv: Vec<str>) {
     for i in 1..argv.len() {
         if argv[i] == "--" { break }
@@ -22,7 +21,6 @@ priv fn head_pipe_ready() -> bool needs { std.sys.Poll } fails { std.sys.IoError
 priv fn head_stdin(has_prompt: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
     if std.sys.Stdio.is_tty(0) { return "" }
     let .Some(stat) = std.sys.Stdio.stdin_stat() else { return "" }
-    // FileKind.Other includes devices and sockets. Only S_IFIFO is a pipe.
     if (stat.mode & 0xf000u16) == 0x1000u16 {
         if has_prompt && !(head_pipe_ready() ?? false) { return "" }
     } else if !(stat.kind is .File) { return "" }

@@ -28,7 +28,6 @@ priv fn tui_graphics() -> bool needs { std.sys.Env } {
         tui_env("HERDR_ENV") == "1" || tui_env("KONSOLE_VERSION") != ""
 }
 
-// One cell is approximately 9 by 18 pixels. Keep tall diagrams readable.
 priv fn tui_picture_size(w: u64, h: u64, width: u64) -> (u64, u64) {
     let limit = tui_max(1, tui_min(100, width))
     let cols = tui_min(limit, (w + 8) / 9)

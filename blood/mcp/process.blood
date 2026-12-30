@@ -38,7 +38,6 @@ priv fn mcp_check_server(server: std.json.Value) -> str {
     ""
 }
 
-/// Validate the entire ACP request before launching any process.
 pub fn validate(servers: Vec<std.json.Value>) -> str {
     let names = std.Set.new<str>()
     for i in 0..servers.len() {
@@ -89,7 +88,6 @@ priv fn mcp_reaped(mut s: McpServer, ms: i32) -> bool needs { KcMcp } {
     true
 }
 
-// Failed servers never wait in the poll loop. Later polls or close collect the child.
 priv fn mcp_fail(mut s: McpServer, reason: str) needs { KcMcp } {
     if s.phase is .Failed { return }
     let operation = match s.phase {

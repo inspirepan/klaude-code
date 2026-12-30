@@ -1,6 +1,5 @@
 namespace ctx
 
-/// Sum counters while keeping unpriced and mixed-currency totals unknown.
 pub fn sum_usage(items: Vec<std.json.Value>) -> std.json.Value {
     let total = json.obj([])
     let currencies = Set<str>.new()
@@ -51,7 +50,6 @@ priv fn CtxModelUsage.finish(mut group: CtxModelUsage) -> std.json.Value {
     display_usage(group.usage)
 }
 
-/// Weigh throughput by generated tokens. Latency gets one sample per timed request.
 pub fn task_usage(steps: Vec<std.json.Value>, hit_rate: Option<f64>) -> std.json.Value {
     let group = CtxModelUsage { usage: sum_usage(steps) }
     let samples = 0u64
@@ -98,7 +96,6 @@ priv fn ctx_group_models(items: Vec<flow.ModelStats>, main: bool) -> Vec<flow.Mo
     rows
 }
 
-/// SessionStatsUIExtra counts active history. Billing uses the raw ledger separately.
 pub fn session_stats(events: Vec<std.json.Value>, meta: std.json.Value, home: str) -> flow.SessionStats {
     let scan = sessions.scan(events)
     let main: Vec<flow.ModelStats> = []

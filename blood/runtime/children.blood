@@ -25,7 +25,6 @@ pub struct ChildRequest {
     pub batch: tasks.Batch = tasks.Batch {}
 }
 
-// Only the child's metadata contains its prompt. The parent's history carries a reference.
 priv fn ChildRequest.wire(request: ChildRequest, history: bool = false) -> std.json.Value {
     let row = json.obj([("sub_agent_type", json.s(request.kind)), ("sub_agent_desc", json.s(request.description)),
         ("fork_context", json.b(request.context is .Fork))])
@@ -51,7 +50,6 @@ priv fn child_directory(c: Chat, raw: str) -> str needs { std.sys.Fs } fails { L
     dir
 }
 
-// Batch only Agent calls, including single launches. Replays use the same fallback ID.
 priv fn child_batch(c: Chat, call_index: u64) -> tasks.Batch {
     let size = 0u64
     let index = 0u64
@@ -117,7 +115,6 @@ priv fn child_fork_end(history: Vec<std.json.Value>) -> i64 {
     active.len().to_i64()
 }
 
-// Persist the configured selector. Provider qualification belongs to resolution.
 pub fn child_role_model(config: std.json.Value, kind: str) -> str {
     let preference = cfg.role_preference(config, kind)
     if preference.as_str() is .Some(selector) { return selector }
@@ -323,7 +320,6 @@ pub fn Chat.stop_owned(mut c: Chat, all: bool) needs { std.sys.Fs, std.sys.Clock
     if all { for job in mut c.jobs.shells { job.stop() } }
 }
 
-// Detached shells from earlier runs can share the same child session.
 priv fn Chat.stop_shells_for(mut c: Chat, kind: tasks.Kind, id: str) needs { std.sys.Clock, std.sys.Fs } {
     for i in 0..c.jobs.shells.len() {
         if c.jobs.shells[i].snapshot.status != .Running { continue }

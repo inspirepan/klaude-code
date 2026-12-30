@@ -36,7 +36,6 @@ priv fn cfg_write_user(files: CfgFiles, draft: std.json.Value) -> std.json.Value
     std.sys.Fs.make_dir_all(parent) catch {
         e => return cfg_error("Cannot create config directory: $e"),
     }
-    // SystemFs.write stages a private sibling, preserves the target mode, then renames.
     std.sys.write_text(target, cfg_yaml_dump(user)) catch {
         e => return cfg_error("Cannot save $path: $e"),
     }
@@ -72,13 +71,11 @@ priv fn cfg_apply(files: CfgFiles, patch: std.json.Value) -> std.json.Value need
     cfg_write_user(files, user)
 }
 
-/// Apply a user-level patch to a fresh disk read. Never serialize the merged config.
 pub fn update(home: str, patch: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
     cfg_apply(files, patch)
 }
 
-/// Persist the picker default and its per-selector efforts in a single write.
 pub fn save_preferences(home: str, default_model: str, efforts: Map<str, str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
     let config = cfg_combined(files)

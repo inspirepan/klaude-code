@@ -91,7 +91,6 @@ priv fn prompt_collect_memory(mut batch: PromptMemoryBatch, mut tracker: std.jso
     batch.files.push(json.obj([("path", json.s(path))]))
 }
 
-// Recover only hash-verified text. Never persist a second copy of memory in FileStatus.
 priv fn prompt_old_memory(history: Vec<std.json.Value>, path: str, digest: str) -> str {
     let marker = "Contents of $path ("
     let replacement = "Updated memory file $path (full replacement):\n\n"
@@ -116,7 +115,6 @@ priv fn prompt_old_memory(history: Vec<std.json.Value>, path: str, digest: str) 
         for suffix in ["\n\nContents of ", "\n\nUpdated memory file ", "\n\nNo auto memory file yet", "\n</system-reminder>"] {
             end = std.num.min(end, body.find(suffix) ?? end)
         }
-        // Additional hints are appended after the normal trailing newline.
         for _attempt in 0..5 {
             let before = body[0..end].clone()
             let n = pending.len()

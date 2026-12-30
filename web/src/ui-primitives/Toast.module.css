@@ -1,16 +1,8 @@
-/* The fade delay comes from the component as `--dsh-toast-hold`, so one value
-   drives both the unmount timer and this animation; the fallback matches the
-   component's own default. The fade DURATION still has to agree with FADE_MS
-   in Toast.tsx, which no owner varies. */
-
 .toast {
   position: fixed;
   top: 120px;
   left: 50%;
-  /* Above the 1000 the image lightbox backdrop uses: a failure reported while
-     a preview is open must stay readable. */
   z-index: 1100;
-  /* Announcements never intercept clicks. */
   pointer-events: none;
   display: flex;
   align-items: center;
@@ -58,8 +50,6 @@
   }
 }
 
-/* Reduced motion drops the slide-in; the delayed fade (an opacity change,
-   not movement) still ends the banner before the timed unmount. */
 @media (prefers-reduced-motion: reduce) {
   .toast {
     animation: dsh-toast-fade 1000ms ease var(--dsh-toast-hold, 3000ms) forwards;

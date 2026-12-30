@@ -24,6 +24,19 @@ test "slash completion preserves inline skills and only sends argument-free comm
     assert !tui_slash_completions("/compact", skills).entries[0].submit
 }
 
+test "only the full leading skill shortcut submits on enter" {
+    let skills: Vec<std.json.Value> = [json.parse(r#"{"name":"inspect","metadata":{"klaude-command":"true"}}"#)]
+    let editor = TuiEditor {}
+    tui_set_input(mut editor, "/inspect")
+    let complete = tui_slash_completions(editor.text, skills)
+    assert tui_accept_completion(mut editor, complete)
+    assert editor.text == "/inspect "
+    for input in ["/inspe", "see /inspect", "//inspect"] {
+        let menu = tui_slash_completions(input, skills)
+        assert menu.entries.len() == 1 && !menu.entries[0].submit
+    }
+}
+
 test "completion boundaries distinguish CJK paths, emails, quotes and spaces" {
     assert tui_path_token("see@host") == .None
     assert tui_path_token("→@readme") == .None

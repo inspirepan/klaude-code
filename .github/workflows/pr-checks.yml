@@ -1,39 +1,16 @@
-name: PR Checks
+name: Klaude
 
 on:
   pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  checks:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v6
-
-      - name: Install Python dependencies
-        run: uv sync --frozen --dev
-
-      - name: Python lint
-        run: make ruff-check typecheck imports
-
-      - name: Python format
-        run: make format-check
-
-      - name: Python test
-        run: make test
-
-  blood:
+  verify:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -42,16 +19,10 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: "12.31.0"
-
       - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
-
-      - name: Build, test and package the native CLI
-        run: make blood-check test-blood blood-package
-
-      - name: Check the shared viewer
-        run: |
-          pnpm --dir web run typecheck
-          pnpm --dir web run test
+      - run: make lint test build
+      - name: Verify offline builds and failed upgrades
+        run: node tests/blood/package/check.mjs --build

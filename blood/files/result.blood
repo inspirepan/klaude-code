@@ -1,6 +1,5 @@
 namespace files
 
-// ToolResultMessage.parts only holds media. Text stays in output_text.
 priv fn file_result(name: str, move reply: FileReply) -> std.json.Value {
     let obj = std.json.object()
     obj.push("role", json.s("tool"))

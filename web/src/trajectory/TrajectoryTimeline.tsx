@@ -1,10 +1,7 @@
-/** Chrome-Network-style overview timeline for focusing the trajectory ledger. */
-
 import {
   memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent,
 } from 'react'
-// klaude: upstream cross-package import -> the vendored primitives tree
 import { Tooltip } from '../ui-primitives/index.ts'
 import type { TrajectoryTurnModel } from './layout.ts'
 import type { TrajectoryTranslate } from './locales.ts'
@@ -12,7 +9,6 @@ import type { AssistantMetricDetail, TrajectoryCellKind, TrajectoryCellProps } f
 import {
   deriveTrajectoryTimeline,
   formatTimelineOffset,
-  // klaude: UX spec D1 — the scroller's scale model lives in timeline.ts
   timelineEarlierScrollLeft,
   timelineFollowsTail,
   timelineRevealScrollLeft,
@@ -26,15 +22,10 @@ import {
 import css from './TrajectoryTimeline.module.css'
 
 const MINIMUM_DRAG_PX = 3
-// klaude: D1 — upstream's MINIMUM_ZOOM_OPERATIONS is now the px-per-unit ceiling
-// TIMELINE_MINIMUM_ZOOM_RECORDS / _MS in timeline.ts.
 const EDGE_PAN_ZONE_FRACTION = 0.08
 const EDGE_PAN_STEP_FRACTION = 0.025
 const MAXIMUM_EDGE_PAN_PX = 32
 const TIMELINE_TOOLTIP_DELAY_MS = 500
-// klaude: D1 — upstream culled spans to the domain window; the scroller culls to
-// the visible px window plus this margin, so a scroll inside the margin needs no
-// re-render. The window only commits once the offset moved a whole step.
 const SPAN_WINDOW_MARGIN_PX = 480
 const SPAN_WINDOW_STEP_PX = 160
 
@@ -51,21 +42,18 @@ interface FractionRange {
 }
 
 interface HoverPoint {
-  /** klaude: D1 — content px, was a viewport fraction. */
   contentX: number
   recordIndex: number | null
 }
 
 interface PanGesture {
   anchorClientX: number
-  /** klaude: D1 — a right-drag pans `scrollLeft`, not the domain start. */
   anchorScrollLeft: number
   moved: boolean
   pannable: boolean
   pointerId: number
 }
 
-/** klaude: D1 — committed scroll offset the span cull window is built from. */
 interface ScrollWindow {
   left: number
   atStart: boolean
@@ -113,7 +101,6 @@ function timelineKindLabel(kind: TrajectoryCellKind, t: TrajectoryTranslate): st
     case 'compacted': return t('kind.compacted')
     case 'message': return t('kind.assistant')
     case 'tool': return t('kind.tool')
-    // klaude: UX spec D2 row kinds (the upstream nested-call kind is dropped)
     case 'rewind': return t('kind.rewind')
     case 'btw': return t('kind.btw')
   }
@@ -155,23 +142,17 @@ function timelineTooltipLabel(
   return [heading, range, timing].filter(value => value !== null && value !== '').join('\n')
 }
 
-/** Props for the fixed full-domain overview above the trajectory ledger. */
 export interface TrajectoryTimelineProps {
   t: TrajectoryTranslate
   turns: readonly TrajectoryTurnModel[]
   mode: TrajectoryTimelineMode
   range: TrajectoryTimeRange | null
-  /** Whether the loaded timeline omits an earlier history prefix. */
   hasEarlierRecords?: boolean
-  /** Load one earlier history page from the truncation control. */
   onLoadEarlier?: () => Promise<boolean>
   selectedIndex?: number | null
-  /** Record indexes matching the active ledger search, or null without a query. */
   searchMatchIndexes?: ReadonlySet<number> | null
   onRangeChange: (range: TrajectoryTimeRange | null) => void
-  /** Select a directly clicked timeline block. */
   onRecordSelect?: (index: number) => void
-  /** Bring the nearest record into view after clicking timeline whitespace. */
   onRecordFocus?: (index: number) => void
 }
 
@@ -197,8 +178,6 @@ function centeredRange(
   return { start, end: start + clampedWidth }
 }
 
-// klaude: D1 — upstream's `rangeFraction` projected a range onto the viewport;
-// the scroller places overlays in content px instead (see `contentPx`).
 function maxScrollLeftOf(track: HTMLDivElement): number {
   return Math.max(0, track.scrollWidth - track.clientWidth)
 }
@@ -257,7 +236,6 @@ function EarlierHistoryBoundary({
   )
 }
 
-/** Overview renderer with drag ranges, click-sized focus, and Escape reset. */
 export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   t,
   turns,
@@ -293,11 +271,7 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   const [hover, setHover] = useState<HoverPoint | null>(null)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [panning, setPanning] = useState(false)
-  // klaude: D1 — the upstream `viewport` / `animateViewport` domain-window state is
-  // replaced by a zoom (px per domain unit) plus the track's own `scrollLeft`.
   const [containerWidth, setContainerWidth] = useState(0)
-  // The zoom carries its mode: px per record and px per millisecond are not the
-  // same unit, so a mode switch falls back to that mode's default scale.
   const [zoom, setZoom] = useState<{ mode: TrajectoryTimelineMode; pxPerUnit: number } | null>(null)
   const [scrollWindow, setScrollWindow] = useState<ScrollWindow>({ atStart: true, left: 0 })
   const revealFrameRef = useRef<number | null>(null)
@@ -313,7 +287,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     () => timelineScale({ containerWidth, fullDuration, mode, pxPerUnit }),
     [containerWidth, fullDuration, mode, pxPerUnit],
   )
-  // Read by the reveal effect, which must not re-run (and re-scroll) on a zoom.
   const projectionRef = useRef({ domainStart, pxPerUnit: scale.pxPerUnit })
   useLayoutEffect(() => {
     projectionRef.current = { domainStart, pxPerUnit: scale.pxPerUnit }
@@ -356,14 +329,12 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     const startedAt = performance.now()
     const step = (now: number): void => {
       const progress = Math.min(1, (now - startedAt) / TIMELINE_REVEAL_MS)
-      // ease-out, matching upstream's 180ms `left` transition.
       scrollTrackTo(track, from + (target - from) * (1 - (1 - progress) ** 3))
       revealFrameRef.current = progress < 1 ? requestAnimationFrame(step) : null
     }
     revealFrameRef.current = requestAnimationFrame(step)
   }, [cancelReveal, scrollTrackTo])
   useEffect(() => cancelReveal, [cancelReveal])
-  // klaude: D1 — the content width is measured, not derived from a domain fraction.
   useLayoutEffect(() => {
     const track = trackRef.current
     if (track === null) return
@@ -382,8 +353,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
       onRangeChange(null)
     }
   }, [model, onRangeChange, range])
-  // klaude: D1 — growth, zoom and earlier-history all land on `scrollLeft`:
-  // a pending zoom anchor wins, then an earlier-history anchor, then tail follow.
   useLayoutEffect(() => {
     const track = trackRef.current
     if (track === null) return
@@ -408,9 +377,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     }
     if (followsTailRef.current) scrollTrackTo(track, maxScrollLeftOf(track))
   }, [model, scale.contentWidth, scale.pxPerUnit, scrollTrackTo])
-  // klaude: D1 — upstream panned the domain window to reveal the selected span;
-  // the scroller travels the same minimum distance with `scrollLeft`. Only a new
-  // selection reveals: re-running on every model growth would fight tail follow.
   useEffect(() => {
     const track = trackRef.current
     if (track === null || model === null || selectedIndex === null) {
@@ -434,12 +400,10 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   }, [model, revealScroll, selectedIndex])
   const showsEarlierBoundary = hasEarlierRecords
     && model !== null
-    && scrollWindow.atStart // klaude: D1 — was `domainStart === model.start`
+    && scrollWindow.atStart
   const loadEarlier = onLoadEarlier === undefined || loadingEarlier
     ? undefined
     : () => {
-      // klaude: D1 — hold the viewport on the records already on screen; the
-      // prepended page shifts them right by exactly the added content width.
       const track = trackRef.current
       earlierAnchorRef.current = {
         contentWidth: scale.contentWidth,
@@ -449,8 +413,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
       setLoadingEarlier(true)
       void onLoadEarlier().finally(() => { setLoadingEarlier(false) })
     }
-  // klaude: D1 — one content layer, laid out in px of the full content width;
-  // spans stay percentages of it, so only the layer's own width moved.
   const contentStyle = {
     '--trajectory-content-width': `${scale.contentWidth}px`,
   } as CSSProperties
@@ -468,8 +430,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     )
   const visibleRange = draftPixels ?? committed
   const activeRange = draft ?? range
-  // klaude: D1 — wheel zooms px-per-unit around the cursor; a horizontal delta
-  // (trackpad) scrolls instead. `preventDefault` keeps the page still either way.
   useEffect(() => {
     const root = rootRef.current
     if (root === null) return
@@ -526,10 +486,9 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   }
 
   const minimumSelectionDuration = Math.min(
-    scale.visibleDuration, // klaude: D1 — was the domain window's duration
+    scale.visibleDuration,
     fullDuration / model.spans.length,
   )
-  // klaude: D1 — cull to the scrolled window instead of the domain window.
   const windowLeft = scrollWindow.left - SPAN_WINDOW_MARGIN_PX
   const windowRight = scrollWindow.left + containerWidth + SPAN_WINDOW_MARGIN_PX
 
@@ -563,7 +522,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
     if (event.button === 2) {
       panRef.current = {
         anchorClientX: event.clientX,
-        // klaude: D1 — pan anchors on the scroll offset, not on the domain start
         anchorScrollLeft: event.currentTarget.scrollLeft,
         moved: false,
         pannable: maxScrollLeftOf(event.currentTarget) > 0,
@@ -602,14 +560,11 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
         pan.moved = true
       }
       if (!pan.pannable) return
-      // klaude: D1 — 1:1 with the pointer, since the content is laid out in px.
       scrollTrackTo(track, pan.anchorScrollLeft - (event.clientX - pan.anchorClientX))
       return
     }
     const drag = dragRef.current
     if (drag === null || drag.pointerId !== event.pointerId) return
-    // klaude: D1 — edge auto-pan steps `scrollLeft` by the same 2.5% of the
-    // viewport upstream stepped the domain window by.
     if (maxScrollLeftOf(track) > 0) {
       const localX = event.clientX - rect.left
       const edgeWidth = Math.min(
@@ -706,7 +661,7 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
           ref={trackRef}
           className={css.track}
           data-panning={panning || undefined}
-          data-timeline-scroller // klaude: D1 — the track is the scroll container
+          data-timeline-scroller
           aria-label={t('timeline.overviewAria')}
           tabIndex={0}
           style={contentStyle}
@@ -716,7 +671,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
           onPointerUp={onPointerEnd}
           onPointerCancel={onPointerCancel}
           onScroll={(event) => {
-            // klaude: D1 — native scrollbar drags and momentum land here too.
             const track = event.currentTarget
             followsTailRef.current = timelineFollowsTail(
               track.scrollLeft,
@@ -749,7 +703,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
               data-timeline-hover-line
               aria-hidden="true"
               style={{
-                // klaude: D1 — content px, was a viewport percentage
                 '--trajectory-hover-left': `${hover.contentX}px`,
               } as CSSProperties}
             />
@@ -761,7 +714,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
                 data-dragging={draft === null ? undefined : 'true'}
                 aria-hidden="true"
                 style={{
-                  // klaude: D1 — content px, was a viewport percentage
                   '--trajectory-selection-left': `${visibleRange.start}px`,
                   '--trajectory-selection-width': `${visibleRange.end - visibleRange.start}px`,
                 } as CSSProperties}
@@ -779,7 +731,7 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
           )}
           <div
             className={css.turnBoundaries}
-            data-timeline-content // klaude: D1 — sized by --trajectory-content-width
+            data-timeline-content
             aria-hidden="true"
           >
             {model.turnBoundaries
@@ -801,7 +753,7 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
           </div>
           <div
             className={css.lanes}
-            data-timeline-content // klaude: D1 — sized by --trajectory-content-width
+            data-timeline-content
             data-timeline-domain
           >
             {model.spans
@@ -835,7 +787,6 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
                       data-timeline-record-index={span.index}
                       data-assistant-timing={ttftFraction === null ? undefined : 'true'}
                       data-error={span.isError || undefined}
-                      // klaude: UX spec D3
                       data-discarded={span.discarded || undefined}
                       data-equal-duration={mode === 'time' || undefined}
                       data-current={span.index === selectedIndex || undefined}

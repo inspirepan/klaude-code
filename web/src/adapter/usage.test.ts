@@ -14,8 +14,6 @@ describe('usage mapping', () => {
     }))
     expect(decoded).toBeDefined()
     const buckets = toUsageLike(decoded!)
-    // "Other" is the uncached remainder, so the panel's
-    // Input = input + cacheRead + cacheWrite reproduces the recorded total.
     expect(buckets).toEqual({
       inputTokens: 407,
       cacheReadTokens: 16_384,
@@ -27,21 +25,21 @@ describe('usage mapping', () => {
       + (buckets.cacheReadTokens ?? 0)
       + (buckets.cacheWriteTokens ?? 0)
     expect(total).toBe(16_891)
-    // Output stays inclusive: the panel prints Content = output - reasoning.
     expect((buckets.outputTokens ?? 0) - (buckets.reasoningTokens ?? 0)).toBe(273)
   })
 
-  it('normalizes the Anthropic-Bedrock exception with max()', () => {
+  it('retains the uncached input on legacy Bedrock records', () => {
     const decoded = decodeUsage(usage({
-      input_tokens: 500,
-      cached_tokens: 16_000,
-      cache_write_tokens: 0,
+      input_tokens: 50,
+      cached_tokens: 80,
+      cache_write_tokens: 10,
       output_tokens: 20,
     }))
     const buckets = toUsageLike(decoded!)
-    expect(buckets.cacheReadTokens).toBe(16_000)
-    // max(500, 16000) - 16000 - 0: never negative.
-    expect(buckets.inputTokens).toBe(0)
+    expect(buckets).toEqual({
+      inputTokens: 50, cacheReadTokens: 80, cacheWriteTokens: 10, outputTokens: 20,
+    })
+    expect(toUsageLike({ ...decoded!, inputTokens: 90 }).inputTokens).toBe(0)
   })
 
   it('omits empty cache and reasoning buckets', () => {
@@ -54,6 +52,7 @@ describe('usage mapping', () => {
     expect(toUsageLike(decoded, 16_384).cacheReadTokens).toBe(16_384)
     const reported = decodeUsage(usage({ input_tokens: 20_000, cached_tokens: 19_000 }))!
     expect(toUsageLike(reported, 3).cacheReadTokens).toBe(19_000)
+    expect(toUsageLike(decoded, 20_001).inputTokens).toBe(0)
   })
 
   it('derives assistant timing from the request start plus TTFT', () => {

@@ -40,7 +40,6 @@ priv fn llm_read_line(mut s: Stream, line: str) needs { std.sys.Clock } {
     }
     if text.starts_with(":") { return }
 
-    // Keep plain JSON and NDJSON intact. Ignore SSE extension fields between data lines.
     let offset = 0u64
     if std.text.is_ascii_alpha(text.byte(0)) {
         let colon = text.find(":") ?? text.len
@@ -55,7 +54,6 @@ priv fn llm_read_line(mut s: Stream, line: str) needs { std.sys.Clock } {
     if s.buffer != "" { s.buffer.push("\n") }
     s.buffer.push(data)
 
-    // Some gateways stream adjacent data records without an empty separator.
     let value = std.json.Value.parse(s.buffer) catch { std.json.Bad { .. } => { return } }
     s.buffer = ""
     if value.is_array() {
@@ -67,12 +65,10 @@ priv fn llm_read_line(mut s: Stream, line: str) needs { std.sys.Clock } {
     s.event = ""
 }
 
-/// A new HTTP attempt has its own idle timeout. Keep elapsed request time for billing and latency.
 pub fn Stream.restart_timeout(mut stream: Stream) needs { std.sys.Clock } {
     stream.meter.last = stream.meter.started.elapsed_ns()
 }
 
-/// Check between reads. Keepalives and usage trailers cannot extend a generation lease.
 pub fn failed(mut stream: Stream) -> bool needs { std.sys.Clock } {
     if stream.life == .Reading {
         let elapsed = stream.meter.started.elapsed_ns()
@@ -84,7 +80,6 @@ pub fn failed(mut stream: Stream) -> bool needs { std.sys.Clock } {
     stream.life == .Failed
 }
 
-/// Accept one SSE line or plain JSON record. A final data marker alone is insufficient.
 pub fn feed(mut stream: Stream, line: str) -> Vec<Delta> needs { std.sys.Clock } {
     if stream.life == .Closed || failed(mut stream) { return [] }
     llm_read_line(mut stream, line)
@@ -133,7 +128,6 @@ priv fn llm_close(mut s: Stream) needs { std.sys.Clock } {
     s.life = .Closed
 }
 
-/// Idempotent. On failure, callers can ask for llm_partial before retrying.
 pub fn finish(mut stream: Stream) -> std.json.Value needs { std.sys.Clock } {
     if !failed(mut stream) { llm_close(mut stream) }
     if stream.life == .Failed { return stream.failure.clone() }

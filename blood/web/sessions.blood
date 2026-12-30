@@ -80,7 +80,6 @@ priv fn web_session(mut index: WebIndex, home: str, id: str) -> Option<WebSessio
     if index.by_id.lookup(id) is .Some(cached) {
         if web_read_session(cached, id) is .Some(hit) { return .Some(move hit) }
     }
-    // Look up a newly created session without loading every project's metadata.
     for base in web_bases(home) {
         let dir = "$base/$id"
         if web_read_session(dir, id) is .Some(hit) {
@@ -88,7 +87,6 @@ priv fn web_session(mut index: WebIndex, home: str, id: str) -> Option<WebSessio
             return .Some(move hit)
         }
     }
-    // Some legacy folders do not have the same name as the stored id.
     web_reindex(mut index, home)
     let .Some(dir) = index.by_id.lookup(id) else { return .None }
     web_read_session(dir, id)
@@ -109,7 +107,6 @@ priv fn web_public_summary(raw: std.json.Value, fallback: str, now: f64) -> std.
     out.finish()
 }
 
-// Refresh the directory list on every poll, retaining only unchanged public summaries.
 priv fn web_reindex(mut index: WebIndex, home: str) needs { std.sys.Fs, std.sys.Clock } {
     let updated = WebIndex {}
     let now = kc.now()

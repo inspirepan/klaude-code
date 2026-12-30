@@ -1,6 +1,5 @@
 namespace shell
 
-// Track only explicit operands. A failed command never changes the file cache.
 priv fn shell_track_path(base: str, path: str) -> str {
     if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) }
 }
@@ -76,7 +75,6 @@ priv fn shell_track_text(data: [u8], utf16: bool) -> str {
     text
 }
 
-// Match Read's normalized digest without retaining the file in memory.
 priv fn shell_track_hash(fd: std.os.Fd, path: str, size: u64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = match (std.path.extension(path) ?? "").lower() {

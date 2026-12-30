@@ -6,7 +6,7 @@ priv fn tui_message(mut ui: Tui, text: str, error: bool) {
 }
 
 priv fn tui_exit(mut ui: Tui) -> Action {
-    if ui.busy || tui_task_status(ui) != "" {
+    if has_active_work(ui) {
         ui.surface = .Exit(false)
         return .None
     }
@@ -66,7 +66,6 @@ priv fn tui_code_items(text: str) -> Vec<TuiItem> {
     md.parse_events(text, .Gfm) { batch, mut _parser =>
         for i in 0..batch.events.len() {
             let .Code { info, text: body } = batch.events[i] else { continue }
-            // Indented blocks have no fence in the source.
             let start = batch.sources[i].start
             if !text[start..].starts_with("```") && !text[start..].starts_with("~~~") { continue }
             let raw = std.text.from_utf8_lossy(body.slice(batch.text))
@@ -203,7 +202,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
         "tasks" if args == "" => open_tasks(mut ui)
         "tasks" => return .Command(.Tasks(.Line(args.clone())))
         "rewind" | "fork-session" => {
-            if ui.busy || tui_task_status(ui) != "" {
+            if has_active_work(ui) {
                 tui_message(mut ui, "Stop active tasks before switching sessions.", true)
                 return .None
             }

@@ -1,6 +1,5 @@
 namespace headless
 
-// A live model can be either a selector or an API ID. Preserve ambiguous names.
 priv fn head_model(row: std.json.Value, config: std.json.Value) -> str {
     let raw = json.str(row, "model")
     if raw == "" { return "-" }

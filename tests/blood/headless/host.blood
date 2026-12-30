@@ -1,4 +1,3 @@
-// Copied only into the isolated CLI test package.
 namespace peer
 
 extern service KcHost { fn pid() -> i32 = "getpid" }

@@ -1,13 +1,9 @@
-/** Shared trajectory record data and formatting contracts. */
-
 import type { HTMLAttributes } from 'react'
-// klaude: upstream cross-package imports -> the local flattened contract
 import type {
   ConversationPromptSnapshot, ImageAttachmentRef, SubAgentLink, TrajectoryDiscarded,
 } from '../contract/index.ts'
 import type { TrajectoryTranslate } from './locales.ts'
 
-/** Closed set of trajectory record kinds. */
 export type TrajectoryCellKind =
   | 'system'
   | 'user'
@@ -15,10 +11,9 @@ export type TrajectoryCellKind =
   | 'compacted'
   | 'message'
   | 'tool'
-  | 'rewind' // klaude: legacy RewindEntry row (UX spec D2)
-  | 'btw' // klaude: `/btw` side question row (UX spec D2); upstream nested-call kind dropped
+  | 'rewind'
+  | 'btw'
 
-/** Recorded inputs needed to derive assistant TTFT and decode throughput. */
 export interface AssistantMetricDetail {
   timingRecorded: boolean
   stepStartTime: number | null
@@ -28,7 +23,6 @@ export interface AssistantMetricDetail {
   outputTokens: number | null
 }
 
-/** One source content block preserved in model order for the details panel. */
 export interface TrajectorySourceBlock {
   type: string
   content: string
@@ -37,85 +31,43 @@ export interface TrajectorySourceBlock {
   toolName?: string
 }
 
-/** Data and optional presentation attributes for one trajectory record. */
 export interface TrajectoryCellProps extends HTMLAttributes<HTMLDivElement> {
-  /** 1-based record index shown as `#N`. */
   index: number
-  /** Projection-stable identity when no single source event owns the record lifecycle. */
   recordId?: string
   kind: TrajectoryCellKind
-  /** Non-Markdown summary or prefix; CSS ellipsis when it overflows. */
   text: string
-  /** Raw Markdown source converted into the single-line summary at its consumer. */
   previewMarkdown?: string
-  /** Whether this user record opens a new model turn. */
   opensTurn?: boolean
-  /** Source session-event seq for cross-record navigation. */
   sourceSeq?: number
-  /** Producer role and name from a user-role message or context injection. */
   messageSource?: unknown
-  /** Producer-owned model-hidden metadata carried beside the message source. */
-  /** A separator-only anchor for an auxiliary request with no visible record. */
   requestOnly?: boolean
-  /** Full request/message content for the details panel. */
   inputDetail?: string
-  /** Complete system-prompt/tool-catalog state introduced by a SYSTEM record. */
   promptDetail?: ConversationPromptSnapshot
-  /** System-prompt/tool-catalog state replaced by a SYSTEM update. */
   previousPromptDetail?: ConversationPromptSnapshot
-  /** Full assistant/tool result content for the details panel. */
   outputDetail?: string
-  /** Full assistant reasoning content for the details panel. */
   thinkingDetail?: string
-  /** Original message blocks in source order for the details panel. */
   sourceBlocks?: readonly TrajectorySourceBlock[]
-  /** Original tool result blocks in source order for the details panel. */
   outputBlocks?: readonly TrajectorySourceBlock[]
-  /** Call-time model-visible tool schema for the details panel. */
   schemaDetail?: string
-  /** Assistant-only timing and token facts for the details panel. */
   assistantMetrics?: AssistantMetricDetail
-  /** Tool-only result summary paired with the call in the same record. */
   result?: string
-  /** Raw Markdown source converted into the tool-result summary at its consumer. */
   resultPreviewMarkdown?: string
-  /** Tool call id used to link message source blocks to tool records. */
   callId?: string
-  /** Tool-only result failure state. */
   isError?: boolean
-  /** Own duration in seconds, or `null` when no duration is known. */
   timeSeconds: number | null
-  /** Unix epoch milliseconds when this operation actually started, when known. */
   startedAt?: number | null
-  /** Message-only prompt token count. */
   input?: number
-  /** Message-only input tokens served from a provider cache. */
   cacheRead?: number
-  /** Message-only input tokens written into a provider cache. */
   cacheWrite?: number
-  /** Message-only completion token count. */
   output?: number
-  /** Message-only reasoning token count. */
   think?: number
-  /** Whether the legacy standalone cell renders its selection treatment. */
   selected?: boolean
-  // klaude: adapter annotations applied between the fold and its consumers
-  // (src/adapter/annotate.ts); upstream has no ledger-status concept.
-  /** Zero-based `events.jsonl` line this record came from. */
   lineIndex?: number
-  /** Set when the model no longer sees this row (UX spec D3). */
   discarded?: TrajectoryDiscarded
-  /** Set on a user row klaude synthesized rather than a human typing it. */
   auto?: true
-  /** Sub-agent session started by this Agent tool call (UX spec D4). */
   subAgent?: SubAgentLink
 }
 
-/**
- * Resolve the identity that survives prepending older projected records.
- * @param cell - Projected trajectory record.
- * @returns Stable identity from the owning event or tool call, with a fixture fallback.
- */
 export function trajectoryRecordId(cell: TrajectoryCellProps): string {
   if (cell.recordId !== undefined) return cell.recordId
   if (cell.callId !== undefined) return `${cell.kind}\u0000call\u0000${cell.callId}`
@@ -123,12 +75,6 @@ export function trajectoryRecordId(cell: TrajectoryCellProps): string {
   return `${cell.kind}\u0000index\u0000${cell.index}`
 }
 
-/**
- * Format a duration in milliseconds with thousands separators.
- * @param milliseconds - Duration in milliseconds, or `null` when absent.
- * @param t - Trajectory locale translator.
- * @returns `—` when unknown, otherwise an integer-millisecond label.
- */
 export function formatDurationMillis(
   milliseconds: number | null,
   t: TrajectoryTranslate,
@@ -140,12 +86,6 @@ export function formatDurationMillis(
   })
 }
 
-/**
- * Format an elapsed duration given in seconds as a millisecond label.
- * @param seconds - Duration seconds, or `null` when absent.
- * @param t - Trajectory locale translator.
- * @returns `—` when unknown, otherwise an integer-millisecond label.
- */
 export function formatElapsedSeconds(
   seconds: number | null,
   t: TrajectoryTranslate,

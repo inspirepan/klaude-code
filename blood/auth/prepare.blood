@@ -1,6 +1,5 @@
 namespace auth
 
-// Recognize dynamic profiles without retaining or evaluating their commands.
 priv fn auth_aws_section(path: str, profile: str, config: bool = false) -> std.json.Value
     needs { std.sys.Fs } fails { AuthError } {
     let file = std.sys.Fs.read_regular_bounded(path, 4_194_304) catch {
@@ -54,7 +53,6 @@ priv fn auth_aws_validate(data: std.json.Value) fails { AuthError } {
     }
 }
 
-// Null requests asynchronous resolution of this specific profile.
 priv fn auth_bedrock(home: str, model: std.json.Value) -> Option<std.json.Value>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { AuthError } {
     auth_validate_region(json.str(model, "aws_region"))?
@@ -70,7 +68,6 @@ priv fn auth_bedrock(home: str, model: std.json.Value) -> Option<std.json.Value>
         let settings = auth_aws_section(config, profile, true)?
         let credentials = auth_aws_section(shared, profile)?
         if json.bool(settings, "dynamic") || json.bool(credentials, "dynamic") { return .None }
-        // The shared file has priority over credential_process, then static config.
         if !json.has(credentials, "aws_access_key") && (json.bool(settings, "process") || json.bool(credentials, "process")) {
             return .None
         }
@@ -101,7 +98,6 @@ priv fn auth_prepared(home: str, model: std.json.Value, token_url: str) -> std.j
     }
 }
 
-/// Synchronous probes and cache refresh. Foreground requests use poll.
 pub fn prepare(home: str, model: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
     auth_prepared(home, model, AUTH_TOKEN_URL)?

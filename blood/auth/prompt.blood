@@ -9,7 +9,6 @@ priv fn auth_prompt(prompt: str, secret: bool) -> str needs { std.sys.Stdio, std
         }
     } else {
         kc.err(prompt)
-        // Do not consume the next response when several answers arrive on the same pipe.
         loop {
             let n = std.sys.Stdio.read_in_max(mut data, 1) catch { _ => fail auth_error("Cannot read input.") }
             if n == 0 || data.byte(data.len() - 1) == '\n' { break }

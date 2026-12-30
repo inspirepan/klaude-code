@@ -6,7 +6,6 @@ pub struct PeerStamp {
     pub body: str
 }
 
-// Only turns started solely by other agents count toward the reply limit.
 pub fn peer_agent_batch(records: Vec<flow.QueuedInput>) -> bool {
     !records.is_empty() && records.all { row => row.input.source is .Peer { agent: true, .. } }
 }
@@ -187,7 +186,6 @@ pub fn Live.publish(mut live: Live) needs { std.sys.Fs } {
 }
 
 pub fn Live.stop_session(mut live: Live, mut locks: sessions.Locks, root: u64, all: bool) -> str needs { Engine } {
-    // Check affected sessions before cancelling a child or discarding its owner's queue.
     for j in root + 1..live.chats.len() {
         let child = live.chats[j]
         if !all && !child.busy() && child.inbox.steer.is_empty() && child.inbox.follow.is_empty() { continue }
@@ -206,7 +204,6 @@ pub fn Live.stop_session(mut live: Live, mut locks: sessions.Locks, root: u64, a
     }
     let id = live.chats[root].session.id.clone()
     live.stop_branch(root, all)
-    // Collect may release a child and can fail while recording its result in the owner.
     let error = ""
     for j in root..live.chats.len() {
         if live.chats[j].session.fault != "" && live.belongs(root, j) {

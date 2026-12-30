@@ -1,6 +1,5 @@
 namespace sessions
 
-// A forked child owns only the suffix starting at its last identity reminder.
 priv fn session_child_start(events: Vec<std.json.Value>, lines: Vec<u64>) -> u64 {
     let i = lines.len()
     while i > 0 {

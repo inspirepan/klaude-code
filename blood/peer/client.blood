@@ -6,7 +6,6 @@ priv struct PeerProbe {
     online: bool = false,
 }
 
-// Probe every live registration together, preserving registration order.
 priv fn peer_online(mut server: Server) -> Vec<std.json.Value> needs { PeerRuntime } {
     let probes: Vec<PeerProbe> = []
     let request = json.obj([("method", json.s("info"))])
@@ -121,7 +120,6 @@ pub fn send(mut server: Server, sender: str, target: str, body: str, reply_to: s
     peer_error("Peer went offline")
 }
 
-// A lease error remains authoritative even when its owner cannot be reached.
 pub fn locate(home: str, id: str) -> bool needs { PeerRuntime } {
     if !std.path.is_abs(home) || id.is_empty() { return false }
     let deadline = peer_now() + 500

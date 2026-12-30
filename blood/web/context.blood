@@ -10,7 +10,6 @@ priv fn web_str(value: std.json.Value, key: str, allow_empty: bool = false) -> s
     if allow_empty || !s.is_empty() { .Str(move s) } else { .Null }
 }
 
-// Only display fields recorded by the session belong in the inspector.
 priv fn web_thinking(thinking: std.json.Value) -> std.json.Value {
     if !thinking.is_object() { return .Null }
     let out = std.json.object()

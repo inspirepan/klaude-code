@@ -16,14 +16,14 @@ after(() => rmSync(stage, { recursive: true, force: true }));
 const binary = join(stage, "klaude");
 copyFileSync(resolve(process.env.KLAUDE_BIN || join(repo, "build/klaude")), binary);
 
-function config(port) {
+function config(port, protocol) {
   return `main_model: local
 fast_model: local
 compact_model: local
 cache_warming: off
 provider_list:
   - provider_name: fixture
-    protocol: openai
+    protocol: ${protocol}
     api_key: fake-acp-only
     base_url: http://127.0.0.1:${port}/v1
     model_list:
@@ -38,7 +38,6 @@ provider_list:
 `;
 }
 
-// Each HTTP exchange stays open until the test explicitly advances the model.
 class Completion {
   constructor(body, response) {
     this.body = body;
@@ -65,7 +64,6 @@ class Completion {
   }
 
   tools(...calls) {
-    // Resume argument fragments in reverse order to exercise tool index routing.
     this.chunk({ tool_calls: calls.map(({ id, name }, index) => ({
       id, index, type: "function", function: { name, arguments: "{" },
     })) });
@@ -250,7 +248,7 @@ class Client extends EventEmitter {
   }
 }
 
-export async function fixture(t, initialize = true) {
+export async function fixture(t, { initialize = true, protocol = "openai" } = {}) {
   const root = mkdtempSync(join(stage, "run-"));
   const cwd = join(root, "work");
   const home = join(root, "home");
@@ -258,19 +256,19 @@ export async function fixture(t, initialize = true) {
   mkdirSync(join(home, ".klaude"), { recursive: true });
   const env = {
     HOME: home, TMPDIR: root, LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-    KLAUDE_ASSETS: join(repo, "src/klaude_code"),
+    KLAUDE_ASSETS: join(repo, "assets"),
   };
   let client;
   const server = createServer(async (req, res) => {
     try {
       assert.equal(req.method, "POST");
-      assert.equal(req.url, "/v1/chat/completions");
+      assert.equal(req.url, protocol === "responses" ? "/v1/responses" : "/v1/chat/completions");
       assert.equal(req.headers.authorization, "Bearer fake-acp-only");
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
       assert.equal(body.stream, true);
-      client.requests.push(new Completion(body, res));
+      client.requests.push(protocol === "responses" ? { body, response: res } : new Completion(body, res));
       client.emit("change");
     } catch (error) { client.fail(error); res.destroy(); }
   });
@@ -280,7 +278,7 @@ export async function fixture(t, initialize = true) {
     try { await client?.stop(); }
     finally { server.close(); server.closeAllConnections(); }
   });
-  writeFileSync(join(home, ".klaude/klaude-config.yaml"), config(server.address().port));
+  writeFileSync(join(home, ".klaude/klaude-config.yaml"), config(server.address().port, protocol));
   async function start(negotiate) {
     client = new Client(cwd, env);
     client.restart = async () => { await client.stop(); return start(true); };

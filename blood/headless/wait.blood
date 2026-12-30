@@ -65,7 +65,6 @@ priv fn head_wait(home: str, args: HeadWait, receipt: std.json.Value) -> u8 need
         let results: Vec<std.json.Value> = []
         for row in settled {
             let body = head_snapshot(home, json.str(row, "id"), .{})?
-            // The list poll owns the state for this barrier, even if a new turn has started.
             json.set(mut body, "state", json.get(row, "state"))
             json.set(mut body, "status", json.get(row, "status"))
             results.push(body)

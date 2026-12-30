@@ -1,25 +1,45 @@
 #!/bin/sh
-# The original Python application is a test oracle only.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-cd "$root"
-binary=${KLAUDE_BIN:-"$root/build/klaude"}
-[ -x "$binary" ] || { echo "Run make blood first" >&2; exit 1; }
-binary=$(realpath "$binary")
+ref=82279e7f8eeca64c7581096129894362a8c396ee
 uv=${UV:-uv}
-export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/blood"}
-export BLOOD_PKG_CACHE=${BLOOD_PKG_CACHE:-"$BLOOD_CACHE_DIR/v1/pkgs"}
-export KLAUDE_PROCESS_BINARY="$binary" KLAUDE_HEADLESS_REAL="$binary" TUI_CLI="$binary"
-export PYTHONDONTWRITEBYTECODE=1
-base=tests/blood
-
-"$uv" run --frozen python -m pytest --import-mode=importlib -m 'not network' -q --tb=short \
-    "$base"/peer "$base"/session "$base"/tasks "$base"/tui/location_test.py "$base"/tui/history_test.py \
-    "$base"/entry/compare_entry.py "$base"/diagnostics/check.py "$base"/headless/compare.py \
-    "$base"/process/compare.py "$base"/sequence/compare.py "$base"/llm/process.py "$base"/auth/runtime.py
-for probe in config/check files/check prompts/check auth/check llm/compare llm/ws_local \
-             retrieval/compare hints/compare inspector/compare tui/check; do
-    echo "==> $probe"
-    "$uv" run --frozen python "$base/$probe.py"
-done
-"$uv" run --frozen python "$base/background/compare.py" --cli "$binary"
+mode=${1:-compare}
+if ! git -C "$root" cat-file -e "$ref^{commit}" 2>/dev/null; then
+    echo "Python reference $ref is unavailable. Fetch the full Git history to use this target." >&2
+    exit 1
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/klaude-reference.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT PYTHONPATH
+git -C "$root" archive -o "$work/reference.tar" "$ref" -- src tests scripts/blood-compare pyproject.toml uv.lock \
+    README.md LICENSE .python-version .claude/skills/publish/scripts/verify_dist.py
+cd "$work"
+tar -xf reference.tar
+cp -R "$root/assets/server/web" src/klaude_code/server/
+case "$mode" in
+    compare)
+        export KLAUDE_BIN=${KLAUDE_BIN:-"$root/build/klaude"} UV="$uv"
+        cp -R "$root/assets/tool" "$root/assets/prompts" "$root/assets/skill" src/klaude_code/
+        mkdir -p build
+        ln -s "$root/build/toolchain" build/toolchain
+        ln -s "$KLAUDE_BIN" build/klaude
+        ln -s "$root/assets" assets
+        cp -R "$root/blood" .
+        tar -C "$root" --exclude=__pycache__ -cf drivers.tar tests/blood
+        tar -xf drivers.tar
+        cp "$root/scripts/blood-module" "$root/scripts/blood-bootstrap" scripts/
+        UV_COMPILE_BYTECODE=1 "$uv" run --frozen python -m compileall -q src/klaude_code
+        scripts/blood-compare
+        ;;
+    build)
+        "$uv" build
+        "$uv" run --no-project python -B .claude/skills/publish/scripts/verify_dist.py
+        mkdir -p "$root/dist"
+        cp dist/*.whl dist/*.tar.gz "$root/dist/"
+        ;;
+    install)
+        "$uv" build --wheel
+        "$uv" tool install --force dist/*.whl
+        ;;
+    *) echo "Usage: scripts/blood-compare [compare|build|install]" >&2; exit 2 ;;
+esac

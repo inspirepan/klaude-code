@@ -41,7 +41,6 @@ pub fn sent(task: Record, note: str = "", follow_up: bool = false) -> Action {
     .Reply(move response)
 }
 
-// Offsets are bytes. Extend the right boundary over a split UTF-8 scalar.
 priv fn tasks_page(mut response: Response, task: Record, data: [u8], offset: u64, limit: u64) {
     let end = std.num.min(data.len(), offset.saturating_add(limit))
     while end < data.len() && (data[end] & 0xc0u8) == 0x80u8 { end += 1 }
@@ -86,7 +85,6 @@ priv fn tasks_send(task: Record, message: str) -> Action {
     })
 }
 
-// The caller retains each waiting request and owns its start time.
 pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: u64 = 0,
                     interrupted: bool = false, shell_page: Option<shell.Read> = .None) -> Action {
     if command.action == .List {

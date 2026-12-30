@@ -162,7 +162,6 @@ priv fn session_restore_files(tracker: std.json.Value) -> std.json.Value {
     files.finish()
 }
 
-// Preserve extension keys. Only normalize fields owned by the session loader.
 pub fn restore(raw: std.json.Value, id: str, work_dir: str, now: f64) -> std.json.Value needs { std.sys.Random } {
     if !raw.is_object() { return new(id, work_dir, now) }
     let meta = raw.clone()

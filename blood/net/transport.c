@@ -1,4 +1,3 @@
-// Single-threaded libcurl multi adapter. Blood owns framing, retries and cancellation.
 #define _POSIX_C_SOURCE 200809L
 #include <curl/curl.h>
 #include <stdbool.h>
@@ -58,7 +57,6 @@ static size_t receive(char *data, size_t size, size_t count, void *user) {
     return n;
 }
 
-// Only SigV4 transfers need these hints. Discard proxy and informational responses.
 static size_t retry_headers(char *data, size_t size, size_t count, void *user) {
     Transfer *t = user;
     size_t n = size * count;

@@ -6,7 +6,6 @@ import {
   relativeUpdated, rowLabel, rowState, rowTitle, statusLabel, workDirName,
 } from './session-list-model.ts'
 
-/** `updated_at` is epoch **seconds** on this endpoint. */
 const T0 = 1_800_000_000
 
 function listRow(id: string, fields: Partial<SessionListRow> = {}): SessionListRow {
@@ -76,7 +75,6 @@ describe('message count', () => {
   it('reports the count and treats the pre-field sentinel as unknown', () => {
     expect(messagesCount(listRow('a', { messages_count: 198 }))).toBe(198)
     expect(messagesCount(listRow('a', { messages_count: 0 }))).toBe(0)
-    // `session_index.py` reports -1 for a meta written before the field.
     expect(messagesCount(listRow('a', { messages_count: -1 }))).toBeNull()
     expect(messagesCount(listRow('a'))).toBeNull()
     expect(messagesCount(listRow('a', { messages_count: null }))).toBeNull()
@@ -96,7 +94,6 @@ describe('sub-agent label', () => {
   it('falls back to the short id and the child meta type without a spawn row', () => {
     expect(rowLabel(child)).toEqual({ badge: 'code-reviewer', title: 'cccc1111' })
     expect(rowLabel(child, null)).toEqual({ badge: 'code-reviewer', title: 'cccc1111' })
-    // An empty description is no description.
     expect(rowLabel(child, spawn('cccc1111ffff', { sub_agent_desc: '  ' })).title).toBe('cccc1111')
   })
 
@@ -108,9 +105,7 @@ describe('sub-agent label', () => {
   it('badges no root row, whose type is always `main`', () => {
     expect(rowLabel(listRow('root-a', { title: 'fix the loader', agent_type: 'main' })))
       .toEqual({ badge: null, title: 'fix the loader' })
-    // A child that somehow reports `main` gets no badge either.
     expect(rowLabel(listRow('c2', { parent_session_id: 'p', agent_type: 'main' })).badge).toBeNull()
-    // ... and one with no type at all keeps the badge column empty.
     expect(rowLabel(listRow('c3', { parent_session_id: 'p' })).badge).toBeNull()
   })
 })
@@ -164,7 +159,6 @@ describe('parent grouping', () => {
     const orphan = tree.find(node => node.row.id === 'orphan')
     expect(orphan?.depth).toBe(0)
     expect(orphan?.orphanParent).toBe('gone')
-    // A nested child is not an orphan even though it has a parent.
     expect(tree.find(node => node.row.id === 'root-a')?.orphanParent).toBeNull()
   })
 

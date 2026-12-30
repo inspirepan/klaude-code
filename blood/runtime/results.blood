@@ -26,7 +26,6 @@ pub fn Chat.task_page(c: Chat, page: tasks.Page) -> shell.Read needs { std.sys.F
     .Error("Shell output is unavailable.")
 }
 
-/// Receipt state advances only after the corresponding history entry is durable.
 pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
     if c.jobs.tasks.is_empty() { return }
     c.reconcile_tasks()
@@ -66,7 +65,6 @@ pub fn Chat.turn_metadata(mut c: Chat, end: flow.TurnEnd) needs { std.sys.Clock,
         if json.str(data, "stop_reason") == "error" { continue }
         let step = json.get(data, "usage")
         if !step.is_object() { continue }
-        // Billing follows the last reported model and route. Labels stay with the selection.
         if !json.str(step, "model_name").is_empty() { name = json.str(step, "model_name") }
         if !json.get(step, "provider").is_null() { provider = json.get(step, "provider") }
         usage.push(move step)

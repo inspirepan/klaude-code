@@ -1,7 +1,3 @@
-/* Visual baseline: deepsuite `@deepseek/md` markdown.css, adapted to CSS
-   Modules. Cite pills, header anchors, and thinking-small variants are
-   intentionally absent (no matching DOM). Token names match that sheet. */
-
 .markdown {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -46,7 +42,6 @@
   margin: 16px 0;
 }
 
-/* Tighten h4–h6 against a following list (design: 8px gap). */
 .markdown :where(h4, h5, h6) + :where(ul, ol) {
   margin-top: 8px;
 }
@@ -56,14 +51,10 @@
 }
 
 .markdown a {
-  /* deepsuite markdown.css uses brand-text (blue in newDesign); this sheet
-     keeps design-platform brand-text as near-black, so links use the blue
-     business-primary alias instead. */
   color: var(--dsw-alias-state-business-primary);
   transition: box-shadow var(--ds-transition-duration) var(--ds-ease-in-out);
   position: relative;
   text-decoration: none;
-  /* Transparent hit-area padding; literal zero-alpha only (no painted color). */
   border-left: 3px solid rgb(255 255 255 / 0);
   border-right: 3px solid rgb(255 255 255 / 0);
   border-top: 2px solid rgb(255 255 255 / 0);
@@ -100,7 +91,6 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Nested ol under ul/ol: markers inside (models sometimes emit this shape). */
 .markdown :where(ul, ol) ol {
   list-style-position: inside;
   padding-left: 0;
@@ -118,7 +108,6 @@
   margin-top: 0;
 }
 
-/* Keep list-nested code-block vertical margins (design: +4px vs other last children). */
 .markdown li > *:last-child:not(:global(.md-code-block)) {
   margin-bottom: 0;
 }
@@ -177,15 +166,6 @@
   overscroll-behavior-x: contain;
 }
 
-/* Wide tables reveal their horizontal bar on hover (or keyboard focus)
-   instead of keeping it painted. Chromium never repaints state-conditioned
-   scrollbar STYLES (neither hover-conditioned `::-webkit-scrollbar*` rules
-   nor a :hover `scrollbar-color` change reaches the painted bar), so the
-   toggle is `overflow-x` itself — a layout change repaints reliably. The
-   resting padding matches the themed bar's height, so on an overflowing
-   table the appearing bar exactly replaces it and nothing below shifts.
-   Wheel and trackpad scrolling need the pointer over the table, which is
-   already the hover that re-enables `auto`. */
 .tableScroll:global(.md-table-wide) {
   overflow-x: hidden;
   padding-bottom: var(--dsh-scrollbar-width, 8px);
@@ -197,26 +177,17 @@
   padding-bottom: 0;
 }
 
-/* Chromium keyboard-focuses scrollable containers by default; the ring uses
-   the sheet's link focus color. */
 .tableScroll:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--dsw-alias-state-business-primary);
 }
 
-/* Many-column tables (the renderer's `md-table-wide` hook) keep their
-   natural width and scroll inside the wrapper; a hosting layout may widen
-   the wrapper through the hook (deepsuite chat TableWrapper parity). */
 .tableScroll table {
   border-collapse: collapse;
   width: max-content;
   max-width: max-content;
 }
 
-/* Tables under four columns, and any table inside a blockquote, fill the
-   column instead: cells wrap down to their minimum readable width, and the
-   wrapper's scroll only remains for the below-floor case (deepsuite chat
-   parity: `.wrapper:not(:has(th:nth-child(4), td:nth-child(4)))`). */
 .tableFill table {
   width: 100%;
   max-width: none;
@@ -281,10 +252,6 @@
   object-fit: contain;
 }
 
-/* Inline file mention: the same link language this sheet gives anchors (and
-   thereby URL-promoted inline code) — link-blue at rest, underline only on
-   hover/focus. An underline at rest reads badly inside the code chip, where
-   it collides with monospace descenders and the pill background. */
 .fileMention {
   margin: 0;
   padding: 0;

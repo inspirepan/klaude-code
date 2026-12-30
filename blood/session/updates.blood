@@ -37,7 +37,6 @@ priv fn session_update(dir: str, updates: std.json.Value, expected_id: str = "")
     true
 }
 
-// Clearing a queue must not change the status of a newer active turn.
 priv fn session_set_queued_turn(dir: str, turn: std.json.Value, expected_id: str = "") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if dir.is_empty() || !std.sys.Fs.exists("$dir/meta.json")? { return false }
     let lock = session_meta_lock(dir)?

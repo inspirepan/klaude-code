@@ -117,7 +117,6 @@ priv fn tui_dismiss(mut ui: Tui) {
 
 pub fn activity(ui: Tui) -> u64 { ui.activity }
 
-// Set after a session change. Save the old draft before supplying the new one.
 pub fn prefill(mut ui: Tui, text: str) {
     if ui.store_invalidated { ui.prefill = .Some(text.clone()); return }
     tui_set_input(mut ui.editor, tui_sanitize(text))
@@ -179,7 +178,6 @@ pub fn set_busy(mut ui: Tui, value: bool) {
     }
 }
 
-// The driver sends sparse patches. Keep provider configuration outside Tui.
 pub fn status(mut ui: Tui, status: std.json.Value) {
     let changed = false
     if json.has(status, "session_id") || json.has(status, "work_dir") {
@@ -297,7 +295,7 @@ priv fn tui_protocol_event(mut ui: Tui, event: std.json.Value) {
             tasks(mut ui, json.array(data, "tasks").map { task => task_from_protocol(task) })
         }
         "ShellTasksUpdatedEvent" if main => {
-            if !ui.live.work.owned {
+            if ui.live.work.summary is .None {
                 let tasks = ui.tasks.filter { task => task.kind == .Agent }
                 tasks.append_move(json.array(data, "tasks").map { task => task_from_protocol(task) })
                 ui.tasks = move tasks
@@ -332,12 +330,10 @@ pub fn history(mut ui: Tui, events: Vec<std.json.Value>) {
     ui.screen.dirty = true
 }
 
-// Check before requesting a retraction, while the turn may still be running.
 pub fn can_retract(ui: Tui) -> bool {
     !ui.store_invalidated && ui.editor.text == "" && (ui.prefill ?? "") == ""
 }
 
-// An interrupted turn can only refill the idle prompt it came from.
 pub fn retracted(mut ui: Tui, events: Vec<std.json.Value>, text: str) {
     history(mut ui, events)
     if !ui.busy && can_retract(ui) && text != "" {

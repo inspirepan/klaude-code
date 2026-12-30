@@ -1,4 +1,3 @@
-// The compiler resolves calls, type references and methods before reporting edges.
 import { readFileSync } from 'node:fs'
 
 const allowed = {
@@ -17,7 +16,7 @@ const allowed = {
     'acp', 'auth', 'config', 'context', 'diagnostics', 'files', 'flow', 'llm',
     'mcp', 'net', 'peer', 'prompts', 'retrieval', 'session', 'shell', 'tasks',
   ],
-  cli: [], // Composition root. No module may depend on it.
+  cli: [],
 }
 
 const namespaces = {
@@ -29,7 +28,6 @@ const local = dir => !dir.startsWith('.blood/pkgs/')
 const violations = new Set()
 const input = JSON.parse(readFileSync(0, 'utf8'))
 if (process.argv.includes('--names')) {
-  // A private free function is shared by files in its namespace.
   const seen = new Set()
   for (const { name, file } of input) {
     if (!local(file) || file.startsWith('/') || file.startsWith('std/')) continue

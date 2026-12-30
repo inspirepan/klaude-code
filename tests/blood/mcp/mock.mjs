@@ -1,4 +1,3 @@
-// A local stdio peer. Any failed protocol assertion closes stdout and fails the Blood test.
 import assert from "node:assert/strict";
 import { realpathSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";

@@ -115,7 +115,6 @@ priv fn peer_step(local: PeerIdentity, accepting: bool, mut client: PeerClient) 
     }
 }
 
-// A sender waiting for a delivery receipt must still answer the recipient's info callback.
 priv fn peer_pump(mut server: Server) needs { PeerRuntime } {
     if server.listener < 0 { return }
     for _ in 0..32 {
@@ -156,7 +155,6 @@ priv fn peer_wait_io(server: Server, mut wait: PeerWait) needs { std.sys.Clock, 
     peer_block(wait)
 }
 
-// The host owns other deadlines and decides when the terminal is available.
 pub fn wait(server: Server, timeout_ms: u64, stdin: bool = false) needs { std.sys.Clock, KcHost } {
     if server.clients.any({ client => client.phase is .Ready }) { return }
     let wait = PeerWait { deadline: peer_now().saturating_add(timeout_ms) }
@@ -164,7 +162,6 @@ pub fn wait(server: Server, timeout_ms: u64, stdin: bool = false) needs { std.sy
     peer_wait_io(server, mut wait)
 }
 
-// Do not close a worker while an accepted request still needs a response.
 pub fn responding(server: Server) -> bool {
     server.clients.any({ client => client.wire.fd >= 0 && client.phase is .Writing | .Ready | .Dispatched })
 }

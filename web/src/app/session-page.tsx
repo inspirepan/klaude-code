@@ -1,14 +1,3 @@
-/**
- * Trajectory page: `#/s/{session_id}`.
- *
- * Opens on the tail history page (the server's default) and prepends older
- * pages on demand. Row identity is line-based, so a prepend never renumbers a
- * row that is already on screen; the snapshot is simply rebuilt from the longer
- * row list.
- *
- * Polls persisted metadata and history; never connects to an execution process.
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { SessionMeta, SystemContext, TrajectoryLineFocus } from '../adapter/index.ts'
 import { buildTrajectorySnapshot } from '../adapter/index.ts'
@@ -27,7 +16,6 @@ import css from './session-page.module.css'
 
 const EMPTY_PAGE: LoadedWindow = { rows: [], hasMore: false, nextBeforeLine: null }
 
-/** Refresh persisted metadata and history without subscribing to execution. */
 const HISTORY_POLL_MS = 2_000
 
 function baseName(path: string | null): string | null {
@@ -36,7 +24,6 @@ function baseName(path: string | null): string | null {
   return parts[parts.length - 1] ?? path
 }
 
-/** Trajectory page for one session. */
 export function SessionPage({ sessionId }: { sessionId: string }) {
   const [meta, setMeta] = useState<SessionMeta | null>(null)
   const [page, setPage] = useState<LoadedWindow>(EMPTY_PAGE)
@@ -44,24 +31,12 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
   const [failure, setFailure] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [actualDuration, setActualDuration] = useActualDuration()
-  // The system prompt and tool catalogue are not in `events.jsonl`; they are
-  // fetched once (and cached in `api.ts`) and become the SYSTEM row plus the
-  // tool inspector's Schema tab.
   const [systemContext, setSystemContext] = useState<SystemContext | undefined>(undefined)
-  // The live filter's query, mirrored out of the vendored toolbar: the server
-  // search bar needs it, and nothing else in the page does.
   const [searchQuery, setSearchQuery] = useState('')
-  // One-shot "scroll to this line" command handed to the view after a jump.
   const [focusLine, setFocusLine] = useState<TrajectoryLineFocus | null>(null)
 
-  // The window every async job reads: `page` in a ref, so a job that started
-  // before a prepend still sees the current rows when it runs.
   const pageRef = useRef<LoadedWindow>(EMPTY_PAGE)
-  // History requests are serialized: a tail merge and a prepend both rewrite
-  // the same window, and interleaving them would lose one of the two.
   const queueRef = useRef<Promise<unknown>>(Promise.resolve())
-  // False until the opening page landed: a `history.appended` that beats the
-  // initial load must not race it into the same window.
   const readyRef = useRef(false)
 
   const enqueue = useCallback(<T,>(job: () => Promise<T>): Promise<T> => {
@@ -81,7 +56,6 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     commit(EMPTY_PAGE)
     setFailure(null)
     setOpenState('loading')
-    // A jump belongs to the session it was issued in.
     setFocusLine(null)
     readyRef.current = false
     void (async () => {
@@ -138,32 +112,11 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     }
   }), [commit, enqueue, sessionId])
 
-  /**
-   * Walk older pages until `line` is inside the window, then focus its row.
-   *
-   * Every page goes through `loadOlder` — same request, same promise queue,
-   * same prepend — so row identity and `line_index` keys are untouched and a
-   * concurrent tail merge cannot interleave. The walk is capped: a match
-   * thousands of pages back becomes a "continue" button rather than a loop
-   * that holds the page hostage.
-   * @param line - The ledger line to bring into the window.
-   * @returns Whether the line landed, and how many pages it took.
-   */
   const loadUntilLine = useCallback((line: number): Promise<SearchJumpOutcome> => {
-    // The command is issued *before* the walk on purpose. It resolves to
-    // nothing until the target's page lands, and then resolves inside the same
-    // commit that rebuilt the table's rows — the only commit the vendored
-    // scroll effect re-runs on. Setting it afterwards would arrive one commit
-    // too late and never scroll.
     setFocusLine({ line })
     return walkToLine({ targetLine: line, window: () => pageRef.current, loadOlder })
   }, [loadOlder])
 
-  /**
-   * Fold the tail increment a `history.appended` announced, then retire the
-   * in-flight rows it replaced. A marker in the increment also refreshes the
-   * statuses of the rows already on screen (`history.ts`).
-   */
   const pullTail = useCallback(() => {
     return enqueue(async () => {
       if (!readyRef.current) return
@@ -190,7 +143,6 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
         const [fresh] = await Promise.all([fetchSessionMeta(sessionId), pullTail()])
         if (active) setMeta(fresh)
       } catch {
-        // Retry on the next poll.
       } finally {
         pending = false
       }

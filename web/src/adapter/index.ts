@@ -1,5 +1,3 @@
-/** klaude REST ledger -> trajectory snapshot adapter. */
-
 export { buildTrajectorySnapshot } from './snapshot.ts'
 export type { BuildSnapshotOptions } from './snapshot.ts'
 export { applyTrajectoryAnnotations } from './annotate.ts'

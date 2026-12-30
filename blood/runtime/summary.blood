@@ -1,6 +1,5 @@
 namespace runtime
 
-// A speculative job has no effect on the ledger until the next threshold check adopts it.
 priv enum SummaryPhase {
     Idle
     Reading(ctx.Plan)

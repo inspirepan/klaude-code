@@ -1,4 +1,3 @@
-// Run from the repository root with node tests/blood/mcp/check.mjs [--interop] [--asan].
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

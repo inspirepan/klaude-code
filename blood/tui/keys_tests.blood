@@ -117,4 +117,3 @@ test "terminal decoder keeps legacy escape-prefixed arrow navigation" {
     assert input.keys.pop_front() == .Some(.AltDown)
     assert input.keys.is_empty()
 }
-

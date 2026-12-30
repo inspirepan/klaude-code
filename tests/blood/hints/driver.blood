@@ -1,6 +1,5 @@
 namespace runtime
 
-// Offline test entry. Only the loopback port comes from the harness.
 priv fn hint_probe_profile(port: u64) -> std.json.Value {
     json.obj([
         ("protocol", json.s("openai")), ("api_key", json.s("only-local-test")), ("provider_name", json.s("fixture")),

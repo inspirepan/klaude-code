@@ -1,6 +1,5 @@
 namespace shell
 
-// Match the original shlex.split boundary. Punctuation is part of a word.
 priv fn shell_words(s: str) -> Option<Vec<str>> {
     let words: Vec<str> = []
     let word = std.bytes.Bytes.new()
@@ -56,7 +55,6 @@ priv fn shell_delete_operand(cmd: str, root: str, op: str, recursive: bool) -> s
     ""
 }
 
-/// Empty means allowed. A syntax error is reported by Bash itself.
 pub fn rejection(command: str, work_dir: str) -> str needs { std.sys.Fs } {
     if command.contains("\x00") { return "Command contains a NUL byte" }
     let .Some(words) = shell_words(command) else { return "" }

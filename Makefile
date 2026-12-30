@@ -3,43 +3,52 @@
 UV ?= uv
 PNPM ?= pnpm
 NPM ?= npm
-KLAUDE ?= klaude
 PREFIX ?= $(HOME)/.local
 
-WEB_DIR := web
+ifneq ($(shell command -v $(PNPM)),)
+WEB := $(PNPM) --dir web
+WEB_FLAGS := --frozen-lockfile
+else
+WEB := $(NPM) --prefix web
+WEB_FLAGS := --no-package-lock
+endif
 
-RUFF := $(UV) run ruff
-TY := $(UV) run ty
-IMPORT_LINT := $(UV) run lint-imports
-PYTEST := $(UV) run pytest
-
-.PHONY: help pre-push install install-python web build lint ruff-check format format-check typecheck imports test test-network
-.PHONY: blood blood-check test-blood compare-blood blood-package verify-blood
+.PHONY: help pre-push lint test build install web web-deps test-web comments
+.PHONY: blood blood-check test-blood compare-blood blood-package verify-blood install-python build-python
 
 help:
 	@printf "%s\n" \
-		"Targets:" \
-		"  make blood        Build the web viewer and native build/klaude" \
-		"  make blood-check  Check the pinned Blood package and run its linter" \
-		"  make test-blood   Run the native tests and CLI, ACP, MCP, Web and package checks" \
-		"  make compare-blood  Compare the native CLI with the Python reference" \
-		"  make blood-package  Build a relocatable native release in dist/" \
-		"  make verify-blood   Run all native and reference checks and package the release" \
-		"  make pre-push     Run all formatting, linting, tests, and builds" \
-		"  make install      Build and install the native Blood CLI + viewer (PREFIX defaults to ~/.local)" \
-		"  make install-python  Install the editable Python CLI + viewer with uv" \
-		"  make web          Install web viewer deps and build the static bundle (pnpm preferred, npm fallback)" \
-		"  make build        Build web viewer + Python package and verify bundled assets" \
-		"  make lint         Run ruff + ty + import-linter" \
-		"  make format       Auto-fix with ruff" \
-		"  make format-check Check formatting without fixing" \
-		"  make test         Run tests"
+		"make install        Install the native CLI and viewer under PREFIX (default ~/.local)" \
+		"make blood          Build the native CLI and viewer" \
+		"make build          Build a native archive with bundled assets" \
+		"make lint           Check types, dependencies, modules and comments" \
+		"make test           Run native, integration and viewer tests" \
+		"make compare-blood  Run the frozen Python comparisons in an isolated directory" \
+		"make pre-push       Run all checks, comparisons and packaging" \
+		"make build-python   Rebuild the frozen Python release from Git history" \
+		"make install-python Install that Python release using uv"
 
-pre-push:
-	$(MAKE) format
-	$(MAKE) lint
-	$(MAKE) test
-	$(MAKE) build verify-blood
+pre-push: lint test build compare-blood
+
+lint: blood-check comments web-deps
+	$(WEB) run typecheck
+
+test: test-blood test-web
+
+test-web: web-deps
+	$(WEB) run test
+
+comments: web-deps
+	node --test tests/blood/layers/comments.test.mjs tests/blood/layers/contracts.test.mjs
+	node scripts/comments.mjs
+
+build: blood-package
+
+web-deps:
+	$(WEB) install $(WEB_FLAGS)
+
+web: web-deps
+	$(WEB) run build
 
 blood: web
 	scripts/blood-build
@@ -47,7 +56,7 @@ blood: web
 blood-check:
 	scripts/blood-bootstrap -- check
 	scripts/blood-bootstrap --offline -- lint
-	node --test tests/blood/layers/*.test.mjs
+	node --test tests/blood/layers/boundaries.test.mjs
 	scripts/blood-bootstrap --offline -- map --names --limit 100000 --json | node scripts/blood-layers.mjs --names
 	scripts/blood-bootstrap --offline -- map --deps --limit 100000 --json | node scripts/blood-layers.mjs
 
@@ -76,47 +85,8 @@ install: blood
 	@echo "Native Klaude installed. Restart Klaude and use 'klaude -r' to resume a session."
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "Add $(PREFIX)/bin to PATH to use klaude and klaude-code." ;; esac
 
+build-python: web
+	UV="$(UV)" scripts/blood-compare build
+
 install-python: web
-	@echo "==> Installing Python package (editable, via uv tool)..."
-	UV_TOOL_BIN_DIR="$${UV_TOOL_BIN_DIR:-$(PREFIX)/bin}" $(UV) tool install --force -e .
-	@echo "Installed. Restart each Klaude process to load the updated code."
-
-web:
-	@if command -v $(PNPM) >/dev/null 2>&1; then \
-		pkg=$(PNPM); flags="--frozen-lockfile"; \
-	elif command -v $(NPM) >/dev/null 2>&1; then \
-		pkg=$(NPM); flags="--no-package-lock"; \
-	else \
-		echo "error: neither '$(PNPM)' nor '$(NPM)' found in PATH; cannot build the web viewer" >&2; \
-		exit 1; \
-	fi; \
-	echo "==> Building web viewer bundle with $$pkg..."; \
-	cd $(WEB_DIR) && $$pkg install $$flags && $$pkg run build
-
-build: web
-	$(UV) build
-	$(UV) run .claude/skills/publish/scripts/verify_dist.py
-
-lint: ruff-check typecheck imports
-
-ruff-check:
-	$(RUFF) check .
-
-format:
-	$(RUFF) check --fix .
-	$(RUFF) format .
-
-format-check:
-	$(RUFF) format --check .
-
-typecheck:
-	$(TY) check
-
-imports:
-	$(IMPORT_LINT)
-
-test:
-	$(PYTEST) -m "not network" --ignore=tests/blood
-
-test-network:
-	$(PYTEST) -m "network"
+	UV_TOOL_BIN_DIR="$${UV_TOOL_BIN_DIR:-$(PREFIX)/bin}" UV="$(UV)" scripts/blood-compare install

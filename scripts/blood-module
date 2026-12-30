@@ -1,11 +1,10 @@
 #!/bin/sh
-# Isolate selected modules, or build a test driver against the same locked dependencies.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 compiler=${BLOOD:-"$root/build/toolchain/blood"}
 compiler=$(command -v "$compiler") || { echo "Run scripts/blood-bootstrap first" >&2; exit 1; }
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
-export BLOOD_TOOLCHAIN=local KLAUDE_ASSETS="$root/src/klaude_code"
+export BLOOD_TOOLCHAIN=local KLAUDE_ASSETS="$root/assets"
 export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/blood"}
 export BLOOD_PKG_CACHE=${BLOOD_PKG_CACHE:-"$BLOOD_CACHE_DIR/v1/pkgs"}
 stage=$(mktemp -d "${TMPDIR:-/tmp}/klaude-module.XXXXXXXX")
@@ -23,7 +22,6 @@ if [ "${1-}" = --driver ]; then
 fi
 
 if [ -n "$driver" ] && [ "$#" = 0 ]; then
-    # Reuse the full program with the test's service wiring and entry point.
     cp -R "$root/blood/." "$stage/src/"
     cp "$driver" "$stage/src/driver.blood"
 else
@@ -43,7 +41,6 @@ else
         [ -f "$file" ] || continue
         sources="$sources \"$file\","
     done
-    # The headless CLI probe substitutes the peer service with libc getpid.
     extra=""
     if [ -f driver.blood ] && grep -q '= "getpid"' driver.blood; then extra='"getpid", '; fi
     sed -e "s|^        common: Link .*|        common: Link { c_sources: [$sources], libs: [\"curl\"] }|" \
@@ -51,7 +48,6 @@ else
 fi
 cd "$stage/src"
 if [ -n "$driver" ]; then
-    # Give the driver the same visibility as the module it exercises.
     entry=$(awk '/^namespace / { ns=$2 } /^pub fn main\(/ { print ns ".main" }' driver.blood)
     if [ "$entry" != "klaude.main" ]; then
         sed "s/entry: \"klaude.main\"/entry: \"$entry\"/" package.blood > package.tmp

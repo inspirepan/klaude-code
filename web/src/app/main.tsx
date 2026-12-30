@@ -1,11 +1,9 @@
-/** Entry point: hash routing over the forked trajectory view. */
-
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../theme/base.css'
-import '../theme/fonts.css' // klaude: Paper Mono @font-face
+import '../theme/fonts.css'
 import '../theme/design-platform.css'
-import '../theme/gradient-shadow-text.css' // klaude: defines the --dsw-font-* composites the trajectory CSS consumes
+import '../theme/gradient-shadow-text.css'
 import '../theme/scrollbar.css'
 import '../theme/shiki.css'
 import './main.css'
@@ -49,7 +47,6 @@ function useRoute(): Route {
   return route
 }
 
-/** The hand-written snapshot, so the ledger renders with no server running. */
 function FixturePage() {
   const [actualDuration, setActualDuration] = useActualDuration()
   return (

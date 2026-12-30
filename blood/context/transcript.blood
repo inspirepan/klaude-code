@@ -147,7 +147,6 @@ priv fn ctx_block_size(text: str) -> u64 {
     if text.is_empty() { 0 } else { text_tokens(text) + 2 }
 }
 
-// Keep the checkpoint and latest operator input until after tool chatter.
 priv fn ctx_fit_blocks(mut blocks: Vec<CtxBlock>, budget: u64) {
     let used: u64 = 0
     for block in blocks { used += block.tokens }

@@ -1,5 +1,3 @@
-/* Session list page. Density mirrors the ledger: 26px rows, 12px type,
- * upstream alias tokens only (decision #1 — no new palette). */
 .page {
   display: flex;
   flex-direction: column;
@@ -7,9 +5,6 @@
   min-height: 0;
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1);
-  /* The composite --dsw-font-* tokens live in upstream's deepsuite
-   * theme/global.css, which the fork did not copy; the fallback keeps the page
-   * at ledger density either way (see VENDOR.md open items). */
   font: var(--dsw-font-xxs-12, 400 12px / 18px var(--dsw-font-family));
 }
 
@@ -95,7 +90,6 @@
   opacity: 0.55;
 }
 
-/* Working sessions carry the live emphasis. */
 .row[data-working='true'] .title {
   font-weight: 600;
 }
@@ -176,7 +170,6 @@
   font-size: 10px;
 }
 
-/* Category supplies the role; execution remains visible in the label. */
 .state {
   display: inline-flex;
   flex: none;
@@ -241,8 +234,6 @@
   font-size: 10px;
 }
 
-/* Sub-agent type, from the child's meta or the parent's spawn row. Only child
- * rows carry one, so it reads as the prefix of the description beside it. */
 .agent {
   flex: none;
   padding: 1px 5px;
@@ -263,9 +254,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Right-aligned with a floor width, so the counts line up down the column. */
 .messages {
-  /* Own column between model and time: fixed width so counts line up across rows. */
   width: 64px;
   margin-left: 10px;
   text-align: right;

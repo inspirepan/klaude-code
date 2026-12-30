@@ -1,10 +1,9 @@
 #!/bin/sh
-# Stage one relocatable layout for both archives and local installs.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 binary="$root/build/klaude"
-assets=${KLAUDE_ASSETS:-"$root/src/klaude_code"}
+assets=${KLAUDE_ASSETS:-"$root/assets"}
 out=
 prefix=
 usage() { echo "Usage: scripts/blood-package [--binary FILE] [--output-dir DIR | --prefix DIR]"; }
@@ -48,7 +47,7 @@ stage="$work/stage"
 share="$stage/share/klaude-code"
 mkdir -p "$stage/bin" "$share/licenses/blood" "$work/home"
 install -m 755 "$binary" "$stage/bin/klaude"
-install -m 644 "$root/LICENSE" "$root/web/LICENSE.deepseek-harness" "$share/licenses/"
+install -m 644 "$root/LICENSE" "$root/web/LICENSE.deepseek-harness" "$root/web/src/theme/fonts/OFL-PaperMono.txt" "$root/THIRD_PARTY_NOTICES.md" "$share/licenses/"
 install -m 644 "$tc/LICENSE" "$tc/THIRD-PARTY-NOTICES.md" "$tc/UNICODE-LICENSE.txt" "$share/licenses/blood/"
 
 asset() {
@@ -61,7 +60,6 @@ for name in base-system-prompt base-system-prompt-gpt following-conventions-prom
             git-workspace-hygiene-prompt visual-explanation-prompt; do
     asset "prompts/system/$name.md"
 done
-# Use the same tool and subagent resources the native prompt builder declares.
 sed -nE 's/^[[:space:]]*"(resource|prompt_file)": "((tool|prompts)\/[a-zA-Z0-9_/-]+\.md)",?$/\2/p' \
     "$root/blood/prompts/declarations.blood" > "$work/prompts"
 [ -s "$work/prompts" ] || fail "missing tool and subagent resource declarations"
@@ -84,7 +82,6 @@ for ext in js css; do
     [ -n "$entry" ] && [ -s "$share/server/web/$entry" ] || fail "missing Web .$ext entry; run make web"
 done
 
-# Probe only the staged layout, with no inherited assets, credentials or interpreter paths.
 probe() (cd "$work/home" && env -i HOME="$work/home" PATH="$stage/bin" "$stage/bin/klaude" "$@")
 [ "$(probe --version)" = "klaude-code $version" ] || fail "binary version differs from $version"
 probe models --all --json >/dev/null
@@ -92,12 +89,18 @@ probe models --all --json >/dev/null
 if [ -n "$prefix" ]; then
     mkdir -p "$destination/bin" "$destination/share"
     [ ! -d "$destination/bin/klaude" ] || fail "bin/klaude is a directory"
+    web="$destination/share/klaude-code/server/web"
+    mv "$share/server/web" "$work/web"
     cp -R "$share" "$destination/share/"
+    if [ -e "$web" ] || [ -L "$web" ]; then mv "$web" "$work/previous-web"; fi
+    if ! mv "$work/web" "$web"; then
+        if [ -e "$work/previous-web" ]; then mv "$work/previous-web" "$web"; fi
+        fail "could not install the Web viewer"
+    fi
     mv -f "$stage/bin/klaude" "$destination/bin/klaude"
     echo "Installed $destination/bin/klaude"
 else
     name="klaude-code-$version-$platform.tar.gz"
-    # Keep archive bytes independent of host account, directory order and build time.
     (
         cd "$stage"
         TZ=UTC find bin share -exec touch -t 197001010000.00 {} +

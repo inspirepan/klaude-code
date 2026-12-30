@@ -54,7 +54,6 @@ priv fn session_prefix_lines(events: Vec<std.json.Value>, until_index: i64) -> V
     scan.active
 }
 
-// Only model input replaces the compacted prefix and repairs interrupted calls.
 pub fn messages_until(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.json.Value> {
     let lines = session_prefix_lines(events, until_index)
     let messages: Vec<std.json.Value> = []

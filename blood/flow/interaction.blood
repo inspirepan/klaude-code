@@ -17,7 +17,6 @@ pub enum Answer {
     Form(FormAnswer)
 }
 
-/// The first matching reply wins. Only the owning turn can consume it.
 pub struct Interaction {
     priv id: str
     priv prompt: Prompt

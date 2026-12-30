@@ -27,7 +27,6 @@ priv fn prompt_templates(home: str, work_dir: str) -> std.json.Value needs { std
     templates
 }
 
-// Strip shell-style quotes without evaluating expansions or running a shell.
 priv fn prompt_template_args(raw: str) -> Vec<str> {
     let args: Vec<str> = []
     let word = ""

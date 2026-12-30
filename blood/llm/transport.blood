@@ -23,7 +23,6 @@ priv fn llm_transport(mut request: std.json.Value, url: str) needs { std.sys.Env
     if official && (std.sys.Env.var("KLAUDE_OPENAI_ZSTD") ?? "1") != "0" { json.set(mut request, "zstd", json.b(true)) }
 }
 
-/// Keep the logical body available for retries and cache accounting.
 pub fn http_body(req: std.json.Value) -> HttpBody {
     let body = json.get(req, "body")
     let raw = body.as_str() ?? body.encode()

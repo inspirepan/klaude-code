@@ -10,7 +10,6 @@ priv fn file_patch_header(s: str) -> str {
     ""
 }
 
-// Group repeated updates in first-appearance order, before touching disk.
 priv fn file_patch_groups(text: str) -> Vec<FileGroup> fails { FileError } {
     let lines = file_lf(text).trim().split("\n")
     if lines.is_empty() || !lines[0].starts_with("*** Begin Patch") {
@@ -132,7 +131,6 @@ priv fn file_patch_line(mut result: str, mut first: bool, line: str) {
     result.push(line)
 }
 
-// Match against the untouched input. Keep context verbatim even on a fuzzy match.
 priv fn file_patch_update(before: str, body: Vec<str>, initial: u64) -> str fails { FileError } {
     let lines = before.split_views("\n")
     let cursor: u64 = 0

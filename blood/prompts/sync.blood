@@ -36,7 +36,6 @@ priv fn prompt_save_manifest(path: str, manifest: std.json.Value) needs { std.sy
     std.sys.Fs.write_atomic(path, text)?
 }
 
-// Python hashes relative paths in lexical order, including empty directories.
 priv fn prompt_tree_entries(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let pending: Vec<str> = [""]
     let entries: Vec<str> = []
@@ -158,7 +157,6 @@ priv fn prompt_sync_one(source: str, dest: str, name: str, mut manifest: std.jso
     let staged = "$temp/new"
     let backup = "$temp/backup-$name"
     std.sys.Fs.create_dir_mode(temp, 448)?
-    // Never clean a backup if the rollback itself failed.
     errdefer {
         if !(std.sys.Fs.exists(backup) ?? true) { std.sys.Fs.remove_tree(temp) ?? () }
     }

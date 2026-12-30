@@ -50,7 +50,6 @@ priv fn session_duplicate(index: Flush, entry: std.json.Value, users: bool, task
     }
 }
 
-// Retry against physical rows. A withdrawn input is still a delivered transport ID.
 priv fn session_flush_inputs(dir: str, entries: Vec<std.json.Value>, users: bool = true, tasks: bool = true) -> Flush needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = session_open_log(dir)?
     defer std.sys.Fs.close(move fd)?

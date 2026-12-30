@@ -1,7 +1,5 @@
 namespace tui
 
-// Hidden entries never close a visible run. Warnings and peer updates share
-// the tool gutter, even when reasoning is collapsed between them.
 @derive(Copy, Eq)
 priv enum TuiGroup { Empty, Tools, Text }
 

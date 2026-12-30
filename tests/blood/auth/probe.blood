@@ -28,7 +28,6 @@ priv fn probe_prepare(home: str, model: std.json.Value, token_url: str) -> std.j
     }
 }
 
-// Built only in a temporary package. All token requests are pinned to the test server.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock,
     std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let home = kc.home()

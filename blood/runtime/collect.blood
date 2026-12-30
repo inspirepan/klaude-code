@@ -1,6 +1,5 @@
 namespace runtime
 
-/// Owned processes and pending reports outlive foreground turns.
 pub struct SessionJobs {
     pub tasks: Vec<tasks.Record> = []
     pub shells: Vec<shell.Task> = []
@@ -12,7 +11,6 @@ pub struct SessionJobs {
     pub metadata: std.json.Value = .Null
 }
 
-/// Parents are opened before their children and are never removed ahead of them.
 pub fn Live.belongs(live: Live, root: u64, child: u64) -> bool {
     let current = child
     while current > root {
@@ -30,7 +28,6 @@ priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, fo
     let .Some(idx) = live.chats[i].task_index(run.task) else { return }
     let activity = std.mem.take(mut live.chats[j].jobs.activity)
     for event in activity { tasks.apply_activity(mut live.chats[i].jobs.tasks[idx], event) }
-    // Reverse collection carries each descendant's terminal events up once.
     if run.terminal {
         let output = std.mem.take(mut live.chats[j].terminal.events)
         live.chats[i].terminal.events.append_move(move output)
@@ -68,7 +65,6 @@ priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, fo
     if release {
         live.release(mut locks, j)
     } else {
-        // An idle child remains addressable until its owner exits.
         live.chats[j].jobs.child = .None
         live.chats[j].step.stream = llm.new_stream(.Null)
         live.chats[j].save()
@@ -83,7 +79,6 @@ pub fn Live.collect(mut live: Live, mut locks: sessions.Locks) needs { Engine } 
     }
 }
 
-/// Revoke each pending approval before sending the close acknowledgement.
 pub fn Live.close_branch(mut live: Live, mut locks: sessions.Locks, root: u64) needs { Engine } {
     if root >= live.chats.len() { return }
     for j in root..live.chats.len() {

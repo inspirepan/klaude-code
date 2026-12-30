@@ -78,7 +78,6 @@ priv fn retrieval_void_tag(name: str) -> bool {
     }
 }
 
-// Tags carry byte offsets into the original document. No DOM or recursive descent.
 priv fn retrieval_html_tag(source: str, start: u64) -> RetrievalTag {
     if source.matches_at(start, "<!--") {
         let end = source.find_from("-->", start + 4) ?? return RetrievalTag { after: source.len }

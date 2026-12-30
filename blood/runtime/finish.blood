@@ -50,7 +50,6 @@ priv fn Chat.usage(mut c: Chat, usage: std.json.Value) needs { std.sys.Fs, std.s
     let used = json.get(tokens, "context_size").as_u64() ?? json.u64(tokens, "total_tokens")
     let val = json.obj([("used", json.u(used))])
     let size = json.u64(tokens, "context_limit")
-    // T3's v2 decoder requires both counters. An unknown context window is not zero.
     if size == 0 { return }
     json.set(mut val, "size", json.u(size))
     if json.get(usage, "total_cost").is_number() {

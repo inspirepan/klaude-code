@@ -45,13 +45,11 @@ priv fn file_image_store(data: [u8], mime: str, root: str, session_id: str, for_
         ("byte_size", json.u(data.len)), ("sha256", json.s(digest)), ("frozen", json.b(true))])
 }
 
-// Try the source format first. Retain animations and never enlarge an in-budget snapshot.
 priv fn file_image_normalize(data: [u8], header: image.Header) -> image.NormalizeResult fails { image.Error } {
     let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
     let large = header.w > 8000 || header.h > 8000
     if header.format == .Gif && !large && data.len <= FILE_INLINE_BYTES { return .Unchanged }
     let pixels = image.decode(data, caps)?
-    // RGBA8 re-encoding would discard the source palette, grayscale layout or 16-bit precision.
     if !large && data.len <= FILE_INLINE_BYTES && header.format == .Png &&
         (header.channels < 3 || data[24] != 8) { return .Unchanged }
     let size = data.len
@@ -106,7 +104,6 @@ priv fn file_image_reply(data: [u8], root: str, session_id: str, prefix: str, fo
     FileReply { output, parts: [part], extra }
 }
 
-// Freeze user attachments at insertion, before a later turn can read a changed file.
 pub fn freeze_input(image: std.json.Value, root: str, session_id: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let part = if image.is_str() { json.obj([("type", json.s("image_file")), ("file_path", image.clone())]) } else { image.clone() }
@@ -129,7 +126,6 @@ priv fn file_read_image(path: str, st: std.sys.Stat, root: str, session_id: str,
     reply
 }
 
-// Crop before scaling, preserving the caller's original pixel coordinates.
 priv fn file_look_at_local(args: std.json.Value, root: str, session_id: str) -> FileReply
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
     file_validate(args, ["file_path", "question"])?
@@ -179,7 +175,6 @@ priv fn file_look_at_local(args: std.json.Value, root: str, session_id: str) -> 
     file_image_reply(png.view_of(), root, session_id, note, false)?
 }
 
-/// On success, send parts[0] with the question and prepend output_text to the model answer.
 pub fn prepare_look_at(args: std.json.Value, work_dir: str, session_id: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let reply = try { file_look_at_local(args, work_dir, session_id)? } catch {

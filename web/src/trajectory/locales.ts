@@ -1,9 +1,5 @@
-/** `trajectory` namespace dictionaries for the complete trajectory surface. */
-
-/** Dictionary namespace owned by this plugin. */
 export const NS = 'trajectory'
 
-/** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
   'view.trajectory': '轨迹',
   'toolbar.aria': '轨迹工具栏',
@@ -26,7 +22,7 @@ export const zh = {
   'kind.message': '消息',
   'kind.assistant': '助手',
   'kind.tool': '工具',
-  'kind.rewind': '回退', // klaude: UX spec D2 row kinds (nested-call kind dropped)
+  'kind.rewind': '回退',
   'kind.btw': '侧问',
   'kind.sub': '子项',
   'column.input': '输入',
@@ -152,7 +148,7 @@ export const zh = {
   'details.provider': '提供方',
   'details.model': '模型',
   'details.toolCalls': '工具调用',
-  'details.subAgentSession': '打开子会话轨迹', // klaude: UX spec D4 (nested-call count row dropped)
+  'details.subAgentSession': '打开子会话轨迹',
   'details.error': '错误',
   'details.failure.auth': 'API 密钥无效',
   'details.retry': '重试',
@@ -182,15 +178,10 @@ export const zh = {
   'layout.compactionInterrupted': '上下文压缩在完成前被中断。',
 } as const
 
-/** The trajectory dictionary key union. */
 export type TrajectoryKey = keyof typeof zh
 
-// klaude: the ui-slots LocaleNamespaceMap augmentation is dropped and the
-// namespace-bound translator becomes the flat local signature in src/locale.ts
-/** Namespace-bound translator threaded through trajectory presentation code. */
 export type { TrajectoryTranslate } from '../locale.ts'
 
-/** English dictionary, checked complete against the Chinese source of truth. */
 export const en: Record<TrajectoryKey, string> = {
   'view.trajectory': 'Trajectory',
   'toolbar.aria': 'Trajectory toolbar',
@@ -213,7 +204,7 @@ export const en: Record<TrajectoryKey, string> = {
   'kind.message': 'Message',
   'kind.assistant': 'ASSISTANT',
   'kind.tool': 'TOOL',
-  'kind.rewind': 'REWIND', // klaude: UX spec D2 row kinds (nested-call kind dropped)
+  'kind.rewind': 'REWIND',
   'kind.btw': 'BTW',
   'kind.sub': 'Sub',
   'column.input': 'Input',
@@ -339,7 +330,7 @@ export const en: Record<TrajectoryKey, string> = {
   'details.provider': 'Provider',
   'details.model': 'Model',
   'details.toolCalls': 'Tool calls',
-  'details.subAgentSession': 'Open sub-agent session', // klaude: UX spec D4 (nested-call count row dropped)
+  'details.subAgentSession': 'Open sub-agent session',
   'details.error': 'Error',
   'details.failure.auth': 'API key is invalid',
   'details.retry': 'Retry',

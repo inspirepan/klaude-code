@@ -1,5 +1,3 @@
-/** Incremental full-text index for the trajectory ledger. */
-
 import type { TrajectoryTurnModel } from './layout.ts'
 import type { TrajectoryCellProps } from './trajectory-record.ts'
 import { trajectoryRecordId } from './trajectory-record.ts'
@@ -72,16 +70,10 @@ function recordSources(
   ]
 }
 
-/** Session-view-local index that reparses Markdown only when one record's source changes. */
 export class TrajectorySearchIndex {
   private readonly entries = new Map<string, SearchEntry>()
   private layouts: readonly (readonly TrajectoryTurnModel[])[] | undefined
 
-  /**
-   * Incrementally synchronize one or more current trajectory layout slices.
-   * @param layouts - Finalized and optional streaming layouts from the same view.
-   * @returns Whether the indexed layout version changed.
-   */
   update(layouts: readonly (readonly TrajectoryTurnModel[])[]): boolean {
     if (this.layouts === layouts) return false
     this.layouts = layouts
@@ -116,11 +108,6 @@ export class TrajectorySearchIndex {
     return true
   }
 
-  /**
-   * Match a query against the latest committed index version.
-   * @param query - Space-separated case-insensitive search terms.
-   * @returns Matching stable record identities, or `null` without a query.
-   */
   search(query: string): ReadonlySet<string> | null {
     const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
     if (terms.length === 0) return null

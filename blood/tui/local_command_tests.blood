@@ -1,5 +1,26 @@
 namespace tui
 
+test "exit ignores foreground shell cleanup but confirms active commands and background tasks" {
+    let ui = new("", "/work", "main")
+    let activity = flow.Activity { shells: 1 }
+    live(mut ui, false, Live { work: session_work(activity, "main") })
+    assert tui_task_status(ui) == ""
+    assert tui_exit(mut ui) is .Exit { eof: false }
+    set_busy(mut ui, true)
+    assert tui_exit(mut ui) is .None
+    assert ui.surface is .Exit(false)
+    ui.surface = .Prompt
+    set_busy(mut ui, false)
+    tasks(mut ui, [Task { task_id: "s", kind: .Shell, status: "running" }])
+    assert tui_task_status(ui) == "1 background shell running"
+    assert tui_exit(mut ui) is .None
+    assert ui.surface is .Exit(false)
+    tasks(mut ui, [])
+    ui.live.work = tui_work_snapshot(json.parse(r#"{"owned":{"active_agents":1}}"#))
+    assert tui_task_status(ui) == "1 agent running"
+    assert has_active_work(ui)
+}
+
 test "foreground shell events, escaped raw envelopes and replay have the same transcript" {
     let ui = new("", "/work", "s")
     let events = json.items(json.parse(r#"[

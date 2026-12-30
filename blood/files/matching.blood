@@ -23,7 +23,6 @@ priv fn file_edit_key(line: str, unicode: bool) -> str {
     if unicode { file_punctuation(trimmed) } else { trimmed }
 }
 
-// Unlike Edit's substring pass, a whitespace-tolerant match covers whole lines.
 priv fn file_whitespace_matches(before: str, search: str, unicode: bool) -> Vec<diff.MatchSpan> {
     let lines = before.lines_views()
     let wanted: Vec<str> = []

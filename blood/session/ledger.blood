@@ -27,7 +27,6 @@ pub fn operator_input(data: std.json.Value) -> bool {
     (source == "" || source == "user") && !auto_user(data)
 }
 
-// Ordinals include removed lines so prepending an earlier page never renumbers a turn.
 pub fn ordinals(events: Vec<std.json.Value>) -> Vec<Ordinal> {
     let out: Vec<Ordinal> = []
     let turn: u64 = 0

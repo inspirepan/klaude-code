@@ -1,8 +1,3 @@
-/**
- * Trajectory list fold: expand assistant blocks, attach usage to Message,
- * own-duration times, in-flight partial/runningCalls, and group descriptions.
- */
-// klaude: upstream cross-package imports -> the local flattened contract
 import type {
   AssistantBlock,
   AssistantMessageNode,
@@ -23,20 +18,17 @@ import { formatElapsedSeconds } from './trajectory-record.ts'
 import type { TrajectoryTranslate } from './locales.ts'
 import { COMPACTION_INTERRUPTED_ERROR } from './copy-codes.ts'
 
-/** One Message or Step group inside a turn. */
 export interface TrajectoryGroupModel {
   title: string
   description?: string
   cells: readonly TrajectoryCellProps[]
 }
 
-/** One sticky turn, or a standalone compaction section between turns. */
 export interface TrajectoryTurnModel {
   turn: number | null
   groups: readonly TrajectoryGroupModel[]
 }
 
-/** Snapshot slice the trajectory view folds. */
 export interface TrajectoryLayoutInput {
   nodes: TrajectorySnapshot['eventNodes']
   eventLocations?: ReadonlyMap<number, ConversationLocation>
@@ -54,7 +46,6 @@ interface UsageLike {
   reasoningTokens?: number
 }
 
-/** Cell plus absolute ms for group wall-span descriptions. */
 interface LaidCell {
   cell: TrajectoryCellProps
   absTime: number | null
@@ -121,8 +112,6 @@ function inputCellDetail(node: InputNode, t: TrajectoryTranslate): Pick<
   | 'timeSeconds'
   | 'startedAt'
 > {
-  // An empty text block yields an empty preview; treat it as absent so an
-  // image-bearing record still labels its row instead of rendering blank.
   const preview = previewContent(node.content)
   const previewMarkdown = preview === '' ? undefined : preview
   const images = imageBlockCount(node.content)
@@ -140,12 +129,6 @@ function inputCellDetail(node: InputNode, t: TrajectoryTranslate): Pick<
   }
 }
 
-/**
- * Fold a snapshot into turn → Message/Step groups with expanded cells.
- * @param input - nodes plus in-flight partial/runningCalls.
- * @param t - Trajectory locale translator.
- * @returns turns ordered by first appearance.
- */
 export function deriveTrajectoryLayout(
   input: TrajectoryLayoutInput,
   t: TrajectoryTranslate,
@@ -368,8 +351,6 @@ export function deriveTrajectoryLayout(
     }
     const { node, nodeIndex: i } = entry
     if (node.kind === 'user') {
-      // user/message has no turn on the wire; enclose it in the next assistant
-      // (or partial) turn, else open the turn after the last assistant.
       const turn = enclosingUserTurn(followingAssistants[i], partial, lastAssistantTurn)
       pushMessage(turn, {
         absTime: finiteTime(node.time),
@@ -430,8 +411,6 @@ export function deriveTrajectoryLayout(
       continue
     }
     if (node.kind === 'compaction') {
-      // Chat owns the human-facing compaction marker. It contributes no
-      // duplicate trajectory cell, but still advances the duration cursor.
       prevAbsTime = finiteTime(node.time) ?? prevAbsTime
       continue
     }
@@ -518,7 +497,6 @@ export function deriveTrajectoryLayout(
     else for (const laid of laidList) pushMessage(call.turn, laid)
   }
 
-  // Orphan turn-0 cells (orphaned tools) fold into Turn 1.
   const prologue = turns.get(0)
   if (prologue !== undefined) {
     turns.delete(0)
@@ -540,14 +518,6 @@ export function deriveTrajectoryLayout(
   ].sort((left, right) => firstCellIndex(left) - firstCellIndex(right))
 }
 
-/**
- * Append the changing in-flight assistant cells to a stable finalized layout.
- * @param turns - Finalized layout derived with an empty-block partial anchor.
- * @param partial - Current in-flight assistant projection.
- * @param lastIndex - Highest cell index in the finalized layout.
- * @param t - Trajectory locale translator.
- * @returns The original layout without a partial, otherwise a layout sharing every unaffected turn.
- */
 export function appendTrajectoryPartialLayout(
   turns: readonly TrajectoryTurnModel[],
   partial: TrajectorySnapshot['partial'],
@@ -571,7 +541,6 @@ export function appendTrajectoryPartialLayout(
   const turnIndex = turns.findIndex(turn => turn.turn === streamed.turn)
   if (turnIndex === -1) return [...turns, streamed]
   const current = turns[turnIndex]
-  /* v8 ignore next -- findIndex proved the dense array position exists. */
   if (current === undefined) return turns
   const groups = [...current.groups]
   for (const streamedGroup of streamed.groups) {
@@ -581,7 +550,6 @@ export function appendTrajectoryPartialLayout(
       continue
     }
     const group = groups[groupIndex]
-    /* v8 ignore next -- findIndex proved the dense array position exists. */
     if (group === undefined) continue
     const streamedCallIds = new Set(
       streamedGroup.cells.flatMap(cell => cell.callId === undefined ? [] : [cell.callId]),
@@ -628,7 +596,6 @@ function toTurnModel(
   return { turn, groups }
 }
 
-/** Chronological section position from the fold's monotonically assigned cell indexes. */
 function firstCellIndex(turn: TrajectoryTurnModel): number {
   return Math.min(
     ...turn.groups.flatMap(group => group.cells.map(cell => cell.index)),
@@ -636,14 +603,11 @@ function firstCellIndex(turn: TrajectoryTurnModel): number {
   )
 }
 
-/** Wall-span duration + tool histogram, e.g. `1.5 s bash×6`. */
 function groupDescription(
   laid: readonly LaidCell[],
   t: TrajectoryTranslate,
 ): string | undefined {
   const parts: string[] = []
-  // Tool rows contribute start (absTime) and end (start + own duration) so a
-  // single Tool cell still spans call→result for the group wall clock.
   const times: number[] = []
   for (const l of laid) {
     if (l.absTime === null || !Number.isFinite(l.absTime)) continue
@@ -679,13 +643,11 @@ function formatGroupDuration(
   return formatElapsedSeconds(seconds, t)
 }
 
-/** Own-duration seconds from two epoch-ms stamps; null when either is unusable. */
 function durationSeconds(later: number, earlier: number | null): number | null {
   if (earlier === null || !Number.isFinite(later) || !Number.isFinite(earlier)) return null
   return Math.max(0, (later - earlier) / 1000)
 }
 
-/** Epoch-ms usable as an absolute time, else null. */
 function finiteTime(time: number | null | undefined): number | null {
   return typeof time === 'number' && Number.isFinite(time) ? time : null
 }
@@ -720,9 +682,6 @@ function expandAssistant(
     .join('\n\n')
   const message: TrajectoryCellProps = {
     index: ++index,
-    // klaude: identity keyed on the durable events.jsonl line instead of
-    // turn/step — prepending an older page renumbers turns, and row keys must
-    // survive it (seq = line_index * 8 + 1, src/adapter/seq.ts)
     recordId: `assistant\u0000${node.seq}`,
     kind: 'message',
     sourceSeq: node.seq,
@@ -752,7 +711,6 @@ function expandAssistant(
   out.push({ absTime: nodeAbs, cell: message })
 
   for (const block of node.blocks) {
-    // Text and reasoning belong to the one Assistant record emitted above.
     if (block.kind !== 'tool-call') continue
     const result = results.get(block.callId)
     const toolDuration = streaming || result === undefined
@@ -840,9 +798,6 @@ function sourceBlock(value: unknown): TrajectorySourceBlock {
     && typeof block.attachment === 'object' && block.attachment !== null
     && typeof (block.attachment as Record<string, unknown>).attachmentId === 'string'
   ) {
-    // Session-log content is validated into core ContentBlocks by the
-    // Conversation node assembly; the `attachmentId` guard only keeps
-    // wire-shaped 'other' blocks with an unrelated `attachment` member out.
     return { type, content: '', attachment: block.attachment as ImageAttachmentRef }
   }
   return { type, content: stringifySourceValue(value) }
@@ -857,10 +812,6 @@ function stringifySourceValue(value: unknown): string {
   return json || String(value)
 }
 
-/**
- * Turn that encloses a user/message: next assistant turn, else the
- * in-flight partial, else the turn after the last finalized assistant (or 1).
- */
 function enclosingUserTurn(
   followingAssistant: AssistantMessageNode | undefined,
   partial: TrajectorySnapshot['partial'],
@@ -920,7 +871,6 @@ function enclosingPromptTurn(
   return partial?.turn ?? 1
 }
 
-/** Earliest raw turn represented by the selected trajectory branch. */
 function firstVisibleTurn(
   nodes: TrajectorySnapshot['eventNodes'],
   partial: TrajectorySnapshot['partial'],
@@ -934,7 +884,6 @@ function firstVisibleTurn(
   return turns.length === 0 ? 1 : Math.min(...turns)
 }
 
-/** Copy provider usage onto a Message cell when present. */
 function attachUsage(cell: TrajectoryCellProps, usage: UsageLike | undefined): void {
   if (usage === undefined) return
   if (usage.inputTokens !== undefined) cell.input = usage.inputTokens
@@ -977,9 +926,6 @@ function collectCallIds(
   return ids
 }
 
-
-
-/** Interleave each tool cell's nested child calls right after it, reindexing followers. */
 function withSubCalls(laidList: LaidCell[], t: TrajectoryTranslate): LaidCell[] {
   if (!laidList.some(laid => laid.subCalls !== undefined && laid.subCalls.length > 0)) return laidList
   const out: LaidCell[] = []
@@ -994,7 +940,6 @@ function withSubCalls(laidList: LaidCell[], t: TrajectoryTranslate): LaidCell[] 
   return out
 }
 
-/** Sub-dispatch cells for one run_code parent, in start order (running = null duration). */
 function expandSubCalls(
   subs: readonly ToolCallBlock[] | undefined,
   startIndex: number,
@@ -1012,8 +957,6 @@ function expandSubCalls(
       callId: sub.callId,
       cell: {
         index: ++index,
-        // klaude: the upstream nested-call kind is dropped (UX spec D2); klaude has no
-        // run_code sub-dispatch, so a nested call renders as an ordinary tool
         kind: 'tool',
         callId: sub.callId,
         ...(settled
@@ -1032,8 +975,6 @@ function expandSubCalls(
             isError: sub.isError,
           }
           : {}),
-        // The code-dispatch start/settle pair carries per-sub-call wall time;
-        // a running (unsettled) or pre-pair log entry shows the em dash.
         timeSeconds: settled ? durationSeconds(sub.time, sub.callTime) : null,
         startedAt: settled
           ? finiteTime(sub.callTime)

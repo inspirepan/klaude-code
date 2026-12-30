@@ -1,6 +1,5 @@
 namespace tui
 
-// Keep each terminal line self-contained, including OSC 8 and SGR attributes.
 priv struct TuiInline {
     width: u64
     theme: TuiTheme
@@ -42,7 +41,6 @@ priv fn tui_inline_piece(mut out: TuiInline, text: str, code: bool) {
     if href { out.line.push("\x1b]8;;\x1b\\") }
 }
 
-// Rich wraps Latin words at spaces and permits wrapping within long CJK runs.
 priv fn tui_inline_text(mut out: TuiInline, text: str, code: bool) {
     let at = 0u64
     while at < text.len() {

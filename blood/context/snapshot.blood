@@ -1,6 +1,5 @@
 namespace ctx
 
-// Match the original sorted, UTF-8 JSON hash format. Never keep the source text in the snapshot.
 priv fn ctx_hash_json(mut out: str, value: std.json.Value) {
     if value.is_object() {
         let keys = json.keys(value)
@@ -50,7 +49,6 @@ priv fn ctx_hash_part(part: std.json.Value) -> std.json.Value {
     clean.finish()
 }
 
-// A developer block belongs to its user/tool anchor, including attachments before the first tool result.
 priv fn ctx_hash_attachments(messages: Vec<std.json.Value>) -> Vec<CtxAttachment> {
     let attached: Vec<CtxAttachment> = []
     for msg in messages { attached.push(CtxAttachment { role: json.str(msg, "role") }) }
@@ -140,7 +138,6 @@ pub struct CacheSnapshot {
     priv prefix: Option<PromptPrefix> = .None
 }
 
-/// Keep only digests, lengths and public labels. Restored sessions lack the original prefix.
 pub fn cache_snapshot(model: std.json.Value, messages: Vec<std.json.Value>, image_hashes: std.json.Value,
                       prompt: flow.ModelPrompt) -> CacheSnapshot {
     let names: Vec<str> = []

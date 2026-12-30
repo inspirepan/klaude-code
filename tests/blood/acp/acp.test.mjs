@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ const toolOutput = (request, id) => request.body.messages.findLast((m) => m.role
 const write = (id, file_path) => ({ id, name: "Write", args: { file_path, content: "only if approved\n" } });
 
 test("bad frames, unsupported calls and invalid submissions leave the connection usable", async (t) => {
-  const c = await fixture(t, false);
+  const c = await fixture(t, { initialize: false });
   c.proc.stdin.write("{bad json}\n");
   await c.reply(null, -32700);
   await c.reply(c.request("session/list", {}, 0), -32600);
@@ -411,6 +411,37 @@ test("closing with held prompts cancels them before restart, replay preserves ID
   await c.idle(sessionId);
 });
 
+test("manual commands use the session directory and only expand when explicitly invoked", async (t) => {
+  const c = await fixture(t);
+  const cwd = join(c.cwd, "second workspace");
+  const dir = join(cwd, ".claude/skills/inspect");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---
+name: inspect
+description: Manual inspection
+disable-model-invocation: true
+metadata:
+  klaude-command: "true"
+---
+Read the local manifest first.`);
+  const sid = await c.session({ cwd });
+  await c.reply(c.prompt(sid, "/inspect/log.txt mentions /inspect"));
+  const first = await c.model();
+  assert.doesNotMatch(JSON.stringify(first.body), /Manual inspection|Read the local manifest first/);
+  first.finish("ready");
+  await c.idle(sid);
+  await c.reply(c.prompt(sid, "/inspect now"));
+  const second = await c.model();
+  assert.match(JSON.stringify(second.body.messages), /Read the local manifest first/);
+  second.tools(write("separate", "result.txt"));
+  (await c.permission(sid, "separate")).allow();
+  const done = await c.model();
+  assert.equal(readFileSync(join(cwd, "result.txt"), "utf8"), "only if approved\n");
+  assert.equal(existsSync(join(c.cwd, "result.txt")), false);
+  done.finish("done");
+  await c.idle(sid);
+});
+
 test("out-of-order approvals only affect their session, even with the same tool call ID", async (t) => {
   const c = await fixture(t);
   const a = await c.session();
@@ -655,7 +686,6 @@ for (const method of ["session/cancel", "session/close"]) {
     assert.equal(revoke.params.requestId, pending.id);
     c.send({ id: pending.id, result: { outcome: { outcome: "cancelled" } } });
     await c.call("session/list", {});
-    // An idle parent need not end its foreground turn a second time.
     const final = c.updates(sessionId, "state_update").at(-1);
     assert.equal(final.state, "idle");
     if (before.state !== "idle") assert.equal(final.stopReason, "cancelled");

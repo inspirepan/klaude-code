@@ -1,10 +1,14 @@
 namespace tokens
 
 pub const CTX_COST_KEYS: [str; 4] = ["input_cost", "output_cost", "cache_read_cost", "cache_write_cost"]
+pub const COUNT_KEYS: [str; 6] = [
+    "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens",
+]
 
 pub fn merge(mut total: std.json.Value, usage: std.json.Value) {
-    for key in ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens"] {
-        let count = json.u64(total, key).saturating_add(json.u64(usage, key))
+    for key in COUNT_KEYS {
+        let next = if key == "input_tokens" { inclusive_input(usage) } else { json.u64(usage, key) }
+        let count = json.u64(total, key).saturating_add(next)
         json.set(mut total, key, json.u(count))
     }
     for key in CTX_COST_KEYS {
@@ -28,14 +32,18 @@ pub fn normalized(usage: std.json.Value) -> u64 {
     std.num.max(json.u64(usage, "input_tokens"), cached(usage))
 }
 
-// Legacy Bedrock logs store only the uncached portion in input_tokens.
 pub fn net(usage: std.json.Value) -> u64 {
     let input = json.u64(usage, "input_tokens")
     let cached = cached(usage)
     if input < cached { input } else { input - cached }
 }
 
-// Usage reserves the default output budget even when max_tokens is explicitly zero.
+pub fn inclusive_input(usage: std.json.Value) -> u64 {
+    let input = json.u64(usage, "input_tokens")
+    let cache = cached(usage)
+    if input < cache { input.saturating_add(cache) } else { input }
+}
+
 pub fn context(mut usage: std.json.Value, include_limit: bool) {
     let reserved = json.u64(usage, "max_tokens")
     let limit = json.u64(usage, "context_limit").saturating_sub(if reserved == 0 { 32_000 } else { reserved })
@@ -85,7 +93,6 @@ priv fn usage_in_peak(windows: Vec<std.json.Value>, minute: u64) -> bool {
     false
 }
 
-// Only callers with zoneinfo support need the external time package.
 @inline
 pub fn usage_cost_at(cost: std.json.Value, at: std.time.Timestamp, local: (str) -> Option<std.time.TimeOfDay>) -> std.json.Value {
     let peak = json.get(cost, "peak")
@@ -106,7 +113,6 @@ pub fn usage_cost_at(cost: std.json.Value, at: std.time.Timestamp, local: (str) 
     effective
 }
 
-// Use the table selected at request start. Output already includes reasoning.
 pub fn bill(mut usage: std.json.Value, cost: std.json.Value) {
     if !cost.is_object() || (normalized(usage) == 0 && json.u64(usage, "output_tokens") == 0) { return }
     let base = json.f64(cost, "input")

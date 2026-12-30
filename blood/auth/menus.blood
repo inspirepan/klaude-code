@@ -1,6 +1,5 @@
 namespace auth
 
-// Only catalog identifiers may be passed to a foreground login process.
 pub fn menu_provider(input: str, logout: bool) -> str {
     match input.lower() {
         "chatgpt" => "chatgpt"
@@ -13,7 +12,6 @@ pub fn menu_provider(input: str, logout: bool) -> str {
     }
 }
 
-/// Expose only provider identifiers and display text. Never pass the store to Tui.
 pub fn menu_rows(home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let store = auth_read(home) ?? json.obj([])
     let result = json.obj([])

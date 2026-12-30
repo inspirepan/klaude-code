@@ -1,26 +1,7 @@
-/**
- * Apply the adapter's per-record annotations to a folded layout.
- *
- * `layout.ts` builds cells out of conversation nodes alone, so the facts that
- * only the ledger knows — the raw line, the discarded status, the two
- * klaude-only row kinds and the sub-agent link — are attached here, once,
- * between the fold and every consumer (table, timeline, search index).
- *
- * Cells are addressed by the identities they keep: `sourceSeq` for
- * message-backed rows, `callId` for tool rows (which carry no seq). Neither
- * changes when an older page is prepended.
- */
-
 import type { TrajectoryAnnotations } from '../contract/index.ts'
 import type { TrajectoryTurnModel } from '../trajectory/layout.ts'
 import type { TrajectoryCellProps } from '../trajectory/trajectory-record.ts'
 
-/**
- * Decorate every cell that has an annotation.
- * @param turns - Folded layout from `deriveTrajectoryLayout`.
- * @param annotations - Adapter annotations, or undefined for a bare snapshot.
- * @returns The same array when nothing applies, else a decorated copy.
- */
 export function applyTrajectoryAnnotations(
   turns: readonly TrajectoryTurnModel[],
   annotations: TrajectoryAnnotations | undefined,

@@ -1,6 +1,5 @@
 namespace tui
 
-// Model-facing callback text is a trust boundary, not a display label.
 priv fn tui_report_data(entry: TuiEntry) -> std.json.Value {
     if entry.kind == .Callback {
         if json.has(entry.data, "shell_tasks") && !json.array(entry.data, "shell_tasks").is_empty() {
@@ -13,7 +12,6 @@ priv fn tui_report_data(entry: TuiEntry) -> std.json.Value {
     json.get(extra, "data")
 }
 
-// Compute compact ownership once. Reflow and Ctrl-O may render the same entry again.
 priv fn tui_claim_reports(mut tape: TuiTape, mut entry: TuiEntry) {
     if entry.child != "" {
         if entry.kind == .Tool {
@@ -39,7 +37,6 @@ priv fn tui_claim_reports(mut tape: TuiTape, mut entry: TuiEntry) {
         if tui_task_active(tasks[i]) { continue }
         let id = tui_task_id(tasks[i])
         if id != "" && !tape.reported.insert(id) { continue }
-        // A child session can be reused for a later follow-up.
         let calls: Vec<u64> = if tui_task_kind(tasks[i]) == "agent" {
             tape.child_calls.take_or(tui_task_field(tasks[i], "session_id"), [])
         } else { [] }

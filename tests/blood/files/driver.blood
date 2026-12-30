@@ -1,6 +1,5 @@
 namespace files
 
-// Run a sequence against one persisted file tracker, with no application startup.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     let raw = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) ?? return 2
     let request = json.parse(raw.into_str() ?? return 2)

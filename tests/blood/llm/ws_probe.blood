@@ -1,6 +1,5 @@
 namespace llm
 
-// Local WebSocket fixture. Feed real adapter requests, route completed lines into the stream parser.
 priv fn llm_probe_turn(mut ws: Ws, row: std.json.Value) -> std.json.Value
     needs { KcWs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
     let base = json.str(row, "base_url")

@@ -15,7 +15,6 @@ priv fn prompt_warn(mut catalog: PromptCatalog, location: str, text: str) {
     else { catalog.user_warnings.push(text.clone()) }
 }
 
-// Quote only offending plain scalar values, preserving inline comments.
 priv fn prompt_repair_line(line: str) -> str {
     let sep = line.find(":") ?? return line.clone()
     if sep == 0 || sep + 1 >= line.len() || !std.text.is_ascii_space(line.byte(sep + 1)) { return line.clone() }
@@ -26,7 +25,6 @@ priv fn prompt_repair_line(line: str) -> str {
     let rest = line[sep + 1..line.len()].trim()
     let comment = rest.find(" #") ?? rest.len()
     let value = rest[0..comment].trim()
-    // The config decoder requires quoted dates. Skill metadata treats them as text.
     let date = value.len() >= 10 && value.byte(4) == '-' && value.byte(7) == '-'
         && std.text.is_ascii_digit(value.byte(0))
     if !date && (line.starts_with(" ") || !value.contains(": ")) { return line.clone() }
@@ -54,7 +52,6 @@ priv fn prompt_frontmatter(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-// PyYAML values become strings in skill metadata, including lists and maps.
 priv fn prompt_yaml_text(value: std.json.Value, nested: bool) -> str {
     if value.is_null() { return "None" }
     if value.as_bool() is .Some(flag) { return if flag { "True" } else { "False" } }
@@ -101,7 +98,6 @@ pub fn load_skill(path: str, location: str) -> std.json.Value needs { std.sys.Fs
     if !kc.is_file(path) { return .Null }
     let yaml_text = prompt_frontmatter(path)
     if yaml_text == "" { return .Null }
-    // Share YAML scalar and alias handling without applying the config schema.
     let fields = cfg.read_yaml(yaml_text) catch {
         cfg.Invalid { .. } => {
             let repaired = std.text.join(yaml_text.lines().map { line => prompt_repair_line(line) }, "\n")
@@ -175,7 +171,6 @@ priv fn prompt_catalog(home: str, work_dir: str) -> PromptCatalog needs { std.sy
         let _ = seen.insert(kc.resolve(root))
         prompt_scan_skills(mut catalog, root, "user")
     }
-    // Deduplicate symlinked roots at their highest priority before loading farthest first.
     let roots: Vec<str> = []
     for dir in prompt_parents(kc.resolve(work_dir), "") {
         for scope in [".agents/skills", ".claude/skills"] {

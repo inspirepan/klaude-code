@@ -1,5 +1,3 @@
-/** Row builders shared by the adapter tests. */
-
 import type { HistoryRow, HistoryRowStatus, SessionStatus } from './wire.ts'
 
 export function sessionStatus(fields: Partial<SessionStatus> = {}): SessionStatus {
@@ -12,15 +10,6 @@ export function sessionStatus(fields: Partial<SessionStatus> = {}): SessionStatu
   }
 }
 
-/**
- * One ledger row.
- * @param lineIndex - Zero-based line.
- * @param type - Persisted class name.
- * @param data - Entry payload.
- * @param status - Ledger status from the server scan.
- * @param droppedBy - Line of the marker that invalidated the row.
- * @returns The row.
- */
 export function row(
   lineIndex: number,
   type: string,
@@ -31,7 +20,6 @@ export function row(
   return { line_index: lineIndex, status, dropped_by: droppedBy, entry: { type, data } }
 }
 
-/** Local-time ISO stamp with Python's microsecond precision. */
 export function stamp(offsetMs: number): string {
   const base = new Date(2026, 7, 30, 9, 15, 0, 0).getTime()
   const date = new Date(base + offsetMs)
@@ -42,12 +30,10 @@ export function stamp(offsetMs: number): string {
     + `.${three(date.getMilliseconds())}456`
 }
 
-/** Epoch ms for the same offset `stamp` encodes. */
 export function stampMs(offsetMs: number): number {
   return new Date(2026, 7, 30, 9, 15, 0, 0).getTime() + offsetMs
 }
 
-/** A minimal persisted `Usage` payload. */
 export function usage(fields: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     input_tokens: 1000,
@@ -62,17 +48,6 @@ export function usage(fields: Record<string, unknown> = {}): Record<string, unkn
   }
 }
 
-/**
- * Attach the ordinals `session/ledger.py` computes to a row.
- *
- * The server sends `step_index` / `auto` as `null` off the lines they apply
- * to, so the builder defaults to null rather than omitting the keys.
- * @param base - Row from `row()`.
- * @param turnIndex - Absolute 1-based human turn; 0 before the first one.
- * @param stepIndex - 1-based assistant step inside the turn.
- * @param auto - Whether the runtime wrote this user message.
- * @returns The row with ordinals attached.
- */
 export function numbered(
   base: HistoryRow,
   turnIndex: number,

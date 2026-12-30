@@ -11,11 +11,6 @@ interface FoldToggleProps {
   onToggle: () => void
 }
 
-/**
- * Render the shared head-tail fold control with caller-owned localized copy.
- * @param props - Fold state, localized labels, and toggle callback.
- * @returns The accessible expand or collapse button.
- */
 export function FoldToggle({
   className, expanded, hidden, labels, onToggle,
 }: FoldToggleProps) {

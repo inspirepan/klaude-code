@@ -17,7 +17,6 @@ priv struct ShellLaunch {
     max_bytes: u64 = SHELL_OUTPUT_LIMIT
 }
 
-// Only this process holds the thread and the stop flag. A PID in JSON conveys no authority.
 priv struct ShellLive {
     task_id: str
     session_id: str
@@ -76,8 +75,6 @@ priv fn shell_prepare(request: ShellLaunch, root: str, session_id: str, base: st
     let cmd = std.sys.command(program)
     let command = request.command
     if local {
-        // Keep login aliases, but never let interactive job control move a child out of our group.
-        // Bash and zsh may continue the command list after TERM unless they explicitly exit.
         let setup = if program.ends_with("/fish") { "status job-control none" } else { "set +m\ntrap 'exit 143' TERM" }
         cmd.args = ["-ilc", "$setup\n$command"]
     } else { cmd.args = ["-lc", "set -o pipefail\n$command"] }
@@ -125,7 +122,6 @@ pub fn start(args: std.json.Value, work_dir: str, session_dir: str) -> Task
     }
 }
 
-// Local mode is reserved for terminal input. A tool argument cannot select the login shell.
 pub fn start_local(command: str, work_dir: str, session_dir: str) -> Task
     needs { KcShell, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     shell_launch(ShellLaunch {

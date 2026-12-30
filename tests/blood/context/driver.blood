@@ -1,6 +1,5 @@
 namespace ctx
 
-// Only the isolated integration harness invokes these probes.
 priv fn ctx_probe_price() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     let usage = json.parse(r#"{"input_tokens":1200000,"cached_tokens":200000,"output_tokens":1000000}"#)
     let cost = json.parse(r#"{"input":1.5,"output":4.5,"cache_read":0.05,"currency":"CNY","peak":{"windows":["09:00-12:00","14:00-18:00"],"timezone":"Asia/Shanghai","input":3,"output":9,"cache_read":0.1}}"#)
@@ -61,7 +60,9 @@ priv fn ctx_probe_reports(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let before = std.sys.Fs.read_text("$dir/events.jsonl") ?? ""
     let stats = session_stats(events, sessions.new("compaction", "/work", 0.0), home)
     if stats.tasks != 1 || stats.by_model.len() != 2 { return 1 }
-    if json.u64(stats.usage, "input_tokens") != 245 || stats.warm_usage.len() != 1 { return 2 }
+    if stats.warm_usage.len() != 1 || json.u64(stats.usage, "input_tokens") != 345
+        || json.u64(stats.usage, "net_input_tokens") != 95 || json.u64(stats.usage, "cached_tokens") != 220
+        || json.u64(stats.usage, "cache_write_tokens") != 30 || json.u64(stats.usage, "total_tokens") != 350 { return 2 }
     if !json.get(stats.usage, "total_cost").is_null() { return 3 }
     let model = json.parse(r#"{"system":"private-system-text","model_id":"example","api_key":"fake-never-copy","context_limit":8192}"#)
     let view = hygiene(events, "/work", false).messages

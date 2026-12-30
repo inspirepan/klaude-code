@@ -1,6 +1,5 @@
 namespace peer
 
-// Isolated host. The production scheduler owns these actions.
 priv fn peer_test_serve(home: str, params: std.json.Value) -> u8 needs { PeerRuntime, std.sys.Stdio } {
     let server = start(home)
     defer close(mut server)

@@ -1,6 +1,5 @@
 namespace cfg
 
-// The caller owns the polling schedule and receives each change once.
 pub struct Watch {
     pub revision: u64 = 0,
     pub config: std.json.Value = .Null,
@@ -39,7 +38,6 @@ priv fn cfg_poll(mut watch: Watch) needs { std.sys.Fs, std.sys.Env } {
         },
     }
     let current = cfg_combined(files)
-    // A local write is acknowledged only after observing that exact state on disk.
     let own_save = watch.stamp == "" && watch.revision > 0 && watch.config == current
     watch.stamp = files.stamp
     if !own_save { cfg_loaded(mut watch, current, true) }

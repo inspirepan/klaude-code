@@ -1,4 +1,3 @@
-// POSIX terminal access. Input decoding and all display state live in Blood.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <stdbool.h>
@@ -16,14 +15,12 @@ static bool enabled, registered;
 
 void kc_tui_leave(void) {
     if (!enabled) return;
-    // Flush outstanding terminal replies before returning to canonical input.
     while (tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved) < 0 && errno == EINTR) {}
     enabled = false;
 }
 
 bool kc_tui_enter(void) {
     if (enabled || !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return false;
-    // An interrupted editor may leave its own raw mode on the terminal.
     if (!registered && tcgetattr(STDIN_FILENO, &saved)) return false;
     if (!registered && atexit(kc_tui_leave)) return false;
     registered = true;
@@ -38,7 +35,6 @@ bool kc_tui_enter(void) {
 }
 
 int32_t kc_tui_read(uint8_t *buf, size_t capacity, int32_t timeout_ms) {
-    // On macOS, poll reports POLLNVAL for /dev/tty even when stdin is valid.
     fd_set input;
     FD_ZERO(&input);
     FD_SET(STDIN_FILENO, &input);
@@ -63,7 +59,6 @@ uint64_t kc_tui_millis(void) {
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-// The terminal token must not be inherited by tools or editors.
 int32_t kc_tui_take_token(uint8_t *out, size_t cap) {
     const char *value = getenv("OSC7577_TOKEN");
     if (!value) return 0;

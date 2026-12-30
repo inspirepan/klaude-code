@@ -6,7 +6,6 @@ pub struct InputQueue {
     pub recent: Vec<PeerStamp> = []
 }
 
-/// One foreground reply, including all model steps and tool calls.
 pub struct ReplyRun {
     pub started: f64 = 0.0
     pub first_line: u64 = 0
@@ -24,7 +23,6 @@ pub struct ReplyRun {
 
 pub fn chat_text(text: str) -> flow.Input { .{ text: text.clone() } }
 
-// An interrupt permits steering, but the next reply must precede any saved follow-up.
 pub fn Chat.queue_ready(c: Chat) -> bool {
     !c.inbox.steer.is_empty() || (!c.inbox.follow.is_empty() && !c.turn.interrupted())
 }
@@ -46,7 +44,6 @@ pub fn Chat.schedule(mut c: Chat, direct_id: str = "") needs { std.sys.Clock } {
 
 pub enum InputEdit { Submit(flow.QueuedInput, bool), Resume, Dismiss, Cancel, Dequeue }
 
-// No turn can start until its queue receipt is durable. Keep the live stream intact on rejection.
 pub fn Chat.commit_input(mut c: Chat, move edit: InputEdit) -> str needs { std.sys.Fs, std.sys.Clock } {
     if c.session.fault != "" { return c.session.fault.clone() }
     if c.closing || c.turn.phase == .Closed { return "Session is offline" }
@@ -118,7 +115,6 @@ priv fn Chat.acknowledge(mut c: Chat, id: str) {
 
 pub fn Chat.reject_held(mut c: Chat, code: i64, reason: str) {
     if c.acp.held.is_empty() { return }
-    // A rejected request must also leave the durable queue.
     let retained: Vec<flow.QueuedInput> = []
     for row in move std.mem.take(mut c.inbox.steer) {
         if !c.acp.held.any({ prompt => prompt.input_id == row.id }) { retained.push(move row) }
@@ -146,7 +142,6 @@ priv fn input_message(c: Chat, row: flow.QueuedInput) -> std.json.Value
     msg
 }
 
-/// Steering joins the next step. At a completed reply, admit one follow-up at a time.
 pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     if admit_follow && c.inbox.steer.is_empty() && !c.inbox.follow.is_empty() {
         let item = c.inbox.follow.remove(0) ?? return
@@ -228,7 +223,6 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, policy: InterruptPolicy = .
     c.run.handoff = .None
     c.step.text = ""
     c.session.dirty = true
-    // A pending delivery starts a scheduled turn even after a user resumed it in the terminal.
     c.schedule()
     c.save()
 }

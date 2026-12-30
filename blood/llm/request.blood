@@ -1,6 +1,5 @@
 namespace llm
 
-/// Apply per-call overrides to a resolved model. Null inherits. A text-only model stays text-only.
 pub fn configure(model: std.json.Value, overrides: std.json.Value) -> std.json.Value {
     let result = model.clone()
     for key in [
@@ -40,7 +39,6 @@ priv fn llm_header_value(value: str) -> bool {
 priv fn llm_endpoint(model: std.json.Value, protocol: Protocol, id: str) -> str needs { std.sys.Env } {
     let area = json.str(model, "aws_region")
     let configured = json.str(model, "base_url")
-    // Never route credentials through an override the Python client ignored.
     let base = match protocol {
         .Router => "https://openrouter.ai/api/v1",
         .Bedrock => std.sys.Env.var_non_empty("ANTHROPIC_BEDROCK_BASE_URL") ?? "https://bedrock-runtime.$area.amazonaws.com",
@@ -124,7 +122,6 @@ priv fn llm_read_timeout(protocol: Protocol, id: str) -> u64 {
     if (protocol is .Router | .Google) && std.text.ascii_lower_str(id).contains("gemini-4") { 1200 } else { 285 }
 }
 
-/// Build a single POST. Headers are process-local and must not be persisted or logged.
 pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let protocol = protocol_of(model)
@@ -159,7 +156,6 @@ pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>
         .Responses | .ChatGPT => llm_responses(model, system, prepared.messages, tools),
         .Google => llm_google(model, system, prepared.messages, tools),
         .Anthropic | .Bedrock => {
-            // Thinking options depend on the configured URL, before the SDK's environment override.
             let direct = protocol == .Anthropic && llm_first_party(json.str(model, "base_url"))
             let retry = false
             let result = llm_anthropic(model, system, prepared.messages, tools, mut headers, direct, false, mut retry)

@@ -1,6 +1,5 @@
 namespace prompts
 
-// This entry point is built only in the isolated compatibility test package.
 priv fn prompt_probe(query: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let home = kc.home()

@@ -39,7 +39,6 @@ priv fn retrieval_join(move handle: RetrievalLive) -> std.json.Value needs { std
 
 priv enum RetrievalState { Running(u64), Ready(std.json.Value) }
 
-/// The opaque key never crosses the worker API or enters a tool result.
 pub struct Task { priv state: RetrievalState }
 
 pub fn Task.result(task: Task) -> std.json.Value {
@@ -83,7 +82,6 @@ pub fn start(name: str, args: std.json.Value, config: std.json.Value, home: str)
     }
 }
 
-/// Request cancellation without blocking. The owner must still poll to join the worker.
 pub fn cancel(task: Task) {
     let .Running(id) = task.state else { return }
     let _ = std.hot.try_with_box<RetrievalLive, bool>(id, { live =>
@@ -92,7 +90,6 @@ pub fn cancel(task: Task) {
     })
 }
 
-/// A finished worker is joined exactly once, even when it was cancelled.
 pub fn poll(mut task: Task) -> bool needs { std.sys.Clock } {
     let .Running(id) = task.state else { return true }
     let finished = std.hot.try_with_box<RetrievalLive, bool>(id, { live => live.thread.is_finished() })

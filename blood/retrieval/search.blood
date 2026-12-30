@@ -2,7 +2,6 @@ namespace retrieval
 
 priv const RETRIEVAL_NO_KEYS: str = "Search failed: no web search provider has an API key. Set PARALLEL_API_KEY, EXA_API_KEY, BRAVE_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY (or configure `web_search` in klaude-config.yaml)."
 
-// Input is the merged config. cfg_load resolves provider keys before dispatch.
 priv fn retrieval_search(args: std.json.Value, config: std.json.Value, send: RetrievalRequest -> RetrievalResponse)
     -> std.json.Value needs { std.sys.Clock, Cache } {
     let limit = retrieval_count(args)
@@ -37,7 +36,6 @@ priv fn retrieval_search(args: std.json.Value, config: std.json.Value, send: Ret
                 continue
             }
         }
-        // Do not retain an echoed request credential in the result or shared cache.
         outcome.answer = outcome.answer.replace(key, "[REDACTED]")
         for source in mut outcome.results {
             source.title = source.title.replace(key, "[REDACTED]")
@@ -75,7 +73,6 @@ priv fn retrieval_search_response(provider: str, resp: RetrievalResponse, count:
     retrieval_parse_search(provider, data, count)?
 }
 
-// Zero is reserved for validation errors. Pydantic also accepts integral floats and strings.
 priv fn retrieval_count(args: std.json.Value) -> u64 {
     if !json.has(args, "max_results") { return 10 }
     let value = json.get(args, "max_results")

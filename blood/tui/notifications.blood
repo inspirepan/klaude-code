@@ -51,7 +51,6 @@ priv fn tui_notify_question(mut alerts: TuiAlerts, questions: Vec<flow.Question>
     tui_notify(mut alerts, body, false)
 }
 
-// The terminal should receive a task notification after the title settles.
 priv fn tui_alert_bytes(mut alerts: TuiAlerts, now: u64) -> str {
     let bytes = std.mem.take(mut alerts.ready)
     if alerts.delayed != "" {

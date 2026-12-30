@@ -49,7 +49,6 @@ priv fn cfg_match_result(name: str, models: Vec<std.json.Value>, hint: str, erro
         ("filter_hint", cfg_optional(hint)), ("error_message", cfg_optional(error))])
 }
 
-/// Fuzzy matching is for discovery only. A runtime selector always resolves strictly.
 pub fn match_model(config: std.json.Value, preferred: str) -> std.json.Value {
     let models = cfg_catalog_rows(config)
     if models.is_empty() { return cfg_match_result("", [], "", "No models available") }
@@ -83,4 +82,3 @@ pub fn match_model(config: std.json.Value, preferred: str) -> std.json.Value {
     }
     cfg_match_result("", [], preferred, "")
 }
-

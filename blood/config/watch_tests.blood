@@ -51,4 +51,3 @@ test "config watcher separates own saves from external configuration and auth ed
         assert json.u64(latest, "revision") == 4 && json.str(latest, "summary").contains("c -> newer-external-edit")
     }
 }
-

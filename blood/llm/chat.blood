@@ -119,7 +119,6 @@ priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: b
     let messages: Vec<std.json.Value> = []
     if claude {
         let sections = kc.llm_system_parts(system)
-        // Preserve the two cache slots emitted by the original adapter for an unsplit prompt.
         if system != "" && !system.contains(kc.PROMPT_BOUNDARY) { sections.push(system.clone()) }
         for section in sections {
             let block = llm_text(section)
@@ -133,7 +132,6 @@ priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: b
     let cache_history = claude && messages.len() == 0
     let pending: Vec<std.json.Value> = []
     for msg in history {
-        // Finish all parallel calls before emitting extracted tool images.
         if msg.role != "tool" && pending.len() != 0 {
             messages.append_move(move pending)
             pending = []

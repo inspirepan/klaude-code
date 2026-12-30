@@ -259,8 +259,6 @@ priv fn tui_scrollback(mut ui: Tui) -> Vec<str> needs { std.sys.Fs } {
     rows
 }
 
-// The terminal owns the permanent scrollback. Repaint only the bottom panel,
-// advancing the scrollback when additional stable lines have arrived.
 priv fn tui_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     let clear = if ui.screen.replay { tui_clear_images(mut ui.gallery) } else { "" }
     let next = ui.gallery.pictures.len()
@@ -303,7 +301,6 @@ priv fn tui_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     let cursor = row + prompt.row
     for line in prompt.lines {
         out.push("\x1b[$row;1H${tui_clip(line, size.cols)}\x1b[0m")
-        // Keep the bottom row in the terminal's resize calculation even when the footer is blank.
         if row == size.rows && line == "" { out.push(" ") }
         row += 1
     }
@@ -324,7 +321,6 @@ priv fn tui_resize(mut ui: Tui, size: TuiSize) {
     ui.screen.dirty = true
     if ui.viewport.active || size.cols != prev.cols { ui.screen.replay = true }
     else {
-        // The terminal already scrolled these rows. Keep the user's primary scrollback intact.
         let scrolled = prev.rows.saturating_sub(size.rows)
         ui.screen.occupied = ui.screen.occupied.saturating_sub(scrolled)
     }

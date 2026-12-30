@@ -1,6 +1,5 @@
 namespace tui
 
-// Keep the PTY trace stable across changes to the native command types.
 priv fn trace_answer(reply: Reply) -> std.json.Value {
     let result = match reply {
         .Declined => return json.obj([("status", json.s("cancelled"))])
@@ -151,7 +150,6 @@ priv fn trace_action(action: Action) -> std.json.Value {
     }
 }
 
-// The PTY test drives stdin as a user and feeds runtime events separately.
 priv fn trace_pick_session(rows: Vec<std.json.Value>) -> str needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env } {
     let picker = tui_sessions(rows)
     blocking_pick(mut picker) ?? ""

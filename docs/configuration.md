@@ -2,7 +2,7 @@
 
 Klaude reads user configuration from `~/.klaude/klaude-config.yaml`. `klaude config` opens that file in your editor.
 
-User settings merge with the [built-in configuration](../src/klaude_code/config/assets/builtin_config.yaml). Matching `provider_name` values inherit provider settings. Matching `model_name` values override individual model settings. Omitted fields keep their built-in values.
+User settings merge with the [built-in configuration](../assets/config/assets/builtin_config.yaml). Matching `provider_name` values inherit provider settings. Matching `model_name` values override individual model settings. Omitted fields keep their built-in values.
 
 ## Credentials
 
@@ -24,7 +24,6 @@ Common credential variables include:
 | OpenCode Go | `OPENCODE_API_KEY` |
 | Azure OpenAI Responses | `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` or `AZURE_OPENAI_BASE_URL` |
 | AWS Bedrock | `AWS_BEDROCK_ACCESS_KEY_ID`, `AWS_BEDROCK_SECRET_ACCESS_KEY`, and `AWS_BEDROCK_REGION` |
-| Google Vertex AI | `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` |
 
 Bedrock also accepts the standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION` variables. The built-in configuration contains the full provider list, including disabled providers. `klaude models --all` includes models whose providers lack credentials.
 
@@ -120,7 +119,7 @@ Supported protocol values are:
 | `google_vertex` | Google Vertex AI |
 | `bedrock` | AWS Bedrock for Claude |
 
-The configuration schema is defined in [config.py](../src/klaude_code/config/config.py) and [llm_param.py](../src/klaude_code/protocol/llm_param.py). The [model checklist](add-model.md) covers changes to the built-in catalog.
+Run `klaude models --all --json` to inspect resolved model settings. See the [native configuration schema](../blood/config/schema.blood) for supported fields.
 
 ## WebSearch providers
 

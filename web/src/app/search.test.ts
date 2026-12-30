@@ -15,7 +15,6 @@ function match(line: number): SessionSearchMatch {
   }
 }
 
-/** A lookup whose answers are resolved by hand, one deferred promise per call. */
 function deferredLookup() {
   const calls: {
     query: string
@@ -80,7 +79,6 @@ describe('createSearchRunner', () => {
     runner.request('foobar')
     expect(first?.signal.aborted).toBe(true)
     vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS)
-    // The stale answer lands after the fresh one was requested: it is dropped.
     first?.resolve('stale')
     lookup.calls[1]?.resolve('fresh')
     await vi.advanceTimersByTimeAsync(0)
@@ -189,7 +187,6 @@ describe('pagesToReachLine', () => {
 })
 
 describe('walkToLine', () => {
-  /** A window that a scripted `loadOlder` walks back 10 lines at a time. */
   function stepping(start: number, floor: number, step = 10) {
     let first = start
     const window = () => ({

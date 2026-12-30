@@ -1,7 +1,5 @@
 namespace tui
 
-// A tape contains display events, never provider request bodies or credentials.
-// Only completed blocks enter scrollback. Active streams belong to their session.
 @derive(Copy, Eq)
 priv enum TuiKind {
     User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer, Error, Retry, Notice
@@ -162,7 +160,6 @@ priv fn tui_assistant(mut tape: TuiTape, data: std.json.Value, child: str) {
         }
     }
     if answer == "" { answer = json.first(data, ["content", "text"]) }
-    // The final assistant body supersedes provisional deltas for this step.
     if reasoning != "" { tape.live[index].thinking = reasoning }
     if answer != "" { tape.live[index].text = answer }
     tui_flush(mut tape, child)

@@ -1,6 +1,5 @@
 namespace strings
 
-// Limits count Unicode scalar values. Slice strings at byte boundaries.
 pub fn offset(text: str, chars: u64) -> u64 {
     if chars >= text.len() { return text.len() }
     let pos = 0u64
@@ -38,7 +37,6 @@ pub fn space(ch: std.text.Char) -> bool {
     std.text.is_whitespace(ch) || (ch >= 28 && ch <= 31)
 }
 
-// Python strip() recognizes Unicode whitespace, including CJK full-width space.
 pub fn trim(text: str) -> str {
     if std.text.is_ascii(text) { return std.text.trim(text) }
     let start = text.len()

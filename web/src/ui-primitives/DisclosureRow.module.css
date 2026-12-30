@@ -1,11 +1,3 @@
-/* Shared disclosure header: [16px leading] gap 6 [title 13/24] at the default
-   size. The Settings font-size preference moves the row through the
-   body-published axis: title size follows the secondary tier
-   (--dsh-content-font-size-secondary: one step under the body — setting −1 at
-   ≤14, setting −2 above), and the row height, leading box, and glyph edge
-   shift by the body px delta so the icon keeps its optical share of the
-   line. */
-
 .root {
   display: flex;
   flex-direction: column;
@@ -41,10 +33,6 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Flow-row glyphs render at 14px inside the 16px box; the CSS edge overrides
-   each svg's own width/height attributes so every registered icon scales
-   without a per-callsite size prop. StateDot (its svg carries data-state)
-   stays at its fixed figma size — it is a status mark, not text furniture. */
 .leading svg:not([data-state]) {
   width: calc(14px + var(--dsh-content-font-delta, 0px));
   height: calc(14px + var(--dsh-content-font-delta, 0px));

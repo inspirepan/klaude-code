@@ -101,7 +101,6 @@ priv fn prompt_cjk(c: u32) -> bool {
         || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
 }
 
-// 0.7 tokens per CJK character and 1/3.8 otherwise, in units of 1/190 token.
 priv fn prompt_trim_summary(raw: str) -> str {
     let text = raw.trim()
     let suffix = "\n... (truncated)"

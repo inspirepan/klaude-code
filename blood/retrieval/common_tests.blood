@@ -28,7 +28,6 @@ test "retrieval cache expiration, updates and FIFO eviction" {
         assert Cache.get("0", 2) is .None
         assert Cache.get("1", 2) == .Some("val 1")
         assert Cache.get("100", 2) == .Some("val 100")
-        // Python evicts before overwriting and keeps the overwritten key's original position.
         Cache.set("2", "changed", 3)
         assert Cache.get("1", 3) is .None
         Cache.set("101", "val 101", 3)

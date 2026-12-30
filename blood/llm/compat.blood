@@ -1,6 +1,5 @@
 namespace llm
 
-// The runtime owns persistence and scheduling. Only Deliver authorizes tool execution.
 @derive(Copy, Eq)
 pub enum Action { Deliver, Next, Retry, Compact, Fallback, Limit, Fail, Interrupt }
 
@@ -113,7 +112,6 @@ priv fn llm_unreachable(error: std.json.Value) -> bool {
     ])
 }
 
-/// Auxiliary requests retry at most once, only before any text, thought or tool output.
 pub fn aux_retry(failure: std.json.Value, received_output: bool, attempt: u64) -> u64 {
     if attempt != 0 || received_output || json.bool(failure, "had_reasoning") { return 0 }
     if !json.bool(failure, "retryable") && !llm_unreachable(failure) { return 0 }
@@ -134,7 +132,6 @@ priv fn llm_backoff(index: u64) -> f64 needs { std.sys.Random } {
     llm_jitter(base, 0.1)
 }
 
-// The Anthropic Bedrock SDK retries only while opening a stream. Status 0 means no response headers.
 pub fn bedrock_delay(attempt: u64, status: u64, directive: str, after_ms: str, after: str)
     -> u64 needs { std.sys.Clock, std.sys.Random } {
     if attempt >= 2 || directive == "false" || (status != 0 && status < 400) { return 0 }
@@ -157,7 +154,6 @@ pub fn Recovery.bedrock_http(mut state: Recovery, status: u64, directive: str, a
 
 priv const LLM_STEP_RETRIES: u64 = 5
 
-// Overflow consumes a retry only after the compacted history has been saved.
 pub fn Recovery.retry_step(mut state: Recovery, message: str) -> Option<str> {
     if state.attempts >= LLM_STEP_RETRIES {
         return .Some("$message\nStep failed after $LLM_STEP_RETRIES retries.")
@@ -236,13 +232,11 @@ priv fn llm_partial_text(stream: Stream, streamed: str) -> str {
     if body != "" { body } else { streamed.trim() }
 }
 
-/// Persist a single visible text part on hard cancellation.
 pub fn interrupted(stream: Stream, streamed: str) -> std.json.Value {
     let text = llm_partial_text(stream, streamed)
     if text == "" { .Null } else { llm_message(stream, [llm_text(text)], true) }
 }
 
-// A truncated batch is never executable. Persist a balanced call/result history for replay.
 priv fn llm_truncated(mut out: Outcome, reply: std.json.Value, parts: Vec<std.json.Value>) needs { std.sys.Clock } {
     let kept: Vec<std.json.Value> = []
     let calls = json.obj([])
@@ -325,8 +319,6 @@ priv fn llm_decide(mut state: Recovery, model: std.json.Value, reply: std.json.V
     }
     if stop == "aborted" {
         if !parts.is_empty() { out.assistant = reply.clone() }
-        // The server can discard a response without a user interrupt. Retain committed
-        // items, never execute its tools, then apply the existing empty-answer policy.
         let remote = surface != .Acp && stream.life == .Closed
         if pending || !remote || calls {
             state.empty = 0
@@ -350,7 +342,6 @@ priv fn llm_decide(mut state: Recovery, model: std.json.Value, reply: std.json.V
     out
 }
 
-/// One state per user task. Persist failure, assistant, results, prompt in that order.
 pub fn outcome(mut state: Recovery, model: std.json.Value, reply: std.json.Value, stream: Stream, streamed: str, pending: bool, surface: flow.Surface = .Headless)
     -> Outcome needs { std.sys.Clock, std.sys.Random } {
     let result = llm_decide(mut state, model, reply, stream, streamed, pending, surface)

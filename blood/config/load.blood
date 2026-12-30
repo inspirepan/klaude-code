@@ -13,7 +13,6 @@ priv fn cfg_env_name(name: str) -> bool {
     true
 }
 
-/// Only a complete expression is interpolated. Each name tries the process first.
 pub fn resolve_env(value: str, store: std.json.Value) -> std.json.Value needs { std.sys.Env } {
     if !value.starts_with("$${") || !value.ends_with("}") { return json.s(value) }
     let names = value[2..value.len() - 1].clone().split("|")
@@ -46,7 +45,6 @@ priv fn cfg_resolve_credentials(mut entry: std.json.Value, store: std.json.Value
         }
     }
     if json.str(entry, "protocol") == "chatgpt_oauth" {
-        // Refresh and token access belong to the OAuth client.
         json.set(mut entry, "authenticated", json.b(cfg_chatgpt_signed_in(json.get(store, "chatgpt"))))
     }
 }
@@ -160,7 +158,6 @@ priv fn cfg_merge_search(base: std.json.Value, patch: std.json.Value, store: std
     json.obj([("providers", json.arr(providers))])
 }
 
-/// Inputs are validated YAML objects. Keep secret expansion out of all save paths.
 priv fn cfg_merge(builtin: std.json.Value, user: std.json.Value, store: std.json.Value, path: str) -> std.json.Value
     needs { std.sys.Env } {
     let providers: Vec<std.json.Value> = []
@@ -275,4 +272,3 @@ pub fn load(home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
     cfg_combined(files)
 }
-

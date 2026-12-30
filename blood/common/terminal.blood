@@ -1,6 +1,5 @@
 namespace flow
 
-/// Child sessions keep their source ID when updates move to the parent.
 pub enum TerminalEvent {
     Text { session_id: str, text: str }
     Thinking { session_id: str, text: str }
@@ -19,6 +18,5 @@ pub enum TerminalEvent {
     Locate(str)
     Suggestion(str)
     Title(str)
-    // Persisted records and external replay retain their original schema.
     Protocol(std.json.Value)
 }

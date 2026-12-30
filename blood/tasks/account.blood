@@ -1,7 +1,5 @@
 namespace tasks
 
-// The metadata file and the append-only ledger can be persisted independently.
-// Recover whichever half is missing without adding file statistics twice.
 pub fn account(mut meta: std.json.Value, tasks: Vec<Record>, events: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Clock } {
     let batch: Vec<std.json.Value> = []
     if tasks.is_empty() { return batch }

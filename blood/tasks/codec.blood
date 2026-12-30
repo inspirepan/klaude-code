@@ -85,7 +85,6 @@ priv fn tasks_decode_result(data: std.json.Value, error: bool = false) -> Option
     .Some(move result)
 }
 
-// The legacy flag is derived. Live activity is never part of durable state.
 priv fn tasks_encode(task: Record, durable: bool = false) -> std.json.Value {
     let reference = json.obj([
         ("kind", json.s(kind(task.reference.kind))), ("owner_session_id", json.s(task.reference.owner_session_id)),

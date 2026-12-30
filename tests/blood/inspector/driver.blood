@@ -1,6 +1,5 @@
 namespace tui
 
-// Drive the same plain Notice path used by the interactive terminal.
 priv fn inspector_notice(text: str, width: u64) -> str {
     let ui = new("", "/work", "test")
     apply_event(mut ui, .Notice { session_id: "", text: text.clone() })
@@ -16,7 +15,6 @@ priv fn inspector_notice(text: str, width: u64) -> str {
     std.text.join(lines, "\n")
 }
 
-// Only the Python comparison uses the historical UI event schema.
 priv fn inspector_context(usage: flow.ContextUsage) -> std.json.Value {
     let categories: Vec<std.json.Value> = []
     let details: Vec<std.json.Value> = []

@@ -1,14 +1,10 @@
-/** Turn-aware trajectory event ledger with a local record inspector. */
-
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-// klaude: upstream cross-package imports -> the vendored primitives tree and
-// the local flattened contract
 import {
   IconChevronRightOutline14,
-  IconQuestionOutline14, // klaude: BTW row icon (UX spec D2)
-  IconRefreshOutline14, // klaude: REWIND row icon (UX spec D2)
+  IconQuestionOutline14,
+  IconRefreshOutline14,
   IconSettingsOutline16,
   IconSparkle16,
   IconUserOutline16,
@@ -49,7 +45,6 @@ const KIND_LABEL_KEY: Record<TrajectoryCellKind, TrajectoryKey> = {
   compacted: 'kind.compacted',
   message: 'kind.assistant',
   tool: 'kind.tool',
-  // klaude: the upstream nested-call kind dropped, 'rewind' + 'btw' added (UX spec D2)
   rewind: 'kind.rewind',
   btw: 'kind.btw',
 }
@@ -122,7 +117,6 @@ const KIND_ICON: Record<TrajectoryCellKind, ReactNode> = {
   compacted: <CompactedIcon />,
   message: <IconSparkle16 size={13} />,
   tool: <ToolWrenchIcon />,
-  // klaude: UX spec D2 row kinds
   rewind: <IconRefreshOutline14 size={13} />,
   btw: <IconQuestionOutline14 size={13} />,
 }
@@ -305,7 +299,6 @@ function formatStartedAt(timestamp: number | null, t: TrajectoryTranslate): stri
   return `${day} ${time}`
 }
 
-/** Whether a click lands on an active text selection and should keep it. */
 function clickSelectsText(target: Node): boolean {
   const selection = window.getSelection()
   return selection !== null
@@ -381,57 +374,32 @@ function AssistantTimingPanel({
   )
 }
 
-/** Props for the trajectory ledger. */
 export interface TrajectoryTableProps {
-  /** Trajectory locale seat. */
   t: TrajectoryTranslate
-  /** Slot-backed durable image renderer shared with the Chat gallery. */
   renderImages: RenderMessageImages
-  /** Session-global request numbers for the request groups visible in this context. */
   requestNumbers?: readonly TrajectoryRequestNumber[]
-  /** Grouped records in display order. */
   turns: readonly TrajectoryTurnModel[]
-  /** In-flight cells whose content replaces the matching structural record index. */
   streamingCells?: readonly TrajectoryCellProps[]
-  /** Record indexes emphasized by the active timeline focus. */
   timelineFocusIndexes?: ReadonlySet<number> | null
-  /** Record indexes retained by the active live search, or null without a query. */
   searchMatchIndexes?: ReadonlySet<number> | null
-  /** Report the record currently selected in the local inspector. */
   onSelectedIndexChange?: (index: number | null) => void
-  /** Report a direct user selection from a ledger row. */
   onRecordSelect?: (index: number) => void
-  /** One externally requested record selection; a new object repeats the request. */
   recordSelection?: { readonly index: number } | null
-  /** One externally requested record focus without changing inspector selection. */
   recordFocus?: { readonly index: number } | null
-  /** Whether the initial history tail is still loading. */
   historyLoading?: boolean
-  /** Whether one older history page request is pending anywhere. */
   olderHistoryLoading?: boolean
-  /** First loaded raw event, used to preserve scroll position after prepending a page. */
   historyStartSeq?: number | undefined
-  /** Whether one older history page can be requested. */
   hasOlderRecords?: boolean
-  /** Load one older history page. */
   onLoadOlder?: () => Promise<boolean>
-  /** Clear selection state owned by the ledger host. */
   onClearSelection?: () => void
-  /** Turn ids whose rows after the first are folded into a summary. */
   collapsedTurns: ReadonlySet<number>
-  /** Toggle one turn between folded and expanded. */
   onToggleTurn: (turn: number) => void
-  /** Stable Assistant record ids whose tool calls are folded. */
   collapsedAssistants: ReadonlySet<string>
-  /** Toggle tool calls under one assistant record. */
   onToggleAssistant: (id: string) => void
-  /** One-shot cross-view inspect: open and scroll to this call's record. */
   inspectCallId?: string | null
-  /** Acknowledge a consumed (or unresolvable) inspect request. */
   onInspectApplied?: (() => void) | undefined
 }
 
-/** Request-inspector fields shared by ordinary generation and compaction. */
 interface TrajectoryRequestNumberBase {
   group: string
   number: number
@@ -449,32 +417,24 @@ interface TrajectoryRequestNumberBase {
   requestConfig?: AssistantRequestConfig
   usage?: TrajectoryUsage
   cumulativeUsage?: TrajectoryUsage
-  // klaude: an LLM call made outside a step (compaction / `/btw` / `/rewind`)
-  // records its own boundaries — there is no assistant record to read them
-  // from, so the request carries them (src/adapter/llm-request.ts).
-  /** Recorded call timing when the request, not a message, owns it. */
   metrics?: AssistantMetricDetail
 }
 
-/** One purpose-discriminated request identity paired with its session-global number. */
 export type TrajectoryRequestNumber = TrajectoryRequestNumberBase & (
   | {
     purpose?: 'assistant'
-    /** Request anchor event sequence; absent for the currently streaming request. */
     seq?: number
     turn: number
     step: number
   }
   | {
     purpose: 'compaction'
-    /** Request anchor event sequence and stable compaction identity. */
     seq: number
     turn: number | null
     step: 0
   }
 )
 
-/** Disjoint provider token buckets for one request or a session prefix. */
 export interface TrajectoryUsage {
   input?: number
   cacheRead?: number
@@ -608,7 +568,7 @@ function summarizeTurn(
       .filter(key => requestGroups.has(key)),
   ).size
   const toolCalls = records.filter(record =>
-    record.cell.kind === 'tool', // klaude: the upstream nested-call kind dropped (UX spec D2)
+    record.cell.kind === 'tool',
   ).length
   return [
     t(steps === 1 ? 'summary.steps.one' : 'summary.steps.other', { count: steps }),
@@ -663,7 +623,7 @@ function assistantToolCalls(
   for (let i = at + 1; i < records.length; i++) {
     const record = records[i]
     if (record === undefined) break
-    if (record.cell.kind !== 'tool') break // klaude: the upstream nested-call kind dropped
+    if (record.cell.kind !== 'tool') break
     calls.push(record)
   }
   return calls
@@ -702,7 +662,7 @@ function collapseAssistantRecords(
       if (
         candidate === undefined
         || candidate.collapsedSummary !== undefined
-        || candidate.cell.kind !== 'tool' // klaude: the upstream nested-call kind dropped
+        || candidate.cell.kind !== 'tool'
       ) break
       calls.push(candidate)
     }
@@ -726,7 +686,7 @@ function stateOf(record: TableRecord): RecordState {
   if (record.cell.isError) return 'error'
   if (record.cell.kind === 'compacted' && record.cell.timeSeconds === null) return 'running'
   if (
-    record.cell.kind === 'tool' // klaude: the upstream nested-call kind dropped
+    record.cell.kind === 'tool'
     && record.cell.outputDetail === undefined
   ) return 'running'
   return 'complete'
@@ -880,8 +840,6 @@ function messageSourceLabel(source: unknown, t: TrajectoryTranslate): string {
     return t('source.unknown')
   }
   const properties = source as Record<string, unknown>
-  // klaude: raw events.jsonl entries carry their persisted class name in
-  // `type`; upstream sources discriminate on `kind`.
   const kind = properties.kind ?? properties.type
   if (kind === 'user') return t('source.user')
   if (kind === 'plugin') {
@@ -916,7 +874,6 @@ function MessageSource({ record, t }: { record: TableRecord; t: TrajectoryTransl
   )
 }
 
-/** klaude: record kinds whose body is the message input text. */
 function isMarkdownInputRecord(kind: TrajectoryCellKind): boolean {
   return kind === 'user' || kind === 'context' || kind === 'rewind' || kind === 'btw'
 }
@@ -924,7 +881,7 @@ function isMarkdownInputRecord(kind: TrajectoryCellKind): boolean {
 function isMarkdownRecord(record: TableRecord): boolean {
   return record.cell.kind === 'user'
     || record.cell.kind === 'context'
-    || record.cell.kind === 'rewind' // klaude: UX spec D2 kinds read as text records
+    || record.cell.kind === 'rewind'
     || record.cell.kind === 'btw'
     || record.cell.kind === 'message'
 }
@@ -933,8 +890,6 @@ function parentRecords(
   records: readonly TableRecord[],
   record: TableRecord,
 ): ParentRecords {
-  // klaude: the upstream nested-call kind dropped (UX spec D2) — with no nested dispatch there is
-  // no intermediate tool parent to walk back to
   if (record.cell.kind !== 'tool') return {}
   const at = records.findIndex(candidate => candidate.cell.index === record.cell.index)
   if (at === -1) return {}
@@ -951,7 +906,7 @@ function parentRecords(
 }
 
 function markdownSource(record: TableRecord): string | undefined {
-  if (isMarkdownInputRecord(record.cell.kind)) { // klaude: + 'rewind' / 'btw'
+  if (isMarkdownInputRecord(record.cell.kind)) {
     return record.cell.inputDetail
   }
   if (record.cell.kind === 'message' || record.cell.kind === 'compacted') {
@@ -999,7 +954,7 @@ function recordDisplayText(cell: TrajectoryCellProps, t: TrajectoryTranslate): s
     return preview === '' ? cell.text : `${cell.text} · ${preview}`
   }
   if (cell.text !== '') return cell.text
-  const markdown = isMarkdownInputRecord(cell.kind) // klaude: + 'rewind' / 'btw'
+  const markdown = isMarkdownInputRecord(cell.kind)
     ? cell.inputDetail
     : cell.kind === 'message'
       ? cell.outputDetail ?? cell.thinkingDetail
@@ -1017,7 +972,7 @@ function toolCallTextParts(
   kind: TrajectoryCellKind,
   text: string,
 ): ToolCallTextParts | undefined {
-  if (kind !== 'tool') return undefined // klaude: the upstream nested-call kind dropped
+  if (kind !== 'tool') return undefined
   const separator = text.indexOf(' · ')
   if (separator === -1) return { name: text }
   return {
@@ -1168,8 +1123,6 @@ function SourceBlocks({
                 </span>
               </div>
             )}
-          {/* The Raw view keeps model block order and granularity: one
-              gallery per image block, unlike the aggregated record gallery. */}
           {block.attachment !== undefined
             ? renderImages({ images: [{ attachment: block.attachment }], align: 'start' })
             : <pre className={css.sourceBlockContent}>{block.content}</pre>}
@@ -1404,7 +1357,6 @@ function ToolOutputBlocks({
 }: {
   blocks: readonly TrajectorySourceBlock[]
   error: boolean
-  /** Failure name and code preserved beside image-only error content. */
   errorDetail?: string | undefined
   preview: boolean
   renderImages: RenderMessageImages
@@ -1572,7 +1524,6 @@ function RequestTiming({
   request: TrajectoryRequestNumber | undefined
   t: TrajectoryTranslate
 }) {
-  // klaude: a recorded out-of-step call carries its own TTFT/throughput inputs
   if (request?.metrics !== undefined) return <AssistantTimingPanel metrics={request.metrics} t={t} />
   if (assistant !== undefined) return <RecordTiming record={assistant} t={t} />
   if (request?.startedAt !== undefined) {
@@ -1801,12 +1752,6 @@ function OverviewSection({
   )
 }
 
-/**
- * Render trajectory events as a dense ledger with turn and step separators.
- * Clicking ledger whitespace clears the active record or request selection.
- * @param props - Grouped trajectory data and whole-ledger fold state.
- * @returns The ledger and an optional local record inspector.
- */
 export function TrajectoryTable({
   t,
   renderImages,
@@ -1997,14 +1942,10 @@ export function TrajectoryTable({
           && selectedRequestRecords.some(record => stateOf(record) === 'running')
           ? 'running'
           : 'complete')
-  // klaude: the companion nested-call count (and its summary row) is dropped
-  // with the upstream nested-call kind (UX spec D2)
   const selectedRequestToolCalls = selectedRequestRecords.filter(
     record => record.cell.kind === 'tool',
   ).length
   const selectedRequestResultTemplate = selectedRequestInfo?.resultSeq === undefined
-    // klaude: a request whose only record is its own dot row has no result to
-    // link to — an out-of-step call that produced no ledger row, or one that failed
     ? selectedRequestAssistant?.cell.requestOnly === true ? undefined : selectedRequestAssistant
     : allRecords.find(record => record.cell.sourceSeq === selectedRequestInfo.resultSeq)
   const selectedRequestResult = selectedRequestResultTemplate === undefined
@@ -2125,7 +2066,7 @@ export function TrajectoryTable({
   const openRecordSummary = (target: TableRecord) => {
     const targetAt = allRecords.findIndex(record => record.cell.index === target.cell.index)
     if (target.turn !== null && collapsedTurns.has(target.turn)) onToggleTurn(target.turn)
-    if (target.cell.kind === 'tool') { // klaude: nested-call kind dropped (D2)
+    if (target.cell.kind === 'tool') {
       for (let i = targetAt - 1; i >= 0; i--) {
         const candidate = allRecords[i]
         if (candidate === undefined || candidate.turn !== target.turn) break
@@ -2145,10 +2086,6 @@ export function TrajectoryTable({
     if (target !== undefined) openRecordSummary(target)
   }
 
-  // Cross-view inspect handoff: resolve the requested call to its record,
-  // open its summary, and remember the row to scroll once the un-collapsed
-  // ledger has rendered. Not-found leaves the request pending (`turns` in the
-  // deps retries as history pages in); the ack clears the store field.
   const openRecordSummaryRef = useRef(openRecordSummary)
   openRecordSummaryRef.current = openRecordSummary
   useEffect(() => {
@@ -2179,7 +2116,6 @@ export function TrajectoryTable({
     const row = recordIndex === undefined
       ? null
       : rootRef.current?.querySelector<HTMLElement>(`tr[data-record-index="${recordIndex}"]`)
-    /* v8 ignore next -- jsdom lacks scrollIntoView; browsers always have it. */
     if (row !== undefined && row !== null && typeof row.scrollIntoView === 'function') {
       row.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }
@@ -2209,7 +2145,6 @@ export function TrajectoryTable({
       const target = focusHeight > ledger.clientHeight
         ? firstRow
         : focusedRows[Math.floor((focusedRows.length - 1) / 2)]
-      /* v8 ignore next -- jsdom lacks scrollIntoView; browsers always have it. */
       if (target !== undefined && typeof target.scrollIntoView === 'function') {
         followsTableTail.current = false
         target.scrollIntoView({
@@ -2452,7 +2387,6 @@ export function TrajectoryTable({
                       data-group-start={record.groupStart || undefined}
                       data-turn-start={record.turnStart || undefined}
                       data-error={record.cell.isError || undefined}
-                      // klaude: UX spec D3 discarded row + non-human user tag
                       data-discarded={record.cell.discarded?.status}
                       data-auto={record.cell.auto || undefined}
                       data-running={stateOf(record) === 'running' || undefined}
@@ -2567,8 +2501,6 @@ export function TrajectoryTable({
                               className={css.kindSlot}
                             >
                               <span
-                                // klaude: the nested-call branch is dropped; 'rewind' and
-                                // 'btw' take their badge class from css[kind] (UX spec D2)
                                 className={`${css.kindTag} ${
                                   record.cell.kind === 'system'
                                     ? css.systemNeutral
@@ -2766,7 +2698,6 @@ export function TrajectoryTable({
                   )
                   : selected !== undefined && (
                     <>
-                      {/* klaude: nested-call branch dropped (UX spec D2) */}
                       <span className={`${css.kindTag} ${
                         selected.cell.kind === 'context'
                           ? css.contextGreen
@@ -2963,7 +2894,6 @@ export function TrajectoryTable({
                 t={t}
               />
             )}
-            {/* klaude: a rebuilt system context is today's prompt files, not a recording */}
             {promptSelected && selectedPrompt.caveat !== undefined && (
               <p className={css.noPayload}>{selectedPrompt.caveat}</p>
             )}
@@ -3107,7 +3037,6 @@ export function TrajectoryTable({
                       {statusLabel(selectedState, t)}
                     </dd>
                   </div>
-                  {/* klaude: UX spec D4 — sub-agent sessions are separate trajectories */}
                   {selected.cell.subAgent !== undefined && (
                     <div>
                       <dt>{t('kind.sub')}</dt>
@@ -3185,7 +3114,7 @@ export function TrajectoryTable({
                       <RecordTiming record={selected} t={t} />
                     </OverviewSection>
                   )}
-                  {selected.cell.kind === 'tool' && ( // klaude: nested-call kind dropped (D2)
+                  {selected.cell.kind === 'tool' && (
                     <OverviewSection label={t('tab.timing')} onOpen={() => { activateTab('timing') }}>
                       <RecordTiming record={selected} t={t} />
                     </OverviewSection>

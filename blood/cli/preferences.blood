@@ -34,7 +34,6 @@ priv fn ui_role_rows(config: std.json.Value, current: std.json.Value) -> Vec<std
     rows
 }
 
-/// Build the safe menu snapshot only at startup and when preferences change.
 pub fn ui_preferences(home: str, config: std.json.Value, current: std.json.Value) -> std.json.Value
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let result = cfg.provider_rows(home, config)
@@ -77,7 +76,6 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         }
         selector = runtime.model_variant(current, next, cfg.effective_speed(current))
     } else if action is .Search(query) {
-        // An interactive query seeds the editable picker even for an exact match.
         let rows = ui_model_rows(live.settings.config, live.chats[i].model.current)
         if rows.is_empty() { live.chats[i].notify("No models available.", true); return }
         let variants = cfg.search_modifiers(live.settings.config, query)
@@ -136,7 +134,6 @@ priv fn ui_manage_providers(mut live: runtime.Live, i: u64, action: tui.Provider
     preference_update(mut live, i, config, "Provider settings saved (${std.text.join(labels, "; ")}).")
 }
 
-// A pending command returns through tui_poll with its exit code.
 priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, action: tui.Foreground) -> Option<u64>
     needs { App } {
     let name = action.program.name()
@@ -146,7 +143,6 @@ priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, act
     let args = action.args
     let argv: Vec<str> = []
     if action.program == .Config {
-        // Preparing an example file or reporting a CLI usage error writes to the TTY.
         tui.pause(mut ui)
         let options: Vec<str> = []
         if args != "" { options.push(args.clone()) }

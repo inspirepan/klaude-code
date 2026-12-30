@@ -31,7 +31,7 @@ test("CLI messages keep their sender and ID across live delivery and replay", as
 });
 
 test("T3 registry renders live peer notices and never replays them as commands", async (t) => {
-  const c = await fixture(t, false);
+  const c = await fixture(t, { initialize: false });
   await c.initialize({ name: "t3-code", version: "0.0.0" });
   const sessionId = await c.session();
   await c.cli("send", sessionId, "action item", "--message-id", "external");

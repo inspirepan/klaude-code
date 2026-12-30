@@ -59,7 +59,6 @@ pub fn refresh(mut server: Server, sessions: Vec<std.json.Value>) needs { std.sy
         parents.insert(id, json.str(session, "parent_session_id"))
         peers.push(move info)
     }
-    // Parent links only have authority inside the owning runtime.
     server.local.parents = move parents
     json.set(mut server.local.record, "sessions", .List(peers.items))
     let data = server.local.record.encode()

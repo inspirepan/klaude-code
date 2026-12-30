@@ -1,6 +1,5 @@
 namespace llm
 
-// Terminal frames still allow usage trailers. A closed or failed stream never reopens.
 @derive(Copy, Eq)
 priv enum LlmLife { Reading, Terminal, Failed, Closed }
 
@@ -91,7 +90,6 @@ pub fn has_reasoning(stream: Stream) -> bool {
     false
 }
 
-// Keep refusal markers off the transcript and discard them with interrupted output items.
 priv fn llm_refusal(mut s: Stream, index: u64) {
     let _ = s.outputs.refusals.insert(index)
 }
@@ -103,7 +101,6 @@ pub fn refused(stream: Stream) -> bool {
     true
 }
 
-// Each wire protocol has a different vocabulary. Unknown values stay unset.
 priv fn llm_stop_reason(protocol: Protocol, raw: str) -> str {
     if protocol is .Chat | .Router {
         return match raw {
@@ -146,7 +143,6 @@ priv fn llm_stop_reason(protocol: Protocol, raw: str) -> str {
 
 priv fn llm_fail(mut s: Stream, error: std.json.Value, source: LlmFailureSource = .Transport) {
     if s.life is .Closed | .Failed { return }
-    // A provider error precedes final usage. A transport exception can see all retained parts.
     let reasoning = if source == .Transport { has_reasoning(s) } else { s.sent_thought }
     if source == .Eof && s.protocol != .Google && !reasoning {
         for part in s.parts { if part.kind == .Thought { reasoning = true; break } }
@@ -317,14 +313,12 @@ priv fn llm_message(s: Stream, parts: Vec<std.json.Value>, partial: bool) -> std
     message
 }
 
-/// Read the display text without exposing signatures or in-flight tool arguments.
 pub fn Stream.thought_text(s: Stream) -> str {
     let text = ""
     for part in s.parts { if part.kind == .Thought { text.push(part.text) } }
     text
 }
 
-/// Interrupted tool arguments and private reasoning must never enter a retry prefill.
 pub fn partial(stream: Stream) -> std.json.Value {
     if stream.life == .Closed { return .Null }
     let parts = llm_parts(stream, true)

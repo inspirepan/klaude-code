@@ -11,7 +11,6 @@ pub struct ModelChoice {
     pub pending: ModelChange = .None
 }
 
-// A preferences reload must not shadow a selection made during a stream.
 pub fn ModelChoice.reload(mut m: ModelChoice) {
     if m.pending is .None { m.pending = .Reload }
 }
@@ -128,7 +127,6 @@ pub fn Chat.chosen(c: Chat, config: std.json.Value) -> std.json.Value {
     c.model.current.clone()
 }
 
-/// Setup ignores retired values in order. Explicit changes validate against the current menu.
 pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Value) -> str {
     if json.str(change, "type") != "id" { return "Expected a config option id" }
     let key = json.str(change, "configId")

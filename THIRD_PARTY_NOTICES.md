@@ -1,3 +1,7 @@
-# Third-Party Notices
+# Third-party notices
 
-Skills are distributed independently in https://github.com/inspirepan/agent-skills and are not bundled with this application. See that repository for skill licenses and attribution.
+The viewer includes code from [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness/tree/cd5ef8148158c3a752a658978873241fdf8e2bbc), © 2026 DeepSeek, under the [MIT license](web/LICENSE.deepseek-harness). It also ships [Paper Mono](web/src/theme/fonts/OFL-PaperMono.txt) under the SIL Open Font License.
+
+Klaude maintains the fork in `web/src/trajectory`, `web/src/ui-primitives`, `web/src/theme` and `web/src/contract` independently.
+
+Native releases include the compiler’s license, third-party notices and Unicode license under the installed licenses directory. Klaude bundles the klaude-config and klaude-session-logs skills. Other [agent skills](https://github.com/inspirepan/agent-skills) are distributed separately.

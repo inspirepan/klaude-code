@@ -1,36 +1,17 @@
-/**
- * Display projection of reference forms in sent user text (bubble and queue
- * rows). The logged model text remains the single truth; this is presentation
- * only, and every part renders inline so a single-line message never breaks
- * across lines. Three decoration sources, by precedence: the wire session form
- * `@[label](dsh-session:...)` folds to its label; exact session labels
- * supplied by an adjacent recall decorate their bare `@label` mention; and
- * plain `/name` / `@name` word-boundary tokens decorate by shape alone (sent
- * tokens were validated at compose time).
- */
 import type { ReactNode } from 'react'
 import { ReferenceIcon } from './ReferenceIcon.tsx'
 import css from './user-text.module.css'
 
-/** The wire form a session chip serializes to; label is the display text. */
 const SESSION_WIRE_RE = /@\[([^\]\n]+)\]\(dsh-session:[^)\s]+\)/gu
 
 interface DecorationRange {
   readonly start: number
   readonly end: number
-  /** Matched source text (hover title). */
   readonly label: string
   readonly kind: 'session' | 'plain'
-  /** Pre-resolved display text (wire folds); derived from label when absent. */
   readonly display?: string
 }
 
-/**
- * Split one sent text into inline plain runs and reference chips.
- * @param text - the logged model text of the message or queue row.
- * @param sessionLabels - exact session mention labels associated by an adjacent recall.
- * @returns inline nodes covering the whole text.
- */
 export function projectUserText(text: string, sessionLabels: readonly string[]): ReactNode {
   const ranges: DecorationRange[] = []
   SESSION_WIRE_RE.lastIndex = 0
@@ -41,7 +22,7 @@ export function projectUserText(text: string, sessionLabels: readonly string[]):
       end: wire.index + wire[0].length,
       label: wire[0],
       kind: 'session',
-      display: wire[1] as string, // non-optional capture in SESSION_WIRE_RE
+      display: wire[1] as string,
     })
   }
   for (const rawLabel of [...new Set(sessionLabels)].sort((a, b) => b.length - a.length)) {
@@ -55,8 +36,8 @@ export function projectUserText(text: string, sessionLabels: readonly string[]):
   const re = /(^|\s)(\/[\w-]+|@"[^"\n]+"|@[^\s]+)/gu
   let m: RegExpExecArray | null
   while ((m = re.exec(text)) !== null) {
-    const tokenStart = m.index + (m[1] as string).length // (^|\s) captures '' at line start
-    const rawLabel = m[2] as string // non-optional alternation capture
+    const tokenStart = m.index + (m[1] as string).length
+    const rawLabel = m[2] as string
     const label = rawLabel.startsWith('@"')
       ? rawLabel
       : rawLabel.replace(/[.,;:!?，。；：！？]+$/gu, '')

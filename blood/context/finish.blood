@@ -93,7 +93,6 @@ priv fn ctx_entry(plan: Plan, answer: Answer) -> std.json.Value needs { std.sys.
     ctx_envelope("CompactionEntry", data)
 }
 
-/// The caller must complete the next request before receiving a ledger entry.
 pub fn consume(move plan: Plan, move answer: Answer) -> SummaryResult needs { std.sys.Clock } {
     if answer.text.trim().is_empty() { return .Invalid }
     if plan.parts is .WithPrefix(_) {

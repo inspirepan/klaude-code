@@ -1,41 +1,21 @@
-/** Trajectory toolbar: timeline and ledger fold controls. */
-
-// klaude: ui-slots TranslateNS -> the flat local TrajectoryTranslate;
-// upstream cross-package import -> the vendored primitives tree
 import { IconSearchOutline16 } from '../ui-primitives/index.ts'
 import type { TrajectoryTranslate } from './locales.ts'
 import css from './TrajectoryToolbar.module.css'
 
 export interface TrajectoryToolbarProps {
-  /** Whether timeline blocks use recorded durations instead of equal widths. */
   actualDuration: boolean
-  /** Select recorded-duration or equal-width blocks. */
   onActualDurationChange: (actualDuration: boolean) => void
-  /** Whether recorded timing retains idle gaps between operations. */
   actualTime: boolean
-  /** Select complete wall-clock timing or idle-compressed timing. */
   onActualTimeChange: (actualTime: boolean) => void
-  /** Whether every collapsible turn is currently folded. */
   allTurnsCollapsed: boolean
-  /** Fold or expand every collapsible turn. */
   onToggleAllTurns: () => void
-  /** Whether every collapsible assistant's tool calls are currently folded. */
   allAssistantsCollapsed: boolean
-  /** Fold or expand tool calls under every collapsible assistant. */
   onToggleAllAssistants: () => void
-  /** Current live ledger search query. */
   searchQuery: string
-  /** Update the live ledger search query. */
   onSearchQueryChange: (query: string) => void
-  /** Translate a toolbar dictionary key. */
-  t: TrajectoryTranslate // klaude: was TranslateNS<typeof NS>
+  t: TrajectoryTranslate
 }
 
-/**
- * Render the sticky trajectory toolbar.
- * @param props - rendered counts and whole-list fold state.
- * @returns the toolbar element.
- */
 export function TrajectoryToolbar({
   actualDuration,
   onActualDurationChange,

@@ -48,7 +48,6 @@ priv fn web_range(raw: str, mime: str, data: [u8], extra: str) -> std.bytes.Byte
     }
     if spans.is_empty() { return web_reply(400, WEB_TEXT, "Range header: range must be requested") }
 
-    // Merge overlapping ranges before copying any bytes.
     spans.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
     let merged: Vec<(u64, u64)> = []
     for span in spans {
@@ -111,7 +110,7 @@ priv fn web_image(session: WebSession, home: str, path: str, headers: WebHeaders
 }
 
 priv fn web_missing_bundle(dist: str) -> std.bytes.Bytes {
-    let display = if dist.is_empty() { "src/klaude_code/server/web" }
+    let display = if dist.is_empty() { "assets/server/web" }
                   else { dist.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
     web_reply(503, WEB_HTML, """
 <!doctype html>

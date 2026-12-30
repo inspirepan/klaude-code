@@ -48,7 +48,6 @@ pub fn Model.render(model: Model, theme: TuiTheme, metadata: bool = false) -> st
     label
 }
 
-// Counts are cumulative. The context window belongs to the latest response.
 priv struct TuiUsage {
     total: std.json.Value = .Null
     costs: Map<str, f64> = Map.new()
@@ -59,13 +58,7 @@ priv struct TuiUsage {
 priv fn tui_add_usage(mut stats: TuiUsage, usage: std.json.Value) {
     if !usage.is_object() { return }
     if tokens.normalized(usage) > 0 || json.u64(usage, "output_tokens") > 0 || json.u64(usage, "reasoning_tokens") > 0 {
-        // Convert historical net-input records before adding inclusive counters.
-        let input = tokens.net(usage).saturating_add(tokens.cached(usage))
-        if input != json.u64(usage, "input_tokens") {
-            let normalized = usage.clone()
-            json.set(mut normalized, "input_tokens", json.u(input))
-            tokens.merge(mut stats.total, normalized)
-        } else { tokens.merge(mut stats.total, usage) }
+        tokens.merge(mut stats.total, usage)
     }
     if json.get(usage, "context_size").is_number() && json.u64(usage, "context_limit") > 0 {
         for key in ["context_size", "context_limit", "max_tokens"] { json.set(mut stats.total, key, json.get(usage, key)) }
@@ -76,7 +69,6 @@ priv fn tui_add_usage(mut stats: TuiUsage, usage: std.json.Value) {
     }
 }
 
-// A background task can publish more than one snapshot of the same child.
 priv fn tui_child_costs(mut stats: TuiUsage, item: std.json.Value) {
     let jobs = json.array(item, "sub_agent_task_metadata")
     if jobs.is_empty() && stats.child_costs.is_empty() { return }

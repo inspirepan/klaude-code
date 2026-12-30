@@ -33,7 +33,6 @@ pub fn stopped() needs { std.Log } {
     std.Log.log(.Debug, "EXECUTION", "terminal.stop")
 }
 
-// Only record known actions and runtime metadata. Provider errors may echo the request.
 pub fn action(kind: str) needs { std.Log } {
     if !std.Log.enabled(.Debug, "UI_EVENT") { return }
     match kind {

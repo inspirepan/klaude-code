@@ -17,7 +17,6 @@ priv fn mcp_normalize(name: str, limit: u64) -> str {
     result
 }
 
-// Assign once in ACP order, independent of process timing and subsequent disconnects.
 priv fn mcp_publish(mut m: Mcp) {
     if m.published { return }
     for s in m.servers { if s.phase is .Initializing | .Listing { return } }
@@ -119,7 +118,6 @@ priv fn mcp_result(name: str, result: std.json.Value) -> std.json.Value {
         }
     } else if structured is .None { return mcp_error(name, invalid) }
     if structured is .Some(data) {
-        // Many servers include the same JSON in both text and structuredContent.
         if texts.len() != 1 || json.parse(texts[0]) != data { texts.push(data.encode()) }
     }
     if failed && texts.is_empty() { texts.push("MCP tool failed.") }

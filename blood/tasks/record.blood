@@ -105,7 +105,6 @@ pub fn stops(tasks: Vec<Record>) -> Vec<Ref> {
     stops
 }
 
-// Completion wins over an in-flight stop. Only receipts may change a terminal record.
 pub fn finish(mut task: Record, status: Status, result: Result) needs { std.sys.Clock } {
     if !task.active() || status.active() { return }
     task.status = if status == .Failed && task.expected_stop { .Stopped } else { status }
@@ -147,7 +146,6 @@ priv fn tasks_expire_shell(mut task: Record) {
     }
 }
 
-// Execution facts can change independently of durable delivery receipts.
 pub fn record_shell(mut tasks: Vec<Record>, snapshot: shell.Snapshot) -> Option<u64> {
     let .Some(task) = shell(snapshot) else { return .None }
     for i in 0..tasks.len() {
@@ -177,7 +175,6 @@ priv fn tasks_prefix(text: str, max_chars: u64, suffix: str = "") -> str {
     text.clone()
 }
 
-// Both full records and reduced TaskResponse records can feed the UI.
 pub fn preview_text(task: Record) -> str {
     let .Some(result) = task.result else { return "" }
     let text = if result.text.is_empty() { result.summary ?? "" } else { result.text }

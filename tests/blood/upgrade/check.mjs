@@ -1,4 +1,3 @@
-// node tests/blood/upgrade/check.mjs [path/to/compiled/klaude]
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -67,7 +66,6 @@ try {
     /^        common: Link .*$/m, '        common: Link { c_sources: [], libs: [] }'))
   cpSync(join(here, 'driver.blood'), join(source, 'driver.blood'))
 
-  // Only the two mocks, tar and gzip are visible to the program.
   put(join(tools, 'curl'), `#!/bin/sh
 set -eu
 [ "$1" = "--disable" ]
@@ -100,7 +98,6 @@ exec /bin/cat "$HOME/history"
   else build(exe)
   const installed = program('--version').trim().match(/^klaude-code (\d+\.\d+\.\d+)$/)[1]
   const next = `${Number(installed.split('.')[0]) + 1}.0.0`
-  // Keep the staged package and executable in sync without depending on function names.
   for (const path of ['common/system.blood', 'package.blood']) {
     const file = join(source, path)
     const parts = read(file).split(JSON.stringify(installed))

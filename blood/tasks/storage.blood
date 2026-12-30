@@ -27,7 +27,6 @@ pub fn save(dir: str, task: Record, force: bool = false) needs { std.sys.Fs } fa
     files.write_snapshot(base, id, encoded)?
 }
 
-// Only load once after taking the owner lease. Never resume an interrupted executor.
 pub fn load(dir: str, owner: str, include_shell: bool = false) -> Vec<Record> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let base = "$dir/background_tasks"
     let out: Vec<Record> = []

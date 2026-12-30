@@ -69,7 +69,6 @@ priv fn tui_plain(s: str) -> str {
 
 priv fn tui_width(s: str) -> u64 { std.text.str_width(tui_plain(s)) }
 
-// Only renderer-generated ANSI reaches these functions.
 priv fn tui_clip(s: str, width: u64) -> str {
     if width == 0 { return "" }
     if tui_width(s) <= width { return s.clone() }

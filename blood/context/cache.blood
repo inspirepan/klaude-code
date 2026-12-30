@@ -83,7 +83,6 @@ priv fn ctx_break(prev: CacheBaseline, snapshot: CacheSnapshot, current: u64, no
     })
 }
 
-/// Compaction invalidates the prefix but preserves the running average.
 pub fn PromptCache.reset(mut state: PromptCache) {
     state.prompt = 0
     state.baseline = .None

@@ -116,7 +116,6 @@ priv fn retrieval_html_block(name: str) -> bool {
 priv fn retrieval_finish_frame(mut doc: RetrievalArticle) {
     let .Some(frame) = doc.stack.try_pop() else { return }
     if frame.hidden { doc.hidden -= 1; return }
-    // A list consisting entirely of anchors is usually a table of contents.
     if !(doc.lists is .Keep) && (frame.name == "ul" || frame.name == "ol") && doc.anchors - frame.anchors >= 2
         && doc.chars - frame.chars == doc.links - frame.links && doc.end <= frame.start {
         doc.lists = .Dropped
@@ -131,7 +130,6 @@ priv fn retrieval_finish_frame(mut doc: RetrievalArticle) {
         doc.focus -= 1
         let chars = doc.chars - frame.chars
         let links = doc.links - frame.links
-        // Score visible prose, discounting menus and link lists.
         let score = (chars - links) * frame.weight
         if score > doc.best && chars > 50 && links * 2 < chars {
             doc.best = score
@@ -255,7 +253,6 @@ priv fn retrieval_html(source: str) -> str {
     }
     let doc = retrieval_render_html(stripped)
     if doc.chars < 100 && (doc.chars > 0 || doc.lists is .Dropped) {
-        // On an index page, the links themselves are the content.
         let index = doc.lists is .Dropped
         let gap = if !index && (stripped.find_fold_from("<html", 0) ?? stripped.len) < stripped.len { 1u64 } else { 2u64 }
         doc = retrieval_render_html(stripped, RetrievalArticle { markdown: index, gap, lists: .Keep })

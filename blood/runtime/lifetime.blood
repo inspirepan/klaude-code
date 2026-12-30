@@ -96,7 +96,6 @@ pub fn Chat.interrupt(mut c: Chat, reason: str, policy: InterruptPolicy = .Pause
         }
         c.end_turn(.Interrupted(reason.clone()), policy)
     } else {
-        // Waiting for a child has no foreground turn to overwrite.
         if reason == "user_interrupt" { c.turn.pause() }
         c.reject_held(-32800, "Request cancelled")
         c.save()

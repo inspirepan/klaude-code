@@ -68,7 +68,6 @@ pub fn summary(meta: std.json.Value, fallback_id: str, now: f64) -> std.json.Val
     row
 }
 
-// Never decode the history log to list sessions.
 pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
     let root = "$home/.klaude/projects"
     let now = kc.now()

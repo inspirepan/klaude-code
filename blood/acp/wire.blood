@@ -71,7 +71,6 @@ priv fn acp_initialize(mut wire: Wire, id: std.json.Value, p: std.json.Value) ->
         return invalid(id, "Expected ACP v2 client info and capabilities")
     }
     wire.phase = .Negotiated
-    // T3 Code Beta 0.1.18 reports 0.0.0 and renders session_message as an unsupported tool.
     let notices = json.str(info, "name") == "t3-code" && json.str(info, "version") == "0.0.0"
     wire.client = Client {
         forms: json.get(json.get(caps, "elicitation"), "form").is_object(),
@@ -104,7 +103,6 @@ priv fn acp_method(name: str) -> Option<Method> {
     }
 }
 
-// ACP v2 uses the safe integer range for numeric IDs.
 priv const ACP_MAX_ID: i64 = 9_007_199_254_740_991
 
 priv fn acp_id(id: jsonrpc.Id) -> Option<std.json.Value> {
@@ -131,7 +129,6 @@ priv fn acp_response(wire: Wire, response: jsonrpc.Response) -> Frame {
 }
 
 pub fn decode(mut wire: Wire, line: str) -> Frame {
-    // ACP carries inline media, so keep the stream independent of the codec's 16 MiB default.
     let options = jsonrpc.Options { max_payload_bytes: jsonrpc.MAX_SAFE_PAYLOAD_BYTES }
     let frame = jsonrpc.parse_message_bytes_with(line, options) catch {
         jsonrpc.Error { kind: .ParseError, .. } => return acp_bad_json()

@@ -55,7 +55,6 @@ priv fn head_task_active(task: std.json.Value) -> bool {
     }
 }
 
-// Fill fields omitted by older task owners before producing the public TaskResponse.
 priv fn head_task_defaults(mut item: std.json.Value, field: str) {
     match field {
         "result" => if !json.has(item, "error") { json.set(mut item, "error", json.b(false)) },
@@ -80,7 +79,6 @@ priv fn head_task_defaults(mut item: std.json.Value, field: str) {
     }
 }
 
-// ps omits top-level nulls. TaskResponse excludes null fields in nested models too.
 priv fn head_nonnull(value: std.json.Value, field: str = "") -> std.json.Value {
     if value is .Object { keys, values } {
         let builder = std.json.object()
@@ -132,7 +130,6 @@ priv fn head_tasks(home: str, cmd: HeadTasks) -> u8 needs { HeadRuntime } fails 
     let req = head_task_options(cmd)?
     let start = std.time.Timer.start()
     loop {
-        // Each wait call blocks at the owner for at most five minutes.
         let body = head_call(home, "tasks", head_task_params(req, head_elapsed(start)))?
         let tasks = json.array(body, "tasks")
         let waiting = req.action == "wait" && tasks.any { task => head_task_active(task) }

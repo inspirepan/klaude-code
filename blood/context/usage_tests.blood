@@ -1,5 +1,32 @@
 namespace ctx
 
+test "legacy input is converted before merging usage from different requests" {
+    let old = json.parse(r#"{"input_tokens":50,"cached_tokens":80,"cache_write_tokens":10,"cache_write_1h_tokens":4}"#)
+    let recent = json.parse(r#"{"input_tokens":200,"cached_tokens":20,"output_tokens":40,"reasoning_tokens":10}"#)
+    let joined = sum_usage([old.clone(), recent])
+    assert json.u64(joined, "input_tokens") == 340
+    assert json.u64(joined, "net_input_tokens") == 230
+    assert json.u64(joined, "net_output_tokens") == 30
+    assert json.u64(joined, "cache_write_tokens") == 10
+    assert json.u64(joined, "cache_write_1h_tokens") == 4
+    assert json.u64(old, "input_tokens") == 50
+}
+
+test "sparse usage and saturated totals cannot wrap counts or duplicate long cache writes" {
+    let missing = sum_usage([.Null, json.obj([])])
+    assert json.u64(missing, "total_tokens") == 0
+    assert json.u64(missing, "net_output_tokens") == 0
+    let large = json.obj([("input_tokens", json.u(std.u64.MAX)), ("output_tokens", json.u(5))])
+    let part = json.parse(r#"{"input_tokens":10,"cache_write_tokens":10,"cache_write_1h_tokens":10,"reasoning_tokens":7}"#)
+    assert tokens.cached(part) == 10
+    assert tokens.net(part) == 0
+    let total = sum_usage([large, part])
+    assert json.u64(total, "input_tokens") == std.u64.MAX
+    assert json.u64(total, "total_tokens") == std.u64.MAX
+    assert json.u64(total, "net_input_tokens") == std.u64.MAX - 10
+    assert json.u64(total, "net_output_tokens") == 0
+}
+
 test "context usage derived fields retain the provider counts" {
     let a = display_usage(json.parse(r#"{"input_tokens":100,"cached_tokens":60,"cache_write_tokens":10,"output_tokens":50,"reasoning_tokens":15,"context_limit":200000,"max_tokens":16000,"context_size":92000,"total_tokens":33}"#))
     assert json.u64(a, "normalized_input_tokens") == 100

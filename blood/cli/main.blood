@@ -61,7 +61,7 @@ priv fn init_assets() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, 
     if std.sys.Env.var_non_empty("KLAUDE_ASSETS") is .Some(_) { return true }
     let exe = std.sys.Process.self_path() ?? return false
     let bin = std.path.parent(exe) ?? return false
-    for location in ["../share/klaude-code", "../src/klaude_code", "assets"] {
+    for location in ["../share/klaude-code", "../assets", "assets"] {
         let root = std.path.normalize("$bin/$location")
         if std.sys.Fs.exists("$root/config/assets/builtin_config.yaml") ?? false { return net.KcIO.assets(root) }
     }
@@ -129,7 +129,6 @@ priv fn cli() -> u8 needs { App } {
         return 0
     }
     if command == "acp" && json.has(settings.config, "error") { return cli_error(json.str(settings.config, "error")) }
-    // A blocking picker cannot serve peer requests. Publish only once startup is complete.
     let opts = if command == "" {
         startup(home, cwd, entry.opts, mut settings) catch {
             StartupExit { message, code } => {

@@ -1,6 +1,5 @@
 namespace flow
 
-/// Keep the original argument spelling for ACP and malformed input diagnostics.
 pub struct ToolCall {
     priv id: str
     priv name: str

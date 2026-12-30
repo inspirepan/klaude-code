@@ -16,7 +16,6 @@ priv fn cfg_yaml_matches(value: str, pattern: str) -> bool {
     regex.is_match(matcher, value)
 }
 
-// PyYAML resolves some plain scalars differently from the YAML 1.2 core schema.
 priv fn cfg_yaml_number(value: str, tag: str) -> std.json.Value fails { Invalid } {
     let text = value.replace("_", "")
     let negative = text.starts_with("-")
@@ -121,7 +120,6 @@ priv fn cfg_yaml_node(doc: yaml.Doc, raw: yaml.NodeId, depth: u64, mut budget: u
         }
         let v = cfg_yaml_node(doc, next, depth + 1, mut budget)?
         if key == "<<" && doc.scalar_style(key_node) == .Plain {
-            // Explicit keys always win. Earlier aliases win within a merge list.
             if v.is_object() { cfg_extend(mut result, v, false) }
             else if v.is_array() {
                 for entry in json.items(v) {
@@ -150,7 +148,6 @@ pub fn read_yaml(source: str) -> std.json.Value fails { Invalid } {
     parsed
 }
 
-// Keep block collections readable. Quote all strings whose YAML 1.1 type could change.
 priv fn cfg_yaml_string(s: str) -> str {
     if s.is_empty() || cfg_in(s.lower(), ["true", "false", "on", "off", "yes", "no", "null"]) {
         return json.s(s).encode()

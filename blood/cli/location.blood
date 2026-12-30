@@ -21,7 +21,6 @@ priv fn ui_git_dir(cwd: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-// Exclude credentials and URL parameters before taking the last two path components.
 priv fn ui_remote_name(url: str) -> str {
     let path = url.trim().trim_matches("\"")
     for mark in ["?", "#", ";"] {
@@ -56,7 +55,6 @@ priv fn ui_git_info(cwd: str) -> (str, str) needs { std.sys.Fs } {
     if git == "" { return ("", "") }
     let head = std.sys.Fs.read_text("$git/HEAD") ?? return ("", "")
     let branch = head.trim().strip_prefix("ref: refs/heads/") ?? ""
-    // A linked worktree normally has no config in its own gitdir.
     let file = "$git/config"
     if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(info) && info.kind is .File {
         let config = std.sys.Fs.read_text(file) ?? return ("", "")
@@ -65,7 +63,6 @@ priv fn ui_git_info(cwd: str) -> (str, str) needs { std.sys.Fs } {
     ("", branch)
 }
 
-// A cache hit leaves the last TUI patch intact. An empty value clears an old field.
 pub fn ui_location(mut cache: UiLocation, cwd: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     if cache.cwd == cwd && now < cache.expires { return .Null }

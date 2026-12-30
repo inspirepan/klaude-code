@@ -1,4 +1,3 @@
-// Run after the Web build. Pass --build to rebuild offline in a temporary checkout.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -12,7 +11,7 @@ import { frozenPackages } from '../packages.mjs'
 import { withWebServer } from '../web/server.mjs'
 
 const root = resolve(import.meta.dirname, '../../..')
-const assets = resolve(process.env.KLAUDE_ASSETS || join(root, 'src/klaude_code'))
+const assets = resolve(process.env.KLAUDE_ASSETS || join(root, 'assets'))
 const version = readFileSync(join(root, 'blood/package.blood'), 'utf8').match(/\bversion: "([^"]+)"/)[1]
 const tmp = realpathSync(mkdtempSync('/tmp/klaude-pkg-'))
 const rebuild = process.argv[2] === '--build'
@@ -47,7 +46,6 @@ function checkBuild() {
   cpSync(join(root, 'blood'), join(checkout, 'blood'), { recursive: true })
   for (const script of [build, bootstrap]) cpSync(join(root, relative(checkout, script)), script)
 
-  // --frozen reads only the caller's package cache. Build objects go to a fresh cache.
   const env = {
     HOME: home, PATH: buildEnv.PATH, TMPDIR: tmp,
     BLOOD: buildEnv.BLOOD || join(root, 'build/toolchain/blood'),
@@ -92,6 +90,10 @@ function checkArchive() {
   assert.equal(run(installed, models, { ...runtime, PATH: join(prefix, 'bin') }), run(cli, models, runtime))
   assert.deepEqual(files(prefix), files(unpacked))
   assert.deepEqual(readFileSync(cli), readFileSync(binary))
+  for (const path of ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'web/LICENSE.deepseek-harness', 'web/src/theme/fonts/OFL-PaperMono.txt']) {
+    const name = path.split('/').at(-1)
+    assert.deepEqual(readFileSync(join(share, 'licenses', name)), readFileSync(join(root, path)))
+  }
   for (const path of files(unpacked)) {
     const bytes = readFileSync(join(unpacked, path))
     assert.deepEqual(bytes, readFileSync(join(prefix, path)), path)
@@ -102,14 +104,13 @@ function checkArchive() {
       assert.deepEqual(bytes, readFileSync(join(assets, relative(share, join(unpacked, path)))), path)
     }
   }
-  for (const path of ['skill/builtin_skills', 'server/web']) {
+  for (const path of ['skill/builtin_skills', 'server/web', 'prompts', 'tool']) {
     assert.deepEqual(files(join(share, path)), files(join(assets, path)))
   }
   const declarations = readFileSync(join(root, 'blood/prompts/declarations.blood'), 'utf8')
   for (const [, path] of declarations.matchAll(/"(?:resource|prompt_file)":\s*"([^"]+\.md)"/g)) {
     assert(existsSync(join(share, path)), path)
   }
-  // Unrelated files must not affect the archive. An incomplete rebuild must preserve it.
   const copy = join(prefix, 'share/klaude-code')
   const env = { ...buildEnv, KLAUDE_ASSETS: copy }
   writeFileSync(join(copy, 'tool/unrelated.py'), '')
@@ -165,7 +166,11 @@ async function checkWeb() {
     const context = await (await get('/api/web/sessions/saved/system-context')).json()
     const prompt = readFileSync(join(assets, 'prompts/system/base-system-prompt.md'), 'utf8').trim()
     assert(context.system_prompt.includes(prompt))
-    assert.match(context.tools.find(tool => tool.name === 'Read').description, /Reads a file/)
+    const read = readFileSync(join(assets, 'tool/file/read_tool.md'), 'utf8')
+      .replaceAll('${line_cap}', '2000')
+      .replaceAll('${char_limit_per_line}', '2000')
+      .replaceAll('${max_chars}', '50000')
+    assert.equal(context.tools.find(tool => tool.name === 'Read').description.trim(), read.trim())
     console.log(`Verified release archive, prefix, models, skills, prompts, tools and ${files(web).length} Web files`)
   })
 }

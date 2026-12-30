@@ -186,4 +186,3 @@ test "config ChatGPT credentials are validated without exposing token data or re
     assert provider_available(provider)
     assert !provider.encode().contains("sensitive") && !json.has(provider, "access_token")
 }
-

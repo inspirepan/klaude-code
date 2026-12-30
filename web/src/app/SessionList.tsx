@@ -1,17 +1,3 @@
-/**
- * Session list page: `#/`.
- *
- * One poll of `GET /api/web/sessions` every 5 s (decision #24), paused
- * while the tab is hidden so a backgrounded viewer costs nothing. Rows are
- * grouped by `parent_session_id`: sub-agent sessions are real sessions with
- * their own ledger (decision #10), so they nest under their parent rather than
- * being folded into its trajectory. A child names itself only by id, so an
- * opened parent is asked once for `GET /api/web/sessions/{id}/children` — its
- * ledger holds the sub-agent's type and the description the parent delegated.
- *
- * Everything below the fetch is pure and lives in `session-list-model.ts`.
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { SessionListRow, SpawnedChild } from '../adapter/index.ts'
 import { t } from '../locale.ts'
@@ -23,10 +9,8 @@ import {
 } from './session-list-model.ts'
 import css from './SessionList.module.css'
 
-/** Poll period (decision #24). */
 const POLL_MS = 5000
 
-/** Spawn rows by parent id, then by child id. */
 type SpawnIndex = ReadonlyMap<string, ReadonlyMap<string, SpawnedChild>>
 
 function collectParentIds(nodes: readonly SessionTreeNode[], into: Set<string>): Set<string> {
@@ -38,14 +22,12 @@ function collectParentIds(nodes: readonly SessionTreeNode[], into: Set<string>):
   return into
 }
 
-/** The spawn row a child's parent recorded for it, when it has been fetched. */
 function spawnFor(index: SpawnIndex, row: SessionListRow): SpawnedChild | null {
   const parent = row.parent_session_id
   if (parent === null || parent === undefined || parent === '') return null
   return index.get(parent)?.get(row.id) ?? null
 }
 
-/** One list row: a disclosure toggle plus the link that opens the trajectory. */
 function SessionRow({
   node, spawn, expanded, onToggle, now,
 }: {
@@ -112,14 +94,6 @@ function SessionRow({
   )
 }
 
-
-/**
- * klaude: the list survives hash navigation. Leaving for a trajectory page and
- * coming back renders the last rows immediately and refreshes in the background
- * instead of flashing an empty list. Rows also go to sessionStorage so a hard
- * reload of the tab starts warm; opened parents and their spawn info stay in
- * memory for the page's lifetime.
- */
 const LIST_STORAGE_KEY = 'klaude.sessionList.rows.v2'
 interface ListCache {
   rows: readonly SessionListRow[] | null
@@ -144,11 +118,9 @@ function storeRows(rows: readonly SessionListRow[]): void {
   try {
     window.sessionStorage.setItem(LIST_STORAGE_KEY, JSON.stringify(rows))
   } catch {
-    // Storage may be unavailable; the in-memory cache still works.
   }
 }
 
-/** Test hook: forget everything the list remembered. */
 export function resetSessionListCache(): void {
   listCache.rows = null
   listCache.opened = new Set()
@@ -157,11 +129,9 @@ export function resetSessionListCache(): void {
   try {
     window.sessionStorage.removeItem(LIST_STORAGE_KEY)
   } catch {
-    // ignore
   }
 }
 
-/** The `#/` landing page. */
 export function SessionList() {
   const initialRows = listCache.rows ?? readStoredRows()
   const [rows, setRows] = useState<readonly SessionListRow[]>(initialRows ?? [])
@@ -169,11 +139,8 @@ export function SessionList() {
   const [stale, setStale] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const [query, setQuery] = useState('')
-  // Parents the reader opened. Default is collapsed; remembered across navigation.
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => listCache.opened)
-  // Spawn rows for the parents whose children are on screen.
   const [spawns, setSpawns] = useState<SpawnIndex>(() => listCache.spawns)
-  // Parents already asked for, so the 5 s poll never re-asks.
   const askedRef = useRef<Set<string>>(listCache.asked)
   useEffect(() => { listCache.opened = opened }, [opened])
   useEffect(() => { listCache.spawns = spawns }, [spawns])
@@ -200,7 +167,6 @@ export function SessionList() {
           setLoaded(true)
         } catch {
           if (disposed || current.signal.aborted) return
-          // Keep the rows we already have; the badge says they are old.
           setStale(true)
           setLoaded(true)
         }
@@ -233,19 +199,12 @@ export function SessionList() {
 
   const filtered = useMemo(() => filterSessionRows(rows, query), [rows, query])
   const tree = useMemo(() => buildSessionTree(filtered), [filtered])
-  // While a filter is active every parent opens, or a match could hide inside
-  // a collapsed one.
   const expanded = useMemo(
     () => (query.trim() === '' ? opened : collectParentIds(tree, new Set<string>())),
     [opened, query, tree],
   )
   const visible = useMemo(() => flattenSessionTree(tree, expanded), [tree, expanded])
 
-  // A child row is only worth its short id until the parent's ledger says what
-  // it is and what it was asked to do, so every parent whose children are on
-  // screen gets one `/children` request. Spawn rows never change once written,
-  // so one answer lasts the page's lifetime — which matters, because `expanded`
-  // is a fresh set on every 5 s poll and this effect reruns each time.
   useEffect(() => {
     for (const parentId of expanded) {
       if (askedRef.current.has(parentId)) continue
@@ -260,15 +219,12 @@ export function SessionList() {
             return next
           })
         } catch {
-          // The short-id label still reads; let a later expand try again.
           askedRef.current.delete(parentId)
         }
       })()
     }
   }, [expanded])
 
-  // Only unmount cancels a children request: aborting on every `expanded`
-  // change would kill the in-flight fetch the poll just re-triggered.
   useEffect(() => () => { childAbortRef.current?.abort() }, [])
 
   const onToggle = useCallback((id: string) => {

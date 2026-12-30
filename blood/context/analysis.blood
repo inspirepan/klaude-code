@@ -30,7 +30,6 @@ priv fn ctx_skill_weights(text: str, names: Vec<str>) -> Vec<u64> {
     weights
 }
 
-// Give leftover tokens to the largest fractional shares in source order.
 priv fn ctx_distribute(tokens: u64, weights: Vec<u64>) -> Vec<u64> {
     let total: u64 = 0
     for w in weights { total += w }
@@ -117,7 +116,6 @@ priv fn ctx_scaled(tokens: u64, scale: f64) -> u64 {
     (tokens.to_f64() * scale).round_ties_even().to_u64()
 }
 
-/// Pending input contains only the unsent memory and skill developer messages.
 pub fn analyze(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
                pending: Vec<std.json.Value> = []) -> flow.ContextUsage {
     let system = text_tokens(prompt.system)

@@ -117,7 +117,6 @@ pub fn Http.receive(mut t: Http) -> bool needs { KcIO } {
     n != 0 || t.done || (headers != 0 && t.status >= 400)
 }
 
-/// Decode after framing so a multibyte character can span socket reads.
 pub fn wire_lines(mut bytes: Vec<u8>, eof: bool) -> Vec<str> {
     let lines: Vec<str> = []
     let from = 0u64

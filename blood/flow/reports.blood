@@ -1,6 +1,5 @@
 namespace flow
 
-/// An idle owner batches reports for 500 ms from the first delivery.
 pub enum Reports { None, Pending { id: str, ready_at: u64 } }
 
 pub fn Reports.arrive(mut r: Reports, id: str, idle: bool, now: u64) {

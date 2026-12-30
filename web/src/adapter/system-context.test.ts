@@ -1,13 +1,3 @@
-/**
- * `GET .../system-context` -> the SYSTEM row and the tool Schema tab.
- *
- * klaude persists neither the prompt nor the catalogue, so both exist only
- * because the page fetched them. What is pinned here: the row appears once, at
- * the head, with the prompt and the whole catalogue behind it; every tool call
- * in the window resolves to its schema; a rebuilt answer says so; and an
- * unavailable one adds nothing at all.
- */
-
 import { describe, expect, it } from 'vitest'
 import { applyTrajectoryAnnotations } from './annotate.ts'
 import { buildTrajectorySnapshot } from './snapshot.ts'
@@ -49,7 +39,6 @@ const ROWS: readonly HistoryRow[] = [
     output_text: '# klaude',
     parts: [],
   }), 1),
-  // A result whose call fell outside the loaded window still names its tool.
   numbered(row(3, 'ToolResultMessage', {
     created_at: stamp(4_400),
     call_id: 'call_orphan',
@@ -107,8 +96,6 @@ describe('available', () => {
     const anchor = snapshot.requests.find(request => request.purpose === 'assistant')
     expect(anchor?.purpose).toBe('assistant')
     if (anchor?.purpose !== 'assistant') return
-    // Seq 0 is a constant, not a window position: prepending an older page
-    // must not change the SYSTEM record's identity.
     expect(anchor.promptChange).toEqual({ seq: 0, time: stampMs(0), kind: 'initial' })
     expect(anchor.prompt?.system).toBe('You are klaude.')
     expect(anchor.prompt?.tools.map(tool => tool.name)).toEqual(['Read', 'Bash', 'Write'])
@@ -130,7 +117,6 @@ describe('available', () => {
       .toBeLessThan(laid.findIndex(cell => cell.kind === 'user'))
     expect(system[0]?.text).toBe(t('layout.initialSystemPrompt'))
     expect(system[0]?.promptDetail?.system).toBe('You are klaude.')
-    // Only one snapshot per session for now, so nothing to diff against.
     expect(system[0]?.previousPromptDetail).toBeUndefined()
   })
 
@@ -150,7 +136,6 @@ describe('available', () => {
     const system = cells(snapshot).find(cell => cell.kind === 'system')
     expect(system).toBeDefined()
     expect(system?.promptDetail?.caveat).toBe(t('klaude.systemContext.rebuilt'))
-    // The key must actually resolve, not fall through as its own name.
     expect(system?.promptDetail?.caveat).not.toBe('klaude.systemContext.rebuilt')
   })
 })

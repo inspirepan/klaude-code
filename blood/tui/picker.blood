@@ -106,7 +106,6 @@ priv fn tui_filter(mut picker: TuiPicker) {
     picker.visible = []
     picker.top = 0
     let selected = picker.items.len()
-    // Keep catalog order. Loose display labels are a fallback for an empty result.
     for fallback in [false, true] {
         if fallback && (picker.kind != .Model || !picker.visible.is_empty()) { break }
         for i in 0..picker.items.len() {
@@ -253,7 +252,6 @@ priv fn tui_picker_key_hint(theme: TuiTheme, key: str, action: str, enabled: boo
     "${tui_paint(theme, .Blue, key)}${tui_paint(theme, .Grey, " $action")}"
 }
 
-// Walk backward by displayed lines. A provider heading belongs to its first visible model.
 priv fn tui_model_start(picker: TuiPicker, end: u64, cap: u64) -> u64 {
     let i = end
     let used = 0u64
@@ -287,7 +285,6 @@ priv fn tui_picker_layout(mut picker: TuiPicker, size: TuiSize) -> TuiPickerLayo
         let offset = tui_min(picker.selected.saturating_sub(n / 2), picker.visible.len().saturating_sub(n))
         return TuiPickerLayout { cap, offset }
     }
-    // Size the panel from the whole catalog, independent of focus and filter.
     let height = 0u64
     let group = ""
     let effort_row = false
@@ -304,7 +301,6 @@ priv fn tui_picker_layout(mut picker: TuiPicker, size: TuiSize) -> TuiPickerLayo
     }
     effort_row = effort_row && size.rows >= 8
     speed_row = speed_row && size.rows >= (if effort_row { 9 } else { 8 })
-    // Keep at least three list rows before spending space on controls or hints.
     let room = size.rows.saturating_sub(4 + (if effort_row { 1u64 } else { 0u64 }) + (if speed_row { 1u64 } else { 0u64 }))
     let reserved = tui_min(2, room.saturating_sub(3))
     let cap = tui_max(1, tui_min(tui_min(16, height), room.saturating_sub(reserved)))
@@ -407,7 +403,6 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
     tui_border(theme, size.cols, picker.title, rows)
 }
 
-// Before runtime startup the selector owns the terminal by itself.
 priv fn blocking_pick(mut picker: TuiPicker, preference: str = "") -> str
     needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
     tui_pick_loop(mut picker, preference) { _ => false }?

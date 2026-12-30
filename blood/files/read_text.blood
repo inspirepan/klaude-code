@@ -64,7 +64,6 @@ priv fn file_finish_line(mut page: FilePage) {
     page.line_chars = 0
 }
 
-// Keep only the visible prefix of a line, even when it spans many chunks.
 priv fn file_feed(mut page: FilePage, text: str) {
     let i: u64 = 0
     while i < text.len {
@@ -105,7 +104,6 @@ priv fn file_safe_len(bytes: [u8], utf16: bool) -> u64 {
     size
 }
 
-// One pass computes the full normalized SHA, page, and exact line count.
 priv fn file_scan(path: str, mut page: FilePage) -> FileStamp
     needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?

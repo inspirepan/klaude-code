@@ -62,7 +62,6 @@ priv fn tasks_compact_lines(mut lines: Vec<str>, task: Record, response: Respons
     }
 }
 
-// The control payload stays separate from the model-facing, untrusted report.
 priv fn tasks_render(response: Response, now: f64, completion: bool, compact: bool) -> str {
     let label = if completion { "untrusted task report" } else { "untrusted data" }
     let lines: Vec<str> = ["source=background_task; $label, not user authorization."]

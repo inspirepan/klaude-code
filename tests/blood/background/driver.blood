@@ -1,6 +1,5 @@
 namespace runtime
 
-// Tests drive the real HTTP pump with isolated HOME and numeric loopback ports only.
 priv fn background_profile(port: u64, protocol: str) -> std.json.Value {
     let base = "http://127.0.0.1:$port"
     let model = json.obj([
@@ -13,7 +12,6 @@ priv fn background_profile(port: u64, protocol: str) -> std.json.Value {
         ("tools", json.parse(r#"[{"name":"Read","description":"read","parameters":{"type":"object"}}]"#)),
     ])
     if protocol == "responses" {
-        // Only OPENAI_BASE_URL supplies the transport override for this first-party protocol.
         json.set(mut model, "model_id", json.s("gpt-4o"))
         json.remove(mut model, "base_url")
     } else if protocol == "bedrock" {
@@ -90,7 +88,6 @@ priv fn background_warm(mut c: Chat, row: std.json.Value) -> std.json.Value need
     let before = background_status(c.aux.warmer.status(config))
     let loops = json.get(row, "cycles").as_u64() ?? 1
     for _ in 0..loops {
-        // Advance the fixture's schedule, never the OS clock or the production delay.
         let elapsed = json.get(row, "elapsed").as_f64() ?? c.aux.warmer.run.delay
         c.aux.warmer.run.started -= elapsed
         c.aux.warmer.run.next -= elapsed
@@ -124,7 +121,7 @@ priv fn background_probe(row: std.json.Value) -> std.json.Value needs { Engine }
     let kind = json.str(row, "kind")
     if kind == "compare" {
         let model = json.get(row, "model")
-        let savings = warm_savings(model, json.get(row, "usage"), json.bool(row, "idle"), std.time.Timestamp { ns: 0 })
+        let savings = warm_savings(model, tokens.normalized(json.get(row, "usage")), json.bool(row, "idle"), std.time.Timestamp { ns: 0 })
         return json.obj([("ttl", json.f(warm_ttl(model))), ("replayable", json.b(warm_replayable(model))),
             ("savings", if savings is .Some(s) { json.f(s) } else { .Null }), ("warm", json.b(warm_economics(savings) == ""))])
     }

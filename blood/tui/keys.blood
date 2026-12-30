@@ -60,7 +60,6 @@ priv fn tui_decode(mut input: TuiInput, chunk: [u8], now: u64) {
             .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
                 let span = input.stream.cursor.last_span
                 let at = span.off.to_u64()
-                // Some terminals send Shift-Enter as a tilde sequence also used for Shift-F3.
                 if span.len == 1 && input.pending.byte(at) == 10 { .Newline }
                 else if span.len == 7 && std.bytes.eq(input.pending.view_range(at, at + 7), "\x1b[13;2~") { .Newline }
                 else { tui_keycode(code, mods) }
@@ -118,4 +117,3 @@ priv fn tui_read(mut input: TuiInput, timeout: i32) needs { KcTui } {
     if n < 0 { input.keys.push_back(.Eof) }
     else { tui_decode(mut input, buf[0..n.to_u64()], KcTui.millis()) }
 }
-

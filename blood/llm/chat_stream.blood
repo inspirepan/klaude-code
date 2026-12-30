@@ -80,7 +80,6 @@ priv fn llm_chat_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.Clo
         if name == "" && id == "" && chunk == "" { continue }
         let slot = llm_call_for_index(s, index)
         llm_call(mut s, slot, index, id, name)
-        // Chat may return to an earlier tool index after emitting text for another one.
         llm_commit_call(mut s, slot)
         llm_call_delta(mut s, slot, chunk)
     }

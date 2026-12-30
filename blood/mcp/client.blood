@@ -27,7 +27,6 @@ priv struct McpServer {
     reply: Option<std.json.Value> = .None,
 }
 
-/// One owner per ACP session. Move the live client and close it before discarding it.
 pub struct Mcp {
     priv servers: Vec<McpServer> = [],
     priv buffer: Vec<u8> = [],
@@ -41,9 +40,7 @@ pub fn Mcp.new() -> Mcp { Mcp {} }
 
 priv fn mcp_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-/// Only the ACP new/resume handler supplies these descriptors. Never restore them from history.
 pub fn start(mut m: Mcp, servers: Vec<std.json.Value>, cwd: str) needs { KcMcp, std.sys.Clock } {
-    // Resuming an active session must not abandon or repeat its authorized call.
     if m.active.is_some() {
         m.replacement = .Some((servers.clone(), cwd.clone()))
         return
@@ -72,7 +69,6 @@ pub fn start(mut m: Mcp, servers: Vec<std.json.Value>, cwd: str) needs { KcMcp, 
     mcp_publish(mut m)
 }
 
-/// True once all servers have either completed discovery or failed.
 pub fn ready(m: Mcp) -> bool { m.replacement.is_none() && (m.servers.is_empty() || m.published) }
 
 pub fn errors(m: Mcp) -> Vec<str> {
@@ -114,7 +110,6 @@ pub fn cancel(mut m: Mcp) needs { KcMcp } {
     m.active = .None
 }
 
-/// Consume a completed response once. Only poll() advances the transport.
 pub fn take_result(mut m: Mcp) -> Option<std.json.Value> {
     let .Some(i) = m.active else { return .None }
     if m.servers[i].phase is .Calling { return .None }
@@ -124,7 +119,6 @@ pub fn take_result(mut m: Mcp) -> Option<std.json.Value> {
     .Some(move reply)
 }
 
-/// Submit exactly once per authorized call. None means the session owns a pending call.
 pub fn call(mut m: Mcp, name: str, args: std.json.Value) -> Option<std.json.Value> needs { KcMcp, std.sys.Clock } {
     if m.active.is_some() { return .Some(mcp_error(name, "Another MCP tool call is in progress.")) }
     if !args.is_object() { return .Some(mcp_error(name, "MCP tool arguments must be an object.")) }

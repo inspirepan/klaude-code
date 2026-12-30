@@ -16,7 +16,6 @@ priv struct ReadSample {
 @derive(Eq)
 priv enum ReadProbe { Other, Reading(ReadIdentity), Blocked }
 
-/// Owned by one user task and shared by its successive model steps.
 pub struct ReadRepeatState {
     priv last: Option<ReadSample> = .None
 }
@@ -36,7 +35,6 @@ priv fn read_repeat_stamp(args: std.json.Value, cwd: str) -> Option<(i64, i64, u
     .Some((stat.modified.ns, stat.changed.ns, stat.len))
 }
 
-/// Only identical neighbors must wait for the previous result before sampling the file.
 pub fn ReadRepeatState.begin(state: ReadRepeatState, mut probe: ReadProbe, args: std.json.Value, cwd: str, check: bool = true)
     -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
     let .Reading(key) = move std.mem.replace(mut probe, .Other) else { return .None }
@@ -51,7 +49,6 @@ pub fn ReadRepeatState.begin(state: ReadRepeatState, mut probe: ReadProbe, args:
     .None
 }
 
-/// Commit in call order, using the raw output before offloading changes it.
 pub fn ReadRepeatState.observe(mut state: ReadRepeatState, move probe: ReadProbe, result: std.json.Value) {
     if probe is .Blocked { return }
     let .Reading(key) = move probe else { state.last = .None; return }

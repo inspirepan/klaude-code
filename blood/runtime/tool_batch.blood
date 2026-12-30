@@ -1,6 +1,5 @@
 namespace runtime
 
-/// Calls belonging to a single model reply.
 pub struct ToolPlan {
     pub calls: Vec<flow.ToolCall> = []
     pub batch: ToolBatch = ToolBatch {}
@@ -47,7 +46,6 @@ priv struct ToolSlot {
     watch: Option<u64> = .None
 }
 
-/// The cursor advances only through a contiguous prefix of completed results.
 pub struct ToolBatch {
     priv since: u64 = 0
     priv start: u64 = 0
@@ -193,7 +191,6 @@ pub fn Live.advance_tool(mut live: Live, mut locks: sessions.Locks, i: u64, inde
 
 priv const TOOL_NOTICE_NS: u64 = 300_000_000_000
 
-// A result waiting its turn is already done.
 pub fn Chat.warn_slow_tools(mut c: Chat, now: u64) {
     if c.surface != .Terminal && c.jobs.child is .None { return }
     if now.saturating_sub(c.plan.batch.since) < TOOL_NOTICE_NS { return }

@@ -30,7 +30,6 @@ priv fn tui_shell_end(mut tape: TuiTape, result: kc.BashRecord) {
     if text != "" { tape.entries.push(TuiEntry { kind: .Shell, text }) }
 }
 
-// Sessions without child agents render the stored record directly.
 priv fn tui_shell_history(mut tape: TuiTape, text: str, raw: u64, data: std.json.Value) {
     let cmd = kc.bash_input(text)
     let command = if cmd == "" { text.strip_prefix("!") ?? text.clone() } else { cmd }
@@ -39,7 +38,6 @@ priv fn tui_shell_history(mut tape: TuiTape, text: str, raw: u64, data: std.json
     tui_shell_end(mut tape, kc.bash_result(text))
 }
 
-// The active preview includes five complete lines and the partial final line.
 priv fn tui_shell_rows(text: str, style: TuiStyle, completed: u64 = 0) -> Vec<str> {
     let rows: Vec<str> = []
     let pad = if style.width >= 24 { "            " } else { "  " }

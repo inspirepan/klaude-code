@@ -26,7 +26,6 @@ pub fn Category.name(category: Category) -> str {
     }
 }
 
-/// The same decision drives scheduling, peer presence and the exported session status.
 pub struct Activity {
     pub running: bool = false
     pub queued: bool = false
@@ -69,7 +68,6 @@ pub fn Execution.name(e: Execution) -> str {
     }
 }
 
-/// A persisted continuation can describe work that is no longer running locally.
 pub struct Continuation {
     pub automatic: bool
     pub queue: bool

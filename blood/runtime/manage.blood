@@ -31,7 +31,6 @@ priv fn Live.task_send(mut live: Live, mut locks: sessions.Locks, i: u64, send: 
     tasks.sent(live.chats[i].jobs.tasks[index])
 }
 
-// All task snapshots share a directory. Test one affected file before signalling a process.
 pub fn Chat.check_stop(c: Chat, all: bool, id: str = "") -> str needs { std.sys.Fs } {
     let error = c.session.prepare_action()
     if error != "" { return error }
@@ -74,7 +73,6 @@ pub fn Live.manage(mut live: Live, mut locks: sessions.Locks, i: u64, command: t
     result
 }
 
-// Follow-ups wait for the next turn. Steering and child reports interrupt a pending wait.
 pub fn Chat.pending_activity(c: Chat) -> bool { !c.inbox.steer.is_empty() || c.jobs.reports.pending() }
 
 pub fn Live.manage_clients(mut live: Live, mut locks: sessions.Locks) needs { Engine } {

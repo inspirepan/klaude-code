@@ -69,7 +69,6 @@ pub fn tool_end(data: std.json.Value) -> ActivityEvent {
     .End { id, status: json.get(data, "status").as_str(), preview: tasks_prefix(output, 600, "...") }
 }
 
-// Keep only phase and bounded tool facts, never private text deltas.
 priv fn tasks_activity_event(kind: str, data: std.json.Value = .Null) -> Option<ActivityEvent> {
     match kind {
         "StepStartEvent" | "ThinkingEndEvent" | "AssistantTextEndEvent" => .Some(.Phase(.WaitingModel)),

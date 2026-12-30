@@ -1,6 +1,5 @@
 namespace llm
 
-// Internal token counts are inclusive. Only the provider-specific ingress may add cache or thought tokens.
 priv struct LlmMeter {
     started: std.time.Timer,
     created: str,
@@ -58,7 +57,6 @@ priv fn llm_meter_openai(mut meter: LlmMeter, usage: std.json.Value, chat: bool)
 
 priv fn llm_meter_anthropic(mut meter: LlmMeter, usage: std.json.Value) {
     if !usage.is_object() { return }
-    // Some proxies fill only message_delta. Zero in a later delta must not erase earlier counts.
     let uncached = meter.input.saturating_sub(meter.cached).saturating_sub(meter.written)
     if json.u64(usage, "input_tokens") > 0 { uncached = json.u64(usage, "input_tokens") }
     if json.u64(usage, "cache_read_input_tokens") > 0 { meter.cached = json.u64(usage, "cache_read_input_tokens") }

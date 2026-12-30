@@ -1,9 +1,3 @@
-/**
- * The session list at `#/`: the per-row message count, and the sub-agent type
- * and description a child row borrows from its parent's ledger.
- * @vitest-environment jsdom
- */
-
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
@@ -12,7 +6,6 @@ import { sessionStatus } from '../adapter/fixtures.ts'
 
 const PARENT = 'parent01abcdef'
 const CHILD = 'child001abcdef'
-/** `updated_at` is epoch seconds on the list endpoint. */
 const T0 = 1_800_000_000
 
 const SESSIONS = [
@@ -86,7 +79,6 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-/** Mount and let the first poll land. */
 async function mount(): Promise<void> {
   act(() => { root.render(<SessionList />) })
   await act(async () => { await vi.advanceTimersByTimeAsync(0) })
@@ -96,7 +88,6 @@ function rows(): HTMLLIElement[] {
   return [...host.querySelectorAll('li')]
 }
 
-/** Open the one parent on the page and let its `/children` request land. */
 async function expandParent(): Promise<void> {
   const toggle = host.querySelector<HTMLButtonElement>('button[aria-label="Expand sub-agent sessions"]')
   expect(toggle).not.toBeNull()
@@ -125,7 +116,6 @@ it('asks for the children only once the parent is open', async () => {
   await expandParent()
   expect(childrenCalls()).toEqual([`/api/web/sessions/${PARENT}/children`])
 
-  // The 5 s poll must not re-ask: spawn rows never change once written.
   await act(async () => { await vi.advanceTimersByTimeAsync(11_000) })
   expect(childrenCalls()).toHaveLength(1)
 })
@@ -138,7 +128,6 @@ it('labels a child row with its type and the description the parent gave', async
   expect(child?.textContent).toContain('code-reviewer')
   expect(child?.textContent).toContain('review the loader change')
   expect(child?.querySelector('a')?.getAttribute('href')).toBe(`#/s/${CHILD}`)
-  // The parent is not a sub-agent, so it carries no type badge.
   expect(rows()[0]?.textContent).not.toContain('main')
 })
 
@@ -150,6 +139,5 @@ it('falls back to the short id when the children request fails', async () => {
   const child = rows()[1]
   expect(child?.textContent).toContain(CHILD.slice(0, 8))
   expect(child?.textContent).not.toContain('review the loader change')
-  // The type still shows: it comes off the child's own meta.
   expect(child?.textContent).toContain('code-reviewer')
 })

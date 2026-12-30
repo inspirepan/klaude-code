@@ -1,10 +1,3 @@
-/**
- * Hand-written trajectory snapshot used to bring the forked UI up before the
- * persisted-history adapter exists. It exercises one turn: a user message, a two-step
- * assistant exchange with one tool call, and the request headers that put
- * request dots on the ledger.
- */
-
 import type {
   ConversationLocation, ConversationNode, ConversationPromptSnapshot, RequestView, ToolSchema,
 } from '../contract/index.ts'
@@ -176,7 +169,6 @@ const eventLocations = new Map<number, ConversationLocation>([
 
 const callSchemas = new Map<string, ToolSchema>([[CALL_ID, READ_TOOL]])
 
-/** The fixture snapshot rendered by the standalone entry. */
 export const FIXTURE_SNAPSHOT: TrajectorySnapshot = {
   eventNodes: nodes,
   eventLocations,

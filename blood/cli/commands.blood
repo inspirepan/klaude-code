@@ -5,7 +5,6 @@ priv fn can_switch(c: runtime.Chat) -> bool {
     !c.busy() && !work.queued && !work.has_report && work.shells == 0 && work.agents == 0
 }
 
-/// Open and lock the destination before releasing anything from the source session.
 priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, target: std.json.Value) needs { App } {
     if json.has(target, "error") { live.chats[i].notify(json.str(target, "error"), true); return }
     let id = json.str(target, "id")

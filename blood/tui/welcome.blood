@@ -7,7 +7,6 @@ priv fn tui_context_path(ui: Tui, path: str) -> str {
     clean
 }
 
-// Keep up to four whole items per row. Only names longer than a row can wrap.
 priv fn tui_context_columns(items: Vec<str>, width: u64) -> Vec<str> {
     let rows: Vec<str> = []
     let line = ""

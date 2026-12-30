@@ -1,6 +1,5 @@
 namespace tui
 
-// Parse shell-quoted paths and VISUAL/EDITOR without evaluating shell code.
 priv fn tui_words(text: str) -> Vec<str> {
     let result: Vec<str> = []
     let current = ""
@@ -44,7 +43,6 @@ priv fn tui_is_image(path: str) -> bool {
     suffix == "png" || suffix == "jpg" || suffix == "jpeg" || suffix == "webp" || suffix == "gif"
 }
 
-// Classify the target while preserving the link name in the prompt.
 priv fn tui_path_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
 }
@@ -121,8 +119,6 @@ priv fn tui_paste(mut store: TuiStore, data: str, home: str, cwd: str, shell: bo
     converted
 }
 
-// Rebuild only references to existing paste files in this home. Typed or
-// externally pasted markers must not become references by number alone.
 priv fn tui_restore_pastes(mut store: TuiStore, text: str, home: str) needs { std.sys.Fs } {
     store.pastes.clear()
     let at = 0u64

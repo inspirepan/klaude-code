@@ -172,4 +172,3 @@ test "config catalog, display labels and discovery use safe model metadata" {
     assert cfg_test_selectors(json.array(partial, "filtered_models")) == "shared@Main,secondary@Main"
     assert json.array(match_model(c, "zzzz"), "filtered_models").is_empty()
 }
-

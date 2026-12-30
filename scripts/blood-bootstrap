@@ -1,5 +1,4 @@
 #!/bin/sh
-# Prepare the pinned compiler and verify dependencies without rewriting package.lock.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -74,7 +73,6 @@ else
     [ -x "$compiler" ] || install_compiler
 fi
 
-# Never let a user-level override switch compilers or trigger an implicit download.
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 cd "$root/blood"
 case $("$compiler" --version) in

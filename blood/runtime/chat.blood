@@ -123,10 +123,8 @@ pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config:
     let chain = json.bool(meta, "model_from_role") && cfg.role_preference(config, chat.session.agent).is_array()
     chat.model.candidates = cfg.candidates(config, if chain { "" } else { selector }, chat.session.agent)
     if surface == .Child && chat.model.candidates.is_empty() {
-        // Explicit overrides are validated before spawn. A stale role uses the global default.
         chat.model.candidates = cfg.candidates(config, "", "main")
     } else if parent_provider != "" && !selector.contains("@") && chat.model.candidates.len() > 1 {
-        // Preserve the role's model order and each provider's fallback position.
         let leading = json.str(chat.model.candidates[0], "model_name")
         chat.model.candidates.sort_by_key { item =>
             if json.str(item, "model_name") != leading { 2u64 }

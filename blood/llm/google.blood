@@ -14,7 +14,6 @@ priv fn llm_google_mime(uri: str) -> str {
 }
 
 priv fn llm_google_image(url: str, tool: bool) -> std.json.Value {
-    // The SDK serializes nested Blob and FunctionResponsePart with their Python field names.
     if url.starts_with("data:") {
         let pair = llm_inline(url)
         let blob = json.obj([("mime_type", json.s(pair.0)), ("data", json.s(pair.1))])

@@ -97,7 +97,6 @@ priv fn tui_task_select(mut board: TuiBrowser, id: str) {
     board.notice = ""
 }
 
-// Refresh the selected output independently of the runtime's task snapshots.
 priv fn tui_task_refresh(mut ui: Tui, now: u64) -> Action {
     if ui.surface != .Task || ui.browser.phase != .Browse || ui.browser.next_at > now { return .None }
     let list = tui_task_list(ui)

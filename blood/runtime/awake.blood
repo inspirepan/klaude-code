@@ -2,7 +2,6 @@ namespace runtime
 
 priv enum Assertion { Idle, Held { child: u64, renew_at: u64 } }
 
-/// One assertion covers all sessions owned by this process.
 pub struct SleepGuard {
     priv check_at: u64 = 0
     priv assertion: Assertion = .Idle

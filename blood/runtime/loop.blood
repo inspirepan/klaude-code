@@ -92,7 +92,6 @@ pub fn Live.settled(live: Live) -> bool {
     true
 }
 
-// Stdin and peer sockets wake the host immediately. Only timers need an idle tick.
 pub fn Live.wait_for_input(live: Live, active_ms: u64, stdin: bool = true) needs { std.sys.Clock, peer.KcHost, net.KcIO } {
     let active = !stdin || net.KcIO.pending() || !live.requests.is_empty() || live.chats.any { c =>
         c.busy() || !c.jobs.retired.is_empty() || !mcp.ready(c.acp.mcp) || c.jobs.shells.any({ shell => shell.active() })

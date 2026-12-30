@@ -1,4 +1,3 @@
-// Run with Node 22.18+ against the compiled CLI. The frontend client is used unchanged.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -19,7 +18,7 @@ import { t } from '../../../web/src/locale.ts'
 import { deriveTrajectoryLayout } from '../../../web/src/trajectory/layout.ts'
 
 const binary = realpathSync(process.argv[2] ?? 'build/klaude')
-const assets = resolve(import.meta.dirname, '../../../src/klaude_code')
+const assets = resolve(import.meta.dirname, '../../../assets')
 const home = realpathSync(mkdtempSync('/tmp/klaude-web-'))
 const work = join(home, 'project space 中文')
 const projects = join(home, '.klaude/projects', work.slice(1).replaceAll('/', '-'), 'sessions')
@@ -158,7 +157,17 @@ async function checkAssets(origin) {
   console.log('Matched static files:', paths.length)
   const spec = await (await fetch('/openapi.json')).json()
   assert.equal(Object.keys(spec.paths).length, 7)
-  for (const path of ['/docs', '/redoc', '/docs/oauth2-redirect']) assert.equal((await fetch(path)).status, 200)
+  for (const [path, marker] of [
+    ['/docs', /SwaggerUIBundle\(\{\s*url: '\/openapi\.json'/],
+    ['/redoc', /<redoc spec-url="\/openapi\.json">/],
+    ['/docs/oauth2-redirect', /window\.opener\.swaggerUIRedirectOauth2/],
+  ]) {
+    const response = await fetch(path)
+    assert.equal(response.status, 200)
+    const html = await response.text()
+    assert.match(html, marker)
+    assert.doesNotMatch(html, /<!--/)
+  }
   assert.equal((await raw(origin, '/assets/%2e%2e/index.html')).status, 404)
   assert.equal((await raw(origin, '/assets/%2Fetc%2Fpasswd')).status, 404)
   assert.equal((await raw(origin, '/api/web/sessions', { Host: 'localhost.evil:123' })).status, 421)
@@ -262,7 +271,7 @@ try {
 `)
   await withServer({ args: ['--no-open'] }, exercise)
   await withServer({
-    args: ['--no-open'], cwd: resolve(assets, '../..'), env: { KLAUDE_ASSETS: '' },
+    args: ['--no-open'], cwd: resolve(assets, '..'), env: { KLAUDE_ASSETS: '' },
   }, async origin => {
     assert.equal((await raw(origin, '/')).status, 200)
     assert(!existsSync(opened))

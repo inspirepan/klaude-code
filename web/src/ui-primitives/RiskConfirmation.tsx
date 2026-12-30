@@ -1,7 +1,3 @@
-/**
- * Controlled risk acknowledgement dialog shared by product surfaces that
- * must gate a sensitive action behind an explicit checkbox.
- */
 import { Button } from './Button.tsx'
 import { IconWarningOutline16 } from './icons/index.tsx'
 import { Modal } from './Modal.tsx'
@@ -22,10 +18,6 @@ export interface RiskConfirmationProps {
   onConfirm: () => void
 }
 
-/**
- * Render one in-page confirmation whose primary action is unavailable until
- * the caller-controlled acknowledgement is checked.
- */
 export function RiskConfirmation({
   open,
   title,

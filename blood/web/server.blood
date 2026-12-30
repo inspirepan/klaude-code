@@ -3,7 +3,6 @@ namespace web
 priv const WEB_MAX_HEAD: u64 = 65536
 priv const WEB_IDLE_NS: u64 = 15_000_000_000
 
-// A browser can preconnect several sockets before sending its first request.
 priv linear struct WebPeer {
     fd: std.os.Fd,
     token: std.sys.Token,
@@ -101,7 +100,6 @@ priv fn web_browser(url: str) needs { std.sys.Process, std.sys.Env } {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
         }) catch { std.sys.IoError { .. } => continue }
-        // Launchers normally exit immediately. Keep a long-running browser alive.
         if (std.sys.IoChild.wait_within(mut child, 250_000_000) ?? .None) is .Some(status) {
             let _ = std.sys.IoChild.wait(move child) ?? status
             if status is .Code(0) { return }

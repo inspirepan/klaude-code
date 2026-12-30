@@ -1,6 +1,5 @@
 namespace llm
 
-// Keep only fingerprints of the accepted transcript, including generated output.
 priv struct LlmWsHistory {
     id: str = ""
     signature: str = ""

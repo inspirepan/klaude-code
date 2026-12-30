@@ -21,7 +21,6 @@ priv fn startup_target(home: str, args: StartupArgs) -> std.json.Value
     if args.latest || args.resume {
         fail StartupExit { message: "Error: --resume <id> cannot be combined with --continue or interactive --resume", code: 2 }
     }
-    // Explicit targets may live in a different project. Only root sessions can own a TUI.
     let roots = sessions.list(home).filter { row => !json.bool(row, "archived") && json.str(row, "parent_session_id") == "" }
     let row = sessions.resolve(roots, target)
     if json.str(row, "kind") == "not_found" { fail StartupExit { message: "Session not found: $target" } }
@@ -41,7 +40,6 @@ priv fn startup_picker(config: std.json.Value, query: str, current: str) -> str
         kc.out("No available models. Configure an API key with `klaude login` or `klaude config`.\n")
         return ""
     }
-    // A single visible row after UI filtering still needs confirmation.
     tui.pick_model(rows, query, current, json.str(config, "theme"))
 }
 
@@ -50,7 +48,6 @@ priv fn startup_model(mut settings: cfg.Watch, row: std.json.Value) -> str
     let config = settings.config
     let saved = json.str(row, "model_config_name").trim()
     if saved != "" {
-        // Let chat_load preserve the saved model and effort when still available.
         if !cfg.preference_candidates(config, json.s(saved)).is_empty() { return "" }
         kc.out("Warning: session model '$saved' is not currently available\n")
     }
@@ -62,7 +59,6 @@ priv fn startup_model(mut settings: cfg.Watch, row: std.json.Value) -> str
     let main = json.get(config, "main_model")
     let available = cfg.preference_candidates(config, main)
     if !available.is_empty() {
-        // Keep the whole fallback chain for a list-valued main model.
         if main.is_array() && saved == "" { return "" }
         return main.as_str() ?? json.str(available[0], "selector")
     }
@@ -137,14 +133,9 @@ priv fn display_question(live: runtime.Live, mut ui: tui.Tui, root: u64) {
 
 priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
     let c = live.chats[index]
-    let activity = live.tree_activity(index)
-    let next = activity.continuation()
     let model = c.model.current
     let state = tui.Live {
-        work: .{
-            execution: activity.execution(next), attention: activity.attention(c.session.id, next), owned: true,
-            agents: activity.agents, shells: activity.shells
-        },
+        work: tui.session_work(live.tree_activity(index), c.session.id),
         model: .{
             selector: runtime.model_key(model), name: json.first(model, ["base_model_name", "model_name"]),
             label: json.str(model, "model_label"), provider: json.str(model, "provider_name"),
@@ -167,8 +158,6 @@ priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
     display_tasks(live, mut ui, index)
 }
 
-// Only sessions with descendants need a timestamp-merged replay. Scrolling
-// and toggling details read the resulting tape without re-opening any file.
 priv fn ui_history(c: runtime.Chat) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
     for event in c.session.history {
         let kind = sessions.entry_kind(event)
@@ -277,7 +266,6 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
     let suspend = false
     while !live.stopping {
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
-            // The foreground child receives the terminal's Ctrl-C in this same process group.
             if signal != .Int || !tui.foreground_active(editor) { suspend = true; break }
         }
         live.tick(mut locks)

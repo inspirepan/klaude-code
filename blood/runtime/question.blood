@@ -1,6 +1,5 @@
 namespace runtime
 
-/// Decode AskUserQuestion once. ACP, the terminal and headless requests share these IDs.
 pub fn question_form(args: std.json.Value) -> Option<Vec<flow.Question>> {
     let rows = json.array(args, "questions")
     if rows.is_empty() || rows.len() > 4 { return .None }

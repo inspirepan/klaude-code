@@ -95,7 +95,6 @@ priv fn session_known_tool_ui(data: std.json.Value) -> bool {
 priv fn session_decode_legacy(bytes: [u8]) -> std.json.Value {
     let text = strings.trim(std.bytes.to_str(bytes) ?? "")
     if text.is_empty() { return .Null }
-    // Old Pydantic logs allowed non-JSON cache rates. A quoted float reloads in Python.
     if text.contains("\"cache_hit_rate\"") {
         for token in ["Infinity", "-Infinity", "NaN"] {
             for gap in ["", " "] {

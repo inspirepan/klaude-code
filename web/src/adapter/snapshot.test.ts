@@ -23,7 +23,6 @@ interface LaidRow {
   readonly cell: TrajectoryCellProps
 }
 
-/** Fold a snapshot exactly the way `TrajectoryView` does. */
 function laidRows(snapshot: TrajectorySnapshot): readonly LaidRow[] {
   const turns = applyTrajectoryAnnotations(
     deriveTrajectoryLayout({
@@ -100,7 +99,6 @@ describe('plain turn', () => {
     expect(tool?.cell.text).toBe('Read')
     expect(tool?.cell.callId).toBe('call_1')
     expect(tool?.cell.resultPreviewMarkdown).toBe('# klaude')
-    // call -> result duration comes from the assistant message's created_at.
     expect(tool?.cell.startedAt).toBe(stampMs(3_000))
     expect(tool?.cell.timeSeconds).toBe(1)
   })
@@ -131,7 +129,6 @@ describe('plain turn', () => {
     for (const request of snapshot.requests) {
       const owner = nodeSeqs.indexOf(request.startSeq + 1)
       expect(owner).toBeGreaterThan(0)
-      // The header sorts after the previous node and before its own.
       expect(request.startSeq).toBeGreaterThan(nodeSeqs[owner - 1] ?? -1)
       expect(request.startSeq).toBeLessThan(nodeSeqs[owner] ?? -1)
     }
@@ -176,7 +173,6 @@ describe('discarded rows', () => {
     expect(retracted).toHaveLength(1)
     expect(retracted[0]?.cell.kind).toBe('user')
     expect(retracted[0]?.cell.discarded).toEqual({ status: 'retracted', droppedBy: 5 })
-    // The RetractEntry itself takes no row.
     expect(kinds(rows)).toEqual(['user', 'message', 'tool', 'message', 'user'])
   })
 
@@ -424,6 +420,19 @@ describe('sidecars', () => {
     })
   })
 
+  it('discards an unmatched cache hint at the next user or assistant message', () => {
+    const answer = row(3, 'AssistantMessage', { parts: [], usage: usage({ input_tokens: 500 }) })
+    for (const barrier of [row(2, 'UserMessage', { parts: [] }), row(2, 'AssistantMessage', { parts: [] })]) {
+      const result = snapshotOf([
+        PLAIN_TURN[0]!,
+        row(1, 'CacheHitRateEntry', { cached_tokens: 200 }, 'sidecar'),
+        barrier,
+        answer,
+      ])
+      expect(result.requests.at(-1)?.usage).toEqual({ inputTokens: 500, outputTokens: 100 })
+    }
+  })
+
   it('takes no row for the remaining sidecars', () => {
     const rows = laidRows(snapshotOf([
       PLAIN_TURN[0]!,
@@ -518,13 +527,11 @@ describe('older page prepend', () => {
     const before = laidRows(snapshotOf(tail)).map(entry => trajectoryRecordId(entry.cell))
     const after = laidRows(snapshotOf([...older, ...tail])).map(entry => trajectoryRecordId(entry.cell))
     expect(after.slice(-before.length)).toEqual(before)
-    // The prepended page is the only thing that grew.
     expect(after).toHaveLength(before.length + 4)
   })
 })
 
 describe('turn ordinals', () => {
-  /** `PLAIN_TURN`, numbered by the server as the fifth turn of a long session. */
   const NUMBERED_TURN: readonly HistoryRow[] = [
     numbered(PLAIN_TURN[0]!, 5, null, false),
     numbered(PLAIN_TURN[1]!, 5, 1),
@@ -550,7 +557,6 @@ describe('turn ordinals', () => {
     expect(laidRows(snapshot).every(entry => entry.turn === 1)).toBe(true)
   })
 
-  /** A plain assistant answer at a caller-chosen line. */
   const answer = (lineIndex: number) => row(lineIndex, 'AssistantMessage', {
     created_at: stamp(3_000),
     parts: [{ type: 'text', text: 'ok' }],
@@ -559,8 +565,6 @@ describe('turn ordinals', () => {
   })
 
   it('trusts the server auto flag over the text heuristic', () => {
-    // Text nothing in `classify.ts` recognizes, flagged auto by the server:
-    // the row is tagged and does not open a turn.
     const rows = laidRows(snapshotOf([
       numbered(PLAIN_TURN[0]!, 5, null, false),
       numbered(row(1, 'UserMessage', {
@@ -623,7 +627,6 @@ describe('turn ordinals', () => {
     ])
     for (const snapshot of [withOrdinals, withoutOrdinals]) {
       expect(snapshot.eventLocations.get(nodeSeq(1))).toEqual({ kind: 'turn', turn: { turn: 1 } })
-      // The fork summary itself sits in the prologue and folds into Turn 1.
       expect(laidRows(snapshot).every(entry => entry.turn === 1)).toBe(true)
     }
   })

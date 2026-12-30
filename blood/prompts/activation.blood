@@ -49,7 +49,7 @@ pub fn activate_skills(mut tracker: std.json.Value, work_dir: str, inputs: Vec<s
     let items: Vec<std.json.Value> = []
     for input in inputs {
         if !prompt_operator(input) { continue }
-        for token in skill_names(prompt_join_parts(input)) {
+        for token in skill_names(prompt_join_parts(input), skills, nested) {
             let skill = resolve_skill(token, skills, nested)
             if skill.is_null() { continue }
             let path = json.str(skill, "skill_path")

@@ -1,6 +1,5 @@
 namespace tui
 
-// All editor offsets are UTF-8 byte offsets. Only the layout step counts cells.
 priv struct TuiChange {
     start: u64
     inserted: u64
@@ -130,7 +129,6 @@ priv fn tui_erase_start(s: str, at: u64) -> u64 {
     s.prev_grapheme(at)
 }
 
-// Shared by prompt, filter boxes and free-form answers.
 priv fn tui_edit(mut editor: TuiEditor, key: TuiKey) {
     let at = editor.cursor
     let end = editor.text.len()
@@ -171,7 +169,6 @@ priv fn tui_edit(mut editor: TuiEditor, key: TuiKey) {
             tui_insert(mut editor, clip)
         }
         .Ctrl(24) | .Ctrl(3) => tui_splice(mut editor, 0, end, "")
-        // Stray forward-deletes are common during IME composition.
         _ => ()
     }
 }
@@ -195,7 +192,6 @@ priv fn tui_piece(s: str, at: u64, cursor: u64) -> (u64, str) {
     (end, s[at..end].clone())
 }
 
-// The source range survives soft wraps and folded image or paste markers.
 priv fn tui_input_span(text: str, i: u64, shell: bool, sent: bool) -> (u64, TuiTone) {
     let c = text.byte(i)
     if !sent && c == '[' {
@@ -288,7 +284,6 @@ priv fn tui_vertical(mut editor: TuiEditor, width: u64, up: bool) -> bool {
     loop {
         if i >= limit { break }
         let (end, piece) = tui_piece(editor.text, i, editor.cursor)
-        // The boundary after a soft wrap is already on the following row.
         if !last && end == limit { break }
         cols += std.text.str_width(piece)
         if cols > goal { break }

@@ -10,7 +10,6 @@ priv fn acp_image(mime: str, data: str) -> std.json.Value {
     json.obj([("type", json.s("image_url")), ("url", json.s("data:$mime;base64,$data"))])
 }
 
-// A link supplies context, never permission to read a file or fetch a URL.
 priv fn acp_part(block: std.json.Value) -> std.json.Value {
     match json.str(block, "type") {
         "text" => if json.get(block, "text").is_str() { text_block(json.str(block, "text")) } else { .Null }
@@ -56,7 +55,6 @@ pub fn input(params: std.json.Value) -> Option<flow.Input> {
         let part = acp_part(block)
         if part.is_null() { return .None }
         if json.str(part, "type") == "text" { text.push(json.str(part, "text")) }
-        // Resource links, embedded context and annotations lose structure in model messages.
         let kind = json.str(block, "type")
         if !(kind == "text" && block.len() == 2 || kind == "image" && block.len() == 3) {
             json.set(mut originals, "${parts.len()}", block)

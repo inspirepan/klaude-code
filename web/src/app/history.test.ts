@@ -23,7 +23,6 @@ function windowOf(rows: readonly HistoryRow[]): LoadedWindow {
 const USER = row(0, 'UserMessage', { parts: [{ type: 'text', text: 'hi' }] })
 const ASSISTANT = row(1, 'AssistantMessage', { response_id: 'r1', parts: [] })
 
-/** A fetcher that answers each query from a scripted list, recording calls. */
 function scripted(pages: readonly HistoryPage[]) {
   const queries: HistoryPageQuery[] = []
   let index = 0
@@ -48,7 +47,6 @@ describe('tail increment', () => {
     expect(result.window.rows.map(entry => entry.line_index)).toEqual([0, 1, 2])
     expect(result.landed).toEqual([landedRow])
     expect(result.refreshed).toBe(false)
-    // The older edge is untouched: a tail increment cannot move it.
     expect(result.window.hasMore).toBe(true)
     expect(result.window.nextBeforeLine).toBe(0)
   })
@@ -96,7 +94,6 @@ describe('marker-triggered status refresh', () => {
       row(line, type, {}, status, droppedBy)
     const { fetchPage, queries } = scripted([
       page([marker]),
-      // The refresh page: line 0 is now retracted, dropped by the marker.
       page([
         restated(0, 'UserMessage', 'retracted', 2),
         restated(1, 'AssistantMessage', 'active', null),
@@ -109,7 +106,6 @@ describe('marker-triggered status refresh', () => {
     expect(result.refreshed).toBe(true)
     expect(result.window.rows.map(entry => [entry.line_index, entry.status, entry.dropped_by]))
       .toEqual([[0, 'retracted', 2], [1, 'active', null], [2, 'sidecar', null]])
-    // Row identity survives: same line numbers, same entry payloads.
     expect(result.window.rows[0]?.entry).toBe(USER.entry)
     expect(result.window.rows[1]).toBe(ASSISTANT)
   })

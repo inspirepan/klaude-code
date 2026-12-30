@@ -58,7 +58,6 @@ priv fn ctx_compact(events: Vec<std.json.Value>, h: CtxHistory, source: SummaryS
     })
 }
 
-// Appends preserve physical lines. Rewrites and intervening compactions invalidate speculation.
 priv fn ctx_precompact_guard(h: CtxHistory, model: std.json.Value, length: u64) -> Guard {
     let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
     let previous: Option<u64> = if h.previous_index >= 0 { .Some(h.lines[h.previous_index.to_u64()]) } else { .None }
@@ -97,7 +96,6 @@ priv fn ctx_prompt_length(request: SummaryRequest) -> u64 {
     count
 }
 
-/// Only the request changes on retry. The ledger boundary and output cap stay fixed.
 pub fn Plan.retry(mut plan: Plan, events: Vec<std.json.Value>, actual: std.json.Value,
                   stop_reason: str, error: str) -> bool {
     if !plan.mode.compacting() || plan.request.nudged { return false }

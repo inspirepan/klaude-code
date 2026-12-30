@@ -1,16 +1,27 @@
 namespace runtime
 
-// A refresh replays exactly one real reply. Only that reply can establish usage.
 priv enum WarmState { Inactive(str), Scheduled, Refreshing { sent: f64, started: std.time.Timestamp } }
 @derive(Copy, Eq)
 priv enum WarmPhase { Streaming, Settling, Idle }
+
+@derive(Eq)
+priv struct WarmRoute { provider: Option<str>, model: str }
+
+priv fn warm_route(usage: std.json.Value) -> Option<WarmRoute> {
+    if !usage.is_object() { return .None }
+    .Some(WarmRoute { provider: json.get(usage, "provider").as_str(), model: json.str(usage, "model_name") })
+}
+
+priv enum WarmEvidence {
+    Waiting(Option<WarmRoute>),
+    Measured { input: u64, missed: bool },
+}
 
 priv struct WarmRun {
     model: std.json.Value = .Null
     prompt: flow.ModelPrompt = flow.ModelPrompt {}
     messages: Vec<std.json.Value> = []
-    previous: std.json.Value = .Null
-    origin: std.json.Value = .Null
+    evidence: WarmEvidence = .Waiting(.None)
     checked: u64 = 0
     phase: WarmPhase = .Streaming
     started: f64 = 0.0
@@ -50,7 +61,6 @@ priv fn warm_ttl(model: std.json.Value) -> f64 {
     let name = llm.bare_id(json.str(model, "model_id"))
     if !(llm.gpt5(name) || name.starts_with("gpt-4o") || name.starts_with("gpt-4.1")
         || name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4")) { return 0.0 }
-    // Probe the provider's capability table independently of the requested retention.
     let id = std.text.splitn(name, ":", 2)[0]
     let defaults = json.obj([])
     llm.configure_cache(mut defaults, id, "")
@@ -72,12 +82,12 @@ priv fn warm_replayable(model: std.json.Value) -> bool {
 
 priv fn warm_cap(model: std.json.Value) -> u64 { if llm.protocol_of(model) == .Responses { 16 } else { 1 } }
 
-priv fn warm_savings(model: std.json.Value, usage: std.json.Value, idle: bool, at: std.time.Timestamp)
+priv fn warm_savings(model: std.json.Value, input_tokens: u64, idle: bool, at: std.time.Timestamp)
     -> Option<f64> needs { std.sys.Fs } {
-    if !usage.is_object() { return .None }
-    let tokens = tokens.normalized(usage).to_f64()
+    if input_tokens == 0 { return .None }
+    let tokens = input_tokens.to_f64()
     let cost = llm.cost_at(json.get(model, "cost"), at)
-    if tokens <= 0.0 || (json.get(cost, "currency").as_str() ?? "USD") != "USD" { return .None }
+    if (json.get(cost, "currency").as_str() ?? "USD") != "USD" { return .None }
     let input = json.f64(cost, "input")
     let output = json.f64(cost, "output")
     let read = json.f64(cost, "cache_read")
@@ -105,14 +115,7 @@ priv fn WarmRun.idle(run: WarmRun) -> bool { run.phase != .Streaming }
 priv fn warm_invalid(run: WarmRun, mode: flow.WarmMode, now: f64) -> str {
     if mode == .Off { return "cache warming disabled" }
     if mode != .Always && run.idle() { return "agent run settled" }
-    let origin = run.origin
-    if origin.is_object() && json.u64(origin, "cached_tokens") == 0 && json.u64(origin, "cache_write_tokens") == 0 {
-        let repeated = run.previous.is_object() && json.get(origin, "provider") == json.get(run.previous, "provider")
-            && json.str(origin, "model_name") == json.str(run.previous, "model_name")
-        if repeated || (llm.protocol_of(run.model) is .Anthropic | .Bedrock) {
-            return "request did not establish a prompt cache"
-        }
-    }
+    if run.evidence is .Measured { missed: true, .. } { return "request did not establish a prompt cache" }
     let limit = run.started + (if run.idle() { 1800.0 } else { 3600.0 })
     if run.next > limit || now >= limit {
         return if run.idle() { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" }
@@ -120,11 +123,16 @@ priv fn warm_invalid(run: WarmRun, mode: flow.WarmMode, now: f64) -> str {
     ""
 }
 
+priv fn WarmRun.savings(run: WarmRun, idle: bool, at: std.time.Timestamp) -> Option<f64> needs { std.sys.Fs } {
+    let .Measured { input, .. } = run.evidence else { return .None }
+    warm_savings(run.model, input, idle, at)
+}
+
 priv fn warm_check(run: WarmRun, mode: flow.WarmMode, now: f64) -> str needs { std.sys.Fs } {
     if now > run.deadline() { return "cache refresh deadline missed" }
     let reason = warm_invalid(run, mode, now)
     if reason != "" { return reason }
-    warm_economics(warm_savings(run.model, run.origin, run.idle(), std.time.Timestamp { ns: (now * 1e9).to_i64() }))
+    warm_economics(run.savings(run.idle(), std.time.Timestamp { ns: (now * 1e9).to_i64() }))
 }
 
 pub fn CacheWarmer.status(w: CacheWarmer, config: std.json.Value) -> flow.WarmStatus needs { std.sys.Clock, std.sys.Fs } {
@@ -132,7 +140,7 @@ pub fn CacheWarmer.status(w: CacheWarmer, config: std.json.Value) -> flow.WarmSt
     if mode == .Off { return .{ mode, state: .Inactive("cache warming disabled") } }
     if w.state is .Inactive(reason) { return .{ mode, state: .Inactive(reason.clone()) } }
     let now = kc.now()
-    let savings = warm_savings(w.run.model, w.run.origin, w.run.idle(), std.sys.Clock.wall())
+    let savings = w.run.savings(w.run.idle(), std.sys.Clock.wall())
     let reason = warm_invalid(w.run, mode, now)
     if reason == "" && w.state is .Scheduled {
         reason = if now > w.run.deadline() { "cache refresh deadline missed" } else { warm_economics(savings) }
@@ -143,7 +151,6 @@ pub fn CacheWarmer.status(w: CacheWarmer, config: std.json.Value) -> flow.WarmSt
     flow.WarmStatus { mode, state, idle: .Some(w.run.idle()), savings }
 }
 
-// Hooks without KcIO invalidate immediately. The next pump or shutdown releases the transfer.
 pub fn CacheWarmer.cancel(mut w: CacheWarmer, reason: str) {
     w.state = .Inactive(reason.clone())
     w.run = WarmRun {}
@@ -155,7 +162,13 @@ pub fn CacheWarmer.close(mut w: CacheWarmer) needs { net.KcIO } {
 }
 
 pub fn CacheWarmer.usage(mut w: CacheWarmer, usage: std.json.Value) {
-    if w.state is .Scheduled && tokens.normalized(usage) > 0 { w.run.origin = usage.clone() }
+    if !(w.state is .Scheduled) { return }
+    let .Waiting(previous) = w.run.evidence else { return }
+    let input = tokens.normalized(usage)
+    if input == 0 { return }
+    let missed = tokens.cached(usage) == 0 && ((llm.protocol_of(w.run.model) is .Anthropic | .Bedrock)
+        || (previous.is_some() && previous == warm_route(usage)))
+    w.run.evidence = .Measured { input, missed }
 }
 
 pub fn CacheWarmer.settle(mut w: CacheWarmer) {
@@ -180,13 +193,12 @@ pub fn Chat.start_cache_warm(mut c: Chat, config: std.json.Value, model: std.jso
     json.set(mut snapshot, "max_tokens", json.u(warm_cap(model)))
     c.aux.warmer.run = WarmRun {
         model: move snapshot, prompt: c.run.prompt.clone(), messages: messages.clone(),
-        previous: sessions.last_usage(c.session.history), checked: c.session.history.len(),
+        evidence: .Waiting(warm_route(sessions.last_usage(c.session.history))), checked: c.session.history.len(),
         started, ttl, delay, next: started + delay,
     }
     c.aux.warmer.state = .Scheduled
 }
 
-// Preparing auth, images and compression can cross a deadline or a pricing boundary.
 priv fn CacheWarmer.dispatch(mut w: CacheWarmer, home: str, config: std.json.Value, mode: flow.WarmMode) needs { Engine } {
     let reason = warm_check(w.run, mode, kc.now())
     if reason != "" { w.cancel(reason); return }
@@ -194,7 +206,7 @@ priv fn CacheWarmer.dispatch(mut w: CacheWarmer, home: str, config: std.json.Val
         w.cancel("cache refresh failed")
         return
     }
-    let model = auth.prepare(home, w.run.model) catch { _ => { w.cancel("cache refresh failed"); return } }
+    let .Ok(model) = try auth.prepare(home, w.run.model) else { w.cancel("cache refresh failed"); return }
     let started = std.sys.Clock.wall()
     let stream = llm.new_stream(model)
     let wire = llm.request(model, w.run.prompt.system, w.run.messages, w.run.prompt.tools)
@@ -227,7 +239,6 @@ priv fn Chat.finish_cache_warm(mut c: Chat, reply: std.json.Value, mode: flow.Wa
     if reason != "" { c.aux.warmer.cancel(reason) } else { c.aux.warmer.state = .Scheduled }
 }
 
-// Chat history is append-only. Rewind, retract and compaction markers replace its projection.
 priv fn warm_current(mut run: WarmRun, history: Vec<std.json.Value>) -> bool {
     if history.len() < run.checked { return false }
     for i in run.checked..history.len() {
@@ -257,7 +268,7 @@ pub fn Chat.poll_cache_warm(mut c: Chat, config: std.json.Value) needs { Engine 
         c.aux.warmer.run.phase = .Idle
         let reason = warm_invalid(c.aux.warmer.run, mode, kc.now())
         if reason == "" && c.aux.warmer.state is .Scheduled {
-            reason = warm_economics(warm_savings(c.aux.warmer.run.model, c.aux.warmer.run.origin, true, std.sys.Clock.wall()))
+            reason = warm_economics(c.aux.warmer.run.savings(true, std.sys.Clock.wall()))
         }
         if reason != "" { c.aux.warmer.cancel(reason) }
     }

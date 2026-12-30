@@ -80,7 +80,6 @@ priv fn upgrade_release(data: std.json.Value, platform: str, installed: str) -> 
 }
 
 priv fn upgrade_git_check(root: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { UpgradeError } {
-    // Compare locally, without sending unpublished commit IDs or fetching into the checkout.
     let history = upgrade_run("git", ["-C", root.clone(), "rev-list", "HEAD"], "Reading the local Git history")?
     let head = (history.split_once("\n") ?? fail upgrade_error("Cannot resolve local Git HEAD.")).before
     let remote = upgrade_get("$UPGRADE_API/$UPGRADE_REPO/git/ref/heads/main", "Checking origin/main", 1_048_576)?

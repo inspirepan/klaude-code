@@ -52,7 +52,6 @@ priv fn tui_auto_theme(theme: TuiTheme, preference: str) -> bool {
     theme != .Plain && preference != "light" && preference != "dark"
 }
 
-// The normal input decoder handles OSC 11 replies without delaying the first frame.
 priv fn tui_probe_background() needs { std.sys.Env, std.sys.Stdio } {
     let term = tui_env("TERM")
     if term == "" || term.starts_with("screen") || term.starts_with("tmux") ||
@@ -185,7 +184,6 @@ priv fn tui_enable(ui: Tui, follow_theme: bool = true) needs { std.sys.Stdio } {
         kc.out("\x1b[?1049h\x1b[22;0t\x1b[2J\x1b[H")
         if ui.viewport.mouse { kc.out(tui_mouse_mode(true)) }
     }
-    // Rex sends Cmd+C as CSI 99;9u only with disambiguated keys enabled.
     let keys = if ui.viewport.active && ui.terminal.rex { "\x1b[>1u" } else { "\x1b[=0;1u" }
     let query = if follow_theme { "\x1b[?2031h\x1b[?996n" } else { "" }
     kc.out("\x1b[?2004h$keys$query\x1b]7501;?\x1b\\")
@@ -231,7 +229,6 @@ pub fn start(mut ui: Tui) -> bool
     true
 }
 
-/// Foreground commands inherit the restored TTY. The main loop keeps polling their jobs.
 pub fn pause(mut ui: Tui) needs { KcTui, std.sys.Stdio } {
     if !ui.terminal.active { return }
     tui_disable(mut ui)

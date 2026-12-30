@@ -1,6 +1,5 @@
 namespace sessions
 
-// Standalone native host built only for storage interoperability tests.
 priv fn session_probe(action: str, home: str, work: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = dir(home, work, id)
     if action == "hold" {

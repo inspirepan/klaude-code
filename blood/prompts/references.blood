@@ -8,7 +8,6 @@ priv fn prompt_reference_tokens(text: str) -> Vec<str> {
         from = at + 1
         if at > 0 {
             let previous = text.decode_char(text.char_start_before(at)).c
-            // Read line numbers use a right arrow as their separator.
             if previous != 0x2192 && !kc.at_boundary(previous) { continue }
         }
         if from == text.len() { break }
@@ -89,7 +88,6 @@ priv fn prompt_quoted_path(path: str) -> str {
     path.clone()
 }
 
-// Render an ls result directly. A reference must never execute shell input.
 priv fn prompt_list_directory(mut tracker: std.json.Value, path: str) -> str needs { std.sys.Fs } {
     let args = json.parse(PROMPT_LIST_ARGS)
     json.set(mut args, "command", json.s("ls ${prompt_quoted_path(path)}"))
@@ -155,7 +153,6 @@ pub fn references(mut tracker: std.json.Value, home: str, work: str, id: str,
             json.set(mut tracker, path, status)
         }
         let reply = files.call_session("Read", args, work, id, mut tracker, mut summary)
-        // Read refreshed the fingerprint. A timestamp change alone does not invalidate context.
         if can_reuse && json.str(reply, "status") == "success"
             && json.str(json.get(tracker, path), "content_sha256") == json.str(status, "content_sha256") {
             blocks.push(prompt_at_unchanged(path))

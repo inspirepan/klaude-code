@@ -1,6 +1,5 @@
 namespace peer
 
-// Session storage preserves private extension fields. Export only SessionSummary.
 priv fn peer_summary(meta: std.json.Value) -> std.json.Value {
     let row = std.json.object()
     for key in ["id", "created_at", "updated_at", "work_dir", "title", "user_messages", "messages_count",

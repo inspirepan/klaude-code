@@ -6,7 +6,6 @@
 #include <time.h>
 #include <unistd.h>
 
-// Retain both output pipes outside Bash's group until the test releases them.
 int main(void) {
     int ready[2];
     if (pipe(ready) < 0) return 1;

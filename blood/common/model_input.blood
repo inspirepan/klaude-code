@@ -1,12 +1,10 @@
 namespace flow
 
-/// Tools and instructions are the cacheable prefix of a conversation.
 pub struct ModelPrompt {
     pub system: str = ""
     pub tools: Vec<std.json.Value> = []
 }
 
-/// Request-local changes go into a fresh provider profile at dispatch.
 pub struct ModelInput {
     pub messages: Vec<std.json.Value>
     pub prompt: ModelPrompt = ModelPrompt {}

@@ -1,6 +1,5 @@
 namespace runtime
 
-// Auxiliary calls share the HTTP pump, never the main stream, history or cancellation state.
 priv struct Replay {
     wire: std.json.Value
     retry: bool
@@ -83,7 +82,6 @@ priv fn AuxClient.read(mut client: AuxClient, mut stream: llm.Stream) -> Option<
     .Some(llm.finish(mut stream))
 }
 
-/// Call after KcIO.poll(). A completed reply can only be consumed once.
 pub fn AuxClient.poll(mut client: AuxClient) -> Option<std.json.Value> needs { Engine } {
     let phase = std.mem.replace(mut client.phase, .Idle)
     match move phase {
@@ -339,7 +337,6 @@ priv fn Chat.show_suggestion(mut c: Chat, text: str) {
     c.show(.Suggestion(text.clone()))
 }
 
-// Queue only. The scheduler owns network I/O and always checks for a newer turn first.
 pub fn Chat.hints_begin(mut c: Chat) {
     c.aux.hints.phase = .Start
     c.show_suggestion("")
@@ -375,7 +372,6 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     if c.aux.hints.phase == .Start {
         c.aux.hints.suggestion.close()
         c.aux.hints.deferred = false
-        // A report can lead to a suggestion. Only an operator message changes the title input.
         c.aux.hints.phase = .Report
         for i in c.run.first_line..c.session.history.len() {
             let row = c.session.history[i]
@@ -414,7 +410,6 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     let title = c.aux.hints.title_result(c.session.home, c.session.meta)
     if title != "" && title != json.str(c.session.meta, "title") {
         json.set(mut c.session.meta, "title", json.s(title))
-        // A title can wait for the next ordinary save without cancelling inference.
         if !c.session.dirty && c.session.fault == "" {
             let error = c.session.write_meta()
             if error != "" {

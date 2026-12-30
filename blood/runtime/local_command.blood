@@ -1,6 +1,5 @@
 namespace runtime
 
-// A local command owns the foreground turn until its process group exits.
 pub struct LocalCommand {
     id: str = ""
     command: str = ""
@@ -78,7 +77,6 @@ pub fn Chat.start_local(mut c: Chat, text: str) -> bool needs { Engine } {
     true
 }
 
-// The shared shell poller has already advanced each worker for this tick.
 pub fn Chat.poll_local(mut c: Chat) -> bool needs { std.sys.Clock, std.sys.Fs } {
     if c.jobs.local.id == "" { return false }
     for i in 0..c.jobs.shells.len() {
@@ -107,7 +105,6 @@ pub fn Chat.cancel_local(mut c: Chat, reason: str) -> bool needs { std.sys.Clock
     for task in mut c.jobs.shells {
         if task.snapshot.task_id == c.jobs.local.id {
             task.cancel()
-            // The owner will still poll and reap it. No result consumer remains.
             shell.release(mut task)
         }
     }

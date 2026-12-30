@@ -23,7 +23,7 @@ pub fn id() -> str needs { std.sys.Random } {
 }
 pub fn asset_root() -> str needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("KLAUDE_ASSETS") is .Some(path) { return path }
-    for candidate in ["src/klaude_code", "../src/klaude_code"] {
+    for candidate in ["assets", "../assets"] {
         if std.sys.Fs.exists("$candidate/config/assets/builtin_config.yaml") ?? false {
             return std.path.resolve(candidate) ?? candidate.clone()
         }

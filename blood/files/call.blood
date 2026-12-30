@@ -1,6 +1,5 @@
 namespace files
 
-/// ToolResultMessage data; the caller supplies call_id and persists tracker/summary.
 pub fn call_session(name: str, args: std.json.Value, work_dir: str, session_id: str,
                          mut tracker: std.json.Value, mut summary: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } {

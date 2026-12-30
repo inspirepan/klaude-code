@@ -12,7 +12,6 @@ pub struct Delta {
     pub change: Change
 }
 
-// The differential drivers expose the legacy event format to Python.
 pub fn Delta.wire(delta: Delta) -> std.json.Value {
     let event = match delta.change {
         .Text { text, phase } => {

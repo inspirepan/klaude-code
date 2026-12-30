@@ -20,7 +20,6 @@ priv fn auth_aws_command(source: AuthAwsProfile) -> std.sys.Command
     if profile == "" || profile.starts_with("-") || profile.contains("\0") || profile.contains("\n") || profile.contains("\r") {
         fail auth_error("Invalid AWS profile name.")
     }
-    // Keep unrelated credentials and fallback identities out of the AWS credential chain.
     let env = auth_child_env([
         "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
         "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
@@ -55,7 +54,6 @@ priv fn auth_aws_credentials(data: std.json.Value) -> std.json.Value needs { std
     values
 }
 
-// Read one bounded stream. A helper can exit, block or keep writing independently of its parent.
 priv fn auth_aws_export(cmd: std.sys.Command, stop: std.tasks.CancelSource) -> std.json.Value
     needs { std.sys.Process, std.sys.Clock } fails { AuthError } {
     if stop.is_cancelled() { fail auth_error(AWS_CLI_FAILURE) }

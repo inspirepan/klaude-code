@@ -36,7 +36,6 @@ pub fn warm_status(raw: std.json.Value) -> Option<WarmStatus> {
                        savings: json.get(raw, "expected_savings").as_f64() })
 }
 
-/// Usage is the original ledger payload, including provider-specific counters.
 pub struct ModelStats {
     pub model_name: str = ""
     pub model_label: str = ""

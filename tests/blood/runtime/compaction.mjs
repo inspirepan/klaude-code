@@ -39,7 +39,6 @@ function crossThreshold(main) {
 test("early compaction runs alongside the agent and commits once on crossing the threshold", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
   summary.finish("## Ready\nbackground summary");
-  // A second live protocol exchange lets the HTTP pump finish the response.
   await c.call("session/list", {});
   await c.call("session/list", {});
   assert.deepEqual(summaries(c, sid), []);
@@ -152,7 +151,6 @@ test("a truncated cache-sharing fork retries as a standalone summary", async (t)
 });
 
 
-// Keep the newest input above the 20k-token retention target and below local precompaction.
 const beforeThreshold = (t, size) => history(t, size, s => s.replace("context_limit: 64000", "context_limit: 128000"));
 
 test("a provider overflow below the local threshold compacts and resumes the same input", async t => {

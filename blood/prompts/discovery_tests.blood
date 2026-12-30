@@ -102,8 +102,18 @@ test "prompts compact metadata uses character budgets and skill tokens have expl
     ])
     assert skills_xml([visible], 0) == "  <skill name=\"a\" path=\"/a/SKILL.md\">line1 &lt;line2&gt; &amp; 中文</skill>"
     let text = "x/skill:miss //skill:a /skill:pack:b /skill:a /skill:x/f /bogus $$skill /skill:"
-    let tokens = skill_names(text)
+    let tokens = skill_names(text, [], [])
     assert tokens.len() == 2 && tokens[0] == "a" && tokens[1] == "pack:b"
+    let plain = json.obj([("name", json.s("manual"))])
+    let command = plain.clone()
+    json.set(mut command, "metadata", json.obj([("klaude-command", json.s("true"))]))
+    assert skill_names("/manual", [plain.clone()], []).is_empty()
+    assert skill_names("/manual", [command.clone()], [plain]).is_empty()
+    for choice in ["see /manual", "/manual/dir", "//manual", "/unknown:manual"] {
+        assert skill_names(choice, [command.clone()], []).is_empty()
+    }
+    let explicit = skill_names(" /manual arg /skill:manual //skill:another", [command], [])
+    assert explicit.len() == 2 && explicit[0] == "manual" && explicit[1] == "another"
     let long = ""
     for _i in 0..1200 { long.push("技") }
     let many: Vec<std.json.Value> = []

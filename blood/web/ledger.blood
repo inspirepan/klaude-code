@@ -37,7 +37,6 @@ priv fn web_scan(move events: Vec<std.json.Value>) -> WebLedger {
     WebLedger { events: move events, lines: move scan.lines, ordinals: move ordinals, turns: turn }
 }
 
-// The list poll never touches a ledger. Cache the open transcript across its 2s tail polls.
 priv fn web_refresh(mut ledger: WebLedger, dir: str) needs { std.sys.Fs } {
     let stamp = web_stamp("$dir/events.jsonl")
     if ledger.dir == dir && stamp == ledger.stamp { return }

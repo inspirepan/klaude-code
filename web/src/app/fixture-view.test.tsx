@@ -1,10 +1,3 @@
-/**
- * klaude: the `#/fixture` route has to keep rendering with no server running —
- * it is the only way to eyeball the ledger offline, and the D1 timeline
- * scroller mounts inside it (here with an unmeasured, zero-width track).
- * @vitest-environment jsdom
- */
-
 import { expect, it } from 'vitest'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'

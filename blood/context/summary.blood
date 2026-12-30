@@ -13,7 +13,6 @@ pub fn Mode.compacting(mode: Mode) -> bool {
 @derive(Copy, Eq)
 priv enum Route { Fork, Fallback, Summary, TaskPrefix }
 
-/// Captured once so a background retry never uses the next turn's tools or budget.
 pub struct SummarySource {
     pub model: std.json.Value = .Null
     pub prompt: flow.ModelPrompt = flow.ModelPrompt {}
@@ -43,7 +42,6 @@ pub fn SummaryRequest.label(r: SummaryRequest) -> str {
     if r.nudged { "${base}_nudge" } else { base }
 }
 
-// A partial summary lives only here until the second response succeeds.
 priv enum Parts {
     Whole
     WithPrefix(SummaryRequest)

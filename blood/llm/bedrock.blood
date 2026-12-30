@@ -1,6 +1,5 @@
 namespace llm
 
-// AWS event-stream headers carry typed values. Only string headers are needed for routing.
 priv fn llm_aws_headers(bytes: [u8]) -> std.json.Value {
     let headers = json.obj([])
     let at: u64 = 0
@@ -65,7 +64,6 @@ priv fn llm_aws_frame(head: [u8], body: [u8]) -> str {
     payload.encode()
 }
 
-/// Decode whole frames, preserving the unconsumed prefix of the next one for the transport.
 pub fn bedrock_frames(mut bytes: Vec<u8>) -> Vec<str> {
     let lines: Vec<str> = []
     let at: u64 = 0

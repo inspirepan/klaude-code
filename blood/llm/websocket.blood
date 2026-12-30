@@ -1,6 +1,5 @@
 namespace llm
 
-/// One exclusive lease per turn. Only a terminal API event commits the baseline.
 pub struct Ws {
     pub active: bool = false
     pub done: bool = false
@@ -144,8 +143,6 @@ pub fn Ws.interrupt(mut ws: Ws) -> bool needs { KcWs, std.sys.Random } {
     ws.enqueue(body.encode()) && ws.flush()
 }
 
-// Before the first event, a stale socket may be retried once with full input.
-// Once the caller has seen an event, never replay the request behind its back.
 priv fn Ws.lost(mut ws: Ws, message: str, permanent: bool)
     needs { KcWs, std.sys.Clock, std.sys.Random } {
     ws.disconnect()
@@ -225,7 +222,6 @@ priv fn Ws.read(mut ws: Ws, n: u64, mut out: Vec<str>)
     }
 }
 
-/// Pump without blocking the host loop. Bound work per poll on busy connections.
 pub fn Ws.receive(mut ws: Ws) -> Vec<str> needs { KcWs, std.sys.Clock, std.sys.Random } {
     let lines: Vec<str> = []
     if !ws.active || ws.done { return lines }

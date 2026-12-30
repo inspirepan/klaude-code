@@ -18,10 +18,8 @@ priv struct EntryArgs {
     @cli.Command(positional: true, trailing_var_arg: true) rest: Vec<str>,
 }
 
-// Only the root accepts optional values. Leave the command and its argv intact.
 priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
     let spec = cli.describe<EntryArgs>("klaude")
-    // A short alias must be a real flag to work inside a cluster such as -dv.
     for (name, short) in [("help", "h"), ("version", "V"), ("version", "v"), ("skill", "")] {
         let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), .Flag, .{
             role: .Flag { short: short.clone() }, opts: .{ prescan: true },
@@ -36,7 +34,6 @@ priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
         let next = argv.get(i + 1) ?? "--"
         let value = !next.starts_with("-") || next == "-"
         if !pending && arg == "--" {
-            // Click checks option-like command names for eager flags before rejecting them.
             if value || next == "--" || escaped.is_some() || !cli.prescan(spec, argv.view_of()).is_empty() { break }
             escaped = .Some(i)
             let _ = argv.remove(i) ?? ""
@@ -47,7 +44,6 @@ priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
         } else if (arg == "--resume" || arg == "-r") && value {
             argv[i] = "--resume-by-id"
         } else if (try arg.strip_prefix("--resume=")) is .Ok(id) {
-            // The rewrite produces two words even when the first is an option value.
             argv[i] = "--resume-by-id"
             argv.insert(i + 1, id.clone()) ?? ()
             if pending { break }
@@ -60,7 +56,6 @@ priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
     let matched = cli.matches(move spec, argv)?
     let parsed = cli.Command.decode<EntryArgs>(matched, cli.ROOT_CMD)?
     if escaped is .Some(at) { parsed.rest = [argv[at].clone()] }
-    // Typer validates option syntax first, then invokes the first eager callback.
     for hit in matched.hits {
         let field = matched.spec.field(hit.arg)
         if field == "help" || field == "version" || field == "skill" {
@@ -71,7 +66,6 @@ priv fn entry_parse(move argv: Vec<str>) -> EntryArgs fails { cli.Usage } {
     parsed
 }
 
-// Bare help and version are hidden commands with their own argument validation.
 priv fn entry_info(command: str, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if command == "help" || command == "version" {
         let info = cli.parse<kc.Options>(args) catch { usage => return kc.cli_error(command, move usage) }

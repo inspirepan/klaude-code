@@ -1,6 +1,5 @@
 namespace sessions
 
-// A corrected timestamp only orders frames. Consumers receive the original timestamp.
 priv struct SessionFrame {
     at: f64,
     event: std.json.Value,
@@ -30,7 +29,6 @@ pub fn replay_time(value: std.json.Value, fallback: f64) -> f64 needs { std.sys.
     if (try std.time.parse_rfc3339(text)) is .Ok(t) {
         return t.ns.to_f64() / 1_000_000_000.0
     }
-    // Python writes naive datetime.now() in the current local zone.
     let local = text.clone()
     local.push("Z")
     let .Ok(t) = try std.time.parse_rfc3339(local) else { return fallback }

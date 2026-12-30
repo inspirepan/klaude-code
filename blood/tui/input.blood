@@ -263,8 +263,6 @@ priv fn tui_key(mut ui: Tui, mut job: EditorJob, key: TuiKey, now: u64) -> Actio
     action
 }
 
-/// Reads only immediately available bytes, then returns at most one action.
-/// Unconsumed keys remain queued until the caller applies that action.
 pub fn poll(mut ui: Tui, mut job: EditorJob) -> Action
     needs { KcTui, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     tui_editor_poll(mut ui, mut job)

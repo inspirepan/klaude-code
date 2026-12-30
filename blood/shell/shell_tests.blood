@@ -1,6 +1,5 @@
 namespace shell
 
-// These tests observe real pipes and process groups on a separate worker thread.
 priv fn shell_test_tick(deadline: u64) needs { std.sys.Clock, std.test.Asserts } {
     assert shell_time_ms() < deadline
     std.sys.Clock.sleep(std.time.millis(5))
@@ -91,7 +90,6 @@ test "Concurrent writes larger than both pipes are drained without a polling hos
     provide { std.sys.Host, KcShell, std.sys.Threads.Live } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
-        // On macOS Bash 3.2, SIGCHLD can interrupt a foreground printf blocked on a full pipe.
         let cmd = r#"
             printf 'out%655360sZ' a & out_pid=$!
             printf 'err%655360sY' b >&2 & err_pid=$!

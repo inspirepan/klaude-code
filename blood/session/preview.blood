@@ -10,8 +10,6 @@ priv fn session_preview_text(data: std.json.Value, bash: bool) -> str {
     plain[0..strings.offset(plain, 2048)].clone()
 }
 
-// Only a command without a user-message fallback can require an earlier
-// window: its stdout may have pushed the start of the record out of view.
 pub fn preview(path: str, size: u64, include_bash: bool) -> str needs { std.sys.Fs } {
     if size == 0 { return "" }
     let fd = std.sys.Fs.open(path, .Read) ?? return ""
@@ -30,7 +28,6 @@ pub fn preview(path: str, size: u64, include_bash: bool) -> str needs { std.sys.
             let stop = end
             at = start.saturating_sub(1)
             end = offset + at
-            // The suffix after the last newline is an unfinished append.
             if stop == size || offset + start >= stop { continue }
             let row = if stop <= next {
                 std.json.Value.parse_bytes(chunk[start..stop - offset]) ?? continue

@@ -24,7 +24,6 @@ priv fn ctx_merge_fields(mut dest: std.json.Value, fields: std.json.Value) {
     for key in json.keys(fields) { json.set(mut dest, key, json.get(fields, key)) }
 }
 
-// The active boundary invalidates older projections. Restore only later edits.
 priv fn ctx_restore_edits(events: Vec<std.json.Value>) -> CtxEdits {
     let scan = sessions.scan(events)
     let edits = CtxEdits {}
@@ -190,7 +189,6 @@ priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.js
     saved
 }
 
-/// Only the caller appends entries. Signed prefixes and raw events remain unchanged.
 pub struct Projection {
     pub messages: Vec<std.json.Value>
     pub entries: Vec<std.json.Value>

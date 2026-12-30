@@ -1,6 +1,5 @@
 namespace tui
 
-// Authentication choices are already redacted by the auth layer.
 priv fn tui_auth_menu(rows: Vec<std.json.Value>, login: bool) -> TuiPicker {
     let title = if login { "Select provider to login:" } else { "Select provider to logout:" }
     let picker = TuiPicker { kind: if login { .Login } else { .Logout }, title }

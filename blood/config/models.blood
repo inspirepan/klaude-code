@@ -21,7 +21,6 @@ priv fn cfg_or(text: str, fallback: str) -> str {
     if text == "" { fallback.clone() } else { text.clone() }
 }
 
-/// Public inventory deliberately projects model fields. Never dump an expanded provider.
 pub fn inventory(config: std.json.Value, show_all: bool) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
     for p in json.array(config, "provider_list") {
@@ -247,4 +246,3 @@ pub fn models(args: Vec<str>, config: std.json.Value) -> u8 needs { std.sys.Stdi
     }
     0
 }
-

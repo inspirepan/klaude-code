@@ -47,22 +47,16 @@
   overflow-y: hidden;
 }
 
-/* No wrapping: a match line or a path keeps its content on one row and scrolls
-   sideways instead of folding. */
 .line {
   min-height: var(--dsl-search-line-height);
   padding-left: 14px;
   white-space: pre;
 }
 
-/* The 1-based line number ahead of a grep match line, dimmed so the match text
-   stays the salient content. */
 .lineNumber {
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* A file group's header: a bold path label plus its match count, the whole row
-   the collapse control. */
 .fileHeader {
   display: flex;
   align-items: baseline;

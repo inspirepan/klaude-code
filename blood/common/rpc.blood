@@ -1,6 +1,5 @@
 namespace rpc
 
-// The runtime queues JSON values. Encode only when writing the frame.
 priv fn rpc_envelope() -> std.json.ObjectBuilder {
     let msg = std.json.object()
     msg.push("jsonrpc", json.s("2.0"))

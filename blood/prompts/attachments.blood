@@ -57,7 +57,6 @@ priv fn prompt_add_attachment(mut messages: Vec<std.json.Value>, move item: std.
     if !item.is_null() { messages.push(move item) }
 }
 
-// Inputs are the current operator batch. History must only include LLM-visible messages.
 pub fn attachments(mut meta: std.json.Value, home: str, history: Vec<std.json.Value>,
     inputs: Vec<std.json.Value>) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {

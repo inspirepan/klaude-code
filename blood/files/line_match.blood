@@ -3,8 +3,6 @@ namespace files
 @derive(Copy)
 priv struct FileWindow { a: u64, b: u64, stop_a: u64, stop_b: u64 }
 
-// Anchor on the longest contiguous match, with the earliest old, then new, start.
-// Frequent lines can extend an anchor, but cannot start one in a long file.
 priv fn file_anchor(a: Vec<view str>, b: Vec<view str>, index: Map<str, Vec<u64>>,
                     window: FileWindow, cutoff: u64) -> FileWindow {
     let ba = window.a
@@ -15,7 +13,6 @@ priv fn file_anchor(a: Vec<view str>, b: Vec<view str>, index: Map<str, Vec<u64>
         let .Some(slot) = index.index_of_str_opt(a[i]) else { continue }
         let hits = index.values_view()[slot].view_of()
         if hits.len > cutoff { continue }
-        // Descending columns keep the preceding row available in the same buffer.
         let p = std.slice.partition_point(hits) { j => j < window.stop_b }
         while p > 0 {
             p -= 1

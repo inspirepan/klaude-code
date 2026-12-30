@@ -55,7 +55,6 @@ priv fn file_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails 
 priv fn file_ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(path) catch {
         std.sys.IoError { kind: .Exists, .. } => {
-            // Distinguish a conflicting leaf from an intermediate non-directory.
             let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
             if st.kind != .Dir { fail std.sys.io(.Exists, path) }
         },
@@ -63,7 +62,6 @@ priv fn file_ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
-// Path.resolve(strict=False) also handles a missing or non-directory component before '..'.
 priv fn file_realpath(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     match try std.sys.Fs.resolve(path) {
         .Ok(full) => return full,
@@ -80,7 +78,6 @@ priv fn file_realpath(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
     std.path.resolve_finish(walk)
 }
 
-// Only a relative patch path must remain inside the resolved workspace.
 priv fn file_resolve(raw: str, root: str, strict: bool) -> str
     needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
     if !std.path.is_abs(root) { fail file_problem("Expected an absolute work_dir") }
@@ -208,7 +205,6 @@ priv fn file_load(path: str, strict: bool) -> FileText
     FileText { content, format }
 }
 
-// Hash decoded, newline-normalized bytes, including a decoded BOM.
 priv fn file_text_sha(content: str, format: FileFormat) -> str {
     let sha = std.crypto.Sha256.new()
     if format.bom { sha.update(FILE_BOM) }
@@ -229,7 +225,6 @@ priv fn file_encoded(content: str, format: FileFormat) -> std.bytes.Bytes {
     out
 }
 
-// Stage in the same directory and replace only after a complete write.
 priv fn file_save(path: str, content: str, format: FileFormat) needs { std.sys.Fs }
     fails { std.sys.IoError } {
     let mode: Option<u32> = .None
@@ -249,7 +244,6 @@ priv fn file_save(path: str, content: str, format: FileFormat) needs { std.sys.F
         } else {
             staged.write_all(content)?
         }
-        // umask applies to new files, but must not narrow an existing file's permissions.
         if mode is .Some(want) {
             let tmp = staged.temp_path()
             if (std.sys.Fs.stat_os(tmp)?.mode.to_u32() & 0o777u32) != want {

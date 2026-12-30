@@ -2,7 +2,6 @@ namespace peer
 
 priv fn peer_optional_string(value: std.json.Value) -> bool { value.is_null() || value.is_str() }
 
-// Rebuild the wire model so arbitrary input fields never reach the runtime.
 priv fn peer_message(raw: std.json.Value) -> std.json.Value needs { std.sys.Random } {
     let id = if json.has(raw, "id") { json.str(raw, "id") } else { kc.id() }
     if id.starts_with("task-result:") {

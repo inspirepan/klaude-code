@@ -1,4 +1,3 @@
-// Generated from Python declarations by tests/blood/prompts/export_data.py.
 namespace prompts
 
 priv const PROMPT_GUIDE_HEAD: str = r##"# Driving klaude from another agent

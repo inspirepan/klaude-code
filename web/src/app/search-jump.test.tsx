@@ -1,10 +1,3 @@
-/**
- * The two hooks M5 asks of the vendored view, end to end:
- * the toolbar's live-filter query comes out, and a ledger line goes in and
- * scrolls its row into view once the page holding it lands.
- * @vitest-environment jsdom
- */
-
 import { afterEach, beforeAll, beforeEach, expect, it } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
@@ -19,7 +12,6 @@ import { renderImages } from './render-images.tsx'
 const SESSION = 'sess1'
 const OLD_TEXT = 'the needle in the unloaded page'
 
-/** Six lines: three "older" ones, then the tail the page opens on. */
 const ROWS: readonly HistoryRow[] = [
   row(0, 'UserMessage', { parts: [{ type: 'text', text: OLD_TEXT }], created_at: stamp(0) }),
   row(1, 'AssistantMessage', {
@@ -47,7 +39,6 @@ beforeAll(() => {
 
 beforeEach(() => {
   scrolled = []
-  // jsdom has no scrollIntoView; the vendored table feature-detects it.
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
     configurable: true,
     writable: true,
@@ -86,7 +77,6 @@ function render(
   })
 }
 
-/** Type into a controlled React input the way the browser would. */
 function type(input: HTMLInputElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
   setter?.call(input, value)
@@ -101,16 +91,13 @@ it('mirrors the live-filter query out to the host', () => {
   if (input === null) return
   type(input, 'needle')
   expect(seen).toEqual(['needle'])
-  // The vendored filter still owns the query: the box shows what was typed.
   expect(input.value).toBe('needle')
 })
 
 it('scrolls to the jump target in the commit its page lands', () => {
   const command: TrajectoryLineFocus = { line: 0 }
-  // The command is issued while line 0 is still unloaded: nothing to scroll to.
   render(TAIL, { hasMore: true, focus: command })
   expect(scrolled).toHaveLength(0)
-  // The walk prepended the older page; the same commit carries both.
   render(ROWS, { hasMore: false, focus: command })
   expect(scrolled).toHaveLength(1)
   expect(scrolled[0]?.tagName).toBe('TR')

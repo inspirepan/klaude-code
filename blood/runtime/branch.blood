@@ -11,7 +11,6 @@ pub fn Chat.branch(c: Chat, pivot: i64) -> std.json.Value needs { std.sys.Fs, st
     }
 }
 
-/// Commit the summary and its request log only to the fork. Failure leaves the source selected.
 pub fn Chat.rewind_success(mut c: Chat, index: i64, entry: std.json.Value) needs { Engine } {
     let pivot = std.num.max(0i64, index)
     let forked = c.branch(pivot) catch { err => { c.end_turn(.Failed(err.message.clone())); return } }

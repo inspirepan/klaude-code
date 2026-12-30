@@ -1,6 +1,5 @@
 namespace kc
 
-// A CJK word can precede an inline file or skill token without a space.
 pub fn at_boundary(c: std.text.Char) -> bool {
     std.text.is_whitespace(c) || (c >= 0x3005 && c <= 0x3007) || c == 0x303b
         || (c >= 0x3040 && c <= 0x30ff) || (c >= 0x31f0 && c <= 0x31ff)
@@ -31,7 +30,6 @@ pub fn session_text(data: std.json.Value, separator: str = "") -> str {
     text
 }
 
-// Local command records use only the three escapes written by the terminal.
 priv fn kc_bash_field(text: str, tag: str) -> str {
     let .Ok(left) = try std.text.split_once(text, "<$tag>") else { return "" }
     let .Ok(right) = try std.text.split_once(left.after, "</$tag>") else { return "" }

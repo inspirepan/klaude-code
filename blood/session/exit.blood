@@ -1,6 +1,5 @@
 namespace sessions
 
-// Only this project participates in the resume prefix, even if another project has the same IDs.
 pub fn exit_notice(home: str, work_dir: str, id: str) -> str needs { std.sys.Fs } {
     let dir = dir(home, work_dir, id)
     if !exists(dir) || !has_user_messages(dir) { return "" }
@@ -16,7 +15,6 @@ pub fn exit_notice(home: str, work_dir: str, id: str) -> str needs { std.sys.Fs 
     "Session ID: $id\nResume with: klaude -r $short\n"
 }
 
-// The terminal passes only metadata from session_new after the original lease has closed.
 pub fn trash_unused(home: str, created: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let id = json.str(created, "id")
     let cwd = json.str(created, "work_dir")

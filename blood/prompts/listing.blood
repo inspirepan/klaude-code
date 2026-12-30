@@ -14,7 +14,6 @@ priv fn prompt_between(text: str, left: str, right: str) -> str {
     text[content..end].clone()
 }
 
-// Both historical nested listings and current single-line listings can be resumed.
 priv fn prompt_parse_listing(text: str) -> std.json.Value {
     let out = json.obj([])
     for block in text.split("</skill>") {

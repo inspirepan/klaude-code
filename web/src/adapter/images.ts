@@ -1,26 +1,8 @@
-/**
- * klaude image parts -> the durable image reference the ledger passes to the
- * host image renderer (UX spec D5).
- *
- * Upstream's `ImageAttachmentRef` addresses a normalized attachment store.
- * klaude has no such store: an image is either an absolute local path
- * (`ImageFilePart.file_path`, served by `/api/web/file`) or a URL that is
- * already loadable (`ImageURLPart.url`, including `data:` URLs). The resolved
- * URL therefore *is* the opaque identifier, and `src/app/render-images.tsx`
- * reads it straight back out of `attachmentId`.
- */
-
 import type { ImageAttachmentRef, ImageMediaType } from '../contract/index.ts'
 import { readNumber, readString } from './json.ts'
 
 const MEDIA_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 
-/**
- * Endpoint URL for one local image path.
- * @param sessionId - Session that owns the path (the server checks the roots).
- * @param path - Absolute path recorded in the part.
- * @returns Same-origin `/api/web/file` URL.
- */
 export function localImageUrl(sessionId: string, path: string): string {
   const query = new URLSearchParams({ session_id: sessionId, path })
   return `/api/web/file?${query.toString()}`
@@ -42,12 +24,6 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path
 }
 
-/**
- * Project one `image_file` / `image_url` part into a durable image reference.
- * @param part - Decoded part payload.
- * @param sessionId - Session that owns local paths.
- * @returns The reference, or undefined when the part carries no usable source.
- */
 export function imageAttachment(
   part: Record<string, unknown>,
   sessionId: string,

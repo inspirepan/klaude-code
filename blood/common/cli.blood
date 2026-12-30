@@ -1,6 +1,5 @@
 namespace kc
 
-// Delay help until the parser has checked every option, but not operand counts or types.
 @derive(cli.Command)
 pub struct Options {
     @cli.Command(short: "h") help: bool,
@@ -38,13 +37,11 @@ pub fn cli_error(command: str, move usage: cli.Usage) -> u8 needs { std.sys.Stdi
             let hint = if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
             cli_usage(command, "No such option: $flag$hint")
         }
-        // std.cli offers these implicitly. They are not Klaude options.
         .Help { .. } => cli_usage(command, "No such option: --help-all"),
         _ => cli.report(move usage),
     }
 }
 
-// Python accepts surrounding whitespace and underscores between decimal digits.
 pub fn cli_number(raw: str) -> str {
     let text = raw.trim()
     for i in 0..text.len {

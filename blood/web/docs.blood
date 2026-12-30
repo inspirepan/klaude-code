@@ -1,4 +1,3 @@
-// Generated from FastAPI by tests/blood/web/export_docs.py.
 namespace web
 
 priv fn web_docs(path: str) -> std.bytes.Bytes {
@@ -17,7 +16,6 @@ priv fn web_docs(path: str) -> std.bytes.Bytes {
     <div id="swagger-ui">
     </div>
     <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-    <!-- `SwaggerUIBundle` is now available on the page -->
     <script>
     const ui = SwaggerUIBundle({
         url: '/openapi.json',
@@ -122,16 +120,10 @@ oauth2RedirectUrl: window.location.origin + '/docs/oauth2-redirect',
     <html>
     <head>
     <title>FastAPI - ReDoc</title>
-    <!-- needed for adaptive design -->
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    
     <link href="https://fonts.googleapis.com/css?family=Montserrat:300,400,700|Roboto:300,400,700" rel="stylesheet">
-    
     <link rel="shortcut icon" href="https://fastapi.tiangolo.com/img/favicon.png">
-    <!--
-    ReDoc doesn't change outer page styles
-    -->
     <style>
       body {
         margin: 0;

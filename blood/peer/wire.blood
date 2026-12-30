@@ -27,7 +27,6 @@ priv const PEER_LIMIT: u64 = 64 * 1024 * 1024
 priv fn peer_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 priv fn peer_error(message: str) -> std.json.Value { json.obj([("error", json.s(message))]) }
 
-// One JSON line in each direction. Offsets count bytes, even within a UTF-8 character.
 priv struct PeerWire {
     fd: i32 = -1,
     input: Vec<u8> = [],
@@ -115,7 +114,6 @@ priv fn peer_connect(record: std.json.Value, request: std.json.Value) -> PeerWir
     PeerWire { fd, output: move line, deadline: peer_now() + 5000, timeout: peer_timeout(request) }
 }
 
-// A null return is reserved for an outstanding call. Every endpoint returns an object.
 priv fn peer_advance(mut wire: PeerWire) -> std.json.Value needs { std.sys.Clock, KcHost } {
     if wire.fd < 0 { return peer_error("Peer went offline") }
     let now = peer_now()

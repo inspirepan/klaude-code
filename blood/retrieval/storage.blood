@@ -2,7 +2,6 @@ namespace retrieval
 
 priv const RETRIEVAL_SAVED: str = "[Full content saved to "
 
-// Keep the original spelling for file names and search titles, including spaces and IDNs.
 @derive(Copy)
 priv struct RetrievalRawUrl { netloc: view str = "", path: view str = "" }
 
@@ -58,7 +57,6 @@ priv fn retrieval_save(dir: str, url: str, bytes: [u8], ext: str) -> str
     path
 }
 
-/// The existing output path is runtime metadata, excluded from the serialized tool message.
 pub fn output_path(result: std.json.Value) -> str needs { std.sys.Fs } {
     if json.str(result, "status") != "success" { return "" }
     let .Some(output) = result.get_view("output_text") else { return "" }

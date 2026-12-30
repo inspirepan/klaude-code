@@ -65,7 +65,6 @@ priv fn cfg_preference(value: std.json.Value, path: str) -> std.json.Value fails
     cfg_list(names)
 }
 
-// Only declared fields enter the runtime or public model catalog.
 priv fn cfg_fields(group: str) -> Vec<str> {
     match group {
         "config" => ["main_model", "model_efforts", "fast_model", "compact_model", "sub_agent_models",
@@ -284,4 +283,3 @@ pub fn parse_yaml(source: str, path: str) -> std.json.Value {
     try { cfg_validate(read_yaml(source)?, "config", "")? }
     catch { Invalid { detail } => cfg_validation_error(path, detail) }
 }
-

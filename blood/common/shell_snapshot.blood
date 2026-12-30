@@ -15,7 +15,6 @@ pub fn status(status: Status) -> str {
     }
 }
 
-// Only durable facts cross session, task and tool boundaries.
 @derive(Eq)
 pub struct Snapshot {
     pub task_id: str = ""

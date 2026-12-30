@@ -293,7 +293,7 @@ test "MCP partial writes and reads survive backpressure and split UTF-8" {
 
 priv fn mcp_test_alive(pid: u64) -> bool needs { std.sys.Process, std.test.Asserts } {
     try { std.sys.Process.kill(pid, 0)?; true } catch {
-        std.os.Errno { code } => { assert code == 3; false }, // ESRCH on macOS and Linux.
+        std.os.Errno { code } => { assert code == 3; false },
     }
 }
 

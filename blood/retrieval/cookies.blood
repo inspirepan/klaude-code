@@ -1,7 +1,5 @@
 namespace retrieval
 
-// Python accepts Secure on HTTP upgrades, SameSite=None without Secure and non-root
-// __Host- paths. http.CookieJar rejects those cookies before the next redirect.
 priv struct RetrievalCookie {
     name: str
     value: str
@@ -24,7 +22,6 @@ priv fn retrieval_cookie_expiry(raw: str, now: i64) -> Option<i64> needs { std.s
     if day.len == 1 { day = "0$day" }
     let year = fields[start + 2].parse_i64() ?? return .None
     if year < 1000 {
-        // http.cookiejar chooses the nearest century, keeping ties in this century.
         let t = std.time.Timestamp { ns: now * 1_000_000_000 }
         let current = (std.time.local(t) ?? std.time.utc(t)).date.year.to_i64()
         year += current - current % 100
@@ -83,7 +80,6 @@ priv fn retrieval_update_cookies(mut cookies: Vec<RetrievalCookie>, url: std.url
         let kv = line.split_once(":") ?? continue
         if !kv.before.eq_ignore_ascii_case("set-cookie") { continue }
         let .Some(cookie) = retrieval_cookie_parse(kv.after.trim(), url, now) else { continue }
-        // Python groups by domain, then path, then name. Replacements keep their slot.
         let at = cookies.len()
         for i in 0..cookies.len() {
             let old = cookies[i]

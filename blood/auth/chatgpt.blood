@@ -76,7 +76,6 @@ priv fn auth_chatgpt_token(home: str, url: str) -> str
 
 priv fn auth_refresh_locked(home: str, url: str, env: Vec<str>, stop: std.tasks.CancelSource)
     -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AuthError } {
-    // Another process may have refreshed, signed out, or switched accounts while we waited.
     let store = auth_read(home)?
     let current = auth_chatgpt_data(store)
     if current.is_null() { fail auth_error(AUTH_REQUIRED) }

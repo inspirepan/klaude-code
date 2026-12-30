@@ -3,7 +3,6 @@ namespace flow
 @derive(Copy, Eq, Hash, Show)
 pub enum WaitFor { Permission, Question, Shell, Children, TaskOutput, Auxiliary }
 
-/// Only one foreground operation can own a turn. Child tasks have independent lifetimes.
 @derive(Copy, Eq, Hash, Show)
 pub enum Phase {
     Idle
@@ -36,7 +35,6 @@ pub fn Phase.running(p: Phase) -> bool {
     !(p is .Idle | .Queued | .Closed)
 }
 
-/// Invalid transitions are rejected, including late completions after an interrupt.
 pub fn next_phase(p: Phase, event: TurnEvent) -> Option<Phase> {
     if p is .Closed { return .None }
     match event {
@@ -93,7 +91,6 @@ priv fn advance(mut t: Turn, event: TurnEvent) -> bool {
     true
 }
 
-/// Scheduling and completion also update the durable receipt. Never skip that work.
 pub fn Turn.accept(mut t: Turn, event: TurnEvent) -> bool {
     if event is .Schedule | .Succeed | .Fail | .Interrupt { return false }
     if event is .Suspend(wait) && (wait is .Question | .Permission) { return false }
@@ -161,7 +158,6 @@ pub fn Turn.dismiss(mut t: Turn, has_work: bool) {
     if has_work { t.pause_reason = "dismissed_error" }
 }
 
-/// Shell ownership alone does not start inference.
 pub fn Turn.activity(t: Turn, queued: bool = false) -> Activity {
     Activity {
         running: t.phase.running(), queued: queued || t.phase is .Queued,

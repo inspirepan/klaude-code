@@ -80,7 +80,6 @@ priv fn llm_output_call(mut s: Stream, item: std.json.Value, index: u64, done: b
     } else { llm_call(mut s, slot, index, call_id, json.str(item, "name")) }
     s.calls[slot].custom = custom
     if json.str(item, "id") != "" { s.calls[slot].item_id = json.str(item, "id") }
-    // A final empty value revokes any previously streamed arguments.
     if json.has(item, if custom { "input" } else { "arguments" }) {
         s.calls[slot].arguments = if custom { json.str(item, "input") } else { json.str(item, "arguments").trim() }
     }
@@ -136,7 +135,6 @@ priv fn llm_response_end(mut s: Stream, response: std.json.Value, fallback: str,
     }
     let output = json.array(response, "output")
     if stop == "aborted" {
-        // Discard uncommitted deltas and reconstruct exactly the server-retained items.
         s.parts = []
         s.calls = []
         s.outputs.seen.clear()

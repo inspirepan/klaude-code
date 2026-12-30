@@ -14,7 +14,6 @@ priv fn retrieval_url_error(reason: str) -> RetrievalFetchError {
     RetrievalFetchError { message: "URL error: $reason" }
 }
 
-// Python excludes CGNAT, 6to4 relays, multicast and the two anycast addresses from this check.
 priv fn retrieval_private_v4(addr: u32) -> bool {
     let ip = std.sys.Ipv4Addr.from_bits(addr)
     let b = ip.octets()
@@ -25,7 +24,6 @@ priv fn retrieval_private_v4(addr: u32) -> bool {
     value != "192.0.0.9" && value != "192.0.0.10" && http.is_private(value)
 }
 
-// Python classifies mapped IPv4 by its payload and blocks reserved IPv6 ranges too.
 priv fn retrieval_private_ip(ip: http.Ip) -> bool {
     let (hi, lo) = match ip {
         .V4 { addr } => return retrieval_private_v4(addr),
@@ -60,7 +58,6 @@ priv fn retrieval_resolution(url: std.url.Url) -> str
     let allowed: Vec<str> = []
     for value in addresses {
         let ip = http.parse_ip(value) ?? fail retrieval_blocked("DNS resolution failed for $host: Invalid address")
-        // Some DNS proxies return a benchmark address. Only DNS answers get this exception.
         let benchmark = ip is .V4 { addr } && (addr & 0xfffe0000) == 0xc6120000
         if !benchmark && retrieval_private_ip(ip) {
             fail retrieval_blocked("Blocked: $host resolves to private IP ($value)")

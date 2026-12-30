@@ -1,5 +1,4 @@
 #!/bin/sh
-# Exercise the public install target with the CLI already built by test-blood.
 set -eu
 work=$(mktemp -d "${TMPDIR:-/tmp}/klaude-install.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -33,6 +32,11 @@ fi
 test ! -e "$prefix/bin/klaude"
 mv "$prefix/bin/klaude-code" "$work/conflict"
 install_from_build PREFIX="$prefix"
+share="$prefix/share/klaude-code"
+echo stale > "$share/server/web/assets/retired.js"
+echo local > "$share/custom"
 install_from_build PREFIX="$prefix"
 cmp build/klaude "$prefix/bin/klaude-code"
-test -s "$prefix/share/klaude-code/server/web/index.html"
+test -s "$share/server/web/index.html"
+test ! -e "$share/server/web/assets/retired.js"
+test "$(cat "$share/custom")" = local

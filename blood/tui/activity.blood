@@ -113,7 +113,6 @@ priv fn tui_thinking_rows(text: str, style: TuiStyle) -> Vec<str> {
         }
         return rows
     }
-    // Only the most recent three physical rows fit in the compact preview.
     let start = text.len()
     for _ in 0..1200 {
         if start == 0 { break }
@@ -172,7 +171,6 @@ priv fn tui_activity_rows(ui: Tui, now: u64, room: u64) -> Vec<str> {
     tui_append(mut rows, tui_children(ui, room.saturating_sub(used)))
     if footer != "" { rows.push(tui_paint(style.theme, .Purple, footer)) }
     tui_append(mut rows, queued)
-    // Reserve the last transcript line before adding a gap above the spinner.
     if running && room >= rows.len() + 2 { rows.insert(0, "") ?? () }
     rows
 }

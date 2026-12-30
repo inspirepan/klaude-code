@@ -1,6 +1,5 @@
 namespace cfg
 
-/// Display fields for the provider and search priority editor.
 pub fn provider_rows(home: str, config: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let builtin = cfg_load_builtin()
     let defaults = json.array(builtin, "provider_list")
@@ -30,7 +29,6 @@ priv fn cfg_search_row(row: std.json.Value, enabled: bool) -> std.json.Value {
         ("model", if name == "openai" { json.get(row, "model") } else { .Null })])
 }
 
-/// Apply both sections as one patch. Never serialize resolved credentials from config.
 pub fn save_providers(home: str, changes: std.json.Value, order: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env } {
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }

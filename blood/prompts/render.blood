@@ -63,9 +63,16 @@ pub fn skills_xml(skills: Vec<std.json.Value>, context_limit: u64) -> str {
     std.text.join(entries, "\n")
 }
 
-pub fn skill_names(text: str) -> Vec<str> {
+priv fn skill_names(text: str, skills: Vec<std.json.Value>, nested: Vec<std.json.Value>) -> Vec<str> {
     let names: Vec<str> = []
-    for token in text.split_whitespace() {
+    let words = text.split_whitespace()
+    if !words.is_empty() && words[0].starts_with("/") {
+        let short = words[0][1..]
+        if short != "" && !short.contains("/") && !short.contains(":") {
+            if kc.skill_command(resolve_skill(short, skills, nested)) { names.push(short.clone()) }
+        }
+    }
+    for token in words {
         let name = token.strip_prefix("//skill:") ?? (token.strip_prefix("/skill:") ?? "")
         if name != "" && !name.contains("/") && !names.contains(name) { names.push(move name) }
     }

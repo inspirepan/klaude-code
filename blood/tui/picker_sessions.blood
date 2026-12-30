@@ -71,7 +71,6 @@ priv fn tui_session_title(item: TuiItem, width: u64, theme: TuiTheme, pointed: b
     "$mark$bg${tui_paint(theme, title, label)}$bg${tui_paint(theme, .Grey, "$dir$gap$tail")}"
 }
 
-// Keep Latin words together and let wide graphemes fill the remaining cells.
 priv fn tui_session_lines(text: str, width: u64) -> Vec<str> {
     let lines: Vec<str> = []
     let start = 0u64
@@ -110,7 +109,6 @@ priv fn tui_session_rows(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> V
     let body: Vec<str> = []
     let focus = 0u64
     let group = ""
-    // Count only cards close enough to reach the viewport.
     let offset = picker.selected.saturating_sub(limit / 3)
     for i in offset..picker.visible.len() {
         if i > picker.selected && body.len() >= focus + limit { break }

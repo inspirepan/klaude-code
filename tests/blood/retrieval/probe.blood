@@ -45,7 +45,6 @@ priv fn retrieval_fixture_cancel(port: u64, home: str) -> std.json.Value
         ("results", json.arr(jobs.map { job => job.result() }))])
 }
 
-// Standalone harness. All sockets terminate at the loopback fixture.
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Dns.Memory, Cache.Memory } {
@@ -98,7 +97,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, s
                 }
                 _ => retrieval_fetch(args, home) { req =>
                     let local = req.clone()
-                    // Simulate HTTPS only after the tool has selected cookies for the original URL.
                     if local.url.starts_with("https://") { local.url = "http://${req.url[8..req.url.len]}" }
                     let host = if local.url.starts_with("http://assets.public.test:$port/") { "assets.public.test" }
                         else { "public.test" }

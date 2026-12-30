@@ -89,15 +89,32 @@ pub fn Task.label(task: Task) -> str {
     tui_single(strings.or_else(task.description, task.task_id))
 }
 
-priv fn tui_task_status(ui: Tui) -> str {
-    let agents = ui.live.work.agents
-    let shells = ui.live.work.shells
-    if !ui.live.work.owned {
-        for task in ui.tasks {
-            if !task.active() { continue }
-            if task.kind == .Agent { agents += 1 } else { shells += 1 }
-        }
+@derive(Copy, Eq)
+priv struct TaskCounts {
+    agents: u64 = 0
+    shells: u64 = 0
+}
+
+priv fn tui_task_counts(ui: Tui) -> TaskCounts {
+    if ui.live.work.summary is .Some(counts) { return counts }
+    let counts = TaskCounts {}
+    for task in ui.tasks {
+        if !task.active() { continue }
+        if task.kind == .Agent { counts.agents += 1 } else { counts.shells += 1 }
     }
+    counts
+}
+
+pub fn has_active_work(ui: Tui) -> bool {
+    if ui.busy { return true }
+    let counts = tui_task_counts(ui)
+    counts.agents != 0 || counts.shells != 0
+}
+
+priv fn tui_task_status(ui: Tui) -> str {
+    let counts = tui_task_counts(ui)
+    let agents = counts.agents
+    let shells = counts.shells
     let tags: Vec<str> = []
     if agents > 0 { tags.push(if agents == 1 { "1 agent running" } else { "$agents agents running" }) }
     if shells > 0 { tags.push(if shells == 1 { "1 background shell running" } else { "$shells background shells running" }) }

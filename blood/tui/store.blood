@@ -1,6 +1,5 @@
 namespace tui
 
-// Drafts are per-session. Input history is shared by the whole project.
 priv struct TuiStore {
     dir: str = ""
     draft: str = ""
@@ -129,7 +128,6 @@ priv fn tui_recall(mut store: TuiStore, mut editor: TuiEditor, older: bool) {
     let at = store.browsing
     let n = store.history.len()
     if (older && at >= n) || (!older && at == 0) { return }
-    // Entry zero is the unsent draft. Keep only changes to recalled entries.
     if at == 0 || editor.text != store.history[n - at] {
         store.edits.put(at, std.mem.take(mut editor.text))
     }

@@ -1,6 +1,5 @@
 namespace runtime
 
-/// Persistent session identity, event log and pending writes.
 pub struct SessionLog {
     pub home: str
     pub id: str
@@ -32,7 +31,6 @@ priv fn save_session_meta(dir: str, meta: std.json.Value) -> str needs { std.sys
     ""
 }
 
-// A request can reject a proposed edit. Committed work cannot be rolled back.
 pub fn SessionLog.write_meta(s: SessionLog) -> str needs { std.sys.Fs } {
     if s.fault != "" { s.fault.clone() } else { save_session_meta(s.dir, s.meta) }
 }

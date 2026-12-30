@@ -68,7 +68,6 @@ test "model rows keep provider headings with their models and preserve the panel
         {"selector":"delta","provider":"Third"}
     ]"#))
     let picker = tui_models(rows, "", "alpha")
-    // Four list lines fit. The fourth cannot display a new provider and its first model.
     let small = TuiSize { cols: 50, rows: 12 }
     let first = std.text.join(tui_picker_rows(mut picker, .Plain, small), "\n")
     assert first.contains("beta") && !first.contains("gamma")

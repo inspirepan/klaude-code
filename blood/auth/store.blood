@@ -24,7 +24,6 @@ priv fn auth_directory(home: str) -> str needs { std.sys.Fs } fails { AuthError 
     dir
 }
 
-// Match Python FileLock's exact path. Fs.lock_path would add a leading dot.
 priv fn auth_open_lock(home: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { AuthError } {
     let dir = auth_directory(home)?
     let path = std.path.OsPath.from_str("$dir/klaude-auth.lock")
@@ -75,7 +74,6 @@ priv fn auth_read(home: str) -> std.json.Value needs { std.sys.Fs } fails { Auth
     store
 }
 
-// Caller holds klaude-auth.lock until the sibling file has been renamed.
 priv fn auth_write(home: str, store: std.json.Value) needs { std.sys.Fs } fails { AuthError } {
     let dir = auth_home(home)?
     let path = "$dir/klaude-auth.json"
@@ -88,7 +86,6 @@ priv fn auth_write(home: str, store: std.json.Value) needs { std.sys.Fs } fails 
     }
     let payload = json.pretty(store)
     if payload.len() > 4_194_304 { fail auth_error("Credential store is too large.") }
-    // AtomicFile creates the staging file with mode 0600 before any bytes are written.
     let file = std.sys.AtomicFile.create(path, 384u32) catch {
         _ => fail auth_error("Cannot create the credential file."),
     }
@@ -103,7 +100,6 @@ priv fn auth_write(home: str, store: std.json.Value) needs { std.sys.Fs } fails 
     }
 }
 
-// Merge only edited keys into a fresh snapshot, after any interactive prompts.
 priv fn auth_update(home: str, section: str, edits: std.json.Value)
     needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
     let lock = auth_lock(home)?

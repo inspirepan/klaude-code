@@ -10,7 +10,7 @@ test "Escaped descendants cannot hold a shell task open and must not receive gro
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
-        let source = std.path.normalize(std.path.join(kc.asset_root(), "../../tests/blood/shell/escaped.c"))
+        let source = std.path.normalize(std.path.join(kc.asset_root(), "../tests/blood/shell/escaped.c"))
         let cc = std.sys.command("/usr/bin/cc")
         cc.args = ["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", "$root/escaped"]
         cc.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "TMPDIR=$root", "CLANG_MODULE_CACHE_PATH=$root/cache"])

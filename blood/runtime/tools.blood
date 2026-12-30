@@ -42,7 +42,6 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
         }
     }
     c.record("ToolResultMessage", data)
-    // A cancelled later group or rejected call has no matching start event yet.
     if c.jobs.child is .Some(_) && index >= c.plan.batch.end() {
         c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
     }
@@ -106,7 +105,6 @@ priv fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall, args: std.json.Valu
     if c.acp.sid != "" { c.acp.frames.push(acp.update(c.acp.sid, "tool_call_update", acp.tool_call(call, "in_progress"))) }
 }
 
-// ACP approvals belong to individual calls. Never pre-authorize another member of a group.
 pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engine } {
     if c.plan.cursor >= c.plan.calls.len() { c.next_step(config); return false }
     if !c.plan.batch.slots.is_empty() { return true }

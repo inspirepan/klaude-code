@@ -110,7 +110,6 @@ priv fn ctx_reserve(limit: u64, output: u64) -> u64 {
     if limit > 524288 { window / 2 } else { window / 4 }
 }
 
-// Output headroom and the trigger reserve have different fallbacks on tiny windows.
 pub struct Budget {
     pub max_tokens: u64
     pub reserve_tokens: u64

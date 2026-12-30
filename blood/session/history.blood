@@ -1,6 +1,5 @@
 namespace sessions
 
-// Physical lines never change identity when an edit removes an active item.
 @derive(Copy, Eq)
 pub enum LineStatus { Active, Sidecar, Compacted, Retracted, Rewound, Unknown }
 
@@ -21,7 +20,6 @@ pub fn Scan.line_index_of(scan: Scan, active_index: u64) -> u64 {
     if active_index < scan.active.len() { scan.active[active_index] } else { scan.lines.len() }
 }
 
-// Delivery receipts are based on physical history, including retracted inputs.
 priv fn session_find_input(events: Vec<std.json.Value>, id: str) -> std.json.Value {
     for row in events {
         if json.str(row, "type") != "UserMessage" { continue }

@@ -15,12 +15,14 @@ pub struct Model {
 pub struct Work {
     pub execution: flow.Execution = .None
     pub attention: Vec<flow.Attention> = []
-    pub owned: bool = false
-    pub agents: u64 = 0
-    pub shells: u64 = 0
+    priv summary: Option<TaskCounts> = .None
 }
 
-/// Values that can change each tick. Menus and replay events are loaded separately.
+pub fn session_work(activity: flow.Activity, id: str) -> Work {
+    let next = activity.continuation()
+    Work { execution: activity.execution(next), attention: activity.attention(id, next) }
+}
+
 @derive(Eq)
 pub struct Live {
     pub work: Work = Work {}
@@ -69,17 +71,18 @@ pub fn session(mut ui: Tui, id: str, cwd: str) {
     }
 }
 
-// Persisted snapshots and external test drivers use the original sparse protocol.
 priv fn tui_work_snapshot(data: std.json.Value) -> Work {
     let owned = json.get(data, "owned")
     let work = Work {
-        owned: owned.is_object(), agents: json.u64(owned, "active_agents"), shells: json.u64(owned, "active_shells"),
         execution: match json.str(data, "execution") {
             "running" => .Running
             "queued" => .Queued
             "waiting_agents" => .WaitingAgents
             _ => .None
         }
+    }
+    if owned.is_object() {
+        work.summary = .Some(.{ agents: json.u64(owned, "active_agents"), shells: json.u64(owned, "active_shells") })
     }
     for reason in json.array(data, "attention") {
         let id = json.str(reason, "source_session_id")

@@ -1,6 +1,5 @@
 namespace llm
 
-// Message.data at the boundary. Keep the prefix and suffix separate until media budgeting finishes.
 priv struct LlmInput {
     role: str,
     parts: Vec<std.json.Value>,
@@ -91,7 +90,6 @@ priv fn llm_attach(messages: Vec<std.json.Value>, vision: bool) -> Vec<LlmInput>
                     if !after_assistant { continue }
                     let next = i + 1
                     while next < inputs.len() && inputs[next].role == "developer" { next += 1 }
-                    // Nothing may separate an assistant call from its tool results.
                     if next == inputs.len() || inputs[next].role != "tool" {
                         inputs[i].role = "user"
                         target = i

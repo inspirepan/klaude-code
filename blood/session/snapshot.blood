@@ -1,6 +1,5 @@
 namespace sessions
 
-// The wire view restores optional fields omitted by the on-disk codec.
 priv fn session_usage_view(raw: std.json.Value) -> std.json.Value {
     if !raw.is_object() { return .Null }
     let usage = std.json.object()
@@ -18,7 +17,6 @@ priv fn session_usage_view(raw: std.json.Value) -> std.json.Value {
     usage.finish()
 }
 
-// Turns uses the same convention as the CLI: zero for latest, negative for the entire transcript.
 @derive(Copy)
 pub enum Output { Summary, Turns(i64) }
 

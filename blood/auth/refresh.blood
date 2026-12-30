@@ -1,6 +1,5 @@
 namespace auth
 
-// A waiter holds no credentials or OS resources. Dropping it cancels the wait.
 @derive(Copy)
 pub struct Wait {
     priv deadline: u64 = 0
@@ -27,7 +26,6 @@ priv struct AuthWorker {
     stop: std.tasks.CancelSource
 }
 
-// OAuth waiters reread the atomic store. AWS credentials stay in memory.
 priv fn auth_worker(move job: AuthJob) -> RefreshResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let AuthJob { task, stop } = move job
     defer std.tasks.CancelSource.close(move stop)
@@ -143,7 +141,6 @@ pub layer Refresh.Live: Refresh {
 @derive(Copy, Eq)
 pub enum Progress { Pending, Ready }
 
-/// Pending and failed refreshes leave the selected model untouched.
 pub fn poll(home: str, mut model: std.json.Value, mut wait: Wait) -> Progress
     needs { Refresh, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
     let protocol = json.str(model, "protocol")

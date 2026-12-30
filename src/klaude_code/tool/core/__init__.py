@@ -1,1 +1,0 @@
-"""Core tool execution infrastructure."""

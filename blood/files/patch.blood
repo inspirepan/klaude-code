@@ -44,7 +44,6 @@ priv fn file_step(section: FileSection, before: str) -> FileStep fails { FileErr
     FileStep { kind: "update", target, after }
 }
 
-// Validate all sections for one path in memory. A failed group publishes nothing.
 priv fn file_plan_group(group: FileGroup, root: str, mut moved: Map<str, FileText>) -> FilePlan
     needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
     let add = group.sections[0].action == "Add"
@@ -95,7 +94,6 @@ priv fn file_patch_remove(raw: str, resolved: str, mut tracker: std.json.Value, 
     needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
     let .Some(st) = file_stat(resolved)? else { fail FileError { message: "Missing File: $raw" } }
     if st.kind == .Dir { fail FileError { message: "Cannot delete directory: $raw" } }
-    // After replacement, only filesystem aliases still refer to the new destination.
     if destination == "" {
         std.sys.Fs.remove(resolved)?
     } else {
@@ -123,7 +121,6 @@ priv fn file_persist_step(plan: FilePlan, step: FileStep, source: str, root: str
     file_save(path, step.after, plan.original.format)?
     file_track_saved(mut tracker, path, step.after, plan.original.format)
     if move_file && path != source {
-        // A failed source unlink leaves a real, separately reportable destination.
         pending = .Some(FileLandedMove { path: raw, resolved: path.clone(), before: old.content, existed })
         file_patch_remove(plan.path, source, mut tracker, path)?
         pending = .None

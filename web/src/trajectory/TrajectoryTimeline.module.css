@@ -52,10 +52,6 @@
 
 .track {
   position: relative;
-  /* klaude: UX spec D1 — the track scrolls its content instead of fitting the
-     whole domain into the container. The bar rides in the 7px gutter below the
-     Tools lane; the thumb rebinds the shared scrollbar tokens to the elevated
-     (l2) pair, exactly as theme/scrollbar.css documents. */
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
@@ -65,12 +61,10 @@
   touch-action: none;
 }
 
-/* klaude: UX spec D1 */
 .track::-webkit-scrollbar {
   height: 6px;
 }
 
-/* klaude: UX spec D1 */
 .track::-webkit-scrollbar-thumb {
   border-radius: 3px;
 }
@@ -133,10 +127,6 @@
   outline-offset: -1px;
 }
 
-/* klaude: UX spec D1 — the two projection layers are now the scroller's content:
-   pinned at left 0 and as wide as the content, instead of being shifted with a
-   negative `left` computed from the domain window. `min-width: 100%` keeps them
-   covering the track before the first width measurement. */
 .lanes {
   position: absolute;
   z-index: 2;
@@ -157,10 +147,6 @@
   min-width: 100%;
   pointer-events: none;
 }
-
-/* klaude: UX spec D1 — the 180ms viewport `left` transition is gone with the
-   domain window; revealing a selected span animates `scrollLeft` in
-   TrajectoryTimeline.tsx instead (same duration, same reduced-motion guard). */
 
 .turnBoundary {
   position: absolute;
@@ -228,13 +214,11 @@
   );
 }
 
-/* klaude: the nested-call span selector went with that kind (UX spec D2). */
 .span[data-timeline-span='tool'] {
   background: var(--dsw-alias-state-warn-label);
   opacity: 1;
 }
 
-/* klaude: UX spec D2 row kinds share the Input lane's neutral treatment. */
 .span[data-timeline-span='btw'] {
   background: var(--dsw-alias-state-business-primary);
   opacity: 0.6;
@@ -244,7 +228,6 @@
   background: var(--dsw-alias-label-tertiary);
 }
 
-/* klaude: UX spec D3 — a discarded record keeps its slot but recedes. */
 .span[data-discarded='true'] {
   opacity: 0.22;
 }
@@ -286,9 +269,6 @@
   opacity: 0.14;
 }
 
-/* klaude: UX spec D1 — --trajectory-selection-* and --trajectory-hover-left now
-   carry content pixels (they were viewport percentages); the declarations below
-   are unchanged because both layers scroll with the content. */
 .selection {
   position: absolute;
   z-index: 1;
@@ -327,7 +307,6 @@
   left: clamp(
     0px,
     calc(var(--trajectory-hover-left) - 1px),
-    /* klaude: UX spec D1 — clamp against the content, not the container */
     calc(var(--trajectory-content-width) - 2px)
   );
   width: 2px;

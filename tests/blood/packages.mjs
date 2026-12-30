@@ -1,4 +1,3 @@
-// Resolve these before changing HOME for an isolated build.
 import { homedir } from "node:os";
 import { join } from "node:path";
 

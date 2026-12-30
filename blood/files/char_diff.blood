@@ -25,7 +25,6 @@ priv fn file_edge_score(chars: [std.text.Char], at: u64, start: u64, end: u64) -
     0
 }
 
-// Shift an insertion or deletion between two equal blocks to a word boundary.
 priv fn file_align_gap(chars: [std.text.Char], low: u64, start: u64, end: u64, high: u64) -> u64 {
     let width = end - start
     let pos = start
@@ -70,7 +69,6 @@ priv fn file_extend(a: [std.text.Char], b: [std.text.Char], mut x: FileWindow, m
     }
 }
 
-// Repeated substrings can move entirely across a single edit and join their neighbor.
 priv fn file_compact(a: [std.text.Char], b: [std.text.Char], from: u64, mut matches: Vec<FileWindow>) {
     let pos = from + 1
     while pos < matches.len() {
@@ -100,7 +98,6 @@ priv fn file_compact(a: [std.text.Char], b: [std.text.Char], from: u64, mut matc
     }
 }
 
-// Merge incidental matches, then recover word boundaries and sizeable overlaps.
 priv fn file_semantic(old: FileScalars, new: FileScalars) -> Vec<FileWindow> {
     let a = old.chars.view_of()
     let b = new.chars.view_of()
@@ -148,7 +145,6 @@ priv fn file_semantic(old: FileScalars, new: FileScalars) -> Vec<FileWindow> {
                 out.push(FileWindow { a: x.stop_a, b: y.b - rev, stop_a: x.stop_a + rev, stop_b: y.b })
             }
         }
-        // A vanished equality still separates the adjacent edits.
         out.push(y)
     }
     out

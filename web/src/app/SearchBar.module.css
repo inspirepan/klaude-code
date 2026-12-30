@@ -1,5 +1,3 @@
-/* One 26px line between the page header and the vendored toolbar. It exists
- * only while the server knows of matches the loaded window cannot show. */
 .bar {
   display: flex;
   flex: none;

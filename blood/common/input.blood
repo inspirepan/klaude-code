@@ -26,7 +26,6 @@ pub struct Input {
 
 pub fn Input.from_user(input: Input) -> bool { input.source is .Local | .User }
 
-/// Preserve fields written by older clients when resaving an unconsumed receipt.
 pub enum Receipt { Issued(f64), Restored(std.json.Value) }
 
 pub struct QueuedInput {

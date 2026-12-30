@@ -21,7 +21,6 @@ priv fn file_styled_quotes(actual: str, new: str) -> str {
     out
 }
 
-// Retain the actual bytes of unchanged context lines in a fuzzy match.
 priv fn file_replacement_text(old: str, actual: str, new: str) -> str {
     if actual == old { return new.clone() }
     let replacement = file_styled_quotes(actual, new)

@@ -6,8 +6,6 @@ priv struct TuiPoint { row: u64, col: u64 }
 @derive(Copy)
 priv struct TuiSelection { anchor: TuiPoint, end: TuiPoint, dragging: bool }
 
-// The alternate screen has no terminal scrollback. Stable rows only change on
-// new events or reflow. The live tail can be replaced without moving a reader.
 priv struct TuiViewport {
     active: bool = false
     mouse: bool = true
@@ -37,8 +35,6 @@ priv fn tui_selection_order(selection: TuiSelection) -> (TuiPoint, TuiPoint) {
     if a.row > b.row || (a.row == b.row && a.col > b.col) { (b, a) } else { (a, b) }
 }
 
-// Cell coordinates include the last selected cell. Select whole graphemes
-// even if the pointer is over the second column of a wide glyph.
 priv fn tui_selection_offsets(text: str, row: u64, selection: TuiSelection) -> (u64, u64) {
     let (from, to) = tui_selection_order(selection)
     if row < from.row || row > to.row { return (0, 0) }

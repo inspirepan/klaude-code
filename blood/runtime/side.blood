@@ -13,7 +13,6 @@ pub struct Recap {
     lines: u64 = 0
 }
 
-/// Reuse the main prefix but never dispatch tools from a side question.
 pub fn Chat.ask_side(mut c: Chat, config: std.json.Value, input: str) needs { Engine } {
     let text = input.trim()
     if text == "" { c.notify("/btw needs a question, e.g. `/btw why is this cached?`", true); return }

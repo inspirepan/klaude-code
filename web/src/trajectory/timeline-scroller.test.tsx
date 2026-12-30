@@ -1,9 +1,3 @@
-/**
- * klaude: UX spec D1 — the rendered track is a horizontal scroller whose content
- * layer is wider than the container once the session outgrows it.
- * @vitest-environment jsdom
- */
-
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createRoot, type Root } from 'react-dom/client'
@@ -37,11 +31,6 @@ function turnsWith(count: number): readonly TrajectoryTurnModel[] {
   }]
 }
 
-// jsdom has no CSSOM worth asking, and vitest hands `.module.css` imports a
-// class-name proxy, so the rules are read as text.
-// Project-root relative: vitest runs from `web/`, and under the jsdom
-// environment `import.meta.url` resolves against jsdom's own document base
-// rather than the file system.
 const stylesheet = readFileSync(
   'src/trajectory/TrajectoryTimeline.module.css',
   'utf8',
@@ -56,7 +45,6 @@ let root: Root | null = null
 
 beforeAll(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-  // jsdom does no layout: the track reports the width the strip would have.
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
     configurable: true,
     get(this: HTMLElement) { return isTrack(this) ? CONTAINER_WIDTH : 0 },
@@ -107,7 +95,6 @@ describe('TrajectoryTimeline scroller', () => {
     const track = rule('track')
     expect(track).toContain('overflow-x: auto')
     expect(track).toContain('overflow-y: hidden')
-    // The content layers are sized by the width the component publishes.
     expect(rule('lanes')).toContain('width: var(--trajectory-content-width)')
     expect(rule('turnBoundaries')).toContain('width: var(--trajectory-content-width)')
   })

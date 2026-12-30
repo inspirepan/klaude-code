@@ -1,4 +1,3 @@
-/* Full-bleed, fixed-height host for the trajectory ledger. */
 .root {
   --dsh-trajectory-toolbar-height: 32px;
 
@@ -23,7 +22,5 @@
   min-width: 0;
   overflow: hidden;
 
-  /* klaude: UX spec D8 — the viewer is read-only and has no composer, so the
-     fallback clearance is 0 instead of upstream's 152px. */
   --dsh-trajectory-bottom-clearance: calc(var(--dsh-composer-height, 0px) + 16px);
 }

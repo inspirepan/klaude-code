@@ -1,6 +1,5 @@
 namespace files
 
-// Diff trees can contain many nested lines. Transfer ownership once per node.
 priv fn file_object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
     let builder = std.json.object()
     for pair in move fields {

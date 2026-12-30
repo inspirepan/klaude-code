@@ -60,7 +60,6 @@
   padding: 0;
 }
 
-/* The pagination control does not create a trajectory turn boundary. */
 .table tbody .historyLoadRow + tr[data-turn-start='true'] td::before {
   content: none;
 }
@@ -196,8 +195,6 @@
   opacity: 0.24;
 }
 
-/* klaude: UX spec D3 — retracted / compacted / rewound rows stay in place,
-   dimmed like a row outside the timeline focus and struck through. */
 .table tbody tr[data-discarded] {
   opacity: 0.42;
 }
@@ -209,8 +206,6 @@
   text-decoration-thickness: 1px;
 }
 
-/* klaude: non-human user rows (bash mode, retry continuations, fork context)
-   carry a small `auto` chip in front of their preview. */
 .table tbody tr[data-auto] .contentText::before {
   content: 'auto';
   display: inline-block;
@@ -241,7 +236,6 @@
 }
 
 .table tbody tr[data-terminal-request-boundary='true'] td {
-  /* Retain the lower half of the 16px boundary marker at the table's end. */
   height: 9px;
 }
 
@@ -733,8 +727,6 @@
   background: var(--dsw-alias-state-warn-tertiary);
 }
 
-/* klaude: UX spec D2 — the upstream nested-call badge is replaced by the two
-   klaude row kinds; both read as neutral side channels next to the model flow. */
 .rewind {
   color: var(--dsw-alias-label-secondary);
   background: var(--dsw-alias-bg-module-platform);
@@ -832,7 +824,7 @@
 
 .toolCallNameTypeface {
   color: var(--dsw-alias-label-primary);
-  font: 400 12px/18px var(--ds-font-family-code); /* klaude: was a hardcoded Menlo stack; follow the code-font token (Paper Mono) */
+  font: 400 12px/18px var(--ds-font-family-code);
 }
 
 .toolCallPayload {
@@ -841,8 +833,6 @@
   font: 400 12px/18px var(--ds-font-family-code);
 }
 
-/* klaude: the nested-call row selectors (code font + 26px indent) went with the
-   upstream nested-call kind (UX spec D2). */
 .table tbody tr[data-kind='tool'] .contentText,
 .table tbody tr[data-kind='tool'] .resultPreview {
   font-family: var(--ds-font-family-code);

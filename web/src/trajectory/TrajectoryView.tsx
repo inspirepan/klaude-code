@@ -1,9 +1,4 @@
-/** Trajectory view: compact summary over a turn-aware event ledger. */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-// klaude: upstream cross-package imports -> the local flattened contract. The
-// ui-slots inject/locale/render-slot faces and the client-store snapshot handle
-// are replaced by the explicit TrajectoryViewProps below.
 import type {
   AssistantBlock, AssistantMessageNode, RenderMessageImages, RequestView,
 } from '../contract/index.ts'
@@ -25,11 +20,8 @@ import {
   type TrajectoryTimeRange,
 } from './timeline.ts'
 import { trajectoryRecordId } from './trajectory-record.ts'
-import type { AssistantMetricDetail } from './trajectory-record.ts' // klaude: request-owned timing
-// klaude: the REST adapter's per-record ledger facts are applied to the folded
-// layout here, once, so table / timeline / search all see the same cells
+import type { AssistantMetricDetail } from './trajectory-record.ts'
 import { applyTrajectoryAnnotations } from '../adapter/annotate.ts'
-// klaude: M5 server search — ledger line -> record index, resolved in adapter code
 import { trajectoryRecordFocus, type TrajectoryLineFocus } from '../adapter/record-focus.ts'
 import { TrajectorySearchIndex } from './trajectory-search-index.ts'
 import type { TrajectorySnapshot } from './trajectory-contract.ts'
@@ -71,49 +63,30 @@ function partialStructureSignature(partial: TrajectorySnapshot['partial']): stri
     : block.kind).join('\u0000')
 }
 
-// klaude: TrajectoryViewInjected (the upstream plugin inject face) replaced by explicit props
-
-/** History-open lifecycle of a session event window (upstream `OpenState`). */
 export type TrajectoryOpenState = 'cold' | 'loading' | 'open' | 'error'
 
-/** The `SessionSnapshot` fields this view reads. */
 export interface TrajectorySessionState {
   readonly openState: TrajectoryOpenState
   readonly loadingOlder: boolean
   readonly hasMore: boolean
 }
 
-/** One-shot focus request addressed to this view (upstream `ConversationViewRequest`). */
 export interface TrajectoryViewRequest {
-  /** Target view id; this view answers to `trajectory`. */
   readonly view: string
-  /** Target-owned opaque focus identity (a tool call id here). */
   readonly focus: string
 }
 
-/** Everything the host supplies to the trajectory view. */
 export interface TrajectoryViewProps {
-  /** Assembled ledger material for the bound session. */
   snapshot: TrajectorySnapshot
-  /** Session lifecycle facts driving the loading and load-earlier affordances. */
   session: TrajectorySessionState
-  /** Timeline duration preference (host-persisted). */
   actualDuration: boolean
-  /** Record a new duration preference. */
   setActualDuration: (actualDuration: boolean) => void
-  /** Fetch one older history page; resolves true when more may still exist. */
   loadOlder: () => Promise<boolean>
-  /** Render one group of record images; render nothing to omit them. */
   renderImages: RenderMessageImages
-  /** Namespace-bound translator. */
   t: TrajectoryTranslate
-  /** Focus request addressed to this view. */
   viewRequest?: TrajectoryViewRequest | null | undefined
-  /** Acknowledge the current one-shot focus request. */
   completeViewRequest?: (() => void) | undefined
-  /** klaude: M5 — mirror the toolbar's live-filter query to the host. */
   onSearchQueryChange?: ((query: string) => void) | undefined
-  /** klaude: M5 — one-shot "scroll to this ledger line" command from the host. */
   focusRecordLine?: TrajectoryLineFocus | null | undefined
 }
 
@@ -137,13 +110,6 @@ function requestUsage(value: unknown): TrajectoryUsage | undefined {
   }
 }
 
-/**
- * klaude: recorded boundaries of an LLM call made outside a step.
- *
- * An ordinary step reads TTFT and throughput off its assistant record; a
- * compaction / `/btw` / `/rewind` call has no such record, so `RequestView`
- * carries them and the inspector prints the same panel from here.
- */
 function requestMetrics(
   request: RequestView | undefined,
   usage: TrajectoryUsage | undefined,
@@ -184,18 +150,16 @@ function addUsage(
   }
 }
 
-// klaude: injected hooks (useSession/useTrajectory/useDuration/renderSlot/loadImage)
-// replaced by the props above; the renderImages slot bridge is now a plain prop
 export function TrajectoryView({
   snapshot, session, actualDuration, setActualDuration, loadOlder, renderImages, t,
   viewRequest, completeViewRequest,
-  onSearchQueryChange, focusRecordLine, // klaude: M5 server search bar
+  onSearchQueryChange, focusRecordLine,
 }: TrajectoryViewProps) {
   const [collapsedTurns, setCollapsedTurns] = useState<ReadonlySet<number>>(EMPTY_TURN_IDS)
   const [collapsedAssistants, setCollapsedAssistants] =
     useState<ReadonlySet<string>>(EMPTY_RECORD_IDS)
   const [timelineSelection, setTimelineSelection] = useState<TrajectoryTimeRange | null>(null)
-  const [actualTime, setActualTime] = useState(false) // klaude: actualDuration is a prop
+  const [actualTime, setActualTime] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex] = useState(() => new TrajectorySearchIndex())
   const [searchIndexRevision, setSearchIndexRevision] = useState(0)
@@ -208,10 +172,10 @@ export function TrajectoryView({
   const [timelineRecordFocus, setTimelineRecordFocus] = useState<{
     readonly index: number
   } | null>(null)
-  const inspection = snapshot // klaude: was useTrajectory(snapshot => snapshot)
-  const historyLoading = session.openState === 'loading' // klaude: was useSession(...)
-  const olderHistoryLoading = session.loadingOlder // klaude: was useSession(...)
-  const hasOlderHistory = session.hasMore // klaude: was useSession(...)
+  const inspection = snapshot
+  const historyLoading = session.openState === 'loading'
+  const olderHistoryLoading = session.loadingOlder
+  const hasOlderHistory = session.hasMore
   const nodes = inspection.eventNodes
   const eventLocations = inspection.eventLocations
   const historyBaseSeq = nodes[0]?.seq ?? 0
@@ -256,7 +220,7 @@ export function TrajectoryView({
     let cumulativeUsage: TrajectoryUsage | undefined
     for (const [index, entry] of orderedRequests.entries()) {
       const usage = requestUsage(entry.request?.usage ?? entry.node?.usage)
-      const metrics = requestMetrics(entry.request, usage) // klaude
+      const metrics = requestMetrics(entry.request, usage)
       cumulativeUsage = addUsage(cumulativeUsage, usage)
       if (entry.request?.purpose !== 'compaction') {
         const request = entry.request
@@ -289,7 +253,7 @@ export function TrajectoryView({
           ...(requestConfig === undefined ? {} : { requestConfig }),
           ...(usage === undefined ? {} : { usage }),
           ...(cumulativeUsage === undefined ? {} : { cumulativeUsage }),
-          ...(metrics === undefined ? {} : { metrics }), // klaude
+          ...(metrics === undefined ? {} : { metrics }),
         })
         continue
       }
@@ -316,7 +280,7 @@ export function TrajectoryView({
         ...(request.requestConfig === undefined ? {} : { requestConfig: request.requestConfig }),
         ...(usage === undefined ? {} : { usage }),
         ...(cumulativeUsage === undefined ? {} : { cumulativeUsage }),
-        ...(metrics === undefined ? {} : { metrics }), // klaude
+        ...(metrics === undefined ? {} : { metrics }),
       })
     }
 
@@ -326,9 +290,9 @@ export function TrajectoryView({
   ])
   const partialTurn = partial?.turn ?? null
   const partialStep = partial?.step ?? null
-  const annotations = inspection.annotations // klaude: adapter annotations
+  const annotations = inspection.annotations
   const finalized = useMemo(() => {
-    const turns = applyTrajectoryAnnotations(deriveTrajectoryLayout({ // klaude
+    const turns = applyTrajectoryAnnotations(deriveTrajectoryLayout({
       nodes,
       eventLocations,
       partial: partialTurn === null || partialStep === null
@@ -462,7 +426,7 @@ export function TrajectoryView({
         const cell = cells[i]
         if (cell?.kind !== 'message') continue
         const next = cells[i + 1]
-        if (next?.kind === 'tool') { // klaude: nested-call kind dropped (D2)
+        if (next?.kind === 'tool') {
           ids.push(trajectoryRecordId(cell))
         }
       }
@@ -536,7 +500,7 @@ export function TrajectoryView({
         allAssistantsCollapsed={allAssistantsCollapsed}
         onToggleAllAssistants={toggleAllAssistants}
         searchQuery={searchQuery}
-        onSearchQueryChange={(next) => { setSearchQuery(next); onSearchQueryChange?.(next) }} // klaude: M5
+        onSearchQueryChange={(next) => { setSearchQuery(next); onSearchQueryChange?.(next) }}
         t={t}
       />
       <TrajectoryTimeline
@@ -564,7 +528,7 @@ export function TrajectoryView({
           onSelectedIndexChange={setSelectedTimelineIndex}
           onRecordSelect={handleRecordSelect}
           recordSelection={timelineRecordSelection}
-          recordFocus={trajectoryRecordFocus(timelineTurns, focusRecordLine) ?? timelineRecordFocus} // klaude: M5
+          recordFocus={trajectoryRecordFocus(timelineTurns, focusRecordLine) ?? timelineRecordFocus}
           historyLoading={historyLoading}
           olderHistoryLoading={olderHistoryLoading}
           historyStartSeq={historyBaseSeq}

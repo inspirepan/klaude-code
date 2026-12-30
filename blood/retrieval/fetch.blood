@@ -48,7 +48,6 @@ priv fn retrieval_fetch(args: std.json.Value, dir: str, send: RetrievalRequest -
     retrieval_result("success", output)
 }
 
-/// Synchronous entry. Event loops should use retrieval_start and retrieval_poll.
 priv fn retrieval_call(name: str, args: std.json.Value, config: std.json.Value, home: str)
     -> std.json.Value needs {
         std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, Cache,

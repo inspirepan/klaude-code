@@ -1,6 +1,5 @@
 namespace ctx
 
-// Model text from prompts/{compaction,handoff,away_summary}.
 
 priv const CTX_SUMMARIZATION_SYSTEM_PROMPT: str = r##"You are a context summarization assistant. Your task is to read a conversation between a user and an AI coding assistant, then produce a structured summary following the exact format specified.
 

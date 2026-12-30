@@ -1,7 +1,6 @@
 namespace llm
 
 test "LLM Bedrock binary frames preserve every byte split and support concatenation" {
-    // Independent fixture generated with struct.pack and zlib.crc32 over the prelude and full frame.
     let wire = "AAAAZgAAACqo65RSDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcABWNodW5reyJieXRlcyI6ImV5SjBlWEJsSWpvaWJXVnpjMkZuWlY5emRHOXdJbjA9In3VY9w0"
     let bytes = std.enc.base64_decode_vec(wire, .Standard)?
     for i in 0..bytes.len() {

@@ -76,7 +76,6 @@ pub fn save_cache_report(home: str, report: CacheBreak) -> str
 
 priv fn ctx_missed_cost(usage: std.json.Value, missed: u64, cached_rate: Option<f64>) -> f64 {
     let .Some(rate) = cached_rate else { return 0.0 }
-    // Python's waste estimate clamps the raw difference even for legacy Bedrock logs.
     let paid = json.u64(usage, "input_tokens").saturating_sub(tokens.cached(usage)) + json.u64(usage, "cache_write_tokens")
     let cost = json.f64(usage, "input_cost") + json.f64(usage, "cache_write_cost")
     if paid == 0 || cost <= 0.0 { return 0.0 }
@@ -90,7 +89,6 @@ priv struct CacheWaste {
     currency: str
 }
 
-/// Cache warms replace the baseline in physical order but do not count as misses.
 priv fn ctx_cache_waste(events: Vec<std.json.Value>) -> CacheWaste {
     let scan = sessions.scan(events)
     let rates = Map<(str, str), f64>.new()

@@ -6,7 +6,6 @@ priv struct DebugFile {
     size: u64
 }
 
-// The logs directory also contains cache reports. Only prune per-process debug logs.
 priv fn debug_prune(root: str, active: str, limit: u64) needs { std.sys.Fs, std.sys.Clock } {
     let cutoff = std.sys.Clock.wall().ns - 3 * 86_400_000_000_000
     let dates = regex.Matcher.compile(r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, .{}) ?? return

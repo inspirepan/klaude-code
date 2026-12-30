@@ -89,7 +89,6 @@ priv fn cfg_accepts_effort(model: std.json.Value, level: str) -> bool {
     cfg_efforts().contains(level) && (json.get(model, "supported_efforts").len() > 0 || effective_effort(model) == level)
 }
 
-// A colon can be part of a real name or alias, including a two-part suffix.
 priv fn cfg_resolve_in(provider: std.json.Value, name: str) -> Option<CfgMatch> {
     if cfg_model_lookup(provider, name) is .Some(model) { return .Some(CfgMatch { model }) }
     let last = name.rsplit_once(":") catch { std.NotFound {} => return .None }
@@ -269,7 +268,6 @@ priv fn cfg_has_removed(preference: std.json.Value) -> bool {
     false
 }
 
-/// Explicit selectors never silently switch models. Resume the configured tail when matched.
 pub fn candidates(config: std.json.Value, selector: str, agent: str) -> Vec<std.json.Value> {
     let role = cfg_role(agent)
     if role == "general-purpose-fork-context" && selector.trim() == "" { return candidates(config, "", "main") }

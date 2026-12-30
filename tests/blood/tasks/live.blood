@@ -4,7 +4,6 @@ pub fn probe_record(task: Record) -> std.json.Value { tasks_encode(task) }
 
 namespace runtime
 
-// Feed deterministic assistant replies into the real turn and tool dispatcher.
 priv fn test_drive(mut live: Live, mut locks: sessions.Locks, i: u64, replies: Vec<std.json.Value>) needs { Engine } {
     if live.chats[i].turn.phase is .Queued { live.chats[i].start_turn() }
     for reply in replies {
@@ -31,7 +30,6 @@ priv fn test_follow_up(mut live: Live, mut locks: sessions.Locks, replies: Vec<s
     let id = task.reference.session_id.clone() ?? ""
     let .Some(j) = live.index(id) else { return rpc.failure("Child session was released") }
     if sessions.lock(mut locks, live.home, id) { return rpc.failure("Child lease was released") }
-    // Forms are negotiated in memory, so reopening the child would reset this flag.
     live.chats[j].acp.client.forms = true
     let request = tasks.Command { action: .Send, task_id: tasks.id(task), message: "follow up" }
     let response = live.manage(mut locks, 0, request, std.sys.Clock.now(), false)

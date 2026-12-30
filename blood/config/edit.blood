@@ -53,7 +53,6 @@ priv fn cfg_example() -> str {
     """
 }
 
-// Split EDITOR like shlex.split, without invoking a shell or expanding arguments.
 pub fn editor_words(editor: str) -> Vec<str> fails { Invalid } {
     let argv: Vec<str> = []
     let part = ""
@@ -119,7 +118,6 @@ priv fn cfg_edit_target(home: str) -> str needs { std.sys.Fs, std.sys.Stdio } fa
 @derive(Copy)
 pub struct EditExit { pub code: u8 = 1 }
 
-/// Both the CLI and the TUI own the editor directly so it can be reaped on exit.
 pub fn edit_argv(args: Vec<str>, home: str) -> Vec<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EditExit } {
     let opts = cli.parse<kc.Options>(args) catch { usage => fail EditExit { code: kc.cli_error("config", move usage) } }
@@ -159,4 +157,3 @@ pub fn edit(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Env, st
     kc.err("Error: Failed to open editor: $status\n")
     1
 }
-

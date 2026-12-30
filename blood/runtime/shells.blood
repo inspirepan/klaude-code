@@ -78,7 +78,6 @@ pub fn Chat.poll_bash(mut c: Chat, move id: str) -> ToolWork needs { std.sys.Fs 
     .Ready(tool_error("Shell task not found"))
 }
 
-// Only runtime-owned fields belong in a developer message.
 pub fn Chat.shell_context(mut c: Chat) needs { std.sys.Fs } {
     let active: Vec<str> = []
     for task in c.jobs.shells {

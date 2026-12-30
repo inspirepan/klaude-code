@@ -1,7 +1,6 @@
 namespace llm
 
 priv fn llm_generated_id(s: Stream, tag: str) -> str needs { std.sys.Clock } {
-    // IDs are local correlation keys when the service omits its own identifier.
     let key = "$tag/${s.response_id}/${s.calls.len()}/${s.meter.started.start_ns}/${std.time.wall_ns()}"
     let first = std.hash.xxh64(key, 0)
     let second = std.hash.xxh64(key, 1)

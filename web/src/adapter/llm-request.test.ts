@@ -1,12 +1,3 @@
-/**
- * `LLMRequestEntry` -> request dots.
- *
- * Three things are pinned here: the join is by `request_id` and never by
- * position, every recorded call ends up numbered and anchored on a row that can
- * carry its dot, and a session written before the entry existed still renders
- * exactly what it used to (unknown, never zero).
- */
-
 import { describe, expect, it } from 'vitest'
 import { applyTrajectoryAnnotations } from './annotate.ts'
 import { buildTrajectorySnapshot } from './snapshot.ts'
@@ -44,22 +35,16 @@ function laidRows(snapshot: TrajectorySnapshot): readonly LaidRow[] {
     group.cells.map(cell => ({ turn: turn.turn, group: group.title, cell }))))
 }
 
-/** `TrajectoryTable.requestKey`, with a printable separator. */
 function requestKey(turn: number | null, group: string): string {
   return `${turn} :: ${group}`
 }
 
-/** The group title `TrajectoryView` derives for one request. */
 function groupOf(request: RequestView): string {
   return request.purpose === 'compaction'
     ? t('group.compaction', { seq: request.startSeq })
     : t('group.step', { step: request.step })
 }
 
-/**
- * `TrajectoryTable.indexRequestBoundaries`: the record each dot rides on.
- * A request whose group holds no eligible record would render no dot at all.
- */
 function dotAnchors(snapshot: TrajectorySnapshot): ReadonlyMap<string, LaidRow> {
   const rows = laidRows(snapshot)
   const wanted = new Set(snapshot.requests.map(request =>
@@ -74,7 +59,6 @@ function dotAnchors(snapshot: TrajectorySnapshot): ReadonlyMap<string, LaidRow> 
   return anchors
 }
 
-/** Every request has a dot, and the dots are numbered in wire order. */
 function expectEveryRequestDotted(snapshot: TrajectorySnapshot): void {
   const anchors = dotAnchors(snapshot)
   for (const request of snapshot.requests) {
@@ -147,7 +131,6 @@ describe('compaction', () => {
       llmRequest(2, 1),
       compactionRow(3, { request_id: 'r-primary' }),
     ])
-    // assistant step + compaction; the entry did not become a request of its own
     expect(snapshot.requests).toHaveLength(2)
     const compaction = snapshot.requests[1]
     expect(compaction?.purpose).toBe('compaction')
@@ -184,8 +167,6 @@ describe('compaction', () => {
     expect(compaction?.purpose).toBe('compaction')
     expectEveryRequestDotted(snapshot)
 
-    // The dot-only row sits immediately before the COMPACT row, which is what
-    // fans the two dots out sideways instead of stacking them on one anchor.
     const rows = laidRows(snapshot)
     const compactedAt = rows.findIndex(entry => entry.cell.kind === 'compacted')
     expect(rows[compactedAt - 1]?.cell.requestOnly).toBe(true)
@@ -199,7 +180,6 @@ describe('compaction', () => {
       compactionRow(4, { request_id: 'r-summary' }),
     ])
     const compaction = snapshot.requests.find(request => request.purpose === 'compaction')
-    // The adjacent line is `task_prefix`; the id points at `summary`.
     expect(compaction?.provenance?.model).toBe('claude-fable-5')
     expect(compaction?.requestConfig?.purpose).toBe('compaction · summary')
   })
@@ -209,7 +189,6 @@ describe('compaction', () => {
     const compaction = snapshot.requests[1]
     expect(compaction?.purpose).toBe('compaction')
     expect(compaction?.startedAt).toBe(stampMs(2_700))
-    // A zero-length request, not a pending one, and nothing invented.
     expect(compaction?.completedAt).toBe(stampMs(2_700))
     expect(compaction?.usage).toBeUndefined()
     expect(compaction?.requestConfig).toBeUndefined()
@@ -290,9 +269,7 @@ describe('side question and fork', () => {
     ])
     const fork = snapshot.requests[0]
     expect(fork?.startSeq).toBe(requestSeq(0))
-    // Turn 0 folds into Turn 1, and the dot's identity has to fold with it.
     expect(fork?.turn).toBe(1)
-    // No streaming delta was recorded, so there is no TTFT to report.
     expect(fork?.timing).toEqual({
       stepStartTime: stampMs(0),
       firstTokenTime: null,
@@ -326,7 +303,6 @@ describe('failed calls', () => {
     const rows = laidRows(snapshot)
     const dot = rows.find(entry => entry.cell.requestOnly === true)
     expect(dot?.cell.isError).toBe(true)
-    // A dot, never a row: nothing visible was added to the ledger.
     expect(rows.filter(entry => entry.cell.requestOnly !== true)).toHaveLength(2)
   })
 
@@ -358,7 +334,6 @@ describe('options', () => {
       ...PROLOGUE,
       llmRequest(2, 1, { request_id: 'r-old', options: undefined }),
     ])
-    // Provider and model are still known; only the knobs are not.
     expect(snapshot.requests[1]?.provenance)
       .toEqual({ provider: 'anthropic', model: 'claude-fable-5' })
     expect(snapshot.requests[1]?.requestConfig).toBeUndefined()
@@ -398,7 +373,6 @@ describe('numbering', () => {
       llmRequest(6, 1, { request_id: 'r-pre', label: 'task_prefix' }),
       compactionRow(7, { request_id: 'r-sum' }),
     ])
-    // step 1, /btw, step 2, the orphaned task_prefix, compaction
     expect(snapshot.requests.map(request => request.startSeq)).toEqual([
       requestSeq(1), requestSeq(2), requestSeq(4), requestSeq(6), requestSeq(7),
     ])

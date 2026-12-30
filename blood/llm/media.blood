@@ -1,6 +1,5 @@
 namespace llm
 
-// The request owns the hydrated bytes. Neither history nor stream data owns them.
 priv struct LlmPrepared {
     messages: Vec<LlmInput>,
     media: LlmMedia = LlmMedia {},
@@ -24,7 +23,6 @@ priv fn llm_inline(url: str) -> (str, str) {
     (url[5..offset].clone(), url[offset + 8..url.len].clone())
 }
 
-// Reuse the Python session cache. Unrelated user files never acquire a sidecar.
 priv fn llm_snapshot_dir(path: str) -> str needs { std.sys.Fs } {
     if !path.contains(".klaude/projects/") { return "" }
     let resolved = std.sys.Fs.resolve(path) ?? return ""
@@ -120,7 +118,6 @@ priv fn llm_image_part(original: std.json.Value, prepared: LlmImage) -> std.json
 
 priv fn llm_watermark(images: Vec<std.json.Value>, start: u64, high: u64) -> std.json.Value {
     if start == 0 || start >= images.len() { return .Null }
-    // Validate both anchors when history has been compacted or the model changes.
     let first = std.hash.xxh64(std.bytes.of_str(images[0].encode()).view_of(), 0)
     let anchor = std.hash.xxh64(std.bytes.of_str(images[start].encode()).view_of(), 0)
     json.obj([("start", json.u(start)), ("high", json.u(high)), ("first", json.u(first)), ("anchor", json.u(anchor))])

@@ -6,7 +6,6 @@ priv fn history_require_idle(home: str, id: str) needs { std.sys.Fs } fails { St
     }
 }
 
-// Empty sessions are still valid explicit targets. The history picker hides them.
 priv fn startup_history(home: str, cwd: str, row: std.json.Value) -> bool needs { std.sys.Fs } {
     let work = json.str(row, "work_dir")
     if work != cwd && (std.sys.Fs.resolve(work) ?? "") != cwd { return false }
@@ -32,7 +31,6 @@ priv struct HistoryFile {
     modified: i64 = 0
 }
 
-// Read previews only when their on-disk stamp changes.
 priv fn history_refresh(home: str, id: str, mut file: HistoryFile, include_bash: bool) -> tui.SessionUpdate
     needs { std.sys.Fs } {
     let update = tui.SessionUpdate { active: sessions.active(home, id) }

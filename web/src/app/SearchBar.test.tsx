@@ -1,9 +1,3 @@
-/**
- * The server-search bar: when it appears, what it says, and what the jump
- * button asks the page to load.
- * @vitest-environment jsdom
- */
-
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
@@ -86,7 +80,6 @@ function render(state: BarState): void {
   })
 }
 
-/** Render, then let the debounce fire and the answer land. */
 async function settle(state: BarState): Promise<void> {
   render(state)
   await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS) })
@@ -165,7 +158,6 @@ it('loads down to the earliest unloaded match, then disappears', async () => {
     button()?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   })
   expect(asked).toEqual([4])
-  // The page prepended the older rows; the window now covers every hit.
   render({ ...state, firstLoadedLine: 0 })
   expect(bar()).toBeNull()
 })

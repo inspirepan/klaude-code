@@ -1,6 +1,5 @@
 namespace cfg
 
-// Test-only entry point for the isolated package. Never print a config or credential.
 priv fn cfg_test_model(model: std.json.Value) -> std.json.Value {
     let safe = json.obj([])
     for key in ["selector", "model_name", "provider", "base_model_name", "default_effort", "model_label", "provider_label",
@@ -116,4 +115,3 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty,
     if json.has(result, "error") { kc.err("${json.str(result, "error")}\n"); return 1 }
     0
 }
-

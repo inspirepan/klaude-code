@@ -51,4 +51,3 @@ priv fn cfg_columns() -> u64 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
     }
     80
 }
-

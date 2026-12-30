@@ -1,4 +1,3 @@
-// Only process and descriptor operations live here. Blood owns all MCP state.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -14,7 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 
-// Each field has a trailing NUL. Empty arguments must survive the round trip.
 static char **mcp_vector(const uint8_t *data, size_t len) {
     if (len && data[len - 1]) return NULL;
     size_t count = 0;
@@ -42,7 +40,6 @@ int32_t kc_mcp_spawn(const uint8_t *args, size_t args_len, const uint8_t *env, s
     int in[2] = {-1, -1}, out[2] = {-1, -1};
     int error = ENOMEM;
     if (!argv || !envp) goto done;
-    // A local socket pair allows per-write SIGPIPE suppression on the child's stdin.
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, in) < 0 || pipe(out) < 0) {
         error = errno;
         goto done;
@@ -97,7 +94,6 @@ done:
     return pid;
 }
 
-// Zero means try again. A negative count means EOF or a permanent error.
 static int64_t mcp_io(ssize_t n) {
     if (n > 0) return n;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
@@ -124,7 +120,6 @@ void kc_mcp_signal(int32_t pid, int32_t sig) {
     if (pid > 1) kill(-pid, sig);
 }
 
-// Only explicit session shutdown uses a nonzero timeout.
 int32_t kc_mcp_reap(int32_t pid, int32_t timeout_ms) {
     if (pid <= 1) return 1;
     for (;;) {

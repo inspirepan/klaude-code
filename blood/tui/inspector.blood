@@ -1,6 +1,5 @@
 namespace tui
 
-// The command passes the content width after reserving the Notice margins.
 priv struct TuiInspector {
     width: u64,
     rows: Vec<str> = [],
@@ -17,7 +16,6 @@ priv fn tui_inspect_right(s: str, width: u64) -> str {
     "${std.text.repeat(" ", width.saturating_sub(tui_width(s)))}$s"
 }
 
-// Prefer breaks between metrics, then words. Leave long paths to the grapheme wrapper.
 priv fn tui_inspect_join(parts: Vec<str>, separator: str, room: u64) -> str {
     let gap = tui_width(separator)
     let text = ""
@@ -57,7 +55,6 @@ priv fn tui_inspect_percent(n: u64, limit: u64) -> str {
     "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / limit.to_f64() * 100.0, 1)}%"
 }
 
-// Main groups have computed fields. Individual sub-agent runs can still be raw ledger rows.
 priv fn tui_inspect_cost(usage: std.json.Value) -> Option<f64> {
     if json.get(usage, "total_cost").as_f64() is .Some(cost) { return .Some(cost) }
     let sum = 0.0
@@ -282,7 +279,6 @@ pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
     std.text.join(out.rows, "\n").trim_end()
 }
 
-// Eight rows match the header and seven categories at a known window size.
 priv const TUI_INSPECT_COLUMNS: u64 = 25
 priv const TUI_INSPECT_CELLS: u64 = 200
 
@@ -298,8 +294,6 @@ priv fn tui_inspect_symbol(item: flow.Allocation) -> str {
     }
 }
 
-// Reserve occupies cells, but is not part of used_tokens. Distribute the occupied
-// cells by largest remainder so a tiny category does not inflate the overall bar.
 priv fn tui_inspect_cells(categories: Vec<flow.Allocation>, limit: u64, capacity: u64) -> str {
     let total = 0u64
     for c in categories {
@@ -347,7 +341,7 @@ priv fn TuiInspector.categories(mut out: TuiInspector, usage: flow.ContextUsage,
         fields.push((label, count, percent))
     }
     let columns = label_width + 2 + count_width + if limit > 0 { 2 + percent_width } else { 0 }
-    let suffix = if limit > 0 { 9u64 } else { 7u64 } // " tokens" and optional parentheses
+    let suffix = if limit > 0 { 9u64 } else { 7u64 }
     let full = out.width >= columns + suffix + TUI_INSPECT_COLUMNS + 3
     let gap = if columns > out.width { " " } else { "  " }
     let legend: Vec<str> = [title]

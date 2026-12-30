@@ -104,7 +104,6 @@ priv fn retrieval_require_object(data: std.json.Value) fails { RetrievalSearchEr
     }
 }
 
-// A missing list and an explicit null have different fallback semantics in the original APIs.
 priv fn retrieval_items(data: std.json.Value, field: str, nullable: bool = false)
     -> Vec<std.json.Value> fails { RetrievalSearchError } {
     let .Some(value) = data.get_view(field) else { return [] }
@@ -235,7 +234,6 @@ priv fn retrieval_parse_search(name: str, data: std.json.Value, count: u64) -> R
             _ => fail RetrievalSearchError { message: "unknown web search provider" },
         }
         outcome.results.push(RetrievalSource { title, url, snippet, position, published })
-        // Brave and Exa apply their limits server-side, keeping the source index.
         if (name == "deepseek" || name == "parallel") && outcome.results.len() == count { break }
     }
     if name == "parallel" && outcome.results.is_empty() {

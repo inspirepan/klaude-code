@@ -2,7 +2,10 @@ namespace kc
 
 pub const PROMPT_BOUNDARY: str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
 
-// Keep continuation prompts identical on request creation and historical replay.
+pub fn skill_command(skill: std.json.Value) -> bool {
+    json.str(json.get(skill, "metadata"), "klaude-command") == "true"
+}
+
 pub const LLM_CONTINUE_LIMIT: str = "The previous response reached its output token limit. Continue from where it stopped without repeating the answer. Re-emit any tool calls that were truncated, with complete arguments."
 pub const LLM_CONTINUE_EMPTY: str = "The previous model response was empty, likely due to a transient network or provider issue. Continue the task from the current conversation state. Do not treat this reminder as a reason to stop; only provide a final response if the task is genuinely complete."
 pub const LLM_CONTINUE_ERROR: str = "<system-reminder>Your previous response was interrupted due to a transient error (often network-related). Please continue from where it left off without repeating content you've already provided.</system-reminder>"
@@ -11,7 +14,6 @@ pub fn llm_recovery_prompt(text: str) -> bool {
     text == LLM_CONTINUE_EMPTY || (text.starts_with("<assistant>") && text.ends_with(LLM_CONTINUE_ERROR))
 }
 
-// Cache-aware protocols keep both halves. Other protocols flatten them once.
 pub fn llm_system_parts(system: str) -> Vec<str> {
     let chunks = std.text.splitn(system, PROMPT_BOUNDARY, 2)
     if chunks.len() < 2 { return if system == "" { [] } else { [system.clone()] } }
@@ -27,7 +29,6 @@ pub fn llm_system_parts(system: str) -> Vec<str> {
 
 pub fn llm_system(system: str) -> str { std.text.join(llm_system_parts(system), "\n\n") }
 
-// Built-in tools, MCP and saved request snapshots use different field names.
 pub fn tool_parameters(tool: std.json.Value) -> std.json.Value {
     for key in ["parameters", "input_schema", "inputSchema"] {
         let schema = json.get(tool, key)

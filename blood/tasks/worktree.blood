@@ -61,7 +61,6 @@ priv fn tasks_tree_report(checkout: Checkout, status: Option<str>, error: str) -
     })
 }
 
-// A clean status alone does not imply an unchanged HEAD. Retain commits and ignored artifacts.
 pub fn checkout_finish(checkout: Checkout) -> Option<Worktree> needs { std.sys.Process, std.sys.Env } {
     let path = checkout.path
     let root = checkout.root

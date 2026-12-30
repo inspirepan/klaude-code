@@ -105,7 +105,6 @@ priv fn auth_dispatch(cmd: str, args: Vec<str>, home: str, browser: AuthBrowser)
     0
 }
 
-/// The login catalog is fixed. Resolved configuration cannot identify a key's source or fallback names.
 pub fn cli(cmd: str, args: Vec<str>, home: str, _config: std.json.Value) -> u8
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
         std.sys.Net, std.sys.Poll, std.sys.Process } {

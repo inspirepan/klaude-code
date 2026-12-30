@@ -1,5 +1,4 @@
 #!/bin/sh
-# Keep the last working executable until linking succeeds.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)

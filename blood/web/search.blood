@@ -1,6 +1,5 @@
 namespace web
 
-// The standard split_whitespace treats only ASCII spaces as separators.
 priv fn web_words(s: str) -> Vec<str> {
     let normalized = ""
     for ch in s.chars() {
@@ -14,7 +13,6 @@ priv fn web_lower(s: str) -> str {
     if s.contains("İ") { s.replace("İ", "i\u{307}").lower() } else { s.lower() }
 }
 
-// Search exactly the text the ledger renders, never base64, signatures or model settings.
 priv fn web_chunks(mut text: str, data: std.json.Value, keys: Vec<str>) {
     for key in keys {
         let .Some(value) = data.get_view(key) else { continue }

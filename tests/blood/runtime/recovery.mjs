@@ -1,4 +1,3 @@
-// Drive the installed command and its detached worker against a loopback SSE provider.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
@@ -25,7 +24,6 @@ async function scenario(t, responses) {
     let data = "";
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
-    // Title and suggestion requests run concurrently with the main conversation.
     const tail = JSON.stringify(body.messages.at(-1));
     const title = !body.tools?.length && tail.includes("Return the session title");
     const suggestion = tail.includes("[SUGGESTION MODE:");
@@ -53,7 +51,6 @@ async function scenario(t, responses) {
   await once(server, "listening");
   t.after(async () => {
     server.close();
-    // run --wait can return before the detached worker's final metadata write.
     const peers = join(conf, "run/peers");
     const deadline = Date.now() + 5000;
     while (existsSync(peers) && (await readdir(peers)).some(name => name.endsWith(".json"))) {
@@ -74,7 +71,7 @@ async function scenario(t, responses) {
   await writeFile(join(conf, "klaude-config.yaml"), JSON.stringify(config));
   const options = {
     cwd, timeout: 18000,
-    env: { PATH: "/usr/bin:/bin", HOME: home, KLAUDE_ASSETS: join(root, "src/klaude_code") },
+    env: { PATH: "/usr/bin:/bin", HOME: home, KLAUDE_ASSETS: join(root, "assets") },
   };
   let reply;
   try {

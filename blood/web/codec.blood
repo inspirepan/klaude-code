@@ -1,6 +1,5 @@
 namespace web
 
-// Persisted requests may come from older clients. Never pass a provider config through.
 priv fn web_public_options(options: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     for key in ["model_id", "temperature", "max_tokens", "context_limit", "effort", "verbosity",
@@ -43,7 +42,6 @@ priv fn web_option_group(group: str, value: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-// The session decoder validates events. Restrict their public projection separately.
 priv fn web_visible_fields(kind: str) -> Vec<str> {
     match kind {
         "SystemMessage" => ["id", "created_at", "response_id", "role", "parts"],

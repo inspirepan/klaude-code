@@ -31,7 +31,6 @@ priv fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { st
     c.terminal.menu_dirty = true
 }
 
-/// Never replace the client or model in the middle of a streamed turn.
 pub fn Live.apply_preferences(mut live: Live, i: u64) needs { std.sys.Fs, std.sys.Clock } {
     if i >= live.chats.len() { return }
     if !(live.chats[i].turn.phase is .Idle | .Queued) { return }
@@ -40,7 +39,6 @@ pub fn Live.apply_preferences(mut live: Live, i: u64) needs { std.sys.Fs, std.sy
     }
 }
 
-/// New sessions use the latest configuration. Active model clients keep their resolved settings.
 pub fn Live.check_config(mut live: Live, force: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let now = std.sys.Clock.now()
     if !force && now < live.check_config_at { return }

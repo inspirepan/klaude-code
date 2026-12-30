@@ -33,7 +33,6 @@ priv fn upgrade_extract(archive: str, dest: str)
     for name in names.lines() {
         if !upgrade_member(name) { fail upgrade_error("Unexpected path in native archive.") }
     }
-    // BSD tar and GNU tar both prefix verbose entries with the file type.
     let listing = upgrade_run("tar", ["-tvzf", archive.clone()], action)?
     for row in listing.lines() {
         if !row.starts_with("-") && !row.starts_with("d") {
@@ -69,7 +68,6 @@ priv fn upgrade_replace(root: str, temp: str, version: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { UpgradeError, std.sys.IoError } {
     let exe = "$root/bin/klaude"
     let assets = "$root/share/klaude-code"
-    // Keep the current executable reachable until its atomic replacement.
     std.sys.Fs.link_os(std.path.OsPath.from_str(exe), std.path.OsPath.from_str("$temp/previous-klaude"))?
     std.sys.Fs.rename(assets, "$temp/previous-assets")?
     try {
