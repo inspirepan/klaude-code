@@ -133,6 +133,46 @@ exec /bin/cat "$HOME/history"
   assert.match(program('upgrade', '--help'), /--check/)
   assert.match(run(exe, ['update', '--bad'], env, 2), /Usage/)
   assert.deepEqual(requests(), [])
+  const toolsRoot = join(stage, 'uv tools')
+  const venv = join(toolsRoot, 'klaude-code')
+  const managed = join(venv, 'libexec/klaude-code')
+  const managedExe = join(managed, 'bin/klaude')
+  const pypi = 'https://pypi.org/pypi/klaude-code/json'
+  cpSync(prefix, managed, { recursive: true })
+  const wheelRun = (args, code = 0) => run(managedExe, args, { HOME: home, PATH: tools }, code)
+  const index = (version, name = 'klaude-code') => put(join(home, 'json'), JSON.stringify({ info: { name, version } }))
+  const log = join(home, 'uv-log')
+  put(log, '')
+  put(join(tools, 'uv'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$HOME/uv-log"
+case "$*" in
+  "tool dir") exec /bin/cat "$HOME/tool-dir" ;;
+  "tool upgrade klaude-code") [ ! -e "$HOME/uv-fail" ] ;;
+  *) exit 91 ;;
+esac
+`, 0o755)
+  index(next, 'another-project')
+  assert.match(wheelRun(['upgrade'], 1), /Invalid PyPI response/)
+  index(installed)
+  assert.match(wheelRun(['upgrade']), /Status: up to date/)
+  index(next)
+  assert.match(wheelRun(['upgrade', '--check']), /pipx upgrade klaude-code/)
+  assert.match(wheelRun(['upgrade'], 1), /package manager/)
+  put(join(venv, 'uv-receipt.toml'), '[tool]\n')
+  assert.match(wheelRun(['update', '--check']), /uv tool upgrade klaude-code/)
+  assert.equal(read(log), '')
+  put(join(home, 'tool-dir'), join(stage, 'different tools'))
+  assert.match(wheelRun(['upgrade'], 1), /outside the active uv tool directory/)
+  assert.equal(read(log), 'tool dir\n')
+  put(join(home, 'tool-dir'), toolsRoot + '\n')
+  wheelRun(['upgrade'])
+  assert.equal(read(log), 'tool dir\ntool dir\ntool upgrade klaude-code\n')
+  put(join(home, 'uv-fail'), '')
+  assert.match(wheelRun(['upgrade'], 1), /uv tool upgrade klaude-code failed/)
+  assert.deepEqual(requests(), Array(8).fill(pypi))
+  assert.equal(digest(managedExe), original)
+  assert.equal(read(join(managed, config)), 'old config')
+  put(requestLog, '')
   reject(/Checking GitHub for a native release.*HTTP 404/, ['upgrade', '--check'])
   put(join(home, 'latest'), '<invalid>')
   reject(/Invalid GitHub release response/, ['upgrade', '--check'])

@@ -4,9 +4,25 @@ A coding agent for your terminal. Klaude reads and edits files, runs commands, a
 
 Use models from Anthropic, OpenAI, Google, OpenRouter, and other providers, or sign in with a ChatGPT subscription.
 
-## Run the native Blood CLI
+## Install Klaude
 
-Download the [latest native release](https://github.com/inspirepan/klaude-code/releases/latest) for Apple silicon or Linux (arm64 or x86-64). Verify the archive against its matching `.sha256` file, extract it into an empty directory and run `./bin/klaude` there. Keep the adjacent `share/` directory in place. Run `klaude upgrade --check` to check for updates or `klaude upgrade` to install one.
+### From PyPI
+
+```bash
+uv tool install klaude-code
+klaude login
+klaude
+```
+
+[Klaude Code 3](https://pypi.org/project/klaude-code/) ships the compiled Blood program, web viewer and built-in skills in each wheel. Both `klaude` and `klaude-code` run it directly. Python is only needed by the installer. You can also use `pipx install klaude-code`.
+
+Supported platforms are macOS 15+ on Apple silicon and Linux with glibc 2.34+ on x86-64 or ARM64. Use `uv tool install 'klaude-code>=3'` to require a native wheel. Otherwise a package manager can select the last compatible Python release on other platforms.
+
+To switch from the Python CLI, run `uv tool upgrade klaude-code` or `pipx upgrade klaude-code`. Your settings and sessions stay in place. Resume with `klaude -r`. To keep the Python CLI, pin `'klaude-code<3'`. Version 3 ships commands only and drops the old Python modules.
+
+### From a native archive
+
+Download the [latest release](https://github.com/inspirepan/klaude-code/releases/latest) and its matching `.sha256` file. Verify the archive, extract it into an empty directory and run `./bin/klaude` there. Keep the adjacent `bin/` and `share/` directories together. The Linux release archives include their network libraries. Run `klaude upgrade --check` to check for updates or `klaude upgrade` to install one.
 
 ### Build from source
 
@@ -42,19 +58,6 @@ The installed program runs without Python, Node.js or the Blood compiler. `make 
 3. Add `acp` as the only argument. Use the same home directory as the CLI to share credentials and sessions.
 
 Klaude speaks ACP v2 over stdio. It supports session replay, model selection, per-call permissions and questions. Built-in tools work without MCP. T3 can also pass stdio MCP servers when it opens or resumes a session. A v1-only client cannot connect.
-
-### Install the Python release
-
-Install the original Python CLI from [PyPI](https://pypi.org/project/klaude-code/) with [uv](https://docs.astral.sh/uv/getting-started/installation/).
-
-```bash
-uv tool install klaude-code
-klaude login
-cd your-project
-klaude
-```
-
-Update the Python package with `klaude upgrade` or `uv tool upgrade klaude-code`. If uv manages the same launchers as the native install, upgrading or uninstalling the uv tool can replace or remove them. Run `make install` to restore the native commands.
 
 ## Work in the terminal
 
@@ -187,6 +190,8 @@ make build
 
 `make pre-push` also runs `make compare-blood`. This checks the native CLI against a frozen Python reference extracted from Git history into a temporary directory. It needs a full clone, uv, Python 3.13 and tmux. The reference shares the viewer and tool text with the native build.
 
-`make build-python` rebuilds the reference wheel and source archive in `dist/`. To install the reference alongside the native CLI, use `make install-python PREFIX="$HOME/.local/klaude-python"`. Without a separate prefix it replaces the same two commands.
+`make blood-wheel` builds a native wheel and matching release archive in `dist/` and tests the wheel with uv. Linux wheels use Debian 12, Clang 19, CMake, xz, `libssl-dev`, `libnghttp2-dev`, `zlib1g-dev`, `libbrotli-dev` and `libzstd-dev`. The build verifies the curl source archive, links the network libraries statically and checks the result with auditwheel.
+
+`make build-python` rebuilds only the frozen 2.x reference wheel and source archive in `dist/`. To install the reference alongside the native CLI, use `make install-python PREFIX="$HOME/.local/klaude-python"`. Without a separate prefix it replaces the same two commands.
 
 See the [release history](CHANGELOG.md) and [migration checks](docs/tasks/blood-port/progress.md).

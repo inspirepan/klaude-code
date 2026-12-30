@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-30
+
+### Changed
+
+- PyPI 的 `klaude-code` 切换到 Blood 原生 CLI。安装包内含可执行程序、Web 查看器和内置技能。`klaude`、`klaude-code`、配置和会话沿用原来的入口与路径。
+- 支持 macOS 15 及以上的 Apple 芯片机型，以及 glibc 2.34 及以上的 Linux ARM64 和 x86-64。Linux 的 PyPI 包和 GitHub 压缩包均内置网络库。
+- `klaude upgrade --check` 按安装来源检查更新。uv 工具交给 uv 升级，独立版继续通过 GitHub Releases 升级。
+
+### Fixed
+
+- Linux 构建不再要求 `GLIBC_ABI_DT_RELR`。2.45.0 的两个 Linux 压缩包实际需要 glibc 2.36，3.0.0 将最低版本降到 2.34。
+
+### Removed
+
+- 3.x 不再提供旧的 Python 模块和源码发行包。依赖旧接口的项目可固定 `klaude-code<3`。
+
 ## [2.45.0] - 2026-12-30
 
 ### Added
@@ -3021,7 +3037,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - centralize constants into dedicated module (`06e26ec`)
 - simplify skill loading by consolidating directory management (`586edf2`)
 
-[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v2.45.0...HEAD
+[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/inspirepan/klaude-code/compare/v2.45.0...v3.0.0
 [2.45.0]: https://github.com/inspirepan/klaude-code/compare/v2.44.0...v2.45.0
 [2.44.0]: https://github.com/inspirepan/klaude-code/compare/v2.43.1...v2.44.0
 [2.43.1]: https://github.com/inspirepan/klaude-code/compare/v2.43.0...v2.43.1

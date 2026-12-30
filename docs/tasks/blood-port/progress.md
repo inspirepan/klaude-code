@@ -2,7 +2,9 @@
 
 ## 1. 日常开发只需维护原生实现
 
-- Blood 0.0.26。默认安装用 `make install`。`make compare-blood` 在临时目录还原冻结提交 `82279e7f8eec` 的 Python 应用和测试。`make build-python`、`make install-python` 保留旧版发行与切换入口，需要完整 Git 历史。
+- Blood 0.0.26。`make install` 安装独立版。`make blood-wheel` 生成并验证 [PyPI 原生包](../../../scripts/blood-wheel)。3.x 只提供命令入口，保留 Python 版用 `klaude-code<3`。
+- `make compare-blood` 在临时目录还原冻结提交 `82279e7f8eec` 的 Python 应用和测试。`make build-python`、`make install-python` 只用于还原旧版，需要完整 Git 历史。
+- [PyPI 升级](../../../blood/upgrade/pypi.blood)单独检查包索引。只有当前 uv 工具目录与安装位置一致时才交给 uv 升级。独立版继续从 GitHub Releases 下载。
 - [会话](../../../blood/runtime/chat.blood)从 79 个顶层字段收至 14 个。[回合](../../../blood/flow/turn.blood)独立管理审批、中断和恢复。内部消息逐步改成具体类型，协议、持久化和部分内部数据仍用 JSON。见[决策记录](../../adr/0001-native-runtime.md)。
 - [模型客户端](../../../blood/llm/request.blood)直接组装 Chat Completions 和 Responses 请求。[流式事件](../../../blood/llm/responses_stream.blood)由 Blood 归并，HTTP 连接由 libcurl 处理。覆盖推理所需接口，未实现完整 OpenAI SDK。
 - 保留 T3 的 ACP v2 和按会话注入的 stdio MCP 工具。默认备用屏幕，`--no-alt-screen` 切回。Bash 继承环境，保留登录脚本。补丁同路径移动不再删掉原文件。
@@ -56,4 +58,5 @@
 - 本地验收构建在 macOS arm64 通过 564 项原生测试、71 项 ACP 和运行时测试、55 个 PTY 场景、54 项入口与终端对照、24 组用量面板对照。Rex 用回环模型核对 36 和 88 列、[思考间距和 Finder 六次调用](../../../blood/tui/emulator_tests.blood)、长回复滚动与退出恢复。
 - Rex 回放 10 组测试事件，对照改动前后、浅色和深色、36 和 72 列共 80 帧。[并行回答和子任务](../../../blood/tui/viewport_tests.blood)在流式输出结束时保持间距，排队、等待、摘要、侧问和底部任务栏与正文分隔。
 - 已验收 [Finder 工具进度](../../../blood/tui/activity.blood)、思考折叠、回合间距、模型保存提示和终端文案。两个本机入口使用同一个原生程序。
+- macOS 从 PyPI 的 2.44.0 升至本地 3.0.0 wheel，uv 工具环境移除 69 个旧依赖。uv、uvx、pipx 均可运行。另测 [安装和卸载](../../../tests/blood/package/wheel.mjs)、[更新来源和错误处理](../../../tests/blood/upgrade/check.mjs)。
 - [ ] 打磨内容处理。用同一批样例对照 Python 的网页正文提取、复杂 Markdown 与 Mermaid 排版、PDF 文本提取和图片重编码。

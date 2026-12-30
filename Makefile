@@ -14,13 +14,14 @@ WEB_FLAGS := --no-package-lock
 endif
 
 .PHONY: help pre-push lint test build install web web-deps test-web comments
-.PHONY: blood blood-check test-blood compare-blood blood-package verify-blood install-python build-python
+.PHONY: blood blood-check test-blood compare-blood blood-package blood-wheel verify-blood install-python build-python
 
 help:
 	@printf "%s\n" \
 		"make install        Install the native CLI and viewer under PREFIX (default ~/.local)" \
 		"make blood          Build the native CLI and viewer" \
 		"make build          Build a native archive with bundled assets" \
+		"make blood-wheel    Build and test the native PyPI wheel for this platform" \
 		"make lint           Check types, dependencies, modules and comments" \
 		"make test           Run native, integration and viewer tests" \
 		"make compare-blood  Run the frozen Python comparisons in an isolated directory" \
@@ -75,6 +76,10 @@ compare-blood: blood
 
 blood-package: blood
 	scripts/blood-package
+
+blood-wheel: blood
+	UV="$(UV)" scripts/blood-wheel
+	UV="$(UV)" node tests/blood/package/wheel.mjs
 
 verify-blood: blood-check test-blood compare-blood blood-package
 

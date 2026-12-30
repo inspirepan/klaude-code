@@ -5,3 +5,5 @@ The viewer includes code from [deepseek-harness](https://github.com/deepseek-ai/
 Klaude maintains the fork in `web/src/trajectory`, `web/src/ui-primitives`, `web/src/theme` and `web/src/contract` independently.
 
 Native releases include the compiler’s license, third-party notices and Unicode license under the installed licenses directory. Klaude bundles the klaude-config and klaude-session-logs skills. Other [agent skills](https://github.com/inspirepan/agent-skills) are distributed separately.
+
+Linux releases also link curl, OpenSSL, nghttp2, zlib, Brotli and Zstandard. Their notices and versions are in `share/klaude-code/licenses/network/` next to the program's `bin/` directory.

@@ -1,6 +1,6 @@
 Package {
     name: "klaude"
-    version: "2.45.0"
+    version: "3.0.0"
     entry: "klaude.main"
     toolchain: "0.0.26"
     ffi: Ffi {

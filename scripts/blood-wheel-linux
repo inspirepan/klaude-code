@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+work=$(CDPATH='' cd -- "$1" && pwd -P)
+archive=${CURL_ARCHIVE:-}
+if [ -z "$archive" ]; then
+    archive="$work/curl.tar.xz"
+    curl -q -fsSL --proto '=https' --retry 3 https://curl.se/download/curl-8.24.0.tar.xz -o "$archive"
+fi
+archive=$(realpath "$archive")
+cd "$work"
+echo "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174  $archive" | sha256sum -c -
+mkdir src licenses
+tar -xf "$archive" -C src --strip-components=1
+cp src/COPYING licenses/curl
+cp /usr/share/common-licenses/Apache-2.0 licenses/
+echo "curl 8.24.0" > licenses/versions
+for pkg in libssl-dev libnghttp2-dev zlib1g-dev libbrotli-dev libzstd-dev; do
+    cp "/usr/share/doc/$pkg/copyright" "licenses/$pkg"
+    dpkg-query -W "$pkg" >> licenses/versions
+done
+set --
+for protocol in DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP; do
+    set -- "$@" "-DCURL_DISABLE_$protocol=ON"
+done
+cmake -S src -B . -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+    -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+    -DCURL_USE_OPENSSL=ON -DCURL_CA_FALLBACK=ON -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF \
+    -DUSE_NGHTTP2=ON -DCURL_ZLIB=ON -DCURL_BROTLI=ON -DCURL_ZSTD=ON "$@"
+cmake --build . --parallel 4 --target libcurl_static
+echo 'GROUP ( lib/libcurl.a libnghttp2.a libssl.a libcrypto.a libz.a libbrotlidec.a libbrotlicommon.a libzstd.a )' > libcurl.so
+cat > cc <<'SH'
+#!/bin/sh
+base=$(dirname "$0")
+exec "$WHEEL_CLANG" -Qunused-arguments -I"$base/src/include" -L"$base" "$@"
+SH
+chmod +x cc
+WHEEL_CLANG=${BLOOD_CC:-clang} BLOOD_CC="$work/cc" "$root/scripts/blood-build" -o "$work/klaude"

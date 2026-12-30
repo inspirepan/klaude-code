@@ -23,6 +23,6 @@ dir=$(dirname "$output")
 mkdir -p "$dir"
 work=$(mktemp -d "$dir/.blood-build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-"$root/scripts/blood-bootstrap" -- build "$profile" -o "$work/klaude"
+BLOOD_NO_RELR=1 "$root/scripts/blood-bootstrap" -- build "$profile" -o "$work/klaude"
 mv -f "$work/klaude" "$output"
 echo "Built $output"

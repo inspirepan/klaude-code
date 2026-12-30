@@ -1,0 +1,35 @@
+namespace upgrade
+
+priv fn upgrade_pypi(prefix: str, check: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio }
+    fails { UpgradeError, std.sys.IoError } {
+    let data = upgrade_get("https://pypi.org/pypi/klaude-code/json", "Checking PyPI for klaude-code", 4_194_304)?
+    let info = json.get(json.parse(data), "info")
+    let latest = json.str(info, "version")
+    if json.str(info, "name") != "klaude-code" || latest.is_empty() {
+        fail upgrade_error("Invalid PyPI response. Update status is unknown.")
+    }
+    let newer = upgrade_newer(kc.version(), latest)?
+    let tool = std.sys.Fs.exists("$prefix/uv-receipt.toml")?
+    upgrade_status(latest, newer, if tool { "PyPI (uv tool)" } else { "PyPI" })
+    if !newer { return }
+    if !tool {
+        let hint = "Update klaude-code with the package manager that installed it (for example, `pipx upgrade klaude-code`)."
+        if check { kc.out("$hint\n"); return }
+        fail upgrade_error(hint)
+    }
+    if check { kc.out("Run `uv tool upgrade klaude-code` to upgrade.\n"); return }
+    let dir = std.sys.command("uv")
+    dir.args = ["tool", "dir"]
+    let result = std.sys.Process.run_status(dir) ?? fail upgrade_error("Cannot find uv. Run `uv tool upgrade klaude-code`.")
+    let tools = result.stdout.trim()
+    if !(result.status is .Code(0)) || tools.is_empty() || kc.resolve("$tools/klaude-code") != prefix {
+        fail upgrade_error("This installation is outside the active uv tool directory. Check `uv tool dir`.")
+    }
+    let cmd = std.sys.command("uv")
+    cmd.args = ["tool", "upgrade", "klaude-code"]
+    let out = std.sys.Process.run_status(cmd) ?? fail upgrade_error("Cannot run `uv tool upgrade klaude-code`.")
+    kc.out(out.stdout)
+    kc.err(out.stderr)
+    if !(out.status is .Code(0)) { fail upgrade_error("uv tool upgrade klaude-code failed.") }
+}

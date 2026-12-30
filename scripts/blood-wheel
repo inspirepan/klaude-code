@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+out=${1:-"$root/dist"}
+uv=${UV:-uv}
+work=$(mktemp -d "${TMPDIR:-/tmp}/klaude-wheel.XXXXXXXX")
+work=$(CDPATH='' cd -- "$work" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+umask 022
+version=$(sed -nE 's/^[[:space:]]*version: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$root/blood/package.blood")
+test -n "$version"
+platform=$("$root/scripts/blood-bootstrap" --platform)
+binary="$root/build/klaude"
+case "$platform" in
+    macos-arm64)
+        minimum=$(otool -l "$binary" | awk '$1 == "minos" { print $2 }')
+        test -n "$minimum"
+        tag="macosx_$(echo "$minimum" | tr . _)_arm64"
+        launcher=/bin/bash ;;
+    linux-arm64|linux-x86_64)
+        "$root/scripts/blood-wheel-linux" "$work"
+        binary="$work/klaude"
+        export KLAUDE_NETWORK_LICENSES="$work/licenses"
+        tag="manylinux_2_34_$(uname -m)"
+        launcher=/bin/sh ;;
+esac
+base=klaude_code-$version
+wheel="$work/wheel"
+info="$wheel/$base.dist-info"
+data="$wheel/$base.data"
+prefix="$data/data/libexec/klaude-code"
+mkdir -p "$out" "$info/licenses" "$data/scripts"
+"$root/scripts/blood-package" --binary "$binary" --prefix "$prefix"
+printf '#!%s\n' "$launcher" > "$data/scripts/klaude"
+cat >> "$data/scripts/klaude" <<'SH'
+set -eu
+self=$(PATH=/usr/bin:/bin realpath "$0")
+exec "${self%/*}/../libexec/klaude-code/bin/klaude" "$@"
+SH
+chmod 755 "$data/scripts/klaude"
+cp -p "$data/scripts/klaude" "$data/scripts/klaude-code"
+mv "$prefix/share/klaude-code/licenses/LICENSE" "$info/licenses/"
+cat > "$info/WHEEL" <<EOF
+Wheel-Version: 1.0
+Generator: klaude-code
+Root-Is-Purelib: false
+Tag: py3-none-$tag
+EOF
+repo=https://github.com/inspirepan/klaude-code
+cat > "$info/METADATA" <<EOF
+Metadata-Version: 2.4
+Name: klaude-code
+Version: $version
+Summary: Native terminal coding agent with an ACP provider and a local web viewer
+License-Expression: MIT
+License-File: LICENSE
+Project-URL: Source, $repo
+Project-URL: Issues, $repo/issues
+Project-URL: Changelog, $repo/blob/v$version/CHANGELOG.md
+Requires-Python: >=3
+Description-Content-Type: text/markdown
+
+EOF
+sed -E "s~\\]\\((docs/|\\.claude/|CHANGELOG\\.md)~]($repo/blob/v$version/\\1~g" "$root/README.md" >> "$info/METADATA"
+export SOURCE_DATE_EPOCH=315532800
+"$uv" tool run --from wheel==0.48.0 wheel pack "$wheel" -d "$work"
+file="$base-py3-none-$tag.whl"
+if [ "$platform" != macos-arm64 ]; then
+    "$uv" tool run --from auditwheel==6.8.2 auditwheel show --json "$work/$file" > "$work/audit.json"
+    node - "$work/audit.json" "$tag" <<'JS'
+const assert = require('node:assert/strict')
+const audit = require(process.argv[2])
+assert.equal(audit.overall_tag, process.argv[3])
+assert.equal(audit.unsupported_isa, false)
+assert.deepEqual(audit.external_libs, {})
+console.log("Verified", audit.overall_tag, Object.keys(audit.versioned_symbols))
+JS
+fi
+"$root/scripts/blood-package" --binary "$binary" --output-dir "$out"
+mv "$work/$file" "$out/"
+echo "Packaged $out/$file"

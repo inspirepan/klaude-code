@@ -76,6 +76,9 @@ function files(dir) {
 
 function checkArchive() {
   const platform = run(join(root, 'scripts/blood-bootstrap'), ['--platform'])
+  if (platform.startsWith('linux-')) {
+    assert.doesNotMatch(run('readelf', ['--dynamic', '--version-info', binary]), /GLIBC_ABI_DT_RELR|\(RELR\)/)
+  }
   const name = `klaude-code-${version}-${platform}.tar.gz`
   const args = ['--binary', binary, '--output-dir', dist]
   run(pack, args)

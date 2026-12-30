@@ -49,6 +49,12 @@ mkdir -p "$stage/bin" "$share/licenses/blood" "$work/home"
 install -m 755 "$binary" "$stage/bin/klaude"
 install -m 644 "$root/LICENSE" "$root/web/LICENSE.deepseek-harness" "$root/web/src/theme/fonts/OFL-PaperMono.txt" "$root/THIRD_PARTY_NOTICES.md" "$share/licenses/"
 install -m 644 "$tc/LICENSE" "$tc/THIRD-PARTY-NOTICES.md" "$tc/UNICODE-LICENSE.txt" "$share/licenses/blood/"
+if [ -n "${KLAUDE_NETWORK_LICENSES:-}" ]; then
+    mkdir -p "$share/licenses/network"
+    for name in curl Apache-2.0 libssl-dev libnghttp2-dev zlib1g-dev libbrotli-dev libzstd-dev versions; do
+        install -m 644 "$KLAUDE_NETWORK_LICENSES/$name" "$share/licenses/network/$name"
+    done
+fi
 
 asset() {
     [ -f "$assets/$1" ] && [ -s "$assets/$1" ] && [ ! -L "$assets/$1" ] || fail "missing or invalid resource: $1"
