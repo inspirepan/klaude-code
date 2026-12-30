@@ -13,11 +13,11 @@ priv fn tui_session_detail(messages: Vec<str>, preview: str) -> str {
         text = tui_session_plain(messages[i])
         if text != "" { return text }
     }
-    "No messages yet"
+    "no messages yet"
 }
 
 priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clock } {
-    let picker = TuiPicker { kind: .Session, title: "Resume a session" }
+    let picker = TuiPicker { kind: .Session, title: "resume a session" }
     let now = std.sys.Clock.wall()
     let today = (std.time.local(now) ?? std.time.utc(now)).date
     let yesterday = std.time.add_days_checked(today, -1)
@@ -26,7 +26,7 @@ priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clo
         let id = json.first(row, ["id", "session_id"])
         if id == "" || json.bool(row, "archived") || json.str(row, "parent_session_id") != "" { continue }
         let messages = json.strings(row, "user_messages")
-        let title = strings.or_else(json.first(row, ["title", "name"]), messages.get(0) ?? "Untitled session")
+        let title = strings.or_else(json.first(row, ["title", "name"]), messages.get(0) ?? "untitled session")
         let work = json.str(row, "work_dir")
         let dir = tui_session_plain(std.path.file_name(work) ?? work.clone())
         let updated = json.f64(row, "updated_at")
@@ -35,7 +35,7 @@ priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clo
         if json.has(row, "updated_at") && updated > -9223372036.0 && updated < 9223372036.0 {
             let t = std.time.Timestamp { ns: updated.to_i64() * 1_000_000_000 }
             let local = std.time.local(t) ?? std.time.utc(t)
-            group = if local.date == today { "Today" } else if yesterday == .Some(local.date) { "Yesterday" }
+            group = if local.date == today { "today" } else if yesterday == .Some(local.date) { "yesterday" }
                 else { std.time.format_date(local.date) }
             time = std.time.format_civil(local, "%H:%M")
         }

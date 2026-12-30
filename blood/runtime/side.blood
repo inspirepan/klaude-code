@@ -50,17 +50,17 @@ priv fn Chat.finish_question(mut c: Chat, q: SideQuestion, reply: std.json.Value
 pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs { Engine } {
     c.aux.recap.after = 0
     if c.busy() || c.work().agents > 0 {
-        if manual { c.notify("Wait until the current task finishes.", true) }
+        if manual { c.notify("wait until the current task finishes.", true) }
         return
     }
     let .Some(plan) = ctx.recap_request(c.session.history) else {
-        if manual { c.notify("Nothing new to recap.") }
+        if manual { c.notify("nothing new to recap.") }
         return
     }
     let models = hint_fast_models(config)
     let model = models.get(0) ?? c.model.current.clone()
     if model.is_null() {
-        if manual { c.notify("No model is available for a recap.", true) }
+        if manual { c.notify("no model is available for a recap.", true) }
         return
     }
     c.aux.recap.manual = manual
@@ -92,5 +92,5 @@ pub fn Chat.poll_side(mut c: Chat, config: std.json.Value) needs { Engine } {
     if c.aux.recap.lines != c.session.history.len() { return }
     let entry = ctx.recap_entry(reply, c.aux.recap.manual)
     if !entry.is_null() { c.record("AwaySummaryEntry", json.get(entry, "data")) }
-    else if c.aux.recap.manual { c.notify("Could not generate a recap.", true) }
+    else if c.aux.recap.manual { c.notify("could not generate a recap.", true) }
 }

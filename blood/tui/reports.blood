@@ -93,7 +93,7 @@ priv fn tui_shell_summary(report: ShellReport, style: TuiStyle) -> Vec<str> {
     let reason = tui_single(report.reason)
     if reason != "" { status.push(" · $reason") }
     if report.expired { status.push(" · output expired") }
-    let prefix = "  › Shell   "
+    let prefix = "  › shell   "
     let width = tui_max(1, style.width.saturating_sub(tui_width(prefix)))
     let tail = tui_clip(status, width)
     let available = width.saturating_sub(tui_width(tail) + 2)
@@ -186,7 +186,7 @@ priv fn tui_agent_report(task: std.json.Value, response: std.json.Value, style: 
     let usage = json.get(metadata, "usage")
     if usage.is_object() {
         let amount = tokens.normalized(usage).saturating_add(json.u64(usage, "output_tokens"))
-        line.push(" · ${std.text.upper(tui_count(amount))} tokens")
+        line.push(" · ${tui_count(amount)} tokens")
     }
     let rows: Vec<str> = ["$marker$line"]
     let result = json.first(data, ["text", "summary"])
@@ -217,10 +217,10 @@ priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>
         let subject = tui_subject(entry, style)
         if action != "list" && !tasks.is_empty() {
             let verb = match action {
-                "wait" => "Waiting for"
-                "output" => "Output"
-                "send" => "Message"
-                "stop" => "Stop"
+                "wait" => "waiting for"
+                "output" => "output"
+                "send" => "message"
+                "stop" => "stop"
                 _ => tui_single(action)
             }
             subject = "$verb ${tui_report_title(tasks[0])}"
@@ -236,9 +236,9 @@ priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>
         if output != "" {
             for line in output.lines() { rows.push(tui_paint(style.theme, .Grey, "    $line")) }
         }
-        if json.bool(response, "output_unavailable") { rows.push("    Output expired or unavailable.") }
+        if json.bool(response, "output_unavailable") { rows.push("    output expired or unavailable.") }
         if json.bool(response, "truncated") && !tasks.is_empty() {
-            rows.push("    More output: /tasks output ${tui_single(tui_task_id(tasks[0]))} ${json.u64(response, "next_offset")}")
+            rows.push("    more output: /tasks output ${tui_single(tui_task_id(tasks[0]))} ${json.u64(response, "next_offset")}")
         }
     } else {
         for report in entry.reports {

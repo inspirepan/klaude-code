@@ -20,10 +20,17 @@ priv fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { st
         json.set(mut c.session.meta, "model_effort", json.s(c.model.effort))
         json.set(mut c.session.meta, "model_effort_recorded", json.b(true))
         json.set(mut c.session.meta, "model_speed", json.s(c.model.speed))
-        if explicit { c.notify("Model: ${cfg.display_selector(config, selector)}") }
+        if explicit {
+            let label = notice_label(c, "Model")
+            c.notify("$label: ${cfg.display_selector(config, selector)}")
+        }
     } else {
         c.model = ModelChoice {}
-        if selector != "" { c.notify("Model is unavailable: $selector. Use /model to choose another model.", true) }
+        if selector != "" {
+            let label = notice_label(c, "Model is unavailable")
+            let hint = notice_label(c, "Use /model to choose another model.")
+            c.notify("$label: $selector. $hint", true)
+        }
     }
     c.run.prompt.system = ""
     c.session.dirty = true
@@ -50,7 +57,7 @@ pub fn Live.check_config(mut live: Live, force: bool) needs { std.sys.Clock, std
         if c.surface == .Terminal {
             c.terminal.menu_dirty = true
             if summary != "no model changes" {
-                c.notify("Config reloaded (revision ${json.u64(notice, "revision")}): $summary")
+                c.notify("config reloaded (revision ${json.u64(notice, "revision")}): $summary")
             }
         } else if c.surface == .Acp {
             let options = acp_config_options(live.settings.config, c.chosen(live.settings.config))

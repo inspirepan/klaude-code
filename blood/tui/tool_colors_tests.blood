@@ -1,5 +1,13 @@
 namespace tui
 
+test "task actions use lowercase while tool names and task ids keep their case" {
+    let style = TuiStyle { theme: .Plain }
+    let task = TuiEntry { kind: .Tool, name: "ManageTasks", args: json.parse(r#"{"action":"wait","task_id":"Job-A1"}"#) }
+    assert tui_tool_rows(task, style, true) == ["  ◈ tasks   wait Job-A1 …"]
+    let tool = TuiEntry { kind: .Tool, name: "Wait", args: json.parse(r#"{"description":"Check API"}"#) }
+    assert tui_tool_rows(tool, style, true)[0].contains("Wait    Check API …")
+}
+
 test "compact tools separate neutral labels, arguments and status without moving the suffix" {
     let entry = TuiEntry {
         kind: .Tool, name: "Bash", args: json.parse(r#"{"description":"查看改动","command":"git status"}"#),

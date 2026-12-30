@@ -8,6 +8,7 @@ pub struct TaskTool {
     pub name: str
     pub summary: str
     pub error: bool = false
+    pub active: bool = false
 }
 
 @derive(Eq)
@@ -128,12 +129,19 @@ priv fn tui_task_text(task: std.json.Value) -> str {
     strings.or_else(result, strings.or_else(summary, activity))
 }
 
+priv fn tui_task_tool(tool: std.json.Value, active: bool) -> TaskTool {
+    TaskTool {
+        name: json.str(tool, "name"), summary: json.str(tool, "summary"),
+        error: json.str(tool, "status") == "error", active
+    }
+}
+
 pub fn task_from_protocol(task: std.json.Value) -> Task {
     let activity = json.get(task, "activity")
-    let tools: Vec<std.json.Value> = []
+    let tools: Vec<TaskTool> = []
     let last = json.get(activity, "last_tool")
-    if last.is_object() { tools.push(last) }
-    tools.append_move(json.array(activity, "active_tools"))
+    if last.is_object() { tools.push(tui_task_tool(last, false)) }
+    for tool in json.array(activity, "active_tools") { tools.push(tui_task_tool(tool, true)) }
     let label = json.first(task, ["description", "title", "name", "command"])
     Task {
         task_id: tui_task_id(task), kind: if tui_task_kind(task) == "shell" { .Shell } else { .Agent },
@@ -143,9 +151,7 @@ pub fn task_from_protocol(task: std.json.Value) -> Task {
         agent_type: json.first(task, ["agent_type", "sub_agent_type"]),
         attention: json.str(task, "attention"), needs_attention: json.bool(task, "needs_attention"),
         model_label: tui_model_label(task), tool_count: json.u64(task, "tool_count"), phase: json.str(activity, "phase"),
-        tools: tools.map { tool => TaskTool {
-            name: json.str(tool, "name"), summary: json.str(tool, "summary"), error: json.str(tool, "status") == "error"
-        } },
+        tools: move tools,
         preview: tui_task_text(task), truncated: json.bool(task, "truncated"),
         output_unavailable: json.bool(task, "output_unavailable") || json.bool(task, "output_expired")
     }

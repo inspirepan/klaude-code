@@ -14,21 +14,21 @@ priv fn tui_exit(mut ui: Tui) -> Action {
 }
 
 priv fn tui_boundaries(tape: TuiTape, rewind: bool) -> TuiPicker {
-    let title = if rewind { "Select rewind point" } else { "Select fork point" }
+    let title = if rewind { "select rewind point" } else { "select fork point" }
     let picker = TuiPicker { kind: if rewind { .Rewind } else { .Fork }, title }
     let last_summary = tape.entries.len()
     for i in 0..tape.entries.len() {
         if tape.entries[i].child == "" && tape.entries[i].kind == .Summary { last_summary = i }
     }
-    let end = TuiItem { id: "-1", label: if rewind { "Rewind entire conversation (summarize everything)" }
-        else { "Fork entire conversation" } }
+    let end = TuiItem { id: "-1", label: if rewind { "rewind entire conversation (summarize everything)" }
+        else { "fork entire conversation" } }
     if rewind && tape.users > 0 { picker.items.push(end.clone()) }
     let first = true
     for i in 0..tape.entries.len() {
         let entry = tape.entries[i]
         if entry.child != "" { continue }
         if i == last_summary {
-            picker.items.push(TuiItem { id: "${entry.raw + 1}", label: "Context compacted", detail: entry.text.clone() })
+            picker.items.push(TuiItem { id: "${entry.raw + 1}", label: "context compacted", detail: entry.text.clone() })
             continue
         }
         if entry.kind != .User { continue }
@@ -73,7 +73,7 @@ priv fn tui_code_items(text: str) -> Vec<TuiItem> {
             if code.trim() == "" { continue }
             let language = std.text.from_utf8_lossy(info.slice(batch.text)).split_whitespace().get(0) ?? ""
             let label = if language == "" { "code block" } else { "$language code block" }
-            blocks.push(TuiItem { id: code.clone(), label, detail: code, group: "Code" })
+            blocks.push(TuiItem { id: code.clone(), label, detail: code, group: "code" })
         }
     }
     blocks
@@ -83,7 +83,7 @@ priv fn tui_code_items(text: str) -> Vec<TuiItem> {
 priv enum TuiCopy { Choose, Code, Response }
 
 priv fn tui_copy_items(tape: TuiTape, filter: TuiCopy, limit: u64 = 0) -> TuiPicker {
-    let picker = TuiPicker { kind: .Copy, title: "Select to copy" }
+    let picker = TuiPicker { kind: .Copy, title: "select to copy" }
     let seen: Set<str> = Set.new()
     for i in 0..tape.entries.len() {
         let entry = tape.entries[tape.entries.len() - 1 - i]
@@ -102,7 +102,7 @@ priv fn tui_copy_items(tape: TuiTape, filter: TuiCopy, limit: u64 = 0) -> TuiPic
         let text = entry.text.trim()
         if (filter == .Response && entry.kind == .Assistant) || (filter == .Choose && text.char_count() > 200) {
             let label = if entry.kind == .Assistant { "assistant message" } else { "btw answer" }
-            picker.items.push(TuiItem { id: text.clone(), label, search: text.clone(), detail: text, group: "Response" })
+            picker.items.push(TuiItem { id: text.clone(), label, search: text.clone(), detail: text, group: "response" })
             if picker.items.len() == limit { return picker }
         }
     }
@@ -123,7 +123,7 @@ priv fn tui_copy_command(mut ui: Tui, args: str, now: u64) needs { std.sys.Env, 
     let code = first == "code" || first == "c"
     let n = if code && parts.len() == 1 { 1u64 } else { parts[parts.len() - 1].parse_u64() ?? 0 }
     if n == 0 || parts.len() > (if code { 2 } else { 1 }) {
-        tui_message(mut ui, "Invalid /copy argument: '$args' (expected N, or 'code [N]').", true)
+        tui_message(mut ui, "invalid /copy argument: '$args' (expected N, or 'code [N]').", true)
         return
     }
     let picker = tui_copy_items(ui.tape, if code { .Code } else { .Response }, n)
@@ -159,7 +159,7 @@ priv fn tui_foreground(program: Program, args: str) -> Action {
 priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if ui.busy && !tui_command_during_turn(name) {
-        tui_message(mut ui, "This command cannot be queued; press esc to interrupt first.", false)
+        tui_message(mut ui, "this command cannot be queued; press esc to interrupt first.", false)
         return .None
     }
     match name {
@@ -190,7 +190,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
             }
             let picker = tui_provider_menu(ui.status)
             if picker.items.len() > 0 { tui_menu(mut ui, picker) }
-            else { tui_message(mut ui, "No configured providers to manage.", false) }
+            else { tui_message(mut ui, "no configured providers to manage.", false) }
         }
         "sub-agent-model" => {
             let picker = tui_subagent_menu(json.array(ui.status, "subagents"))
@@ -203,7 +203,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
         "tasks" => return .Command(.Tasks(.Line(args.clone())))
         "rewind" | "fork-session" => {
             if has_active_work(ui) {
-                tui_message(mut ui, "Stop active tasks before switching sessions.", true)
+                tui_message(mut ui, "stop active tasks before switching sessions.", true)
                 return .None
             }
             let rewind = name == "rewind"
@@ -218,7 +218,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
             return .Command(.Grill { text: args.clone(), images })
         }
         "copy" => tui_copy_command(mut ui, args, now)
-        _ => tui_message(mut ui, "Unknown command: /$name", true)
+        _ => tui_message(mut ui, "unknown command: /$name", true)
     }
     .None
 }

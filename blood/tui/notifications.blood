@@ -32,7 +32,7 @@ priv fn tui_compact(text: str, limit: u64, shortened: bool) -> str {
 
 priv fn tui_notify(mut alerts: TuiAlerts, body: str, delayed: bool) {
     if !alerts.enabled { return }
-    let message = strings.or_else(tui_compact(body, 160, true), "Task Completed")
+    let message = strings.or_else(tui_compact(body, 160, true), "task completed")
     let sequence = "\x1b]777;notify;klaude;$message\x1b\\"
     if delayed { alerts.delayed.push(sequence) }
     else { alerts.ready.push(sequence) }
@@ -71,7 +71,7 @@ priv fn tui_title(mut ui: Tui, now: u64) -> str {
     if ui.alerts.locate_until == 1 { ui.alerts.locate_until = now + 4000 }
     if ui.alerts.locate_until > now {
         let mark = if (ui.alerts.locate_until - now - 1) / 500 % 2 == 1 { "●" } else { "○" }
-        return "$mark HERE $title"
+        return "$mark here $title"
     }
     ui.alerts.locate_until = 0
     if ui.terminal.capabilities != "" { return title }

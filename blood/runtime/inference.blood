@@ -176,11 +176,13 @@ priv fn Chat.delta(mut c: Chat, move event: llm.Delta) {
     let (text, thought) = match move event.change {
         .Text { text, .. } => {
             c.step.text.push(text)
+            if !c.step.sent_text { c.task_activity(.Phase(.Generating)) }
             c.step.sent_text = true
             c.run.visible = true
             (move text, false)
         }
         .Thinking(text) => {
+            if !c.step.sent_thought { c.task_activity(.Phase(.Thinking)) }
             c.step.sent_thought = true
             (move text, true)
         }

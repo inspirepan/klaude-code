@@ -71,13 +71,13 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         let current = queued.get(0) ?? live.chats[i].model.current.clone()
         let next = cfg.next_effort(json.strings(current, "supported_efforts"), cfg.effective_effort(current))
         if next == "" {
-            live.chats[i].notify("Current model does not support switching effort")
+            live.chats[i].notify("current model does not support switching effort")
             return
         }
         selector = runtime.model_variant(current, next, cfg.effective_speed(current))
     } else if action is .Search(query) {
         let rows = ui_model_rows(live.settings.config, live.chats[i].model.current)
-        if rows.is_empty() { live.chats[i].notify("No models available.", true); return }
+        if rows.is_empty() { live.chats[i].notify("no models available.", true); return }
         let variants = cfg.search_modifiers(live.settings.config, query)
         let desired = json.str(variants, "effort")
         if desired != "" {
@@ -94,7 +94,7 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         efforts = model.model_efforts.clone()
     }
     let options = cfg.candidates(live.settings.config, selector, live.chats[i].session.agent)
-    if selector == "" || options.is_empty() { live.chats[i].notify("Model is unavailable: $selector", true); return }
+    if selector == "" || options.is_empty() { live.chats[i].notify("model is unavailable: $selector", true); return }
     if save || efforts.len() > 0 {
         let level = cfg.effective_effort(options[0])
         if save && level != "" && json.array(options[0], "supported_efforts").len() > 1 {
@@ -103,10 +103,10 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         let saved = cfg.save_preferences(live.home, if save { selector.clone() } else { "" }, efforts)
         if json.has(saved, "error") { live.chats[i].notify(json.str(saved, "error"), true); return }
         cfg.saved(mut live.settings, saved)
-        if save { live.chats[i].notify("Saved default: $selector") }
+        if save { live.chats[i].notify("saved default: ${cfg.display_selector(live.settings.config, selector)}") }
     }
     live.chats[i].model.pending = .Select(selector.clone())
-    if live.chats[i].busy() { live.chats[i].notify("After this task: $selector") }
+    if live.chats[i].busy() { live.chats[i].notify("after this task: ${cfg.display_selector(live.settings.config, selector)}") }
     else { live.apply_preferences(i) }
 }
 
@@ -123,7 +123,7 @@ priv fn ui_manage_providers(mut live: runtime.Live, i: u64, action: tui.Provider
         json.arr(names.map { name => json.s(name) })
     } else { .Null }
     if order == json.arr(active) { order = .Null }
-    if changes.len() == 0 && order.is_null() { live.chats[i].notify("No provider changes."); return }
+    if changes.len() == 0 && order.is_null() { live.chats[i].notify("no provider changes."); return }
     let config = cfg.save_providers(live.home, changes, order)
     let labels: Vec<str> = []
     if changes.len() > 0 { labels.push("${changes.len()} provider(s)") }
@@ -131,7 +131,7 @@ priv fn ui_manage_providers(mut live: runtime.Live, i: u64, action: tui.Provider
         let chain = std.text.join(action.search_provider_names ?? [], " > ")
         labels.push("web search: ${strings.or_else(chain, "(none)")}")
     }
-    preference_update(mut live, i, config, "Provider settings saved (${std.text.join(labels, "; ")}).")
+    preference_update(mut live, i, config, "provider settings saved (${std.text.join(labels, "; ")}).")
 }
 
 priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, action: tui.Foreground) -> Option<u64>
@@ -167,7 +167,7 @@ priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, act
 
 priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if role != "__fast__" && role != "__compact__" && !cfg.model_roles().contains(role) {
-        live.chats[i].notify("Unknown sub-agent: $role", true)
+        live.chats[i].notify("unknown sub-agent: $role", true)
         return
     }
     let config = cfg.set_model(live.home, role, selector)
@@ -181,6 +181,6 @@ priv fn ui_run_program(mut live: runtime.Live, i: u64, mut ui: tui.Tui, mut edit
     let name = action.program.name()
     if code == 0 {
         let config = cfg.load(live.home)
-        preference_update(mut live, i, config, if action.program == .Config { "Configuration reloaded." } else { "$name flow completed." })
+        preference_update(mut live, i, config, if action.program == .Config { "configuration reloaded." } else { "$name flow completed." })
     } else { live.chats[i].notify("$name failed (exit code: $code).", true) }
 }

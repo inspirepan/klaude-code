@@ -229,7 +229,7 @@ priv fn tui_finished(mut ui: Tui, body: str) {
 
 priv fn tui_locate(mut ui: Tui) {
     ui.alerts.locate_until = 1
-    tui_notify(mut ui.alerts, "Session open in this terminal", false)
+    tui_notify(mut ui.alerts, "session open in this terminal", false)
 }
 
 priv fn tui_resolved(mut ui: Tui, id: str) {

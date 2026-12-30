@@ -88,7 +88,9 @@ priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
         }
     }
     if std.mem.replace(mut c.run.handoff, .None) is .Some(goal) {
-        if !c.context_plan(config, .Handoff, goal) { c.notify("Could not start handoff.", true) }
+        if !c.context_plan(config, .Handoff, goal) {
+            c.notify(notice_label(c, "Could not start handoff."), true)
+        }
     }
     let _ = c.turn.accept(.NextStep)
 }

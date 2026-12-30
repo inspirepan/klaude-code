@@ -38,8 +38,12 @@ test "Kitty transmits once, reuses a scrolled placement, clears only owned IDs a
         apply_event(mut ui, .Protocol(json.parse(r#"{"type":"assistant","text":"![a](/one.png) ![b](/bad.png)"}"#)))
         let show = tui_alt_frame(mut ui, 1)
         assert show.contains("\x1b_Ga=T,f=100,i=43,q=2,c=1,r=1,C=1,m=0;$TUI_PIXEL\x1b\\")
-        assert show.contains("[[Image: /bad.png]]")
+        assert show.contains("[[image: /bad.png]]")
         assert !tui_alt_frame(mut ui, 2).contains("\x1b_G")
+        let top = ui.gallery.pictures[0].start
+        let shifted = tui_place_picture(mut ui.gallery.pictures[0], top, 10, false, 4)
+        assert shifted.contains("\x1b[5;1H") && shifted.contains("a=p,i=43")
+        assert tui_place_picture(mut ui.gallery.pictures[0], top + 4, 10, false, 4).contains("\x1b[1;1H")
         assert tui_place_picture(mut ui.gallery.pictures[0], 0, 1, false).contains("a=d,d=i,i=43")
         assert tui_place_picture(mut ui.gallery.pictures[0], 0, 100, false).contains("a=p,i=43")
         history(mut ui, [])

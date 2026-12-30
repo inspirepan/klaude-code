@@ -25,7 +25,7 @@ test "final assistant supersedes deltas and compact tools stay contiguous" {
     let text = std.text.join(rows, "\n")
     assert text.count("answer") == 1
     assert !text.contains("thinking") && !text.contains("between")
-    assert text.contains("pwd ✓\n  → Read    README.md ✓\n✘ Retrying\n  › peer · Received")
+    assert text.contains("pwd ✓\n  → Read    README.md ✓\n✘ Retrying\n  › peer · received")
     assert text.contains("ready")
     assert text.ends_with("\n\n● all done")
     assert ui.tape.users == 1 && ui.tape.calls.len() == 0
@@ -95,7 +95,7 @@ test "inclusive usage and legacy Bedrock records remain distinct" {
     assert tui_usage(usage, .Compact) == "↑300 ◎500 ⊕300 ↓270 ∵30"
 }
 
-test "turn summary attaches one line to prose and expands the original accounting" {
+test "turn summary follows prose after one blank line and expands the original accounting" {
     let entry = TuiEntry { kind: .Metadata, data: json.parse(r#"{
         "created_at":"2026-12-30T20:07:00","main_agent":{"model_name":"Astra","provider":"ChatGPT","step_count":2,
         "task_duration_s":5.4,"usage":{"input_tokens":19100,"cached_tokens":500,"cache_write_tokens":300,
@@ -103,7 +103,7 @@ test "turn summary attaches one line to prose and expands the original accountin
         "sub_agent_task_metadata":[{"sub_agent_name":"finder","model_name":"Scout"}]}"#) }
     let group = TuiGroup.Text
     let style = TuiStyle { theme: .Plain, width: 100 }
-    assert tui_render_entry(entry, style, mut group) == ["  5s · ↑18.3k ↓12"]
+    assert tui_render_entry(entry, style, mut group) == ["", "  5s · ↑18.3k ↓12"]
     assert tui_render_entry(TuiEntry { kind: .User, text: "next" }, style, mut group)[0] == ""
     style.expanded = true
     let full = std.text.join(tui_render_entry(entry, style, mut group), "\n")
@@ -121,10 +121,12 @@ test "partial and historical metadata never create a dangling separator" {
     let entry = TuiEntry { kind: .Metadata, data: json.parse(r#"{"model_name":"old"}"#) }
     assert tui_render_entry(entry, style, mut group) == []
     entry.data = json.parse(r#"{"task_duration_s":0.1,"usage":{}}"#)
-    assert tui_render_entry(entry, style, mut group) == ["  <1s"]
+    assert tui_render_entry(entry, style, mut group) == ["", "  <1s"]
     entry.data = json.parse(r#"{"usage":{"input_tokens":300,"cached_tokens":500,"output_tokens":12}}"#)
-    assert tui_render_entry(entry, style, mut group) == ["  ↑300 ↓12"]
+    assert tui_render_entry(entry, style, mut group) == ["", "  ↑300 ↓12"]
     entry.data = json.parse(r#"{"usage":{"output_tokens":3}}"#)
+    assert tui_render_entry(entry, style, mut group) == ["", "  ↓3"]
+    group = .Empty
     assert tui_render_entry(entry, style, mut group) == ["  ↓3"]
 }
 
@@ -139,7 +141,7 @@ test "newly discovered memory and skill changes stay visible after startup" {
             {"type":"skill_activated","name":"check"}]}}}
     ]"#)))
     let rows = tui_entry_body(ui.tape.entries[2], TuiStyle { theme: .Plain })
-    assert rows == ["  + Memory  nested/AGENTS.md","  + 2 available skills","  - 1 removed skill","  + Skill  check"]
+    assert rows == ["  + memory  nested/AGENTS.md","  + 2 available skills","  - 1 removed skill","  + skill  check"]
 }
 
 test "resume token is validated and only the MAC reaches the terminal" {
@@ -161,15 +163,15 @@ test "rewind and compaction handle both raw and replayed summaries" {
     for kind in ["ForkSummaryEvent", "ForkSummaryEntry"] {
         history(mut ui, [json.obj([("type", json.s(kind)), ("data", data.clone())])])
         let lines = tui_entry_body(ui.tape.entries[0], style)
-        assert tui_width(lines[0]) == style.width && lines[0].contains("Rewind Summary")
-        assert lines[2] == "  Summarized 1 message · ~1k tokens"
+        assert tui_width(lines[0]) == style.width && lines[0].contains("rewind summary")
+        assert lines[2] == "  summarized 1 message · ~1k tokens"
         assert lines[4] == "    plan" && lines[6] == "  cache hit 0%"
     }
     let summary = json.parse(r#"{"type":"CompactionEndEvent","data":{"summary":"<summary>plan</summary>",
         "kept_items_brief":[["User",1,"a"],["Read",1,"a"],["Assistant",1,"b"],["Bash",1,"foo"],["Read",1,"b"]]}}"#)
     history(mut ui, [summary])
     assert tui_entry_body(ui.tape.entries[0], style) == [
-        "※ Context Compacted", "  plan", "  Kept uncompacted: Read x 2, Bash"
+        "※ context compacted", "  plan", "  kept uncompacted: Read x 2, Bash"
     ]
 }
 
@@ -180,7 +182,7 @@ test "ToolLongRunningEvent keeps the current tool active and suppresses Agent wa
     assert ui.tape.entries.is_empty()
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolLongRunningEvent","data":{"tool_name":"Bash","tool_call_id":"one","elapsed_seconds":300.9}}"#)))
     assert ui.tape.entries.len() == 1 && ui.tape.entries[0].kind == .Notice
-    assert ui.tape.entries[0].text == "Warning: Bash has been running for 5m00s"
+    assert ui.tape.entries[0].text == "warning: Bash has been running for 5m00s"
     assert ui.tape.calls.len() == 1
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolResultEvent","data":{"tool_call_id":"one","status":"success","result":"done"}}"#)))
     assert ui.tape.calls.is_empty() && ui.tape.entries.len() == 2
@@ -236,11 +238,11 @@ test "legacy rewind previews preserve the target and crop at Unicode character b
     for kind in ["RewindEntry", "RewindEvent"] {
         history(mut ui, [json.obj([("type", json.s(kind)), ("data", data.clone())])])
         let rows = tui_entry_body(ui.tape.entries[0], style)
-        assert tui_width(rows[0]) == style.width && rows[0].contains("Rewound to Checkpoint 3")
-        assert rows[2] == "  Discarded 5 messages"
-        assert rows[3] == "  Rationale:" && rows[4] == "    Why"
-        assert rows[5] == "  Returned to:" && rows[6] == "    **literal**"
-        assert rows[7] == "  Summary:" && rows[8] == "    First"
+        assert tui_width(rows[0]) == style.width && rows[0].contains("rewound to checkpoint 3")
+        assert rows[2] == "  discarded 5 messages"
+        assert rows[3] == "  rationale:" && rows[4] == "    Why"
+        assert rows[5] == "  returned to:" && rows[6] == "    **literal**"
+        assert rows[7] == "  summary:" && rows[8] == "    First"
     }
     let boundary = std.text.repeat("界", 200)
     assert tui_rewind_preview(boundary, 200) == boundary
@@ -255,11 +257,11 @@ test "interleaved agents keep separate parser tails and same-ID calls through ou
     for id in ["main","alpha","beta"] {
         apply_event(mut ui, .Text { session_id: id.clone(), text: "**$id" })
     }
-    assert tui_live_content(mut ui) == ["● **main", "▌ ● **alpha", "▌ ● **beta"]
+    assert tui_live_content(mut ui) == ["● **main", "", "▌ ● **alpha", "", "▌ ● **beta"]
     for id in ["beta", "alpha"] {
         apply_event(mut ui, .Text { session_id: id.clone(), text: "**" })
     }
-    assert tui_live_content(mut ui) == ["● **main", "▌ ● alpha", "▌ ● beta"]
+    assert tui_live_content(mut ui) == ["● **main", "", "▌ ● alpha", "", "▌ ● beta"]
     for id in ["alpha","beta"] {
         let args = json.obj([("file_path", json.s("$id.md"))])
         apply_event(mut ui, .Protocol(json.obj([("type", json.s("tool")), ("session_id", json.s(id)), ("name", json.s("Read")),

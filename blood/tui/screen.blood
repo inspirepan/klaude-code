@@ -33,9 +33,9 @@ priv fn tui_shortcuts(ui: Tui) -> Vec<str> {
     let theme = ui.style.theme
     let rows: Vec<str> = []
     for group in [
-        ("Input & Editing", "enter|send · next step while running\nalt-enter|queue for task end while running\nshift-enter / ctrl-j|insert a newline\nctrl-g|open external editor\nctrl-r|search input history\nctrl-v|paste image\nctrl-x / ctrl-c|clear input · ctrl-_ to undo"),
-        ("Navigation & Modes", "tab|toggle side question while busy\nshift-tab|cycle reasoning effort\nctrl-l|switch model & effort\nctrl-o|toggle expanded view\nctrl-t|fold or expand diffs & summaries\nesc / esc×2|interrupt / rewind\n↑ (empty) / alt-↑|move queued messages to input"),
-        ("Prefixes & Commands", "@|reference files\n/ · //|commands · skills\n! · ?|shell · shortcut help")
+        ("input & editing", "enter|send · next step while running\nalt-enter|queue for task end while running\nshift-enter / ctrl-j|insert a newline\nctrl-g|open external editor\nctrl-r|search input history\nctrl-v|paste image\nctrl-x / ctrl-c|clear input · ctrl-_ to undo"),
+        ("navigation & modes", "tab|toggle side question while busy\nshift-tab|cycle reasoning effort\nctrl-l|switch model & effort\nctrl-o|toggle expanded view\nctrl-t|fold or expand diffs & summaries\nesc / esc×2|interrupt / rewind\n↑ (empty) / alt-↑|move queued messages to input"),
+        ("prefixes & commands", "@|reference files\n/ · //|commands · skills\n! · ?|shell · shortcut help")
     ] {
         rows.push(tui_paint(theme, .Bold, "  ${group.0}"))
         for item in group.1.lines() {
@@ -44,7 +44,7 @@ priv fn tui_shortcuts(ui: Tui) -> Vec<str> {
         }
     }
     if ui.viewport.active {
-        rows.push(tui_paint(theme, .Bold, "  Alternate Screen"))
+        rows.push(tui_paint(theme, .Bold, "  alternate screen"))
         for item in [("pgup / pgdn", "scroll the transcript"), ("ctrl-home / ctrl-end", "top / follow output"),
             ("drag · ${tui_copy_keys(ui)}", "select · copy"), ("ctrl-]", "toggle native selection")] {
             tui_shortcut(mut rows, ui, item.0, item.1)
@@ -73,8 +73,8 @@ priv fn tui_queue_rows(ui: Tui) -> Vec<str> {
     let n = before.len() + after.len()
     if n == 0 { return [] }
     let label: Vec<str> = []
-    if before.len() > 0 { label.push("Next step: ${before.len()}") }
-    if after.len() > 0 { label.push("Task end: ${after.len()}") }
+    if before.len() > 0 { label.push("next step: ${before.len()}") }
+    if after.len() > 0 { label.push("task end: ${after.len()}") }
     let limit = tui_min(n, tui_max(1, tui_min(5, ui.screen.size.rows / 5)))
     if n > limit { label.push("${n - limit} more") }
     label.push(if ui.editor.text == "" { "↑ to edit" } else { "alt-↑ to edit" })
@@ -138,11 +138,11 @@ priv fn tui_footer_status(ui: Tui, width: u64) -> str {
     let theme = ui.style.theme
     if ui.viewport.selection is .Some(_) {
         let keys = tui_copy_keys(ui)
-        let full = "Selection · $keys to copy · esc to clear"
+        let full = "selection · $keys to copy · esc to clear"
         return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "$keys copy · esc clear" })
     }
     if ui.viewport.active && !ui.viewport.follow && ui.toast == "" {
-        let below = ui.viewport.rows.len().saturating_sub(ui.viewport.top + ui.viewport.page)
+        let below = tui_view_height(ui.viewport).saturating_sub(ui.viewport.top + ui.viewport.page)
         let full = "↑ ${tui_count_label(below, "line")} below · ctrl-end to follow"
         return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "↑ $below below · ctrl-end" })
     }
@@ -235,11 +235,11 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
         .Picker => tui_picker_rows(mut ui.picker, theme, area)
         .Questions if ui.question.kind is .Operation { .. } => tui_picker_rows(mut ui.picker, theme, area)
         .Questions => tui_question_rows(ui, area)
-        .Exit(stop) => tui_border(theme, size.cols, "Exit Klaude?", [
-            "Stop running tasks, save this session, and exit?",
-            if stop { "    Keep working" } else { tui_paint(theme, .Selected, "  → Keep working") },
-            if stop { tui_paint(theme, .Selected, "  → Stop tasks and exit") } else { "    Stop tasks and exit" },
-            "  ↑/↓ Select  enter Confirm  esc Cancel"
+        .Exit(stop) => tui_border(theme, size.cols, "exit Klaude?", [
+            "stop running tasks, save this session, and exit?",
+            if stop { "    keep working" } else { tui_paint(theme, .Selected, "  → keep working") },
+            if stop { tui_paint(theme, .Selected, "  → stop tasks and exit") } else { "    stop tasks and exit" },
+            "  ↑/↓ select  enter confirm  esc cancel"
         ])
         .Task => tui_task_rows(ui, area)
     }
@@ -261,25 +261,37 @@ priv fn tui_spinner(now: u64) -> str {
     dots[(now / 100) % dots.len()].clone()
 }
 
+priv fn tui_live_block(mut rows: Vec<str>, mut previous: TuiGroup, kind: TuiKind, lines: Vec<str>, style: TuiStyle, child: bool) {
+    if lines.is_empty() { return }
+    tui_begin_block(mut rows, mut previous, kind)
+    if child { tui_child_lines(mut rows, lines, style) } else { tui_append(mut rows, lines) }
+}
+
 priv fn tui_live_content(mut ui: Tui) -> Vec<str> {
     let style = ui.style
     let rows: Vec<str> = []
+    let previous = ui.screen.group
     for stream in mut ui.tape.live {
         let child = stream.child != ""
         if child && !style.expanded { continue }
-        if stream.thinking != "" && style.expanded {
-            let lines = tui_thinking_rows(stream.thinking, style)
-            if child { tui_child_lines(mut rows, lines, style) } else { rows.append_move(move lines) }
+        if stream.thinking != "" && (ui.viewport.active || style.expanded) {
+            let lines = tui_thinking_rows(stream.thinking, style, stream.text != "")
+            tui_live_block(mut rows, mut previous, .Thinking, lines, style, child)
         }
         if stream.text == "" { continue }
         let cache = std.mem.replace(mut stream.markdown, .None) ?? TuiLiveMarkdown {}
         tui_live_markdown(mut cache, stream.text, style, ui.screen.replay)
-        if child { tui_child_lines(mut rows, cache.rows, style) } else { tui_append(mut rows, cache.rows) }
+        tui_live_block(mut rows, mut previous, .Assistant, cache.rows, style, child)
         stream.markdown = .Some(move cache)
     }
     for entry in ui.tape.calls {
-        if entry.child == "" { rows.append_move(tui_tool_rows(entry, style, true)) }
-        else if style.expanded { tui_child_lines(mut rows, tui_tool_rows(entry, style, true), style) }
+        let child = entry.child != ""
+        if child && !style.expanded { continue }
+        tui_live_block(mut rows, mut previous, .Tool, tui_tool_rows(entry, style, true), style, child)
+    }
+    if ui.tape.shell != "" {
+        let lines = tui_shell_rows(ui.tape.shell, style, ui.tape.shell_lines)
+        tui_live_block(mut rows, mut previous, .Shell, lines, style, false)
     }
     rows
 }
@@ -294,9 +306,18 @@ priv fn tui_scrollback(mut ui: Tui) -> Vec<str> needs { std.sys.Fs } {
     }
     for i in ui.screen.rendered..ui.tape.entries.len() {
         if ui.viewport.active { ui.viewport.starts.push(ui.viewport.stable + rows.len()) }
-        let next = tui_render_entry(ui.tape.entries[i], ui.style, mut ui.screen.group, ui.tape.entries)
+        let entry = ui.tape.entries[i]
+        let next = tui_render_entry(entry, ui.style, mut ui.screen.group, ui.tape.entries, ui.viewport.active)
+        if ui.viewport.active && entry.kind == .Tool && entry.name == "Agent" && entry.child == "" &&
+            json.str(entry.data, "status") == "success" && !next.is_empty() {
+            let session = json.str(json.get(entry.data, "ui_extra"), "session_id")
+            if session != "" {
+                let header = if next[0] == "" { 1u64 } else { 0u64 }
+                ui.viewport.launches.put(session, ui.viewport.stable + rows.len() + header)
+            }
+        }
         tui_append(mut rows, next)
-        tui_picture_rows(mut ui.gallery, mut rows, ui.tape.entries[i], ui.style, ui.viewport.stable)
+        tui_picture_rows(mut ui.gallery, mut rows, entry, ui.style, ui.viewport.stable)
     }
     ui.screen.rendered = ui.tape.entries.len()
     rows
@@ -309,7 +330,8 @@ priv fn tui_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     let stable = tui_scrollback(mut ui)
     let prompt = tui_prompt(mut ui)
     let live = tui_live_content(mut ui)
-    tui_append(mut live, tui_activity_rows(ui, now, size.rows.saturating_sub(prompt.lines.len())))
+    let has_content = ui.screen.group != .Empty || !live.is_empty()
+    tui_append(mut live, tui_activity_rows(ui, now, size.rows.saturating_sub(prompt.lines.len()), has_content))
     let n = tui_min(live.len(), size.rows.saturating_sub(prompt.lines.len()))
     let room = size.rows.saturating_sub(n + prompt.lines.len())
     let out = "\x1b[?2026h\x1b[?25l\x1b[?7l"

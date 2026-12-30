@@ -133,7 +133,8 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
     if background { return true }
     c.aux.warmer.cancel("conversation context changed")
     c.run.purpose = .Compact
-    c.notify(if mode is .Rewind(_) { "Summarizing history…" } else { "Compacting context…" })
+    let status = if mode is .Rewind(_) { "Summarizing history…" } else { "Compacting context…" }
+    c.notify(notice_label(c, status))
     true
 }
 
@@ -150,7 +151,8 @@ priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { E
         c.close_summary()
         c.run.skip_threshold = true
         c.run.purpose = .Reply
-        c.notify("Compaction failed, continuing without compaction: $message", true)
+        let label = notice_label(c, "Compaction failed")
+        c.notify("$label, continuing without compaction: $message", true)
         let _ = c.turn.accept(.NextStep)
         return
     }
@@ -177,7 +179,7 @@ priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) n
     c.run.cache.reset()
     json.remove(mut c.session.meta, "last_request_usage")
     c.run.prompt.system = ""
-    c.notify("Context compacted.")
+    c.notify(notice_label(c, "Context compacted."))
     if mode == .Manual { c.end_turn(.Completed); return }
     if mode == .Overflow && c.run.recovery.retry_step(cause) is .Some(error) {
         c.end_turn(.Failed(error))

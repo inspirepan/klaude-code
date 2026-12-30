@@ -3,20 +3,20 @@ namespace tui
 priv fn tui_mark(name: str) -> (str, str) {
     match name {
         "Bash" => ("$$", "Bash")
-        "ManageShell" => ("$$", "Shell")
-        "ManageTasks" => ("◈", "Tasks")
-        "TodoWrite" => ("◈", "Update To-Dos")
+        "ManageShell" => ("$$", "shell")
+        "ManageTasks" => ("◈", "tasks")
+        "TodoWrite" => ("◈", "update to-dos")
         "Agent" | "Task" => ("◈", "Agent")
-        "ListPeers" => ("◈", "Peers")
-        "MessagePeer" => ("›", "Message Peer")
+        "ListPeers" => ("◈", "peers")
+        "MessagePeer" => ("›", "message peer")
         "Read" => ("→", "Read")
-        "LookAt" => ("◎", "Look")
+        "LookAt" => ("◎", "look")
         "Edit" => ("±", "Edit")
         "Write" => ("+", "Write")
-        "ApplyPatch" | "apply_patch" => ("±", "Patch")
-        "WebFetch" => ("→", "Fetch")
-        "WebSearch" => ("✱", "Search")
-        "AskUserQuestion" => ("◉", "Agent has a question for you")
+        "ApplyPatch" | "apply_patch" => ("±", "patch")
+        "WebFetch" => ("→", "fetch")
+        "WebSearch" => ("✱", "search")
+        "AskUserQuestion" => ("◉", "agent has a question for you")
         _ => ("⚒", tui_single(name))
     }
 }
@@ -42,15 +42,8 @@ priv fn tui_subject(entry: TuiEntry, style: TuiStyle) -> str {
     if entry.name == "ManageTasks" || entry.name == "ManageShell" {
         let action = json.str(args, "action")
         let task = json.str(args, "task_id")
-        let label = match action {
-            "wait" => "Wait"
-            "output" => "Output"
-            "list" => "List"
-            "stop" => "Stop"
-            _ => action.clone()
-        }
-        if task == "" || action == "list" { return label }
-        return "$label ${tui_clip(task, 9).trim_matches("…")}"
+        if task == "" || action == "list" { return action }
+        return "$action ${tui_clip(task, 9).trim_matches("…")}"
     }
     if entry.name == "AskUserQuestion" {
         let titles: Vec<str> = []
@@ -91,7 +84,7 @@ priv fn tui_todo(data: std.json.Value, style: TuiStyle) -> Vec<str> {
     for item in todos {
         if json.str(item, "status") == "completed" { completed += 1 }
     }
-    rows.push(tui_paint(style.theme, .Purple, "  ◈ Update To-Dos  $completed/${todos.len()}"))
+    rows.push(tui_paint(style.theme, .Purple, "  ◈ update to-dos  $completed/${todos.len()}"))
     for item in todos {
         let status = json.str(item, "status")
         let mark = if status == "completed" { "✓" } else if status == "in_progress" { "●" } else { "○" }
@@ -214,7 +207,9 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
         let desc = tui_single(json.str(entry.args, "description"))
         let text = tui_paint(theme, .BoldPurple, title)
         if desc != "" { text.push(" ${tui_paint(theme, .Reference, desc)}") }
-        return ["${tui_tool_prefix(theme, "◈", "Launch")}$text${tui_paint(theme, .DimGrey, " · in background")}"]
+        let prefix = if style.width < 50 { tui_paint(theme, .Dim, "  ◈ ") } else { tui_tool_prefix(theme, "◈", "launch") }
+        let suffix = if json.str(extra, "session_id") == "" { tui_paint(theme, .DimGrey, " · in background") } else { "" }
+        return ["$prefix$text$suffix"]
     }
     if entry.name == "TodoWrite" && !active && json.str(entry.data, "status") != "error" {
         if json.str(extra, "type") == "todo_list" { return tui_tool_extra(extra, style) }
@@ -222,7 +217,7 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     }
     let rows: Vec<str> = []
     let (mark, label) = tui_mark(entry.name)
-    if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "Skill" }
+    if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "skill" }
     let status = json.str(entry.data, "status")
     let exit_code = if json.has(extra, "exit_code") { json.i64(extra, "exit_code") } else { json.i64(entry.data, "exit_code") }
     let failed = status == "error" || status == "aborted" || exit_code != 0

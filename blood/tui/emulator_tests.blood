@@ -54,7 +54,8 @@ test "alternate welcome gives its space to the first turn and returns only with 
         assert !tui_grid_contains(term, "Klaude Code") && !tui_grid_contains(term, "available skill")
         assert term.row_text(0).starts_with("❯ 你好") && term.row_text(1).trim() == ""
         assert term.row_text(2).starts_with("● 今天想做点什么？")
-        assert term.row_text(3).starts_with("  5s · ↑18.3k ↓12")
+        assert term.row_text(3).trim() == ""
+        assert term.row_text(4).starts_with("  5s · ↑18.3k ↓12")
         assert term.cursor().row == prompt && ui.viewport.starts[0] == 0
         let compact = ui.viewport.rows.clone()
         status(mut ui, json.parse(r#"{"expanded":true}"#))
@@ -119,6 +120,134 @@ test "TUI main screen preserves the transcript and removes the editor on exit" {
     }
 }
 
+test "Finder keeps the latest tool rows under its launch and separates thoughts from calls and reports" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        let term = vt.Terminal.new(24, 80)
+        history(mut ui, json.items(json.parse(r#"[
+            {"type":"user","text":"演示 Finder"},
+            {"type":"tool","name":"Agent","call_id":"launch","args":{"type":"finder","description":"定位入口"}},
+            {"type":"tool_result","call_id":"launch","status":"success","ui_extra":{"session_id":"a"}}
+        ]"#)))
+        set_busy(mut ui, true)
+        tasks(mut ui, [Task { task_id: "one", session_id: "a", status: "running" }])
+        apply_event(mut ui, .Thinking { session_id: "main", text: "等子任务" })
+        term.feed_str(tui_alt_frame(mut ui, 1))
+        assert term.row_text(2).contains("launch  Finder 定位入口") && term.row_text(3).trim() == ""
+        assert term.row_text(4).starts_with("∵ 等子任务") && term.row_text(5).trim() == ""
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","call_id":"w","name":"ManageTasks","args":{"action":"wait","task_id":"one"}}"#)))
+        for i in 1..6 {
+            apply_event(mut ui, .Protocol(json.obj([
+                ("type", json.s("tool")), ("session_id", json.s("a")), ("name", json.s("Read")),
+                ("call_id", json.s("file$i")), ("args", json.obj([("file_path", json.s("/work/$i.md"))]))
+            ])))
+            let result = if i == 4 { "error" } else { "success" }
+            apply_event(mut ui, .Protocol(json.obj([
+                ("type", json.s("tool_result")), ("session_id", json.s("a")), ("call_id", json.s("file$i")),
+                ("status", json.s(result)), ("text", json.s("private $i"))
+            ])))
+            term.feed_str(tui_alt_frame(mut ui, i + 1))
+            if i == 4 {
+                assert term.row_text(3).trim() == "→ Read  1.md" && term.row_text(6).trim() == "→ Read  4.md ✘"
+            }
+        }
+        assert term.row_text(3).trim() == "… 2 more tools" && term.row_text(4).contains("3.md")
+        for event in json.items(json.parse(r#"[
+            {"type":"tool","session_id":"other","call_id":"b","name":"Read","args":{"file_path":"elsewhere"}},
+            {"type":"tool","session_id":"a","call_id":"b","name":"Bash","args":{"command":"pwd"}}
+        ]"#)) { apply_event(mut ui, .Protocol(event.clone())) }
+        term.feed_str(tui_alt_frame(mut ui, 7))
+        assert term.row_text(3).trim() == "… 3 more tools" && term.row_text(4).trim() == "→ Read  4.md ✘"
+        assert term.row_text(5).trim() == "→ Read  5.md" && term.row_text(6).trim() == "$$ Bash  pwd …"
+        assert term.row_text(7).trim() == "" && term.row_text(8).starts_with("∵ 等子任务")
+        assert term.row_text(9).trim() == "" && term.row_text(10).contains("tasks   wait one")
+        assert !tui_grid_contains(term, "private") && !tui_grid_contains(term, "elsewhere")
+        for event in json.items(json.parse(r#"[
+            {"type":"tool_result","session_id":"a","call_id":"b","status":"success","text":"/work"},
+            {"type":"tool_result","call_id":"w","status":"success","ui_extra":{"type":"control","data":{"tasks":[
+                {"ref":{"task_id":"one","kind":"agent","session_id":"a"},"agent_type":"finder","description":"定位入口",
+                 "status":"completed","result":{"summary":"找到入口"}}
+            ]}}},
+            {"type":"thinking","text":"整理结果"},
+            {"type":"text_end"},
+            {"type":"assistant","text":"检查完成"}
+        ]"#)) { apply_event(mut ui, .Protocol(event.clone())) }
+        tasks(mut ui, [])
+        set_busy(mut ui, false)
+        term.feed_str(tui_alt_frame(mut ui, 8))
+        assert !tui_grid_contains(term, "more tools") && !tui_grid_contains(term, "pwd")
+        assert term.row_text(6).contains("tasks   waiting for 定位入口") && term.row_text(7).contains("Finder 定位入口 ✓")
+        assert term.row_text(8).contains("找到入口") && term.row_text(9).trim() == ""
+        assert term.row_text(10).starts_with("∵ 整理结果") && term.row_text(11).trim() == ""
+        assert term.row_text(12).starts_with("● 检查完成")
+    }
+}
+
+test "alternate thinking keeps three trailing rows and folds when the answer starts" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        let term = vt.Terminal.new(24, 80)
+        history(mut ui, [json.parse(r#"{"type":"user","text":"查一下"}"#)])
+        set_busy(mut ui, true)
+        let thought = "**查看依赖**\n第一步\n第二步\n第三步\n第四步"
+        apply_event(mut ui, .Thinking { session_id: "main", text: thought.clone() })
+        term.feed_str(tui_alt_frame(mut ui, 1))
+        let prompt = term.cursor().row
+        assert !tui_grid_contains(term, "第一步") && !tui_grid_contains(term, "查看依赖")
+        assert term.row_text(2).trim_end() == "∵ 第二步"
+        assert term.row_text(3).trim_end() == "  第三步" && term.row_text(4).trim_end() == "  第四步"
+        assert term.row_text(6).contains("thinking…")
+        apply_event(mut ui, .Text { session_id: "main", text: "结果" })
+        term.feed_str(tui_alt_frame(mut ui, 2))
+        assert term.row_text(2).trim_end() == "∵ 查看依赖" && term.row_text(3).trim() == ""
+        assert term.row_text(4).starts_with("● 结果") && term.row_text(6).contains("working…")
+        assert !tui_grid_contains(term, "第四步") && term.cursor().row == prompt
+        set_busy(mut ui, false)
+        term.feed_str(tui_alt_frame(mut ui, 3))
+        let compact = ui.viewport.rows.clone()
+        assert compact.len() == 5 && compact[2] == "∵ 查看依赖" && compact[4] == "● 结果"
+        status(mut ui, json.parse(r#"{"expanded":true}"#))
+        term.feed_str(tui_alt_frame(mut ui, 4))
+        assert tui_grid_contains(term, "第一步") && tui_grid_contains(term, "第四步")
+        status(mut ui, json.parse(r#"{"expanded":false}"#))
+        term.feed_str(tui_alt_frame(mut ui, 5))
+        assert ui.viewport.rows == compact && ui.tape.entries[1].text == thought
+    }
+}
+
+test "pinned queue and task controls leave room for the last line on a full screen" {
+    provide { std.sys.MemFs } {
+        for (patch, label, count) in [
+            (r#"{"queue":["检查另一个入口"]}"#, "next step:", 2u64),
+            (r#"{"session_status":{"owned":{"active_shells":1}}}"#, "1 background shell running", 1u64)
+        ] {
+            for alt in [true, false] {
+                for height in [18u64, 6 + count] {
+                    let ui = new("", "/work", "main")
+                    ui.viewport.active = alt
+                    ui.style.theme = .Plain
+                    status(mut ui, json.parse(patch))
+                    let body = "${std.text.repeat("上文\n\n", 24)}最后一行"
+                    history(mut ui, [json.obj([("type", json.s("assistant")), ("text", json.s(body))])])
+                    let term = vt.Terminal.new(height, 64)
+                    tui_resize(mut ui, TuiSize { rows: height, cols: 64 })
+                    term.feed_str(if alt { tui_alt_frame(mut ui, 1) } else { tui_frame(mut ui, 1) })
+                    let control = height - tui_prompt(mut ui).lines.len() - count
+                    assert term.row_text(control).contains(label)
+                    if control > 1 {
+                        assert term.row_text(control - 1).trim() == ""
+                        assert term.row_text(control - 2).contains("最后一行")
+                    } else { assert term.row_text(0).contains("最后一行") }
+                }
+            }
+        }
+    }
+}
+
 test "TUI separates streaming text from the spinner without hiding the last line on short screens" {
     provide { std.sys.MemFs } {
         for alt in [true, false] {
@@ -133,7 +262,7 @@ test "TUI separates streaming text from the spinner without hiding the last line
                 tui_resize(mut ui, TuiSize { rows: height, cols: 64 })
                 term.feed_str(if alt { tui_alt_frame(mut ui, height) } else { tui_frame(mut ui, height) })
                 let status = height - tui_prompt(mut ui).lines.len() - 1
-                assert term.row_text(status).contains("Working…")
+                assert term.row_text(status).contains("working…")
                 if status > 1 {
                     assert term.row_text(status - 1).trim() == ""
                     assert term.row_text(status - 2).contains("偶")
@@ -142,7 +271,7 @@ test "TUI separates streaming text from the spinner without hiding the last line
             apply_event(mut ui, .Protocol(json.parse(r#"{"type":"text_end"}"#)))
             set_busy(mut ui, false)
             term.feed_str(if alt { tui_alt_frame(mut ui, 20) } else { tui_frame(mut ui, 20) })
-            assert !tui_grid_contains(term, "Working…") && tui_grid_contains(term, "偶")
+            assert !tui_grid_contains(term, "working…") && tui_grid_contains(term, "偶")
             assert ui.tape.entries.len() == 1 && ui.tape.entries[0].text == body
         }
     }

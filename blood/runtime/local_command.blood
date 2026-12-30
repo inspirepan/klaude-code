@@ -63,7 +63,7 @@ pub fn Chat.start_local(mut c: Chat, text: str) -> bool needs { Engine } {
     let command = text[text.next_grapheme(0)..].trim_start()
     if command == "" { return true }
     if c.busy() || c.closing || c.session.fault != "" {
-        c.notify("This command cannot be queued; press esc to interrupt first.")
+        c.notify("this command cannot be queued; press esc to interrupt first.")
         return true
     }
     if !c.turn.schedule(kc.id(), .Operator) || !c.turn.accept(.Begin) { return true }

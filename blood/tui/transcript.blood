@@ -193,7 +193,7 @@ priv fn tui_finish_stream(mut tape: TuiTape, child: str) {
 
 priv fn tui_slow_tool(mut tape: TuiTape, child: str, name: str, seconds: u64) {
     if name == "Agent" { return }
-    tui_notice(mut tape, child, "Warning: $name has been running for ${tui_duration(seconds)}", false)
+    tui_notice(mut tape, child, "warning: $name has been running for ${tui_duration(seconds)}", false)
 }
 
 priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
@@ -291,7 +291,7 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
             tui_flush(mut tape, child)
             tui_finish_calls(mut tape, child)
             if !json.has(data, "show_notice") || json.bool(data, "show_notice") {
-                tape.entries.push(TuiEntry { kind: .Interrupt, child, text: "Interrupted" })
+                tape.entries.push(TuiEntry { kind: .Interrupt, child, text: "interrupted" })
             }
         }
         "CompactionEntry" | "CompactionEndEvent" => {

@@ -144,7 +144,7 @@ priv fn tui_chosen(picker: TuiPicker) -> Option<TuiItem> {
 }
 
 priv fn tui_models(rows: Vec<std.json.Value>, query: str, current: str) -> TuiPicker {
-    let picker = TuiPicker { kind: .Model, title: "Switch Model" }
+    let picker = TuiPicker { kind: .Model, title: "switch model" }
     for row in rows {
         let id = strings.or_else(json.first(row, ["selector", "model_name", "model_id"]), tui_string(row))
         if id == "" { continue }
@@ -338,7 +338,7 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
             let speeds = model.speeds
             if layout.effort && efforts.len() > 1 {
                 let active = tui_model_level(model)
-                let slider = tui_paint(theme, .Grey, "  Effort  ")
+                let slider = tui_paint(theme, .Grey, "  effort  ")
                 slider.push(tui_paint(theme, if efforts[0] == active { .Rule } else { .Blue }, "‹ "))
                 for level in efforts {
                     let selected = active == level
@@ -348,7 +348,7 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
                 slider.push(tui_paint(theme, if efforts[efforts.len() - 1] == active { .Rule } else { .Blue }, "›"))
                 if tui_width(slider) > width {
                     let chosen = tui_single(strings.or_else(active, "default"))
-                    slider = "${tui_paint(theme, .Grey, "  Effort  ")}‹ ${tui_paint(theme, .BoldYellow, chosen)} ›"
+                    slider = "${tui_paint(theme, .Grey, "  effort  ")}‹ ${tui_paint(theme, .BoldYellow, chosen)} ›"
                 }
                 effort = move slider
             }
@@ -356,13 +356,13 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
                 let active = if speeds.contains(picker.speed) { tui_single(picker.speed) } else { "standard" }
                 let choices: Vec<str> = ["standard"]
                 choices.append_cloned(speeds)
-                speed = tui_paint(theme, .Grey, "  Speed   ")
+                speed = tui_paint(theme, .Grey, "  speed   ")
                 for choice in choices {
                     if choice != "standard" { speed.push(tui_paint(theme, .Rule, " · ")) }
                     speed.push(tui_paint(theme, if choice == active { .BoldYellow } else { .Grey }, tui_single(choice)))
                 }
                 if tui_width(speed) > width {
-                    speed = "${tui_paint(theme, .Grey, "  Speed   ")}${tui_paint(theme, .BoldYellow, active)}"
+                    speed = "${tui_paint(theme, .Grey, "  speed   ")}${tui_paint(theme, .BoldYellow, active)}"
                 }
             }
         }
@@ -408,7 +408,7 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
             rows.push(tui_paint(theme, .Grey, "     ${tui_single(item.detail)}"))
         }
     }
-    if picker.visible.len() == 0 { rows.push(tui_paint(theme, .Dim, "  No matches")) }
+    if picker.visible.len() == 0 { rows.push(tui_paint(theme, .Dim, "  no matches")) }
     if picker.kind == .Model {
         for _ in rows.len()..cap + 1 { rows.push("") }
         if size.rows < 5 { return [tui_clip(rows[1], size.cols)] }

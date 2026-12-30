@@ -6,6 +6,11 @@ priv struct TuiPoint { row: u64, col: u64 }
 @derive(Copy)
 priv struct TuiSelection { anchor: TuiPoint, end: TuiPoint, dragging: bool }
 
+priv struct TuiProgress {
+    row: u64
+    lines: Vec<str>
+}
+
 priv struct TuiViewport {
     active: bool = false
     mouse: bool = true
@@ -14,6 +19,8 @@ priv struct TuiViewport {
     page: u64 = 0
     rows: Vec<str> = []
     starts: Vec<u64> = []
+    launches: Map<str, u64> = Map.new()
+    progress: Vec<TuiProgress> = []
     stable: u64 = 0
     previous: Vec<str> = []
     selection: Option<TuiSelection> = .None
@@ -23,8 +30,50 @@ priv fn tui_mouse_mode(enabled: bool) -> str {
     if enabled { "\x1b[?1002h\x1b[?1006h" } else { "\x1b[?1006l\x1b[?1002l" }
 }
 
+priv fn tui_display_row(progress: Vec<TuiProgress>, source: u64, offset: u64 = 0) -> u64 {
+    let row = source
+    for group in progress {
+        if group.row > source { break }
+        if group.row == source { return row + tui_min(offset, group.lines.len() - 1) }
+        row += group.lines.len() - 1
+    }
+    row
+}
+
+priv fn tui_source_row(progress: Vec<TuiProgress>, display: u64) -> (u64, u64) {
+    let row = display
+    for group in progress {
+        if row < group.row { break }
+        if row < group.row + group.lines.len() { return (group.row, row - group.row) }
+        row -= group.lines.len() - 1
+    }
+    (row, 0)
+}
+
+priv fn tui_set_progress(mut view: TuiViewport, move groups: Vec<TuiProgress>) {
+    if groups.is_empty() && view.progress.is_empty() { return }
+    groups.sort_by { a, b => a.row.cmp(b.row) }
+    if !view.follow {
+        let (row, offset) = tui_source_row(view.progress, view.top)
+        view.top = tui_display_row(groups, row, offset)
+    }
+    if view.selection is .Some(selection) {
+        let (a, start) = tui_source_row(view.progress, selection.anchor.row)
+        let (b, end) = tui_source_row(view.progress, selection.end.row)
+        let updated = selection
+        updated.anchor.row = tui_display_row(groups, a, start)
+        updated.end.row = tui_display_row(groups, b, end)
+        view.selection = .Some(updated)
+    }
+    view.progress = move groups
+}
+
+priv fn tui_view_height(view: TuiViewport) -> u64 {
+    tui_display_row(view.progress, view.rows.len())
+}
+
 priv fn tui_scroll(mut view: TuiViewport, down: bool, amount: u64) {
-    let bottom = view.rows.len().saturating_sub(view.page)
+    let bottom = tui_view_height(view).saturating_sub(view.page)
     view.top = if down { tui_min(bottom, view.top.saturating_add(amount)) } else { view.top.saturating_sub(amount) }
     view.follow = view.top == bottom
 }
@@ -52,12 +101,20 @@ priv fn tui_selection_offsets(text: str, row: u64, selection: TuiSelection) -> (
     (tui_min(start, at), at)
 }
 
+priv fn tui_view_text(view: TuiViewport, i: u64) -> str {
+    let (row, offset) = tui_source_row(view.progress, i)
+    for group in view.progress {
+        if group.row == row { return group.lines[offset].clone() }
+    }
+    if row < view.rows.len() { view.rows[row].clone() } else { "" }
+}
+
 priv fn tui_selected_text(view: TuiViewport) -> str {
     let .Some(selection) = view.selection else { return "" }
     let (a, b) = tui_selection_order(selection)
     let lines: Vec<str> = []
-    for i in a.row..tui_min(b.row.saturating_add(1), view.rows.len()) {
-        let text = tui_plain(view.rows[i])
+    for i in a.row..tui_min(b.row.saturating_add(1), tui_view_height(view)) {
+        let text = tui_plain(tui_view_text(view, i))
         let (start, end) = tui_selection_offsets(text, i, selection)
         lines.push(text[start..end].trim_end())
     }
@@ -65,8 +122,7 @@ priv fn tui_selected_text(view: TuiViewport) -> str {
 }
 
 priv fn tui_view_line(view: TuiViewport, i: u64) -> str {
-    if i >= view.rows.len() { return "" }
-    let row = view.rows[i]
+    let row = tui_view_text(view, i)
     if view.selection is .Some(selection) {
         let text = tui_plain(row)
         let (from, to) = tui_selection_offsets(text, i, selection)
@@ -74,7 +130,7 @@ priv fn tui_view_line(view: TuiViewport, i: u64) -> str {
             return "${text[0..from]}\x1b[7m${text[from..to]}\x1b[0m${text[to..]}"
         }
     }
-    row.clone()
+    row
 }
 
 priv fn tui_mouse(mut view: TuiViewport, button: u64, col: u64, row: u64, release: bool) {
@@ -83,13 +139,13 @@ priv fn tui_mouse(mut view: TuiViewport, button: u64, col: u64, row: u64, releas
         tui_scroll(mut view, button & 1 != 0, 3)
         return
     }
-    if button & 3 != 0 || view.rows.len() == 0 { return }
+    if button & 3 != 0 || view.rows.is_empty() { return }
     if !release && button & 32 == 0 && row >= view.page {
         view.selection = .None
         return
     }
     let point = TuiPoint {
-        row: tui_min(view.rows.len() - 1, view.top + tui_min(row, view.page.saturating_sub(1))), col
+        row: tui_min(tui_view_height(view) - 1, view.top + tui_min(row, view.page.saturating_sub(1))), col
     }
     if button & 32 == 0 && !release {
         view.selection = .Some(TuiSelection { anchor: point, end: point, dragging: true })
@@ -111,7 +167,7 @@ priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
         ui.viewport.mouse = !ui.viewport.mouse
         ui.viewport.selection = .None
         kc.out(tui_mouse_mode(ui.viewport.mouse))
-        let hint = if ui.viewport.mouse { "Mouse scrolling enabled" } else { "Native selection · ctrl-] for mouse scrolling" }
+        let hint = if ui.viewport.mouse { "mouse scrolling enabled" } else { "native selection · ctrl-] for mouse scrolling" }
         tui_toast(mut ui, hint, now)
         return true
     }
@@ -172,10 +228,12 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     let size = ui.screen.size
     let reflow = ui.screen.replay
     let clear = if reflow { tui_clear_images(mut ui.gallery) } else { "" }
+    if reflow { tui_set_progress(mut ui.viewport, []) }
     let anchor = if reflow && !ui.viewport.follow { tui_reflow_anchor(ui.viewport) } else { (0u64, 0u64) }
     if reflow {
         ui.viewport.stable = 0
         ui.viewport.starts = []
+        ui.viewport.launches.clear()
         ui.viewport.selection = .None
         ui.viewport.previous = []
     } else if !ui.style.expanded && ui.screen.rendered == 0 && !ui.tape.entries.is_empty() {
@@ -189,26 +247,27 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     for line in move stable { ui.viewport.rows.push(line) }
     ui.viewport.stable = ui.viewport.rows.len()
     let live = tui_live_content(mut ui)
-    if live.len() > 0 && (ui.tape.live[0].text != "" || ui.screen.group != .Tools) { ui.viewport.rows.push("") }
     for line in move live { ui.viewport.rows.push(line) }
     if reflow && !ui.viewport.follow {
         let (i, offset) = anchor
         if i < ui.viewport.starts.len() { ui.viewport.top = ui.viewport.starts[i] + offset }
     }
+    tui_update_launches(mut ui.viewport, ui.tasks, ui.live.work, ui.style, ui.tape)
     let prompt = tui_prompt(mut ui)
-    let activity = tui_activity_rows(ui, now, size.rows.saturating_sub(prompt.lines.len()))
-    let n = tui_min(activity.len(), size.rows.saturating_sub(prompt.lines.len()))
-    let page = size.rows.saturating_sub(prompt.lines.len() + n)
-    let previous_page = ui.viewport.page
+    let room = size.rows.saturating_sub(prompt.lines.len())
+    let (activity, controls) = tui_activity_layout(ui, now, room, !ui.viewport.rows.is_empty())
+    let n = tui_min(controls.len(), room)
+    let page = room - n
+    ui.viewport.rows.append_move(move activity)
     ui.viewport.page = page
-    let bottom = ui.viewport.rows.len().saturating_sub(page)
+    let bottom = tui_view_height(ui.viewport).saturating_sub(page)
     if ui.viewport.follow || ui.viewport.top > bottom { ui.viewport.top = bottom }
-    if !ui.viewport.follow && page != previous_page && ui.surface == .Prompt {
+    if !ui.viewport.follow && ui.surface == .Prompt {
         prompt = tui_prompt(mut ui)
     }
     let screen: Vec<str> = []
     for i in 0..page { screen.push(tui_view_line(ui.viewport, ui.viewport.top + i)) }
-    for i in activity.len() - n..activity.len() { screen.push(activity[i].clone()) }
+    for i in controls.len() - n..controls.len() { screen.push(controls[i].clone()) }
     let cursor = screen.len() + prompt.row + 1
     tui_append(mut screen, prompt.lines)
     let out = "\x1b[?2026h\x1b[?25l\x1b[?7l"
@@ -219,7 +278,9 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
         out.push("\x1b[${i + 1};1H\x1b[2K${tui_clip(screen[i], size.cols)}\x1b[0m")
     }
     for i in 0..ui.gallery.pictures.len() {
-        out.push(tui_place_picture(mut ui.gallery.pictures[i], ui.viewport.top, ui.viewport.page, false))
+        let start = ui.gallery.pictures[i].start
+        let shift = tui_display_row(ui.viewport.progress, start) - start
+        out.push(tui_place_picture(mut ui.gallery.pictures[i], ui.viewport.top, ui.viewport.page, false, shift))
     }
     ui.viewport.previous = screen
     ui.screen.replay = false

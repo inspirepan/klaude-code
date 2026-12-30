@@ -45,11 +45,11 @@ test "inspector status separates currencies, preserves individual runs and sorts
         let text = tui_test_stats(stats, width)
         tui_inspect_check(text, width)
         let flat = std.text.join(std.text.split_whitespace(text), " ")
-        for metric in ["Session status", "Total cost CNY 3.0000 + USD 5.2300 (1 unknown)",
-            "Main agent · USD 1.0000", "Sub-agents · 5 runs", "主模型 via OpenRouter / Amazon Bedrock",
+        for metric in ["session status", "total cost CNY 3.0000 + USD 5.2300 (1 unknown)",
+            "main agent · USD 1.0000", "sub-agents · 5 runs", "主模型 via OpenRouter / Amazon Bedrock",
             "in 5k", "cache 20k", "cache write 5k", "out 1.5k", "thought 500", "ctx 1k/9k (11.1%)",
             "29m55s", "23.9 tok/s", "49 steps", "1,234 user", "5 assistant", "3 calls", "2 results",
-            "in 4m 30s", "est. savings $$0.075", "Usage unavailable", "running usage excluded"] {
+            "in 4m 30s", "est. savings $$0.075", "usage unavailable", "running usage excluded"] {
             assert flat.contains(metric)
         }
         assert !text.contains("hidden-model") && !text.contains("do-not-count-twice")
@@ -66,22 +66,22 @@ test "inspector status separates currencies, preserves individual runs and sorts
 
 test "inspector status distinguishes empty, older records, warm-only usage and raw Bedrock counts" {
     let empty = tui_test_stats(json.obj([]), 40)
-    assert empty.contains("Total cost  unavailable") && empty.contains("No settled usage") && empty.contains("No settled runs")
+    assert empty.contains("total cost  unavailable") && empty.contains("no settled usage") && empty.contains("no settled runs")
     let warm = tui_test_stats(json.parse(r#"{"usage":{"total_tokens":100,"input_cost":3},
         "cache_warm_usage":[{"input_cost":3}],"cache_warming":{"mode":"streaming","state":"inactive",
         "reason":"低于阈值","expected_savings":0.075}}"#), 40)
-    assert warm.contains("Total cost  USD 3.0000") && warm.contains("inactive (低于阈值)")
+    assert warm.contains("total cost  USD 3.0000") && warm.contains("inactive (低于阈值)")
     assert !warm.contains("est. savings") && !warm.contains("legacy")
     let old = tui_test_stats(json.parse(r#"{"by_model":[{"model_name":"兼容模型","provider":"old-provider",
         "usage":{"input_tokens":20,"cached_tokens":70,"cache_write_tokens":10,"output_tokens":5,
         "reasoning_tokens":6,"context_size":10,"context_limit":100000,"input_cost":1}}]}"#), 80)
-    assert old.contains("Agent attribution unavailable (legacy)") && old.contains("兼容模型 via old-provider")
+    assert old.contains("agent attribution unavailable (legacy)") && old.contains("兼容模型 via old-provider")
     assert old.contains("in 20 · cache 70 (70%) · cache write 10 · out 0 · thought 6")
-    assert !old.contains("ctx ") && !old.contains("Main agent")
+    assert !old.contains("ctx ") && !old.contains("main agent")
     let total = tui_test_stats(json.parse(r#"{"usage":{"total_tokens":100,"currency":"EUR","input_cost":1}}"#), 40)
-    assert total.contains("All agents") && total.contains("Total cost  EUR 1.0000")
+    assert total.contains("all agents") && total.contains("total cost  EUR 1.0000")
     let raw = tui_test_stats(json.parse(r#"{"usage":{"input_tokens":20,"output_tokens":6}}"#), 40)
-    assert raw.contains("All agents") && raw.contains("in 20 · out 6") && raw.contains("1 unknown")
+    assert raw.contains("all agents") && raw.contains("in 20 · out 6") && raw.contains("1 unknown")
     assert tui_inspect_cost(json.parse(r#"{"input_cost":0}"#)).is_none()
 }
 
@@ -100,12 +100,12 @@ test "inspector context allocates only occupied cells and keeps reserve separate
     assert tui_inspect_cells(categories, 200000, 38) == "◆███▒▒▒▒${std.text.repeat("·", 30)}"
     let report = flow.ContextUsage { used: 20000, limit: 200000, categories }
     let text = context_usage(report, 80)
-    assert text.contains("20k/200k tokens (10.0%)") && text.contains("Autocompact reserve")
-    assert text.contains("Estimated locally") && text.contains("80.0%")
+    assert text.contains("20k/200k tokens (10.0%)") && text.contains("autocompact reserve")
+    assert text.contains("estimated locally") && text.contains("80.0%")
     report.calibrated = true
     report.limit = 0
     let unknown = context_usage(report, 40)
-    assert !unknown.contains("%") && !unknown.contains("Estimated") && unknown.contains("limit unknown")
+    assert !unknown.contains("%") && !unknown.contains("estimated") && unknown.contains("limit unknown")
 }
 
 test "inspector wraps unicode paths and labels without leaking control sequences or dropping graphemes" {
@@ -126,9 +126,9 @@ test "inspector wraps unicode paths and labels without leaking control sequences
             assert compact.contains(model) && compact.contains(id) && compact.contains(path)
             assert view.count("👩‍💻") == 15 && view.count("é") == 15
             assert !view.contains("hidden") && !view.contains("[31m")
-            if view.starts_with("Session status") { assert compact.contains(events) }
+            if view.starts_with("session status") { assert compact.contains(events) }
             else {
-                assert compact.contains("1.5k/1ktokens(150.0%)") && compact.contains("Memoryfiles·2files·2ktokens")
+                assert compact.contains("1.5k/1ktokens(150.0%)") && compact.contains("memoryfiles·2files·2ktokens")
                 assert compact.contains("AGENTS.md1.5k") && compact.contains("README500")
             }
         }

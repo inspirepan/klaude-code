@@ -95,10 +95,10 @@ priv fn tui_picture_rows(mut gallery: TuiGallery, mut rows: Vec<str>, entry: Tui
     for path in tui_picture_paths(entry) {
         if path == "" { continue }
         let file = if std.path.is_abs(path) { path.clone() } else { std.path.join(style.work_dir, path) }
-        let fallback = "  [[Image: ${tui_single(path)}]]"
+        let fallback = "  [[image: ${tui_single(path)}]]"
         if gallery.enabled {
             let body = std.sys.Fs.read_regular_bounded(file, 67_108_864) ?? {
-                rows.push("  Image not found: ${tui_single(path)}")
+                rows.push("  image not found: ${tui_single(path)}")
                 continue
             }
             if image.probe(body.view_of(), image.Caps {}) is .Some(header) {
@@ -148,10 +148,11 @@ priv fn tui_kitty_chunks(control: str, data: str) -> str {
     out
 }
 
-priv fn tui_place_picture(mut pic: TuiPicture, top: u64, page: u64, inline: bool) -> str needs { std.sys.Fs } {
-    let begin = tui_max(top, pic.start)
-    let end = tui_min(top + page, pic.start + pic.rows)
-    let stamp = if begin < end { "${begin - top},${begin - pic.start},${end - begin}" } else { "" }
+priv fn tui_place_picture(mut pic: TuiPicture, top: u64, page: u64, inline: bool, shift: u64 = 0) -> str needs { std.sys.Fs } {
+    let start = pic.start + shift
+    let begin = tui_max(top, start)
+    let end = tui_min(top + page, start + pic.rows)
+    let stamp = if begin < end { "${begin - top},${begin - start},${end - begin}" } else { "" }
     if stamp == pic.shown { return "" }
     let out = ""
     if pic.shown != "" { out.push("\x1b_Ga=d,d=i,i=${pic.id},q=2;\x1b\\") }
@@ -159,11 +160,11 @@ priv fn tui_place_picture(mut pic: TuiPicture, top: u64, page: u64, inline: bool
     if begin >= end { return out }
     if !inline { out.push("\x1b[${begin - top + 1};1H") }
     let payload = if pic.sent { "" } else { tui_picture_payload(mut pic) }
-    if !pic.sent && payload == "" { return "$out[[Image unavailable]]" }
+    if !pic.sent && payload == "" { return "$out[[image unavailable]]" }
     let ctrl = "i=${pic.id},q=2,c=${pic.cols},r=${end - begin},C=1"
     if end - begin != pic.rows {
-        let y = (begin - pic.start) * pic.height / pic.rows
-        let bottom = (end - pic.start) * pic.height / pic.rows
+        let y = (begin - start) * pic.height / pic.rows
+        let bottom = (end - start) * pic.height / pic.rows
         ctrl.push(",y=$y,h=${tui_max(1, bottom - y)}")
     }
     if pic.sent { out.push("\x1b_Ga=p,$ctrl;\x1b\\") }

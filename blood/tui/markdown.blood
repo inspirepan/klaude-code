@@ -224,7 +224,7 @@ priv fn tui_diagram(body: str, width: u64, theme: TuiTheme) -> Vec<str> {
     rows.push(tui_paint(theme, .Rule, "╰${std.text.repeat("─", n + 2)}╯"))
     if graph != "" {
         rows.push("")
-        let hint = "This diagram is too wide to draw here, so the source is shown instead."
+        let hint = "this diagram is too wide to draw here, so the source is shown instead."
         for line in tui_wrap_line(hint, width) { rows.push(tui_paint(theme, .Dim, line)) }
     }
     rows

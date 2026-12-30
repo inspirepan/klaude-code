@@ -49,6 +49,26 @@ priv fn tui_preference_fixture() -> runtime.Live
     live
 }
 
+test "TUI model notices keep selectors intact and leave ACP titles unchanged" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let live = tui_preference_fixture()?
+        for surface in [flow.Surface.Terminal, .Acp] {
+            live.chats[0].surface = surface
+            live.chats[0].model.pending = .Select("alpha:high:fast@Example")
+            live.apply_preferences(0)
+            live.chats[0].model.pending = .Select("Missing@Example")
+            live.apply_preferences(0)
+        }
+        let events = live.chats[0].terminal.events
+        assert events.len() == 2 && events[0] is .Notice { text: "model: Alpha:high:fast (Example)", .. }
+        assert events[1] is .Error { text: "model is unavailable: Missing@Example. use /model to choose another model.", .. }
+        assert live.chats[0].acp.frames == [
+            acp.notice("s", "Model: Alpha:high:fast (Example)"),
+            acp.notice("s", "Model is unavailable: Missing@Example. Use /model to choose another model.", .Error)
+        ]
+    }
+}
+
 test "TUI preferences redact secrets and preserve overrides across atomic provider changes" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let live = tui_preference_fixture()?

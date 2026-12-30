@@ -25,12 +25,12 @@ priv fn queue_task_command(mut c: runtime.Chat, action: tui.TaskCommand) needs {
             let raw = terminal_task_line(line) catch {
                 err => {
                     let op = line.split_whitespace().get(0) ?? ""
-                    c.notify("Tasks $op failed: ${err.message}", true)
+                    c.notify("tasks $op failed: ${err.message}", true)
                     return
                 }
             }
             let .Some(parsed) = raw else {
-                c.notify("Usage: /tasks [list | output TASK_ID [OFFSET [LIMIT]] | wait TASK_ID [OFFSET [LIMIT [WAIT_MS]]] | stop TASK_ID]", true)
+                c.notify("usage: /tasks [list | output TASK_ID [OFFSET [LIMIT]] | wait TASK_ID [OFFSET [LIMIT [WAIT_MS]]] | stop TASK_ID]", true)
                 return
             }
             parsed
@@ -46,8 +46,10 @@ priv fn queue_task_command(mut c: runtime.Chat, action: tui.TaskCommand) needs {
     c.terminal.queries.push(.{ command, target, since: std.sys.Clock.now() })
 }
 
-priv fn terminal_tool(tool: tasks.ToolActivity) -> tui.TaskTool {
-    tui.TaskTool { name: tool.name.clone(), summary: tool.summary.clone(), error: tool.status == .Some("error") }
+priv fn terminal_tool(tool: tasks.ToolActivity, active: bool) -> tui.TaskTool {
+    tui.TaskTool {
+        name: tool.name.clone(), summary: tool.summary.clone(), error: tool.status == .Some("error"), active
+    }
 }
 
 priv fn terminal_task(task: tasks.Record) -> tui.Task {
@@ -60,8 +62,8 @@ priv fn terminal_task(task: tasks.Record) -> tui.Task {
     if row.description == "" && task.shell is .Some(shell) { row.description = shell.command.clone() }
     if task.activity is .Some(activity) {
         row.phase = tasks.phase_name(activity.phase)
-        if activity.last_tool is .Some(tool) { row.tools.push(terminal_tool(tool)) }
-        for tool in activity.active_tools { row.tools.push(terminal_tool(tool)) }
+        if activity.last_tool is .Some(tool) { row.tools.push(terminal_tool(tool, false)) }
+        for tool in activity.active_tools { row.tools.push(terminal_tool(tool, true)) }
     }
     row
 }
@@ -81,7 +83,7 @@ priv fn display_tasks(live: runtime.Live, mut ui: tui.Tui, index: u64) {
 
 priv fn terminal_task_summary(command: tasks.Command, result: tasks.Response) -> str {
     let lines: Vec<str> = []
-    if result.tasks.is_empty() { lines.push("No background tasks.") }
+    if result.tasks.is_empty() { lines.push("no background tasks.") }
     for group in 0..3 {
         for task in result.tasks {
             let priority = if task.status is .Failed | .Lost | .TimedOut { 0u64 } else if task.active() { 1u64 } else { 2u64 }
@@ -90,10 +92,10 @@ priv fn terminal_task_summary(command: tasks.Command, result: tasks.Response) ->
             lines.push("${row.label()} · ${tasks.kind(task.reference.kind)} · ${row.task_id} · ${row.status}")
         }
     }
-    if result.interrupted_wait { lines.push("Wait interrupted; no task was stopped.") }
-    if result.output_unavailable { lines.push("Output expired or unavailable.") }
+    if result.interrupted_wait { lines.push("wait interrupted; no task was stopped.") }
+    if result.output_unavailable { lines.push("output expired or unavailable.") }
     else if result.output != "" { lines.push(result.output.clone()) }
-    if result.truncated { lines.push("More output: /tasks output ${command.task_id} ${result.next_offset}") }
+    if result.truncated { lines.push("more output: /tasks output ${command.task_id} ${result.next_offset}") }
     std.text.join(lines, "\n")
 }
 
@@ -119,7 +121,7 @@ priv fn poll_task_command(mut live: runtime.Live, mut locks: sessions.Locks, i: 
         }
         let message = match result {
             .Reply(reply) => terminal_task_summary(query.command, reply)
-            .Error(error) => "Tasks ${tasks.operation(query.command.action)} failed: $error"
+            .Error(error) => "tasks ${tasks.operation(query.command.action)} failed: $error"
             _ => continue
         }
         if query.target is .Transcript { live.chats[i].notify(message, result is .Error(_)) }

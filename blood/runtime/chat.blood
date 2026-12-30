@@ -65,6 +65,10 @@ pub fn Chat.show(mut c: Chat, move event: flow.TerminalEvent) {
     if c.surface == .Terminal { c.terminal.events.push(move event) }
 }
 
+priv fn notice_label(c: Chat, label: str) -> str {
+    if c.terminal_feed() { label.lower() } else { label.clone() }
+}
+
 pub fn Chat.notify(mut c: Chat, text: str, error: bool = false) {
     if c.surface == .Acp {
         c.acp.frames.push(acp.notice(c.session.id, text, if error { .Error } else { .Info }))

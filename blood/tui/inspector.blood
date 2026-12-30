@@ -150,7 +150,7 @@ priv fn tui_inspect_metrics(meta: flow.ModelStats, legacy: bool) -> Vec<str> {
     }
     let steps = meta.steps
     if !legacy && steps > 0 { parts.push(if steps == 1 { "1 step" } else { "$steps steps" }) }
-    if !usage.is_object() { parts.push("Usage unavailable") }
+    if !usage.is_object() { parts.push("usage unavailable") }
     parts
 }
 
@@ -167,15 +167,15 @@ priv fn TuiInspector.agents(mut out: TuiInspector, kind: TuiInspectorGroup, runs
     out.rows.push("")
     let summary = std.text.join(bill.summary(), " ")
     match kind {
-        .Main => out.flow("", ["Main agent", summary])
+        .Main => out.flow("", ["main agent", summary])
         .Sub => {
             let order = if runs.len() > 1 { "cost descending per currency" } else { "" }
-            out.flow("", ["Sub-agents · ${runs.len()} runs", summary, order])
+            out.flow("", ["sub-agents · ${runs.len()} runs", summary, order])
         }
-        .Legacy => out.flow("", ["Agent attribution unavailable (legacy)"])
+        .Legacy => out.flow("", ["agent attribution unavailable (legacy)"])
     }
     if runs.is_empty() {
-        out.flow("", [if kind is .Main { "No settled usage" } else { "No settled runs" }])
+        out.flow("", [if kind is .Main { "no settled usage" } else { "no settled runs" }])
         return
     }
     let margin = std.text.repeat(" ", column + 2)
@@ -207,11 +207,11 @@ priv fn TuiInspector.warming(mut out: TuiInspector, status: flow.WarmStatus) {
     if !(status.state is .Inactive(_)) && status.savings is .Some(savings) {
         parts.push("est. savings $$${std.text.fmt_f64_fixed_ties_even(savings, 3)}")
     }
-    out.flow("Cache warming  ", parts)
+    out.flow("cache warming  ", parts)
 }
 
 pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
-    let out = tui_inspector(width, "Session status")
+    let out = tui_inspector(width, "session status")
     let main = stats.main.clone()
     let children = stats.children.clone()
     let legacy = false
@@ -221,7 +221,7 @@ pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
         let tokens = json.get(usage, "total_tokens").as_u64()
             ?? json.u64(usage, "input_tokens").saturating_add(json.u64(usage, "output_tokens"))
         if main.is_empty() && stats.warm_usage.is_empty() && (tokens > 0 || tui_inspect_cost(usage).is_some()) {
-            main.push(.{ model_name: "All agents", usage: usage.clone() })
+            main.push(.{ model_name: "all agents", usage: usage.clone() })
         }
         legacy = !main.is_empty()
     }
@@ -232,12 +232,12 @@ pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
         let code = strings.or_else(tui_inspect_text(json.str(usage, "currency")), "USD")
         total.add(code, tui_inspect_cost(usage))
     }
-    out.flow("Total cost  ", total.summary(), " ")
-    out.flow("", ["Settled usage only,", "running usage excluded."], " ")
+    out.flow("total cost  ", total.summary(), " ")
+    out.flow("", ["settled usage only,", "running usage excluded."], " ")
     out.rows.push("")
-    out.flow("Messages  ", ["${outputs.commas(stats.users)} user",
+    out.flow("messages  ", ["${outputs.commas(stats.users)} user",
         "${outputs.commas(stats.assistants)} assistant"])
-    out.flow("Tools     ", ["${outputs.commas(stats.calls)} calls",
+    out.flow("tools     ", ["${outputs.commas(stats.calls)} calls",
         "${outputs.commas(stats.results)} results"])
     if stats.warming is .Some(status) { out.warming(status) }
     if legacy {
@@ -255,8 +255,8 @@ pub fn session_stats(stats: flow.SessionStats, width: u64) -> str {
         out.agents(.Sub, runs)
     }
     out.rows.push("")
-    out.field("Session  ", stats.session_id)
-    out.field("Events   ", stats.events_path)
+    out.field("session  ", stats.session_id)
+    out.field("events   ", stats.events_path)
     std.text.join(out.rows, "\n").trim_end()
 }
 
@@ -306,13 +306,13 @@ priv fn tui_inspect_cells(categories: Vec<flow.Allocation>, limit: u64, capacity
 
 priv fn TuiInspector.categories(mut out: TuiInspector, usage: flow.ContextUsage, limit: u64) {
     let categories = usage.categories
-    let title = if usage.calibrated { "Usage by category" } else { "Estimated usage by category" }
+    let title = if usage.calibrated { "usage by category" } else { "estimated usage by category" }
     let label_width = 0u64
     let fields: Vec<(str, str, str)> = []
     let count_width = 0u64
     let percent_width = 0u64
     for c in categories {
-        let label = "${tui_inspect_symbol(c)} ${c.kind.label()}"
+        let label = "${tui_inspect_symbol(c)} ${c.kind.label().lower()}"
         let tokens = c.tokens
         let count = tui_count(tokens)
         let percent = if limit == 0 { "" } else { tui_inspect_percent(tokens, limit) }
@@ -370,7 +370,7 @@ priv fn TuiInspector.details(mut out: TuiInspector, section: flow.Allocation) {
         digits = tui_max(digits, tui_width(count))
         data.push((name, count))
     }
-    let label = section.kind.label()
+    let label = section.kind.label().lower()
     let unit = section.kind.unit()
     if entries.len() != 1 { unit.push("s") }
     out.rows.push("")
@@ -390,9 +390,9 @@ priv fn TuiInspector.details(mut out: TuiInspector, section: flow.Allocation) {
 }
 
 pub fn context_usage(usage: flow.ContextUsage, width: u64) -> str {
-    let out = tui_inspector(width, "Context Usage")
+    let out = tui_inspector(width, "context usage")
     out.field("", strings.or_else(usage.model_label, usage.model_name))
-    out.field("Model ID: ", usage.model_id)
+    out.field("model id: ", usage.model_id)
     let used = usage.used
     let limit = usage.limit
     if limit > 0 {
@@ -402,7 +402,7 @@ pub fn context_usage(usage: flow.ContextUsage, width: u64) -> str {
     for section in usage.categories { out.details(section) }
     if !usage.calibrated {
         out.rows.push("")
-        out.flow("", ["Estimated locally. The next response", "will calibrate these counts."], " ")
+        out.flow("", ["estimated locally. the next response", "will calibrate these counts."], " ")
     }
     std.text.join(out.rows, "\n")
 }

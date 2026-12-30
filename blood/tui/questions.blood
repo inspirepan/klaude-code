@@ -14,7 +14,7 @@ priv fn tui_questions(request: std.json.Value) -> Vec<std.json.Value> {
 priv fn tui_options(q: std.json.Value) -> Vec<std.json.Value> {
     let options = json.array(q, "options")
     if options.len() == 0 && json.str(q, "kind") == "approval" {
-        return [json.obj([("id", json.s("allow")), ("label", json.s("Allow once"))]), json.obj([("id", json.s("deny")), ("label", json.s("Deny"))])]
+        return [json.obj([("id", json.s("allow")), ("label", json.s("allow once"))]), json.obj([("id", json.s("deny")), ("label", json.s("deny"))])]
     }
     options
 }
@@ -203,7 +203,7 @@ priv fn tui_question_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
         if current == 1 { return tui_answer(mut ui, true) }
         for answer in ui.question.answers {
             if answer is .None {
-                tui_toast(mut ui, "Answer all questions before submitting.", now)
+                tui_toast(mut ui, "answer all questions before submitting.", now)
                 return .None
             }
         }
@@ -228,7 +228,7 @@ priv fn tui_question_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
     }
     let answer = tui_build_answer(ui.question, questions[at])
     if answer is .None {
-        tui_toast(mut ui, "Select an option or enter a response.", now)
+        tui_toast(mut ui, "select an option or enter a response.", now)
         return .None
     }
     ui.question.answers[at] = answer
@@ -241,19 +241,19 @@ priv fn tui_question_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
 }
 
 priv fn tui_answer_label(q: flow.Question, answer: Option<flow.FieldAnswer>) -> str {
-    let .Some(field) = answer else { return "Not answered" }
+    let .Some(field) = answer else { return "not answered" }
     let values: Vec<str> = []
     for option in q.options {
         if field.selected.contains(option.id) { values.push(option.label.clone()) }
     }
     if field.other != "" { values.push(field.other.clone()) }
-    tui_single(strings.or_else(std.text.join(values, ", "), "Not answered"))
+    tui_single(strings.or_else(std.text.join(values, ", "), "not answered"))
 }
 
 priv fn tui_question_tabs(q: Vec<flow.Question>, current: u64, theme: TuiTheme, width: u64) -> str {
     let row = ""
     for i in 0..=q.len() {
-        let label = if i == q.len() { "Submit" } else { strings.or_else(q[i].header, "${i + 1}") }
+        let label = if i == q.len() { "submit" } else { strings.or_else(q[i].header, "${i + 1}") }
         let tab = tui_paint(theme, if i == current { .ReverseBoldGreen } else { .ReverseGrey }, tui_single(label))
         let next = if row == "" { tab.clone() } else { "$row${tui_paint(theme, .Dim, " · ")}$tab" }
         if tui_width(next) <= width { row = next }
@@ -272,11 +272,11 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
     let rows: Vec<str> = []
     let body: Vec<str> = []
     let width = size.cols.saturating_sub(4)
-    let title = "Question"
+    let title = "question"
     let focus = 0u64
     if n > 1 { rows.push(tui_question_tabs(questions, state.index, theme, width)) }
     if state.index == n {
-        title = "Review answers"
+        title = "review answers"
         for i in 0..n {
             let label = tui_single(strings.or_else(questions[i].header, questions[i].text))
             let answer = tui_answer_label(questions[i], state.answers[i])
@@ -284,14 +284,14 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
             body.push("  ${i + 1}. $label${tui_paint(theme, .Grey, " · ")}$summary")
         }
         focus = body.len() + choice.selected
-        for action in ["Submit answers", "Cancel"] {
+        for action in ["submit answers", "cancel"] {
             let active = body.len() == focus
             let pointer = if active { "→ " } else { "  " }
             body.push(tui_paint(theme, if active { .Green } else { .Dim }, "$pointer$action"))
         }
     } else {
         let q = questions[state.index]
-        title = tui_single(strings.or_else(q.header, "Question"))
+        title = tui_single(strings.or_else(q.header, "question"))
         let prompt = tui_clean(q.text)
         for line in tui_hanging(prompt, width, "", "") { body.push(tui_paint(theme, .Bold, line)) }
         let options = q.options
@@ -319,7 +319,7 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
             let active = choice.selected == options.len()
             if active { focus = body.len() }
             let pointer = if active { "→ " } else { "  " }
-            let prefix = tui_paint(theme, if active { .Green } else { .Normal }, "${pointer}Other: ")
+            let prefix = tui_paint(theme, if active { .Green } else { .Normal }, "${pointer}other: ")
             let value = if choice.custom.text == "" {
                 tui_paint(theme, if active { .Green } else { .ItalicGrey }, tui_single(q.placeholder ?? ""))
             } else { tui_single(choice.custom.text) }
@@ -329,7 +329,7 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
             let active = choice.selected > options.len()
             if active { focus = body.len() }
             let pointer = if active { tui_paint(theme, .Green, "→ ") } else { "  " }
-            body.push("$pointer${tui_paint(theme, if active { .BoldGreen } else { .Bold }, "Submit")}")
+            body.push("$pointer${tui_paint(theme, if active { .BoldGreen } else { .Bold }, "submit")}")
         }
     }
     let extra = if ui.toast != "" { 5u64 } else { 4u64 }
@@ -337,6 +337,6 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
     let from = tui_min(focus.saturating_sub(limit / 2), body.len().saturating_sub(limit))
     for i in from..tui_min(from + limit, body.len()) { rows.push(body[i].clone()) }
     if ui.toast != "" { rows.push(tui_paint(theme, .Warning, tui_single(ui.toast))) }
-    rows.push(tui_paint(theme, .Grey, "↑/↓ Navigate  enter Select  esc Cancel"))
+    rows.push(tui_paint(theme, .Grey, "↑/↓ navigate  enter select  esc cancel"))
     tui_border(theme, size.cols, title, rows)
 }

@@ -16,10 +16,10 @@ test "question drafts survive visiting other tabs while submission uses confirme
     assert std.text.join(tui_question_rows(ui, size), "\n").contains("Question 2")
     assert tui_question_key(mut ui, .Enter, 2) is .None
     assert tui_question_key(mut ui, .Enter, 3) is .None
-    assert ui.toast.contains("Answer all")
+    assert ui.toast.contains("answer all")
     assert tui_question_key(mut ui, .Tab, 4) is .None
     let lines = tui_plain(std.text.join(tui_question_rows(ui, size), "\n"))
-    assert lines.contains("Other: other") && lines.contains("[x] Apple")
+    assert lines.contains("other: other") && lines.contains("[x] Apple")
     for key in [TuiKey.Down, .Enter, .Tab] {
         assert tui_question_key(mut ui, key, 5) is .None
     }
@@ -105,7 +105,7 @@ test "task pages carry the right identity and wait for confirmation before stopp
 test "native task snapshots share the protocol view and preserve previews across failed refreshes" {
     let ui = new("", "/work", "main")
     let task = Task { task_id: "worker", status: "running", session_id: "child", model_label: task_model("M", "high"),
-        tools: [TaskTool { name: "Bash", summary: "pwd" }], phase: "generating" }
+        tools: [TaskTool { name: "Bash", summary: "pwd", active: true }], phase: "generating" }
     tasks(mut ui, [task.clone()])
     assert ui.tasks.len() == 1 && !json.has(ui.status, "tasks")
     ui.screen.dirty = false
@@ -118,7 +118,7 @@ test "native task snapshots share the protocol view and preserve previews across
     task_output(mut ui, TaskOutput { task_id: "worker", preview: true, error: "offline" })
     assert ui.browser.page is .Some(page) && page.output == "first"
     task_notice(mut ui, "other", "late")
-    assert ui.browser.notice.contains("Refresh failed")
+    assert ui.browser.notice.contains("refresh failed")
     status(mut ui, json.parse(r#"{"session_id":"next"}"#))
     assert ui.tasks.is_empty() && ui.surface == .Prompt
 }
@@ -168,6 +168,8 @@ test "notifications skip replay, cancelled tasks and child results; questions no
     let prefix = "\x1b]777;notify;klaude;"
     assert tui_alert_bytes(mut ui.alerts, 400) == "${prefix}Finished now\x1b\\"
     assert tui_alert_bytes(mut ui.alerts, 401) == ""
+    tui_notify(mut ui.alerts, "", false)
+    assert tui_alert_bytes(mut ui.alerts, 402) == "${prefix}task completed\x1b\\"
     let request = json.parse(r#"{"request_id":"q","payload":{"kind":"ask_user_question",
         "questions":[{"header":"A","question":"First?"},{"header":"B","question":"Second?"}]}}"#)
     tui_set_request(mut ui, request)
@@ -187,9 +189,9 @@ test "title spinner defers to native status and locator restores the current tit
     ui.terminal.capabilities = "?;states=working"
     assert tui_title(mut ui, 270) == "New title | demo"
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"LocateSessionEvent"}"#)))
-    assert tui_title(mut ui, 300) == "● HERE New title | demo"
+    assert tui_title(mut ui, 300) == "● here New title | demo"
     assert tui_alert_bytes(mut ui.alerts, 300) == ""
-    assert tui_title(mut ui, 800) == "○ HERE New title | demo"
+    assert tui_title(mut ui, 800) == "○ here New title | demo"
     assert tui_title(mut ui, 4300) == "New title | demo"
     ui.terminal.capabilities = ""
     set_busy(mut ui, false)

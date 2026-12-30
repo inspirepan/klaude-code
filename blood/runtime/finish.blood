@@ -20,7 +20,8 @@ priv fn Chat.fallback(mut c: Chat, reason: str) -> bool needs { net.KcIO, std.sy
     c.run.cache.reset()
     c.run.prompt.system = ""
     c.run.recovery = llm.Recovery.new()
-    c.notify("Switching to ${json.str(next, "selector")}: $reason")
+    let label = notice_label(c, "Switching to")
+    c.notify("$label ${json.str(next, "selector")}: $reason")
     c.turn.accept(.NextStep)
 }
 

@@ -66,9 +66,57 @@ diff --git a/tests/blood/retrieval/compare.py b/tests/blood/retrieval/compare.py
 diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 --- a/tests/blood/tui/check.py
 +++ b/tests/blood/tui/check.py
+@@ -295 +295 @@
+-    t.expect("Copied selection (4 chars)")
++    t.expect("copied selection (4 chars)")
 @@ -327 +327 @@
 -        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "Switch Model", "Keyboard:")]
-+        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "Switch Model", "enter select", "esc cancel")]
++        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "switch model", "enter select", "esc cancel")]
+@@ -346 +346 @@
+-    t.expect("Switch Model")
++    t.expect("switch model")
+@@ -396 +396 @@
+-    t.expect("Input & Editing")
++    t.expect("input & editing")
+@@ -398 +398 @@
+-    t.wait(lambda: "Input & Editing" not in t.screen())
++    t.wait(lambda: "input & editing" not in t.screen())
+@@ -401 +401 @@
+-    t.expect("Input & Editing")
++    t.expect("input & editing")
+@@ -407 +407 @@
+-    t.expect("Input & Editing")
++    t.expect("input & editing")
+@@ -429 +429 @@
+-    t.expect("Show session status")
++    t.expect("show session status")
+@@ -438 +438 @@
+-    t.expect("Search input history")
++    t.expect("search input history")
+@@ -452 +452 @@
+-    t.expect("Switch Model")
++    t.expect("switch model")
+@@ -672 +672 @@
+-    t.expect("Next step: 1 · Task end: 1")
++    t.expect("next step: 1 · task end: 1")
+@@ -681 +681 @@
+-    t.expect("This command cannot be queued")
++    t.expect("this command cannot be queued")
+@@ -733 +733 @@
+-    t.expect("Select provider to login:")
++    t.expect("select provider to login:")
+@@ -743 +743 @@
+-    t.expect("Web search providers (priority order)")
++    t.expect("web search providers (priority order)")
+@@ -753 +753 @@
+-    t.expect("Select sub-agent to configure:")
++    t.expect("select sub-agent to configure:")
+@@ -755 +755 @@
+-    t.expect("Select model for Explorer:")
++    t.expect("select model for Explorer:")
+@@ -759 +759 @@
+-    t.expect("Select sub-agent to configure:")
++    t.expect("select sub-agent to configure:")
 @@ -776,4 +776,2 @@
 -    t.expect("user memory")
 -    t.expect("project memory")
@@ -81,10 +129,249 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 +    t.expect("project memory")
 +    t.expect("project skills")
 +    t.expect("AGENTS.md")
-@@ -1370 +1372 @@
+@@ -812 +814 @@
+-    t.expect("CodeReview Inspect · Local low · 3 tools · Needs input")
++    t.expect("CodeReview Inspect · Local low · 3 tools · needs input")
+@@ -814 +816 @@
+-    assert screen.index("esc to interrupt") < screen.index("What next?") < screen.index("CodeReview")
++    assert screen.index("∵ What next?") < screen.index("esc to interrupt") < screen.index("CodeReview")
+@@ -823,2 +825,2 @@
+-    t.expect("Waiting for agents")
+-    assert "Needs input" not in t.save("waiting")
++    t.expect("waiting for agents")
++    assert "needs input" not in t.save("waiting")
+@@ -833,2 +835,2 @@
+-    t.expect("No background tasks")
+-    assert "Usage:" not in t.save("empty")
++    t.expect("no background tasks")
++    assert "usage:" not in t.save("empty")
+@@ -868 +870 @@
+-    t.expect("Send: collect tests?")
++    t.expect("send: collect tests?")
+@@ -880 +882 @@
+-    t.expect("Refresh failed")
++    t.expect("refresh failed")
+@@ -898 +900 @@
+-    t.expect("Stop this task?")
++    t.expect("stop this task?")
+@@ -906 +908 @@
+-    t.expect("Exit Klaude?")
++    t.expect("exit Klaude?")
+@@ -912 +914 @@
+-    t.expect("→ Keep working")
++    t.expect("→ keep working")
+@@ -914 +916 @@
+-    t.expect("→ Stop tasks and exit")
++    t.expect("→ stop tasks and exit")
+@@ -935 +937 @@
+-    t.expect("Copied last sh code block (11 chars)")
++    t.expect("copied last sh code block (11 chars)")
+@@ -937 +939 @@
+-    t.expect("Select rewind point")
++    t.expect("select rewind point")
+@@ -942 +944 @@
+-    t.expect("Select fork point")
++    t.expect("select fork point")
+@@ -956 +958 @@
+-    t.expect("Switch Model")
++    t.expect("switch model")
+@@ -964 +966 @@
+-    t.expect("Switch Model")
++    t.expect("switch model")
+@@ -998 +1000 @@
+-    assert "pwd ✓\n✘ Retrying\n  › A · Received" in compact
++    assert "pwd ✓\n✘ Retrying\n  › A · received" in compact
+@@ -1033,2 +1035,2 @@
+-    t.wait(lambda: contains("\x1b]0;● HERE 测试 | work\x07"))
+-    t.wait(lambda: contains("\x1b]0;○ HERE 测试 | work\x07"))
++    t.wait(lambda: contains("\x1b]0;● here 测试 | work\x07"))
++    t.wait(lambda: contains("\x1b]0;○ here 测试 | work\x07"))
+@@ -1037 +1039 @@
+-    assert prefix.encode() + b"Session open in this terminal\x1b\\" in trace
++    assert prefix.encode() + b"session open in this terminal\x1b\\" in trace
+@@ -1073,2 +1075,2 @@
+-    t.expect("Rewind Summary")
+-    t.expect("Summarized 2 messages · ~1.2k tokens")
++    t.expect("rewind summary")
++    t.expect("summarized 2 messages · ~1.2k tokens")
+@@ -1100,2 +1102,2 @@
+-    t.expect("No background tasks")
+-    assert "Usage:" not in t.save("empty")
++    t.expect("no background tasks")
++    assert "usage:" not in t.save("empty")
+@@ -1106 +1108 @@
+-    t.expect("No background tasks.")
++    t.expect("no background tasks.")
+@@ -1222 +1224 @@
+-        t.expect("This command cannot be queued")
++        t.expect("this command cannot be queued")
+@@ -1224 +1226 @@
+-        t.expect("Session status")
++        t.expect("session status")
+@@ -1226 +1228 @@
+-        t.expect("System tools ·")
++        t.expect("system tools ·")
+@@ -1254 +1256 @@
+-        t.expect("Next step: 1")
++        t.expect("next step: 1")
+@@ -1260 +1262 @@
+-        assert "Next step: 1" not in t.save("resumed") and len(retractions()) == 1
++        assert "next step: 1" not in t.save("resumed") and len(retractions()) == 1
+@@ -1277 +1279 @@
+-        t.expect("Task end: 1")
++        t.expect("task end: 1")
+@@ -1282 +1284 @@
+-        assert "This command cannot be queued" not in t.save("continued").split("split start")[-1]
++        assert "this command cannot be queued" not in t.save("continued").split("split start")[-1]
+@@ -1327 +1328,0 @@
+-            t.expect("Waiting for agents")
+@@ -1329 +1330,4 @@
+-            t.expect("Launch  Finder child work · in background")
++            t.expect("launch  Finder child work · typing…")
++            screen = t.screen()
++            assert screen.index("Finder child work") < screen.index("parent finished")
++            assert screen.count("child work") == 1 and "waiting for agents" not in screen
+@@ -1353,0 +1358,2 @@
++            t.expect("printf child-trace")
++            assert t.save("compact-tools").count("printf child-trace") == 1
+@@ -1357 +1363 @@
+-            t.expect("› Shell   held shell  completed · exit 0")
++            t.expect("› shell   held shell  completed · exit 0")
+@@ -1364 +1370 @@
+-        result = "▌ Finder child work ✓" if agent else "› Shell   held shell  completed · exit 0"
++        result = "▌ Finder child work ✓" if agent else "› shell   held shell  completed · exit 0"
+@@ -1370 +1376 @@
 -            assert screen.count("+ 2 available skills") == 1
 +            assert "+ 2 available skills" not in screen and "Klaude Code" not in screen
-@@ -1373,0 +1376 @@
+@@ -1373,0 +1380 @@
 +            assert detail.splitlines().count("  + 2 available skills") == 1
-@@ -1396,0 +1400 @@
+@@ -1391 +1398 @@
+-            assert replay.count("Launch  Finder child work") == 1 and replay.count("child report") == 1
++            assert replay.count("launch  Finder child work") == 1 and replay.count("child report") == 1
+@@ -1396,0 +1404 @@
 +            assert expanded.splitlines().count("  + 2 available skills") == 1
+@@ -1477,0 +1486,5 @@
++        t.expect("launch  Finder first · typing…")
++        t.expect("launch  Finder second · typing…")
++        compact = t.save("parallel-compact")
++        assert compact.index("Finder first") < compact.index("Finder second") < compact.index("parent waiting")
++        assert compact.count("typing…") == 2 and "live-" not in compact
+@@ -1563 +1576 @@
+-    t.expect("            Command exited with code 2")
++    t.expect("            command exited with code 2")
+@@ -1570 +1583 @@
+-    assert t.save("nonzero").count("Command exited with code 2") == 1
++    assert t.save("nonzero").count("command exited with code 2") == 1
+@@ -1595 +1608 @@
+-    t.expect("Command cancelled")
++    t.expect("command cancelled")
+@@ -1606 +1619 @@
+-    t.expect("            Command exited with code 2")
++    t.expect("            command exited with code 2")
+@@ -1608 +1621 @@
+-    t.expect("            Command cancelled")
++    t.expect("            command cancelled")
+@@ -1714 +1727 @@
+-    t.expect("No matches")
++    t.expect("no matches")
+@@ -1722 +1735 @@
+-    t.expect("Switch Model")
++    t.expect("switch model")
+@@ -1724,2 +1737,3 @@
+-    t.expect("Saved default:")
+-    t.save("saved")
++    t.expect("saved default: Local Mini:high:fast (localhost)")
++    t.expect("model: Local Mini:high:fast (localhost)")
++    assert "local-mini:high:fast@localhost" not in t.save("saved")
+@@ -1728 +1742 @@
+-    t.expect("Select sub-agent to configure:")
++    t.expect("select sub-agent to configure:")
+@@ -1730 +1744 @@
+-    t.expect("Select model for finder:")
++    t.expect("select model for finder:")
+@@ -1735 +1749 @@
+-    t.expect("Web search providers")
++    t.expect("web search providers")
+@@ -1737 +1751 @@
+-    t.expect("Provider settings saved")
++    t.expect("provider settings saved")
+@@ -1742 +1756 @@
+-    t.expect("Configuration reloaded.")
++    t.expect("configuration reloaded.")
+@@ -1745 +1759 @@
+-    t.expect("Select provider to login:")
++    t.expect("select provider to login:")
+@@ -1754 +1768 @@
+-    t.expect("Select provider to logout:")
++    t.expect("select provider to logout:")
+@@ -1792 +1806 @@
+-        t.expect("Configuration reloaded.")
++        t.expect("configuration reloaded.")
+@@ -1882 +1896 @@
+-        t.expect("Side question: what about 中文?")
++        t.expect("side question: what about 中文?")
+@@ -1888 +1902 @@
+-        assert "Side question:" not in done and "Answering side question…" not in done
++        assert "side question:" not in done and "Answering side question…" not in done
+@@ -1894 +1908 @@
+-        t.expect("※ Recap")
++        t.expect("※ recap")
+@@ -1899 +1913 @@
+-        t.expect("※ Recap")
++        t.expect("※ recap")
+diff --git a/tests/blood/entry/compare_entry.py b/tests/blood/entry/compare_entry.py
+--- a/tests/blood/entry/compare_entry.py
++++ b/tests/blood/entry/compare_entry.py
+@@ -178 +178 @@
+-            read_until(fd, "Switch Model")
++            read_until(fd, "switch model" if cli is pair[1] else "Switch Model")
+diff --git a/tests/blood/inspector/compare.py b/tests/blood/inspector/compare.py
+--- a/tests/blood/inspector/compare.py
++++ b/tests/blood/inspector/compare.py
+@@ -149 +149 @@
+-        assert "Session status Total cost " + total in flat
++        assert "session status total cost " + total in flat
+@@ -151,0 +152,6 @@
++            for original, label in (
++                ("Main agent · USD 1.0000", "main agent · USD 1.0000"),
++                ("Sub-agents · 4 runs", "sub-agents · 4 runs"),
++                ("Usage unavailable", "usage unavailable"),
++            ):
++                assert original in reference and label in flat, (width, label, flat)
+@@ -153,2 +158,0 @@
+-                "Main agent · USD 1.0000",
+-                "Sub-agents · 4 runs",
+@@ -168 +171,0 @@
+-                "Usage unavailable",
+@@ -174 +177 @@
+-        assert context.startswith("  Context Usage") and "internal-name" not in context
++        assert context.startswith("  context usage") and "internal-name" not in context
+@@ -184 +187 @@
+-        assert ("Estimated locally" in context) == ("Estimated locally" in reference) == (not usage.is_calibrated)
++        assert ("estimated locally" in context) == ("Estimated locally" in reference) == (not usage.is_calibrated)
+@@ -186 +189 @@
+-            line = next(line for line in context.splitlines() if category.label in line)
++            line = next(line for line in context.splitlines() if category.label.lower() in line)
+diff --git a/tests/blood/tui/history_test.py b/tests/blood/tui/history_test.py
+--- a/tests/blood/tui/history_test.py
++++ b/tests/blood/tui/history_test.py
+@@ -23 +23,6 @@
+-def cli(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Cli]:
++def native(request: pytest.FixtureRequest) -> bool:
++    return request.param == "blood"
++
++
++@pytest.fixture
++def cli(native: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Cli]:
+@@ -25 +30 @@
+-    with isolated(tmp_path, binary if request.param == "blood" else None) as app:
++    with isolated(tmp_path, binary if native else None) as app:
+@@ -38 +43 @@
+-def test_resume_shows_only_local_nonempty_roots_and_public_previews(cli: Cli) -> None:
++def test_resume_shows_only_local_nonempty_roots_and_public_previews(cli: Cli, native: bool) -> None:
+@@ -76 +81 @@
+-            "Today",
++            "today" if native else "Today",
+@@ -84 +89 @@
+-            "Yesterday",
++            "yesterday" if native else "Yesterday",

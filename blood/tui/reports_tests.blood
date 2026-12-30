@@ -24,9 +24,9 @@ test "background shell reports are claimed once in either wait and callback orde
     json.set(mut result, "ui_extra", extra)
     for events in [[call.clone(), result.clone(), event.clone()], [event, call, result]] {
         let compact = tui_test_transcript(events.to_vec())
-        assert compact == "  › Shell   run tests  completed · exit 0"
+        assert compact == "  › shell   run tests  completed · exit 0"
         let full = tui_test_transcript(events.to_vec(), true)
-        assert full.contains("Waiting for run tests") && full.contains("hidden-shell") && full.contains("3 passed")
+        assert full.contains("waiting for run tests") && full.contains("hidden-shell") && full.contains("3 passed")
         assert !full.contains("source=background_task")
     }
 }
@@ -47,12 +47,12 @@ test "agent launches and repeated waits keep a single result beside peer and too
         {"type":"UserMessageEvent","data":{"source":"peer_message","peer_message":{"sender_label":"Review","body":"done"}}}
     ]"#))
     let compact = tui_test_transcript(events)
-    assert compact.contains("◈ Launch  CodeReview Inspect · in background")
-    assert compact.count("Waiting for Inspect") == 1 && compact.contains("▌ CodeReview Inspect ✓ · 3s")
-    assert compact.count("No issues") == 1 && compact.contains("No issues\n  › Review · Received")
+    assert compact.contains("◈ launch  CodeReview Inspect · in background")
+    assert compact.count("waiting for Inspect") == 1 && compact.contains("▌ CodeReview Inspect ✓ · 3s")
+    assert compact.count("No issues") == 1 && compact.contains("No issues\n  › Review · received")
     assert !compact.contains("private") && !compact.contains("untrusted") && !compact.contains("\n\n")
     let full = tui_test_transcript(events, true)
-    assert full.count("Waiting for Inspect") == 2 && full.contains("private")
+    assert full.count("waiting for Inspect") == 2 && full.contains("private")
 }
 
 test "running waits stay hidden for shell tasks and failed waits remain inspectable" {
@@ -66,7 +66,7 @@ test "running waits stay hidden for shell tasks and failed waits remain inspecta
         {"type":"tool_result","call_id":"t","status":"error","text":"not found"}
     ]"#))
     let compact = tui_test_transcript(events)
-    assert compact.count("Shell") == 1 && compact.contains("not found")
+    assert compact.count("shell") == 1 && compact.contains("not found")
     assert !compact.contains("child-only") && !compact.contains("secret")
 }
 
@@ -81,7 +81,7 @@ test "live background shell completion is shown once and never replaces agent sn
     apply_event(mut ui, .Protocol(done.clone()))
     assert ui.tape.entries.len() == 1
     let style = TuiStyle { theme: .Plain }
-    assert tui_report_rows(ui.tape.entries[0], style) == ["  › Shell   echo ok  completed · exit 0"]
+    assert tui_report_rows(ui.tape.entries[0], style) == ["  › shell   echo ok  completed · exit 0"]
     assert tui_task_status(ui) == "1 agent running"
     assert tui_task_actions(ui.tasks[0]).len() == 5
     assert tui_task_actions(task_from_protocol(json.parse(r#"{"ref":{"kind":"agent"},"status":"running"}"#))).len() == 4
@@ -94,7 +94,7 @@ test "agent receipts contain the Markdown head, inclusive usage and per-file tot
         "file_changes":[{"path":"/work/alpha.md","added":2},{"path":"sub/beta.md","added":1,"removed":4}]}}"#)
     let style = TuiStyle { theme: .Plain, width: 100, work_dir: "/work" }
     assert tui_agent_report(task, .Null, style) == [
-        "▌ Finder search ✓ · Child · 2 tools · 1.2K tokens",
+        "▌ Finder search ✓ · Child · 2 tools · 1.2k tokens",
         "▌ ↳ Found the path.", "▌   Second line.", "▌   Third_line…",
         "▌   ± 2 files  +3  -4", "▌     ./alpha.md  +2", "▌     ./sub/beta.md  +1  -4"
     ]

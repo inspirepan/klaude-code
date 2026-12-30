@@ -7,16 +7,16 @@ test "session status outlives transcript reloads but never leaks into another ch
         "owned":{"active_agents":3,"active_shells":2},
         "attention":[{"kind":"needs_input","source_session_id":"child"},{"kind":"needs_input"},{"kind":"paused"}]}}}"#)
     apply_event(mut ui, .Protocol(snapshot.clone()))
-    let expected = "◈ Needs input · Paused · 3 agents running · 2 background shells running  /tasks"
+    let expected = "◈ needs input · paused · 3 agents running · 2 background shells running  /tasks"
     assert tui_task_footer(ui) == expected
     let old = json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"s","status":{"owned":{"active_shells":99}}}}"#)
     history(mut ui, [old])
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"other","status":{}}}"#)))
     assert tui_task_footer(ui) == expected
-    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "Waiting for agents"
+    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "waiting for agents"
     status(mut ui, json.parse(r#"{"session_id":"new","session_status":{"execution":"queued","attention":[{"kind":"error"}]}}"#))
-    assert tui_task_footer(ui) == "◈ Error  /tasks"
-    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "Queued"
+    assert tui_task_footer(ui) == "◈ error  /tasks"
+    assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "queued"
     assert tui_exit(mut ui) is .Exit { eof: false }
     status(mut ui, json.parse(r#"{"session_id":"last"}"#))
     assert tui_task_footer(ui) == ""
@@ -35,16 +35,34 @@ test "attention comes first in the child groups and each task stays in the foote
         {"status":"running","agent_type":"finder","description":"Identify","ref":{"session_id":"c"}},
         {"status":"completed","agent_type":"hidden","description":"Omitted"}]}"#))
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ThinkingDeltaEvent","data":{"content":"What next?"}}"#)))
-    let lines = tui_activity_rows(ui, 3000, 30)
+    let lines = tui_activity_rows(ui, 3000, 30, true)
     assert lines.len() == 9 && lines[0] == "" && lines[1].contains("esc to interrupt") && lines[2].contains("What next?")
-    assert lines[3].contains("CodeReview Inspect · Local low · 3 tools · Needs input")
+    assert lines[3].contains("CodeReview Inspect · Local low · 3 tools · needs input")
     assert lines[4].contains("Bash  ls") && lines[5].contains("Read  notes.md")
     assert lines[6].contains("General Update files") && lines[7].contains("Finder Identify")
-    assert lines[8] == "◈ Needs input · 3 agents running  /tasks"
-    let narrow = tui_activity_rows(ui, 3000, 5)
+    assert lines[8] == "◈ needs input · 3 agents running  /tasks"
+    let narrow = tui_activity_rows(ui, 3000, 5, true)
     assert narrow.len() == 5 && narrow[2].contains("CodeReview") && narrow[3].contains("2 more agents")
     ui.browser.tab = 2
     assert tui_task_list(ui).items.len() == 1 && tui_task_list(ui).items[0].id == "B"
+}
+
+test "agent progress fills missing events from a snapshot without duplicating streamed calls" {
+    let task = task_from_protocol(json.parse(r#"{
+        "task_id":"task","session_id":"child","status":"running",
+        "activity":{"last_tool":{"name":"Read","summary":"A.md"},
+                    "active_tools":[{"name":"Bash","summary":"pwd"}]}
+    }"#))
+    let tape = TuiTape {}
+    let style = TuiStyle { theme: .Plain }
+    assert tui_recent_tools(tape, task, style) == ["    → Read  A.md", "    $$ Bash  pwd …"]
+    tui_record(mut tape, json.parse(r#"{"type":"tool_result","session_id":"child","name":"Read","args":{"file_path":"B.md"},"status":"success"}"#), "main")
+    let expected = ["    → Read  B.md", "    $$ Bash  pwd …"]
+    assert tui_recent_tools(tape, task, style) == expected
+    tui_record(mut tape, json.parse(r#"{"type":"tool","session_id":"child","name":"Bash","args":{"command":"pwd"}}"#), "main")
+    assert tui_recent_tools(tape, task, style) == expected
+    style.expanded = true
+    assert tui_recent_tools(tape, task, style).is_empty()
 }
 
 test "footer location drops workspace branch and organization in display-cell order" {
@@ -123,7 +141,7 @@ test "compact thinking bounds Unicode wrapping and the full trace scrolls with e
     let old = std.text.repeat("旧", 1210)
     ui.tape.live[0].thinking = "$old\n\nA     B\n  中文文字\n  内容\n\n"
     let compact = tui_activity_rows(ui, 1, 24)
-    assert compact == ["  A B", "  中文文字", "  内容"]
+    assert compact == ["∵ A B", "  中文文字", "  内容"]
     assert tui_live_content(mut ui) == []
     ui.style.expanded = true
     let expanded = tui_live_content(mut ui)
@@ -142,7 +160,7 @@ test "session changes drop draft suggestions and retain the selected terminal mo
     status(mut ui, json.parse(r#"{"alt_screen":false,"suggestion":"old","prompt_suggestion":"older","side_questions":["one","two"],"recapping":true}"#))
     assert tui_resume_target(ui).contains(flag) && tui_suggestion(ui) == "old"
     let lines = tui_activity_rows(ui, 0, 30)
-    assert lines.len() == 3 && lines[0].contains("Recapping") && lines[1].contains("one") && lines[2].contains("two")
+    assert lines.len() == 3 && lines[0].contains("recapping") && lines[1].contains("one") && lines[2].contains("two")
     status(mut ui, json.parse(r#"{"session_id":"new"}"#))
     assert tui_suggestion(ui) == "" && tui_activity_rows(ui, 0, 30).is_empty()
     assert tui_resume_target(ui).contains(flag)
@@ -157,14 +175,14 @@ test "work status, prompt and footer keep independent colors and identical cell 
     assert plain.lines[3] == "  org/repo · GPT 6.3 Astra low via ChatGPT"
     assert plain.lines[4] == "  alt-enter task end · tab side question"
     assert !std.text.join(plain.lines, "").contains("\x1b")
-    let status = tui_activity_rows(ui, 2000, 8)[1]
-    assert status.ends_with(" Working…  2s · esc to interrupt")
+    let status = tui_activity_rows(ui, 2000, 8, true)[1]
+    assert status.ends_with(" working…  2s · esc to interrupt")
     for theme in [TuiTheme.Light, .Dark] {
         ui.style.theme = theme
         let frame = tui_prompt(mut ui)
         assert frame.col == plain.col && frame.row == plain.row && frame.lines.len() == plain.lines.len()
         for i in 0..frame.lines.len() { assert tui_plain(frame.lines[i]) == plain.lines[i] }
-        assert tui_activity_rows(ui, 2000, 8) == ["", tui_paint(theme, .Grey, status)]
+        assert tui_activity_rows(ui, 2000, 8, true) == ["", tui_paint(theme, .Grey, status)]
         assert frame.lines[1] == tui_paint(theme, .BoldCyan, "❯ ")
         assert frame.lines[3].contains(tui_paint(theme, .Context, "org/repo"))
         assert frame.lines[3].contains(tui_paint(theme, .Blue, "GPT 6.3 Astra low"))

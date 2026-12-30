@@ -3,11 +3,13 @@ namespace tui
 @derive(Copy, Eq)
 priv enum TuiGroup { Empty, Tools, Text }
 
-priv fn tui_group(kind: TuiKind) -> TuiGroup {
-    match kind {
-        .Tool | .Peer | .Callback | .Developer { .. } | .Todo | .Child | .Retry => .Tools
-        _ => .Text
+priv fn tui_begin_block(mut rows: Vec<str>, mut previous: TuiGroup, kind: TuiKind) {
+    let group = match kind {
+        .Tool | .Peer | .Callback | .Developer { .. } | .Todo | .Child | .Retry => TuiGroup.Tools
+        _ => TuiGroup.Text
     }
+    if previous != .Empty && !(previous == .Tools && group == .Tools) { rows.push("") }
+    previous = group
 }
 
 priv fn tui_errors(text: str, style: TuiStyle) -> Vec<str> {
@@ -32,7 +34,7 @@ priv fn tui_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         text = text.replace("<$tag>", "").replace("</$tag>", "")
     }
     if text.trim() == "" { return [] }
-    let rows: Vec<str> = [tui_paint(style.theme, .Yellow, "※ Context Compacted")]
+    let rows: Vec<str> = [tui_paint(style.theme, .Yellow, "※ context compacted")]
     let rendered = tui_markdown(text.trim(), style, " ")
     let n = if style.details { rendered.len() } else { tui_min(rendered.len(), 15) }
     for i in 0..n { rows.push(rendered[i].clone()) }
@@ -55,7 +57,7 @@ priv fn tui_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         parts.push(if count > 1 { "$name x $count" } else { name.clone() })
     }
     if !parts.is_empty() {
-        tui_append(mut rows, tui_hanging("Kept uncompacted: ${std.text.join(parts, ", ")}", style.width, "  ", "  "))
+        tui_append(mut rows, tui_hanging("kept uncompacted: ${std.text.join(parts, ", ")}", style.width, "  ", "  "))
     }
     rows
 }
@@ -71,18 +73,18 @@ priv fn tui_rewind_preview(text: str, limit: u64) -> str {
 
 priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     let legacy = json.has(entry.data, "checkpoint_id")
-    let title = if legacy { " Rewound to Checkpoint ${json.u64(entry.data, "checkpoint_id")} " } else { " Rewind Summary " }
+    let title = if legacy { " rewound to checkpoint ${json.u64(entry.data, "checkpoint_id")} " } else { " rewind summary " }
     let cells = style.width.saturating_sub(tui_width(title))
     let left = tui_paint(style.theme, .Rule, std.text.repeat("=", cells / 2))
     let right = tui_paint(style.theme, .Rule, std.text.repeat("=", cells - cells / 2))
     let rows: Vec<str> = ["$left${tui_paint(style.theme, .Purple, title)}$right", ""]
     if legacy {
         let discarded = json.u64(entry.data, "messages_discarded")
-        if discarded > 0 { rows.push(tui_paint(style.theme, .Grey, "  Discarded $discarded messages")) }
+        if discarded > 0 { rows.push(tui_paint(style.theme, .Grey, "  discarded $discarded messages")) }
         let inner = style.clone()
         inner.width = style.width.saturating_sub(4)
-        for (key, label, limit) in [("rationale", "Rationale", 300u64),
-                                    ("original_user_message", "Returned to", 200), ("note", "Summary", 300)] {
+        for (key, label, limit) in [("rationale", "rationale", 300u64),
+                                    ("original_user_message", "returned to", 200), ("note", "summary", 300)] {
             let raw = json.str(entry.data, key)
             if raw == "" && key != "note" { continue }
             rows.push(tui_paint(style.theme, .Grey, "  $label:"))
@@ -94,7 +96,7 @@ priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     }
     let fields: Vec<str> = []
     let n = json.u64(entry.data, "source_message_count")
-    if n > 0 { fields.push(if n == 1 { "Summarized 1 message" } else { "Summarized $n messages" }) }
+    if n > 0 { fields.push(if n == 1 { "summarized 1 message" } else { "summarized $n messages" }) }
     if json.get(entry.data, "tokens_before").as_u64() is .Some(tokens) { fields.push("~${tui_count(tokens)} tokens") }
     if !fields.is_empty() {
         rows.push(tui_paint(style.theme, .Grey, "  ${std.text.join(fields, " · ")}"))
@@ -127,12 +129,12 @@ priv fn tui_developer(data: std.json.Value, style: TuiStyle, initial: bool) -> V
                 }
                 if !removed.is_empty() { lines.push(("-", tui_count_label(removed.len(), "removed skill"))) }
             }
-            "skill_activated" => lines.push(("+", "Skill  $name"))
-            "skill_discovered" => lines.push(("+", "Discovered skill  $name"))
+            "skill_activated" => lines.push(("+", "skill  $name"))
+            "skill_discovered" => lines.push(("+", "discovered skill  $name"))
             "memory_loaded" => {
                 if initial && !style.expanded { continue }
                 for file in json.array(item, "files") {
-                    lines.push(("+", "Memory  ${tui_single(json.str(file, "path"))}"))
+                    lines.push(("+", "memory  ${tui_single(json.str(file, "path"))}"))
                 }
             }
             "at_file_ops" => {
@@ -142,7 +144,7 @@ priv fn tui_developer(data: std.json.Value, style: TuiStyle, initial: bool) -> V
                 }
             }
             "user_images" | "at_file_images" => {
-                for path in json.strings(item, "paths") { lines.push(("+", "Image  ${tui_single(path)}")) }
+                for path in json.strings(item, "paths") { lines.push(("+", "image  ${tui_single(path)}")) }
             }
             "paste_files" => {
                 let tags = json.get(item, "tags")
@@ -167,7 +169,7 @@ priv fn tui_callback(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>) -
         let peer = json.get(entry.data, "peer_message")
         let sender = tui_single(strings.or_else(json.str(peer, "sender_label"), "external"))
         let text = tui_clean(strings.or_else(json.str(peer, "body"), entry.text))
-        let rows: Vec<str> = [tui_paint(style.theme, .Blue, "  › $sender · Received")]
+        let rows: Vec<str> = [tui_paint(style.theme, .Blue, "  › $sender · received")]
         for line in tui_hanging(text, style.width, "    ", "    ") {
             rows.push(tui_paint(style.theme, .Peer, tui_pad(line, style.width)))
         }
@@ -176,7 +178,7 @@ priv fn tui_callback(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>) -
     if !entry.reports.is_empty() && entry.reports[0] is .Background(report) { return tui_shell_summary(report, style) }
     if json.has(tui_report_data(entry), "tasks") { return tui_report_rows(entry, style, history) }
     let response = json.get(entry.data, "task_response")
-    let name = if json.str(entry.data, "source") == "shell_completion" { "Shell" } else { "Task" }
+    let name = if json.str(entry.data, "source") == "shell_completion" { "shell" } else { "task" }
     let label = tui_single(json.first(response, ["description", "name", "task_id"]))
     let status = tui_single(json.str(response, "status"))
     let text = tui_clean(entry.text)
@@ -235,7 +237,7 @@ priv fn tui_entry_body(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> 
     match entry.kind {
         .User => tui_user_rows(entry, style)
         .Assistant => tui_markdown(entry.text, style, "●")
-        .Thinking => if style.expanded { tui_thinking_rows(entry.text, style) } else { [] }
+        .Thinking => tui_thinking_rows(entry.text, style, true)
         .Shell => tui_shell_rows(entry.text, style)
         .Tool => tui_tool_rows(entry, style, false, history)
         .Peer | .Callback => tui_callback(entry, style, history)
@@ -248,12 +250,12 @@ priv fn tui_entry_body(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> 
             rows
         }
         .Error | .Retry => tui_errors(entry.text, style)
-        .Recap => tui_hanging(tui_clean(entry.text).trim(), style.width, "※ Recap  ", "  ")
+        .Recap => tui_hanging(tui_clean(entry.text).trim(), style.width, "※ recap  ", "  ")
         .Summary => tui_summary(entry, style)
         .RewindSummary => tui_rewind_summary(entry, style)
         .Metadata => tui_metadata(entry, style)
         .Todo => tui_todo(entry.data, style)
-        .Interrupt => [tui_paint(theme, .Warning, "● Interrupted by user")]
+        .Interrupt => [tui_paint(theme, .Warning, "● interrupted by user")]
         .SideQuestion => tui_side_question(entry, style)
         .Child => [tui_paint(theme, .Purple, "  ◈ ${tui_single(entry.name)}  ${tui_single(entry.text)}")]
     }
@@ -275,16 +277,14 @@ priv fn tui_child_lines(mut rows: Vec<str>, lines: Vec<str>, style: TuiStyle) {
     }
 }
 
-priv fn tui_render_entry(entry: TuiEntry, style: TuiStyle, mut previous: TuiGroup, history: Vec<TuiEntry> = []) -> Vec<str> {
+priv fn tui_render_entry(entry: TuiEntry, style: TuiStyle, mut previous: TuiGroup, history: Vec<TuiEntry> = [], inline_activity: bool = false) -> Vec<str> {
     if !tui_entry_visible(entry, style.expanded) { return [] }
+    if entry.kind == .Thinking && !style.expanded && !inline_activity { return [] }
     let child = entry.child != "" && entry.kind != .Child
     let lines = tui_entry_body(entry, style, history)
     if lines.len() == 0 { return [] }
-    let group = tui_group(entry.kind)
     let rows: Vec<str> = []
-    let attached = (previous == .Tools && group == .Tools) || (entry.kind == .Metadata && !style.expanded)
-    if previous != .Empty && !attached { rows.push("") }
-    previous = group
+    tui_begin_block(mut rows, mut previous, entry.kind)
     if child { tui_child_lines(mut rows, lines, style) }
     else { for line in lines { rows.push(tui_clip(line, style.width)) } }
     rows

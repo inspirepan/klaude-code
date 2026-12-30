@@ -11,7 +11,7 @@ priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64
     let old = live.chats[i].session.id.clone()
     if id == old { return }
     if !can_switch(live.chats[i]) {
-        live.chats[i].notify("Finish or stop active tasks before switching. Resume $id with klaude -r $id.", true)
+        live.chats[i].notify("finish or stop active tasks before switching. resume $id with klaude -r $id.", true)
         return
     }
     let failure = live.open(mut locks, target, .Terminal)
@@ -20,7 +20,7 @@ priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64
     live.active = id.clone()
     let .Some(index) = live.index(id) else { return }
     load_ui(live, mut ui, index)
-    live.chats[index].notify("Session $id\nReturn to the previous session with klaude -r $old")
+    live.chats[index].notify("session $id\nreturn to the previous session with klaude -r $old")
 }
 
 priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64) needs { App } {
@@ -37,7 +37,7 @@ priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64)
 priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, command: tui.Command)
     needs { App } {
     if command is .New | .Resume(_) | .Fork { .. } | .Rewind { .. } {
-        if !can_switch(live.chats[i]) { live.chats[i].notify("Stop active tasks before switching sessions.", true); return }
+        if !can_switch(live.chats[i]) { live.chats[i].notify("stop active tasks before switching sessions.", true); return }
     }
     match command {
         .New => {
@@ -74,9 +74,9 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if error != "" { live.chats[i].notify(error, true) }
         }
         .Continue => {
-            if live.chats[i].busy() { live.chats[i].notify("A turn is already running.", true); return }
+            if live.chats[i].busy() { live.chats[i].notify("a turn is already running.", true); return }
             if sessions.messages(live.chats[i].session.history).is_empty() {
-                live.chats[i].notify("Cannot continue: no conversation history. Start a conversation first.", true)
+                live.chats[i].notify("cannot continue: no conversation history. start a conversation first.", true)
                 return
             }
             if live.chats[i].turn.schedule(kc.id(), .Operator) { live.chats[i].session.dirty = true }
@@ -84,7 +84,7 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
         .Stop => {
             let error = live.stop_session(mut locks, i, true)
             if error != "" { live.chats[i].notify(error, true) }
-            else { live.chats[i].notify("Stopped session tasks and cleared queued messages.") }
+            else { live.chats[i].notify("stopped session tasks and cleared queued messages.") }
         }
         .Model(model) => ui_switch_model(mut live, i, mut ui, model)
         .Providers(settings) => ui_manage_providers(mut live, i, settings)

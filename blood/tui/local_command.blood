@@ -21,8 +21,8 @@ priv fn tui_shell_end(mut tape: TuiTape, result: kc.BashRecord) {
     while end > 0 && text.byte(end - 1) == 10 { end -= 1 }
     text = text[0..end].clone()
     let code = result.code ?? 0
-    let suffix = if result.cancelled { "Command cancelled" }
-        else if code != 0 { "Command exited with code $code" } else { "" }
+    let suffix = if result.cancelled { "command cancelled" }
+        else if code != 0 { "command exited with code $code" } else { "" }
     if suffix != "" {
         if text != "" { text.push("\n") }
         text.push(suffix)

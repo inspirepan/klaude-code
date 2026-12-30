@@ -48,8 +48,8 @@ priv fn tui_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process, s
 
 priv fn tui_copy(mut ui: Tui, text: str, label: str, now: u64)
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if tui_clipboard(text) { tui_toast(mut ui, "Copied $label (${outputs.commas(text.char_count())} chars)", now) }
-    else { tui_toast(mut ui, "Could not copy to clipboard.", now) }
+    if tui_clipboard(text) { tui_toast(mut ui, "copied $label (${outputs.commas(text.char_count())} chars)", now) }
+    else { tui_toast(mut ui, "could not copy to clipboard.", now) }
 }
 
 priv fn tui_image_command(argv: Vec<str>, path: str, pipe: bool) -> bool
@@ -155,13 +155,13 @@ priv fn tui_external_editor(mut ui: Tui, mut job: EditorJob, now: u64)
     let argv = tui_editor_program()
     if argv.is_empty() {
         let configured = tui_env("VISUAL") != "" || tui_env("EDITOR") != ""
-        tui_toast(mut ui, if configured { "Invalid $$EDITOR command" } else { "No $$EDITOR found" }, now)
+        tui_toast(mut ui, if configured { "invalid $$EDITOR command" } else { "no $$EDITOR found" }, now)
         return
     }
     let dir = "${ui.home}/.klaude/tmp"
     let file = tui_temp(dir, "input-", ".md")
     if !tui_save(mut ui) || (try tui_protect_dir(dir)) is .Err(_) || (try tui_write_private(file, ui.editor.text, false)) is .Err(_) {
-        tui_toast(mut ui, "Could not create the editor buffer", now)
+        tui_toast(mut ui, "could not create the editor buffer", now)
         return
     }
     argv.push(file.clone())
@@ -169,7 +169,7 @@ priv fn tui_external_editor(mut ui: Tui, mut job: EditorJob, now: u64)
     tui_spawn_job(mut ui, mut job, argv, move target) catch {
         error => {
             std.sys.Fs.remove(file) ?? ()
-            tui_toast(mut ui, if error.kind is .NotFound { "No $$EDITOR found" } else { "Could not edit draft" }, now)
+            tui_toast(mut ui, if error.kind is .NotFound { "no $$EDITOR found" } else { "could not edit draft" }, now)
         }
     }
 }
@@ -203,7 +203,7 @@ priv fn tui_editor_poll(mut ui: Tui, mut job: EditorJob)
     if status is .Code(0) {
         let edited: Option<str> = try std.sys.Fs.read_text(file)
         let .Some(text) = edited else {
-            tui_toast(mut ui, "Could not edit draft", now)
+            tui_toast(mut ui, "could not edit draft", now)
             return
         }
         let next = if ui.editor.text.ends_with("\n") { text.clone() } else { text.strip_suffix("\n") ?? text.clone() }
@@ -211,12 +211,12 @@ priv fn tui_editor_poll(mut ui: Tui, mut job: EditorJob)
             let len = ui.editor.text.len()
             tui_splice(mut ui.editor, 0, len, tui_sanitize(next))
             tui_complete(mut ui, now)
-            let message = if tui_save(mut ui) { "Updated draft from editor" } else { "Could not save input draft" }
+            let message = if tui_save(mut ui) { "updated draft from editor" } else { "could not save input draft" }
             tui_toast(mut ui, message, now)
         }
     } else if status is .Code { code } {
-        tui_toast(mut ui, "Editor exited with code $code", now)
-    } else { tui_toast(mut ui, "Could not edit draft", now) }
+        tui_toast(mut ui, "editor exited with code $code", now)
+    } else { tui_toast(mut ui, "could not edit draft", now) }
 }
 
 pub fn editor_close(mut ui: Tui, move job: EditorJob)

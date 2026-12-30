@@ -27,12 +27,12 @@ pub fn open_tasks(mut ui: Tui) {
 }
 
 priv fn tui_task_preview(output: str, unavailable: bool) -> str {
-    if unavailable { "Output expired or unavailable" } else { tui_clean(strings.or_else(output, "No output yet")) }
+    if unavailable { "output expired or unavailable" } else { tui_clean(strings.or_else(output, "no output yet")) }
 }
 
 priv fn tui_task_list(ui: Tui) -> TuiPicker {
     let board = ui.browser
-    let items = TuiPicker { kind: .Tasks, title: "Tasks", query: board.query.clone() }
+    let items = TuiPicker { kind: .Tasks, title: "tasks", query: board.query.clone() }
     let snapshot = ui.live.work
     let ranks: Vec<u64> = Vec.filled(ui.tasks.len(), 0)
     for i in 0..ui.tasks.len() {
@@ -70,11 +70,11 @@ priv enum TuiTaskOption { Output, Refresh, Stop, Message, Back }
 
 priv fn TuiTaskOption.label(option: TuiTaskOption) -> str {
     match option {
-        .Output => "View output"
-        .Refresh => "Refresh task"
-        .Stop => "Stop this task"
-        .Message => "Message agent"
-        .Back => "Back to tasks"
+        .Output => "view output"
+        .Refresh => "refresh task"
+        .Stop => "stop this task"
+        .Message => "message agent"
+        .Back => "back to tasks"
     }
 }
 
@@ -123,7 +123,7 @@ pub fn task_output(mut ui: Tui, data: TaskOutput) {
     if phase == .Output && ui.browser.offsets[ui.browser.offsets.len() - 1] != data.offset { return }
     ui.screen.dirty = true
     if data.error != "" && phase == .Browse {
-        ui.browser.notice = "Refresh failed; showing last snapshot · esc to quit"
+        ui.browser.notice = "refresh failed; showing last snapshot · esc to quit"
         return
     }
     ui.browser.page = .Some(data.clone())
@@ -277,7 +277,7 @@ priv fn tui_task_browse(ui: Tui, size: TuiSize, list: TuiPicker) -> Vec<str> {
     let start = list.selected.saturating_sub(height / 4)
     let listing: Vec<str> = []
     if list.visible.is_empty() {
-        listing.push(if agents + shells == 0 { "No background tasks" } else { "No matching tasks" })
+        listing.push(if agents + shells == 0 { "no background tasks" } else { "no matching tasks" })
     }
     for i in start..tui_min(list.visible.len(), start + (height + 1) / 2) {
         let row = list.items[list.visible[i]]
@@ -288,7 +288,7 @@ priv fn tui_task_browse(ui: Tui, size: TuiSize, list: TuiPicker) -> Vec<str> {
             else if task.active() { .Green } else { .Dim }
         listing.push(tui_paint(theme, tone, "  ${row.detail}"))
     }
-    let detail = "Select a task to see output"
+    let detail = "select a task to see output"
     if tui_chosen(list) is .Some(item) {
         let task = ui.tasks[item.task_index]
         let preview = tui_task_preview(task.preview, task.output_unavailable)
@@ -299,7 +299,7 @@ priv fn tui_task_browse(ui: Tui, size: TuiSize, list: TuiPicker) -> Vec<str> {
         }
         let header = "${item.label} · ${tui_single(task.status)}"
         detail = "$header\n${tui_single(item.id)}\n\n$preview"
-        if truncated { detail.push("\n\nMore output available: enter → View output") }
+        if truncated { detail.push("\n\nmore output available: enter → view output") }
     }
     let lines = tui_hanging(detail, right, "", "")
     let offset = tui_min(board.scroll, lines.len().saturating_sub(height))
@@ -318,12 +318,12 @@ priv fn tui_task_rows(ui: Tui, size: TuiSize) -> Vec<str> {
     let theme = ui.style.theme
     let list = tui_task_list(ui)
     if board.phase == .Browse { return tui_task_browse(ui, size, list) }
-    let .Some(item) = tui_chosen(list) else { return ["Task no longer available · esc Back"] }
-    if item.id != board.task { return ["Task no longer available · esc Back"] }
+    let .Some(item) = tui_chosen(list) else { return ["task no longer available · esc back"] }
+    if item.id != board.task { return ["task no longer available · esc back"] }
     let title = "${item.label} · ${item.detail}"
     let rows: Vec<str> = []
     if board.notice != "" { rows.push(board.notice.clone()) }
-    let hint = "enter Confirm · esc Back"
+    let hint = "enter confirm · esc back"
     match board.phase {
         .Actions => {
             let task = ui.tasks[item.task_index]
@@ -332,27 +332,27 @@ priv fn tui_task_rows(ui: Tui, size: TuiSize) -> Vec<str> {
                 let pointer = if i == tui_min(board.action, actions.len() - 1) { "→ " } else { "  " }
                 rows.push("$pointer${actions[i].label()}")
             }
-            rows.push(tui_paint(theme, .Dim, "  Task ID: ${tui_single(item.id)}"))
+            rows.push(tui_paint(theme, .Dim, "  task id: ${tui_single(item.id)}"))
             let owner = task.owner_session_id
-            if owner != "" { rows.push("  Owner: ${tui_single(owner)}") }
+            if owner != "" { rows.push("  owner: ${tui_single(owner)}") }
             let session = task.session_id
-            if session != "" { rows.push("  Child session: ${tui_single(session)}") }
+            if session != "" { rows.push("  child session: ${tui_single(session)}") }
         }
         .Output => {
             let offset = board.offsets[board.offsets.len() - 1]
             title = "${item.label} · output offset $offset"
-            hint = "←/→ page · ↑/↓ scroll · r Refresh · esc Back"
+            hint = "←/→ page · ↑/↓ scroll · r refresh · esc back"
             let text = if board.page is .Some(page) {
                 tui_task_preview(strings.or_else(page.error, page.output), page.output_unavailable)
-            } else { "Loading output…" }
+            } else { "loading output…" }
             let lines = tui_hanging(text, size.cols.saturating_sub(4), "", "")
             let limit = tui_max(1, size.rows.saturating_sub(rows.len() + 4))
             let from = tui_min(board.scroll, lines.len().saturating_sub(limit))
             for i in from..tui_min(lines.len(), from + limit) { rows.push(lines[i].clone()) }
         }
         .Message => rows.push("❯ ${tui_single(board.message.text)}")
-        .ConfirmSend => rows.push("Send: ${tui_single(board.message.text)}?")
-        .ConfirmStop => rows.push("Stop this task?")
+        .ConfirmSend => rows.push("send: ${tui_single(board.message.text)}?")
+        .ConfirmStop => rows.push("stop this task?")
         .Browse => ()
     }
     rows.push(tui_paint(theme, .Grey, hint))

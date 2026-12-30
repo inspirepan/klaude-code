@@ -21,6 +21,23 @@ test "exit ignores foreground shell cleanup but confirms active commands and bac
     assert has_active_work(ui)
 }
 
+test "alternate shell output stays beside its command when the spinner disappears" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        apply_event(mut ui, .LocalStart { command: "pwd", raw_index: 0 })
+        apply_event(mut ui, .LocalOutput("/work\n"))
+        let _ = tui_alt_frame(mut ui, 1)
+        let rows = ui.viewport.rows.clone()
+        assert rows[0].contains("pwd") && rows[1] == "" && rows[2].trim() == "/work"
+        assert rows[3] == "" && rows[4].contains("working…")
+        apply_event(mut ui, .LocalEnd(kc.BashRecord { output: "/work\n", code: .Some(0), cancelled: false }))
+        let _ = tui_alt_frame(mut ui, 2)
+        assert ui.viewport.rows == rows.slice(0, 3)
+    }
+}
+
 test "foreground shell events, escaped raw envelopes and replay have the same transcript" {
     let ui = new("", "/work", "s")
     let events = json.items(json.parse(r#"[
@@ -37,7 +54,7 @@ test "foreground shell events, escaped raw envelopes and replay have the same tr
     let user = tui_render_entry(ui.tape.entries[0], style, mut group)
     let output = tui_render_entry(ui.tape.entries[1], style, mut group)
     assert user[0].trim_end() == "❯ printf '<hey> & hi'"
-    assert output == ["", "            <hey> & hi", "            Command exited with code -15"]
+    assert output == ["", "            <hey> & hi", "            command exited with code -15"]
     let live = new("", "/work", "s")
     apply_event(mut live, .LocalStart { command: "printf '<hey> & hi'", raw_index: 9 })
     apply_event(mut live, .LocalOutput("<hey> & "))
@@ -67,7 +84,7 @@ test "shell output retains its five-line live tail, partial last line and cancel
     assert rows.len() == 7 && rows[0].contains("more 1 lines") && rows[6].contains("partial")
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandEndEvent","data":{"cancelled":true}}"#)))
     assert !ui.busy && ui.tape.shell == ""
-    assert ui.tape.entries[0].text.ends_with("partial\nCommand cancelled")
+    assert ui.tape.entries[0].text.ends_with("partial\ncommand cancelled")
 }
 
 test "long foreground commands keep a stable live tail and the final bounded result" {
@@ -93,5 +110,5 @@ test "cancelled local commands keep partial output and reset the live stream" {
     apply_event(mut ui, .LocalOutput("半截\n"))
     apply_event(mut ui, .LocalEnd(kc.BashRecord { output: "", cancelled: true }))
     assert !ui.busy && ui.tape.shell == "" && ui.tape.shell_lines == 0
-    assert ui.tape.entries[1].text == "半截\nCommand cancelled"
+    assert ui.tape.entries[1].text == "半截\ncommand cancelled"
 }

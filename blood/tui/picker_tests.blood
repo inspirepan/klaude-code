@@ -27,16 +27,16 @@ test "resume cards preserve local dates, CJK cell widths and full preview search
                 ("user_messages", json.arr([json.s("earlier input"), json.s("  ")]))]),
         ]
         let picker = tui_sessions(rows)
-        assert picker.items[0].group == "Today"
+        assert picker.items[0].group == "today"
         assert tui_session_lines("one two three four", 9) == ["one two", "three…"]
         assert tui_session_lines("中文内容测试", 5) == ["中文", "内容…"]
-        assert picker.items[1].group == "Yesterday" && picker.items[1].detail == "earlier input"
+        assert picker.items[1].group == "yesterday" && picker.items[1].detail == "earlier input"
         for columns in [10u64, 24, 40, 60, 80, 120] {
             let lines = tui_picker_rows(mut picker, .Dark, TuiSize { cols: columns })
             for line in lines { assert tui_width(line) <= columns }
             let frame = tui_plain(std.text.join(lines, "\n"))
-            assert frame.contains("Today") && frame.contains("…") && !frame.contains("needle")
-            if columns >= 24 { assert frame.contains("Yesterday") && frame.contains("open") }
+            assert frame.contains("today") && frame.contains("…") && !frame.contains("needle")
+            if columns >= 24 { assert frame.contains("yesterday") && frame.contains("open") }
             assert frame.contains("12345678") == (columns >= 74)
         }
         assert tui_pick_key(mut picker, .Text("NEEDLE")) == .Changed && picker.visible == [0]
@@ -88,7 +88,7 @@ test "model rows keep provider headings with their models and preserve the panel
             }
             assert tui_pick_key(mut picker, .Text("missing")) == .Changed
             let empty = tui_picker_rows(mut picker, .Plain, size)
-            assert empty.len() == count && std.text.join(empty, "\n").contains("No matches")
+            assert empty.len() == count && std.text.join(empty, "\n").contains("no matches")
             assert tui_pick_key(mut picker, .Esc) == .Changed
         }
     }
@@ -109,7 +109,7 @@ test "narrow model and help panels keep the active value and complete instructio
         let lines = tui_picker_rows(mut picker, .Plain, size)
         let guide = lines[lines.len() - 2]
         assert guide.contains("enter select") && guide.contains("esc cancel") && !guide.contains("…")
-        for label in ["Effort","Speed","high","fast"] { assert std.text.join(lines, "\n").contains(label) }
+        for label in ["effort","speed","high","fast"] { assert std.text.join(lines, "\n").contains(label) }
         assert tui_pick_key(mut picker, .Down) == .Changed
         let next = tui_picker_rows(mut picker, .Plain, size)
         let plain = next[next.len() - 2]

@@ -32,7 +32,13 @@ test "Chinese punctuation stays with prose when a streaming line fills the scree
     tui_live_markdown(mut cache, "$line。", style, false)
     assert cache.rows == ["● 天色暗下来，窗边的书只剩下一页亮", "  着。"]
     assert cache.rows == tui_markdown("$line。", style, "●")
+    let path = "入口在 `blood/cli/main.blood`"
+    tui_live_markdown(mut cache, path, style, false)
+    tui_live_markdown(mut cache, "$path，子命令由 `cli()` 分发。", style, false)
+    assert cache.rows == ["● 入口在 blood/cli/main.blood，", "  子命令由 cli() 分发。"]
+    assert cache.rows == tui_markdown("$path，子命令由 `cli()` 分发。", style, "●")
     style.width = 10
+    assert tui_markdown("**来了**？！大家", style, "●") == ["● 来了？！", "  大家"]
     assert tui_markdown("你读过《晚风》吗？", style, "●") == ["● 你读过", "  《晚风》", "  吗？"]
     assert tui_markdown("真奇怪？！", style, "●") == ["● 真奇", "  怪？！"]
     assert tui_markdown("`甲乙丙丁。`", style, "●") == ["● 甲乙丙丁", "  。"]

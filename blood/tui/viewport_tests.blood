@@ -74,6 +74,125 @@ test "a resize reports the new number of unseen lines on the first frame" {
     }
 }
 
+test "expanded child output keeps its spacing as the stream ends beside a pending tool" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        status(mut ui, json.parse(r#"{"welcome":false,"expanded":true}"#))
+        history(mut ui, json.items(json.parse(r#"[
+            {"type":"tool","name":"Read","call_id":"c","session_id":"child","args":{"file_path":"main.blood"}},
+            {"type":"tool_result","call_id":"c","session_id":"child","status":"success"}
+        ]"#)))
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","call_id":"wait","name":"ManageTasks","args":{"action":"wait","task_id":"finder01"}}"#)))
+        apply_event(mut ui, .Thinking { session_id: "child", text: "检查命令列表" })
+        apply_event(mut ui, .Text { session_id: "child", text: "找到入口了" })
+        let _ = tui_alt_frame(mut ui, 1)
+        let before = ui.viewport.rows.clone()
+        assert before[0].contains("main.blood") && before[1] == "" && before[2] == "▌ ∵ 检查命令列表"
+        assert before[3] == "" && before[4] == "▌ ● 找到入口了" && before[5] == "" && before[6].contains("wait finder01")
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"text_end","session_id":"child"}"#)))
+        let _ = tui_alt_frame(mut ui, 2)
+        assert ui.viewport.rows == before
+    }
+}
+
+test "empty thoughts and hidden child streams keep consecutive tools together" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        history(mut ui, json.items(json.parse(r#"[
+            {"type":"tool","name":"Read","call_id":"a","args":{"file_path":"first.blood"}},
+            {"type":"tool_result","call_id":"a","status":"success"}
+        ]"#)))
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","call_id":"b","name":"Read","args":{"file_path":"second.blood"}}"#)))
+        apply_event(mut ui, .Text { session_id: "child", text: "子任务" })
+        apply_event(mut ui, .Thinking { session_id: "main", text: "  \n " })
+        let _ = tui_alt_frame(mut ui, 1)
+        assert ui.viewport.rows.len() == 2
+        assert ui.viewport.rows[0].contains("first.blood") && ui.viewport.rows[1].contains("second.blood")
+    }
+}
+
+test "idle activity is separated from the transcript by one row" {
+    provide { std.sys.MemFs } {
+        for (patch, label) in [
+            (r#"{"session_status":{"execution":"waiting_agents"}}"#, "waiting for agents"),
+            (r#"{"session_status":{"execution":"queued"}}"#, "queued"),
+            (r#"{"recapping":true}"#, "recapping"),
+            (r#"{"side_questions":["检查入口"]}"#, "side question:")
+        ] {
+            let ui = new("", "/work", "main")
+            ui.viewport.active = true
+            ui.style.theme = .Plain
+            history(mut ui, [json.parse(r#"{"type":"assistant","text":"正文"}"#)])
+            status(mut ui, json.parse(patch))
+            let _ = tui_alt_frame(mut ui, 1)
+            assert ui.viewport.rows[0] == "● 正文" && ui.viewport.rows[1] == "" && ui.viewport.rows[2].contains(label)
+        }
+    }
+}
+
+test "parallel progress follows launch rows across scroll, resize, selection and task removal" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        history(mut ui, json.items(json.parse(r#"[
+            {"type":"user","text":"并行检查"},
+            {"type":"tool","name":"Agent","call_id":"one","args":{"type":"finder","description":"依赖"}},
+            {"type":"tool_result","call_id":"one","status":"success","ui_extra":{"session_id":"a"}},
+            {"type":"tool","name":"Agent","call_id":"two","args":{"type":"finder","description":"测试"}},
+            {"type":"tool_result","call_id":"two","status":"success","ui_extra":{"session_id":"b"}},
+            {"type":"assistant","text":"主任务完成"}
+        ]"#)))
+        let a = Task { task_id: "one", session_id: "a", status: "running", phase: "thinking" }
+        let b = Task { task_id: "two", session_id: "b", status: "running", phase: "generating" }
+        tasks(mut ui, [b.clone(), a.clone()])
+        let _ = tui_alt_frame(mut ui, 1)
+        assert tui_view_line(ui.viewport, 2).ends_with("依赖 · thinking…")
+        assert tui_view_line(ui.viewport, 3).ends_with("测试 · typing…")
+        assert ui.viewport.rows.len() == 6 && ui.viewport.rows[5] == "● 主任务完成"
+        tui_mouse(mut ui.viewport, 0, 0, 2, false)
+        tui_mouse(mut ui.viewport, 0, 79, 2, true)
+        assert tui_selected_text(ui.viewport).ends_with("依赖 · thinking…")
+        apply_event(mut ui, .Text { session_id: "", text: std.text.repeat("下文\n\n", 30) })
+        let _ = tui_alt_frame(mut ui, 2)
+        tui_scroll(mut ui.viewport, false, std.u64.MAX)
+        a.phase = "executing_tools"
+        a.tools = [TaskTool { name: "Read", summary: "README.md", active: true }]
+        b.attention = "needs input"
+        tasks(mut ui, [a.clone(), b.clone()])
+        tui_resize(mut ui, TuiSize { cols: 42, rows: 14 })
+        let _ = tui_alt_frame(mut ui, 3)
+        assert !ui.viewport.follow && ui.viewport.top == 0
+        assert tui_view_line(ui.viewport, 2).ends_with("Finder 依赖 · running…")
+        assert tui_view_line(ui.viewport, 3) == "    → Read  README.md …"
+        assert tui_view_line(ui.viewport, 4).ends_with("Finder 测试 · needs input")
+        a.tools[0].summary = "${std.text.repeat("长目录/", 12)}入口.blood"
+        tasks(mut ui, [a.clone(), b.clone()])
+        tui_resize(mut ui, TuiSize { cols: 36, rows: 15 })
+        let _ = tui_alt_frame(mut ui, 4)
+        assert tui_view_line(ui.viewport, 3).ends_with("…/长目录/入口.blood …") && tui_width(tui_view_line(ui.viewport, 3)) <= 36
+        assert tui_view_line(ui.viewport, 4).ends_with("Finder 测试 · needs input")
+        tui_mouse(mut ui.viewport, 0, 0, 6, false)
+        tui_mouse(mut ui.viewport, 0, 35, 6, true)
+        tui_scroll(mut ui.viewport, true, 6)
+        assert ui.viewport.top == 6 && tui_selected_text(ui.viewport) == "● 主任务完成"
+        tasks(mut ui, [b.clone()])
+        let _ = tui_alt_frame(mut ui, 5)
+        assert tui_view_line(ui.viewport, 2).ends_with("Finder 依赖") && tui_view_line(ui.viewport, 3).ends_with("needs input")
+        assert ui.viewport.top == 5 && tui_selected_text(ui.viewport) == "● 主任务完成"
+        tasks(mut ui, [b.clone(), a.clone()])
+        let _ = tui_alt_frame(mut ui, 6)
+        assert ui.viewport.top == 6 && tui_selected_text(ui.viewport) == "● 主任务完成"
+        history(mut ui, [json.parse(r#"{"type":"user","text":"新对话"}"#)])
+        let _ = tui_alt_frame(mut ui, 7)
+        assert ui.viewport.launches.is_empty() && ui.viewport.progress.is_empty()
+    }
+}
+
 test "a session switch clears stale picks and only main history entries can be rewind points" {
     let ui = new("", "/work", "main")
     history(mut ui, json.items(json.parse(r#"[

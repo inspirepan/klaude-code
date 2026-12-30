@@ -134,7 +134,7 @@ priv fn tui_program_status(ui: Tui) -> str {
         name = "blocked"
         kind = "question"
         let parts = ui.question.questions.map { q => q.text.clone() }
-        message = strings.or_else(std.text.join(parts, " "), "Input required")
+        message = strings.or_else(std.text.join(parts, " "), "input required")
     } else if ui.busy { name = "working" }
     if !tui_supports(reply, "states", name) { return "" }
     let state = "state=$name:app=klaude"
@@ -176,7 +176,7 @@ priv fn tui_load(mut ui: Tui) needs { std.sys.Fs, std.sys.Clock } {
     tui_load_store(mut ui.store, mut ui.editor, ui.home, ui.work_dir, ui.session_id)
     ui.store_invalidated = false
     if std.mem.replace(mut ui.prefill, .None) is .Some(text) { prefill(mut ui, text) }
-    if !saved { ui.tape.entries.push(TuiEntry { kind: .Error, text: "Could not save the previous draft." }) }
+    if !saved { ui.tape.entries.push(TuiEntry { kind: .Error, text: "could not save the previous draft." }) }
 }
 
 priv fn tui_enable(ui: Tui, follow_theme: bool = true) needs { std.sys.Stdio } {
@@ -243,7 +243,7 @@ pub fn suspend(mut ui: Tui) needs { KcTui, std.sys.Stdio, std.sys.Fs } {
     if ui.terminal.last_status != "" { kc.out("\x1b]7501;state=clear\x1b\\") }
     tui_disable(mut ui)
     ui.terminal.token = ""
-    if !saved { kc.err("Could not save the input draft.\n") }
+    if !saved { kc.err("could not save the input draft.\n") }
 }
 
 pub fn close(mut ui: Tui) needs { KcTui, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
