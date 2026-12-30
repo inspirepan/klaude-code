@@ -23,6 +23,41 @@ test "streaming previews exactly match final markdown at every chunk boundary" {
     assert cache.rows.is_empty()
 }
 
+test "Chinese punctuation stays with prose when a streaming line fills the screen" {
+    let style = TuiStyle { theme: .Plain, width: 36 }
+    let cache = TuiLiveMarkdown {}
+    let line = "天色暗下来，窗边的书只剩下一页亮着"
+    tui_live_markdown(mut cache, line, style, false)
+    assert cache.rows == ["● $line"]
+    tui_live_markdown(mut cache, "$line。", style, false)
+    assert cache.rows == ["● 天色暗下来，窗边的书只剩下一页亮", "  着。"]
+    assert cache.rows == tui_markdown("$line。", style, "●")
+    style.width = 10
+    assert tui_markdown("你读过《晚风》吗？", style, "●") == ["● 你读过", "  《晚风》", "  吗？"]
+    assert tui_markdown("真奇怪？！", style, "●") == ["● 真奇", "  怪？！"]
+    assert tui_markdown("`甲乙丙丁。`", style, "●") == ["● 甲乙丙丁", "  。"]
+    style.width = 4
+    assert tui_markdown("嗯……好。", style, "●") == ["● 嗯", "  ……", "  好", "  。"]
+}
+
+test "punctuation wrapping preserves linked graphemes and balanced styles" {
+    let text = "读《春天》，看👋🏽！一二三……四五。"
+    let url = "https://example.com"
+    for width in 4..32 {
+        let style = TuiStyle { theme: .Dark, width }
+        let lines = tui_markdown("[**$text**]($url)", style, "●")
+        let joined = ""
+        for line in lines {
+            assert tui_width(line) <= width
+            assert line.count("\x1b]8;;$url\x1b\\") == 1
+            assert line.count("\x1b]8;;\x1b\\") == 1
+            let plain = tui_plain(line)
+            joined.push(plain[plain.next_grapheme(0) + 1..])
+        }
+        assert joined == text
+    }
+}
+
 test "Rich paragraphs, task markers, nesting and quotations share the measured margin" {
     let style = TuiStyle { theme: .Plain, width: 34 }
     let source = "# First\none\ntwo  \nthree\n\n## Next\n\n- [ ] pending\n- [x] done\n  - nested\n\n> quote\n> line"

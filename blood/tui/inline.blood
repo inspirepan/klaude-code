@@ -41,6 +41,19 @@ priv fn tui_inline_piece(mut out: TuiInline, text: str, code: bool) {
     if href { out.line.push("\x1b]8;;\x1b\\") }
 }
 
+priv fn tui_prose_break(word: str, start: u64, limit: u64) -> u64 {
+    let cut = limit
+    let next = word.next_grapheme(cut)
+    while cut > start {
+        let prev = word.prev_grapheme(cut)
+        if !"，。、；：？！）》】〉」』〕］｝”’…".contains(word[cut..next]) &&
+            !"（《【〈「『〔［｛“‘".contains(word[prev..cut]) { return cut }
+        next = cut
+        cut = prev
+    }
+    limit
+}
+
 priv fn tui_inline_text(mut out: TuiInline, text: str, code: bool) {
     let at = 0u64
     while at < text.len() {
@@ -73,9 +86,12 @@ priv fn tui_inline_text(mut out: TuiInline, text: str, code: bool) {
                 let next = word.next_grapheme(i)
                 let cells = std.text.grapheme_width(word[i..next])
                 if out.col > 0 && out.col + cells > out.width {
-                    tui_inline_piece(mut out, word[start..i], code)
+                    let cut = if code { i } else { tui_prose_break(word, start, i) }
+                    tui_inline_piece(mut out, word[start..cut], code)
                     tui_inline_line(mut out)
-                    start = i
+                    start = cut
+                    i = cut
+                    continue
                 }
                 i = next
                 out.col += cells
