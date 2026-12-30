@@ -61,28 +61,89 @@ priv fn tui_code_tone(token: syntax.Tone) -> TuiTone {
     }
 }
 
-@derive(Copy, Eq)
-priv enum TuiShellWord { Command, Subcommand, Argument }
+@derive(Copy)
+priv enum TuiShellOptions { Git, Repository, GitHub, Go, Container, Cluster, Other }
 
-priv fn tui_shell_tone(mut next: TuiShellWord, token: syntax.Tone, word: str) -> TuiTone {
+@derive(Copy)
+priv enum TuiShellWord { Command, Subcommand(TuiShellOptions), Argument }
+
+@derive(Copy)
+priv struct TuiShellHighlight {
+    next: TuiShellWord = .Command
+    skip_value: bool = false
+}
+
+priv fn tui_shell_separator(word: str) -> bool {
+    word == "&&" || word == "||" || word == "|" || word == ";" || word == "&"
+}
+
+priv fn tui_shell_redirect(word: str) -> bool {
+    word.starts_with(">") || word.starts_with("<") || word == "&>" || word == "&>>"
+}
+
+priv fn tui_shell_option_value(command: TuiShellOptions, flag: str) -> bool {
+    match command {
+        .Git => strings.one_of(flag, ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"])
+        .Repository => flag == "-R" || flag == "--repository"
+        .GitHub => flag == "-R" || flag == "--repo"
+        .Go => flag == "-C"
+        .Container => flag == "--context" || flag == "-c"
+        .Cluster => flag == "-n" || flag == "--namespace" || flag == "--context"
+        .Other => false
+    }
+}
+
+priv fn tui_shell_spans(line: str, mut spans: Vec<syntax.Span>) {
+    let n = 0u64
+    let joining = false
+    for i in 0..spans.len() {
+        let part = spans[i]
+        let text = line[part.start..part.end]
+        let word = !(part.tone is .Space | .Comment | .StringLit) && !tui_shell_separator(text) && !tui_shell_redirect(text)
+        if word && joining { spans[n - 1].end = part.end }
+        else { spans[n] = part; n += 1 }
+        joining = word
+    }
+    spans.truncate(n)
+}
+
+priv fn tui_shell_tone(mut state: TuiShellHighlight, token: syntax.Tone, word: str) -> TuiTone {
     if token == .Space { return .Normal }
-    if token == .StringLit { return .Purple }
     if token == .Comment { return .Dim }
-    if word == "&&" || word == "||" || word == "|" || word == ";" || word == "&" {
-        next = .Command
+    if tui_shell_separator(word) {
+        state = TuiShellHighlight {}
         return .BashOperator
     }
-    if next == .Argument || (next == .Subcommand && word.starts_with("-")) { return .BashArgument }
-    let command = next == .Command
-    next = .Argument
-    if command {
-        match word {
-            "git" | "jj" | "hg" | "svn" | "docker" | "docker-compose" | "podman" | "kubectl" | "helm" |
-            "npm" | "yarn" | "pnpm" | "cargo" | "uv" | "pip" | "poetry" | "brew" | "apt" | "apt-get" |
-            "dnf" | "yum" | "pacman" | "aws" | "gcloud" | "az" | "go" | "rustup" | "python" | "ruby" |
-            "gh" | "systemctl" | "launchctl" | "supervisorctl" => next = .Subcommand
-            _ => ()
+    if tui_shell_redirect(word) {
+        state.skip_value = true
+        return .BashOperator
+    }
+    if state.skip_value {
+        state.skip_value = false
+        return if token == .StringLit { .Purple } else { .BashArgument }
+    }
+    if token == .StringLit { return .Purple }
+    if state.next is .Argument { return .BashArgument }
+    if state.next is .Subcommand(cmd) {
+        if word.starts_with("-") {
+            state.skip_value = tui_shell_option_value(cmd, word)
+            return .BashArgument
         }
+        state.next = .Argument
+        return .ShellWord
+    }
+    state.next = match word {
+        "git" => .Subcommand(.Git)
+        "jj" | "hg" => .Subcommand(.Repository)
+        "gh" => .Subcommand(.GitHub)
+        "go" => .Subcommand(.Go)
+        "docker" | "podman" => .Subcommand(.Container)
+        "kubectl" | "helm" => .Subcommand(.Cluster)
+        "svn" | "docker-compose" |
+        "npm" | "yarn" | "pnpm" | "cargo" | "uv" | "pip" | "poetry" | "brew" | "apt" | "apt-get" |
+        "dnf" | "yum" | "pacman" | "aws" | "gcloud" | "az" | "rustup" | "python" | "ruby" |
+        "systemctl" | "launchctl" | "supervisorctl" => .Subcommand(.Other)
+        _ => .Argument
     }
     .ShellWord
 }
@@ -94,9 +155,12 @@ priv fn tui_highlight(text: str, language: str, width: u64, theme: TuiTheme, com
     let lexer = syntax.start(lang)
     let spans: Vec<syntax.Span> = []
     for line in text.lines() {
-        if color { syntax.lex_line(mut lexer, line, mut spans) }
+        if color {
+            syntax.lex_line(mut lexer, line, mut spans)
+            if command { tui_shell_spans(line, mut spans) }
+        }
         let index = 0u64
-        let next = TuiShellWord.Command
+        let shell = TuiShellHighlight {}
         let tone = TuiTone.Normal
         let at = 0u64
         for piece in tui_wrap_line(line, width) {
@@ -107,7 +171,7 @@ priv fn tui_highlight(text: str, language: str, width: u64, theme: TuiTheme, com
                 let span = spans[index]
                 let stop = tui_min(end, span.end)
                 if span.start == at {
-                    tone = if command { tui_shell_tone(mut next, span.tone, line[at..span.end]) }
+                    tone = if command { tui_shell_tone(mut shell, span.tone, line[at..span.end]) }
                         else { tui_code_tone(span.tone) }
                 }
                 out.push(tui_paint(theme, tone, line[at..stop].clone()))
@@ -183,6 +247,7 @@ priv fn tui_code_block(text: str, language: str, width: u64, theme: TuiTheme, cl
 
 priv struct TuiMarkup {
     section: bool = false
+    thinking: bool = false
     quote: u64 = 0
     widths: Vec<u64> = []
     marker: str = ""
@@ -227,6 +292,32 @@ priv fn tui_fence_closed(source: str, span: md.Span) -> bool {
     lines.len() > 1 && last.starts_with(opening) && last.trim_matches(opening[0..1]) == ""
 }
 
+priv fn tui_raw_lines(mut state: TuiMarkup, raw: str, width: u64, theme: TuiTheme) -> Vec<str> {
+    let lines: Vec<str> = []
+    if raw.starts_with("<!--") && raw.ends_with("-->") { return lines }
+    for row in raw.lines() {
+        if !state.thinking && row.trim() == "<thinking>" {
+            state.thinking = true
+            continue
+        }
+        let text = row.clone()
+        let thinking = state.thinking
+        if thinking && (try row.trim_end().strip_suffix("</thinking>")) is .Ok(content) {
+            state.thinking = false
+            if content.trim() == "" { continue }
+            text = content.clone()
+        } else if thinking && (try row.trim_start().strip_prefix("</thinking>")) is .Ok(content) {
+            state.thinking = false
+            thinking = false
+            text = content.clone()
+        }
+        for line in tui_wrap_line(text, width) {
+            lines.push(if thinking { tui_paint(theme, .Thinking, line) } else { line.clone() })
+        }
+    }
+    lines
+}
+
 priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md.Inlines, style: TuiStyle, source: str) {
     let theme = style.theme
     for i in 0..batch.events.len() {
@@ -264,7 +355,15 @@ priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md
                     lines.push(tui_paint(theme, .Bold, label))
                 }
             }
-            .Para { text, .. } => lines = tui_inlines(mut parser, text.slice(batch.text), width, theme)
+            .Para { text, .. } => {
+                if state.thinking {
+                    let span = batch.sources[i]
+                    let start = std.text.rskip_bytes(source, span.start, { c => c == 32u8 })
+                    lines = tui_raw_lines(mut state, source[start..span.end], width, theme)
+                } else {
+                    lines = tui_inlines(mut parser, text.slice(batch.text), width, theme)
+                }
+            }
             .Code { info, text } => {
                 let name = tui_single(std.text.from_utf8_lossy(info.slice(batch.text)).split_whitespace().get(0) ?? "")
                 let content = tui_sanitize(std.text.from_utf8_lossy(text.slice(batch.text)))
@@ -275,11 +374,8 @@ priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md
                 lines = tui_table(mut parser, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, width, theme)
             }
             .Raw { text } => {
-                let raw = std.text.from_utf8_lossy(text.slice(batch.text)).trim()
-                if raw.starts_with("<thinking>") {
-                    let body = raw.replace("<thinking>", "").replace("</thinking>", "").trim()
-                    for line in tui_wrap_line(body, width) { lines.push(tui_paint(theme, .Thinking, line)) }
-                }
+                let raw = tui_sanitize(std.text.from_utf8_lossy(text.slice(batch.text))).trim_matches("\n")
+                lines = tui_raw_lines(mut state, raw, width, theme)
             }
             _ => ()
         }

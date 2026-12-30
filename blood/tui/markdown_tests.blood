@@ -61,6 +61,81 @@ test "wrapped links are self-contained and terminal codes from the document stay
     for line in narrow { assert tui_width(line) <= 8 }
 }
 
+test "shell highlighting treats flags and paths as whole arguments before a subcommand" {
+    for theme in [TuiTheme.Light, .Dark] {
+        for pair in [("git -C /path commit -m 'msg'", "commit"),
+            ("git -C \"temp folder\" -c key=value status", "status"),
+            ("git --git-dir=repo --no-pager diff", "diff"),
+            ("git -C repo cherry-pick item", "cherry-pick")] {
+            let line = tui_highlight(pair.0, "bash", 120, theme, true)[0]
+            assert tui_plain(line) == pair.0
+            assert line.contains(tui_paint(theme, .ShellWord, "git"))
+            assert line.contains(tui_paint(theme, .ShellWord, pair.1))
+            assert !line.contains(tui_paint(theme, .ShellWord, "C"))
+            assert !line.contains(tui_paint(theme, .ShellWord, "repo"))
+        }
+        let rows = tui_highlight("git -C dir add && echo git", "bash", 6, theme, true)
+        assert tui_plain(std.text.join(rows, "")) == "git -C dir add && echo git"
+        for pair in [("jj -R ./repo log -r @-", "log"), ("gh -R owner/code pr view", "pr"),
+            ("kubectl -n demo get pods", "get"), ("git status>file", "status"),
+            ("git diff>>out 2>&1", "diff"), ("git ls-files<input", "ls-files"),
+            ("git >out status", "status"), ("git -C dir add && jj --repository ./repo log", "log")] {
+            let line = tui_highlight(pair.0, "bash", 120, theme, true)[0]
+            assert tui_plain(line) == pair.0
+            assert line.contains(tui_paint(theme, .ShellWord, pair.1))
+            for arg in ["file", "out", "input", "demo", "./repo", "owner/code"] {
+                assert !line.contains(tui_paint(theme, .ShellWord, arg))
+            }
+        }
+    }
+}
+
+test "Markdown retains unclosed raw blocks and line breaks in streaming and replay" {
+    let style = TuiStyle { theme: .Plain, width: 60 }
+    let stream = TuiLiveMarkdown {}
+    let body = "Before\n\n<!-- unfinished\n\n中文\n  next"
+    let expected: Vec<str> = ["● Before", "", "  <!-- unfinished", "", "  中文", "    next"]
+    assert tui_markdown(body, style, "●") == expected
+    tui_live_markdown(mut stream, "Before\n\n<!--", style, false)
+    tui_live_markdown(mut stream, body, style, false)
+    assert stream.rows == expected
+    assert tui_markdown("<thinking>\nfirst\nsecond\n</thinking>", style, "●") == ["● first", "  second"]
+    let raw = tui_markdown("<custom>\n\x1b[31mplain\x1b[0m\n</custom>", style, "●")
+    assert raw == ["● <custom>", "  plain", "  </custom>"]
+}
+
+test "block thinking preserves source lines across Markdown events and streamed chunks" {
+    let style = TuiStyle { theme: .Plain, width: 60 }
+    let stream = TuiLiveMarkdown {}
+    let text = ""
+    for chunk in ["<thinking>\n\n", "  first\n  second", "\n\n  第三行\n", "</think", "ing>\nnext"] {
+        text.push(chunk)
+        tui_live_markdown(mut stream, text, style, false)
+        assert stream.rows == tui_markdown(text, style, "●")
+    }
+    assert stream.rows == ["●   first", "    second", "", "    第三行", "  next"]
+    assert tui_markdown("<thinking>\n  a\n  b\n</thinking>\nnext", style, "●") == ["●   a", "    b", "  next"]
+    assert tui_markdown("<thinking>\n\n  a\n  b\n\n</thinking>\n\nok", style, "●") == ["●   a", "    b", "", "  ok"]
+    assert tui_markdown("<thinking>\n\n  a\n  b", style, "●") == ["●   a", "    b"]
+    assert tui_markdown(" <thinking>  \n\n  文本\n\n  </thinking>  \n\n**next**", style, "●") == ["●   文本", "", "  next"]
+    assert tui_markdown("<thinking>\n  hello\n  </thinking>\nnext", style, "●") == ["●   hello", "  next"]
+    assert tui_markdown("<thinking>\n  hello\n</thinking>text", style, "●") == ["●   hello", "  text"]
+    let code = std.text.join(tui_markdown("```md\n<thinking>\n\n a\n\n</thinking>\n```", style, "●"), "\n")
+    assert code.contains("<thinking>") && code.contains("</thinking>")
+}
+
+test "short output retains literal escapes, empty lines and indentation when expanded" {
+    let style = TuiStyle { theme: .Plain, width: 20, expanded: true }
+    let text = "字\\n\\n\n\n  next"
+    assert tui_shell_rows(text, style) == ["  字\\n\\n", "  ", "    next"]
+    assert tui_thinking_rows(text, style) == ["∵ 字\\n\\n", "  ", "    next"]
+    assert tui_thinking_rows("    x\n    y\n", style) == ["∵     x", "      y"]
+    let code = "```text\n\\n\\n\n\n```"
+    assert tui_thinking_rows(code, style) == ["∵ ```text", "  \\n\\n", "  ", "  ```"]
+    style.expanded = false
+    assert tui_thinking_rows(text, style) == ["∵ 字\\n\\n", "  next"]
+}
+
 test "syntax spans survive soft wrapping and carry lexical state into the next physical line" {
     let rows = tui_highlight("/* note\n中文 */ int n = 4;", "c", 5, .Dark)
     assert rows[0] == tui_paint(.Dark, .Dim, "/* no")

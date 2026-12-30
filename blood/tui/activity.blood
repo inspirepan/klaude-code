@@ -108,7 +108,7 @@ priv fn tui_children(ui: Tui, room: u64) -> Vec<str> {
 priv fn tui_thinking_rows(text: str, style: TuiStyle) -> Vec<str> {
     let rows: Vec<str> = []
     if style.expanded {
-        for line in tui_hanging(tui_clean(text).trim(), style.width, "∵ ", "  ") {
+        for line in tui_hanging(tui_clean(text).trim_matches("\n"), style.width, "∵ ", "  ") {
             rows.push(tui_paint(style.theme, .Thinking, line))
         }
         return rows
