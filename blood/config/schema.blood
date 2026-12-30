@@ -76,8 +76,9 @@ priv fn cfg_fields(group: str) -> Vec<str> {
             "provider_routing", "fast_mode", "service_tier", "speed", "speeds", "cache_retention", "supports_vision", "cost"],
         "speed" => ["fast_mode", "service_tier", "model_id", "provider_routing", "cost"],
         "thinking" => ["reasoning_effort", "reasoning_mode", "reasoning_context", "reasoning_summary", "type", "budget_tokens"],
-        "cost" => ["input", "output", "cache_read", "cache_write", "cache_write_1h", "currency", "peak"],
-        "peak" => ["windows", "timezone", "input", "output", "cache_read", "cache_write"],
+        "cost" => ["input", "output", "cache_read", "cache_write", "cache_write_1h", "currency", "peak", "tiers"],
+        "tier" => ["above", "input", "output", "cache_read", "cache_write", "cache_write_1h"],
+        "peak" => ["windows", "weekdays", "exclude_dates", "timezone", "input", "output", "cache_read", "cache_write", "cache_write_1h"],
         "provider_routing" => ["allow_fallbacks", "require_parameters", "data_collection", "order", "only",
             "ignore", "quantizations", "sort", "max_price", "experimental"],
         "max_price" => ["prompt", "completion", "image", "audio", "request"],
@@ -96,6 +97,7 @@ priv fn cfg_choices(key: str) -> Vec<str> {
         "verbosity" => ["low", "medium", "high", "max"],
         "cache_retention" => ["none", "short", "long"],
         "currency" => ["USD", "CNY"],
+        "weekdays" => ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
         "reasoning_effort" => ["high", "medium", "low", "minimal", "none", "xhigh", "max"],
         "reasoning_mode" => ["standard", "pro"],
         "reasoning_context" => ["auto", "current_turn", "all_turns"],
@@ -108,15 +110,6 @@ priv fn cfg_choices(key: str) -> Vec<str> {
     }
 }
 
-priv fn cfg_valid_time(value: str) -> bool {
-    let pair = value.trim().split(":")
-    if pair.len() != 2 || pair[0].len() < 1 || pair[0].len() > 2 || pair[1].len() != 2 { return false }
-    for item in pair {
-        for i in 0..item.len() { if !std.text.is_ascii_digit(item.byte(i)) { return false } }
-    }
-    (std.num.parse_u64(pair[0]) ?? 25) <= 24 && (std.num.parse_u64(pair[1]) ?? 60) < 60
-}
-
 priv fn cfg_check_string(key: str, value: std.json.Value, path: str) fails { Invalid } {
     let .Some(s) = value.as_str() else { fail Invalid { detail: "$path: Input should be a valid string" } }
     let choices = cfg_choices(key)
@@ -125,10 +118,12 @@ priv fn cfg_check_string(key: str, value: std.json.Value, path: str) fails { Inv
         fail Invalid { detail: "$path: Input should be one of '$labels'" }
     }
     if key == "windows" {
-        let bounds = s.split("-")
-        if bounds.len() != 2 || !cfg_valid_time(bounds[0]) || !cfg_valid_time(bounds[1]) {
+        if tokens.price_window(s) is .None {
             fail Invalid { detail: "$path: invalid time window, expected 'HH:MM-HH:MM'" }
         }
+    }
+    if key == "exclude_dates" && (s.len != 10 || (try std.time.parse_rfc3339("${s}T00:00:00Z")) is .Err(_)) {
+        fail Invalid { detail: "$path: expected a calendar date (YYYY-MM-DD)" }
     }
 }
 
@@ -137,12 +132,22 @@ priv fn cfg_array_field(key: str, value: std.json.Value, path: str) -> std.json.
     if !value.is_array() { fail Invalid { detail: "$path: Input should be a valid list" } }
     if key == "model_alias" { return cfg_list(cfg_strings(value)) }
     let child = match key {
-        "provider_list" => "provider", "model_list" => "model", "providers" => "search", _ => "",
+        "provider_list" => "provider", "model_list" => "model", "providers" => "search", "tiers" => "tier", _ => "",
     }
     let items: Vec<std.json.Value> = []
     for entry in json.items(value) {
         let item_path = "$path[${items.len()}]"
-        if child != "" { items.push(cfg_validate(entry, child, item_path)?) }
+        if child != "" {
+            let item = cfg_validate(entry, child, item_path)?
+            if child == "tier" {
+                let above = json.u64(item, "above")
+                if above == 0 || (items.any { prior => json.u64(prior, "above") == above }) {
+                    fail Invalid { detail: "$item_path.above: expected a unique positive token threshold" }
+                }
+                if item.len() == 1 { fail Invalid { detail: "$item_path: expected at least one rate" } }
+            }
+            items.push(move item)
+        }
         else if key == "supported_efforts" && entry.as_bool() == .Some(false) { items.push(json.s("off")) }
         else {
             cfg_check_string(key, entry, item_path)?
@@ -213,7 +218,7 @@ priv fn cfg_field(key: str, value: std.json.Value, path: str) -> std.json.Value 
         "main_model" | "fast_model" | "compact_model" => cfg_preference(value, path)?,
         "model_efforts" | "sub_agent_models" | "speeds" => cfg_map_field(key, value, path)?,
         "provider_list" | "model_list" | "providers" | "model_alias" | "supported_efforts" | "windows" |
-        "only" | "ignore" | "order" | "quantizations" => cfg_array_field(key, value, path)?,
+        "only" | "ignore" | "order" | "quantizations" | "weekdays" | "exclude_dates" | "tiers" => cfg_array_field(key, value, path)?,
         "web_search" | "thinking" | "cost" | "peak" | "provider_routing" | "max_price" | "experimental" =>
             cfg_validate(value, key, path)?,
         "disabled" | "fast_mode" | "supports_vision" | "allow_fallbacks" | "require_parameters" => {
@@ -227,6 +232,16 @@ priv fn cfg_field(key: str, value: std.json.Value, path: str) -> std.json.Value 
             }
         },
         "max_tokens" | "context_limit" | "budget_tokens" => cfg_number(value, path, true)?,
+        "above" => {
+            if value.as_bool() is .Some(_) { fail Invalid { detail: "$path: expected a token count" } }
+            cfg_number(value, path, true)?
+        },
+        "prompt" | "completion" | "image" | "audio" | "request" => {
+            if (try std.num.parse_f64(cfg_text(value))) is .Ok(n) && std.f64.is_finite(n) && n >= 0.0 {
+                return value.clone()
+            }
+            fail Invalid { detail: "$path: expected a nonnegative price or numeric string" }
+        },
         "input" | "output" | "cache_read" | "cache_write" | "cache_write_1h" | "temperature" => cfg_number(value, path, false)?,
         _ => {
             cfg_check_string(key, value, path)?
@@ -245,11 +260,8 @@ priv fn cfg_validate(v: std.json.Value, group: str, path: str) -> std.json.Value
         let value = json.get(v, key)
         if key == "model_name" && json.str(v, "model_id") != "" && (value.as_bool() == .Some(false) ||
             value.as_f64() == .Some(0.0) || ((value.is_array() || value.is_object()) && value.len() == 0)) { continue }
-        if group == "max_price" { json.set(mut result, key, value) }
-        else {
-            let checked = cfg_field(key, value, loc)?
-            if !checked.is_null() { json.set(mut result, key, checked) }
-        }
+        let checked = cfg_field(key, value, loc)?
+        if !checked.is_null() { json.set(mut result, key, checked) }
     }
     if group == "model" && json.str(result, "model_name") == "" {
         let id = json.str(result, "model_id")

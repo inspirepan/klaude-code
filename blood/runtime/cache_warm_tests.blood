@@ -58,6 +58,9 @@ test "background cache uses inclusive token counts and reprices idle, peak and h
         assert warm_economics(warm_savings(model, small, false, at)) == "expected savings below threshold"
         assert warm_economics(warm_savings(model, 10005, false, at)) == ""
         assert warm_economics(warm_savings(model, small, false, std.time.Timestamp { ns: 3600_000_000_000 })) == ""
+        json.set(mut model, "cost", json.parse(r#"{"input":7,"output":25,"cache_read":1,"tiers":[{"above":10004,"input":20}]}"#))
+        assert warm_economics(warm_savings(model, small, false, at)) == "expected savings below threshold"
+        assert ((warm_savings(model, small + 1, false, at) ?? 0.0) - 0.180065).abs() < 0.000001
         assert warm_savings(model, 0, false, at) is .None
         for cost in [r#"{}"#, r#"{"input":5,"output":25,"cache_read":1,"currency":"CNY"}"#, r#"{"input":5,"cache_read":1}"#] {
             json.set(mut model, "cost", json.parse(cost))

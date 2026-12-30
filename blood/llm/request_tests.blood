@@ -76,6 +76,61 @@ test "LLM provider endpoint overrides cannot redirect pinned credentials" {
     }
 }
 
+test "LLM maps verbosity for the receiving API and preserves vendor effort levels" {
+    let messages: Vec<std.json.Value> = [llm_test_message("user", [llm_text("ask")])]
+    for protocol in ["openai", "responses", "chatgpt_oauth"] {
+        let model = llm_test_model(protocol, "gpt-5.2")
+        json.set(mut model, "verbosity", json.s("max"))
+        for base in ["", "https://API.OPENAI.COM/v1", "https://api.openai.com.test/v1"] {
+            json.set(mut model, "base_url", json.s(base))
+            let body = json.get(llm_test_request(model, "", messages, []), "body")
+            let got = if protocol == "openai" { json.str(body, "verbosity") } else { json.str(json.get(body, "text"), "verbosity") }
+            let expected = if protocol != "chatgpt_oauth" && base.contains(".test") { "max" } else { "high" }
+            assert got == expected
+        }
+    }
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        let routed = llm_test_model("openrouter", "anthropic/claude-opus-4.6")
+        json.set(mut routed, "effort", json.s(level))
+        json.set(mut routed, "provider_routing", json.parse(r#"{"max_price":{"prompt":"1.25","completion":0,"audio":null}}"#))
+        let body = json.get(llm_test_request(routed, "", messages, []), "body")
+        assert json.str(body, "verbosity") == level
+        let prices = json.get(json.get(body, "provider"), "max_price")
+        assert json.str(prices, "prompt") == "1.25" && json.get(prices, "completion").as_u64() == .Some(0)
+        assert !json.has(prices, "audio")
+        let direct = llm_test_model("anthropic", "claude-opus-4-6")
+        json.set(mut direct, "effort", json.s(level))
+        let request = llm_test_request(direct, "", messages, [])
+        assert json.str(json.get(json.get(request, "body"), "output_config"), "effort") == level
+    }
+}
+
+test "LLM Bedrock omits blank blocks and keeps tool IDs when the tool returned no text" {
+    let model = llm_test_model("bedrock", "us.anthropic.claude-opus-4-6-v1:0")
+    let cases: Vec<Vec<std.json.Value>> = [[], [llm_text("")], [llm_text(" \n\t")]]
+    for parts in cases {
+        let empty = llm_test_request(model, "", [llm_test_message("user", parts)], [])
+        assert json.str(empty, "error_kind") == "invalid_request" && !json.has(empty, "body")
+    }
+    let result = llm_test_result("Read", "one", [])
+    json.set(mut result, "output_text", json.s(""))
+    let request = llm_test_request(model, "", [
+        llm_test_message("user", [llm_text(" "), llm_text("  ask")]),
+        llm_test_message("assistant", []),
+        llm_test_message("user", [llm_text("\n")]),
+        llm_test_message("assistant", [llm_text(""), llm_test_call("Read", "one")]),
+        result,
+    ], [])
+    let wire = json.array(json.get(request, "body"), "messages")
+    assert wire.len() == 3
+    let first = json.array(wire[0], "content")
+    assert first.len() == 1 && json.str(first[0], "text") == "  ask"
+    let call = json.array(wire[1], "content")
+    assert call.len() == 1 && json.str(call[0], "id") == "one"
+    let output = json.array(wire[2], "content")
+    assert output.len() == 1 && json.str(output[0], "tool_use_id") == "one" && !json.has(output[0], "content")
+}
+
 test "LLM rejects invalid model headers without printing secret values" {
     let model = llm_test_model("openai", "test")
     json.set(mut model, "api_key", json.s("internal\r\nattack"))
@@ -114,6 +169,30 @@ test "LLM chat defers tool images until parallel calls have all received results
     assert json.str(items[3], "role") == "user"
     assert json.str(json.array(items[3], "content")[1], "type") == "image_url"
     assert !json.has(body, "temperature") && !json.has(body, "reasoning_effort")
+}
+
+test "Router sends each nonempty Claude system section once and leaves other routes plain" {
+    let user = llm_test_message("user", [llm_text("ask")])
+    let claude = llm_test_model("openrouter", "anthropic/claude-haiku-5.5")
+    let other = llm_test_model("openrouter", "deepseek/deepseek-v4.1-flash")
+    for case in [("", ""), ("X", "X"), ("X__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__Y", "X\n\nY"),
+        ("X__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__X", "X\n\nX"), ("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__Y", "Y")] {
+        let body = json.get(llm_test_request(claude, case.0, [user.clone()], []), "body")
+        let messages = json.array(body, "messages")
+        let sections: Vec<str> = []
+        for msg in messages {
+            if json.str(msg, "role") != "system" { continue }
+            let parts = json.array(msg, "content")
+            assert parts.len() == 1 && json.has(parts[0], "cache_control")
+            sections.push(json.str(parts[0], "text"))
+        }
+        assert std.text.join(sections, "\n\n") == case.1
+        assert messages.len() == sections.len() + 1
+        let plain = json.get(llm_test_request(other, case.0, [user.clone()], []), "body")
+        let items = json.array(plain, "messages")
+        assert items.len() == if case.1 == "" { 1 } else { 2 }
+        if case.1 != "" { assert json.str(items[0], "content") == case.1 }
+    }
 }
 
 test "LLM Router uses model-specific reasoning, provider routing and cache markers" {
@@ -211,6 +290,39 @@ test "LLM Anthropic combines tool replies and preserves only compatible signed t
     json.set(mut model, "base_url", json.s("https://proxy.test/api"))
     let proxy = json.get(llm_test_request(model, "", [], []), "body")
     assert json.str(json.get(proxy, "thinking"), "display") == "summarized"
+}
+
+test "Gemini tool images use the URI path for MIME and retain signed URLs on both wire formats" {
+    for case in [
+        ("https://assets.test/photo.jpg", "image/jpeg"),
+        ("https://assets.test/photo.JpEg?sig=a%2Fb#crop", "image/jpeg"),
+        ("https://assets.test/photo.PNG#part", "image/png"),
+        ("https://assets.test/photo.webp?name=thumb.jpg", "image/webp"),
+        ("https://assets.test/raw?name=photo.jpg", ""),
+        ("https://assets.test/raw#preview.gif", ""),
+        ("https://assets.test/raw?src=generativelanguage.googleapis.com/", ""),
+        ("https://host.png", ""),
+    ] {
+        let history: Vec<std.json.Value> = [llm_test_result("Read", "a", [llm_test_image(case.0)])]
+        for id in ["gemini-4-hydrogen", "gemini-2.5-pro"] {
+            let req = llm_test_request(llm_test_model("google", id), "", history, [])
+            let contents = json.array(json.get(req, "body"), "contents")
+            let response = json.get(json.array(contents[0], "parts")[0], "functionResponse")
+            assert json.str(json.get(response, "response"), "output") == "ok"
+            let parts = json.array(response, "parts")
+            if case.1 == "" {
+                assert parts.is_empty() && contents.len() == 1
+            } else if id == "gemini-4-hydrogen" {
+                assert parts.len() == 1 && contents.len() == 1
+                let file = json.get(parts[0], "file_data")
+                assert json.str(file, "file_uri") == case.0 && json.str(file, "mime_type") == case.1
+            } else {
+                assert parts.is_empty() && contents.len() == 2
+                let file = json.get(json.array(contents[1], "parts")[1], "fileData")
+                assert json.str(file, "file_uri") == case.0
+            }
+        }
+    }
 }
 
 test "LLM Google groups tools and applies Gemini generation and media capabilities" {

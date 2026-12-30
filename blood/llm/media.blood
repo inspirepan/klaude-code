@@ -190,8 +190,7 @@ priv fn llm_materialize(mut msg: LlmInput, active: Vec<LlmImage>, mut index: u64
 }
 
 priv fn llm_prepare(model: std.json.Value, messages: Vec<std.json.Value>, single: bool) -> LlmPrepared needs { std.sys.Fs } {
-    let vision = json.get(model, "supports_vision").as_bool() ?? true
-    let prepared = LlmPrepared { messages: llm_attach(messages, vision) }
+    let prepared = LlmPrepared { messages: llm_attach(messages, model) }
     let images: Vec<std.json.Value> = []
     for msg in prepared.messages {
         if msg.role != "user" && msg.role != "tool" { continue }

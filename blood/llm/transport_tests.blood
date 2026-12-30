@@ -80,14 +80,14 @@ test "LLM pricing uses inclusive counts, a separate hourly write rate and peak a
         let start = std.time.parse_rfc3339("2025-03-02T22:00:00Z")?
         let next = std.time.parse_rfc3339("2025-03-03T01:59:59Z")?
         let end = std.time.parse_rfc3339("2025-03-03T02:00:00Z")?
-        let active = cost_at(cost, start)
+        let active = tokens.cost_at(cost, start)
         assert json.f64(active, "input") == 9.0 && !json.has(active, "peak")
-        assert cost_at(active, end) == active
-        assert json.f64(cost_at(cost, next), "input") == 9.0
-        assert json.f64(cost_at(cost, end), "input") == 2.0
-        assert json.f64(cost_at(cost, start), "cache_read") == 1.0
+        assert tokens.cost_at(active, end) == active
+        assert json.f64(tokens.cost_at(cost, next), "input") == 9.0
+        assert json.f64(tokens.cost_at(cost, end), "input") == 2.0
+        assert json.f64(tokens.cost_at(cost, start), "cache_read") == 1.0
         let invalid = json.parse(r#"{"input":2,"peak":{"windows":["9:0-24:00","22:00-25:00"],"timezone":"UTC","input":9}}"#)
-        assert cost_at(invalid, start) == invalid
+        assert tokens.cost_at(invalid, start) == invalid
         let usage = json.parse(r#"{"input_tokens":1000000,"cached_tokens":200000,"cache_write_tokens":300000,"cache_write_1h_tokens":100000,"output_tokens":500000,"reasoning_tokens":200000}"#)
         tokens.bill(mut usage, cost)
         assert json.str(usage, "currency") == "CNY"
@@ -103,6 +103,38 @@ test "LLM pricing uses inclusive counts, a separate hourly write rate and peak a
         let empty = json.obj([])
         tokens.bill(mut empty, cost)
         assert !json.has(empty, "total_cost")
+    }
+}
+
+test "LLM tiers price the entire request using inclusive prompt tokens and the highest exceeded boundary" {
+    let cost = json.parse(r#"{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125,"tiers":[{"above":200000,"input":2},{"above":100000,"input":0.5,"output":2.5,"cache_read":0.05,"cache_write":0.625,"cache_write_1h":1}]}"#)
+    for size in [99999u64, 100000, 100001] {
+        let usage = json.parse(r#"{"cached_tokens":60000,"cache_write_tokens":30000,"cache_write_1h_tokens":10000,"output_tokens":10000}"#)
+        json.set(mut usage, "input_tokens", json.u(size))
+        tokens.bill(mut usage, cost)
+        let factor = if size > 100000 { 5.0 } else { 1.0 }
+        let base = (size - 90000).to_f64() * 0.1
+        assert (json.f64(usage, "input_cost") * 1e6 - base * factor).abs() < 1e-8
+        assert (json.f64(usage, "output_cost") * 1e6 - 5000.0 * factor).abs() < 1e-8
+        assert (json.f64(usage, "cache_read_cost") * 1e6 - 600.0 * factor).abs() < 1e-8
+        assert (json.f64(usage, "cache_write_cost") * 1e6 - 4500.0 * factor).abs() < 1e-8
+    }
+    let legacy = json.parse(r#"{"input_tokens":10001,"cached_tokens":90000,"cache_write_tokens":100000,"output_tokens":10000}"#)
+    tokens.bill(mut legacy, cost)
+    assert (json.f64(legacy, "input_cost") - 0.020002).abs() < 1e-10
+    assert json.f64(legacy, "output_cost") == 0.005
+}
+
+test "LLM weekday peaks use the local start day including after midnight" {
+    provide { std.sys.MemFs } {
+        let prices = json.parse(r#"{"input":1,"peak":{"timezone":"UTC","weekdays":["fri"],"windows":["01:00-04:00","22:00-02:00"],"input":2}}"#)
+        let cases: Vec<(str, f64)> = [("2026-12-25T00:59:59Z", 1.0), ("2026-12-25T01:00:00Z", 2.0),
+            ("2026-12-25T04:00:00Z", 1.0), ("2026-12-25T22:00:00Z", 2.0),
+            ("2026-12-26T01:59:59Z", 2.0), ("2026-12-26T02:00:00Z", 1.0),
+            ("2026-12-26T03:00:00Z", 1.0), ("2026-12-26T23:00:00Z", 1.0)]
+        for pair in cases {
+            assert json.f64(tokens.cost_at(prices, std.time.parse_rfc3339(pair.0)?), "input") == pair.1
+        }
     }
 }
 

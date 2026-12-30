@@ -11,6 +11,22 @@ test "retrieval keeps plain and Markdown text and pretty-prints only valid JSON"
     }
 }
 
+test "WebFetch preserves short HTML and excludes unrelated elements from every result" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.SystemProcess, Cache.Memory } {
+        std.sys.DnsTable.set("example.test", ["93.184.216.34"])
+        for (name, extra) in [("first", "<nav>navigation</nav>"), ("second", "<div hidden>private</div>"),
+            ("third", "<div class='ad-slot'>sponsored</div>"), ("last", "<aside>suggestions</aside>")] {
+            let html = "<html><body>$extra<h1>Title</h1><p>Paragraph $name.</p><footer>site</footer></body></html>"
+            let args = json.obj([("url", json.s("https://example.test/$name"))])
+            let result = retrieval_fetch(args, "") { _ =>
+                RetrievalResponse { status: 200, headers: ["Content-Type: text/html; charset=utf-8"], body: std.bytes.of_str(html) }
+            }
+            assert json.str(result, "status") == "success"
+            assert json.str(result, "output_text") == retrieval_wrap("Title\nParagraph $name.", true)
+        }
+    }
+}
+
 test "retrieval webfetch filenames match the original hash and sanitize the host and path" {
     assert retrieval_stem("https://a.test/path?item=99", "12345678abcd") == "a_test_path_37dbf75c7e_12345678"
     assert retrieval_stem("https://例子.test/路径/a(b).pdf?id=1", "12345678") == "___test____a_b__pdf_6bf90a9f0d_12345678"

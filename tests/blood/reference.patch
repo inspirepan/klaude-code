@@ -1,0 +1,65 @@
+diff --git a/tests/blood/llm/compare.py b/tests/blood/llm/compare.py
+--- a/tests/blood/llm/compare.py
++++ b/tests/blood/llm/compare.py
+@@ -745,0 +746,2 @@
++    from collections import Counter
++    corrections = Counter()
+@@ -755 +757,33 @@
+-            if case["model"]["protocol"] in ("anthropic", "bedrock"):
++            m, prompt = case["model"], case["system"]
++            protocol = m["protocol"]
++            if (protocol == "openrouter" and m["model_id"].startswith("anthropic/claude")
++                    and prompt and "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" not in prompt):
++                section = {"role": "system", "content": [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}]}
++                assert wanted["messages"][:2] == [section, section]
++                del wanted["messages"][1]
++                corrections["prompt"] += 1
++            if protocol in ("openai", "responses") and not m.get("base_url") and m.get("verbosity") == "max":
++                target = wanted["text"] if protocol == "responses" else wanted
++                assert target["verbosity"] == "max"
++                target["verbosity"] = "high"
++                corrections["verbosity"] += 1
++            if protocol == "bedrock":
++                turns = wanted["messages"]
++                for turn in turns:
++                    parts = turn["content"]
++                    if not parts or {"type": "text", "text": ""} in parts:
++                        corrections["blank"] += 1
++                        parts[:] = [p for p in parts if p != {"type": "text", "text": ""}]
++                    for part in parts:
++                        if part["type"] != "tool_result":
++                            continue
++                        for output in part["content"]:
++                            reminder = "<system-reminder>Tool ran without output or errors</system-reminder>\n"
++                            if output.get("text", "").startswith(reminder):
++                                corrections["tool"] += 1
++                                output["text"] = output["text"].removeprefix(reminder)
++                turns[:] = [turn for turn in turns if turn["content"]]
++                if not turns:
++                    corrections["empty"] += 1
++                    wanted = {"error": "messages are required.", "error_kind": "invalid_request", "retryable": False}
++            if protocol in ("anthropic", "bedrock") and "messages" in wanted:
+@@ -762,0 +797,3 @@
++    if not stream_mode:
++        assert corrections == {"prompt": 111, "verbosity": 4, "blank": 5, "empty": 5, "tool": 6}, corrections
++        print(f"Verified changes for issues 356 and 365: {dict(corrections)}")
+@@ -764 +801 @@
+-    print(f"{len(cases) - failed}/{len(cases)} native Blood {kind} match the Python adapters")
++    print(f"{len(cases) - failed}/{len(cases)} native Blood {kind} meet the reference expectations")
+diff --git a/tests/blood/retrieval/compare.py b/tests/blood/retrieval/compare.py
+--- a/tests/blood/retrieval/compare.py
++++ b/tests/blood/retrieval/compare.py
+@@ -644 +644,2 @@
+-        coverage, overlap, link_coverage = [], [], []
++        from html import unescape
++        coverage, overlap, link_coverage, grounded = [], [], [], []
+@@ -656,0 +658,6 @@
++                visible = unescape(re.sub(r"(?is)<!--.*?-->|<(script|style|head)\b[^>]*>.*?</\1\s*>|<[^>]+>", "", html))
++                source = Counter(re.findall(r"\w+", visible.lower()))
++                grounded.append(((source | expected) & extracted).total() / max(1, extracted.total()))
++                self.assertGreater(grounded[-1], 0.98)
++                noise = "<nav>nav_sentinel</nav><aside>ad_sentinel</aside><footer>legal_sentinel</footer>"
++                self.assertEqual(self.run_probe("html", [], text=noise + html), native)
+@@ -666 +673 @@
+-            f"native prose overlap (avg) {statistics.mean(overlap):.2%}, links retained (min) {min(link_coverage):.2%}"
++            f"source-backed prose (min) {min(grounded):.2%}, native prose overlap (avg) {statistics.mean(overlap):.2%}, links retained (min) {min(link_coverage):.2%}"

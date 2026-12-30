@@ -122,7 +122,14 @@ provider_list:
     effort: low
     thinking:
       type: adaptive
-    cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 }
+    cost:
+      input: 0.1
+      output: 0.5
+      cache_read: 0.01
+      cache_write: 0.125
+      cache_write_1h: 0.2
+      tiers:
+        - { above: 100000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625, cache_write_1h: 1 }
 
 - provider_name: aws-bedrock
   provider_label: AWS Bedrock
@@ -324,6 +331,45 @@ provider_list:
       peak:
         windows: [ "09:00-12:00", "14:00-18:00" ]
         timezone: Asia/Shanghai
+        weekdays: [ mon, tue, wed, thu, fri ]
+        exclude_dates:
+          - "2026-01-01"
+          - "2026-01-02"
+          - "2026-02-16"
+          - "2026-02-17"
+          - "2026-02-18"
+          - "2026-02-19"
+          - "2026-02-20"
+          - "2026-02-23"
+          - "2026-04-06"
+          - "2026-05-01"
+          - "2026-05-04"
+          - "2026-05-05"
+          - "2026-06-19"
+          - "2026-09-25"
+          - "2026-10-01"
+          - "2026-10-02"
+          - "2026-10-05"
+          - "2026-10-06"
+          - "2026-10-07"
+          - "2027-01-01"
+          - "2027-02-05"
+          - "2027-02-08"
+          - "2027-02-09"
+          - "2027-02-10"
+          - "2027-02-11"
+          - "2027-02-12"
+          - "2027-04-05"
+          - "2027-05-03"
+          - "2027-05-04"
+          - "2027-05-05"
+          - "2027-06-09"
+          - "2027-09-15"
+          - "2027-10-01"
+          - "2027-10-04"
+          - "2027-10-05"
+          - "2027-10-06"
+          - "2027-10-07"
         input: 2
         output: 8
         cache_read: 0.04
@@ -387,7 +433,17 @@ provider_list:
     supported_efforts: [ low, high, max ]
     thinking:
       reasoning_effort: low
-    cost: { input: 0.15, output: 0.6, cache_read: 0.003 }
+    cost:
+      input: 0.15
+      output: 0.6
+      cache_read: 0.003
+      peak:
+        timezone: UTC
+        weekdays: [ mon, tue, wed, thu, fri ]
+        windows: [ "01:00-04:00", "06:00-10:00" ]
+        input: 0.3
+        output: 1.2
+        cache_read: 0.006
 
 - provider_name: chatgpt
   provider_label: ChatGPT

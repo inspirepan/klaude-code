@@ -103,9 +103,13 @@ provider_list:
         supports_vision: false
 ```
 
-The model IDs and limits above are placeholders for the server's actual values. Prices are per million tokens. `supports_vision` defaults to `true`; text-only models need `false`.
+The model IDs and limits above are placeholders for the server's actual values. Prices are per million tokens. `supports_vision` defaults to `true`. Text-only models need `false`.
 
-Supported protocol values are:
+`cost.peak` uses half-open time windows in `timezone` (default `Asia/Shanghai`). Omit `weekdays` for every day. Overnight windows start on the named day. Dates in `exclude_dates` use local calendar days. DeepSeek's built-in calendar covers the published 2026 and 2027 holiday schedules.
+
+`cost.tiers` selects the highest `above` threshold strictly below the request's input count, including cache reads and writes. The selected rates apply to the whole request. Omitted rates keep their time-adjusted values.
+
+Supported protocols
 
 | Value | API |
 | --- | --- |
@@ -114,9 +118,7 @@ Supported protocol values are:
 | `responses` | OpenAI Responses |
 | `openrouter` | OpenRouter, including reasoning details |
 | `chatgpt_oauth` | ChatGPT subscription authentication |
-| `xai_oauth` | xAI subscription authentication |
 | `google` | Google Gemini |
-| `google_vertex` | Google Vertex AI |
 | `bedrock` | AWS Bedrock for Claude |
 
 Run `klaude models --all --json` to inspect resolved model settings. See the [native configuration schema](../blood/config/schema.blood) for supported fields.

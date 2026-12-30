@@ -73,48 +73,79 @@ pub fn total_cost(usage: std.json.Value) -> std.json.Value {
 
 priv fn usage_minutes(value: str) -> Option<u64> {
     let parts = value.trim().split(":")
-    if parts.len() != 2 || parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+    if parts.len() != 2 || parts[0].len == 0 || parts[0].len > 2 || parts[1].len != 2 { return .None }
+    for part in parts {
+        for i in 0..part.len { if !std.text.is_ascii_digit(part.byte(i)) { return .None } }
+    }
     let hour = std.num.parse_u64(parts[0]) ?? return .None
     let minute = std.num.parse_u64(parts[1]) ?? return .None
-    if hour > 24 || minute > 59 { return .None }
+    if hour > 24 || minute > 59 || (hour == 24 && minute != 0) { return .None }
     .Some(hour * 60 + minute)
 }
 
-priv fn usage_in_peak(windows: Vec<std.json.Value>, minute: u64) -> bool {
-    for window in windows {
-        let parts = (window.as_str() ?? "").split("-")
-        if parts.len() != 2 { continue }
-        let .Some(start) = usage_minutes(parts[0]) else { continue }
-        let .Some(end) = usage_minutes(parts[1]) else { continue }
-        if start <= end {
-            if start <= minute && minute < end { return true }
-        } else if minute >= start || minute < end { return true }
+pub fn price_window(text: str) -> Option<(u64, u64)> {
+    let parts = text.split("-")
+    if parts.len() != 2 { return .None }
+    let start = usage_minutes(parts[0]) ?? return .None
+    let end = usage_minutes(parts[1]) ?? return .None
+    .Some((start, end))
+}
+
+priv fn usage_in_peak(peak: std.json.Value, clock: std.time.DateTime) -> bool {
+    let minute = clock.time.hour.to_u64() * 60 + clock.time.minute.to_u64()
+    let days = json.get(peak, "weekdays")
+    let excluded = json.array(peak, "exclude_dates")
+    if !excluded.is_empty() && excluded.contains(json.s(std.time.format_date(clock.date))) { return false }
+    for window in json.array(peak, "windows") {
+        let .Some((start, end)) = price_window(window.as_str() ?? "") else { continue }
+        let yesterday = start > end && minute < end
+        let in_window = if start <= end { start <= minute && minute < end } else { minute >= start || yesterday }
+        if !in_window { continue }
+        if days.is_null() { return true }
+        let date = if yesterday { std.time.add_days_checked(clock.date, -1) ?? continue } else { clock.date }
+        let day = std.text.ascii_lower_str(std.time.weekday_short(std.time.weekday(date)))
+        if json.items(days).contains(json.s(day)) { return true }
     }
     false
 }
 
-@inline
-pub fn usage_cost_at(cost: std.json.Value, at: std.time.Timestamp, local: (str) -> Option<std.time.TimeOfDay>) -> std.json.Value {
+priv const RATE_KEYS: [str; 5] = ["input", "output", "cache_read", "cache_write", "cache_write_1h"]
+
+pub fn cost_at(cost: std.json.Value, at: std.time.Timestamp) -> std.json.Value needs { std.sys.Fs } {
     let peak = json.get(cost, "peak")
-    let windows = json.array(peak, "windows")
-    if windows.is_empty() { return cost.clone() }
+    if json.get(peak, "windows").len() == 0 { return cost.clone() }
     let zone = json.get(peak, "timezone").as_str() ?? "Asia/Shanghai"
-    let clock = std.time.utc(at).time
-    if zone != "UTC" {
-        let .Some(zoned) = local(zone) else { return cost.clone() }
-        clock = zoned
+    let clock = if zone == "UTC" { std.time.utc(at) } else {
+        let tz = time.load_system(zone) ?? return cost.clone()
+        tz.date_time_at(at)
     }
-    if !usage_in_peak(windows, clock.hour.to_u64() * 60 + clock.minute.to_u64()) { return cost.clone() }
+    if !usage_in_peak(peak, clock) { return cost.clone() }
     let effective = cost.clone()
-    for key in ["input", "output", "cache_read", "cache_write"] {
+    for key in RATE_KEYS {
         if json.f64(peak, key) > 0.0 { json.set(mut effective, key, json.get(peak, key)) }
     }
     json.remove(mut effective, "peak")
     effective
 }
 
-pub fn bill(mut usage: std.json.Value, cost: std.json.Value) {
-    if !cost.is_object() || (normalized(usage) == 0 && json.u64(usage, "output_tokens") == 0) { return }
+pub fn for_input(cost: std.json.Value, prompt: u64) -> std.json.Value {
+    let selected: std.json.Value = .Null
+    for tier in json.array(cost, "tiers") {
+        let threshold = json.u64(tier, "above")
+        if prompt > threshold && threshold > json.u64(selected, "above") { selected = tier.clone() }
+    }
+    let rates = cost.clone()
+    if selected.is_object() {
+        for key in RATE_KEYS {
+            if json.has(selected, key) { json.set(mut rates, key, json.get(selected, key)) }
+        }
+    }
+    rates
+}
+
+pub fn bill(mut usage: std.json.Value, prices: std.json.Value) {
+    if !prices.is_object() || (normalized(usage) == 0 && json.u64(usage, "output_tokens") == 0) { return }
+    let cost = for_input(prices, inclusive_input(usage))
     let base = json.f64(cost, "input")
     let read = json.f64(cost, "cache_read")
     let write = json.f64(cost, "cache_write")

@@ -199,8 +199,7 @@ priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>
         llm_string(mut reasoning, "summary", summary)
         json.set(mut body, "reasoning", reasoning)
     }
-    let verbosity = json.str(model, "verbosity")
-    if chatgpt { verbosity = if verbosity == "max" { "high" } else { strings.or_else(verbosity, "low") } }
+    let verbosity = llm_openai_verbosity(model)
     if verbosity != "" { json.set(mut body, "text", json.obj([("verbosity", json.s(verbosity))])) }
     let prompt = kc.llm_system(system)
     if prompt != "" { json.set(mut body, "instructions", json.s(prompt)) }

@@ -20,16 +20,10 @@ priv struct LlmMeter {
     seen: bool = false,
 }
 
-pub fn cost_at(cost: std.json.Value, at: std.time.Timestamp) -> std.json.Value needs { std.sys.Fs } {
-    tokens.usage_cost_at(cost, at) { name =>
-        (try time.load_system(name)).ok().map { move zone => zone.date_time_at(at).time }
-    }
-}
-
 priv fn llm_meter(model: std.json.Value) -> LlmMeter needs { std.sys.Fs, std.sys.Clock } {
     LlmMeter {
         started: std.time.Timer.start(), created: kc.iso(),
-        cost: cost_at(json.get(model, "cost"), std.sys.Clock.wall()),
+        cost: tokens.cost_at(json.get(model, "cost"), std.sys.Clock.wall()),
         model: json.str(model, "model_id"),
         context_limit: json.get(model, "context_limit"), max_tokens: llm_max_tokens(model),
     }

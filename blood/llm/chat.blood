@@ -118,9 +118,7 @@ priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: b
     let claude = router && id.starts_with("anthropic/claude")
     let messages: Vec<std.json.Value> = []
     if claude {
-        let sections = kc.llm_system_parts(system)
-        if system != "" && !system.contains(kc.PROMPT_BOUNDARY) { sections.push(system.clone()) }
-        for section in sections {
+        for section in kc.llm_system_parts(system) {
             let block = llm_text(section)
             llm_cache(mut block, "short")
             messages.push(llm_chat_message("system", json.arr([block])))
@@ -266,7 +264,7 @@ priv fn llm_chat(model: std.json.Value, system: str, history: Vec<LlmInput>, too
     else {
         llm_option(mut body, "temperature", json.get(model, "temperature"))
         llm_option(mut body, "reasoning_effort", json.get(thinking, "reasoning_effort"))
-        llm_string(mut body, "verbosity", json.str(model, "verbosity"))
+        llm_string(mut body, "verbosity", llm_openai_verbosity(model))
         if json.str(thinking, "type") == "enabled" {
             let cfg = json.obj([("type", json.s("enabled")), ("budget", json.get(thinking, "budget_tokens"))])
             json.set(mut body, "thinking", cfg)

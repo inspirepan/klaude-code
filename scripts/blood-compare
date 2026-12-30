@@ -27,6 +27,7 @@ case "$mode" in
         cp -R "$root/blood" .
         tar -C "$root" --exclude=__pycache__ -cf drivers.tar tests/blood
         tar -xf drivers.tar
+        git apply --unidiff-zero tests/blood/reference.patch
         cp "$root/scripts/blood-module" "$root/scripts/blood-bootstrap" scripts/
         UV_COMPILE_BYTECODE=1 "$uv" run --frozen python -m compileall -q src/klaude_code
         scripts/blood-compare

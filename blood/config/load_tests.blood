@@ -47,6 +47,73 @@ test "config validates only supplied fields and normalizes preferences, lists, r
     assert json.str(parse_yaml("cache_warming: sometimes", "test"), "cache_warming") == "streaming"
 }
 
+test "config validates cost tiers and weekday names without inventing a schedule" {
+    let source = """
+        provider_list:
+          - provider_name: custom
+            model_list:
+              - model_id: first
+                cost:
+                  tiers: [{above: 100000, input: 2, cache_write_1h: 4}]
+                  peak: {weekdays: [mon, fri], windows: ['22:00-02:00'], input: 3}
+        """
+    let data = parse_yaml(source, "test")
+    let provider = json.array(data, "provider_list")[0]
+    let cost = json.get(json.array(provider, "model_list")[0], "cost")
+    let tiers = json.array(cost, "tiers")
+    assert tiers.len() == 1 && json.u64(tiers[0], "above") == 100000 && json.f64(tiers[0], "cache_write_1h") == 4.0
+    assert json.array(json.get(cost, "peak"), "weekdays").len() == 2
+    for bad in ["above: -1", "above: 1.5", "above: true", "oops: 12"] {
+        let v = parse_yaml(source.replace("above: 100000", bad), "test")
+        assert json.str(v, "error").contains(".tiers[0].above")
+    }
+    let invalid = parse_yaml(source.replace("fri", "holiday"), "test")
+    assert json.str(invalid, "error").contains(".weekdays[1]")
+    let bad_date = parse_yaml(source.replace("weekdays: [mon, fri]", "exclude_dates: ['2027-02-29']"), "test")
+    assert json.str(bad_date, "error").contains(".exclude_dates[0]")
+    let repeated = parse_yaml(source.replace("tiers: [", "tiers: [{above: 100000, output: 3}, "), "test")
+    assert json.str(repeated, "error").contains(".tiers[1].above")
+}
+
+test "built-in Haiku and DeepSeek prices use the selected route and request timestamp" {
+    provide { std.sys.Host } {
+        let builtin = cfg_load_builtin()
+        assert !json.has(builtin, "error")
+        let checked = 0u64
+        for provider in json.array(builtin, "provider_list") {
+            let route = json.str(provider, "provider_name")
+            for model in json.array(provider, "model_list") {
+                let name = json.str(model, "model_name")
+                let rates = json.get(model, "cost")
+                if name == "haiku" && route != "youtu-anthropic" {
+                    let small = tokens.for_input(rates, 100000)
+                    let large = tokens.for_input(rates, 100001)
+                    assert json.f64(small, "input") == 0.1 && json.f64(large, "input") == 0.5
+                    assert json.f64(large, "output") == 2.5 && json.f64(large, "cache_read") == 0.05
+                    assert json.f64(large, "cache_write") == 0.625 && json.f64(large, "cache_write_1h") == 1.0
+                    checked += 1
+                }
+                if name != "deepseek-flash" { continue }
+                let direct = route == "deepseek"
+                let base = if direct { 1.0 } else { 0.15 }
+                for date in ["2026-12-30T01:00:00Z", "2026-12-30T09:59:59Z"] {
+                    let peak = tokens.cost_at(rates, std.time.parse_rfc3339(date)?)
+                    assert json.f64(peak, "input") == base * 2.0
+                    assert json.f64(peak, "output") == json.f64(rates, "output") * 2.0
+                    assert json.f64(peak, "cache_read") == json.f64(rates, "cache_read") * 2.0
+                }
+                for date in ["2026-12-30T04:00:00Z", "2026-12-30T10:00:00Z", "2027-01-02T02:00:00Z"] {
+                    assert json.f64(tokens.cost_at(rates, std.time.parse_rfc3339(date)?), "input") == base
+                }
+                let holiday = tokens.cost_at(rates, std.time.parse_rfc3339("2027-01-01T01:30:00Z")?)
+                assert json.f64(holiday, "input") == if direct { base } else { base * 2.0 }
+                checked += 1
+            }
+        }
+        assert checked == 5
+    }
+}
+
 test "config validation reports field locations, typo hints and safe parse errors" {
     let cases: Vec<(str, str)> = [
         ("provider_list: [{provoder_name: x}]", "did you mean 'provider_name'? (found 'provoder_name')"),
@@ -67,6 +134,26 @@ test "config validation reports field locations, typo hints and safe parse error
         let error = json.str(parse_yaml(pair.0, "/test.yaml"), "error")
         assert error.contains(pair.1)
         assert error.contains("/test.yaml") && error.contains("klaude config") && !error.contains("private")
+    }
+}
+
+test "config router price caps preserve numbers and numeric strings and reject unrelated JSON values" {
+    let source = """
+        provider_list:
+          - provider_name: router
+            model_list:
+              - model_id: example
+                provider_routing:
+                  max_price: {prompt: '1.25', completion: 0, audio: null, request: 0.004}
+        """
+    let provider = json.array(parse_yaml(source, "test"), "provider_list")[0]
+    let model = json.array(provider, "model_list")[0]
+    let prices = json.get(json.get(model, "provider_routing"), "max_price")
+    assert json.str(prices, "prompt") == "1.25" && json.get(prices, "completion").as_u64() == .Some(0)
+    assert !json.has(prices, "audio") && json.f64(prices, "request") == 0.004
+    for bad in ["true", "-1", "'-2.5'", "'x'", "'NaN'", "'1e999'", "[]", "{value: 10}"] {
+        let error = json.str(parse_yaml(source.replace("'1.25'", bad), "test"), "error")
+        assert error.contains("provider_routing.max_price.prompt")
     }
 }
 

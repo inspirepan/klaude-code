@@ -135,7 +135,9 @@ priv fn llm_anthropic_cache(mut messages: Vec<std.json.Value>, retention: str) {
     }
 }
 
-priv fn llm_anthropic_history(history: Vec<LlmInput>, id: str, retention: str, mut count: u64) -> std.json.Value {
+priv fn llm_anthropic_history(history: Vec<LlmInput>, model: std.json.Value, mut count: u64) -> std.json.Value {
+    let id = json.str(model, "model_id")
+    let bedrock = protocol_of(model) == .Bedrock
     for msg in history {
         if msg.role == "user" || msg.role == "tool" {
             for p in msg.parts { if llm_is_image(p) { count += 1 } }
@@ -149,24 +151,34 @@ priv fn llm_anthropic_history(history: Vec<LlmInput>, id: str, retention: str, m
     let messages: Vec<std.json.Value> = []
     let tools: Vec<std.json.Value> = []
     for msg in history {
+        if !strings.one_of(msg.role, ["user", "assistant", "tool"]) { continue }
+        let blocks = if msg.role == "assistant" { llm_anthropic_assistant(msg, id) }
+            else { llm_anthropic_content(msg, mut omit) }
+        if bedrock {
+            let kept: Vec<std.json.Value> = []
+            for block in move blocks {
+                if json.str(block, "type") == "text" && json.str(block, "text").trim() == "" { continue }
+                kept.push(move block)
+            }
+            blocks = move kept
+            if blocks.is_empty() && msg.role != "tool" { continue }
+        }
         if msg.role == "tool" {
-            tools.push(json.obj([
+            let result = json.obj([
                 ("type", json.s("tool_result")), ("tool_use_id", json.s(msg.call_id)), ("is_error", json.b(msg.failed)),
-                ("content", json.arr(llm_anthropic_content(msg, mut omit))),
-            ]))
+            ])
+            if !blocks.is_empty() { json.set(mut result, "content", json.arr(blocks)) }
+            tools.push(move result)
             continue
         }
-        if msg.role != "assistant" && msg.role != "user" { continue }
         if tools.len() > 0 {
             messages.push(llm_chat_message("user", json.arr(tools)))
             tools = []
         }
-        let blocks = if msg.role == "assistant" { llm_anthropic_assistant(msg, id) }
-            else { llm_anthropic_content(msg, mut omit) }
         messages.push(llm_chat_message(msg.role, json.arr(blocks)))
     }
     if tools.len() > 0 { messages.push(llm_chat_message("user", json.arr(tools))) }
-    llm_anthropic_cache(mut messages, retention)
+    llm_anthropic_cache(mut messages, json.str(model, "cache_retention"))
     json.arr(messages)
 }
 
@@ -251,7 +263,9 @@ priv fn llm_anthropic(model: std.json.Value, system: str, history: Vec<LlmInput>
     }
     json.set(mut body, "system", llm_anthropic_system(history, system, retention))
     json.set(mut body, "tools", llm_anthropic_tools(tools, id))
-    json.set(mut body, "messages", llm_anthropic_history(history, id, retention, mut count))
+    let turns = llm_anthropic_history(history, model, mut count)
+    if bedrock && turns.len() == 0 { return llm_invalid("messages are required.") }
+    json.set(mut body, "messages", turns)
     let size = body.encode().len
     if size <= 20_000_000 && !single { return body }
     let limit = LlmClaudeLimit { size, count, max_count: if single { 20 } else { 100 } }

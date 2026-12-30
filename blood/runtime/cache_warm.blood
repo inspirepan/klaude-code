@@ -85,8 +85,8 @@ priv fn warm_cap(model: std.json.Value) -> u64 { if llm.protocol_of(model) == .R
 priv fn warm_savings(model: std.json.Value, input_tokens: u64, idle: bool, at: std.time.Timestamp)
     -> Option<f64> needs { std.sys.Fs } {
     if input_tokens == 0 { return .None }
+    let cost = tokens.for_input(tokens.cost_at(json.get(model, "cost"), at), input_tokens)
     let tokens = input_tokens.to_f64()
-    let cost = llm.cost_at(json.get(model, "cost"), at)
     if (json.get(cost, "currency").as_str() ?? "USD") != "USD" { return .None }
     let input = json.f64(cost, "input")
     let output = json.f64(cost, "output")

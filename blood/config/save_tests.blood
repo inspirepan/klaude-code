@@ -57,6 +57,46 @@ test "config provider switches preserve explicit false, unresolved env reference
     }
 }
 
+priv fn cfg_assert_writes_refused(home: str, reason: str) needs { std.sys.Fs, std.sys.Env } {
+    let error = json.str(load(home), "error")
+    assert error.contains(reason)
+    assert json.str(update(home, json.obj([("main_model", json.s("b"))])), "error") == error
+    assert json.str(save_preferences(home, "b", cfg_test_effort("b@Example", "low")), "error") == error
+    assert json.str(cfg_set_provider_disabled(home, "Example", true), "error") == error
+}
+
+test "config refuses all writes after a read or validation failure and preserves the linked file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "klaude-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("KLAUDE_ASSETS", home)
+        std.sys.Env.Test.set("EXAMPLE_KEY", "test-only")
+        std.sys.Fs.make_dir_all("$home/config/assets")?
+        std.sys.Fs.make_dir_all("$home/.klaude")?
+        std.sys.write_text("$home/config/assets/builtin_config.yaml", cfg_test_defaults())?
+        let target = "$home/local.yaml"
+        std.sys.Fs.symlink("../local.yaml", path(home))?
+        std.sys.write_text(target, "main_model: a\n")?
+        assert json.str(load(home), "main_model") == "a"
+        for sample in [("provider_list: [", "YAML parse error"), ("model_efforts: {a: bogus}", "model_efforts.a")] {
+            std.sys.write_text(target, sample.0)?
+            cfg_assert_writes_refused(home, sample.1)
+            assert std.sys.Fs.read_text(target)? == sample.0
+        }
+        let invalid: Vec<u8> = [97, 58, 32, 255]
+        std.sys.Fs.write_atomic(target, invalid.view_of())?
+        cfg_assert_writes_refused(home, "Invalid UTF-8")
+        assert std.sys.Fs.read(target)? == invalid
+        std.sys.Fs.rename(target, "$home/saved")?
+        std.sys.Fs.make_dir_all(target)?
+        cfg_assert_writes_refused(home, "Cannot read")
+        assert std.sys.Fs.lstat(target)?.kind == .Dir
+        assert std.sys.Fs.read_link(path(home))? == "../local.yaml"
+    }
+}
+
 test "config malformed edits remain accessible and untouched by failed updates" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
         fixture_install(cfg_test_defaults())?

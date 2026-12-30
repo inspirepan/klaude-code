@@ -110,12 +110,20 @@ priv fn llm_headers(model: std.json.Value, protocol: Protocol) -> std.json.Value
     headers
 }
 
-priv fn llm_first_party(url: str) -> bool {
+priv fn llm_first_party(url: str, host: str) -> bool {
     if url == "" { return true }
-    let parsed = std.url.parse(url) ?? std.url.Url {
-        text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None,
+    if (try std.url.parse(url)) is .Ok(parsed) {
+        return std.text.ascii_lower_str(parsed.host) == host
     }
-    std.text.ascii_lower_str(parsed.host) == "api.anthropic.com"
+    false
+}
+
+priv fn llm_openai_verbosity(model: std.json.Value) -> str {
+    let level = json.str(model, "verbosity")
+    let chatgpt = protocol_of(model) == .ChatGPT
+    if level == "" && chatgpt { return "low" }
+    if level == "max" && (chatgpt || llm_first_party(json.str(model, "base_url"), "api.openai.com")) { return "high" }
+    level
 }
 
 priv fn llm_read_timeout(protocol: Protocol, id: str) -> u64 {
@@ -156,7 +164,7 @@ pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>
         .Responses | .ChatGPT => llm_responses(model, system, prepared.messages, tools),
         .Google => llm_google(model, system, prepared.messages, tools),
         .Anthropic | .Bedrock => {
-            let direct = protocol == .Anthropic && llm_first_party(json.str(model, "base_url"))
+            let direct = protocol == .Anthropic && llm_first_party(json.str(model, "base_url"), "api.anthropic.com")
             let retry = false
             let result = llm_anthropic(model, system, prepared.messages, tools, mut headers, direct, false, mut retry)
             if retry {

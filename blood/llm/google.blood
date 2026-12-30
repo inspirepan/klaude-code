@@ -4,11 +4,11 @@ priv fn llm_google_content(role: str, parts: Vec<std.json.Value>) -> std.json.Va
     json.obj([("role", json.s(role)), ("parts", json.arr(parts))])
 }
 
-priv fn llm_google_mime(uri: str) -> str {
-    let url = std.text.ascii_lower_str(uri)
-    if url.ends_with(".jpg") || url.ends_with(".jpeg") { return "image/jpeg" }
+priv fn llm_google_mime(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
     for ext in ["png", "gif", "webp", "avif", "heic"] {
-        if url.ends_with(".$ext") { return "image/$ext" }
+        if lower.ends_with(".$ext") { return "image/$ext" }
     }
     ""
 }
@@ -22,8 +22,9 @@ priv fn llm_google_image(url: str, tool: bool) -> std.json.Value {
     }
     let file = json.obj([("file_uri", json.s(url))])
     if tool {
-        let mime = llm_google_mime(url)
-        if mime == "" && !url.contains("generativelanguage.googleapis.com/") { return .Null }
+        let uri = std.url.parse(url) ?? return .Null
+        let mime = llm_google_mime(uri.path)
+        if mime == "" && std.text.ascii_lower_str(uri.host) != "generativelanguage.googleapis.com" { return .Null }
         llm_string(mut file, "mime_type", mime)
         return json.obj([("file_data", file)])
     }
