@@ -81,6 +81,42 @@ describe('tail increment', () => {
 })
 
 describe('marker-triggered status refresh', () => {
+  it.each([1999, 2000, 7999, 8000, 12411])('refreshes all %i loaded lines on the first marker', async (size) => {
+    const start = 37
+    const end = start + size
+    const loaded = Array.from({ length: size }, (_, i) => row(start + i, 'UserMessage', { text: i }))
+    const marker = row(end, 'CompactionEntry', { summary: 'older messages', first_kept_line: end, first_kept_index: end })
+    const backward: number[] = []
+    const fetchPage = async ({ beforeLine, afterLine, limit = 500 }: HistoryPageQuery) => {
+      if (beforeLine === undefined) return page(afterLine === end - 1 ? [marker] : [])
+      backward.push(beforeLine)
+      expect(limit).toBeLessThanOrEqual(2000)
+      expect(beforeLine - limit).toBeGreaterThanOrEqual(start)
+      return page(Array.from({ length: limit }, (_, i) => {
+        const line = beforeLine - limit + i
+        return line === end ? marker : row(line, 'UserMessage', {}, 'compacted', end)
+      }), true)
+    }
+    const merged = await mergeHistoryTail(windowOf(loaded), fetchPage)
+    expect(merged.refreshed).toBe(true)
+    expect(merged.window.rows.slice(0, size).every((r, i) =>
+      r.status === 'compacted' && r.dropped_by === end && r.entry === loaded[i]?.entry)).toBe(true)
+    expect(merged.window.rows.at(-1)).toBe(marker)
+    expect((await mergeHistoryTail(merged.window, fetchPage)).window).toBe(merged.window)
+    expect(backward).toHaveLength(Math.ceil((size + 1) / 2000))
+  })
+
+  it('does not commit the marker when a page stalls and retries from the old cursor', async () => {
+    const marker = row(2, 'RewindEntry', {}, 'sidecar')
+    const { fetchPage } = scripted([
+      page([marker]), page([marker], true), page([marker], true),
+      page([marker]), page([row(0, 'UserMessage', {}, 'rewound', 2), ASSISTANT, marker]),
+    ])
+    const original = windowOf([USER, ASSISTANT])
+    await expect(mergeHistoryTail(original, fetchPage)).rejects.toThrow()
+    expect((await mergeHistoryTail(original, fetchPage)).window.rows[0]?.status).toBe('rewound')
+  })
+
   it('spots the entries that restate older statuses', () => {
     expect(hasStatusMarker([USER])).toBe(false)
     expect(hasStatusMarker([row(2, 'CompactionEntry', { summary: '' })])).toBe(true)
@@ -115,7 +151,8 @@ describe('marker-triggered status refresh', () => {
     const { fetchPage, queries } = await (async () => {
       const scriptedPages = [
         page([row(5, 'CompactionEntry', { summary: 'squashed' })]),
-        page([row(3, 'UserMessage', {}, 'compacted', 5), row(4, 'UserMessage', {}, 'compacted', 5)], true),
+        page([row(3, 'UserMessage', {}, 'compacted', 5), row(4, 'UserMessage', {}, 'compacted', 5),
+          row(5, 'CompactionEntry', {}, 'sidecar')], true),
         page([
           row(0, 'UserMessage', {}, 'compacted', 5),
           row(1, 'UserMessage', {}, 'compacted', 5),
@@ -127,14 +164,13 @@ describe('marker-triggered status refresh', () => {
     const result = await mergeHistoryTail(windowOf(wide), fetchPage)
 
     expect(queries[1]).toEqual({ beforeLine: 6, limit: 6 })
-    expect(queries[2]).toEqual({ beforeLine: 3, limit: 4 })
+    expect(queries[2]).toEqual({ beforeLine: 3, limit: 3 })
     expect(result.window.rows.slice(0, 5).every(entry => entry.status === 'compacted')).toBe(true)
   })
 
-  it('keeps rows the refresh could not reach', async () => {
+  it('does not report success when the server runs out of rows too early', async () => {
     const { fetchPage } = scripted([page([row(1, 'UserMessage', {}, 'retracted', 5)])])
-    const refreshed = await refreshRowStatuses([USER, ASSISTANT], fetchPage)
-    expect(refreshed[0]).toBe(USER)
-    expect(refreshed[1]?.status).toBe('retracted')
+    await expect(refreshRowStatuses([USER, ASSISTANT], fetchPage)).rejects.toThrow('Incomplete history')
+    expect(ASSISTANT.status).toBe('active')
   })
 })

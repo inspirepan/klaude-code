@@ -26,8 +26,6 @@ const MAX_LIMIT = 2000
 
 const MAX_TAIL_PAGES = 8
 
-const MAX_REFRESH_PAGES = 4
-
 function lastLine(rows: readonly HistoryRow[]): number | null {
   const last = rows[rows.length - 1]
   return last === undefined ? null : last.line_index
@@ -41,27 +39,29 @@ export async function refreshRowStatuses(
   rows: readonly HistoryRow[],
   fetchPage: HistoryPageFetcher,
 ): Promise<readonly HistoryRow[]> {
-  const end = lastLine(rows)
-  if (end === null) return rows
-  const fresh = new Map<number, HistoryRow>()
-  let before = end + 1
+  const earliest = rows[0]?.line_index
+  if (earliest === undefined) return rows
+  const fresh = rows.slice()
   let remaining = rows.length
-  for (let page = 0; page < MAX_REFRESH_PAGES && remaining > 0 && before > 0; page += 1) {
-    const result = await fetchPage({ beforeLine: before, limit: Math.min(remaining, MAX_LIMIT) })
-    const first = result.rows[0]
-    if (first === undefined) break
-    for (const row of result.rows) fresh.set(row.line_index, row)
-    remaining -= result.rows.length
-    before = first.line_index
-    if (!result.has_more) break
+  while (remaining > 0) {
+    const beforeLine = rows[remaining - 1]!.line_index + 1
+    const page = await fetchPage({ beforeLine, limit: Math.min(beforeLine - earliest, MAX_LIMIT) })
+    const previous = remaining
+    for (let i = page.rows.length - 1; i >= 0 && remaining > 0; i--) {
+      const update = page.rows[i]!
+      const original = rows[remaining - 1]!
+      if (update.line_index !== original.line_index) continue
+      remaining--
+      const { status, dropped_by } = update
+      if (status !== original.status || dropped_by !== original.dropped_by) {
+        fresh[remaining] = { ...original, status, dropped_by }
+      }
+    }
+    if (remaining === previous || (remaining > 0 && !page.has_more)) {
+      throw new Error(`Incomplete history refresh before line ${beforeLine}`)
+    }
   }
-  if (fresh.size === 0) return rows
-  return rows.map((row) => {
-    const updated = fresh.get(row.line_index)
-    if (updated === undefined) return row
-    if (updated.status === row.status && updated.dropped_by === row.dropped_by) return row
-    return { ...row, status: updated.status, dropped_by: updated.dropped_by }
-  })
+  return fresh
 }
 
 export async function mergeHistoryTail(

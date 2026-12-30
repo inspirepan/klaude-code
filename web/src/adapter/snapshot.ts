@@ -255,7 +255,7 @@ export function buildTrajectorySnapshot(
           step: 0,
           startSeq: requestSeq(line),
           startedAt: joined?.startedAt ?? time,
-          completedAt: joined?.completedAt ?? joined?.startedAt ?? time,
+          completedAt: joined?.startedAt == null ? null : joined.completedAt,
           status: requestStatus(joined),
           ...(failure === undefined ? {} : { error: failure }),
           ...requestFacts(joined),
@@ -410,12 +410,12 @@ function requestFacts(record: LLMRequestRecord | undefined): RecordedRequestFact
   const provenance = provenanceOf(record.provider, record.model)
   const config = requestOptions(record)
   const usage = record.usage === undefined ? undefined : toUsageLike(record.usage)
-  const timing: AssistantTiming | undefined = record.startedAt === null
+  const timing: AssistantTiming | undefined = record.startedAt === null || record.completedAt === null
     ? undefined
     : {
       stepStartTime: record.startedAt,
       firstTokenTime: record.firstTokenAt,
-      completedTime: record.completedAt ?? record.startedAt,
+      completedTime: record.completedAt,
     }
   return {
     ...(provenance === undefined ? {} : { provenance }),

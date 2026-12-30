@@ -6,6 +6,7 @@ import type { HistoryRow } from './wire.ts'
 import { requestSeq } from './seq.ts'
 import { deriveTrajectoryLayout } from '../trajectory/layout.ts'
 import type { TrajectoryCellProps } from '../trajectory/trajectory-record.ts'
+import { formatElapsedSeconds } from '../trajectory/trajectory-record.ts'
 import type { TrajectorySnapshot } from '../trajectory/trajectory-contract.ts'
 import type { RequestView } from '../contract/index.ts'
 import { t } from '../locale.ts'
@@ -184,16 +185,43 @@ describe('compaction', () => {
     expect(compaction?.requestConfig?.purpose).toBe('compaction · summary')
   })
 
-  it('leaves an unlinked compaction exactly as it was before the entry existed', () => {
+  it('keeps an unlinked compaction complete without inventing a duration', () => {
     const snapshot = snapshotOf([...PROLOGUE, compactionRow(2)])
     const compaction = snapshot.requests[1]
     expect(compaction?.purpose).toBe('compaction')
     expect(compaction?.startedAt).toBe(stampMs(2_700))
-    expect(compaction?.completedAt).toBe(stampMs(2_700))
+    expect(compaction?.completedAt).toBeNull()
+    expect(compaction?.status).toBe('complete')
+    const cell = laidRows(snapshot).find(r => r.cell.kind === 'compacted')!.cell
+    expect(cell.timeSeconds).toBeNull()
+    expect(formatElapsedSeconds(cell.timeSeconds, t)).toBe('—')
+    expect(cell.isRunning).not.toBe(true)
     expect(compaction?.usage).toBeUndefined()
     expect(compaction?.requestConfig).toBeUndefined()
     expect(compaction?.timing).toBeUndefined()
     expect(compaction?.provenance).toBeUndefined()
+  })
+
+  it.each([
+    [{ completed_at: null }, null],
+    [{ started_at: null }, null],
+    [{ completed_at: stamp(1_000) }, 0],
+  ] as const)('preserves missing timing and measured zero for %o', (fields, seconds) => {
+    const snapshot = snapshotOf([...PROLOGUE, llmRequest(2, 1, fields), compactionRow(3, { request_id: 'r-primary' })])
+    const cell = laidRows(snapshot).find(r => r.cell.kind === 'compacted')!.cell
+    expect(cell.timeSeconds).toBe(seconds)
+    expect(cell.isRunning).not.toBe(true)
+    if (seconds === null) expect(snapshot.requests[1]?.timing).toBeUndefined()
+    else expect(formatElapsedSeconds(cell.timeSeconds, t)).toBe(t('unit.milliseconds', { value: '0' }))
+  })
+
+  it('marks an active compaction by explicit state independent of missing timing', () => {
+    const snapshot = snapshotOf([...PROLOGUE, compactionRow(2)])
+    const requests = snapshot.requests.map(request => request.purpose === 'compaction'
+      ? { ...request, status: 'running' as const, completedAt: null } : request)
+    const cell = laidRows({ ...snapshot, requests }).find(r => r.cell.kind === 'compacted')!.cell
+    expect(cell.isRunning).toBe(true)
+    expect(cell.timeSeconds).toBeNull()
   })
 })
 

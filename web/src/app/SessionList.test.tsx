@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 import { SessionList, resetSessionListCache } from './SessionList.tsx'
@@ -47,22 +47,21 @@ let host: HTMLDivElement
 let root: Root
 let fetchMock: ReturnType<typeof vi.fn>
 let childrenAnswer: () => Promise<Response>
+let sessions: typeof SESSIONS
 
 function answer(payload: unknown): Response {
   return { ok: true, status: 200, statusText: 'OK', json: () => Promise.resolve(payload) } as Response
 }
 
-beforeAll(() => {
-  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-})
-
 beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   resetSessionListCache()
   vi.useFakeTimers()
+  sessions = SESSIONS
   childrenAnswer = () => Promise.resolve(answer({ session_id: PARENT, children: CHILDREN }))
   fetchMock = vi.fn((input: unknown) => {
     const url = String(input)
-    if (url.startsWith('/api/web/sessions?')) return Promise.resolve(answer({ sessions: SESSIONS }))
+    if (url.startsWith('/api/web/sessions?')) return Promise.resolve(answer({ sessions: [...sessions] }))
     if (url.endsWith('/children')) return childrenAnswer()
     return Promise.reject(new Error(`unexpected request: ${url}`))
   })
@@ -98,6 +97,74 @@ async function expandParent(): Promise<void> {
 function childrenCalls(): string[] {
   return fetchMock.mock.calls.map(call => String(call[0])).filter(url => url.endsWith('/children'))
 }
+
+async function poll(): Promise<void> {
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+}
+
+function addChild(): void {
+  const second = { ...CHILDREN[0], session_id: 'other-child', sub_agent_desc: 'check the schema' }
+  sessions = [...SESSIONS, { ...SESSIONS[1]!, id: second.session_id }]
+  childrenAnswer = async () => answer({ session_id: PARENT, children: [...CHILDREN, second] })
+}
+
+it.each([true, false])('refreshes changed child IDs once, collapsed=%s', async (collapse) => {
+  await mount()
+  await expandParent()
+  if (collapse) act(() => { host.querySelector<HTMLButtonElement>('button[aria-expanded=true]')?.click() })
+  addChild()
+  await poll()
+  if (collapse) {
+    expect(childrenCalls()).toHaveLength(1)
+    await expandParent()
+  }
+  expect(childrenCalls()).toHaveLength(2)
+  expect(host.textContent).toContain('check the schema')
+  sessions = [...sessions].reverse()
+  await poll()
+  expect(childrenCalls()).toHaveLength(2)
+})
+
+it('retries failed lookups on the next list update', async () => {
+  await mount()
+  childrenAnswer = async () => { throw new Error('offline') }
+  await expandParent()
+  childrenAnswer = async () => answer({ session_id: PARENT, children: CHILDREN })
+  await poll()
+  expect(host.textContent).toContain('review the loader change')
+  expect(childrenCalls()).toHaveLength(2)
+})
+
+it('aborts an unfinished lookup on collapse and can load the same set on re-open', async () => {
+  await mount()
+  const pending = Promise.withResolvers<Response>()
+  childrenAnswer = () => pending.promise
+  await expandParent()
+  const request = fetchMock.mock.calls.find(call => String(call[0]).endsWith('/children'))
+  const init = request?.[1] as RequestInit
+  expect(init.signal?.aborted).toBe(false)
+  act(() => { host.querySelector<HTMLButtonElement>('button[aria-expanded=true]')?.click() })
+  expect(init.signal?.aborted).toBe(true)
+  childrenAnswer = async () => answer({ session_id: PARENT, children: CHILDREN })
+  await expandParent()
+  await act(async () => { pending.resolve(answer({ session_id: PARENT, children: [] })) })
+  expect(host.textContent).toContain('review the loader change')
+  expect(childrenCalls()).toHaveLength(2)
+})
+
+it('ignores late responses for superseded sibling sets', async () => {
+  await mount()
+  const deferred = Promise.withResolvers<Response>()
+  childrenAnswer = () => deferred.promise
+  await expandParent()
+  await poll()
+  expect(childrenCalls()).toHaveLength(1)
+  addChild()
+  await poll()
+  await act(async () => { deferred.resolve(answer({ session_id: PARENT, children: CHILDREN })) })
+  expect(host.textContent).toContain('check the schema')
+  expect(childrenCalls()).toHaveLength(2)
+})
 
 it('shows every row its message count, and nothing for an unknown one', async () => {
   await mount()

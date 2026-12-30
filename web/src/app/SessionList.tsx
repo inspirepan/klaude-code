@@ -11,7 +11,13 @@ import css from './SessionList.module.css'
 
 const POLL_MS = 5000
 
-type SpawnIndex = ReadonlyMap<string, ReadonlyMap<string, SpawnedChild>>
+type SpawnIndex = ReadonlyMap<string, { ids: ReadonlySet<string>; children: ReadonlyMap<string, SpawnedChild> }>
+
+function sameChildren(previous: ReadonlySet<string> | undefined, current: ReadonlySet<string>): boolean {
+  if (previous?.size !== current.size) return false
+  for (const id of current) if (!previous.has(id)) return false
+  return true
+}
 
 function collectParentIds(nodes: readonly SessionTreeNode[], into: Set<string>): Set<string> {
   for (const node of nodes) {
@@ -25,7 +31,7 @@ function collectParentIds(nodes: readonly SessionTreeNode[], into: Set<string>):
 function spawnFor(index: SpawnIndex, row: SessionListRow): SpawnedChild | null {
   const parent = row.parent_session_id
   if (parent === null || parent === undefined || parent === '') return null
-  return index.get(parent)?.get(row.id) ?? null
+  return index.get(parent)?.children.get(row.id) ?? null
 }
 
 function SessionRow({
@@ -99,9 +105,8 @@ interface ListCache {
   rows: readonly SessionListRow[] | null
   opened: ReadonlySet<string>
   spawns: SpawnIndex
-  asked: Set<string>
 }
-const listCache: ListCache = { rows: null, opened: new Set(), spawns: new Map(), asked: new Set() }
+const listCache: ListCache = { rows: null, opened: new Set(), spawns: new Map() }
 
 function readStoredRows(): readonly SessionListRow[] | null {
   try {
@@ -125,7 +130,6 @@ export function resetSessionListCache(): void {
   listCache.rows = null
   listCache.opened = new Set()
   listCache.spawns = new Map()
-  listCache.asked = new Set()
   try {
     window.sessionStorage.removeItem(LIST_STORAGE_KEY)
   } catch {
@@ -141,10 +145,9 @@ export function SessionList() {
   const [query, setQuery] = useState('')
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => listCache.opened)
   const [spawns, setSpawns] = useState<SpawnIndex>(() => listCache.spawns)
-  const askedRef = useRef<Set<string>>(listCache.asked)
+  const pending = useRef(new Map<string, { ids: ReadonlySet<string>; controller: AbortController }>())
   useEffect(() => { listCache.opened = opened }, [opened])
   useEffect(() => { listCache.spawns = spawns }, [spawns])
-  const childAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     let disposed = false
@@ -206,26 +209,37 @@ export function SessionList() {
   const visible = useMemo(() => flattenSessionTree(tree, expanded), [tree, expanded])
 
   useEffect(() => {
-    for (const parentId of expanded) {
-      if (askedRef.current.has(parentId)) continue
-      askedRef.current.add(parentId)
-      void (async () => {
-        try {
-          childAbortRef.current ??= new AbortController()
-          const children = await fetchSessionChildren(parentId, childAbortRef.current.signal)
-          setSpawns((current) => {
-            const next = new Map(current)
-            next.set(parentId, new Map(children.map(child => [child.session_id, child])))
-            return next
-          })
-        } catch {
-          askedRef.current.delete(parentId)
-        }
-      })()
+    const siblings = new Map<string, Set<string>>()
+    for (const row of rows) {
+      const parent = row.parent_session_id
+      if (!parent || !expanded.has(parent)) continue
+      const ids = siblings.get(parent)
+      if (ids) ids.add(row.id)
+      else siblings.set(parent, new Set([row.id]))
     }
-  }, [expanded])
+    for (const [parent, request] of pending.current) {
+      if (sameChildren(siblings.get(parent), request.ids)) continue
+      request.controller.abort()
+      pending.current.delete(parent)
+    }
+    for (const [parent, ids] of siblings) {
+      if (pending.current.has(parent) || sameChildren(spawns.get(parent)?.ids, ids)) continue
+      const controller = new AbortController()
+      pending.current.set(parent, { ids, controller })
+      void fetchSessionChildren(parent, controller.signal).then((details) => {
+        if (controller.signal.aborted) return
+        const children = new Map(details.map(child => [child.session_id, child]))
+        setSpawns(current => new Map(current).set(parent, { ids, children }))
+      }).catch(() => undefined).finally(() => {
+        if (pending.current.get(parent)?.controller === controller) pending.current.delete(parent)
+      })
+    }
+  }, [expanded, rows, spawns])
 
-  useEffect(() => () => { childAbortRef.current?.abort() }, [])
+  useEffect(() => () => {
+    for (const request of pending.current.values()) request.controller.abort()
+    pending.current.clear()
+  }, [])
 
   const onToggle = useCallback((id: string) => {
     setOpened((current) => {

@@ -142,6 +142,26 @@ async function checkClient() {
   assert.equal((await api.fetchSessionMeta('replacement')).session_id, 'replacement')
 }
 
+async function checkLongHistory() {
+  const page = query => api.fetchHistoryPage('long', query)
+  writeMeta({ ...meta, id: 'long' })
+  const file = join(projects, 'long/events.jsonl')
+  const reply = message('AssistantMessage', 'reply')
+  writeFileSync(file, message('UserMessage', '撤回首条') + reply + (message('UserMessage', 'next') + reply).repeat(3999))
+  const rows = []
+  for (let beforeLine = 8000; beforeLine > 0; beforeLine -= 2000) {
+    rows.unshift(...(await page({ beforeLine, limit: 2000 })).rows)
+  }
+  assert.equal(rows.length, 8000)
+  assert.equal(rows[0].status, 'active')
+  appendFileSync(file, entry('RetractEntry', { retracted_line: 0, retracted_text: '撤回首条' }))
+  const { window } = await mergeHistoryTail({ rows, hasMore: false, nextBeforeLine: 0 }, page)
+  assert.equal(window.rows[0].status, 'retracted')
+  assert.equal(window.rows[0].dropped_by, 8000)
+  assert.equal(window.rows[1], rows[1])
+  assert.equal((await mergeHistoryTail(window, page)).window, window)
+}
+
 async function checkAssets(origin) {
   const dist = join(assets, 'server/web')
   const paths = ['/favicon.svg', '/', ...readdirSync(join(dist, 'assets')).map(name => '/assets/' + name)]
@@ -248,6 +268,7 @@ async function exercise(origin) {
   }
   await checkAssets(origin)
   await checkFiles(origin)
+  await checkLongHistory()
   assert(!existsSync(opened))
   const conflict = spawnSync(binary, ['web', '--port', port, '--no-open'], { env, timeout: 3000, cwd: home })
   assert.equal(conflict.status, 1)

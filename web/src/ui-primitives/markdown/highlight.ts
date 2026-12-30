@@ -11,6 +11,8 @@ type LangModule = { default: typeof langTs }
 const LANGS = [langTs, langBash, langJson]
 
 const LAZY_GRAMMARS = new Map<string, () => Promise<LangModule>>([
+  ['jsx', () => import('@shikijs/langs/jsx')],
+  ['tsx', () => import('@shikijs/langs/tsx')],
   ['python', () => import('@shikijs/langs/python')],
   ['ruby', () => import('@shikijs/langs/ruby')],
   ['go', () => import('@shikijs/langs/go')],
@@ -39,10 +41,10 @@ const LAZY_GRAMMARS = new Map<string, () => Promise<LangModule>>([
 const LANG_ALIASES = new Map<string, string>([
   ['typescript', 'typescript'],
   ['ts', 'typescript'],
-  ['tsx', 'typescript'],
+  ['tsx', 'tsx'],
   ['javascript', 'typescript'],
   ['js', 'typescript'],
-  ['jsx', 'typescript'],
+  ['jsx', 'jsx'],
   ['shellscript', 'shellscript'],
   ['bash', 'shellscript'],
   ['sh', 'shellscript'],

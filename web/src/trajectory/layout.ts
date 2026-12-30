@@ -305,6 +305,7 @@ export function deriveTrajectoryLayout(
       const cell: TrajectoryCellProps = {
         index: ++index,
         kind: 'compacted',
+        isRunning: request.status === 'running',
         text: request.status === 'running'
           ? t('layout.compacting')
           : request.status === 'error'

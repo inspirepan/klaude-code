@@ -54,6 +54,7 @@ export interface TrajectoryCellProps extends HTMLAttributes<HTMLDivElement> {
   resultPreviewMarkdown?: string
   callId?: string
   isError?: boolean
+  isRunning?: boolean
   timeSeconds: number | null
   startedAt?: number | null
   input?: number

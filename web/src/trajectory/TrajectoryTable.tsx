@@ -684,7 +684,7 @@ function collapseAssistantRecords(
 
 function stateOf(record: TableRecord): RecordState {
   if (record.cell.isError) return 'error'
-  if (record.cell.kind === 'compacted' && record.cell.timeSeconds === null) return 'running'
+  if (record.cell.isRunning) return 'running'
   if (
     record.cell.kind === 'tool'
     && record.cell.outputDetail === undefined
@@ -1536,7 +1536,8 @@ function RequestTiming({
         <div><dt>{t('timing.duration')}</dt><dd>{formatElapsedSeconds(duration, t)}</dd></div>
         <div>
           <dt>{t('timing.source')}</dt>
-          <dd>{duration === null ? t('timing.sessionTimestampsRunning') : t('timing.sessionTimestamps')}</dd>
+          <dd>{duration !== null ? t('timing.sessionTimestamps')
+            : request.status === 'running' ? t('timing.sessionTimestampsRunning') : t('timing.notAvailable')}</dd>
         </div>
       </dl>
     )
