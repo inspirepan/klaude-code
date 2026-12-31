@@ -132,13 +132,27 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
     }
     if background { return true }
     c.aux.warmer.cancel("conversation context changed")
+    if c.surface == .Acp {
+        if mode == .Manual { c.acp.frames.push(c.acp_state(.Running)) }
+        c.acp.compaction = kc.id()
+        c.compaction_update("in_progress")
+    }
     c.run.purpose = .Compact
     let status = if mode is .Rewind(_) { "Summarizing history…" } else { "Compacting context…" }
     c.notify(notice_label(c, status))
     true
 }
 
-pub fn Chat.close_summary(mut c: Chat) needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+priv fn Chat.compaction_update(mut c: Chat, status: str, error: str = "") {
+    if c.acp.compaction == "" { return }
+    let body = json.obj([("compactionId", json.s(c.acp.compaction)), ("status", json.s(status))])
+    if error != "" { json.set(mut body, "error", json.s(error)) }
+    c.acp.frames.push(acp.update(c.session.id, "compaction_update", body))
+    if status != "in_progress" { c.acp.compaction = "" }
+}
+
+pub fn Chat.close_summary(mut c: Chat, adopting: bool = false) needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    if !adopting { c.compaction_update("cancelled") }
     if c.run.purpose == .Compact {
         if c.aux.summary.record is .Some(record) { c.aux.summary.log.push(record.entry(.Null, "interrupted")) }
         for entry in move std.mem.take(mut c.aux.summary.log) { c.session.remember(entry) }
@@ -147,6 +161,7 @@ pub fn Chat.close_summary(mut c: Chat) needs { net.KcIO, std.sys.Fs, std.sys.Clo
 }
 
 priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { Engine } {
+    c.compaction_update("failed", message)
     if mode is .Auto(_) {
         c.close_summary()
         c.run.skip_threshold = true
@@ -167,10 +182,10 @@ priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { E
 priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) needs { Engine } {
     if mode is .Rewind(pivot) { c.rewind_success(pivot, entry); return }
     let cause = std.mem.take(mut c.aux.summary.original_error)
-    c.close_summary()
-    if c.session.fault != "" { return }
-    c.record("CompactionEntry", json.get(entry, "data"))
-    if c.session.fault != "" { return }
+    c.close_summary(true)
+    if c.session.fault == "" { c.record("CompactionEntry", json.get(entry, "data")) }
+    if c.session.fault != "" { c.compaction_update("failed", c.session.fault); return }
+    c.compaction_update("completed")
     let tracker = json.get(c.session.meta, "file_tracker")
     prompts.reset_attachments(mut tracker)
     json.set(mut c.session.meta, "file_tracker", tracker)

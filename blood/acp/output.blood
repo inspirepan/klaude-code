@@ -2,8 +2,8 @@ namespace acp
 
 pub enum State { Idle, Running, RequiresAction, Finished(flow.TurnEnd) }
 
-pub fn state(sid: str, state: State) -> std.json.Value {
-    let body = match state {
+priv fn state_body(state: State, usage: std.json.Value = .Null) -> std.json.Value {
+    match state {
         .Running => json.obj([("state", json.s("running"))])
         .RequiresAction => json.obj([("state", json.s("requires_action"))])
         .Idle => json.obj([("state", json.s("idle"))])
@@ -16,13 +16,57 @@ pub fn state(sid: str, state: State) -> std.json.Value {
                 .Failed(_) => "error"
             }
             let idle = json.obj([("state", json.s("idle")), ("stopReason", json.s(reason))])
+            if usage.is_object() {
+                let input = json.u64(usage, "input_tokens")
+                let output = json.u64(usage, "output_tokens")
+                json.set(mut idle, "usage", json.obj([
+                    ("inputTokens", json.u(input)), ("outputTokens", json.u(output)), ("totalTokens", json.u(input + output)),
+                    ("cachedReadTokens", json.u(json.u64(usage, "cached_tokens"))),
+                    ("cachedWriteTokens", json.u(json.u64(usage, "cache_write_tokens"))),
+                    ("thoughtTokens", json.u(json.u64(usage, "reasoning_tokens")))
+                ]))
+            }
             if end is .Failed(error) {
                 json.set(mut idle, "error", json.obj([("code", json.i(-32603)), ("message", json.s(error))]))
             }
             idle
         }
     }
+}
+
+pub fn state(sid: str, state: State, usage: std.json.Value = .Null, terminals: Vec<str> = []) -> std.json.Value {
+    let body = state_body(state, usage)
+    if !terminals.is_empty() {
+        let tasks = terminals.map { id => json.obj([("type", json.s("terminal")), ("terminalId", json.s(id))]) }
+        json.set(mut body, "background", json.arr(tasks))
+    }
     update(sid, "state_update", body)
+}
+
+pub fn render(client: Client, sid: str, message_id: str, event: flow.SessionUpdate) -> Option<std.json.Value> {
+    .Some(match event {
+        .ChildStart { session_id, name, description } if client.t3 =>
+            subagent(sid, session_id, .Running, if description == "" { name.clone() } else { "$name · $description" }, description)
+        .ChildEnd { session_id, end } if client.t3 => subagent(sid, session_id, .Finished(end.clone()))
+        .Text { session_id, text } => chunk(session_id, message_id, false, text)
+        .Thinking { session_id, text } => chunk(session_id, "$message_id-thought", true, text)
+        .Suggestion(text) if client.suggestions => {
+            let items: Vec<std.json.Value> = []
+            if text != "" { items.push(json.obj([("prompt", json.arr([text_block(text)]))])) }
+            update(sid, "prompt_suggestions_update", json.obj([("suggestions", json.arr(items))]))
+        }
+        .Tool(call) => update(sid, "tool_call_update", tool_call(call, "in_progress"))
+        .Notice { session_id, text } => notice(session_id, text)
+        .Error { session_id, text } => notice(session_id, text, .Error)
+        _ => return .None
+    })
+}
+
+priv fn subagent(parent: str, sid: str, state: State, title: str = "", description: str = "") -> std.json.Value {
+    let body = json.obj([("sessionId", json.s(sid)), ("state", state_body(state))])
+    if title != "" { json.set(mut body, "title", json.s(title)) }
+    if description != "" { json.set(mut body, "description", json.s(description)) }
+    update(parent, "subagent_update", body)
 }
 
 @derive(Copy, Eq)
@@ -59,7 +103,55 @@ pub fn tool_call(call: flow.ToolCall, status: str) -> std.json.Value {
     tool
 }
 
-pub fn tool_result(sid: str, data: std.json.Value) -> std.json.Value {
+priv fn diff_path(cwd: str, path: str) -> str {
+    if std.path.is_abs(path) { std.path.normalize(path) } else { std.path.normalize(std.path.join(cwd, path)) }
+}
+
+priv fn tool_diff(extra: std.json.Value, cwd: str, mut blocks: Vec<std.json.Value>, mut tool: std.json.Value) {
+    let files = json.array(extra, "files")
+    if json.str(extra, "type") == "markdown_doc" {
+        files.push(json.obj([("file_path", json.get(extra, "file_path")), ("change_type", json.s("add"))]))
+    } else if json.str(extra, "type") != "diff" { return }
+    let changes: Vec<std.json.Value> = []
+    let locations: Vec<std.json.Value> = []
+    let raw = json.str(extra, "raw_unified_diff")
+    let offset = 0u64
+    let patch = ""
+    for file in files {
+        let source = json.str(file, "file_path")
+        if source == "" { return }
+        let old = diff_path(cwd, source)
+        let target = json.str(file, "move_path")
+        let path = if target == "" { old.clone() } else { diff_path(cwd, target) }
+        if !std.path.is_abs(path) || !std.path.is_abs(old) { return }
+        let op = if target != "" { "move" } else { match json.str(file, "change_type") {
+            "add" => "add"
+            "delete" => "delete"
+            _ => "modify"
+        } }
+        let change = json.obj([("operation", json.s(op)), ("path", json.s(path))])
+        if op == "move" { json.set(mut change, "oldPath", json.s(old)) }
+        changes.push(move change)
+        locations.push(json.obj([("path", json.s(path))]))
+        let size = json.get(file, "patch_bytes").as_u64() ?? (if files.len() == 1 { raw.len() } else { 0 })
+        if size == 0 || offset.saturating_add(size) > raw.len() { continue }
+        let section = raw[offset..offset + size]
+        offset += size + 1
+        let at = section.find("\n@@ ") ?? continue
+        if path.contains("\n") || old.contains("\n") { continue }
+        let from = if op == "add" { "/dev/null" } else { old.clone() }
+        patch.push("diff --git $old $path\n--- $from\n+++ $path")
+        patch.push(section[at..])
+        patch.push("\n")
+    }
+    if changes.is_empty() { return }
+    let diff = json.obj([("type", json.s("diff")), ("changes", json.arr(changes))])
+    if patch != "" { json.set(mut diff, "patch", json.obj([("format", json.s("git_patch")), ("text", json.s(patch))])) }
+    blocks.push(move diff)
+    json.set(mut tool, "locations", json.arr(locations))
+}
+
+pub fn tool_result(sid: str, data: std.json.Value, cwd: str = "") -> std.json.Value {
     let status = match json.str(data, "status") {
         "success" => "completed"
         "aborted" | "cancelled" | "interrupted" => "cancelled"
@@ -72,9 +164,10 @@ pub fn tool_result(sid: str, data: std.json.Value) -> std.json.Value {
         let block = part_block(part)
         if !block.is_null() { blocks.push(json.obj([("type", json.s("content")), ("content", block)])) }
     }
-    update(sid, "tool_call_update", json.obj([
-        ("toolCallId", json.get(data, "call_id")), ("status", json.s(status)), ("content", json.arr(blocks))
-    ]))
+    let tool = json.obj([("toolCallId", json.get(data, "call_id")), ("status", json.s(status))])
+    tool_diff(json.get(data, "ui_extra"), cwd, mut blocks, mut tool)
+    json.set(mut tool, "content", json.arr(blocks))
+    update(sid, "tool_call_update", tool)
 }
 
 pub fn plan(sid: str, todos: Vec<std.json.Value>) -> std.json.Value {
@@ -190,10 +283,10 @@ priv fn acp_local(sid: str, id: str, text: str) -> Vec<std.json.Value> {
     [message(sid, id, "user_message", [text_block("!$command")]), update(sid, "tool_call_update", call)]
 }
 
-pub fn entry(sid: str, entry: std.json.Value, index: u64, inbox: Inbox = .SessionMessage) -> Vec<std.json.Value> {
+pub fn entry(sid: str, entry: std.json.Value, index: u64, inbox: Inbox = .SessionMessage, cwd: str = "") -> Vec<std.json.Value> {
     let data = json.get(entry, "data")
     let kind = json.str(entry, "type")
-    if kind == "ToolResultMessage" { return [tool_result(sid, data)] }
+    if kind == "ToolResultMessage" { return [tool_result(sid, data, cwd)] }
     if kind != "UserMessage" && kind != "AssistantMessage" { return [] }
     let id = json.get(data, "id").as_str() ?? "$sid-$index"
     if kind == "UserMessage" {

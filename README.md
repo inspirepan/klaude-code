@@ -57,7 +57,11 @@ The installed program runs without Python, Node.js or the Blood compiler. `make 
 2. Set the executable to the absolute path printed by `command -v klaude` after installing the native CLI.
 3. Add `acp` as the only argument. Use the same home directory as the CLI to share credentials and sessions.
 
-Klaude speaks ACP v2 over stdio. It supports session replay, model selection, per-call permissions and questions. Built-in tools work without MCP. T3 can also pass stdio MCP servers when it opens or resumes a session. A v1-only client cannot connect.
+Klaude speaks ACP v2 over stdio. It supports session replay, forking from the current session head, model selection, per-call permissions and questions. Use `/compact` to summarize context and `$name` to invoke a skill. Clients can receive prompt suggestions, file changes, live shell output and turn usage. T3 also receives child session updates.
+
+Google models with vision enabled receive inline PDF, audio and video resources. Other models use extracted PDF text and reject audio and video submissions.
+
+Built-in tools work without MCP. T3 can also pass stdio MCP servers when it opens or resumes a session. A v1-only client cannot connect.
 
 ## Work in the terminal
 

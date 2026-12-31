@@ -38,13 +38,15 @@ priv fn llm_join_line(mut text: str, line: str) {
     }
 }
 
-priv fn llm_input(message: std.json.Value, vision: bool, empty_tool: str) -> LlmInput {
+priv fn llm_input(message: std.json.Value, vision: bool, media: bool, empty_tool: str) -> LlmInput {
     let role = json.str(message, "role")
     let output = json.str(message, "output_text")
     if role == "tool" && output == "" { output = empty_tool.clone() }
     let parts: Vec<std.json.Value> = []
     for p in move json.array(message, "parts") {
-        if (role == "tool" || role == "user" || role == "developer") && !vision && llm_is_image(p) {
+        if json.str(p, "type") == "media" && !media {
+            parts.push(llm_text("[${json.str(p, "mime_type")} attachment omitted for the current model]"))
+        } else if (role == "tool" || role == "user" || role == "developer") && !vision && llm_is_image(p) {
             let note = llm_no_vision(p)
             if role == "tool" { llm_join_line(mut output, note) }
             else { parts.push(llm_text(note)) }
@@ -66,7 +68,7 @@ priv fn llm_attach(messages: Vec<std.json.Value>, model: std.json.Value) -> Vec<
     let empty_tool = if protocol_of(model) == .Bedrock { "" }
         else { "<system-reminder>Tool ran without output or errors</system-reminder>" }
     let inputs: Vec<LlmInput> = []
-    for msg in messages { inputs.push(llm_input(msg, vision, empty_tool)) }
+    for msg in messages { inputs.push(llm_input(msg, vision, vision && protocol_of(model) == .Google, empty_tool)) }
     let missing = inputs.len()
     let target = missing
     let after_assistant = false

@@ -8,18 +8,21 @@ pub enum Inbox { SessionMessage, Notice }
 
 @derive(Copy)
 pub struct Client {
+    pub suggestions: bool = false
+    pub t3: bool = false
     pub forms: bool = false
     pub inbox: Inbox = .SessionMessage
 }
 
 @derive(Copy)
 pub struct Wire {
+    pub audio: bool = false
     pub phase: Phase = .New
     pub client: Client = Client {}
 }
 
 @derive(Copy, Eq, Show)
-pub enum Method { New, List, Resume, Prompt, Cancel, Close, Options, Configure, Title, CancelRequest }
+pub enum Method { New, List, Fork, Resume, Prompt, Cancel, Close, Options, Configure, Title, CancelRequest }
 
 pub enum Frame {
     Ignore
@@ -73,12 +76,16 @@ priv fn acp_initialize(mut wire: Wire, id: std.json.Value, p: std.json.Value) ->
     wire.phase = .Negotiated
     let notices = json.str(info, "name") == "t3-code" && json.str(info, "version") == "0.0.0"
     wire.client = Client {
+        suggestions: json.get(json.get(caps, "session"), "promptSuggestions").is_object(),
+        t3: json.str(info, "name") == "t3-code",
         forms: json.get(json.get(caps, "elicitation"), "form").is_object(),
         inbox: if notices { .Notice } else { .SessionMessage }
     }
+    let prompt = json.obj([("image", json.obj([])), ("embeddedContext", json.obj([]))])
+    if wire.audio { json.set(mut prompt, "audio", json.obj([])) }
     let session = json.obj([
-        ("prompt", json.obj([("image", json.obj([])), ("embeddedContext", json.obj([]))])),
-        ("options", json.obj([])), ("title", json.obj([])), ("mcp", json.obj([("stdio", json.obj([]))]))
+        ("prompt", prompt),
+        ("fork", json.obj([])), ("options", json.obj([])), ("title", json.obj([])), ("mcp", json.obj([("stdio", json.obj([]))]))
     ])
     ok(id, json.obj([
         ("protocolVersion", json.u(2)),
@@ -90,6 +97,7 @@ priv fn acp_initialize(mut wire: Wire, id: std.json.Value, p: std.json.Value) ->
 priv fn acp_method(name: str) -> Option<Method> {
     match name {
         "session/new" => .Some(.New)
+        "session/fork" => .Some(.Fork)
         "session/list" => .Some(.List)
         "session/resume" => .Some(.Resume)
         "session/prompt" => .Some(.Prompt)

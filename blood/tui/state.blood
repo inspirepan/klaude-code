@@ -236,7 +236,7 @@ priv fn tui_resolved(mut ui: Tui, id: str) {
     if id == "" || id == ui.question.id { clear_question(mut ui) }
 }
 
-pub fn apply_event(mut ui: Tui, event: flow.TerminalEvent) {
+pub fn apply_event(mut ui: Tui, event: flow.SessionUpdate) {
     match event {
         .Text { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, false)
         .Thinking { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, true)
@@ -259,15 +259,15 @@ pub fn apply_event(mut ui: Tui, event: flow.TerminalEvent) {
             tui_shell_end(mut ui.tape, end)
         }
         .BackgroundShell(snapshot) => tui_background_shell(mut ui, snapshot)
-        .Tool { id, name, args } => {
+        .Tool(call) => {
             tui_flush(mut ui.tape, "")
-            tui_start_call(mut ui.tape, TuiEntry { kind: .Tool, name: name.clone(), call_id: id.clone(), args: args.clone() })
+            tui_start_call(mut ui.tape, TuiEntry { kind: .Tool, name: call.name.clone(), call_id: call.id.clone(), args: call.arguments() })
         }
         .SlowTool { session_id, name, seconds, .. } => tui_slow_tool(mut ui.tape, tui_child(ui.session_id, session_id), name, seconds)
         .ChildStart { session_id, name, description } => {
             ui.tape.entries.push(TuiEntry { kind: .Child, child: session_id.clone(), name: name.clone(), text: description.clone() })
         }
-        .ChildEnd(id) => tui_finish_stream(mut ui.tape, id)
+        .ChildEnd { session_id, .. } => tui_finish_stream(mut ui.tape, session_id)
         .Finished(body) => { tui_finished(mut ui, body); tui_finish_stream(mut ui.tape, "") }
         .Resolved(id) => tui_resolved(mut ui, id)
         .Locate(id) => if id == "" || id == ui.session_id { tui_locate(mut ui) }

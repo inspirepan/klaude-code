@@ -35,6 +35,10 @@ priv fn llm_google_user(msg: LlmInput) -> std.json.Value {
     let parts: Vec<std.json.Value> = []
     for p in msg.parts {
         if json.str(p, "type") == "text" { parts.push(json.obj([("text", json.get(p, "text"))])) }
+        else if json.str(p, "type") == "media" {
+            let blob = json.obj([("mime_type", json.get(p, "mime_type")), ("data", json.get(p, "data"))])
+            parts.push(json.obj([("inlineData", blob)]))
+        }
         else if llm_is_image(p) { parts.push(llm_google_image(json.str(p, "url"), false)) }
     }
     if parts.len() == 0 { parts.push(json.obj([("text", json.s(""))])) }

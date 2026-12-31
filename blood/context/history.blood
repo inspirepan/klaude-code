@@ -78,7 +78,7 @@ priv fn ctx_history_size(row: std.json.Value) -> u64 {
                         chars += std.text.char_count(json.str(part, "tool_name"))
                         chars += std.text.char_count(json.str(part, "arguments_json"))
                     },
-                    "image_url" | "image_file" if kind == "UserMessage" || kind == "ToolResultMessage" => chars += 1200,
+                    "image_url" | "image_file" | "media" if kind == "UserMessage" || kind == "ToolResultMessage" => chars += 1200,
                     _ => (),
                 }
             }

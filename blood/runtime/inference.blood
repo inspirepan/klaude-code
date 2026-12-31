@@ -179,14 +179,9 @@ priv fn Chat.delta(mut c: Chat, move event: llm.Delta) {
         }
         .Tool { .. } | .Arguments { .. } => return
     }
-    if c.surface == .Acp {
-        let id = if thought { "${c.step.id}-thought" } else { c.step.id.clone() }
-        c.acp.frames.push(acp.chunk(c.session.id, id, thought, text))
-    }
-    if c.terminal_feed() {
-        if thought { c.terminal.events.push(.Thinking { session_id: c.session.id.clone(), text }) }
-        else { c.terminal.events.push(.Text { session_id: c.session.id.clone(), text }) }
-    }
+    if !c.terminal_feed() && c.acp.sid == "" { return }
+    if thought { c.show(.Thinking { session_id: c.session.id.clone(), text }) }
+    else { c.show(.Text { session_id: c.session.id.clone(), text }) }
 }
 
 priv fn model_http(req: std.json.Value, model: std.json.Value) -> net.Http needs { net.KcIO } {

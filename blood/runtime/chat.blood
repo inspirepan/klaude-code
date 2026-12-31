@@ -1,7 +1,7 @@
 namespace runtime
 
 pub struct TerminalFeed {
-    pub events: Vec<flow.TerminalEvent> = []
+    pub events: Vec<flow.SessionUpdate> = []
     pub menu_dirty: bool = false
     pub queries: Vec<TaskQuery> = []
     pub destination: Option<std.json.Value> = .None
@@ -57,12 +57,20 @@ pub fn envelope(kind: str, data: std.json.Value) -> std.json.Value {
     json.obj([("type", json.s(kind)), ("data", data.clone())])
 }
 
+pub fn Chat.acp_output_id(c: Chat) -> str {
+    if c.surface == .Child && !c.acp.client.t3 { c.acp.sid.clone() } else { c.session.id.clone() }
+}
+
 pub fn Chat.terminal_feed(c: Chat) -> bool {
     c.surface == .Terminal || (c.jobs.child is .Some(run) && run.terminal)
 }
 
-pub fn Chat.show(mut c: Chat, move event: flow.TerminalEvent) {
-    if c.surface == .Terminal { c.terminal.events.push(move event) }
+pub fn Chat.show(mut c: Chat, move event: flow.SessionUpdate) {
+    if c.surface == .Acp || c.acp.sid != "" {
+        if c.surface == .Child && !c.acp.client.t3 && !(event is .Tool(_)) { return }
+        let sid = c.acp_output_id()
+        if acp.render(c.acp.client, sid, c.step.id, event) is .Some(frame) { c.acp.frames.push(move frame) }
+    } else if c.terminal_feed() { c.terminal.events.push(move event) }
 }
 
 priv fn notice_label(c: Chat, label: str) -> str {
@@ -70,12 +78,8 @@ priv fn notice_label(c: Chat, label: str) -> str {
 }
 
 pub fn Chat.notify(mut c: Chat, text: str, error: bool = false) {
-    if c.surface == .Acp {
-        c.acp.frames.push(acp.notice(c.session.id, text, if error { .Error } else { .Info }))
-    } else if c.terminal_feed() {
-        if error { c.terminal.events.push(.Error { session_id: c.session.id.clone(), text: text.clone() }) }
-        else { c.terminal.events.push(.Notice { session_id: c.session.id.clone(), text: text.clone() }) }
-    }
+    if error { c.show(.Error { session_id: c.session.id.clone(), text: text.clone() }) }
+    else { c.show(.Notice { session_id: c.session.id.clone(), text: text.clone() }) }
 }
 
 pub fn Chat.record(mut c: Chat, kind: str, data: std.json.Value) needs { std.sys.Fs } {
@@ -86,6 +90,9 @@ pub fn Chat.record_row(mut c: Chat, move row: std.json.Value) needs { std.sys.Fs
     c.session.remember(row)
     if c.session.fault != "" { return }
     let kind = json.str(row, "type")
+    if c.acp.sid != "" && kind == "ToolResultMessage" {
+        c.acp.frames.push(acp.tool_result(c.acp_output_id(), json.get(row, "data"), c.session.cwd))
+    }
     if c.surface == .Acp && kind == "UserMessage" {
         c.acp.frames.append_move(acp.entry(c.session.id, row, c.session.history.len() - 1, c.acp.client.inbox))
     }

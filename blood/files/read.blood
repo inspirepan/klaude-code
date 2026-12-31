@@ -114,7 +114,7 @@ priv fn file_notebook(content: str) -> str fails { FileError } {
     std.text.join(parts, "\n\n")
 }
 
-priv fn file_pdf_text(data: [u8]) -> str fails { pdf.Error } {
+pub fn file_pdf_text(data: [u8]) -> str fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages(data, mut doc)?
     let bytes = std.bytes.Bytes.new()

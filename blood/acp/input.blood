@@ -10,9 +10,15 @@ priv fn acp_image(mime: str, data: str) -> std.json.Value {
     json.obj([("type", json.s("image_url")), ("url", json.s("data:$mime;base64,$data"))])
 }
 
+priv fn media(mime: str, data: str) -> std.json.Value {
+    if data == "" || !(mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/pdf") { return .Null }
+    json.obj([("type", json.s("media")), ("mime_type", json.s(mime)), ("data", json.s(data))])
+}
+
 priv fn acp_part(block: std.json.Value) -> std.json.Value {
     match json.str(block, "type") {
         "text" => if json.get(block, "text").is_str() { text_block(json.str(block, "text")) } else { .Null }
+        "audio" => if json.str(block, "mimeType").starts_with("audio/") { media(json.str(block, "mimeType"), json.str(block, "data")) } else { .Null }
         "image" => acp_image(json.str(block, "mimeType"), json.str(block, "data"))
         "resource_link" => {
             let name = json.str(block, "name")
@@ -31,6 +37,7 @@ priv fn acp_part(block: std.json.Value) -> std.json.Value {
             let blob = json.str(resource, "blob")
             let mime = json.str(resource, "mimeType")
             if mime.starts_with("image/") { return acp_image(mime, blob) }
+            if mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/pdf" { return media(mime, blob) }
             if blob == "" { return .Null }
             let bytes = std.enc.base64_decode_vec(blob, .Standard) ?? return .Null
             let text = bytes.to_str() ?? return .Null
@@ -70,7 +77,7 @@ pub fn input(params: std.json.Value) -> Option<flow.Input> {
 pub fn prior(events: Vec<std.json.Value>, key: str) -> str {
     if key == "" { return "" }
     for item in events {
-        if json.str(item, "type") != "UserMessage" { continue }
+        if json.str(item, "type") != "UserMessage" && json.str(item, "type") != "CommandReceiptEntry" { continue }
         if item.get_view("data") is .Some(d) && json.str(d, "acp_key") == key { return json.str(d, "id") }
     }
     ""

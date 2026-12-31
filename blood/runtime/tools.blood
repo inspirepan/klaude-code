@@ -8,19 +8,6 @@ pub fn Chat.reap(mut c: Chat) needs { std.sys.Clock } {
     }
 }
 
-pub fn tool_args(call: flow.ToolCall) -> std.json.Value {
-    let raw = call.raw
-    if raw == "" && strings.one_of(call.name, ["Read", "Write", "Edit", "apply_patch", "WebFetch"]) {
-        return .Null
-    }
-    let parsed = call.parsed
-    if call.name == "apply_patch" && !parsed.is_object() {
-        return json.obj([("patch", if parsed.is_str() { parsed.clone() } else { json.s(raw) })])
-    }
-    if raw.trim() == "" { return json.obj([]) }
-    parsed.clone()
-}
-
 pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, retrieval.Cache } {
     let name = c.plan.calls[index].name.clone()
@@ -47,7 +34,6 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
     }
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_end(data)) }
     if name == "ManageTasks" { c.reconcile_tasks() }
-    if c.acp.sid != "" { c.acp.frames.push(acp.tool_result(c.acp.sid, data)) }
 }
 
 pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value) needs { Engine } {
@@ -100,12 +86,9 @@ priv fn Chat.has_tool(c: Chat, name: str) -> bool {
     c.run.prompt.tools.any({ t => json.str(t, "name") == name })
 }
 
-priv fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall, args: std.json.Value) {
+priv fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall) {
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_start(call)) }
-    if c.surface == .Terminal {
-        c.show(.Tool { id: call.id.clone(), name: call.name.clone(), args: args.clone() })
-    }
-    if c.acp.sid != "" { c.acp.frames.push(acp.update(c.acp.sid, "tool_call_update", acp.tool_call(call, "in_progress"))) }
+    if c.surface == .Terminal || c.acp.sid != "" { c.show(.Tool(call.clone())) }
 }
 
 pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engine } {
@@ -114,7 +97,7 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
     let name = c.plan.calls[c.plan.cursor].name.clone()
     if !c.has_tool(name) { c.finish_call(tool_error("Tool $name not exists")); return false }
     if c.acp.sid != "" && c.plan.approved != .Some(c.plan.cursor) && name != "AskUserQuestion" && name != "TodoWrite"
-        && tool_args(c.plan.calls[c.plan.cursor]).is_object() {
+        && c.plan.calls[c.plan.cursor].arguments().is_object() {
         if !c.suspend_for(.Permission) { c.finish_call(tool_error("Could not request permission")) }
         return false
     }
@@ -126,10 +109,10 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
             let next = call.name.clone()
             if policy == .Serial || c.acp.sid != "" || tool_policy(next) != policy || !c.has_tool(next) { break }
         }
-        let args = tool_args(call)
+        let args = call.arguments()
         let probe = read_probe(call, args)
         let after = index > c.plan.cursor && !(probe is .Other) && c.plan.batch.slots[index - c.plan.cursor - 1].probe == probe
-        c.announce_tool(call, args)
+        c.announce_tool(call)
         c.plan.batch.slots.push(ToolSlot { probe, after, work: .Start(args) })
     }
     true

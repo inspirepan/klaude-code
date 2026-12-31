@@ -107,7 +107,10 @@ class Client extends EventEmitter {
         const update = frame.params?.update;
         if (frame.method === "session/update") {
           assert.ok(!("id" in frame) && frame.params.sessionId && update.sessionUpdate);
-          if (update.sessionUpdate.endsWith("_chunk")) {
+          if (update.sessionUpdate === "terminal_output_chunk") {
+            assert.ok(update.terminalId && update.data);
+            assert.equal(Buffer.from(update.data, "base64").toString("base64"), update.data);
+          } else if (update.sessionUpdate.endsWith("_chunk")) {
             assert.ok(update.messageId && !Array.isArray(update.content) && update.content.type);
           }
         }
@@ -197,6 +200,7 @@ class Client extends EventEmitter {
     assert.deepEqual(result.capabilities.session.mcp, { stdio: {} });
     assert.ok(result.capabilities.session.options);
     assert.ok(!("traceId" in this.frames.find((m) => m.id === id)));
+    return result;
   }
 
   async session(params = {}) {
@@ -263,12 +267,17 @@ export async function fixture(t, { initialize = true, protocol = "openai", envir
   const server = createServer(async (req, res) => {
     try {
       assert.equal(req.method, "POST");
-      assert.equal(req.url, protocol === "responses" ? "/v1/responses" : "/v1/chat/completions");
-      assert.equal(req.headers.authorization, "Bearer fake-acp-only");
+      if (protocol === "google") {
+        assert.equal(req.url, "/v1/models/offline-main:streamGenerateContent?alt=sse");
+        assert.equal(req.headers["x-goog-api-key"], "fake-acp-only");
+      } else {
+        assert.equal(req.url, protocol === "responses" ? "/v1/responses" : "/v1/chat/completions");
+        assert.equal(req.headers.authorization, "Bearer fake-acp-only");
+      }
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
-      assert.equal(body.stream, true);
+      if (protocol !== "google") assert.equal(body.stream, true);
       client.requests.push(protocol === "responses" ? { body, response: res } : new Completion(body, res));
       client.emit("change");
     } catch (error) { client.fail(error); res.destroy(); }

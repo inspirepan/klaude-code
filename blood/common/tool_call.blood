@@ -14,3 +14,16 @@ pub fn ToolCall.new(id: str, name: str, raw: str) -> ToolCall {
 pub fn ToolCall.from_part(part: std.json.Value) -> ToolCall {
     ToolCall.new(json.str(part, "call_id"), json.str(part, "tool_name"), json.str(part, "arguments_json"))
 }
+
+pub fn ToolCall.arguments(call: ToolCall) -> std.json.Value {
+    let raw = call.raw
+    if raw == "" && strings.one_of(call.name, ["Read", "Write", "Edit", "apply_patch", "WebFetch"]) {
+        return .Null
+    }
+    let parsed = call.parsed
+    if call.name == "apply_patch" && !parsed.is_object() {
+        return json.obj([("patch", if parsed.is_str() { parsed.clone() } else { json.s(raw) })])
+    }
+    if raw.trim() == "" { return json.obj([]) }
+    parsed.clone()
+}

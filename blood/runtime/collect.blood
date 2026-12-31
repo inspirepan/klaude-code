@@ -47,13 +47,17 @@ priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, fo
         while !shell.close(mut live.chats[j].jobs.shells) { std.sys.Clock.sleep(std.time.millis(5)) }
         live.chats[j].poll_shells()
     }
-    if run.terminal {
-        live.chats[i].terminal.events.push(.ChildEnd(live.chats[j].session.id.clone()))
-    }
     let result = live.chats[j].child_result(run)
     let status: tasks.Status = if !result.error { .Completed }
         else if live.chats[j].turn.interrupted() { .Stopped }
         else { .Failed }
+    let end: flow.TurnEnd = match status {
+        .Stopped => .Interrupted("cancelled")
+        .Failed => .Failed(result.text.clone())
+        _ => .Completed
+    }
+    let child_id = live.chats[j].session.id.clone()
+    live.chats[i].show(.ChildEnd { session_id: child_id, end })
     tasks.finish(mut live.chats[i].jobs.tasks[idx], status, result)
     live.chats[i].save_task(idx)
     if !force && !live.chats[i].jobs.tasks[idx].expected_stop {

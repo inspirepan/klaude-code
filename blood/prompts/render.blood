@@ -102,6 +102,10 @@ pub fn skills_xml(skills: Vec<std.json.Value>, context_limit: u64, cap: u64 = PR
 priv fn skill_names(text: str, skills: Vec<std.json.Value>, nested: Vec<std.json.Value>) -> Vec<str> {
     let names: Vec<str> = []
     let words = text.split_whitespace()
+    if !words.is_empty() {
+        let skill = words[0].strip_prefix("/$$") ?? (words[0].strip_prefix("$$") ?? "")
+        if skill != "" && !skill.contains("/") && !resolve_skill(skill, skills, nested).is_null() { names.push(skill.clone()) }
+    }
     if !words.is_empty() && words[0].starts_with("/") {
         let short = words[0][1..]
         if short != "" && !short.contains("/") && !short.contains(":") {

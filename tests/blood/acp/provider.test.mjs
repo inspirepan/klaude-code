@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fixture, text } from "./harness.mjs";
+
+async function turn(c, sid, input, output) {
+  const start = c.frames.length;
+  await c.reply(c.prompt(sid, input));
+  (await c.model()).finish(output);
+  return c.idle(sid, "end_turn", start);
+}
+
+test("session commands match workspace skills and forked sessions share only their prefix", async t => {
+  const c = await fixture(t);
+  const path = join(c.cwd, ".agents", "skills", "reviewer");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), "---\nname: reviewer\ndescription: Check the manifest\n---\nVerify all release artifacts.");
+  const options = await c.call("session/options", { cwd: c.cwd });
+  const sid = await c.session();
+  const commands = c.updates(sid, "available_commands_update")[0].availableCommands;
+  assert.deepEqual(commands, options.availableCommands);
+  assert.ok(commands.some(c => c.name === "$reviewer"));
+  assert.ok(commands.some(c => c.name === "compact"));
+  await c.reply(c.prompt(sid, "/$reviewer now"));
+  const first = await c.model();
+  assert.match(JSON.stringify(first.body.messages), /Verify all release artifacts/);
+  const fork = { sessionId: sid, cwd: c.cwd };
+  await c.call("session/fork", fork, -32602);
+  first.finish("shared prefix");
+  await c.idle(sid);
+  const { sessionId } = await c.call("session/fork", fork);
+  assert.notEqual(sessionId, sid);
+  await c.reply(c.prompt(sessionId, "private branch"));
+  const second = await c.model();
+  assert.match(JSON.stringify(second.body.messages), /shared prefix/);
+  second.finish("branch result");
+  await c.idle(sessionId);
+  assert.doesNotMatch(JSON.stringify(c.ledger(sid)), /private branch|branch result/);
+  await c.call("session/close", { sessionId: sid });
+  const offline = await c.call("session/fork", fork);
+  assert.notEqual(offline.sessionId, sessionId);
+  assert.match(JSON.stringify(c.ledger(offline.sessionId)), /shared prefix/);
+});
+
+test("suggestions are negotiated and idle reports turn usage separately from context", async t => {
+  const c = await fixture(t, { initialize: false });
+  const init = await c.call("initialize", {
+    protocolVersion: 2, info: { name: "t3-code", version: "0.0.0" }, capabilities: { session: { promptSuggestions: {} } },
+  });
+  assert.ok(init.capabilities.session.fork);
+  assert.equal(init.capabilities.session.prompt.audio, undefined);
+  const sid = await c.session();
+  await turn(c, sid, "one", "first answer");
+  const { usage } = await turn(c, sid, "two", "second answer");
+  assert.deepEqual([usage.inputTokens, usage.outputTokens, usage.totalTokens], [120, 24, 144]);
+  const hint = await c.model();
+  hint.finish("Run the tests");
+  const last = () => c.updates(sid, "prompt_suggestions_update").at(-1)?.suggestions;
+  assert.deepEqual(await c.wait("suggestion", () => last()?.[0]), { prompt: [text("Run the tests")] });
+  await c.reply(c.prompt(sid, "continue"));
+  const main = await c.model();
+  assert.deepEqual(last(), []);
+  main.finish("done");
+  (await c.model()).finish("[DONE]");
+});
+
+test("successful edits expose the same structured diff live and after replay", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "save"));
+  (await c.model()).tools({ id: "create", name: "Write", args: { file_path: "new.txt", content: "new line\n" } });
+  (await c.permission(sid, "create")).allow();
+  (await c.model()).finish("written");
+  const { usage } = await c.idle(sid);
+  assert.equal(usage.totalTokens, 288);
+  const result = () => c.updates(sid, "tool_call_update").filter(u => u.status === "completed");
+  const [live] = result();
+  const path = join(c.cwd, "new.txt");
+  assert.deepEqual(live.locations, [{ path }]);
+  const diff = live.content.find(b => b.type === "diff");
+  assert.deepEqual(diff.changes, [{ operation: "add", path }]);
+  assert.ok(diff.patch.text.startsWith("diff --git " + path + " " + path));
+  assert.match(diff.patch.text, /\n\+new line/);
+  await c.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  assert.deepEqual(result(), [live, live]);
+});
+
+test("shell output streams before exit and keeps the tool result", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "shell"));
+  const command = "printf '开始\\n'; sleep 0.4; printf 'end\\n'; exit 7";
+  (await c.model()).tools({ id: "run", name: "Bash", args: { command } });
+  (await c.permission(sid, "run")).allow();
+  const terminal = () => c.updates(sid, "terminal_update");
+  const output = () => c.updates(sid, "terminal_output_chunk").map(u => Buffer.from(u.data, "base64").toString()).join("");
+  await c.wait("first chunk", () => output().includes("开始") ? true : undefined);
+  assert.equal(terminal().length, 1);
+  assert.equal(terminal()[0].command, command);
+  const end = await c.model();
+  assert.match(output(), /开始\nend/);
+  assert.equal(terminal().at(-1).exitStatus.exitCode, 7);
+  assert.ok(c.updates(sid, "tool_call_update").some(u => u.toolCallId === "run" && u.content?.[0]?.terminalId === terminal()[0].terminalId));
+  assert.match(JSON.stringify(end.body.messages), /开始/);
+  end.finish("finished");
+  await c.idle(sid);
+});
+
+test("manual compaction uses the summary request and a single receipt", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await turn(c, sid, "previous " + "E".repeat(44000), "previous answer");
+  await turn(c, sid, "recent " + "C".repeat(44000), "recent answer");
+  const start = c.frames.length;
+  const compact = () => c.reply(c.prompt(sid, "/compact focus-on-files", "once"));
+  const receipt = await compact();
+  assert.deepEqual(await compact(), receipt);
+  const summary = await c.model();
+  assert.match(JSON.stringify(summary.body.messages), /focus-on-files/);
+  summary.finish("## Summary\nRemember the files");
+  const idle = await c.idle(sid, "end_turn", start);
+  assert.equal(idle.usage, undefined);
+  const reports = c.updates(sid, "compaction_update", start);
+  assert.deepEqual(reports.map(r => r.status), ["in_progress", "completed"]);
+  assert.equal(reports[0].compactionId, reports[1].compactionId);
+  assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 1);
+  assert.equal(c.updates(sid, "user_message", start).length, 0);
+});
+
+function document() {
+  const stream = "BT /F1 12 Tf 16 42 Td (Check page) Tj ET";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+    "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    "<< /Length " + stream.length + " >>\nstream\n" + stream + "\nendstream",
+  ];
+  let pdf = "%PDF-1.4\n";
+  let table = "xref\n0 6\n0000000000 65535 f \n";
+  for (const [i, value] of objects.entries()) {
+    table += String(pdf.length).padStart(10, "0") + " 00000 n \n";
+    pdf += (i + 1) + " 0 obj\n" + value + "\nendobj\n";
+  }
+  return Buffer.from(pdf + table + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n").toString("base64");
+}
+
+const attached = (mimeType, blob) => ({ type: "resource", resource: { uri: "file:///attachment", mimeType, blob } });
+const audio = { type: "audio", mimeType: "audio/wav", data: "UklGRg==" };
+
+test("text providers use the shared PDF reader and reject unsupported media before submission", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, [audio]), -32602);
+  await c.reply(c.prompt(sid, [attached("application/pdf", "YQ==")]), -32602);
+  const prompt = [text("summarize"), attached("application/pdf", document())];
+  await c.reply(c.prompt(sid, prompt));
+  const main = await c.model();
+  assert.match(JSON.stringify(main.body.messages), /Check page/);
+  assert.deepEqual(c.updates(sid, "user_message")[0].content, prompt);
+  main.finish("done");
+  await c.idle(sid);
+});
+
+test("Google receives inline audio, video and PDF bytes and replay preserves the original blocks", async t => {
+  const c = await fixture(t, { protocol: "google", initialize: false });
+  assert.ok((await c.initialize()).capabilities.session.prompt.audio);
+  const sid = await c.session();
+  const prompt = [text("review"), audio, attached("video/mp4", "ZnR5cA=="), attached("application/pdf", document())];
+  await c.reply(c.prompt(sid, prompt));
+  const main = await c.model();
+  const parts = main.body.contents.findLast(m => m.role === "user").parts;
+  assert.deepEqual(parts.filter(p => p.inlineData).map(p => p.inlineData), [
+    { mime_type: audio.mimeType, data: audio.data },
+    ...prompt.slice(2).map(({ resource }) => ({ mime_type: resource.mimeType, data: resource.blob })),
+  ]);
+  main.response.writeHead(200, { "Content-Type": "text/event-stream" });
+  main.response.end('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n\n');
+  await c.idle(sid);
+  await c.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  assert.deepEqual(c.updates(sid, "user_message").at(-1).content, prompt);
+});
+
+test("T3 associates output before the terminal starts and follows background commands after idle", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize({ name: "t3-code", version: "0.0.0" });
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "background"));
+  (await c.model()).tools({ id: "bg", name: "Bash", args: { command: "while [ ! -f finish ]; do sleep 0.05; done; printf ready", run_in_background: true } });
+  (await c.permission(sid, "bg")).allow();
+  (await c.model()).finish("started");
+  const state = await c.idle(sid);
+  const events = c.updates(sid);
+  const linked = events.findIndex(u => u.toolCallId === "bg" && u.content?.[0]?.type === "terminal");
+  const start = events.findIndex(u => u.sessionUpdate === "terminal_update");
+  assert.ok(linked >= 0 && linked < start);
+  const terminalId = events[start].terminalId;
+  assert.deepEqual(state.background, [{ type: "terminal", terminalId }]);
+  writeFileSync(join(c.cwd, "finish"), "");
+  const exit = await c.wait("background exit", () => c.updates(sid, "terminal_update").find(u => u.exitStatus));
+  assert.equal(exit.terminalId, terminalId);
+  assert.equal(exit.exitStatus.exitCode, 0);
+});
+
+test("cancelling manual compaction closes its progress without committing the summary", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await turn(c, sid, "earlier " + "A".repeat(44000), "prior");
+  await turn(c, sid, "later " + "B".repeat(44000), "latest");
+  const start = c.frames.length;
+  await c.reply(c.prompt(sid, "/compact"));
+  await c.model();
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled", start);
+  assert.deepEqual(c.updates(sid, "compaction_update", start).map(u => u.status), ["in_progress", "cancelled"]);
+  assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 0);
+});

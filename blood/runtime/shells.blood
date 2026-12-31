@@ -1,5 +1,53 @@
 namespace runtime
 
+pub struct AcpStream {
+    id: str
+    offset: u64 = 0
+    pending: ansi.Pending = .None
+    next: u64 = 0
+}
+
+priv fn AcpChannel.start_stream(mut a: AcpChannel, sid: str, call: str, cwd: str, task: shell.Snapshot) {
+    let terminal = json.s(task.task_id)
+    let link = json.obj([("type", json.s("terminal")), ("terminalId", terminal.clone())])
+    a.frames.push(acp.update(sid, "tool_call_update", json.obj([
+        ("toolCallId", json.s(call)), ("content", json.arr([link]))
+    ])))
+    a.frames.push(acp.update(sid, "terminal_update", json.obj([
+        ("terminalId", terminal), ("command", json.s(task.command)), ("cwd", json.s(cwd))
+    ])))
+    a.streams.push(AcpStream { id: task.task_id.clone() })
+}
+
+priv fn AcpChannel.poll_stream(mut a: AcpChannel, sid: str, task: shell.Task, done: bool) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..a.streams.len() {
+        if a.streams[i].id != task.snapshot.task_id { continue }
+        let now = std.sys.Clock.now()
+        if !done && now < a.streams[i].next { return }
+        a.streams[i].next = now + 50_000_000
+        let terminal = json.s(task.snapshot.task_id)
+        while a.streams[i].offset < 1_048_576 {
+            let offset = a.streams[i].offset
+            let page = shell.read_page(task, offset, 65_536, mut a.streams[i].pending, true) ?? break
+            if page.next_offset <= offset { break }
+            a.streams[i].offset = page.next_offset
+            if page.output != "" {
+                a.frames.push(acp.update(sid, "terminal_output_chunk", json.obj([
+                    ("terminalId", terminal.clone()), ("data", json.s(std.enc.base64_str(page.output, .Standard)))
+                ])))
+            }
+            if !done || !page.truncated { break }
+        }
+        if done {
+            let status = json.obj([])
+            if task.snapshot.exit_code is .Some(code) && code >= 0 { json.set(mut status, "exitCode", json.i(code)) }
+            a.frames.push(acp.update(sid, "terminal_update", json.obj([("terminalId", terminal), ("exitStatus", status)])))
+            let _ = a.streams.remove(i) ?? return
+        }
+        return
+    }
+}
+
 priv fn Chat.store_shell(mut c: Chat, snapshot: shell.Snapshot) needs { std.sys.Fs } {
     files.write_snapshot("${c.session.dir}/shell_tasks", snapshot.task_id, shell.snapshot_wire(snapshot).encode()) catch {
         std.sys.IoError { kind, path } => { c.session.fault = "Cannot save shell task $path: ${kind.message()}" }
@@ -33,6 +81,10 @@ pub fn Chat.collect_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
         if c.jobs.shells[i].recorded { continue }
         let bg = c.jobs.shells[i].snapshot.background
         let done = c.jobs.shells[i].poll()
+        if !c.acp.streams.is_empty() {
+            let sid = c.acp_output_id()
+            c.acp.poll_stream(sid, c.jobs.shells[i], done)
+        }
         if done || bg != c.jobs.shells[i].snapshot.background { c.shell_snapshot_at(i) }
         if !done { continue }
         c.jobs.shells[i].recorded = true
@@ -61,6 +113,10 @@ pub fn Chat.start_bash(mut c: Chat, args: std.json.Value) -> ToolWork needs { En
     let task = shell.start(args, c.session.cwd, c.session.dir)
     let id = task.snapshot.task_id.clone()
     if id == "" { return .Ready(shell.tool_result(task) ?? tool_error("Shell task not started")) }
+    if c.acp.sid != "" && c.plan.cursor < c.plan.calls.len() {
+        let sid = c.acp_output_id()
+        c.acp.start_stream(sid, c.plan.calls[c.plan.cursor].id, c.session.cwd, task.snapshot)
+    }
     if c.jobs.child is .Some(run) { task.agent_task = run.task.clone() }
     c.jobs.shells.push(move task)
     c.shell_snapshot_at(c.jobs.shells.len() - 1)

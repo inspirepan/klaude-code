@@ -6,7 +6,7 @@ priv fn seq_call(name: str, args: str) -> flow.ToolCall {
 
 priv fn seq_run(mut reads: ReadRepeatState, call: flow.ToolCall, result: std.json.Value, cwd: str = "/work") -> bool
     needs { std.sys.Fs, std.sys.Env } {
-    let args = tool_args(call)
+    let args = call.arguments()
     let probe = read_probe(call, args)
     if reads.begin(mut probe, args, cwd) is .Some(blocked) {
         assert json.str(blocked, "status") == "error" && json.str(blocked, "output_text").contains("already in context")
@@ -86,7 +86,7 @@ test "ReadRepeat samples file state at start and follows missing and replaced fi
         assert seq_run(mut reads, call, missing, cwd)
         assert !seq_run(mut reads, call, missing, cwd)
         std.sys.Fs.write(file, std.bytes.of_str("first"))?
-        let args = tool_args(call)
+        let args = call.arguments()
         let probe = read_probe(call, args)
         assert reads.begin(mut probe, args, cwd) is .None
         std.sys.Fs.write(file, std.bytes.of_str("different size"))?

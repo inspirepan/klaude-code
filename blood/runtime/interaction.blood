@@ -19,7 +19,7 @@ pub fn Chat.suspend_for(mut c: Chat, move prompt: flow.Prompt) -> bool needs { s
     let id = kc.id()
     if !c.turn.suspend(id, move prompt) { return false }
     if c.acp.sid != "" {
-        if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .RequiresAction)) }
+        if c.surface == .Acp { c.acp.frames.push(c.acp_state(.RequiresAction)) }
         let .Some(pending) = c.turn.pending else { return false }
         let call = c.plan.calls[c.plan.cursor]
         let request = match pending.prompt {
@@ -72,7 +72,7 @@ pub fn Chat.resolve_question(mut c: Chat) needs { Engine } {
         if c.turn.phase is .Waiting(.Question) { c.warn_slow_tools(std.sys.Clock.now()) }
         return
     }
-    if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .Running)) }
+    if c.surface == .Acp { c.acp.frames.push(c.acp_state(.Running)) }
     match resolved {
         .Permission { allowed, .. } => {
             if allowed { c.plan.approved = .Some(c.plan.cursor) }

@@ -121,7 +121,7 @@ priv fn file_write(args: std.json.Value, root: str, edit: bool, mut tracker: std
         let delta = file_diff(original.content, after, .{ source: path.clone(), target: path.clone() })
         file_summarize(mut summary, path, kind, delta.added, delta.removed)
         let set = FileDiffSet {}
-        file_push_diff(mut set, path, "", "update", move delta)
+        file_push_diff(mut set, path, "", kind, move delta)
         file_diff_ui(move set)
     }
     let output = if !exists { "File created successfully at: $path" }

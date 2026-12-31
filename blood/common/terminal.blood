@@ -1,6 +1,6 @@
 namespace flow
 
-pub enum TerminalEvent {
+pub enum SessionUpdate {
     Text { session_id: str, text: str }
     Thinking { session_id: str, text: str }
     Notice { session_id: str, text: str }
@@ -10,10 +10,10 @@ pub enum TerminalEvent {
     LocalOutput(str)
     LocalEnd(kc.BashRecord)
     BackgroundShell(shell.Snapshot)
-    Tool { id: str, name: str, args: std.json.Value }
+    Tool(ToolCall)
     SlowTool { session_id: str, response_id: str, call_id: str, name: str, seconds: u64 }
     ChildStart { session_id: str, name: str, description: str }
-    ChildEnd(str)
+    ChildEnd { session_id: str, end: TurnEnd }
     Finished(str)
     Resolved(str)
     Locate(str)

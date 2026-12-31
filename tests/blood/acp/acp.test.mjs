@@ -11,7 +11,7 @@ const users = (request) => request.body.messages.filter((m) => m.role === "user"
   .flatMap(({ content }) => typeof content === "string" ? [content] : content.map((part) => part.text))
   .filter((value) => value && !value.startsWith("<system-reminder>"));
 const answer = (c, sid) => c.updates(sid, "agent_message_chunk").map((u) => u.content.text).join("");
-const statuses = (c, sid, id) => c.updates(sid, "tool_call_update").filter((u) => u.toolCallId === id).map((u) => u.status);
+const statuses = (c, sid, id) => c.updates(sid, "tool_call_update").filter((u) => u.toolCallId === id && u.status).map((u) => u.status);
 const toolOutput = (request, id) => request.body.messages.findLast((m) => m.role === "tool" && m.tool_call_id === id)?.content;
 const write = (id, file_path) => ({ id, name: "Write", args: { file_path, content: "only if approved\n" } });
 
@@ -44,7 +44,7 @@ test("bad frames, unsupported calls and invalid submissions leave the connection
   await c.reply(c.prompt(sessionId, [text("valid"), { type: "audio" }]), -32602);
   await c.reply(c.prompt(sessionId, "bad key", "x".repeat(256)), -32602);
   await c.reply(c.prompt("missing", "wrong session"), -32002);
-  assert.deepEqual(c.updates(sessionId), []);
+  assert.deepEqual(c.updates(sessionId).map(u => u.sessionUpdate), ["available_commands_update"]);
   await c.reply(c.prompt(sessionId, "valid", "字".repeat(255)));
   const request = await c.model();
   assert.deepEqual(users(request), ["valid"]);
@@ -70,7 +70,7 @@ test("T3-style content and usage survive fragmented UTF-8, CRLF and coalesced fr
   const barrier = Buffer.from('{"jsonrpc":"2.0","id":7,"method":"session/list"}\n');
   c.proc.stdin.write(Buffer.concat([barrier, frame.subarray(0, cut)]));
   await c.reply(7);
-  assert.deepEqual(c.updates(sessionId), []);
+  assert.deepEqual(c.updates(sessionId).map(u => u.sessionUpdate), ["available_commands_update"]);
   c.proc.stdin.write(frame.subarray(cut));
   const { messageId } = await c.reply("split");
   assert.ok(messageId);
@@ -201,7 +201,7 @@ test("session/options previews saved models without reactivating or replaying a 
   assert.deepEqual(c.updates(sessionId), []);
   await c.reply(c.prompt(sessionId, "inactive"), -32002);
   const resumed = await c.call("session/resume", params);
-  assert.deepEqual(c.updates(sessionId).map((u) => u.sessionUpdate), ["session_info_update", "state_update"]);
+  assert.deepEqual(c.updates(sessionId).map((u) => u.sessionUpdate), ["available_commands_update", "session_info_update", "state_update"]);
   assert.equal(selected(resumed), "tiny@fixture");
   assert.equal(selected(preview), selected(resumed));
 });
@@ -613,6 +613,30 @@ async function launchChild(c, sessionId) {
   assert.match(toolOutput(parent, "delegate"), /task_id=/);
   return { parent, child };
 }
+
+test("T3 receives child lifecycle and tool progress on the child session", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize({ name: "t3-code", version: "0.0.0" });
+  const sid = await c.session();
+  const { parent, child } = await launchChild(c, sid);
+  const [start] = c.updates(sid, "subagent_update");
+  assert.notEqual(start.sessionId, sid);
+  assert.equal(start.description, "offline task");
+  assert.equal(start.state.state, "running");
+  parent.finish("launched");
+  child.tools(write("child-write", "child.txt"));
+  (await c.permission(sid, "child-write")).allow();
+  (await c.model()).finish("reported");
+  const report = await c.model();
+  assert.deepEqual(statuses(c, start.sessionId, "child-write"), ["pending", "in_progress", "completed"]);
+  assert.deepEqual(statuses(c, sid, "child-write"), []);
+  assert.equal(answer(c, start.sessionId), "reported");
+  const last = c.updates(sid, "subagent_update").at(-1);
+  assert.equal(last.sessionId, start.sessionId);
+  assert.deepEqual(last.state, { state: "idle", stopReason: "end_turn" });
+  report.finish("complete");
+  await c.wait("final parent answer", () => answer(c, sid).includes("complete") || undefined);
+});
 
 test("child tools require separate approvals through the parent ACP session", async (t) => {
   const c = await fixture(t);

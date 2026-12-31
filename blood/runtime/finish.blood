@@ -79,21 +79,20 @@ priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
             if kind == "tool_call" {
                 let call = flow.ToolCall.from_part(part)
                 if c.acp.sid != "" && (outcome.action is .Deliver || !outcome.results.is_empty()) {
-                    c.acp.frames.push(acp.update(c.acp.sid, "tool_call_update", acp.tool_call(call, "pending")))
+                    c.acp.frames.push(acp.update(c.acp_output_id(), "tool_call_update", acp.tool_call(call, "pending")))
                 }
                 if outcome.action is .Deliver { c.plan.calls.push(move call) }
             }
-            if c.surface == .Acp {
-                if kind == "text" && !c.step.sent_text { c.acp.frames.push(acp.chunk(c.session.id, c.step.id, false, json.str(part, "text"))) }
+            if c.acp.sid != "" {
+                if kind == "text" && !c.step.sent_text { c.show(.Text { session_id: c.session.id.clone(), text: json.str(part, "text") }) }
                 if kind == "thinking_text" && !c.step.sent_thought {
-                    c.acp.frames.push(acp.chunk(c.session.id, "${c.step.id}-thought", true, json.str(part, "text")))
+                    c.show(.Thinking { session_id: c.session.id.clone(), text: json.str(part, "text") })
                 }
             }
         }
     }
     for item in outcome.results {
         c.record("ToolResultMessage", item)
-        if c.acp.sid != "" { c.acp.frames.push(acp.tool_result(c.acp.sid, item)) }
     }
     if outcome.prompt != "" {
         let prompt = sessions.text_message("user", outcome.prompt)

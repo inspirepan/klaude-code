@@ -263,9 +263,7 @@ pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: Chi
         live.chats[j].shutdown()
         fail LaunchError { message: "Could not start child session $id" }
     }
-    if terminal {
-        live.chats[j].terminal.events.push(.ChildStart { session_id: id.clone(), name: kind.clone(), description: label.clone() })
-    }
+    live.chats[i].show(.ChildStart { session_id: id.clone(), name: kind.clone(), description: label.clone() })
     index
 }
 

@@ -334,7 +334,7 @@ priv fn AssistantHints.title_result(mut hints: AssistantHints, home: str, meta: 
 }
 
 priv fn Chat.show_suggestion(mut c: Chat, text: str) {
-    c.show(.Suggestion(text.clone()))
+    if c.surface != .Child { c.show(.Suggestion(text.clone())) }
 }
 
 pub fn Chat.hints_begin(mut c: Chat) {
@@ -348,7 +348,7 @@ pub fn Chat.hints_finish(mut c: Chat, success: bool) {
 }
 
 priv fn Chat.hints_available(c: Chat) -> bool {
-    if c.surface != .Terminal && c.surface != .Headless { return false }
+    if c.surface != .Terminal && c.surface != .Headless && !(c.surface == .Acp && c.acp.client.suggestions) { return false }
     !c.closing && c.session.fault == "" && json.str(c.session.meta, "parent_session_id") == "" && json.get(c.session.meta, "sub_agent_state").is_null()
 }
 
@@ -383,7 +383,7 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     if (c.aux.hints.phase is .Waiting | .Report) && c.run.purpose == .Reply && c.turn.phase == .Streaming {
         if json.array(c.session.meta, "user_messages").is_empty() { c.aux.hints.phase = .Idle; return }
-        if c.aux.hints.phase == .Waiting && !json.bool(c.session.meta, "title_pinned") {
+        if c.surface != .Acp && c.aux.hints.phase == .Waiting && !json.bool(c.session.meta, "title_pinned") {
             c.aux.hints.candidates = hint_fast_models(config)
             c.aux.hints.deferred = c.aux.hints.candidates.is_empty()
             if !c.aux.hints.deferred {

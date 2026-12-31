@@ -53,6 +53,7 @@ priv fn ctx_message_tokens(msg: std.json.Value, vision: bool) -> u64 {
                         tokens += text_tokens(json.str(p, "tool_name"))
                         tokens += text_tokens(json.str(p, "arguments_json"))
                     },
+                    "media" => tokens += 1600,
                     "image_url" | "image_file" => {
                         if vision || role == "assistant" {
                             tokens += 1600

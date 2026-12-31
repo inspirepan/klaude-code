@@ -43,7 +43,7 @@ priv fn file_push_diff(mut set: FileDiffSet, path: str, target: str, kind: str, 
     }
     set.files.push(file_object([("file_path", json.s(path)), ("change_type", json.s(kind)),
         ("move_path", if target != "" && path != target { json.s(target) } else { .Null }),
-        ("stats_add", json.u(delta.added)), ("stats_remove", json.u(delta.removed)),
+        ("patch_bytes", json.u(delta.raw.len())), ("stats_add", json.u(delta.added)), ("stats_remove", json.u(delta.removed)),
         ("lines", .List(delta.rows.items))]))
 }
 
