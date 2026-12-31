@@ -259,6 +259,23 @@ test "LLM ChatGPT affinity truncates by characters and verbosity has subscriptio
     assert json.str(json.get(body, "text"), "verbosity") == "low"
 }
 
+test "Anthropic and Bedrock preserve the supplied identity and system cache boundaries" {
+    for protocol in ["anthropic", "bedrock"] {
+        let model = llm_test_model(protocol, "claude-opus-5-5")
+        let history: Vec<std.json.Value> = [
+            llm_test_message("system", [llm_text("legacy")]), llm_test_message("user", [llm_text("ask")]),
+        ]
+        let prompt = "You are Klaude.\n\n${kc.PROMPT_BOUNDARY}\n\nenvironment"
+        let blocks = json.array(json.get(llm_test_request(model, prompt, history, []), "body"), "system")
+        assert blocks.len() == 3 && json.str(blocks[0], "text") == "You are Klaude."
+        assert json.str(blocks[1], "text") == "environment" && json.str(blocks[2], "text") == "legacy"
+        assert json.has(blocks[0], "cache_control") && json.has(blocks[1], "cache_control")
+        assert !json.has(blocks[2], "cache_control")
+        let fallback = json.array(json.get(llm_test_request(model, "", history, []), "body"), "system")
+        assert fallback.len() == 1 && json.has(fallback[0], "cache_control")
+    }
+}
+
 test "LLM Anthropic combines tool replies and preserves only compatible signed thinking" {
     let model = llm_test_model("anthropic", "claude-opus-5-5")
     json.set(mut model, "thinking", json.obj([("type", json.s("adaptive"))]))

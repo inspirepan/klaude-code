@@ -101,7 +101,7 @@ test "prompts load Markdown resources and substitute all placeholders" {
         assert !finder.contains("project addendum") && !finder.contains("MessagePeer")
         let parts = kc.llm_system_parts(finder)
         assert parts.len() == 2 && !parts[0].contains(work) && parts[1].contains(work)
-        assert system_prompt(model, "", home, work, true) == PROMPT_VANILLA_SYSTEM
+        assert system_prompt(model, "", home, work, true).starts_with("You are Klaude,")
     }
 }
 
@@ -111,7 +111,7 @@ test "main prompt is shared across model families and progress advice belongs to
         defer tmp.close_quiet()
         let dir = tmp.path()
         let base = kc.asset("prompts/system/base-system-prompt.md").trim()
-        assert base != ""
+        assert base.starts_with("You are Klaude,")
         for id in ["gpt-6.3-astra", "sonnet"] {
             let model = json.obj([("model_id", json.s(id)), ("protocol", json.s("openai"))])
             let system = system_prompt(model, "main", dir, dir, false)

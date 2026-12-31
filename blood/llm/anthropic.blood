@@ -1,23 +1,21 @@
 namespace llm
 
 priv fn llm_anthropic_system(history: Vec<LlmInput>, system: str, retention: str) -> std.json.Value {
-    let identity = llm_text("You are Claude Code, Anthropic's official CLI for Claude.")
-    llm_cache(mut identity, retention)
-    let blocks: Vec<std.json.Value> = [identity]
+    let blocks: Vec<std.json.Value> = []
     for text in kc.llm_system_parts(system) {
         if text.trim() == "" { continue }
         let block = llm_text(text)
         llm_cache(mut block, retention)
         blocks.push(move block)
     }
-    let explicit = blocks.len() > 1
+    let explicit = !blocks.is_empty()
     for msg in history {
         if msg.role != "system" { continue }
         let text = llm_texts(msg.parts, "\n")
         if text.trim() != "" { blocks.push(llm_text(text)) }
     }
     let n = blocks.len()
-    if !explicit && n > 1 { llm_cache(mut blocks[n - 1], retention) }
+    if !explicit && n > 0 { llm_cache(mut blocks[n - 1], retention) }
     json.arr(blocks)
 }
 

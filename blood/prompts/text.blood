@@ -105,7 +105,7 @@ priv const PROMPT_COMMANDS: str = r##"{
   "jj": "jujutsu - Git-compatible version control system"
 }"##
 
-priv const PROMPT_VANILLA_SYSTEM: str = r##"You're an agent running in user's terminal"##
+priv const PROMPT_VANILLA_SYSTEM: str = r##"You are Klaude, an agent running in the user's terminal."##
 
 priv const PROMPT_FALLBACK_DECISION_TREE: str = r##"- Omit `model` for specialized agents; their configured defaults are chosen for their roles. Pick a model only for `general-purpose` and `general-purpose-fork-context`.
 - If the user asks for a specific model or provider, pass that selector exactly."##

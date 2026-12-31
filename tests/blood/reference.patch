@@ -1,3 +1,22 @@
+diff --git a/src/klaude_code/llm/anthropic/client.py b/src/klaude_code/llm/anthropic/client.py
+--- a/src/klaude_code/llm/anthropic/client.py
++++ b/src/klaude_code/llm/anthropic/client.py
+@@ -281,9 +280,0 @@
+-    # Add identity block at the beginning of the system prompt
+-    identity_block: BetaTextBlockParam = {
+-        "type": "text",
+-        "text": CLAUDE_CODE_IDENTITY,
+-    }
+-    if cache_ttl is not None:
+-        identity_block["cache_control"] = ephemeral_cache_control(cache_ttl)
+-    system = [identity_block, *system]
+-
+diff --git a/src/klaude_code/agent/agent_profile.py b/src/klaude_code/agent/agent_profile.py
+--- a/src/klaude_code/agent/agent_profile.py
++++ b/src/klaude_code/agent/agent_profile.py
+@@ -213 +213 @@
+-VANILLA_SYSTEM_PROMPT = "You're an agent running in user's terminal"
++VANILLA_SYSTEM_PROMPT = "You are Klaude, an agent running in the user's terminal."
 diff --git a/tests/blood/llm/compare.py b/tests/blood/llm/compare.py
 --- a/tests/blood/llm/compare.py
 +++ b/tests/blood/llm/compare.py
