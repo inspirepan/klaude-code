@@ -1,5 +1,79 @@
 namespace tui
 
+test "live and replayed recaps keep their label, tone and complete text across wraps" {
+    let ui = new("", "/work", "main")
+    let body = "已完成A🙂，下一步继续\n下一行"
+    for kind in ["AwaySummaryEntry", "AwaySummaryEvent", "recap"] {
+        let event = json.obj([("type", json.s(kind)), ("data", json.obj([("text", json.s(body))]))])
+        if kind == "AwaySummaryEntry" { history(mut ui, [event]) }
+        else { apply_event(mut ui, .Protocol(event)) }
+        let entry = ui.tape.entries[ui.tape.entries.len() - 1]
+        assert entry.kind == .Recap
+        for width in [10u64, 11, 14, 23, 80] {
+            let plain = tui_entry_body(entry, TuiStyle { width, theme: .Plain })
+            assert plain[0].starts_with("※ recap  ")
+            let content = plain[0].strip_prefix("※ recap  ") ?? ""
+            for i in 1..plain.len() {
+                assert plain[i].starts_with("  ")
+                content.push(plain[i].strip_prefix("  ") ?? "")
+            }
+            assert content == body.replace("\n", "")
+            for theme in [TuiTheme.Light, TuiTheme.Dark] {
+                let style = TuiStyle { width, theme, expanded: kind == "recap" }
+                let group = TuiGroup.Empty
+                let lines = tui_render_entry(entry, style, mut group)
+                let mark = tui_paint(theme, .Yellow, "※")
+                let label = tui_paint(theme, .BoldYellow, "recap")
+                assert lines[0].starts_with("$mark $label  ")
+                assert lines.len() == plain.len()
+                for i in 0..lines.len() {
+                    assert tui_width(lines[i]) <= width && tui_plain(lines[i]) == plain[i]
+                    if i > 0 || width >= 11 { assert lines[i].contains(tui_sgr(theme, .Grey)) && lines[i].ends_with("\x1b[0m") }
+                }
+            }
+        }
+    }
+}
+
+test "notices, slow tools, retries and terminal failures keep distinct transcript styles" {
+    let ui = new("", "/work", "main")
+    apply_event(mut ui, .Notice { session_id: "main", text: "saved" })
+    apply_event(mut ui, .SlowTool { session_id: "main", response_id: "", call_id: "", name: "Bash", seconds: 300 })
+    apply_event(mut ui, .Retry { session_id: "main", text: "retrying" })
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ErrorEvent","can_retry":true,"error_message":"retrying"}"#)))
+    assert ui.tape.last_error == ""
+    apply_event(mut ui, .Error { session_id: "main", text: "failed" })
+    assert ui.tape.last_error == "failed"
+    for theme in [TuiTheme.Light, TuiTheme.Dark] {
+        let style = TuiStyle { theme }
+        let entries = ui.tape.entries
+        assert tui_entry_body(entries[0], style)[0] == "  ${tui_paint(theme, .Grey, "saved")}"
+        assert tui_entry_body(entries[1], style)[0].contains(tui_sgr(theme, .Warning))
+        let retry = tui_entry_body(entries[2], style)
+        assert retry == tui_entry_body(entries[3], style)
+        assert retry[0] == "${tui_paint(theme, .BoldWarning, "✘")} ${tui_paint(theme, .Warning, "retrying")}"
+        let failure = tui_entry_body(entries[4], style)[0]
+        assert failure == "${tui_paint(theme, .BoldRed, "✘")} ${tui_paint(theme, .Red, "failed")}"
+        ui.style = style
+        ui.toast = "copied"
+        assert tui_footer_status(ui, 80).contains(tui_paint(theme, .BoldWarning, "copied"))
+    }
+}
+
+test "summary text resumes its own color after inline code" {
+    for theme in [TuiTheme.Light, TuiTheme.Dark] {
+        let style = TuiStyle { theme }
+        let entry = TuiEntry { kind: .RewindSummary, text: "use `git` now" }
+        let lines = tui_entry_body(entry, style)
+        assert lines[0].contains(tui_paint(theme, .Orange, " rewind summary "))
+        assert lines[2].contains("${tui_paint(theme, .Cyan, "git")}${tui_sgr(theme, .Grey)} now")
+        entry.kind = .Summary
+        let compact = tui_entry_body(entry, style)
+        assert compact[0] == tui_paint(theme, .Grey, "※ context compacted")
+        assert compact[1].ends_with("${tui_sgr(theme, .Grey)} now\x1b[0m")
+    }
+}
+
 test "final assistant supersedes deltas and compact tools stay contiguous" {
     let ui = new("/tmp", "/work", "main")
     let events = json.items(json.parse(r#"[
@@ -181,7 +255,7 @@ test "ToolLongRunningEvent keeps the current tool active and suppresses Agent wa
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolLongRunningEvent","data":{"tool_name":"Agent","elapsed_seconds":300}}"#)))
     assert ui.tape.entries.is_empty()
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolLongRunningEvent","data":{"tool_name":"Bash","tool_call_id":"one","elapsed_seconds":300.9}}"#)))
-    assert ui.tape.entries.len() == 1 && ui.tape.entries[0].kind == .Notice
+    assert ui.tape.entries.len() == 1 && ui.tape.entries[0].kind == .Warning
     assert ui.tape.entries[0].text == "warning: Bash has been running for 5m00s"
     assert ui.tape.calls.len() == 1
     apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ToolResultEvent","data":{"tool_call_id":"one","status":"success","result":"done"}}"#)))

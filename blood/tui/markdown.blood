@@ -9,10 +9,10 @@ priv struct TuiStyle {
     model: str = ""
 }
 
-priv fn tui_wrap_line(s: str, width: u64) -> Vec<str> {
+priv fn tui_wrap_line(s: str, width: u64, occupied: u64 = 0) -> Vec<str> {
     let lines: Vec<str> = []
     let from = 0u64
-    let cells = 0u64
+    let cells = occupied
     let at = 0u64
     while at < s.len() {
         if s.byte(at) == 27 {
@@ -54,14 +54,18 @@ priv fn tui_flow_text(parts: Vec<str>, separator: str, room: u64) -> str {
     text
 }
 
-priv fn tui_hanging(s: str, width: u64, prefix: str, continuation: str) -> Vec<str> {
+priv fn tui_hanging(s: str, width: u64, prefix: str, continuation: str,
+    theme: TuiTheme = .Plain, tone: TuiTone = .Normal) -> Vec<str> {
     let rows: Vec<str> = []
-    let available = width.saturating_sub(tui_width(continuation))
+    let indent = tui_width(continuation)
+    let available = width.saturating_sub(indent)
+    let occupied = tui_width(prefix).saturating_sub(indent)
     for line in s.split("\n") {
-        for part in tui_wrap_line(line, available) {
-            if rows.len() == 0 { rows.push("$prefix$part") }
-            else { rows.push("$continuation$part") }
+        for part in tui_wrap_line(line, available, occupied) {
+            let start = if rows.is_empty() { prefix } else { continuation }
+            rows.push("$start${tui_paint(theme, tone, part)}")
         }
+        occupied = 0
     }
     rows
 }

@@ -36,7 +36,7 @@ pub fn asset(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.read_text(std.path.join(root, path)) ?? ""
 }
 
-pub fn version() -> str { "3.0.0" }
+pub fn version() -> str { "3.0.1" }
 
 pub fn directory(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false

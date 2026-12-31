@@ -12,20 +12,32 @@ priv fn tui_begin_block(mut rows: Vec<str>, mut previous: TuiGroup, kind: TuiKin
     previous = group
 }
 
-priv fn tui_errors(text: str, style: TuiStyle) -> Vec<str> {
+priv fn tui_errors(text: str, style: TuiStyle, retry: bool = false) -> Vec<str> {
     let source = tui_clean(text).lines()
+    let tone: TuiTone = if retry { .Warning } else { .Red }
+    let mark = tui_paint(style.theme, if retry { .BoldWarning } else { .BoldRed }, "✘")
     let rows: Vec<str> = []
     for i in 0..source.len() {
         if source.len() > 6 && i >= 3 && i < source.len() - 3 {
-            if i == 3 { rows.push("  … (more ${source.len() - 6} lines)") }
+            if i == 3 { rows.push(tui_paint(style.theme, tone, "  … (more ${source.len() - 6} lines)")) }
             continue
         }
-        let marker = if i == 0 { "✘ " } else { "  " }
-        for line in tui_hanging(source[i], style.width, marker, "  ") {
-            rows.push(tui_paint(style.theme, .Red, line))
-        }
+        let marker = if i == 0 { "$mark " } else { "  " }
+        tui_append(mut rows, tui_hanging(source[i], style.width, marker, "  ", style.theme, tone))
     }
     rows
+}
+
+priv fn tui_recap(text: str, style: TuiStyle) -> Vec<str> {
+    let mark = tui_paint(style.theme, .Yellow, "※")
+    let label = tui_paint(style.theme, .BoldYellow, "recap")
+    tui_hanging(tui_clean(text).trim(), style.width, "$mark $label  ", "  ", style.theme, .Grey)
+}
+
+priv fn tui_summary_line(theme: TuiTheme, line: str) -> str {
+    if theme == .Plain || line == "" { return line.clone() }
+    let base = tui_sgr(theme, .Grey)
+    tui_paint(theme, .Grey, line.replace("\x1b[0m", "\x1b[0m$base"))
 }
 
 priv fn tui_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
@@ -34,10 +46,10 @@ priv fn tui_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         text = text.replace("<$tag>", "").replace("</$tag>", "")
     }
     if text.trim() == "" { return [] }
-    let rows: Vec<str> = [tui_paint(style.theme, .Yellow, "※ context compacted")]
+    let rows: Vec<str> = [tui_paint(style.theme, .Grey, "※ context compacted")]
     let rendered = tui_markdown(text.trim(), style, " ")
     let n = if style.details { rendered.len() } else { tui_min(rendered.len(), 15) }
-    for i in 0..n { rows.push(rendered[i].clone()) }
+    for i in 0..n { rows.push(tui_summary_line(style.theme, rendered[i])) }
     if rendered.len() > n {
         rows.push(tui_paint(style.theme, .Dim, "  … ${rendered.len() - n} more lines · ctrl-t"))
     }
@@ -57,7 +69,7 @@ priv fn tui_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         parts.push(if count > 1 { "$name x $count" } else { name.clone() })
     }
     if !parts.is_empty() {
-        tui_append(mut rows, tui_hanging("kept uncompacted: ${std.text.join(parts, ", ")}", style.width, "  ", "  "))
+        tui_append(mut rows, tui_hanging("kept uncompacted: ${std.text.join(parts, ", ")}", style.width, "  ", "  ", style.theme, .Grey))
     }
     rows
 }
@@ -77,7 +89,7 @@ priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     let cells = style.width.saturating_sub(tui_width(title))
     let left = tui_paint(style.theme, .Rule, std.text.repeat("=", cells / 2))
     let right = tui_paint(style.theme, .Rule, std.text.repeat("=", cells - cells / 2))
-    let rows: Vec<str> = ["$left${tui_paint(style.theme, .Purple, title)}$right", ""]
+    let rows: Vec<str> = ["$left${tui_paint(style.theme, .Orange, title)}$right", ""]
     if legacy {
         let discarded = json.u64(entry.data, "messages_discarded")
         if discarded > 0 { rows.push(tui_paint(style.theme, .Grey, "  discarded $discarded messages")) }
@@ -89,8 +101,8 @@ priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
             if raw == "" && key != "note" { continue }
             rows.push(tui_paint(style.theme, .Grey, "  $label:"))
             let preview = tui_clean(tui_rewind_preview(raw, limit))
-            if key == "original_user_message" { tui_append(mut rows, tui_hanging(preview, style.width, "    ", "    ")) }
-            else { for line in tui_markdown(preview, inner, " ") { rows.push("  $line") } }
+            if key == "original_user_message" { tui_append(mut rows, tui_hanging(preview, style.width, "    ", "    ", style.theme, .Cyan)) }
+            else { for line in tui_markdown(preview, inner, " ") { rows.push("  ${tui_summary_line(style.theme, line)}") } }
         }
         return rows
     }
@@ -104,7 +116,7 @@ priv fn tui_rewind_summary(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     }
     let inner = style.clone()
     inner.width = tui_min(100, style.width).saturating_sub(4)
-    for line in tui_markdown(entry.text, inner, " ") { rows.push("  $line") }
+    for line in tui_markdown(entry.text, inner, " ") { rows.push("  ${tui_summary_line(style.theme, line)}") }
     if json.get(entry.data, "cache_hit_rate").as_f64() is .Some(rate) {
         let pct = std.text.fmt_f64_fixed_ties_even(rate * 100.0, 0)
         rows.push("")
@@ -169,7 +181,7 @@ priv fn tui_callback(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>) -
         let peer = json.get(entry.data, "peer_message")
         let sender = tui_single(strings.or_else(json.str(peer, "sender_label"), "external"))
         let text = tui_clean(strings.or_else(json.str(peer, "body"), entry.text))
-        let rows: Vec<str> = [tui_paint(style.theme, .Blue, "  › $sender · received")]
+        let rows: Vec<str> = [tui_paint(style.theme, .BoldBlue, "  › $sender · received")]
         for line in tui_hanging(text, style.width, "    ", "    ") {
             rows.push(tui_paint(style.theme, .Peer, tui_pad(line, style.width)))
         }
@@ -182,7 +194,7 @@ priv fn tui_callback(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>) -
     let label = tui_single(json.first(response, ["description", "name", "task_id"]))
     let status = tui_single(json.str(response, "status"))
     let text = tui_clean(entry.text)
-    let rows: Vec<str> = ["  › ${tui_pad(name, 8)}$label $status"]
+    let rows: Vec<str> = [tui_paint(style.theme, .Grey, "  › ${tui_pad(name, 8)}$label $status")]
     if style.expanded || label == "" {
         for line in text.lines() {
             if !style.expanded && rows.len() > 3 { break }
@@ -215,7 +227,7 @@ priv fn tui_user_rows(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
     let rows: Vec<str> = []
     let stamp = tui_clock(entry.data)
     if style.expanded && stamp != "" {
-        rows.push(tui_paint(style.theme, .Grey, "⏱ $stamp"))
+        rows.push(tui_paint(style.theme, .ReverseMagenta, "⏱ $stamp"))
         rows.push("")
     }
     let text = tui_clean(entry.text).trim()
@@ -242,15 +254,16 @@ priv fn tui_entry_body(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> 
         .Tool => tui_tool_rows(entry, style, false, history)
         .Peer | .Callback => tui_callback(entry, style, history)
         .Developer { initial } => tui_developer(entry.data, style, initial)
-        .Notice => {
+        .Notice | .Warning => {
             let details = tui_tool_extra(entry.data, style)
-            let rows = tui_hanging(tui_clean(entry.text).trim_matches("\n"), style.width, "  ", "  ")
+            let tone: TuiTone = if entry.kind == .Warning { .Warning } else { .Grey }
+            let rows = tui_hanging(tui_clean(entry.text).trim_matches("\n"), style.width, "  ", "  ", theme, tone)
             if entry.text == "" { return details }
             tui_append(mut rows, details)
             rows
         }
-        .Error | .Retry => tui_errors(entry.text, style)
-        .Recap => tui_hanging(tui_clean(entry.text).trim(), style.width, "※ recap  ", "  ")
+        .Error | .Retry => tui_errors(entry.text, style, entry.kind == .Retry)
+        .Recap => tui_recap(entry.text, style)
         .Summary => tui_summary(entry, style)
         .RewindSummary => tui_rewind_summary(entry, style)
         .Metadata => tui_metadata(entry, style)

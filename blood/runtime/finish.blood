@@ -115,7 +115,10 @@ pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value)
             else { c.end_turn(.Failed("$error\nCompaction failed while recovering from context overflow: Nothing to compact (session too small)")) }
         }
         .Retry => {
-            if outcome.notice != "" { c.notify(outcome.notice, true) }
+            if outcome.notice != "" {
+                if c.surface == .Acp { c.notify(outcome.notice, true) }
+                else if c.terminal_feed() { c.terminal.events.push(.Retry { session_id: c.session.id.clone(), text: outcome.notice.clone() }) }
+            }
             c.delay(outcome.delay_ns)
         }
         .Fallback => { if !c.fallback(outcome.notice) { c.end_turn(.Failed(outcome.notice)) } }

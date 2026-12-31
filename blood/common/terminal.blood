@@ -4,6 +4,7 @@ pub enum TerminalEvent {
     Text { session_id: str, text: str }
     Thinking { session_id: str, text: str }
     Notice { session_id: str, text: str }
+    Retry { session_id: str, text: str }
     Error { session_id: str, text: str }
     LocalStart { command: str, raw_index: u64 }
     LocalOutput(str)

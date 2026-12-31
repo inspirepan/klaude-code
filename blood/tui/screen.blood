@@ -155,7 +155,7 @@ priv fn tui_footer_status(ui: Tui, width: u64) -> str {
             else if ui.style.expanded { "ctrl-o collapse" } else { "ctrl-t fold diffs" }
         hint = if hint != "" && tui_width("$workspace  $mode · $hint") <= width { "$mode · $hint" } else { mode }
     }
-    let action = tui_paint(theme, .Grey, hint)
+    let action = tui_paint(theme, if ui.toast == "" { .Grey } else { .BoldWarning }, hint)
     if ui.toast != "" && tui_width(workspace) + tui_width(action) + 2 > width { return action }
     tui_sides(workspace, action, width)
 }

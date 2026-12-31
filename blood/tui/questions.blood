@@ -336,7 +336,7 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
     let limit = tui_max(1, size.rows.saturating_sub(rows.len() + extra))
     let from = tui_min(focus.saturating_sub(limit / 2), body.len().saturating_sub(limit))
     for i in from..tui_min(from + limit, body.len()) { rows.push(body[i].clone()) }
-    if ui.toast != "" { rows.push(tui_paint(theme, .Warning, tui_single(ui.toast))) }
+    if ui.toast != "" { rows.push(tui_paint(theme, .BoldWarning, tui_single(ui.toast))) }
     rows.push(tui_paint(theme, .Grey, "↑/↓ navigate  enter select  esc cancel"))
     tui_border(theme, size.cols, title, rows)
 }

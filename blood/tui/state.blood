@@ -240,8 +240,9 @@ pub fn apply_event(mut ui: Tui, event: flow.TerminalEvent) {
     match event {
         .Text { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, false)
         .Thinking { session_id, text } => tui_delta(mut ui.tape, tui_child(ui.session_id, session_id), text, true)
-        .Notice { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, false)
-        .Error { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, true)
+        .Notice { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, .Notice)
+        .Retry { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, .Retry)
+        .Error { session_id, text } => tui_notice(mut ui.tape, tui_child(ui.session_id, session_id), text, .Error)
         .LocalStart { command, raw_index } => {
             tui_flush(mut ui.tape, "")
             ui.tape.raw = tui_max(ui.tape.raw, raw_index + 1)

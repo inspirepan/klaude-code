@@ -2,10 +2,10 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiTone {
-    Grey, Dim, Rule, Red, Green, Yellow, Blue, Purple, Cyan, Normal, Bold
+    Grey, Dim, Rule, Red, Green, Yellow, Orange, Blue, Purple, Cyan, Normal, Bold
     BoldPurple, Reference, ShellWord, User, Peer, Code, Added, Removed, Selected, Emphasis, Thinking
     BoldGrey, ItalicGrey, BoldGreen, BoldRed, BoldBlue, BoldCyan, BoldYellow, BoldMagenta, Magenta, Context, ItalicContext
-    Warning, ToolResult, GreyGreen, DimRed, DimBlue, DimGrey, BashOperator, BashArgument, ReverseGrey, ReverseBoldGreen, History
+    Warning, BoldWarning, ToolResult, GreyGreen, DimRed, DimBlue, DimGrey, BashOperator, BashArgument, ReverseGrey, ReverseMagenta, ReverseBoldGreen, History
 }
 
 @derive(Copy, Eq)
@@ -29,14 +29,15 @@ priv fn tui_sgr(theme: TuiTheme, tone: TuiTone) -> str {
         .ShellWord | .BashArgument => if light { "38;2;0;115;79" } else { "38;2;79;176;108" }
         .BashOperator => if light { "38;2;88;106;119" } else { "38;2;135;153;170" }
         .ToolResult => if light { "38;2;86;105;91" } else { "38;2;158;175;162" }
-        .Warning => if light { "38;2;140;97;11" } else { "38;2;232;176;64" }
-        .Magenta | .BoldMagenta => if light { "38;2;154;80;138" } else { "38;2;184;122;176" }
+        .Warning | .BoldWarning => if light { "38;2;140;97;11" } else { "38;2;232;176;64" }
+        .Orange => if light { "38;2;201;101;66" } else { "38;2;230;154;74" }
+        .Magenta | .BoldMagenta | .ReverseMagenta => if light { "38;2;154;80;138" } else { "38;2;184;122;176" }
         .Yellow | .BoldYellow => if light { "38;2;184;134;11" } else { "38;2;232;176;64" }
         .Purple | .Reference | .BoldPurple => if light { "38;2;95;95;183" } else { "38;2;144;144;204" }
         .Cyan | .BoldCyan => if light { "38;2;42;144;144" } else { "38;2;77;184;184" }
         .User => if light { "38;2;154;80;138;48;2;240;240;240" } else { "38;2;184;122;176;48;2;31;41;51" }
         .History => if light { "48;2;240;240;240" } else { "48;2;56;58;60" }
-        .Peer => if light { "48;2;236;241;249" } else { "48;2;44;56;70" }
+        .Peer => if light { "38;2;85;104;121;48;2;236;241;249" } else { "38;2;153;170;187;48;2;44;56;70" }
         .Code => if light { "48;2;235;235;235" } else { "48;2;40;44;56" }
         .Added => if light { "38;2;46;90;50;48;2;218;251;225" } else { "38;2;200;230;201;48;2;43;73;56" }
         .Removed => if light { "38;2;130;7;30;48;2;255;236;236" } else { "38;2;255;205;210;48;2;77;47;51" }
@@ -46,8 +47,8 @@ priv fn tui_sgr(theme: TuiTheme, tone: TuiTone) -> str {
     }
     let attr = match tone {
         .Reference | .Thinking | .ItalicGrey | .ItalicContext => "3;"
-        .ShellWord | .BoldPurple | .BoldGrey | .BoldGreen | .BoldRed | .BoldBlue | .BoldCyan | .BoldYellow | .BoldMagenta => "1;"
-        .ReverseGrey => "7;"
+        .ShellWord | .BoldPurple | .BoldGrey | .BoldGreen | .BoldRed | .BoldBlue | .BoldCyan | .BoldYellow | .BoldMagenta | .BoldWarning => "1;"
+        .ReverseGrey | .ReverseMagenta => "7;"
         .ReverseBoldGreen => "1;7;"
         _ => ""
     }

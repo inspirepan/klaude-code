@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-31
+
+### Fixed
+
+- 恢复 `/recap` 和自动回顾的黄色标记、加粗黄色标签和灰蓝色正文。修复窄窗口里首行换行时丢字的问题，历史回放也会生效。
+- 重试和长时间运行的工具使用警告色，重试不再被记作最终错误。失败消息保留红色。
+- 统一通知、会话间消息、时间标记、上下文压缩和回退摘要的配色。
+
 ## [3.0.0] - 2026-12-30
 
 ### Changed
@@ -3037,7 +3045,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - centralize constants into dedicated module (`06e26ec`)
 - simplify skill loading by consolidating directory management (`586edf2`)
 
-[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v3.0.1...HEAD
+[3.0.1]: https://github.com/inspirepan/klaude-code/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/inspirepan/klaude-code/compare/v2.45.0...v3.0.0
 [2.45.0]: https://github.com/inspirepan/klaude-code/compare/v2.44.0...v2.45.0
 [2.44.0]: https://github.com/inspirepan/klaude-code/compare/v2.43.1...v2.44.0

@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiKind {
-    User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer { initial: bool }, Error, Retry, Notice
+    User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer { initial: bool }, Error, Retry, Notice, Warning
     Recap, Summary, RewindSummary, Metadata, Todo, Interrupt, SideQuestion, Child
 }
 
@@ -179,11 +179,10 @@ priv fn tui_delta(mut tape: TuiTape, child: str, text: str, thinking: bool) {
     else { tape.live[i].text.push(text) }
 }
 
-priv fn tui_notice(mut tape: TuiTape, child: str, text: str, error: bool, retry: bool = false, extra: std.json.Value = .Null) {
+priv fn tui_notice(mut tape: TuiTape, child: str, text: str, kind: TuiKind, extra: std.json.Value = .Null) {
     tui_flush(mut tape, child)
-    let block: TuiKind = if retry { .Retry } else if error { .Error } else { .Notice }
-    if error && !retry && child == "" { tape.last_error = text.clone() }
-    tape.entries.push(TuiEntry { kind: block, text: text.clone(), child: child.clone(), data: extra.clone() })
+    if kind == .Error && child == "" { tape.last_error = text.clone() }
+    tape.entries.push(TuiEntry { kind, text: text.clone(), child: child.clone(), data: extra.clone() })
 }
 
 priv fn tui_finish_stream(mut tape: TuiTape, child: str) {
@@ -193,7 +192,7 @@ priv fn tui_finish_stream(mut tape: TuiTape, child: str) {
 
 priv fn tui_slow_tool(mut tape: TuiTape, child: str, name: str, seconds: u64) {
     if name == "Agent" { return }
-    tui_notice(mut tape, child, "warning: $name has been running for ${tui_duration(seconds)}", false)
+    tui_notice(mut tape, child, "warning: $name has been running for ${tui_duration(seconds)}", .Warning)
 }
 
 priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
@@ -285,7 +284,9 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
             let retry = json.bool(data, "can_retry") || json.bool(data, "retryable")
             let error = json.bool(data, "is_error") || (kind != "NoticeEvent" && kind != "notice")
             let text = json.first(data, ["error_message", "error", "content", "text", "message"])
-            tui_notice(mut tape, child, text, error, retry, json.get(data, "ui_extra"))
+            let block: TuiKind = if retry { .Retry } else if error { .Error }
+                else if json.str(data, "style") == "warn" { .Warning } else { .Notice }
+            tui_notice(mut tape, child, text, block, json.get(data, "ui_extra"))
         }
         "interrupt" | "InterruptEvent" | "InterruptEntry" => {
             tui_flush(mut tape, child)

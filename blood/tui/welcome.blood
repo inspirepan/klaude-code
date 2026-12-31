@@ -31,7 +31,7 @@ priv fn tui_welcome_summary(ui: Tui, files: u64, skills: u64, warnings: u64) -> 
     let parts: Vec<str> = []
     if files > 0 { parts.push(tui_paint(theme, .Grey, tui_count_label(files, "memory file"))) }
     if skills > 0 { parts.push(tui_paint(theme, .Grey, tui_count_label(skills, "skill"))) }
-    if warnings > 0 { parts.push(tui_paint(theme, .Yellow, tui_count_label(warnings, "skill warning"))) }
+    if warnings > 0 { parts.push(tui_paint(theme, .Warning, tui_count_label(warnings, "skill warning"))) }
     parts.push(tui_key_hint(theme, "ctrl-o", "details"))
     let text = tui_flow_text(parts, tui_paint(theme, .DimGrey, " · "), ui.style.width.saturating_sub(2))
     tui_hanging(text, ui.style.width, "  ", "  ")
@@ -143,13 +143,13 @@ priv fn tui_context_rows(ui: Tui, bar: str) -> Vec<str> {
     }
     if warnings.is_empty() { return rows }
     rows.push(bar.clone())
-    rows.push("$bar ${tui_paint(theme, .Yellow, "skill warnings")}")
+    rows.push("$bar ${tui_paint(theme, .Warning, "skill warnings")}")
     for i in 0..warnings.len() {
         let branch = if i + 1 == warnings.len() { "╰── " } else { "├── " }
         let label = warnings[i].title.clone()
         if !warnings[i].paths.is_empty() { label.push("  ${std.text.join(warnings[i].paths, " → ")}") }
         for line in tui_hanging(label, ui.style.width.saturating_sub(2), branch, "    ") {
-            rows.push("$bar ${tui_paint(theme, .Yellow, line)}")
+            rows.push("$bar ${tui_paint(theme, .Warning, line)}")
         }
     }
     rows
