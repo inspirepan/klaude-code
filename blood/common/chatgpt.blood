@@ -1,0 +1,7 @@
+namespace kc
+
+pub fn chatgpt_granted(state: std.json.Value) -> bool {
+    let scopes = json.array(state, "scopes")
+    for scope in scopes { if !scope.is_str() { return false } }
+    scopes.contains(json.s("chatgpt.tokens.use.direct"))
+}

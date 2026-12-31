@@ -51,23 +51,27 @@ priv fn auth_flow(home: str, provider: str, logout: bool, store: std.json.Value,
     let env = json.get(store, "env")
     match provider.lower() {
         "chatgpt" => {
-            let state = auth_chatgpt_data(store)
-            if logout {
-                if state.is_null() {
-                    kc.out("You are not signed in with ChatGPT.\n")
-                } else if auth_confirm("Are you sure you want to sign out of ChatGPT?")? {
-                    auth_update(home, "", json.obj([("chatgpt", .Null)]))?
-                    kc.out("Signed out of ChatGPT.\n")
-                }
+            let choices = auth_account_choices(store, logout)
+            if logout && choices.is_empty() {
+                kc.out("You are not signed in with ChatGPT.\n")
                 return
             }
-            if auth_is_fresh(state) {
-                kc.out("You are already signed in with ChatGPT.\n  Expires: ${auth_expires(state)}\n")
-                if !auth_confirm("Do you want to sign in again?")? { return }
+            let client = if choices.len() == 1 { choices[0].provider.clone() }
+                else { auth_select(if logout { "Sign out of ChatGPT:" } else { "Continue with ChatGPT:" }, choices)? }
+            if client == "" { return }
+            let selected = json.get(auth_accounts(store), client)
+            if logout {
+                if !auth_confirm("Sign out of ${auth_label(selected)}?")? { return }
+                let confirmed = auth_signout(home, client, browser.discovery)?
+                kc.out("Signed out of ChatGPT locally.\n")
+                if !confirmed { kc.err("Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings.\n") }
+                return
             }
-            kc.out("Starting Sign in with ChatGPT…\nA browser window will open for authentication.\n")
-            let saved = auth_signin(home, browser) catch { e => fail auth_error("Login failed: ${e.message}") }
-            kc.out("Login successful!\n  Expires: ${auth_expires(saved)}\n")
+            kc.out("Continue with ChatGPT in your browser.\n")
+            let saved = auth_signin(home, browser, selected) catch { e => fail auth_error("Login failed: ${e.message}") }
+            kc.out("Signed in to ChatGPT as ${auth_label(saved)}.\n")
+            if kc.chatgpt_granted(saved) { kc.out("  Expires: ${auth_expires(saved)}\n") }
+            else { kc.out("$AUTH_PLAN_DISABLED\n") }
         },
         "github-copilot" | "copilot" if logout => {
             if auth_legacy(store) {

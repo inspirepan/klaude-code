@@ -80,6 +80,11 @@ priv fn auth_pick(store: std.json.Value, logout: bool) -> str
     let choices = auth_choices(store, logout)
     if choices.len() == 0 { return "" }
     let prompt = if logout { "Select provider to logout:" } else { "Select provider to login:" }
+    auth_select(prompt, choices)?
+}
+
+priv fn auth_select(prompt: str, choices: Vec<AuthChoice>) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { AuthError } {
     if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) { return auth_pick_tty(prompt, choices)? }
     kc.err("$prompt\n")
     for i in 0..choices.len() { kc.err("  ${i + 1}. ${choices[i].title}\n") }
@@ -88,5 +93,5 @@ priv fn auth_pick(store: std.json.Value, logout: bool) -> str
     let number = std.num.parse_u64(answer) ?? 0
     if number > 0 && number <= choices.len() { return choices[number - 1].provider.clone() }
     for item in choices { if item.provider.lower() == answer.lower() { return item.provider.clone() } }
-    fail auth_error("Invalid provider selection.")
+    fail auth_error("Invalid selection.")
 }

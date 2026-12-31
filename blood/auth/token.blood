@@ -61,17 +61,24 @@ priv fn auth_retry_connect(code: u8, stats: Vec<str>) -> bool {
         && stats.len() == 3 && stats[0] == "000" && stats[1] == "0" && stats[2] == "0"
 }
 
+priv fn auth_terminal(code: str) -> bool {
+    match code {
+        "invalid_grant" | "invalid_refresh_token" | "token_expired" | "refresh_token_expired"
+            | "refresh_token_invalidated" | "refresh_token_reused" => true,
+        _ => false,
+    }
+}
+
 priv fn auth_token_failure(action: str, status: u64, data: std.json.Value) -> AuthError {
     let code = json.str(json.get(data, "error"), "code")
     if code == "" { code = json.str(data, "error") }
     let message = "$action failed (HTTP $status)"
-    if code == "invalid_grant" || code == "refresh_token_invalidated" || code == "refresh_token_reused" {
-        message.push(": $code")
-    }
-    if action == "Token refresh" && (status == 400 || status == 401) {
+    if !auth_terminal(code) && code != "invalid_client" { code = "" }
+    if code != "" { message.push(": $code") }
+    if action == "Token refresh" && auth_terminal(code) && status < 500 {
         message.push("\nChatGPT session is no longer valid. Log in again with 'klaude login chatgpt'.")
     }
-    auth_error(message)
+    AuthError { message, code, status }
 }
 
 priv fn auth_token_env() -> Vec<str> needs { std.sys.Env } {
@@ -81,7 +88,7 @@ priv fn auth_token_env() -> Vec<str> needs { std.sys.Env } {
     ])
 }
 
-priv fn auth_post_token(url: str, body: str, action: str) -> std.json.Value
+priv fn auth_request(url: str, body: str, action: str) -> std.json.Value
     needs { std.sys.Process, std.sys.Env } fails { AuthError } {
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
@@ -90,16 +97,20 @@ priv fn auth_post_token(url: str, body: str, action: str) -> std.json.Value
 
 priv fn auth_exchange(url: str, body: str, action: str, env: Vec<str>, stop: std.tasks.CancelSource)
     -> std.json.Value needs { std.sys.Process } fails { AuthError } {
-    for timeout in [5u64, 5u64, 30u64] {
+    let revoke = action == "Token revocation" || action == "OpenID discovery"
+    let attempts: Vec<u64> = if revoke { [3u64] } else { [5u64, 5u64, 30u64] }
+    for timeout in attempts {
         if stop.is_cancelled() { fail auth_error("$action interrupted.") }
         let cmd = std.sys.command("/usr/bin/curl")
         cmd.env = .Some(env.clone())
+        let limit = if revoke { 6u64 } else { timeout + 30 }
         cmd.args = [
             "-q", "--silent", "--proto", "=https", "--connect-timeout", "$timeout",
-            "--max-time", "${timeout + 30}", "--max-filesize", "1048576",
-            "--data-binary", "@-", "--write-out", "\n%{response_code} %{size_request} %{size_upload}", url.clone(),
+            "--max-time", "$limit", "--max-filesize", "1048576",
+            "--write-out", "\n%{response_code} %{size_request} %{size_upload}", url.clone(),
         ]
-        cmd.timeout_ns = (timeout + 35) * 1_000_000_000
+        if body != "" { cmd.args.push("--data-binary"); cmd.args.push("@-") }
+        cmd.timeout_ns = (limit + 5) * 1_000_000_000
         let output = auth_run(cmd, body, stop)?
         let parts = output.stdout.rsplit_once("\n") catch {
             _ => fail auth_error("$action failed. Check the network connection."),
@@ -114,6 +125,7 @@ priv fn auth_exchange(url: str, body: str, action: str, env: Vec<str>, stop: std
         let status = std.num.parse_u64(stats[0]) ?? 0
         let data = json.parse(parts.before)
         if status != 200 { fail auth_token_failure(action, status, data) }
+        if action == "Token revocation" { return .Null }
         if !data.is_object() { fail auth_error("Token response must be a JSON object") }
         return data
     }

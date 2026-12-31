@@ -33,11 +33,13 @@ test "auth callback validates state and issued client id without echoing errors"
 
 test "auth token validation keeps rotated state and does not infer missing scope" {
     let data = json.obj([("access_token", json.s("a")), ("refresh_token", json.s("r")), ("id_token", json.s("i"))])
-    assert (try auth_new_state(data, "issued", .Null, 100)).is_err()
+    assert !kc.chatgpt_granted(auth_new_state(data, "issued", .Null, 100)?)
     json.set(mut data, "scope", json.s(AUTH_SCOPES))
     let first = auth_new_state(data, "issued", .Null, 100)?
+    json.set(mut first, "id_token", json.s("i"))
     assert json.i64(first, "expires_at") == 3700
     let update = json.obj([("access_token", json.s("next")), ("expires_in", json.f(7200.9))])
+    json.set(mut update, "id_token", json.s("unchecked"))
     let next = auth_new_state(update, "issued", first, 101)?
     assert json.str(next, "access_token") == "next"
     assert json.i64(next, "expires_at") == 7301
@@ -47,7 +49,7 @@ test "auth token validation keeps rotated state and does not infer missing scope
     json.set(mut update, "refresh_token", json.s("r2"))
     assert json.str(auth_new_state(update, "issued", first, 101)?, "refresh_token") == "r2"
     json.set(mut update, "scope", json.s("profile"))
-    assert (try auth_new_state(update, "issued", first, 101)).is_err()
+    assert !kc.chatgpt_granted(auth_new_state(update, "issued", first, 101)?)
     for bad in [json.i(0), json.i(-2), json.f(1.0e20), .Null, json.s("900"), json.b(true)] {
         json.set(mut data, "expires_in", bad)
         assert (try auth_new_state(data, "issued", .Null, 100)).is_err()
@@ -97,10 +99,81 @@ test "auth honors the five minute boundary and accepts legacy numeric timestamps
     provide { std.sys.Clock.Fixed } {
         let state = json.obj([("access_token", json.s("ok")), ("client_id", json.s("client")), ("refresh_token", json.s("saved"))])
         json.set(mut state, "expires_at", json.s("${auth_now() + 301}"))
+        assert auth_chatgpt_data(json.obj([("chatgpt", state.clone())])).is_null()
+        json.set(mut state, "scopes", json.arr([json.s("chatgpt.tokens.use.direct")]))
         assert auth_is_fresh(auth_chatgpt_data(json.obj([("chatgpt", state.clone())])))
         json.set(mut state, "expires_at", json.i(auth_now() + 300))
         assert !auth_is_fresh(auth_chatgpt_data(json.obj([("chatgpt", state.clone())])))
         json.set(mut state, "expires_at", json.s("invalid"))
         assert auth_chatgpt_data(json.obj([("chatgpt", state.clone())])).is_null()
+    }
+}
+
+test "auth reauthorization binds the issued client and rejects swapped callbacks" {
+    let url = auth_authorize_url(.{
+        verifier: "pkce", state: "s", nonce: "n", host: "host", redirect: "http://127.0.0.1:1455/auth/callback",
+        client: "issued", hint: "retained.token.hint",
+    })
+    let query = url.split_once("?")?.after
+    assert std.url.query_param(query, "client_id")? == "issued"
+    assert std.url.query_param(query, "id_token_hint")? == "retained.token.hint"
+    assert !query.contains("agent_name_hint") && !query.contains("prompt=")
+    assert auth_parse_grant("code=c&state=s", "s", "issued")?.client == "issued"
+    assert auth_parse_grant("code=c&state=s&client_id=issued", "s", "issued")?.client == "issued"
+    for suffix in ["client_id=other", "client_id=", "client_id=%ef", "iss=wrong", "error=access_denied"] {
+        assert (try auth_parse_grant("code=c&state=s&$suffix", "s", "issued")).is_err()
+    }
+    assert (try auth_parse_grant("code=c&state=s&client_id=dynamic_agent_client", "s")).is_err()
+    let .Err(e) = try auth_parse_grant("error=access_denied&state=wrong", "s") else { assert false; return }
+    assert e.message == "OAuth state mismatch"
+}
+
+test "auth OpenAI claims require issuer subject audience expiration and attempt nonce" {
+    let claims = json.parse(r#"{"iss":"https://auth.openai.com","aud":"issued","sub":"user","exp":101,"nonce":"n"}"#)
+    let identity = auth_identity(claims, "issued", "n", 100)?
+    assert json.str(identity, "subject") == "user"
+    for key in ["iss", "aud", "sub", "exp", "nonce"] {
+        let bad = claims.clone()
+        json.remove(mut bad, key)
+        assert (try auth_identity(bad, "issued", "n", 100)).is_err()
+    }
+    assert (try auth_identity(claims, "issued", "n", 101)).is_err()
+    assert (try auth_identity(claims, "other", "n", 100)).is_err()
+    assert (try auth_identity(claims, "issued", "other", 100)).is_err()
+    json.set(mut claims, "aud", json.arr([json.s("other"), json.s("issued")]))
+    assert (try auth_identity(claims, "issued", "n", 100)).is_err()
+    json.set(mut claims, "azp", json.s("issued"))
+    assert auth_identity(claims, "issued", "n", 100)? == identity
+    json.set(mut claims, "iss", json.s("https://auth.openai.com/"))
+    assert (try auth_identity(claims, "issued", "n", 100)).is_err()
+}
+
+test "auth account switches and logout isolate registrations even for the same email" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let a = json.parse(r#"{"client_id":"one","email":"e@x","issuer":"https://auth.openai.com","subject":"u","access_token":"a1","refresh_token":"r1","id_token":"i1"}"#)
+        let b = a.clone()
+        json.set(mut b, "client_id", json.s("two"))
+        json.set(mut b, "access_token", json.s("a2"))
+        auth_save_login(home, a, .Null)?
+        auth_save_login(home, b, .Null)?
+        let store = auth_read(home)?
+        let rows = auth_account_choices(store, false)
+        assert rows.len() == 3 && rows[0].provider == "two" && rows[0].title.starts_with("* ")
+        assert json.get(auth_accounts(store), "one") == a
+        let wrong = a.clone()
+        json.set(mut wrong, "subject", json.s("other"))
+        assert (try auth_save_login(home, wrong, a)).is_err()
+        assert (try auth_save_login(home, wrong, .Null)).is_err()
+        assert auth_read(home)? == store
+        auth_clear_session(mut store, a)
+        assert json.get(store, "chatgpt") == b
+        let cleared = json.get(auth_accounts(store), "one")
+        assert json.str(cleared, "subject") == "u" && !cleared.encode().contains("token")
+        assert auth_account_choices(store, true).len() == 1
+        auth_clear_session(mut store, b)
+        assert !json.has(store, "chatgpt") && auth_accounts(store).len() == 2
+        assert auth_account_choices(store, true).is_empty()
     }
 }

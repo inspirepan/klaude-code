@@ -69,7 +69,7 @@ test("doctor detects PATH shadowing and missing resources, and supports offline 
 test("doctor only inspects a saved OAuth login, even when it is due for refresh", t => {
   const { config, auth, dir, run } = setup(t);
   writeFileSync(config, "main_model: gpt-6.3-astra@chatgpt\n");
-  const creds = JSON.stringify({ chatgpt: { client_id: "local", access_token: secret, refresh_token: secret, expires_at: 1 } });
+  const creds = JSON.stringify({ chatgpt: { client_id: "local", access_token: secret, refresh_token: secret, expires_at: 1, scopes: ["chatgpt.tokens.use.direct"] } });
   writeFileSync(auth, creds);
   assert.match(run(0), /saved login/);
   assert.equal(readFileSync(auth, "utf8"), creds);

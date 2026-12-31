@@ -1,0 +1,47 @@
+namespace auth
+
+priv const AUTH_ISSUER: str = "https://auth.openai.com"
+priv const AUTH_JWKS: str = "https://auth.openai.com/.well-known/jwks.json"
+priv const AUTH_DYNAMIC: str = "dynamic_agent_client"
+
+priv fn auth_jwt_json(part: str) -> std.json.Value {
+    let bytes = std.enc.base64_decode_vec(part, .UrlNoPad) ?? return .Null
+    json.parse(std.text.from_utf8(bytes) ?? "")
+}
+
+priv fn auth_signature(token: str, jwks: std.json.Value) -> std.json.Value fails { AuthError } {
+    let bad = auth_error("Invalid OpenAI ID token signature.")
+    let parts = token.split(".")
+    if parts.len() != 3 { fail bad }
+    let header = auth_jwt_json(parts[0])
+    let kid = json.str(header, "kid")
+    if kid == "" || json.str(header, "alg") != "RS256" || json.has(header, "crit") { fail bad }
+    let signature = std.enc.base64_decode_vec(parts[2], .UrlNoPad) ?? fail bad
+    let digest = std.crypto.sha256("${parts[0]}.${parts[1]}")
+    for key in json.array(jwks, "keys") {
+        if json.str(key, "kid") != kid || json.str(key, "kty") != "RSA" { continue }
+        if json.has(key, "use") && json.str(key, "use") != "sig" { continue }
+        if json.has(key, "alg") && json.str(key, "alg") != "RS256" { continue }
+        let n = std.enc.base64_decode_vec(json.str(key, "n"), .UrlNoPad) ?? continue
+        let e = std.enc.base64_decode_vec(json.str(key, "e"), .UrlNoPad) ?? continue
+        if (try tls.rsa_pkcs1_verify(n, e, .Sha256, digest, signature)).is_ok() {
+            return auth_jwt_json(parts[1])
+        }
+    }
+    fail bad
+}
+
+priv fn auth_identity(claims: std.json.Value, client: str, nonce: str, now: i64) -> std.json.Value fails { AuthError } {
+    let aud = json.get(claims, "aud")
+    let azp = json.str(claims, "azp")
+    if client == "" || client == AUTH_DYNAMIC || json.str(claims, "iss") != AUTH_ISSUER
+        || (aud != json.s(client) && !json.items(aud).contains(json.s(client)))
+        || ((json.has(claims, "azp") || json.items(aud).len() > 1) && azp != client)
+        || json.i64(claims, "exp") <= now || json.i64(claims, "nbf") > now
+        || nonce == "" || !std.crypto.ct_eq(json.str(claims, "nonce"), nonce)
+        || json.str(claims, "sub").trim() == "" {
+        fail auth_error("Invalid or expired OpenAI ID token.")
+    }
+    json.obj([("issuer", json.s(AUTH_ISSUER)), ("subject", json.get(claims, "sub")),
+        ("client_id", json.s(client)), ("email", json.s(json.str(claims, "email")))])
+}

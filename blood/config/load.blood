@@ -27,13 +27,11 @@ pub fn resolve_env(value: str, store: std.json.Value) -> std.json.Value needs { 
 
 priv fn cfg_chatgpt_signed_in(state: std.json.Value) -> bool {
     for key in ["client_id", "access_token", "refresh_token"] {
-        if !json.get(state, key).is_str() { return false }
+        if json.str(state, key).trim() == "" { return false }
     }
     let expires: Option<i64> = try std.num.parse_i64(cfg_text(json.get(state, "expires_at")))
     if expires is .None { return false }
-    let scopes = json.get(state, "scopes")
-    if json.has(state, "scopes") && !scopes.is_array() { return false }
-    for s in json.items(scopes) { if !s.is_str() { return false } }
+    if json.str(state, "client_id") == "dynamic_agent_client" || !kc.chatgpt_granted(state) { return false }
     let id = json.get(state, "id_token")
     id.is_null() || id.is_str()
 }

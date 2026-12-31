@@ -6,10 +6,21 @@ priv struct AuthBrowser {
     read_ns: u64 = 10_000_000_000
     opener: str = ""
     token_url: str = AUTH_TOKEN_URL
+    jwks_url: str = AUTH_JWKS
+    discovery: str = "https://auth.openai.com/.well-known/openid-configuration"
 }
 
 priv struct AuthGrant { code: str, client: str }
-priv struct AuthRegistration { verifier: str, state: str, nonce: str, host: str, redirect: str }
+priv struct AuthRegistration {
+    verifier: str
+    state: str
+    nonce: str
+    host: str
+    redirect: str
+    client: str = AUTH_DYNAMIC
+    hint: str = ""
+    consent: bool = false
+}
 
 priv fn auth_random(n: u64) -> str needs { std.sys.Random } fails { AuthError } {
     let data = std.sys.Random.bytes(n) catch { _ => fail auth_error("Cannot generate OAuth entropy.") }
@@ -18,26 +29,38 @@ priv fn auth_random(n: u64) -> str needs { std.sys.Random } fails { AuthError } 
 
 priv fn auth_authorize_url(registration: AuthRegistration) -> str {
     let challenge = std.enc.base64_str(std.crypto.sha256(registration.verifier), .UrlNoPad)
-    let query = auth_form([
-        ("response_type", "code"), ("client_id", "dynamic_agent_client"),
-        ("agent_name_hint", "klaude-code"), ("ext_agent_host_id", "urn:uuid:${registration.host}"),
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", registration.client.clone()),
+        ("ext_agent_host_id", "urn:uuid:${registration.host}"),
         ("redirect_uri", registration.redirect.clone()), ("resource", AUTH_RESOURCE), ("scope", AUTH_SCOPES),
         ("code_challenge", challenge), ("code_challenge_method", "S256"),
         ("state", registration.state.clone()), ("nonce", registration.nonce.clone()),
-    ])
-    "https://auth.openai.com/api/accounts/authorize?$query"
+    ]
+    if registration.client == AUTH_DYNAMIC { fields.push(("agent_name_hint", "klaude-code")) }
+    else if registration.hint != "" { fields.push(("id_token_hint", registration.hint.clone())) }
+    if registration.consent { fields.push(("prompt", "consent")) }
+    "$AUTH_ISSUER/api/accounts/authorize?${auth_form(fields)}"
 }
 
-priv fn auth_parse_grant(query: str, state: str) -> AuthGrant fails { AuthError } {
-    if (std.url.query_param(query, "error") ?? "") != "" {
-        fail auth_error("OAuth error: authorization was not granted.")
+priv fn auth_query(query: str, key: str, fallback: str) -> str fails { AuthError } {
+    std.url.query_param(query, key) catch {
+        std.NotFound { .. } => fallback.clone(),
+        std.Malformed { .. } => fail auth_error("Malformed OAuth callback."),
     }
-    let code = std.url.query_param(query, "code") ?? ""
-    if code == "" { fail auth_error("No authorization code received") }
+}
+
+priv fn auth_parse_grant(query: str, state: str, expected: str = AUTH_DYNAMIC) -> AuthGrant fails { AuthError } {
     let returned = std.url.query_param(query, "state") ?? ""
     if !std.crypto.ct_eq(returned, state) { fail auth_error("OAuth state mismatch") }
-    let client = (std.url.query_param(query, "client_id") ?? "").trim()
-    if client == "" { fail auth_error("OpenAI did not return a client ID for this registration") }
+    let issuer = auth_query(query, "iss", AUTH_ISSUER)?
+    if issuer != AUTH_ISSUER { fail auth_error("OAuth issuer mismatch") }
+    let error = auth_query(query, "error", "")?
+    if error != "" { fail auth_error("OAuth error: authorization was not granted.") }
+    let code = std.url.query_param(query, "code") ?? ""
+    if code == "" { fail auth_error("No authorization code received") }
+    let client = auth_query(query, "client_id", expected)?
+    if !auth_header_value(client) || client == AUTH_DYNAMIC { fail auth_error("Missing issued OpenAI client ID.") }
+    if expected != AUTH_DYNAMIC && client != expected { fail auth_error("OAuth client ID mismatch.") }
     AuthGrant { code, client }
 }
 
@@ -77,14 +100,14 @@ priv fn auth_reply(peer: std.os.Fd, status: str, body: str) needs { std.sys.Net 
     std.sys.Net.send(peer, response) catch { std.sys.IoError { .. } => return }
 }
 
-priv fn auth_callback(browser: AuthBrowser, authorize: str, state: str) -> AuthGrant
+priv fn auth_callback(browser: AuthBrowser, registration: AuthRegistration, start_path: str) -> AuthGrant
     needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env } fails { AuthError } {
     let port = browser.port
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{}) catch {
         _ => fail auth_error("Port $port is in use. Cancel any pending login in another session and try again."),
     }
     defer std.sys.Net.close_quiet(move listener)
-    let start = "http://127.0.0.1:$port/auth/start"
+    let start = "http://127.0.0.1:$port$start_path"
     let opener = if browser.opener != "" { browser.opener.clone() }
         else if std.os.target() is .MacOs { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
     let cmd = std.sys.command(opener)
@@ -95,7 +118,7 @@ priv fn auth_callback(browser: AuthBrowser, authorize: str, state: str) -> AuthG
     cmd.args = [start.clone()]
     cmd.timeout_ns = 5_000_000_000
     let opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if opened is .None { kc.err("Open this address in your browser: $start\n") }
+    if !(opened is .Some(result) && result.status is .Code(0)) { kc.err("Open this address in your browser: $start\n") }
     let deadline = std.sys.Clock.now() + browser.wait_ns
     while auth_readable(listener, deadline) catch { _ => fail auth_error("OAuth listener failed.") } {
         let peer = std.sys.Net.accept_nonblocking(listener) catch {
@@ -104,7 +127,8 @@ priv fn auth_callback(browser: AuthBrowser, authorize: str, state: str) -> AuthG
         defer std.sys.Net.close_quiet(move peer)
         let limit = std.num.min(deadline, std.sys.Clock.now() + browser.read_ns)
         let target = auth_target(peer, limit) ?? ""
-        if target == "/auth/start" {
+        if target == start_path {
+            let authorize = auth_authorize_url(registration)
             auth_reply(peer, "302 Found\r\nLocation: $authorize", "")
             continue
         }
@@ -113,32 +137,58 @@ priv fn auth_callback(browser: AuthBrowser, authorize: str, state: str) -> AuthG
             continue
         }
         let query = target.strip_prefix("/auth/callback?") ?? ""
-        let grant = auth_parse_grant(query, state) catch {
+        let grant = auth_parse_grant(query, registration.state, registration.client) catch {
             e => {
                 auth_reply(peer, "400 Bad Request", "<h1>Authentication Failed</h1>Please close this window and try again.")
                 fail e
             },
         }
-        auth_reply(peer, "200 OK", "<h1>Authentication Successful!</h1>You can close this window now.<script>setTimeout(() => window.close(), 2000)</script>")
+        auth_reply(peer, "200 OK", "<h1>Authorization received</h1>Return to Klaude to check the sign-in result.<script>setTimeout(() => window.close(), 2000)</script>")
         return grant
     }
     fail auth_error("No authorization code received")
 }
 
-priv fn auth_signin(home: str, browser: AuthBrowser) -> std.json.Value
+priv fn auth_signin(home: str, browser: AuthBrowser, selected: std.json.Value) -> std.json.Value
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env }
     fails { AuthError } {
-    let registration = AuthRegistration {
-        verifier: auth_random(64)?, state: auth_random(32)?, nonce: auth_random(32)?,
-        host: auth_device_id(home)?, redirect: "http://127.0.0.1:${browser.port}/auth/callback",
+    let host = auth_device_id(home)?
+    let client = if selected.is_null() { AUTH_DYNAMIC } else { json.str(selected, "client_id") }
+    let verified = json.str(selected, "subject") != "" && json.str(selected, "issuer") == AUTH_ISSUER
+    for attempt in 0..2 {
+        let registration = AuthRegistration {
+            verifier: auth_random(64)?, state: auth_random(32)?, nonce: auth_random(32)?,
+            host: host.clone(), redirect: "http://127.0.0.1:${browser.port}/auth/callback",
+            client: client.clone(), hint: if verified { json.str(selected, "id_token") } else { "" },
+            consent: json.has(selected, "scopes") && !kc.chatgpt_granted(selected),
+        }
+        let path = "/auth/start/${auth_random(32)?}"
+        let grant = auth_callback(browser, registration, path)?
+        client = grant.client.clone()
+        let body = auth_form([
+            ("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", grant.code.clone()),
+            ("redirect_uri", registration.redirect), ("code_verifier", registration.verifier), ("resource", AUTH_RESOURCE),
+        ])
+        let data = auth_request(browser.token_url, body, "Token exchange") catch {
+            e => {
+                if attempt == 0 && e.code == "invalid_grant" && e.status < 500 {
+                    kc.err("Authorization code expired. Restarting sign-in…\n")
+                    continue
+                }
+                fail e
+            },
+        }
+        let now = auth_now()
+        let token = json.str(data, "id_token")
+        if token == "" { fail auth_error("Token response is missing id_token.") }
+        let jwks = auth_request(browser.jwks_url, "", "OpenAI signing keys")?
+        let claims = auth_signature(token, jwks)?
+        let identity = auth_identity(claims, client, registration.nonce, auth_now())?
+        let saved = auth_new_state(data, client, .Null, now)?
+        for key in json.keys(identity) { json.set(mut saved, key, json.get(identity, key)) }
+        json.set(mut saved, "id_token", json.s(token))
+        auth_save_login(home, saved, selected)?
+        return saved
     }
-    let grant = auth_callback(browser, auth_authorize_url(registration), registration.state)?
-    let body = auth_form([
-        ("grant_type", "authorization_code"), ("client_id", grant.client.clone()), ("code", grant.code.clone()),
-        ("redirect_uri", registration.redirect), ("code_verifier", registration.verifier), ("resource", AUTH_RESOURCE),
-    ])
-    let data = auth_post_token(browser.token_url, body, "Token exchange")?
-    let saved = auth_new_state(data, grant.client, .Null, auth_now())?
-    auth_update(home, "", json.obj([("chatgpt", saved.clone())]))?
-    saved
+    fail auth_error("Could not complete authorization.")
 }

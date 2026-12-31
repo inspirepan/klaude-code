@@ -84,7 +84,7 @@ blood-check:
 
 test-blood: blood
 	scripts/blood-bootstrap --offline -- test --engine native
-	node --test tests/blood/acp/*.test.mjs tests/blood/runtime/*.mjs
+	node --test tests/blood/auth/*.test.mjs tests/blood/acp/*.test.mjs tests/blood/runtime/*.mjs
 	tests/blood/context/smoke.sh
 	node tests/blood/mcp/check.mjs --interop
 	node tests/blood/web/check.mjs build/klaude

@@ -198,7 +198,7 @@ test "config load merges actual builtin model overrides, web chain and stored cr
             web_search:
               providers: [{provider: openai}, {provider: brave}]
             """
-        let auth = r#"{"env":{"OPENAI_API_KEY":"test-o","BRAVE_API_KEY":"test-b"},"chatgpt":{"access_token":"private","client_id":"id","refresh_token":"refresh","expires_at":1}}"#
+        let auth = r#"{"env":{"OPENAI_API_KEY":"test-o","BRAVE_API_KEY":"test-b"},"chatgpt":{"access_token":"private","client_id":"id","refresh_token":"refresh","expires_at":1,"scopes":["chatgpt.tokens.use.direct"]}}"#
         let cfg = fixture(source, auth)?
         assert json.str(cfg, "error") == ""
         let p = json.array(cfg, "provider_list")
@@ -256,7 +256,7 @@ test "config Bedrock requires a region and either a profile or both explicit key
 }
 
 test "config ChatGPT credentials are validated without exposing token data or requiring a fresh token" {
-    let state = json.parse(r#"{"client_id":"fixture","access_token":"sensitive","refresh_token":"fake","expires_at":"1"}"#)
+    let state = json.parse(r#"{"client_id":"fixture","access_token":"sensitive","refresh_token":"fake","expires_at":"1","scopes":["chatgpt.tokens.use.direct"]}"#)
     assert cfg_chatgpt_signed_in(state)
     for field in ["client_id", "access_token", "refresh_token", "expires_at"] {
         let broken = state.clone()
@@ -264,6 +264,8 @@ test "config ChatGPT credentials are validated without exposing token data or re
         assert !cfg_chatgpt_signed_in(broken)
     }
     let broken = state.clone()
+    json.remove(mut broken, "scopes")
+    assert !cfg_chatgpt_signed_in(broken)
     json.set(mut broken, "scopes", json.arr([json.u(5)]))
     assert !cfg_chatgpt_signed_in(broken)
     let provider = json.obj([("provider_name", json.s("chatgpt")), ("protocol", json.s("chatgpt_oauth"))])

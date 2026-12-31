@@ -51,10 +51,11 @@ priv fn auth_choices(store: std.json.Value, logout: bool) -> Vec<AuthChoice>
     needs { std.sys.Env, std.sys.Clock } {
     let choices: Vec<AuthChoice> = []
     let state = auth_chatgpt_data(store)
-    if !logout || !state.is_null() {
+    if !logout || !auth_account_choices(store, true).is_empty() {
         let tag = if state.is_null() { "" } else if auth_is_fresh(state) { " ✓ logged in" }
             else { " · token expired (refresh on use)" }
-        choices.push(.{ provider: "chatgpt", title: "ChatGPT Subscription [OAuth]$tag" })
+        let name = if logout { "ChatGPT" } else { "Continue with ChatGPT" }
+        choices.push(.{ provider: "chatgpt", title: "$name [OAuth]$tag" })
     }
     if logout && auth_legacy(store) {
         choices.push(.{ provider: "github-copilot", title: "GitHub Copilot Subscription [removed] · cleanup only" })

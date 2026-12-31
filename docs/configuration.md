@@ -6,7 +6,11 @@ User settings merge with the [built-in configuration](../assets/config/assets/bu
 
 ## Credentials
 
-`klaude login` lists providers and configures credentials. `klaude login chatgpt` signs in with a ChatGPT subscription. `klaude logout chatgpt` removes that login.
+`klaude login` lists providers and configures credentials.
+
+- Run `klaude login chatgpt` to sign in. Choose a saved account or add another account or workspace. The picker marks the active account with `*`. Each registration has a distinct client ID, even when two accounts share an email address.
+- Klaude verifies the OpenAI ID token before switching accounts. If ChatGPT plan usage is disabled or an older login lacks a recorded grant, sign in again to grant access or run `klaude login openai` to use an API key.
+- Run `klaude logout chatgpt` to sign out of one account. Klaude attempts to revoke the renewable session and clears its local tokens. If revocation could not be confirmed, disconnect the app in ChatGPT Settings. The saved registration and host ID remain available for later sign-ins.
 
 API keys configured through login are stored in `~/.klaude/klaude-auth.json`. Environment variables take precedence over stored keys. Provider configuration supports `${VAR_NAME}` references and `${FIRST_VAR|SECOND_VAR}` alternatives.
 

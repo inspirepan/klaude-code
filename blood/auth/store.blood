@@ -6,6 +6,8 @@ priv const AUTH_LOCK_RETRY_NS: u64 = 50_000_000
 pub struct AuthError {
     priv message: str
     priv timeout: bool = false
+    priv code: str = ""
+    priv status: u64 = 0
 }
 
 priv fn auth_error(message: str) -> AuthError { AuthError { message: message.clone() } }

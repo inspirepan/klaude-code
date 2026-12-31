@@ -35,7 +35,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
     let callback = std.num.parse_u16(std.sys.Env.var("TEST_CALLBACK_PORT") ?? "") ?? 0
     if port == 0 || callback == 0 || !std.path.is_abs(home) { return 2 }
     let browser = AuthBrowser {
-        port: callback, token_url: "https://127.0.0.1:$port/token", opener: "/usr/bin/true",
+        port: callback, token_url: "https://127.0.0.1:$port/token", opener: "/usr/bin/false",
+        jwks_url: "https://127.0.0.1:$port/keys", discovery: "https://127.0.0.1:$port/.well-known/openid-configuration",
         wait_ns: 4_000_000_000, read_ns: 200_000_000,
     }
     let cmd = std.sys.Env.arg(0) ?? ""
@@ -69,7 +70,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
         }
         return 0
     }
-    if cmd == "login" && (args.len() == 0 || args[0].lower() == "chatgpt") {
+    if (cmd == "login" || cmd == "logout") && (args.len() == 0 || args[0].lower() == "chatgpt") {
         return auth_dispatch(cmd, args, home, browser) catch {
             err => { kc.err(err.message); 1 },
         }

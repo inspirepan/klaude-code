@@ -1,8 +1,8 @@
 namespace auth
 
 priv const AUTH_RESOURCE: str = "https://api.openai.com/v1"
-priv const AUTH_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
 priv const AUTH_SCOPES: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+priv const AUTH_PLAN_DISABLED: str = "ChatGPT plan usage is disabled. Run 'klaude login chatgpt' to grant access or 'klaude login openai' to configure an API key."
 priv const AUTH_REQUIRED: str = "ChatGPT authentication required. Run 'klaude login chatgpt' first."
 
 priv fn auth_chatgpt_data(store: std.json.Value) -> std.json.Value {
@@ -12,12 +12,11 @@ priv fn auth_chatgpt_data(store: std.json.Value) -> std.json.Value {
         let .Some(expires) = parsed else { return .Null }
         json.set(mut data, "expires_at", json.i(expires))
     }
-    if !auth_header_value(json.str(data, "access_token")) || json.str(data, "client_id").trim() == ""
+    if !kc.chatgpt_granted(data) || !auth_header_value(json.str(data, "access_token"))
+        || !auth_header_value(json.str(data, "client_id")) || json.str(data, "client_id") == AUTH_DYNAMIC
         || json.str(data, "refresh_token").trim() == "" || json.get(data, "expires_at").as_i64() is .None {
         return .Null
     }
-    if json.has(data, "scopes") && !json.get(data, "scopes").is_array() { return .Null }
-    for scope in json.array(data, "scopes") { if !scope.is_str() { return .Null } }
     let id = json.get(data, "id_token")
     if !id.is_null() && !id.is_str() { return .Null }
     data
@@ -37,21 +36,27 @@ priv fn auth_expires(state: std.json.Value) -> str {
 priv fn auth_new_state(data: std.json.Value, client: str, previous: std.json.Value, now: i64)
     -> std.json.Value fails { AuthError } {
     if !data.is_object() { fail auth_error("Token response must be a JSON object") }
+    if !auth_header_value(client) || client == AUTH_DYNAMIC { fail auth_error("Invalid OAuth client ID.") }
+    if json.has(data, "token_type") && json.str(data, "token_type").lower() != "bearer" {
+        fail auth_error("Unsupported OAuth token type.")
+    }
     let access = auth_access(data)?
-    let refresh = json.str(data, "refresh_token")
-    if refresh == "" { refresh = json.str(previous, "refresh_token") }
-    if refresh.trim() == "" { fail auth_error("Token response is missing refresh_token") }
     let expires = auth_expiry(data, now)?
-    let scopes = [json.s(s) for s in json.str(data, "scope").split_whitespace()]
-    if scopes.len() == 0 { scopes = json.array(previous, "scopes") }
-    let direct = false
-    for s in scopes { if (s.as_str() ?? "") == AUTH_DIRECT_SCOPE { direct = true } }
-    if !direct { fail auth_error("OpenAI OAuth grant did not include $AUTH_DIRECT_SCOPE") }
-    let id = if json.str(data, "id_token") == "" { json.get(previous, "id_token") } else { json.get(data, "id_token") }
-    json.obj([
-        ("access_token", json.s(access)), ("refresh_token", json.s(refresh)), ("expires_at", json.i(expires)),
-        ("client_id", json.s(client)), ("scopes", json.arr(scopes)), ("id_token", id),
-    ])
+    let state = previous.clone()
+    json.set(mut state, "client_id", json.s(client))
+    json.set(mut state, "access_token", json.s(access))
+    json.set(mut state, "token_type", json.s("Bearer"))
+    json.set(mut state, "expires_at", json.i(expires))
+    json.set(mut state, "saved_at", json.i(now))
+    if json.has(data, "scope") || previous.is_null() {
+        json.set(mut state, "scopes", json.arr([json.s(s) for s in json.str(data, "scope").split_whitespace()]))
+    }
+    if json.has(data, "refresh_token") { json.set(mut state, "refresh_token", json.get(data, "refresh_token")) }
+    if kc.chatgpt_granted(state) && json.str(state, "refresh_token").trim() == "" {
+        fail auth_error("Token response is missing refresh_token")
+    }
+    // Refresh never replaces the ID token validated during interactive authorization.
+    state
 }
 
 priv fn auth_chatgpt_token(home: str, url: str) -> str
@@ -85,9 +90,18 @@ priv fn auth_refresh_locked(home: str, url: str, env: Vec<str>, stop: std.tasks.
         ("grant_type", "refresh_token"), ("client_id", client.clone()),
         ("refresh_token", json.str(current, "refresh_token")), ("resource", AUTH_RESOURCE),
     ])
-    let data = auth_exchange(url, body, "Token refresh", env, stop)?
+    let data = auth_exchange(url, body, "Token refresh", env, stop) catch {
+        e => {
+            if auth_terminal(e.code) && e.status < 500 {
+                auth_clear_session(mut store, current)
+                auth_write(home, store)?
+            }
+            fail e
+        },
+    }
     let state = auth_new_state(data, client, current, auth_now())?
     json.set(mut store, "chatgpt", state)
     auth_write(home, store)?
+    if !kc.chatgpt_granted(state) { fail auth_error(AUTH_PLAN_DISABLED) }
     json.str(state, "access_token")
 }
