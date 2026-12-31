@@ -115,7 +115,11 @@ pub struct Budget {
 }
 
 @derive(Copy)
-pub struct BudgetOptions { pub manual: bool = false, pub child: bool = false }
+pub struct BudgetOptions { pub manual: bool = false, pub child: bool = false, pub summary_ready: bool = false }
+
+priv fn ctx_precompact_threshold(threshold: u64) -> u64 {
+    (threshold.to_f64() * 0.85).to_u64()
+}
 
 pub fn measure_budget(model: std.json.Value, input: u64, options: BudgetOptions = BudgetOptions {}) -> Budget {
     let window = tokens.context_window(model)
@@ -131,7 +135,7 @@ pub fn measure_budget(model: std.json.Value, input: u64, options: BudgetOptions 
     let summary = std.num.max(1024u64, std.num.min(reserve, 16384u64) * 4 / 5)
     let threshold = window.threshold
     let triggered = threshold > 0 && input >= threshold && !options.child
-    let precompact = input > 0 && input < threshold && input >= (threshold.to_f64() * 0.85).to_u64()
+    let precompact = input > 0 && input < threshold && input >= ctx_precompact_threshold(threshold)
         && !options.child
     let available = if limit > 0 { std.num.min(requested, limit.saturating_sub(input)) } else { requested }
     let minimum = ctx_thinking_budget(model) + 1

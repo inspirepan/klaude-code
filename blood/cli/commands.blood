@@ -30,7 +30,7 @@ priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64)
         let meta = c.session.meta.clone()
         pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [], json.u64(model, "context_limit"))
     }
-    let usage = ctx.analyze(c.session.history, model, c.run.prompt, pending)
+    let usage = ctx.analyze(c.session.history, model, c.run.prompt, pending, c.input_options())
     c.notify(tui.context_usage(usage, width))
 }
 

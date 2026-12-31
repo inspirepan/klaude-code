@@ -112,9 +112,10 @@ priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.
 }
 
 pub fn analyze(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
-               pending: Vec<std.json.Value> = []) -> flow.ContextUsage needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+               pending: Vec<std.json.Value> = [], options: BudgetOptions = BudgetOptions {}) -> flow.ContextUsage
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let notes = pending.filter { msg => json.str(msg, "role") == "developer" }
-    let plan = plan_input(events, model, prompt, BudgetOptions {}, notes)
+    let plan = plan_input(events, model, prompt, options, notes)
     plan.report(model, prompt)
 }
 

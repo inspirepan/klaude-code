@@ -64,10 +64,15 @@ priv enum ModelRequest {
     Rejected(std.json.Value)
 }
 
+pub fn Chat.input_options(c: Chat) -> ctx.BudgetOptions {
+    let ready = !c.run.compacted && !c.run.skip_threshold && c.aux.summary.phase is .Ready(_)
+    ctx.BudgetOptions { child: c.surface == .Child, summary_ready: ready }
+}
+
 priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest needs { Engine } {
     if c.run.purpose == .Compact { return .Compact }
     c.model.current = c.prepared(config) catch { err => return .Rejected(rpc.failure(err.message)) }
-    let plan = ctx.plan_input(c.session.history, c.model.current, c.run.prompt, .{ child: c.surface == .Child })
+    let plan = ctx.plan_input(c.session.history, c.model.current, c.run.prompt, c.input_options())
     if !plan.entries.is_empty() {
         c.run.cache.reset()
         c.aux.summary.clear()

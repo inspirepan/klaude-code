@@ -153,6 +153,50 @@ test "context plan previews pressure pruning without changing history and replay
     }
 }
 
+test "context keeps measured Astra input when one offloaded result buys too little space" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        let model = json.parse(r#"{"model_id":"gpt-6.3-astra","context_limit":400000,"max_tokens":128000}"#)
+        let prompt = flow.ModelPrompt {}
+        let header = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n"
+        let rows: Vec<std.json.Value> = [ctx_test_user("start")]
+        ctx_test_batch(mut rows, "old", "Bash", json.obj([]), "$header${std.text.repeat("x", 20218)}", "success")
+        for id in ["recent", "last"] { ctx_test_batch(mut rows, id, "Read", json.obj([]), "keep", "success") }
+        rows.push(ctx_test_usage_row(r#"{"context_size":253818,"cached_tokens":237950}"#))
+        assert hygiene(rows, "/", true).saved_chars > 16000
+        let plan = plan_input(rows, model, prompt)
+        assert plan.calibrated && plan.tokens == 253818 && plan.budget.should_compact
+        assert plan.entries.is_empty() && plan.messages == project(rows, -1)
+        assert analyze(rows, model, prompt).used == plan.tokens
+    }
+}
+
+test "context pruning must clear the precompaction boundary by both measurement and recount" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        let model = ctx_test_model()
+        let prompt = flow.ModelPrompt {}
+        let header = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n"
+        let output = "$header${std.text.repeat("x", 20000)}"
+        let delta = text_tokens(output) - text_tokens("[Full tool output saved to: /out]")
+        let rows: Vec<std.json.Value> = [ctx_test_user("start")]
+        ctx_test_batch(mut rows, "old", "Bash", json.obj([]), output, "success")
+        for id in ["recent", "last"] { ctx_test_batch(mut rows, id, "Bash", json.obj([]), "keep", "success") }
+        let limit = ctx_precompact_threshold(measure_budget(model, 0).threshold)
+        rows.push(ctx_test_usage_row("{\"context_size\":${limit + delta}}"))
+        assert plan_input(rows, model, prompt).entries.is_empty()
+        rows[rows.len() - 1] = ctx_test_usage_row("{\"context_size\":${limit + delta - 1}}")
+        let pruned = plan_input(rows, model, prompt)
+        assert pruned.entries.len() == 1 && !pruned.budget.should_precompact && !pruned.budget.should_compact
+        let ready = plan_input(rows, model, prompt, .{ summary_ready: true })
+        assert ready.entries.is_empty() && ready.budget.should_compact && ready.calibrated
+        assert analyze(rows, model, prompt, [], .{ summary_ready: true }).used == ready.tokens
+        rows[0] = ctx_test_user(std.text.repeat("a", 36000))
+        let retained = plan_input(rows, model, prompt)
+        assert retained.entries.is_empty() && retained.budget.should_compact && retained.calibrated
+    }
+}
+
 test "context counts pending reminders and nonvisual placeholders and separates MCP schemas" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
         let model = json.parse(r#"{"supports_vision":false}"#)

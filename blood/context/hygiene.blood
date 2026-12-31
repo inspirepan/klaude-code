@@ -149,7 +149,7 @@ priv fn ctx_offload_path(output: str) -> str {
     output[start..end].clone()
 }
 
-priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.json.Value)
+priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.json.Value, min_tokens: u64)
     -> u64 needs { std.sys.Fs } {
     let skills = Set<str>.new()
     let batches: Vec<u64> = []
@@ -168,6 +168,7 @@ priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.js
     if batches.len() < 2 { return 0 }
     let pending = json.obj([])
     let saved: u64 = 0
+    let reclaimed: u64 = 0
     for i in signed..batches[batches.len() - 2] {
         let msg = messages[i]
         if json.str(msg, "role") != "tool" || json.str(msg, "tool_name") == "Read" { continue }
@@ -182,9 +183,10 @@ priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.js
         let reduction = std.text.char_count(output).saturating_sub(std.text.char_count(pointer))
         if reduction == 0 { continue }
         saved += reduction
+        reclaimed += text_tokens(output).saturating_sub(text_tokens(pointer))
         json.set(mut pending, id, json.s(pointer))
     }
-    if saved < 16000 { return 0 }
+    if saved < 16000 || reclaimed < min_tokens { return 0 }
     pruned = move pending
     saved
 }
@@ -195,7 +197,7 @@ pub struct Projection {
     pub saved_chars: u64
 }
 
-pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool) -> Projection
+pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool, min_tokens: u64 = 0) -> Projection
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let messages = sessions.messages(events)
     let edits = ctx_restore_edits(events)
@@ -208,7 +210,7 @@ pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool) -> Proje
     }
     let saved: u64 = 0
     if prune && json.keys(edits.pruned_outputs).is_empty() {
-        saved = ctx_prune(messages, start, mut edits.pruned_outputs)
+        saved = ctx_prune(messages, start, mut edits.pruned_outputs, min_tokens)
         if saved > 0 {
             let entry = json.obj([("folded_writes", json.obj([])), ("pruned_outputs", edits.pruned_outputs.clone())])
             entries.push(ctx_envelope("ContextEditEntry", entry))
@@ -274,14 +276,22 @@ pub fn plan_input(events: Vec<std.json.Value>, model: std.json.Value, prompt: fl
     let measured: Option<u64> = if view.entries.is_empty() { ctx_measured_input(events, view.messages, model) } else { .None }
     let count = measured ?? input_tokens(view.messages, model, prompt)
     let budget = measure_budget(model, count, options)
-    if budget.should_compact {
-        let pruned = hygiene(events, json.str(model, "work_dir"), true)
+    if budget.should_compact && !options.summary_ready {
+        // A full recount can underestimate a measured prefix. Require the edit itself
+        // to take us below precompaction before discarding the calibrated count.
+        let target = ctx_precompact_threshold(budget.threshold)
+        let required = if options.child || target == 0 { 0u64 } else { count.saturating_sub(target - 1) }
+        let pruned = hygiene(events, json.str(model, "work_dir"), true, required)
         if pruned.saved_chars > 0 {
-            view = move pruned
-            view.messages.append_cloned(pending)
-            measured = .None
-            count = input_tokens(view.messages, model, prompt)
-            budget = measure_budget(model, count, options)
+            pruned.messages.append_cloned(pending)
+            let estimate = input_tokens(pruned.messages, model, prompt)
+            let after = measure_budget(model, estimate, options)
+            if !after.should_compact && !after.should_precompact {
+                view = move pruned
+                measured = .None
+                count = estimate
+                budget = after
+            }
         }
     }
     ContextPlan { messages: move view.messages, entries: move view.entries, tokens: count, budget, calibrated: measured.is_some() }

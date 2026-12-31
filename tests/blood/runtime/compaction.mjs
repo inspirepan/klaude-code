@@ -109,6 +109,27 @@ test("early compaction runs alongside the agent and commits once on crossing the
   assert.equal(c.ledger(sid)[log[1].data.first_kept_line].type, "UserMessage");
 });
 
+test("an eligible old Bash result cannot displace a ready summary at the threshold", async t => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  await ready(c, sid, summary);
+  main.usage = { prompt_tokens: 34996, completion_tokens: 4, total_tokens: 35000 };
+  main.tools({ id: "large", name: "Bash", args: { command: "awk 'BEGIN {for(i=0;i<2005;i++) print \"123456789012345\"}'" } });
+  (await c.permission(sid, "large")).allow();
+  const step = await c.model();
+  assert.match(step.body.messages.at(-1).content, /Full output saved to/);
+  step.usage = { prompt_tokens: 43500, completion_tokens: 4, total_tokens: 43504 };
+  step.tools({ id: "recent", name: "TodoWrite", args: { todos: [] } });
+  const last = await c.model();
+  last.usage = { prompt_tokens: 44923, completion_tokens: 4, total_tokens: 44927 };
+  last.tools({ id: "last", name: "TodoWrite", args: { todos: [] } });
+  const next = await c.model();
+  assert.match(JSON.stringify(next.body.messages), /background summary/);
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+  assert.equal(c.ledger(sid).some(e => e.type === "ContextEditEntry"), false);
+  assert.deepEqual(summaries(c, sid).map(e => e.type), ["LLMRequestEntry", "CompactionEntry"]);
+});
+
 test("unfinished precompaction is discarded at the threshold, never delaying the foreground summary", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
   crossThreshold(main);
