@@ -29,6 +29,7 @@ priv fn head_stdin(has_prompt: bool) -> str needs { std.sys.Fs, std.sys.Stdio, s
 }
 
 priv fn head_run(home: str, work_dir: str, args: HeadRun) -> u8 needs { HeadCli } fails { HeadFailure } {
+    if args.stats && !args.wait { fail head_invalid("--stats requires --wait") }
     let prompt = (args.prompt ?? "").trim()
     let input = head_stdin(prompt != "")
     if input != "" {
@@ -36,11 +37,12 @@ priv fn head_run(home: str, work_dir: str, args: HeadRun) -> u8 needs { HeadCli 
         prompt.push(input)
     }
     if prompt == "" { fail HeadFailure { message: "no prompt given (pass PROMPT or pipe stdin)" } }
+    let stats: Option<std.time.Timer> = if args.stats { .Some(std.time.Timer.start()) } else { .None }
     if args.session is .Some(target) {
         return head_send(home, .{
             session: .{ target: target.clone(), json: args.json }, text: [move prompt],
             wait: args.wait, timeout: args.timeout, steer: false, sender: .None, message_id: .None, reply_to: .None,
-        })?
+        }, stats)?
     }
     let dir = args.dir ?? ""
     let path = if dir == "" { work_dir.clone() } else { head_directory(dir, home, work_dir) }
@@ -52,7 +54,7 @@ priv fn head_run(home: str, work_dir: str, args: HeadRun) -> u8 needs { HeadCli 
     let id = json.str(body, "session_id")
     if args.wait {
         let receipt = json.obj([("session_id", json.s(id)), ("name", json.get(body, "name"))])
-        return head_wait_one(home, id, args.timeout, args.json, receipt)?
+        return head_wait_one(home, id, args.timeout, args.json, receipt, stats)?
     }
     if args.json { head_json(body) } else {
         kc.out("$id\n")
@@ -96,6 +98,7 @@ priv fn head_run_help() -> str {
       --session TEXT    Send into an existing session instead of creating a new one
                         (same as `klaude send`)
       --wait            Block until finished, print final output
+      --stats           With --wait: print elapsed time, tokens and tools to stderr
       --timeout SECS    With --wait: exit 124 on timeout
       --json            Print {"session_id": ..., "name": ...}
       -h, --help        Show this message and exit.

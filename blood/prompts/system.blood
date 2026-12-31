@@ -75,6 +75,7 @@ pub fn tool_names(model: std.json.Value, agent: str, vanilla: bool) -> Vec<str> 
     let vision = json.get(model, "supports_vision").as_bool() ?? true
     let result: Vec<str> = []
     for name in move names {
+        if name == "Agent" && json.bool(profile, "fork_context") { continue }
         if !interactive && name == "AskUserQuestion" { continue }
         if child_gpt && (name == "Edit" || name == "Write") {
             if !result.contains("apply_patch") { result.push("apply_patch") }
@@ -89,12 +90,12 @@ pub fn tool_strategy(names: Vec<str>) -> str {
         "", "", "# Using your tools", PROMPT_PARALLEL_TOOL_CALLS_INST,
         PROMPT_PREFER_TOOL_OVER_SPECULATION_INST, PROMPT_EXTERNAL_REFS_INST,
     ]
-    if names.contains("Bash") { lines.push(PROMPT_BASH_SPECIALIZED_TOOL_INST.clone()) }
+    if names.contains("Bash") && names.contains("Read") { lines.push(PROMPT_BASH_SPECIALIZED_TOOL_INST.clone()) }
     if names.contains("MessagePeer") { lines.push(PROMPT_PEER_INST.clone()) }
     let delegate = names.contains("Agent")
     if delegate {
         lines.push(PROMPT_AGENT_FINDER_INST.clone())
-        lines.push(PROMPT_BACKGROUND_INST.clone())
+        if names.contains("ManageTasks") { lines.push(PROMPT_BACKGROUND_INST.clone()) }
     }
     if names.contains("Edit") || names.contains("Write") || names.contains("apply_patch") {
         lines.push(PROMPT_EDIT_VALIDATION_LOOP_INST.clone())
@@ -151,14 +152,16 @@ pub fn system_prompt(model: std.json.Value, agent: str, home: str, work_dir: str
     if profile.is_null() { return "" }
     if !json.bool(profile, "use_main_prompt") {
         let base = kc.asset(json.str(profile, "prompt_file")).trim()
-        return "$base\n\n$PROMPT_SUB_AGENT_RESULT_PROMPT${prompt_environment(model, work_dir, true)}"
+        return "$base\n\nKeep the workspace read-only. $PROMPT_SUB_AGENT_RESULT_PROMPT\n\n${kc.PROMPT_BOUNDARY}${prompt_environment(model, work_dir, true)}"
     }
-    let variant = if prompt_modern_gpt(prompt_model_id(model)) { "-gpt" } else { "" }
-    let base = kc.asset("prompts/system/base-system-prompt$variant.md").trim()
+    let base = kc.asset("prompts/system/base-system-prompt.md").trim()
     base.push(tool_strategy(tool_names(model, agent, false)))
     for section in ["git-workspace-hygiene", "following-conventions", "visual-explanation"] {
         let text = kc.asset("prompts/system/$section-prompt.md").trim()
         if text != "" { base.push("\n\n$text") }
+    }
+    if (agent == "" || agent == "main") && !json.bool(model, "unattended") {
+        base.push("\n\nDuring longer tasks, share brief progress when you learn something material, change course or need a decision. Skip routine narration.")
     }
     for dir in [work_dir.clone(), home.clone()] {
         let file = std.path.join(dir, ".klaude/APPEND_SYSTEM.md")
@@ -169,7 +172,9 @@ pub fn system_prompt(model: std.json.Value, agent: str, home: str, work_dir: str
             break
         }
     }
-    if agent != "" && agent != "main" { base.push("\n\n$PROMPT_SUB_AGENT_RESULT_PROMPT") }
+    if agent != "" && agent != "main" {
+        base.push("\n\n$PROMPT_SUB_AGENT_RESULT_PROMPT\n$PROMPT_SUB_AGENT_EDIT_INST")
+    }
     base.push("\n\n${kc.PROMPT_BOUNDARY}")
     base.push(prompt_environment(model, work_dir, false))
     base

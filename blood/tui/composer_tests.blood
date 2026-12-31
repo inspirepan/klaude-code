@@ -1,0 +1,102 @@
+namespace tui
+
+test "inline suggestions preserve typed text, cursor cells and explicit send keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "main")
+        let job = editor_idle()
+        ui.style.theme = .Light
+        ui.screen.size = TuiSize { cols: 60, rows: 15 }
+        apply_event(mut ui, .Suggestion("继续检查改动"))
+        assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .None
+        assert ui.editor.text == "继续检查改动"
+        tui_set_input(mut ui.editor, "继续")
+        let frame = tui_prompt(mut ui)
+        assert tui_plain(frame.lines[1]) == "❯ 继续检查改动"
+        assert frame.lines[1].contains(tui_paint(.Light, .Grey, "检查改动"))
+        assert frame.col == 6 && frame.row == 1
+        assert tui_prompt_key(mut ui, mut job, .Tab, 2) is .None
+        assert ui.editor.text == "继续检查改动" && tui_suggestion(ui) == ""
+        tui_undo(mut ui.editor)
+        assert ui.editor.text == "继续"
+        for key in [TuiKey.Enter, .Follow] {
+            tui_set_input(mut ui.editor, "继续")
+            apply_event(mut ui, .Suggestion("继续检查改动"))
+            let action = tui_prompt_key(mut ui, mut job, key, 3)
+            if action is .Submit(input) {
+                assert input.text == "继续" && input.follow_up == (key is .Follow)
+            } else { assert false }
+        }
+        editor_close(mut ui, move job)
+    }
+}
+
+test "inline suggestions defer to edits, busy prompts, menus and commands" {
+    let ui = new("/home", "/work", "main")
+    tui_set_input(mut ui.editor, "Run")
+    apply_event(mut ui, .Suggestion("run tests"))
+    assert tui_suggestion(ui) == ""
+    apply_event(mut ui, .Suggestion("Run tests"))
+    assert tui_suggestion(ui) == " tests"
+    ui.editor.cursor = 1
+    assert tui_suggestion(ui) == ""
+    ui.editor.cursor = 3
+    ui.completion.entries.push(TuiCandidate { text: "Run", display: "Run" })
+    assert tui_suggestion(ui) == ""
+    ui.completion = TuiCompletion {}
+    ui.surface = .Picker
+    assert tui_suggestion(ui) == ""
+    ui.surface = .Prompt
+    ui.busy = true
+    assert tui_suggestion(ui) == ""
+    ui.busy = false
+    for prefix in ["!", "！", "/", "@file", "[paste"] {
+        tui_set_input(mut ui.editor, prefix)
+        apply_event(mut ui, .Suggestion("${prefix}more"))
+        assert tui_suggestion(ui) == ""
+    }
+}
+
+test "local prompt completion uses only recent simple user lines in this transcript" {
+    let ui = new("/home", "/work", "main")
+    tui_set_input(mut ui.editor, "检查")
+    ui.store.history = ["检查其他会话"]
+    for text in ["检查密码", "检查 API_KEY", "检查\n下一行", "检查 /tmp", "检查 token", std.text.repeat("检查", 22)] {
+        ui.tape.entries.push(TuiEntry { kind: .User, text: text.clone() })
+    }
+    ui.tape.entries.push(TuiEntry { kind: .User, child: "finder", text: "检查子任务" })
+    ui.tape.entries.push(TuiEntry { kind: .Assistant, text: "检查回答" })
+    assert tui_suggestion(ui) == ""
+    ui.tape.entries.push(TuiEntry { kind: .User, text: "检查所有改动" })
+    assert tui_suggestion(ui) == "所有改动"
+    apply_event(mut ui, .Suggestion("运行测试"))
+    assert tui_suggestion(ui) == ""
+}
+
+test "busy shortcuts retire independently and let session usage return across projects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "main")
+        let job = editor_idle()
+        ui.busy = true
+        ui.style.theme = .Plain
+        for i in 0..3 {
+            assert tui_queue_hint(ui, 60) == "alt-enter task end · tab side question"
+            assert tui_prompt_key(mut ui, mut job, .Tab, 1) is .None
+            assert tui_queue_hint(ui, 60) == "enter ask · tab task input"
+            assert tui_prompt_key(mut ui, mut job, .Tab, 2) is .None
+            assert ui.store.shortcuts.side == i + 1
+        }
+        editor_close(mut ui, move job)
+        assert tui_queue_hint(ui, 60) == "alt-enter task end"
+        for i in 0..3 {
+            assert ui.store.shortcuts.follow == i
+            shortcut_used(mut ui, .Follow)
+        }
+        let next = new("/home", "/other", "next")
+        tui_load_store(mut next.store, mut next.editor, "/home", "/other", "next")
+        next.style.theme = .Plain
+        next.busy = true
+        next.live.usage = json.parse(r#"{"input_tokens":34,"output_tokens":5}"#)
+        assert tui_queue_hint(next, 60) == ""
+        assert tui_footer_summary(next, 60).contains("session  ↑34 ↓5")
+    }
+}

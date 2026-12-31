@@ -43,6 +43,7 @@ pub enum Command {
     Rewind { index: i64, pivot_text: str }
     Fork { index: i64, pivot_text: str }
     Status
+    Changes
     Context
     Btw(str)
     Recap

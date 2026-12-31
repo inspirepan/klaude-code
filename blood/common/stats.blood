@@ -73,3 +73,18 @@ pub struct SessionStats {
     pub warm_usage: Vec<std.json.Value> = []
     pub warming: Option<WarmStatus> = .None
 }
+
+pub struct TurnChanges {
+    pub files: Vec<std.json.Value> = []
+    pub checks: Vec<(str, shell.Status)> = []
+}
+
+pub fn change_counts(files: Vec<std.json.Value>) -> (u64, u64) {
+    let added = 0u64
+    let removed = 0u64
+    for file in files {
+        added = added.saturating_add(json.u64(file, "added"))
+        removed = removed.saturating_add(json.u64(file, "removed"))
+    }
+    (added, removed)
+}

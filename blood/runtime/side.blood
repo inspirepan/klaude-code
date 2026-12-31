@@ -4,6 +4,8 @@ pub struct SideQuestion {
     client: AuxClient = AuxClient {}
     question: str
     request: AuxRecord
+    asked_at_line: u64
+    asked_order: u64
 }
 
 pub struct Recap {
@@ -24,8 +26,9 @@ pub fn Chat.ask_side(mut c: Chat, config: std.json.Value, input: str) needs { En
         session_id: .Some(c.session.id.clone()), cache_key: json.get(model, "prompt_cache_key").as_str()
     }
     let request = aux_record(model, "side_question", "fork", std.sys.Clock.wall())
-    let work = SideQuestion { question: text, request }
+    let work = SideQuestion { question: text, request, asked_at_line: c.session.history.len(), asked_order: c.aux.questions.len() }
     work.client.start(c.session.home, model, plan)
+    c.show(.SideStarted { request_id: work.request.id.clone(), question: work.question.clone() })
     c.aux.questions.push(move work)
     if c.surface != .Terminal { c.notify("Answering side question…") }
 }
@@ -36,15 +39,20 @@ priv fn Chat.finish_question(mut c: Chat, q: SideQuestion, reply: std.json.Value
     let now = kc.iso()
     let usage = json.get(reply, "usage")
     c.session.remember(q.request.entry(reply, if problem == "" { "completed" } else { "error" }, problem))
-    if problem != "" { c.notify("/btw: $problem", true); return }
+    if problem != "" {
+        if c.surface == .Terminal { c.show(.SideFailed { request_id: q.request.id.clone(), message: problem }) }
+        else { c.notify("/btw: $problem", true) }
+        return
+    }
     let result = json.obj([("question", json.s(q.question)), ("answer", json.s(answer)), ("created_at", json.s(now)),
-        ("request_id", json.s(q.request.id))])
+        ("request_id", json.s(q.request.id)), ("asked_at_line", json.u(q.asked_at_line)), ("asked_order", json.u(q.asked_order))])
     if usage.is_object() {
         let total = json.u64(ctx.display_usage(usage), "normalized_input_tokens")
         let rate = if total == 0 { 0.0 } else { json.u64(usage, "cached_tokens").to_f64() / total.to_f64() }
         json.set(mut result, "cache_hit_rate", json.f(rate))
     }
     c.record("SideQuestionEntry", result)
+    if c.session.fault != "" { c.show(.SideFailed { request_id: q.request.id.clone(), message: c.session.fault.clone() }) }
 }
 
 pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs { Engine } {

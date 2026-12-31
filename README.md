@@ -67,6 +67,12 @@ Klaude can search the codebase, edit files, run tests, and search the web. Speci
 
 While Klaude works, you can send more input. `enter` queues a message for the next safe step boundary. `alt-enter` queues a follow-up for after the current turn.
 
+When a gray suggestion follows your typing, `tab` accepts it and `enter` sends only what you typed. With an empty prompt, either key loads the suggestion for editing.
+
+Three or more consecutive successful reads, searches, or directory listings collapse into one line. Press `ctrl-o` to see each step or the full answer to a long `/btw` question.
+
+Failed commands show up to three diagnostic lines. After file edits, the usage line includes file and line counts plus the outcome of recognized checks when space permits. Repeating the same command in the same directory updates its result. Use `/changes` to see individual attempts.
+
 Below each reply, `5s · ↑18.3k ↓12` shows elapsed time, input tokens excluding cache reads and writes, and output tokens excluding reasoning. The footer tracks session totals. Press `ctrl-o` to see the model, timestamp, token breakdown, and loaded files.
 
 ### Choose a model
@@ -82,6 +88,8 @@ klaude -m sonnet@anthropic    # Choose a specific provider
 If a model query has several matches, Klaude opens a filtered picker. Inside a session, use `/model` to switch models or `/sub-agent-model` to configure sub-agents.
 
 The model catalog comes from your installed version and configuration. Use `klaude models` to check availability.
+
+Run `klaude doctor` to check local model settings, credential presence, the ACP executable and PATH, and command-line dependencies. It makes no network requests. Blocking problems exit with code 1.
 
 ### Resume a conversation
 
@@ -110,6 +118,8 @@ Type `/` to browse commands and installed skills. These commands cover common ta
 | `/context` | Inspect context usage |
 | `/compact` | Summarize older context |
 | `/status` | Show session usage and cost |
+| `/changes` | Show file-tool edits and recognized checks for the current or most recent turn, even while it runs |
+| `/btw QUESTION` | Ask about the current context without changing the main task. Tab toggles this mode while busy |
 | `/copy` | Pick a code block or long reply. Use `/copy 1` for the latest reply or `/copy code` for the latest code block |
 | `/fork-session` | Branch the conversation |
 | `/rewind` | Branch from an earlier message with a summary |
@@ -123,6 +133,7 @@ Klaude compacts older context as the conversation approaches the model's limit. 
 | Key | Action |
 | --- | --- |
 | `enter` | Submit input |
+| `tab` | Accept a suggestion while idle or toggle a side question while busy |
 | `alt-enter` | Queue a follow-up while the agent works |
 | `ctrl-j` | Insert a newline |
 | `shift-enter` | Insert a newline in supported terminals |
@@ -138,7 +149,7 @@ Klaude reads `AGENTS.md`, `CLAUDE.md`, and `AGENT.md` for project instructions. 
 
 Project memory uses `~/.klaude/projects/<project-key>/memory/MEMORY.md`. Klaude also reads compatible Claude Code project memory. The index enters context automatically; the agent can read additional memory files as needed.
 
-The bundled skills `klaude-config` and `klaude-session-logs` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed separately with `npx skills`.
+The bundled skills `klaude-config`, `klaude-session-logs` and `klaude-visuals` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed separately with `npx skills`.
 
 Shared user skills can live in `~/.agents/skills/`. Project skills can live in `.agents/skills/` or `.claude/skills/`. Same-name project skills override user skills; later user directories override earlier ones, so `~/.agents/skills/` takes precedence over `~/.klaude/skills/`. See the full order in the [configuration reference](docs/configuration.md#skill-directories).
 
@@ -166,6 +177,8 @@ klaude output "$id"
 `run` returns a session ID immediately. `wait` returns when the session finishes or needs attention. For a pending question, use `klaude respond SESSION_ID` with one of `--option N`, `--text TEXT` or `--deny`.
 
 Use `klaude ps` to list online sessions and `klaude send SESSION_ID "message"` to message one. Messages require an online process. For one command that waits and prints the result, use `klaude run --wait "your task"`.
+
+`klaude run --wait --stats "your task"` writes elapsed time, input, output, cached tokens and tool counts to stderr. Standard output stays available for the answer or `--json`. With `--session`, counting begins at the delivered message. Stats cover the main agent and exclude separate child sessions and auxiliary requests.
 
 For command options, run `klaude --help` or `klaude COMMAND --help`. `klaude --skill` prints the integration guide with the models and agent types available in your configuration. Inside Klaude, agents use the native `Agent` and task-management tools for delegated work.
 

@@ -24,12 +24,12 @@ priv struct TuiQuestion {
     last_id: str = ""
 }
 
-@derive(Copy)
 priv struct TuiScreen {
     size: TuiSize = TuiSize {}
     rendered: u64 = 0
     occupied: u64 = 0
     group: TuiGroup = .Empty
+    exploration: TuiExploration = TuiExploration {}
     dirty: bool = true
     replay: bool = true
     initial: bool = true
@@ -272,6 +272,19 @@ pub fn apply_event(mut ui: Tui, event: flow.TerminalEvent) {
         .Resolved(id) => tui_resolved(mut ui, id)
         .Locate(id) => if id == "" || id == ui.session_id { tui_locate(mut ui) }
         .Suggestion(text) => ui.hint.current = text.clone()
+        .SideStarted { request_id, question } => {
+            if ui.viewport.active {
+                ui.tape.pending_side.put(request_id.clone(), ui.tape.entries.len())
+                let data = json.obj([("question", json.s(question))])
+                ui.tape.entries.push(TuiEntry { kind: .SideQuestion, data })
+            }
+        }
+        .SideFailed { request_id, message } => {
+            if ui.tape.pending_side.remove(request_id) is .Some(index) {
+                json.set(mut ui.tape.entries[index].data, "error", json.s(message))
+                ui.screen.replay = true
+            } else { ui.tape.entries.push(TuiEntry { kind: .Error, text: "/btw: $message" }) }
+        }
         .Title(title) => ui.live.title = title.clone()
         .Protocol(row) => tui_protocol_event(mut ui, row)
     }
@@ -284,6 +297,7 @@ priv fn tui_protocol_event(mut ui: Tui, event: std.json.Value) {
     let source = strings.or_else(json.str(data, "session_id"), json.str(event, "session_id"))
     let main = source == "" || source == ui.session_id
     match kind {
+        "SideQuestionEntry" | "SideQuestionEvent" | "btw" if main && ui.tape.pending_side.len() > 0 => ui.screen.replay = true
         "UserInteractionRequestEvent" | "request" | "approval" => tui_set_request(mut ui, data)
         "UserInteractionResolvedEvent" | "request_resolved" => tui_resolved(mut ui, tui_request_id(data))
         "TaskStartEvent" | "BashCommandStartEvent" if main => set_busy(mut ui, true)

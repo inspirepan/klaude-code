@@ -213,6 +213,9 @@ priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         if duration != "" { parts.push(duration) }
         if usage != "" { parts.push(usage) }
         if parts.is_empty() { return [] }
+        let room = style.width.saturating_sub(5 + tui_width(std.text.join(parts, " · ")))
+        let extra = tui_turn_numbers(json.get(item, "changes"), room, style.theme)
+        if extra != "" { parts.push(extra) }
         return [tui_paint(style.theme, if style.theme == .Dark { .Dim } else { .Grey }, "  ${std.text.join(parts, " · ")}")]
     }
     let time = tui_clock(item)
@@ -251,4 +254,23 @@ priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         }
     }
     rows
+}
+
+priv fn tui_turn_numbers(changes: std.json.Value, room: u64, theme: TuiTheme) -> str {
+    let files = json.u64(changes, "files")
+    if files == 0 { return "" }
+    let name = if json.has(changes, "test") { "test" } else { "checks" }
+    let check = match json.str(changes, name) {
+        "passed" => tui_paint(theme, .GreyGreen, "$name ✓")
+        "failed" => tui_paint(theme, .Red, "$name ✘")
+        "incomplete" => tui_paint(theme, .Warning, "$name …")
+        _ => ""
+    }
+    let count = tui_count_label(files, "file")
+    let delta = tui_change_counts(json.u64(changes, "added"), json.u64(changes, "removed"), theme)
+    let end = if check == "" { "" } else { " · $check" }
+    for label in ["$count$delta$end", "$count$end", check, count] {
+        if label != "" && tui_width(label) <= room { return label.clone() }
+    }
+    ""
 }

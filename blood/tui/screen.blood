@@ -88,9 +88,47 @@ priv fn tui_queue_rows(ui: Tui) -> Vec<str> {
     rows
 }
 
+priv fn tui_plain_prompt(text: str) -> bool {
+    let word = 0u64
+    for c in text.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            word += 1
+            if word > 16 { return false }
+        } else if c == ' ' || (c >= 0x4e00 && c <= 0x9fff) { word = 0 }
+        else { return false }
+    }
+    let lower = std.text.lower(text)
+    for token in ["password", "secret", "token", "key", "credential", "密码", "密钥", "口令", "令牌", "验证码"] {
+        if lower.contains(token) { return false }
+    }
+    true
+}
+
+priv fn tui_recent_prompt(tape: TuiTape, prefix: str) -> str {
+    if prefix.len() > 120 || tui_width(prefix.trim()) < 3 { return "" }
+    let n = tape.entries.len()
+    for i in 0..tui_min(n, 32) {
+        let entry = tape.entries[n - 1 - i]
+        if entry.kind != .User || entry.child != "" || entry.text.len() > 120 ||
+            !entry.text.starts_with(prefix) { continue }
+        let source = json.str(entry.data, "source")
+        if source != "" && source != "user" { continue }
+        if tui_plain_prompt(entry.text) { return entry.text.clone() }
+    }
+    ""
+}
+
 priv fn tui_suggestion(ui: Tui) -> str {
-    if ui.busy || ui.editor.text != "" || ui.surface != .Prompt { return "" }
-    tui_single(strings.or_else(ui.hint.current, ui.hint.legacy))
+    if ui.busy || ui.surface != .Prompt || !ui.completion.entries.is_empty() ||
+        ui.editor.cursor != ui.editor.text.len() || ui.store.editing_queue { return "" }
+    let candidate = tui_single(strings.or_else(ui.hint.current, ui.hint.legacy))
+    let text = ui.editor.text
+    if text == "" { return candidate }
+    if text.starts_with("/") || text.starts_with("!") || text.starts_with("！") ||
+        text.starts_with("[") || text.contains("\n") || tui_path_token(text) is .Some(_) { return "" }
+    if candidate == "" { candidate = tui_recent_prompt(ui.tape, text) }
+    if !candidate.starts_with(text) { return "" }
+    candidate[text.len()..].clone()
 }
 
 priv fn tui_location(ui: Tui, width: u64, theme: TuiTheme = .Plain, allow_clip: bool = true) -> str {
@@ -165,6 +203,11 @@ priv fn tui_queue_hint(ui: Tui, width: u64) -> str {
     let question = ui.editor.text.starts_with("/btw ")
     let first = if question { tui_key_hint(theme, "enter", "ask") } else { tui_key_hint(theme, "alt-enter", "task end") }
     let tab = tui_key_hint(theme, "tab", if question { "task input" } else { "side question" })
+    if !question {
+        if ui.store.shortcuts.side >= TUI_LEARNED { tab = "" }
+        if ui.store.shortcuts.follow >= TUI_LEARNED { return tab }
+        if tab == "" { return first }
+    }
     if tui_width(first) + 3 + tui_width(tab) > width { return first }
     "$first${tui_paint(theme, .Grey, " · ")}$tab"
 }
@@ -173,13 +216,14 @@ priv fn tui_footer_summary(ui: Tui, width: u64) -> str {
     let theme = ui.style.theme
     let stats = ui.tape.usage
     let totals = if stats.total.is_object() { stats.total.clone() } else { ui.live.usage.clone() }
-    let queuing = ui.busy && ui.completion.entries.is_empty()
+    let hint = if ui.busy && ui.completion.entries.is_empty() { tui_queue_hint(ui, width) } else { "" }
+    let queuing = hint != ""
     if ui.style.expanded {
         let full = tui_footer_usage(stats, totals, width)
         if full != "" && tui_width(full) <= width { return tui_paint(theme, .Grey, full) }
     }
     let usage = tui_usage(totals, .Brief)
-    let left = if queuing { tui_queue_hint(ui, width) }
+    let left = if queuing { hint }
         else if usage != "" { tui_paint(theme, .Grey, "session  $usage") } else { "" }
     let context = tui_context_count(totals, true)
     let cost = tui_session_cost(stats)
@@ -198,36 +242,56 @@ priv fn tui_footer(ui: Tui) -> Vec<str> {
     ["  $status", if summary == "" { "" } else { "  $summary" }]
 }
 
+priv fn tui_prompt_rule(theme: TuiTheme, tone: TuiTone, width: u64, arrow: str, hidden: u64) -> str {
+    if hidden == 0 { return tui_paint(theme, tone, std.text.repeat("─", width)) }
+    let label = "$arrow $hidden more"
+    if tui_width(label) > width { label = "$arrow $hidden" }
+    if tui_width(label) > width { label = tui_clip(arrow, width) }
+    let room = width - tui_width(label)
+    if room >= 2 { label = " $label "; room -= 2 }
+    let left = tui_paint(theme, tone, std.text.repeat("─", room / 2))
+    let right = tui_paint(theme, tone, std.text.repeat("─", room - room / 2))
+    "$left${tui_paint(theme, .Grey, label)}$right"
+}
+
 priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
     let size = ui.screen.size
     let width = size.cols.saturating_sub(2)
     let theme = ui.style.theme
     let layout = tui_layout(ui.editor, width, theme)
     let question = ui.editor.text.starts_with("/btw ")
-    let rule = tui_paint(theme, if question { .Magenta } else { .Rule }, std.text.repeat("─", size.cols))
+    let rule = if question { TuiTone.Magenta } else { TuiTone.Rule }
+    let limit = tui_min(tui_max(5, size.rows * 3 / 10), tui_max(1, size.rows.saturating_sub(5)))
+    let visible = tui_min(layout.lines.len(), limit)
+    let start = tui_min(layout.row.saturating_sub(visible / 2), layout.lines.len() - visible)
+    let end = start + visible
     let prompt = if ui.busy && !question { TuiTone.BoldCyan } else { TuiTone.BoldMagenta }
-    let frame = TuiFrame { lines: [rule.clone()], row: layout.row + 1, col: layout.col + 2 }
+    let top = tui_prompt_rule(theme, rule, size.cols, "↑", start)
+    let frame = TuiFrame { lines: [top], row: layout.row - start + 1, col: layout.col + 2 }
     let suggestion = tui_suggestion(ui)
-    for i in 0..layout.lines.len() {
-        let prefix = if i == 0 { tui_paint(theme, prompt, "❯ ") } else { "  " }
+    for i in start..end {
+        let prefix = if i == start { tui_paint(theme, prompt, "❯ ") } else { "  " }
         let text = layout.lines[i].clone()
-        if i == 0 && suggestion != "" {
+        if i == layout.row && suggestion != "" && ui.editor.text != "" {
+            text.push(tui_paint(theme, .Grey, tui_clip(suggestion, width.saturating_sub(layout.col))))
+        } else if i == 0 && suggestion != "" && ui.editor.text == "" {
             let hint = "[enter/tab to edit]"
             let amount = width.saturating_sub(hint.len())
             if amount > 5 { text = "${tui_paint(theme, .Grey, tui_pad(suggestion, amount))}${tui_paint(theme, .Dim, hint)}" }
             else { text = tui_paint(theme, .Grey, tui_clip(suggestion, width)) }
         }
-        if i == 0 && (ui.editor.text.starts_with("!") || ui.editor.text.starts_with("！")) && tui_width(text) + 12 <= width {
+        if i == start && (ui.editor.text.starts_with("!") || ui.editor.text.starts_with("！")) && tui_width(text) + 12 <= width {
             text = "${tui_pad(text, width - 11)}${tui_paint(theme, .Green, "(bash mode)")}"
         }
         frame.lines.push("$prefix$text")
     }
-    frame.lines.push(rule)
+    frame.lines.push(tui_prompt_rule(theme, rule, size.cols, "↓", layout.lines.len() - end))
     frame.cursor = ui.surface == .Prompt
     let area = TuiSize { cols: size.cols, rows: size.rows.saturating_sub(frame.lines.len() + 1) }
     let overlay = match ui.surface {
         .Prompt => {
-            let rows = tui_completion_rows(ui.completion, theme, size)
+            let menu = TuiSize { cols: size.cols, rows: size.rows.saturating_sub(visible - 1) }
+            let rows = tui_completion_rows(ui.completion, theme, menu)
             tui_append(mut rows, tui_footer(ui))
             rows
         }
@@ -271,6 +335,7 @@ priv fn tui_live_content(mut ui: Tui) -> Vec<str> {
     let style = ui.style
     let rows: Vec<str> = []
     let previous = ui.screen.group
+    tui_explore_rows(mut rows, mut previous, ui.screen.exploration, ui.tape.entries, ui.tape.entries.len(), style, true)
     for stream in mut ui.tape.live {
         let child = stream.child != ""
         if child && !style.expanded { continue }
@@ -300,13 +365,16 @@ priv fn tui_scrollback(mut ui: Tui) -> Vec<str> needs { std.sys.Fs } {
     let rows: Vec<str> = []
     if ui.screen.replay {
         ui.screen.group = .Empty
+        ui.screen.exploration = TuiExploration {}
         ui.screen.rendered = 0
         tui_append(mut rows, tui_welcome(ui))
         if rows.len() > 0 { ui.screen.group = .Text }
     }
     for i in ui.screen.rendered..ui.tape.entries.len() {
-        if ui.viewport.active { ui.viewport.starts.push(ui.viewport.stable + rows.len()) }
         let entry = ui.tape.entries[i]
+        if !ui.style.expanded && tui_record_exploration(mut ui.screen.exploration, entry) { continue }
+        tui_commit_exploration(mut ui, mut rows, i)
+        if ui.viewport.active { ui.viewport.starts.push(ui.viewport.stable + rows.len()) }
         let next = tui_render_entry(entry, ui.style, mut ui.screen.group, ui.tape.entries, ui.viewport.active)
         if ui.viewport.active && entry.kind == .Tool && entry.name == "Agent" && entry.child == "" &&
             json.str(entry.data, "status") == "success" && !next.is_empty() {
@@ -320,6 +388,7 @@ priv fn tui_scrollback(mut ui: Tui) -> Vec<str> needs { std.sys.Fs } {
         tui_picture_rows(mut ui.gallery, mut rows, entry, ui.style, ui.viewport.stable)
     }
     ui.screen.rendered = ui.tape.entries.len()
+    if !ui.busy { tui_commit_exploration(mut ui, mut rows, ui.screen.rendered) }
     rows
 }
 

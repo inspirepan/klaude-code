@@ -3,6 +3,7 @@ namespace tui
 priv struct TuiCandidate {
     text: str
     display: str
+    hits: Vec<(u64, u64)> = []
     detail: str = ""
     badge: TuiTone = .Grey
     rank: u64 = 0
@@ -36,6 +37,7 @@ priv fn tui_commands() -> Vec<(str, str, str)> {
         ("manage-providers", "", "enable or disable providers"),
         ("sub-agent-model", "", "configure default sub-agent models"),
         ("status", "", "show session status"),
+        ("changes", "", "show this turn's file changes and checks"),
         ("context", "", "show context window usage"),
         ("login", "provider", "login to provider or configure api key"),
         ("logout", "provider", "logout from provider"),
@@ -374,7 +376,8 @@ priv fn tui_file_completions(cwd: str, paths: Vec<str>, before: str, from: u64, 
         if !immediate && !path.ends_with("/") && tui_path_is_dir(cwd, path) { path.push("/") }
         let insert = if quoted { "\"$path\"" } else { tui_quote(path) }
         let suffix = if path.ends_with("/") { "" } else { " " }
-        result.entries.push(TuiCandidate { text: "@$insert$suffix", display: path })
+        let hits = tui_path_hits(tui_single(path), keyword, item.cost)
+        result.entries.push(TuiCandidate { text: "@$insert$suffix", display: path, hits })
     }
     result
 }
@@ -401,12 +404,6 @@ priv fn tui_accept_completion(mut editor: TuiEditor, menu: TuiCompletion) -> boo
 
 priv fn tui_completion_label(item: TuiCandidate, theme: TuiTheme) -> str {
     let label = tui_single(item.display)
-    if item.text.starts_with("@") {
-        let path = label.strip_suffix("/") ?? label.clone()
-        let split = path.rfind("/") ?? return label
-        let prefix = tui_paint(theme, .Grey, label[..split + 1].clone())
-        return "$prefix${label[split + 1..]}"
-    }
     let space = label.find(" ") ?? return label
     let end = label.find(if label.starts_with("•") { " [" } else { " · " }) ?? label.len()
     let badge = tui_paint(theme, item.badge, label[..space].clone())
@@ -426,6 +423,10 @@ priv fn tui_completion_rows(menu: TuiCompletion, theme: TuiTheme, size: TuiSize)
     for i in start..start + n {
         let item = menu.entries[i]
         let selected = i == menu.selected
+        if item.text.starts_with("@") {
+            rows.push(tui_path_row(item, theme, selected, size.cols))
+            continue
+        }
         let label = if selected { tui_single(item.display) } else { tui_completion_label(item, theme) }
         let cell = if item.detail == "" { label.clone() } else { tui_pad(label, width) }
         let entry = if selected { tui_paint(theme, .Green, "→ $cell") } else { "  $cell" }

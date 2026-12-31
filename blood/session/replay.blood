@@ -147,7 +147,7 @@ priv fn session_replay_sidecar(mut tape: SessionReplay, kind: str, data: std.jso
         },
         "SideQuestionEntry" => session_emit(mut tape, "SideQuestionEvent", [
             ("question", json.get(data, "question")), ("answer", json.get(data, "answer")),
-            ("cache_hit_rate", json.get(data, "cache_hit_rate")), ("request_id", json.s("")),
+            ("cache_hit_rate", json.get(data, "cache_hit_rate")), ("request_id", json.s(json.str(data, "request_id"))),
         ]),
         "PromptSuggestionEntry" => session_emit(mut tape, "PromptSuggestionReadyEvent", [("text", json.get(data, "text"))]),
         _ => (),

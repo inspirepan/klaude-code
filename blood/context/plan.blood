@@ -38,8 +38,9 @@ priv fn ctx_compact(events: Vec<std.json.Value>, h: CtxHistory, source: SummaryS
     let max_tokens = ctx_summary_limit(budget.max_summary_tokens, actual)
     let batch = if fork && h.previous_index < cut.to_i64() && ctx_thinking_budget(actual) < max_tokens {
         let messages = project(events, cut.to_i64())
-        let base = if h.previous.is_null() { CTX_COMPACT_FORK_PROMPT } else { CTX_COMPACT_FORK_UPDATE_PROMPT }
-        messages.push(sessions.text_message("user", ctx_focus(base, focus)))
+        let base = CTX_COMPACT_FORK_PROMPT.clone()
+        if !h.previous.is_null() { base.push(" Update the previous checkpoint in the first user message using later messages.") }
+        messages.push(sessions.text_message("user", ctx_focus("$base\n\n$CTX_CHECKPOINT", focus)))
         Batch { request: ctx_request(move messages, true, source, "", max_tokens) }
     } else {
         let previous = ctx_clean_summary(json.str(h.previous, "summary"))

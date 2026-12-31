@@ -72,7 +72,7 @@ test "preflight and context count the same tool schemas as the model request" {
         let model = json.obj([("tools", json.arr([tool])), ("context_limit", json.u(1032)), ("max_tokens", json.u(1000))])
         let count = input_tokens([], model, ctx_test_prefix(model))
         assert count == 29
-        let report = analyze([], model, ctx_test_prefix(model))
+        let report = ctx_test_report([], model, ctx_test_prefix(model))
         assert report.categories[1].tokens == count
         assert measure_budget(model, count).should_compact
     }

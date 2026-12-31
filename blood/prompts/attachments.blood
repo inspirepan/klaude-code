@@ -58,19 +58,25 @@ priv fn prompt_add_attachment(mut messages: Vec<std.json.Value>, move item: std.
 }
 
 pub fn attachments(mut meta: std.json.Value, home: str, history: Vec<std.json.Value>,
-    inputs: Vec<std.json.Value>) -> Vec<std.json.Value>
+    inputs: Vec<std.json.Value>, model_limit: u64 = 0) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let work = json.str(meta, "work_dir")
     if json.bool(meta, "vanilla") || work == "" { return [] }
+    let role = json.str(meta, "agent_type")
+    let finder = role == "finder"
+    let budget = SkillBudget { window: model_limit }
+    if budget.window == 0 { budget.window = json.u64(meta, "context_limit") }
+    if budget.window == 0 { budget.window = json.u64(json.get(meta, "last_request_usage"), "context_limit") }
+    if finder { budget.hint = 96 }
     let refresh = json.bool(meta, "refresh_attachments")
     let tracker = json.get(meta, "file_tracker")
     if !tracker.is_object() { tracker = json.obj([]) }
     let messages: Vec<std.json.Value> = []
-    prompt_add_attachment(mut messages, references(mut tracker, home, work, json.str(meta, "id"), inputs, refresh))
+    prompt_add_attachment(mut messages, references(mut tracker, home, work, json.str(meta, "id"), inputs, refresh, budget))
     let paths = json.keys(tracker)
     prompt_add_attachment(mut messages, nearby_memory(mut tracker, paths, work))
     let nested = skills_near(json.keys(tracker), work)
-    prompt_add_attachment(mut messages, nested_listing(mut tracker, nested))
+    prompt_add_attachment(mut messages, nested_listing(mut tracker, nested, budget))
     let unattended = json.get(meta, "unattended").as_bool() ?? (json.str(meta, "spawn_kind") == "headless")
     if unattended && !json.has(tracker, PROMPT_AUTONOMY_KEY) {
         json.set(mut tracker, PROMPT_AUTONOMY_KEY, json.obj([
@@ -82,11 +88,10 @@ pub fn attachments(mut meta: std.json.Value, home: str, history: Vec<std.json.Va
     if today != prompt_last_date(history, baseline_date(meta)) {
         messages.push(prompt_developer("<system-reminder>Current date is now $today.</system-reminder>", "append", []))
     }
-    prompt_add_attachment(mut messages, memory(mut tracker, home, work, history))
+    let auto = if finder { AutoMemory.Skip } else if json.bool(profile(role), "use_main_prompt") { AutoMemory.ReadWrite } else { AutoMemory.ReadOnly }
+    prompt_add_attachment(mut messages, memory(mut tracker, home, work, history, auto))
     let skills = skills(home, work)
-    let limit = json.u64(meta, "context_limit")
-    if limit == 0 { limit = json.u64(json.get(meta, "last_request_usage"), "context_limit") }
-    prompt_add_attachment(mut messages, skill_listing(mut tracker, work, skills, history, limit))
+    prompt_add_attachment(mut messages, skill_listing(mut tracker, work, skills, history, budget.window, budget.hint))
     if inputs.is_empty() { prompt_add_attachment(mut messages, prompt_images(history)) }
     else { prompt_add_attachment(mut messages, prompt_images(inputs)) }
     prompt_add_attachment(mut messages, activate_skills(mut tracker, work, inputs, skills, nested, refresh))

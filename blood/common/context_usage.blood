@@ -1,7 +1,7 @@
 namespace flow
 
 @derive(Copy, Eq, Show)
-pub enum ContextCategory { System, Tools, Memory, Skills, Messages, Reserve, Free }
+pub enum ContextCategory { System, Tools, Memory, Skills, Messages, Mcp, Results, Reserve, Free }
 
 pub fn ContextCategory.label(kind: ContextCategory) -> str {
     match kind {
@@ -10,6 +10,8 @@ pub fn ContextCategory.label(kind: ContextCategory) -> str {
         .Memory => "Memory files"
         .Skills => "Skills"
         .Messages => "Messages"
+        .Mcp => "MCP tools"
+        .Results => "Tool results"
         .Reserve => "Autocompact reserve"
         .Free => "Free space"
     }
@@ -17,7 +19,7 @@ pub fn ContextCategory.label(kind: ContextCategory) -> str {
 
 pub fn ContextCategory.unit(kind: ContextCategory) -> str {
     match kind {
-        .Tools => "tool"
+        .Tools | .Mcp | .Results => "tool"
         .Memory => "file"
         .Skills => "skill"
         _ => "item"

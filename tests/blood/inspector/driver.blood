@@ -25,6 +25,8 @@ priv fn inspector_context(usage: flow.ContextUsage) -> std.json.Value {
             .Memory => "memory"
             .Skills => "skills"
             .Messages => "messages"
+            .Mcp => "mcp_tools"
+            .Results => "tool_results"
             .Reserve => "autocompact_reserve"
             .Free => "free"
         }
@@ -67,7 +69,7 @@ priv fn inspector_stats(stats: flow.SessionStats, meta: std.json.Value) -> std.j
     ])
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let input = std.sys.Stdio.read_all_bytes(4 * 1024 * 1024) ?? return 2
     for request in json.items(json.parse(input.into_str() ?? return 2)) {
         let events = json.array(request, "events")

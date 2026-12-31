@@ -198,8 +198,11 @@ pub fn nearby_memory(mut tracker: std.json.Value, paths: Vec<str>, work_dir: str
     prompt_finish_memory(move batch, false)
 }
 
+@derive(Copy, Eq)
+pub enum AutoMemory { Skip, ReadOnly, ReadWrite }
+
 pub fn memory(mut tracker: std.json.Value, home: str, work_dir: str,
-    history: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    history: Vec<std.json.Value>, mode: AutoMemory = .ReadWrite) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
     let budget = prompt_memory_budget(history)
     if budget == 0 { return .Null }
     let batch = prompt_memory_batch(tracker, budget)
@@ -207,14 +210,15 @@ pub fn memory(mut tracker: std.json.Value, home: str, work_dir: str,
     for source in prompt_memory_sources(home, work_dir) {
         prompt_collect_memory(mut batch, mut tracker, source)
     }
+    if mode == .Skip { return prompt_finish_memory(move batch, true) }
     let index = auto_memory_path(home, work_dir)
-    let dir = std.path.parent(index) ?? ""
-    std.sys.Fs.make_dir_all(dir) catch {
-        error => kc.err("Could not prepare auto memory directory $dir: ${error.kind.message()}\n"),
-    }
     let auto = prompt_auto_sources(home, work_dir, index)
     for source in auto { prompt_collect_memory(mut batch, mut tracker, source) }
-    if auto.is_empty() && !json.bool(json.get(tracker, index), "is_memory") {
+    if mode == .ReadWrite && auto.is_empty() && !json.bool(json.get(tracker, index), "is_memory") {
+        let dir = std.path.parent(index) ?? ""
+        std.sys.Fs.make_dir_all(dir) catch {
+            error => kc.err("Could not prepare auto memory directory $dir: ${error.kind.message()}\n"),
+        }
         prompt_mark_memory(mut tracker, index, "")
         batch.updates.push(PROMPT_AUTO_MEMORY_HINT_TEMPLATE.replace("{auto_memory_path}", index))
     }

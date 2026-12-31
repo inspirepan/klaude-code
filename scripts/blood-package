@@ -62,7 +62,7 @@ asset() {
     install -m 644 "$assets/$1" "$share/$1"
 }
 asset config/assets/builtin_config.yaml
-for name in base-system-prompt base-system-prompt-gpt following-conventions-prompt \
+for name in base-system-prompt following-conventions-prompt \
             git-workspace-hygiene-prompt visual-explanation-prompt; do
     asset "prompts/system/$name.md"
 done
@@ -70,7 +70,7 @@ sed -nE 's/^[[:space:]]*"(resource|prompt_file)": "((tool|prompts)\/[a-zA-Z0-9_/
     "$root/blood/prompts/declarations.blood" > "$work/prompts"
 [ -s "$work/prompts" ] || fail "missing tool and subagent resource declarations"
 while IFS= read -r path; do asset "$path"; done < "$work/prompts"
-for name in klaude-config klaude-session-logs; do
+for name in klaude-config klaude-session-logs klaude-visuals; do
     asset "skill/builtin_skills/$name/SKILL.md"
 done
 for name in background-agents builtin-providers config-file memory-files skill-system; do

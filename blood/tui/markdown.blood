@@ -269,6 +269,7 @@ priv fn tui_code_block(text: str, language: str, width: u64, theme: TuiTheme, cl
 }
 
 priv struct TuiMarkup {
+    highlights: u64 = 2
     section: bool = false
     thinking: bool = false
     quote: u64 = 0
@@ -373,7 +374,7 @@ priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md
             .Heading { level, text } => {
                 state.section = true
                 let pieces = tui_inlines(mut parser, text.slice(batch.text), width.saturating_sub(if level == 1 { 1 } else { 0 }), theme)
-                for part in pieces {
+                for part in pieces.lines {
                     let label = if level == 1 { " $part" } else { part.clone() }
                     lines.push(tui_paint(theme, .Bold, label))
                 }
@@ -384,7 +385,10 @@ priv fn tui_markdown_batch(mut state: TuiMarkup, batch: md.Batch, mut parser: md
                     let start = std.text.rskip_bytes(source, span.start, { c => c == 32u8 })
                     lines = tui_raw_lines(mut state, source[start..span.end], width, theme)
                 } else {
-                    lines = tui_inlines(mut parser, text.slice(batch.text), width, theme)
+                    let available = if state.quote == 0 && theme != .Plain { state.highlights } else { 0u64 }
+                    let paragraph = tui_inlines(mut parser, text.slice(batch.text), width, theme, available)
+                    state.highlights -= available - paragraph.highlights
+                    lines = move paragraph.lines
                 }
             }
             .Code { info, text } => {
@@ -427,11 +431,11 @@ priv fn tui_markdown_rows(rows: Vec<str>, marker: str) -> Vec<str> {
 
 priv fn tui_markdown(text: str, style: TuiStyle, marker: str) -> Vec<str> {
     let body = tui_clean(text)
-    let state = TuiMarkup {}
+    let state = TuiMarkup { highlights: if marker == "●" { 2 } else { 0 } }
     md.parse_events(body, .Gfm) { batch, mut parser =>
         tui_markdown_batch(mut state, batch, mut parser, style, body)
     }
-    tui_markdown_rows(state.rows, marker)
+    if marker == "" { state.rows } else { tui_markdown_rows(state.rows, marker) }
 }
 
 priv struct TuiLiveMarkdown {

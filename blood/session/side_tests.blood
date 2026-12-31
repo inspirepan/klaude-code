@@ -1,0 +1,35 @@
+namespace sessions
+
+test "terminal replay restores concurrent questions before intervening main messages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rows = decode_lines(r#"{"type":"UserMessage","data":{"parts":[{"type":"text","text":"first"}]}}
+{"type":"Unknown"}
+{"type":"UserMessage","data":{"parts":[{"type":"text","text":"next"}]}}
+{"type":"SideQuestionEntry","data":{"question":"why?","answer":"two","request_id":"b","asked_at_line":1,"asked_order":1}}
+{"type":"SideQuestionEntry","data":{"question":"why?","answer":"one","request_id":"a","asked_at_line":1,"asked_order":0}}"#)
+        for tree in [false, true] {
+            let order: Vec<str> = []
+            for row in terminal_history("", json.parse(r#"{"id":"main"}"#), rows, tree) {
+                match json.str(row, "type") {
+                    "UserMessage" | "UserMessageEvent" => order.push("user")
+                    "SideQuestionStarted" => order.push(json.str(row, "request_id"))
+                    "SideQuestionEntry" | "SideQuestionEvent" => order.push(json.str(json.get(row, "data"), "answer"))
+                    _ => ()
+                }
+            }
+            assert order == ["user", "a", "b", "user", "two", "one"]
+        }
+        assert history(rows).len() == 4
+    }
+}
+
+test "btw replay keeps request ids and reads older entries without one" {
+    let rows = decode_lines(r#"{"type":"SideQuestionEntry","data":{"question":"why?","answer":"one","request_id":"a"}}
+{"type":"SideQuestionEntry","data":{"question":"why?","answer":"two"}}"#)
+    let tape = SessionReplay { id: "main", parent: .Null, time: 0.0, floor: 0.0 }
+    for row in history(rows) { session_replay_sidecar(mut tape, entry_kind(row), json.get(row, "data")) }
+    assert tape.frames.len() == 2
+    assert json.str(tape.frames[0].event, "type") == "SideQuestionEvent"
+    assert json.str(json.get(tape.frames[0].event, "data"), "request_id") == "a"
+    assert json.str(json.get(tape.frames[1].event, "data"), "request_id") == ""
+}

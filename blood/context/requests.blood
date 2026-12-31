@@ -29,9 +29,9 @@ priv fn ctx_two_parts(first: str, second: str) -> std.json.Value {
 
 priv fn ctx_rewind_prompt(quote: str, fork: bool) -> str {
     let scope = if fork {
-        "The conversation to summarize is the part of the transcript above this message that follows the pivot boundary. The kept prefix is already in context; do not restate it beyond what the sections below require."
+        "The transcript above includes a retained prefix. Exclude everything before the pivot."
     } else {
-        "The conversation to summarize is provided below, inside <conversation> tags. It contains the entire tail being removed; nothing else from the session is available to you."
+        "The <conversation> above contains the entire tail being removed."
     }
     let pivot = "<pivot-user-message>\n$quote\n</pivot-user-message>"
     CTX_FORK_SUMMARY_PROMPT.replace("__SCOPE_NOTE__", scope).replace("__PIVOT_QUOTE__", pivot)
@@ -68,11 +68,11 @@ priv fn ctx_handoff(events: Vec<std.json.Value>, h: CtxHistory, source: SummaryS
     -> Option<Plan> {
     let messages = sessions.messages(events)
     if messages.is_empty() { return .None }
+    let prompt = CTX_HANDOFF_PROMPT.replace("{goal}", goal)
     if fork {
-        messages.push(sessions.text_message("user", CTX_HANDOFF_FORK_PROMPT.replace("{goal}", goal)))
+        messages.push(sessions.text_message("user", prompt))
     } else {
         let text = serialize(messages)
-        let prompt = CTX_HANDOFF_EXTRACTION_PROMPT.replace("{goal}", goal)
         messages = [ctx_two_parts("<conversation>\n$text\n</conversation>", "\n\n<instructions>\n$prompt\n</instructions>")]
     }
     let request = ctx_request(move messages, fork, source, CTX_HANDOFF_SYSTEM_PROMPT, 0)
@@ -144,9 +144,12 @@ priv fn ctx_focus(prompt: str, focus: str) -> str {
 
 priv fn ctx_standalone(messages: Vec<std.json.Value>, session_id: Option<str>, actual: std.json.Value,
                        max_tokens: u64, focus: str, previous: str, prefix: bool, scale: f64) -> Option<SummaryRequest> {
-    let prompt = if previous.is_empty() { CTX_SUMMARIZATION_PROMPT } else { CTX_UPDATE_SUMMARIZATION_PROMPT }
     let instructions = if prefix { CTX_TASK_PREFIX_SUMMARIZATION_PROMPT.clone() }
-        else { ctx_focus("<instructions>\n$prompt\n</instructions>", focus) }
+        else {
+            let source = if previous.is_empty() { "Summarize <conversation>." }
+                else { "Update <previous-summary> using the newer messages in <conversation>." }
+            ctx_focus("<instructions>\n$source\n\n$CTX_CHECKPOINT\n</instructions>", focus)
+        }
     let text = ctx_fit_prompt(messages, instructions, previous, json.u64(actual, "context_limit"), max_tokens, scale)
     if text.is_empty() { return .None }
     let input = flow.ModelInput {

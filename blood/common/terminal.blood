@@ -18,6 +18,8 @@ pub enum TerminalEvent {
     Resolved(str)
     Locate(str)
     Suggestion(str)
+    SideStarted { request_id: str, question: str }
+    SideFailed { request_id: str, message: str }
     Title(str)
     Protocol(std.json.Value)
 }

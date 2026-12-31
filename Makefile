@@ -13,7 +13,7 @@ WEB := $(NPM) --prefix web
 WEB_FLAGS := --no-package-lock
 endif
 
-.PHONY: help pre-push lint test build install web web-deps test-web comments
+.PHONY: help check-context pre-push lint test build install web web-deps test-web comments
 .PHONY: blood blood-check test-blood compare-blood blood-package blood-wheel verify-blood install-python build-python
 
 help:
@@ -23,6 +23,7 @@ help:
 		"make build          Build a native archive with bundled assets" \
 		"make blood-wheel    Build and test the native PyPI wheel for this platform" \
 		"make lint           Check types, dependencies, modules and comments" \
+		"make check-context  Audit role prompts, tool budgets and model input" \
 		"make test           Run native, integration and viewer tests" \
 		"make compare-blood  Run the frozen Python comparisons in an isolated directory" \
 		"make pre-push       Run all checks, comparisons and packaging" \
@@ -95,3 +96,7 @@ build-python: web
 
 install-python: web
 	UV_TOOL_BIN_DIR="$${UV_TOOL_BIN_DIR:-$(PREFIX)/bin}" UV="$(UV)" scripts/blood-compare install
+
+check-context: blood
+	scripts/blood-bootstrap --offline -- test --engine native prompts context
+	node --test tests/blood/acp/context.test.mjs

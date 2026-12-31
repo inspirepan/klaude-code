@@ -64,10 +64,14 @@ test "prompts symlinks preserve companion base and plain colon YAML with comment
         assert json.str(s, "license") == "MIT" && json.array(s, "allowed_tools").len() == 2
         assert json.bool(s, "disable_model_invocation")
         assert skills_xml(skills, 0) == ""
+        let tracker = json.obj([])
+        assert nested_listing(mut tracker, skills).is_null()
+        let user = prompt_test_input("/skill:demo", "user")
+        assert prompt_join_parts(activate_skills(mut tracker, root, [user], skills, [], false)).contains("Manual only")
         let block = prompt_render_skill(s, root)
         assert block.contains("Manual only") && block.contains("- scripts/run")
         assert !block.contains("- SKILL.md")
-        assert prompt_entry(s, true).contains("base_dir=\"$folder\"")
+        assert prompt_skill_open(s, "").contains("base_dir=\"$folder\"")
     }
 }
 
@@ -100,7 +104,7 @@ test "prompts compact metadata uses character budgets and skill tokens have expl
         ("name", json.s("a")), ("skill_path", json.s("/a/SKILL.md")), ("location", json.s("project")),
         ("description", json.s("line1\n<line2> & 中文")),
     ])
-    assert skills_xml([visible], 0) == "  <skill name=\"a\" path=\"/a/SKILL.md\">line1 &lt;line2&gt; &amp; 中文</skill>"
+    assert skills_xml([visible], 0) == "<skill name=\"a\" path=\"/a/SKILL.md\">line1 &lt;line2&gt; &amp; 中文</skill>"
     let text = "x/skill:miss //skill:a /skill:pack:b /skill:a /skill:x/f /bogus $$skill /skill:"
     let tokens = skill_names(text, [], [])
     assert tokens.len() == 2 && tokens[0] == "a" && tokens[1] == "pack:b"
@@ -123,9 +127,32 @@ test "prompts compact metadata uses character budgets and skill tokens have expl
             ("skill_path", json.s("/skills/s$i/SKILL.md")),
         ]))
     }
-    assert prompt_entry(many[0], true).contains("技…</skill>")
+    assert prompt_description_hint(long, 240).char_count() == 240
     let compact = skills_xml(many, 60000)
-    assert !compact.contains("技") && compact.contains("name=\"s0\"") && !compact.contains("omitted")
+    assert compact.contains("技") && compact.contains("name=\"s0\"") && !compact.contains("omitted")
     let small = skills_xml(many, 1000)
-    assert small.contains("omitted due to context budget") && small.char_count() <= 512
+    assert small.contains("技") && small.contains("omitted due to context budget") && small.char_count() <= 512
+}
+
+test "prompts share roots losslessly and expand project hints before user hints" {
+    let many: Vec<std.json.Value> = []
+    for i in 0..4 {
+        many.push(json.obj([
+            ("name", json.s("s$i")), ("location", json.s(if i == 3 { "project" } else { "user" })),
+            ("description", json.s("开头${"技".repeat(300)}末尾")), ("skill_path", json.s("/a&\"/s$i/SKILL.md")),
+        ]))
+    }
+    json.set(mut many[1], "short_description", json.s("short & sweet"))
+    let compact = skills_xml(many, 1000)
+    assert compact.char_count() <= 512 && compact.count("<root ") == 1
+    let parsed = prompt_parse_listing(compact)
+    assert json.str(json.get(parsed, "s1"), "description") == "short & sweet"
+    for i in 0..4 { assert json.str(json.get(parsed, "s$i"), "path") == "/a&\"/s$i/SKILL.md" }
+    let project = json.str(json.get(parsed, "s3"), "description")
+    assert project.starts_with("开头") && project.ends_with("末尾") && project.char_count() == 240
+    assert json.str(json.get(parsed, "s0"), "description").char_count() == 32
+    let short = prompt_parse_listing(skills_xml(many, 0, 96))
+    assert json.str(json.get(short, "s3"), "description").char_count() == 96
+    many.reverse()
+    assert skills_xml(many, 1000) == compact
 }

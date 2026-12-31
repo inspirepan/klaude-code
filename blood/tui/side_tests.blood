@@ -1,0 +1,56 @@
+namespace tui
+
+test "btw replies update their own question in place without consuming a main stream" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        apply_event(mut ui, .Text { session_id: "main", text: "draft" })
+        apply_event(mut ui, .SideStarted { request_id: "a", question: "same?" })
+        apply_event(mut ui, .SideStarted { request_id: "b", question: "same?" })
+        live(mut ui, true, Live { side: ["same?", "same?"] })
+        let _ = tui_alt_frame(mut ui, 1)
+        let waiting = std.text.join(ui.viewport.rows, "\n")
+        assert waiting.contains("answering…") && !waiting.contains("side question:")
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SideQuestionEntry","data":{"question":"same?","answer":"second","request_id":"b"}}"#)))
+        let _ = tui_alt_frame(mut ui, 2)
+        assert ui.tape.entries[0].text == "" && ui.tape.entries[1].text == "second"
+        assert std.text.join(ui.viewport.rows, "\n").contains("second")
+        apply_event(mut ui, .SideFailed { request_id: "a", message: "no reply" })
+        let _ = tui_alt_frame(mut ui, 3)
+        let finished = std.text.join(ui.viewport.rows, "\n")
+        assert finished.contains("no reply") && !finished.contains("answering…")
+        assert ui.tape.pending_side.len() == 0 && ui.tape.entries.len() == 2
+        assert ui.busy && ui.tape.live[0].text == "draft" && ui.tape.last_error == ""
+    }
+}
+
+test "btw replay folds rendered rows and keeps the full answer and cache rate in detail" {
+    let ui = new("", "/work", "main")
+    history(mut ui, json.items(json.parse(r#"[
+        {"type":"SideQuestionStarted","request_id":"a"},
+        {"type":"SideQuestionEntry","data":{"question":"again?","answer":"short"}},
+        {"type":"SideQuestionEvent","question":"why?","answer":"first\n\nsecond\n\nthird\n\nlast","request_id":"a","cache_hit_rate":0.85}
+    ]"#)))
+    assert ui.tape.entries.len() == 2 && ui.tape.pending_side.len() == 0
+    let style = TuiStyle { theme: .Plain, width: 36 }
+    let short = std.text.join(tui_entry_body(ui.tape.entries[1], style), "\n")
+    assert short.contains("short") && !short.contains("ctrl-o")
+    let preview = std.text.join(tui_entry_body(ui.tape.entries[0], style), "\n")
+    assert preview.contains("first") && preview.contains("ctrl-o") && !preview.contains("last") && !preview.contains("cache hit")
+    style.expanded = true
+    let full = std.text.join(tui_entry_body(ui.tape.entries[0], style), "\n")
+    assert full.contains("last") && full.contains("cache hit 85%") && !full.contains("ctrl-o")
+}
+
+test "inline btw appends once without redrawing scrollback" {
+    let ui = new("", "/work", "main")
+    ui.screen.replay = false
+    apply_event(mut ui, .SideStarted { request_id: "a", question: "why?" })
+    live(mut ui, false, Live { side: ["why?"] })
+    assert ui.tape.entries.is_empty() && ui.live.side == ["why?"]
+    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SideQuestionEntry","data":{"question":"why?","answer":"ok","request_id":"a"}}"#)))
+    assert ui.tape.entries.len() == 1 && ui.tape.entries[0].text == "ok" && !ui.screen.replay
+    apply_event(mut ui, .SideFailed { request_id: "b", message: "no reply" })
+    assert ui.tape.entries[1].text == "/btw: no reply" && !ui.screen.replay
+}

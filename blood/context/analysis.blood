@@ -26,7 +26,8 @@ priv fn ctx_skill_weights(text: str, names: Vec<str>) -> Vec<u64> {
         let .Ok(end) = try std.text.find_from(line, "\"", start) else { continue }
         if end > start { by_name.insert(line[start..end].clone(), text_tokens(line)) }
     }
-    for name in names { weights.push(by_name.get(name) ?? 1) }
+    let fallback = if text.contains("additional skills omitted due to context budget") { 0u64 } else { 1u64 }
+    for name in names { weights.push(by_name.get(name) ?? fallback) }
     weights
 }
 
@@ -74,9 +75,10 @@ priv fn ctx_developer_names(data: std.json.Value) -> (flow.ContextCategory, Vec<
     (category, names)
 }
 
-priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.json.Value>, pending: bool) {
+priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.json.Value>, vision: bool) {
+    let results = Map<str, u64>.new()
     for msg in messages {
-        let tokens = ctx_message_tokens(msg, true)
+        let tokens = ctx_message_tokens(msg, vision)
         if json.str(msg, "role") == "developer" {
             let (category, names) = ctx_developer_names(msg)
             if category != .Messages {
@@ -86,26 +88,41 @@ priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.
                 let text = kc.session_text(msg)
                 let weights = if category == .Memory { ctx_memory_weights(text, names) } else { ctx_skill_weights(text, names) }
                 let shares = ctx_distribute(tokens, weights)
-                for i in 0..names.len() { buckets[index].entries.push((names[i].clone(), shares[i])) }
+                for i in 0..names.len() {
+                    if weights[i] > 0 { buckets[index].entries.push((names[i].clone(), shares[i])) }
+                }
                 continue
             }
         }
-        if !pending { buckets[4].tokens += tokens }
+        if json.str(msg, "role") == "tool" {
+            let name = ctx_or(json.str(msg, "tool_name"), "unknown")
+            let sum = results.get(name) ?? 0
+            results.insert(move name, sum + tokens)
+        } else { buckets[4].tokens += tokens }
+    }
+    if !results.is_empty() {
+        let group = flow.Allocation { kind: .Results }
+        for name in results.keys() {
+            let sum = results.get(name) ?? 0
+            group.tokens += sum
+            group.entries.push((name.clone(), sum))
+        }
+        buckets.push(move group)
     }
 }
 
-priv fn ctx_scale(events: Vec<std.json.Value>, fixed: u64) -> Option<f64> {
+priv fn ctx_scale(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt) -> Option<f64> {
     let scan = sessions.scan(events)
     let i = scan.active.len()
     while i > 0 {
         i -= 1
         let row = events[scan.active[i]]
-        if sessions.entry_kind(row) == "CompactionEntry" { break }
+        if sessions.entry_kind(row) == "CompactionEntry" || sessions.entry_kind(row) == "ContextEditEntry" { break }
         let usage = ctx_successful_usage(row)
         if !usage.is_object() { continue }
         let actual = ctx_default(json.u64(usage, "context_size"), json.u64(usage, "input_tokens") + json.u64(usage, "output_tokens"))
         if actual == 0 { continue }
-        let estimate = fixed + estimate(sessions.messages_until(events, (i + 1).to_i64()))
+        let estimate = input_tokens(project(events, (i + 1).to_i64()), model, prompt)
         if estimate > 0 { return .Some(actual.to_f64() / estimate.to_f64()) }
         break
     }
@@ -117,37 +134,49 @@ priv fn ctx_scaled(tokens: u64, scale: f64) -> u64 {
 }
 
 pub fn analyze(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
-               pending: Vec<std.json.Value> = []) -> flow.ContextUsage {
+               pending: Vec<std.json.Value> = []) -> flow.ContextUsage needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let notes = pending.filter { msg => json.str(msg, "role") == "developer" }
+    let plan = plan_input(events, model, prompt, BudgetOptions {}, notes)
+    plan.report(events, model, prompt)
+}
+
+pub fn ContextPlan.report(plan: ContextPlan, events: Vec<std.json.Value>, model: std.json.Value,
+                          prompt: flow.ModelPrompt) -> flow.ContextUsage {
     let system = text_tokens(prompt.system)
     let buckets: Vec<flow.Allocation> = [
         .{ kind: .System, tokens: system }, .{ kind: .Tools }, .{ kind: .Memory },
         .{ kind: .Skills }, .{ kind: .Messages },
     ]
-    let tools = prompt.tools.clone()
-    tools.sort_by { a, b => json.str(a, "name").cmp(json.str(b, "name")) }
-    for tool in tools {
+    let mcp = flow.Allocation { kind: .Mcp }
+    for tool in prompt.tools {
         let count = ctx_tool_tokens(tool)
-        buckets[1].tokens += count
-        buckets[1].entries.push((json.str(tool, "name"), count))
+        let name = json.str(tool, "name")
+        if name.starts_with("mcp__") {
+            mcp.tokens += count
+            mcp.entries.push((move name, count))
+        } else {
+            buckets[1].tokens += count
+            buckets[1].entries.push((move name, count))
+        }
     }
-    ctx_split_messages(mut buckets, sessions.messages(events), false)
-    ctx_split_messages(mut buckets, pending, true)
-    let calibration = ctx_scale(events, system + buckets[1].tokens)
+    if !mcp.entries.is_empty() { buckets.push(move mcp) }
+    ctx_split_messages(mut buckets, plan.messages, json.get(model, "supports_vision").as_bool() ?? true)
+    let calibration: Option<f64> = if plan.entries.is_empty() { ctx_scale(events, model, prompt) } else { .None }
     let scale = calibration ?? 1.0
     let used: u64 = 0
     let categories: Vec<flow.Allocation> = []
     for bucket in move buckets {
         bucket.tokens = ctx_scaled(bucket.tokens, scale)
         used += bucket.tokens
-        bucket.entries.sort_by { a, b => b.1.cmp(a.1) }
-        for i in 0..bucket.entries.len() { bucket.entries[i].1 = ctx_scaled(bucket.entries[i].1, scale) }
+        bucket.entries.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+        let shares = ctx_distribute(bucket.tokens, bucket.entries.map { pair => pair.1 })
+        for i in 0..bucket.entries.len() { bucket.entries[i].1 = shares[i] }
         categories.push(move bucket)
     }
     let limit = json.u64(model, "context_limit")
     if limit > 0 {
-        let out = ctx_default(json.u64(model, "max_tokens"), CTX_DEFAULT_OUTPUT)
         let remaining = limit.saturating_sub(used)
-        let reserve = std.num.min(remaining, out.saturating_add(ctx_reserve(limit, out)))
+        let reserve = std.num.min(remaining, limit.saturating_sub(plan.budget.threshold))
         categories.push(.{ kind: .Reserve, tokens: reserve })
         categories.push(.{ kind: .Free, tokens: remaining - reserve })
     }

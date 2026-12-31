@@ -134,3 +134,18 @@ test "inspector wraps unicode paths and labels without leaking control sequences
         }
     }
 }
+
+test "changes are available mid-turn and render relative paths and check outcomes" {
+    assert tui_command_line("/changes") == ("changes", "")
+    assert tui_slash_completions("/changes", []).entries[0].submit
+    assert tui_command_during_turn("changes")
+    let report = flow.TurnChanges {
+        files: [json.parse(r#"{"path":"/work/src/文件","added":2,"removed":1}"#)],
+        checks: [("make test", .Completed), ("cargo test", .TimedOut), ("go test", .Failed)],
+    }
+    let text = turn_changes(report, "/work", 48)
+    assert text.contains("./src/文件") && text.contains("+2") && text.contains("-1")
+    assert text.contains("passed  make test") && text.contains("timed out  cargo test") && text.contains("failed  go test")
+    assert !text.contains("/work")
+    assert turn_changes(flow.TurnChanges {}, "/work", 20).contains("no recorded checks")
+}

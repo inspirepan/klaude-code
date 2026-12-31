@@ -166,6 +166,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
         "exit" => return tui_exit(mut ui)
         "new" => return .Command(.New)
         "status" => return .Command(.Status)
+        "changes" => return .Command(.Changes)
         "context" => return .Command(.Context)
         "btw" => return .Command(.Btw(args.clone()))
         "recap" => return .Command(.Recap)
@@ -225,7 +226,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
 
 priv fn tui_command_during_turn(name: str) -> bool {
     match name {
-        "btw" | "tasks" | "stop" | "exit" | "status" | "context" => true
+        "btw" | "tasks" | "stop" | "exit" | "status" | "context" | "changes" => true
         _ => false
     }
 }

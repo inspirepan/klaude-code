@@ -1,0 +1,89 @@
+namespace tui
+
+test "long prompts follow the cursor and send every line" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "main")
+        let job = editor_idle()
+        ui.style.theme = .Plain
+        tui_resize(mut ui, TuiSize { cols: 48, rows: 16 })
+        let text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm"
+        tui_set_input(mut ui.editor, text)
+        let tail = tui_prompt(mut ui)
+        assert tail.lines.len() == 9 && tail.row == 5 && tail.col == 3
+        assert tail.lines[0].contains("↑ 8 more") && tail.lines[1] == "❯ i"
+        assert tail.lines[5] == "  m" && tail.lines[6] == std.text.repeat("─", 48)
+        assert tail.lines[7].contains("enter to send")
+        for _ in 0..7 { assert tui_prompt_key(mut ui, mut job, .Up, 1) is .None }
+        let middle = tui_prompt(mut ui)
+        assert middle.lines[0].contains("↑ 3 more") && middle.lines[6].contains("↓ 5 more")
+        assert middle.row == 3 && middle.lines[middle.row] == "  f"
+        for _ in 0..5 { assert tui_prompt_key(mut ui, mut job, .Up, 2) is .None }
+        let head = tui_prompt(mut ui)
+        assert head.row == 1 && head.lines[1] == "❯ a"
+        assert head.lines[0] == std.text.repeat("─", 48) && head.lines[6].contains("↓ 8 more")
+        if tui_prompt_key(mut ui, mut job, .Enter, 3) is .Submit(input) {
+            assert input.text == text
+        } else { assert false }
+        editor_close(mut ui, move job)
+    }
+}
+
+test "wrapped prompts keep suggestions and resize by visual rows" {
+    let ui = new("/home", "/work", "main")
+    ui.style.theme = .Dark
+    let text = std.text.repeat("测试", 13)
+    tui_set_input(mut ui.editor, text)
+    apply_event(mut ui, .Suggestion("${text}继续"))
+    tui_resize(mut ui, TuiSize { cols: 12, rows: 16 })
+    let narrow = tui_prompt(mut ui)
+    assert narrow.lines[0].contains("↑ 1 more")
+    assert narrow.row == 5 && narrow.col == 4
+    assert narrow.lines[5].contains(tui_paint(.Dark, .Grey, "继续"))
+    for line in narrow.lines { assert tui_width(line) <= 12 }
+    tui_resize(mut ui, TuiSize { cols: 12, rows: 20 })
+    let tall = tui_prompt(mut ui)
+    assert tall.lines.len() == 10 && tall.row == 6
+    assert tui_plain(tall.lines[0]) == std.text.repeat("─", 12)
+    tui_resize(mut ui, TuiSize { cols: 60, rows: 20 })
+    let wide = tui_prompt(mut ui)
+    assert wide.lines.len() == 5 && wide.row == 1 && wide.col == 54
+    assert tui_plain(wide.lines[1]) == "❯ ${text}继续"
+}
+
+test "both terminal modes clear scroll markers when the draft shrinks" {
+    provide { std.sys.MemFs } {
+        for alt in [false, true] {
+            let ui = new("", "/work", "main")
+            ui.viewport.active = alt
+            let term = vt.Terminal.new(24, 48)
+            tui_resize(mut ui, TuiSize { cols: 48, rows: 24 })
+            tui_set_input(mut ui.editor, "${std.text.repeat("line\n", 20)}末行")
+            term.feed_str(if alt { tui_alt_frame(mut ui, 1) } else { tui_frame(mut ui, 1) })
+            assert term.row_text(13).contains("↑ 14 more")
+            assert term.row_text(20).trim() == "末行" && term.cursor().row == 20 && term.cursor().col == 6
+            tui_set_input(mut ui.editor, "ok")
+            term.feed_str(if alt { tui_alt_frame(mut ui, 2) } else { tui_frame(mut ui, 2) })
+            assert !tui_grid_contains(term, "↑ 14 more") && term.row_text(20).trim() == "❯ ok"
+            assert term.cursor().row == 20 && term.cursor().col == 4
+        }
+    }
+}
+
+test "short screens keep the selected completion and footer below the visible prompt" {
+    let ui = new("/home", "/work", "main")
+    ui.style.theme = .Plain
+    tui_set_input(mut ui.editor, "${std.text.repeat("line\n", 20)}@file")
+    for i in 0..12 { ui.completion.entries.push(TuiCandidate { text: "file$i", display: "file$i" }) }
+    ui.completion.selected = 11
+    for height in [6u64, 8, 12, 24] {
+        tui_resize(mut ui, TuiSize { cols: 40, rows: height })
+        let frame = tui_prompt(mut ui)
+        assert frame.lines.len() <= height && frame.lines[frame.row].contains("@file")
+        assert frame.lines[frame.lines.len() - 3].contains("→ file11")
+        assert frame.lines[frame.lines.len() - 2].contains("enter to accept")
+    }
+    for width in 1..14 {
+        let line = tui_prompt_rule(.Light, .Rule, width, "↓", 1234)
+        assert tui_width(line) == width && line.contains("↓")
+    }
+}

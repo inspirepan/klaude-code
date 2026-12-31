@@ -51,15 +51,9 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     model
 }
 
-priv fn Chat.project(mut c: Chat, prune: bool) -> ctx.Projection needs { Engine } {
-    let projection = ctx.hygiene(c.session.history, c.session.cwd, prune)
-    if !projection.entries.is_empty() {
-        c.run.cache.reset()
-        c.aux.summary.clear()
-        c.aux.warmer.cancel("conversation context changed")
-        for entry in projection.entries { c.session.remember(entry) }
-    }
-    projection
+pub fn Chat.attachment_limit(c: Chat) -> u64 {
+    if c.model.index >= c.model.candidates.len() { return 0 }
+    json.u64(c.model.candidates[c.model.index], "context_limit")
 }
 
 priv enum ModelRequest {
@@ -72,22 +66,19 @@ priv enum ModelRequest {
 priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest needs { Engine } {
     if c.run.purpose == .Compact { return .Compact }
     c.model.current = c.prepared(config) catch { err => return .Rejected(rpc.failure(err.message)) }
-    let messages = c.project(false).messages
-    let count = ctx.input_tokens(messages, c.model.current, c.run.prompt)
-    let budget = ctx.measure_budget(c.model.current, count, .{ child: c.surface == .Child })
-    if !c.run.skip_threshold && budget.should_precompact {
-        let _ = c.context_plan(config, .Precompact(count))
+    let plan = ctx.plan_input(c.session.history, c.model.current, c.run.prompt, .{ child: c.surface == .Child })
+    if !plan.entries.is_empty() {
+        c.run.cache.reset()
+        c.aux.summary.clear()
+        c.aux.warmer.cancel("conversation context changed")
+        for entry in plan.entries { c.session.remember(entry) }
     }
-    if budget.should_compact {
-        let pruned = c.project(true)
-        if pruned.saved_chars > 0 {
-            messages = move pruned.messages
-            count = ctx.input_tokens(messages, c.model.current, c.run.prompt)
-            budget = ctx.measure_budget(c.model.current, count, .{ child: c.surface == .Child })
-        }
-        if !c.run.compacted && !c.run.skip_threshold && budget.should_compact {
-            if c.context_plan(config, .Auto(count)) { return .Compact }
-        }
+    let budget = plan.budget
+    if !c.run.skip_threshold && budget.should_precompact {
+        let _ = c.context_plan(config, .Precompact(plan.tokens))
+    }
+    if budget.should_compact && !c.run.compacted && !c.run.skip_threshold {
+        if c.context_plan(config, .Auto(plan.tokens)) { return .Compact }
     }
     if budget.output_error is .Some(message) { return .Rejected(rpc.failure(message)) }
     if budget.max_tokens > 0 { json.set(mut c.model.current, "max_tokens", json.u(budget.max_tokens)) }
@@ -96,7 +87,7 @@ priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest 
     if disabled != "" {
         return .Rejected(rpc.failure("model_not_available: ${json.str(c.model.current, "selector")}: $disabled (see /manage-providers)"))
     }
-    c.authorize(config, ModelAuth { messages })
+    c.authorize(config, ModelAuth { messages: move plan.messages })
 }
 
 pub struct ModelAuth {

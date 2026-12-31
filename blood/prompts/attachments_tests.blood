@@ -72,6 +72,42 @@ test "prompts collect references before discoveries and do not replay old activa
     }
 }
 
+test "finder keeps user, project and nested rules plus explicit skills without auto memory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all("$home/.agents")?
+        std.sys.Fs.make_dir_all("$work/app")?
+        std.sys.write_text("$home/.agents/AGENTS.md", "user rules")?
+        std.sys.write_text("$work/AGENTS.md", "project rules")?
+        std.sys.write_text("$work/app/AGENTS.md", "nested rules")?
+        std.sys.write_text("$work/app/file", "payload")?
+        let index = auto_memory_path(home, work)
+        std.sys.Fs.make_dir_all(std.path.parent(index) ?? "")?
+        std.sys.write_text(index, "automatic history")?
+        let description = "start xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx middle yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy end"
+        for n in 0..16 {
+            let _ = prompt_test_skill("$work/.agents/skills", "search$n", "search$n", description)?
+        }
+        let meta = json.obj([("work_dir", json.s(work)), ("agent_type", json.s("finder")), ("context_limit", json.u(1024))])
+        let input = prompt_test_input("@app/file /skill:search9", "user")
+        let messages = attachments(mut meta, home, [], [input], 128000)
+        let body = std.text.join(messages.map { item => prompt_join_parts(item) }, "\n")
+        assert body.contains("user rules") && body.contains("project rules") && body.contains("nested rules")
+        assert !body.contains("automatic history") && !body.contains("No auto memory")
+        assert body.contains("Body of search9") && !body.contains("Body of search1")
+        let listing = prompt_between(body, "<available_skills>", "</available_skills>")
+        assert listing.contains("search9") && listing.contains("start") && !listing.contains("middle")
+        assert attachments(mut meta, home, messages, [], 128000).is_empty()
+        let main = json.obj([("work_dir", json.s(work))])
+        let normal = attachments(mut main, home, [], [], 128000)
+        let full = std.text.join(normal.map { item => prompt_join_parts(item) }, "\n")
+        assert full.contains("automatic history") && full.contains(description)
+    }
+}
+
 test "prompts directory references group dynamic metadata and user image notices stay UI only" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -97,5 +133,28 @@ test "prompts directory references group dynamic metadata and user image notices
         let images = json.array(json.get(messages[2], "ui_extra"), "items")
         assert json.array(messages[2], "parts").is_empty() && json.u64(images[0], "count") == 2
         assert prompt_images([prompt_test_input("@sub", "user"), json.obj([("role", json.s("tool"))])]).is_null()
+    }
+}
+
+test "reviewers can consult existing memory without creating any" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let work = tmp.join("repo")?
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all(work)?
+        let index = auto_memory_path(home, work)
+        let dir = std.path.parent(index) ?? ""
+        for role in ["code-reviewer", "code-maintenance-reviewer"] {
+            let meta = json.obj([("work_dir", json.s(work)), ("agent_type", json.s(role))])
+            let messages = attachments(mut meta, home, [], [])
+            assert !std.text.join(messages.map { m => prompt_join_parts(m) }, "\n").contains("No auto memory")
+            assert !std.sys.Fs.exists(dir)?
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(index, "existing review context")?
+        let meta = json.obj([("work_dir", json.s(work)), ("agent_type", json.s("code-reviewer"))])
+        let messages = attachments(mut meta, home, [], [])
+        assert std.text.join(messages.map { m => prompt_join_parts(m) }, "\n").contains("existing review context")
     }
 }

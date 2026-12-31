@@ -1,0 +1,128 @@
+namespace tui
+
+priv fn tui_path_hits(path: str, query: str, cost: TuiMatchCost) -> Vec<(u64, u64)> {
+    let hits: Vec<(u64, u64)> = []
+    if query == "" { return hits }
+    let needle: Vec<std.text.Char> = []
+    for c in query.chars() { needle.push(c) }
+    let last = cost.start + cost.gap + needle.len() - 1
+    let pos = 0u64
+    let index = 0u64
+    let at = if path.starts_with("./") || path.starts_with(".\\") { 2u64 } else { 0u64 }
+    while at < path.len() && index < needle.len() {
+        let end = path.next_grapheme(at)
+        let before = index
+        for c in tui_path_lower(path[at..end]).chars() {
+            if pos >= cost.start && c == needle[index] && (index + 1 < needle.len() || pos == last) {
+                index += 1
+                if index == needle.len() { break }
+            }
+            pos += 1
+        }
+        if index > before {
+            let n = hits.len()
+            if n > 0 && hits[n - 1].1 == at { hits[n - 1] = (hits[n - 1].0, end) }
+            else { hits.push((at, end)) }
+        }
+        at = end
+    }
+    hits
+}
+
+priv fn tui_path_piece(path: str, hits: Vec<(u64, u64)>, start: u64, end: u64, theme: TuiTheme, tone: TuiTone) -> str {
+    if theme == .Plain { return path[start..end].clone() }
+    let bold: TuiTone = if tone == .Green { .BoldGreen } else if tone == .Grey { .BoldGrey } else { .Bold }
+    let out = ""
+    let at = start
+    for (left, right) in hits {
+        if right <= start { continue }
+        if left >= end { break }
+        if left > at { out.push(tui_paint(theme, tone, path[at..left].clone())) }
+        at = tui_min(end, right)
+        out.push(tui_paint(theme, bold, path[tui_max(start, left)..at].clone()))
+    }
+    out.push(tui_paint(theme, tone, path[at..end].clone()))
+    out
+}
+
+priv fn tui_path_folders(path: str, leaf: u64, width: u64) -> (u64, u64) {
+    let head = 0u64
+    let tail = leaf
+    let room = width.saturating_sub(2)
+    if (try path.find("/")) is .Ok(first) && first + 1 < leaf {
+        let cells = std.text.str_width(path[..first + 1])
+        if cells <= room {
+            head = first + 1
+            room -= cells
+        }
+    }
+    while tail > head {
+        let prev = path[..tail - 1].rfind("/") ?? break
+        let cells = std.text.str_width(path[prev + 1..tail])
+        if cells > room { break }
+        tail = prev + 1
+        room -= cells
+    }
+    (head, tail)
+}
+
+priv fn tui_path_filename(name: str, width: u64) -> (u64, u64) {
+    let room = width.saturating_sub(1)
+    let suffix = if (try name.rfind(".")) is .Ok(dot) && dot > 0 { std.text.str_width(name[dot..]) } else { 0u64 }
+    let target = tui_max((room + 1) / 2, if suffix <= room { suffix } else { 0u64 })
+    let head = 0u64
+    let tail = name.len()
+    let used = 0u64
+    while tail > 0 && used < target {
+        let prev = name.prev_grapheme(tail)
+        let cells = std.text.grapheme_width(name[prev..tail])
+        if used + cells > room { break }
+        used += cells
+        tail = prev
+    }
+    while head < tail {
+        let next = name.next_grapheme(head)
+        let cells = std.text.grapheme_width(name[head..next])
+        if used + cells > room { break }
+        used += cells
+        head = next
+    }
+    (head, tail)
+}
+
+priv fn tui_path_row(item: TuiCandidate, theme: TuiTheme, selected: bool, cols: u64) -> str {
+    let out = if selected { tui_paint(theme, .Green, "→ ") } else { "  " }
+    if cols <= 2 { return tui_clip(out, cols) }
+    out.push(tui_compact_path(item.display, cols - 2, theme, selected, item.hits))
+    out
+}
+
+priv fn tui_compact_path(text: str, width: u64, theme: TuiTheme = .Plain, selected: bool = false,
+    hits: Vec<(u64, u64)> = []) -> str {
+    if width == 0 { return "" }
+    let path = tui_single(text)
+    let out = ""
+    let bare = path.strip_suffix("/") ?? path.clone()
+    let leaf = if (try bare.rfind("/")) is .Ok(i) { i + 1 } else { 0u64 }
+    let folder: TuiTone = if selected { .Green } else { .Grey }
+    let file: TuiTone = if selected { .Green } else { .Normal }
+    let cells = std.text.str_width(path[leaf..])
+    if cells > width {
+        let (head, tail) = tui_path_filename(path[leaf..], width)
+        out.push(tui_path_piece(path, hits, leaf, leaf + head, theme, file))
+        out.push(tui_paint(theme, file, "…"))
+        out.push(tui_path_piece(path, hits, leaf + tail, path.len(), theme, file))
+        return out
+    }
+    let room = width - cells
+    if std.text.str_width(path[..leaf]) <= room {
+        out.push(tui_path_piece(path, hits, 0, leaf, theme, folder))
+    } else if room > 0 {
+        let (head, tail) = tui_path_folders(path, leaf, room)
+        out.push(tui_path_piece(path, hits, 0, head, theme, folder))
+        out.push(tui_paint(theme, folder, if room > 1 { "…/" } else { "…" }))
+        out.push(tui_path_piece(path, hits, tail, leaf, theme, folder))
+    }
+    out.push(tui_path_piece(path, hits, leaf, path.len(), theme, file))
+    out
+}

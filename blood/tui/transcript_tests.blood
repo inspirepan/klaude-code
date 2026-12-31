@@ -357,3 +357,17 @@ test "interleaved agents keep separate parser tails and same-ID calls through ou
     apply_event(mut ui, .Text { session_id: "", text: "second" })
     assert tui_live_content(mut ui) == ["● second"]
 }
+
+test "turn numbers keep one compact line and drop whole fields on narrow screens" {
+    let style = TuiStyle { theme: .Plain, width: 80 }
+    let data = json.parse(r#"{"main_agent":{"task_duration_s":5},"changes":{"files":2,"added":12,"removed":4,"test":"passed"}}"#)
+    let entry = TuiEntry { kind: .Metadata, data }
+    assert tui_metadata(entry, style) == ["  5s · 2 files  +12  -4 · test ✓"]
+    style.width = 16
+    assert tui_metadata(entry, style) == ["  5s · test ✓"]
+    style.width = 10
+    assert tui_metadata(entry, style) == ["  5s"]
+    let failed = json.parse(r#"{"files":1,"checks":"failed"}"#)
+    assert tui_plain(tui_turn_numbers(failed, 32, .Light)) == "1 file · checks ✘"
+    assert tui_turn_numbers(.Null, 32, .Dark) == ""
+}

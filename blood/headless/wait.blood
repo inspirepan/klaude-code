@@ -4,10 +4,26 @@ priv fn head_expired(start: std.time.Timer, timeout: Option<f64>) -> bool needs 
     if timeout is .Some(seconds) { head_elapsed(start) >= seconds } else { false }
 }
 
-priv fn head_wait_one(home: str, id: str, timeout: Option<f64>, json: bool, receipt: std.json.Value) -> u8
+priv fn head_wait_one(home: str, id: str, timeout: Option<f64>, as_json: bool, receipt: std.json.Value,
+    stats: Option<std.time.Timer> = .None) -> u8
     needs { HeadRuntime } fails { HeadFailure } {
     let selection = HeadSelection { targets: [id.clone()], group: .None }
-    head_wait(home, .{ selection, timeout, any: false, quiet: false, json }, receipt)?
+    let code = head_wait(home, .{ selection, timeout, any: false, quiet: false, json: as_json }, receipt)?
+    if stats is .Some(start) {
+        let line = if code == 0 { "stats: " } else { "stats (partial): " }
+        std.text.push_f64(mut line, head_elapsed(start), 2)
+        let usage = peer.query(home, "run-stats", receipt)
+        if !json.has(usage, "input_tokens") { line.push("s · usage unavailable") }
+        else {
+            let input = json.u64(usage, "input_tokens")
+            let output = json.u64(usage, "output_tokens")
+            let cached = json.u64(usage, "cached_tokens")
+            let tools = json.u64(usage, "tools")
+            line.push("s · in $input · out $output · cached $cached · tools $tools")
+        }
+        kc.err("$line\n")
+    }
+    code
 }
 
 pub fn wait_run(id: str, home: str, timeout: f64, as_json: bool) -> u8 needs { HeadRuntime } {

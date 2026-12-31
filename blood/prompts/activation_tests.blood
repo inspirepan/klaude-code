@@ -74,3 +74,30 @@ test "prompts dynamic listings never inline bodies, accept only operator activat
         assert nested_listing(mut tracker, nested).is_null()
     }
 }
+
+test "prompts compact catalog restores omitted and shortened skills and detects changes" {
+    provide { std.sys.Host } {
+        let tracker = json.obj([])
+        let work = "/tmp/klaude-short-skills"
+        let marker = kc.resolve("$work/$PROMPT_SKILL_MARKER")
+        let many: Vec<std.json.Value> = []
+        for i in 0..30 {
+            many.push(json.obj([
+                ("name", json.s("s$i")), ("location", json.s("user")),
+                ("description", json.s("long".repeat(150))), ("skill_path", json.s("/skills/s$i/SKILL.md")),
+            ]))
+        }
+        let first = skill_listing(mut tracker, work, many, [], 1000)
+        assert prompt_join_parts(first).contains("omitted")
+        json.set(mut tracker, marker, json.obj([("is_skill_listing", json.b(true))]))
+        assert skill_listing(mut tracker, work, many, [first], 1000).is_null()
+        json.set(mut many[0], "short_description", json.s("Use for docs"))
+        let update = skill_listing(mut tracker, work, many, [], 1000)
+        assert prompt_join_parts(update).contains("Updated skills: s0.")
+        assert prompt_join_parts(update).contains("Use for docs")
+        json.set(mut many[0], "base_dir", json.s("/companions"))
+        let moved = skill_listing(mut tracker, work, many, [], 1000)
+        assert prompt_join_parts(moved).contains("base_dir=\"/companions\"")
+        assert skill_listing(mut tracker, work, many, [], 1000).is_null()
+    }
+}

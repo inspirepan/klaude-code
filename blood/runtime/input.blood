@@ -164,7 +164,8 @@ pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.
         inputs.push(msg)
     }
     if !c.session.vanilla && !inputs.is_empty() {
-        for note in prompts.attachments(mut c.session.meta, c.session.home, previous, inputs) { c.record("DeveloperMessage", note) }
+        let limit = c.attachment_limit()
+        for note in prompts.attachments(mut c.session.meta, c.session.home, previous, inputs, limit) { c.record("DeveloperMessage", note) }
     }
     c.session.dirty = true
     c.save()
@@ -178,6 +179,7 @@ pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.E
         started: kc.now(), first_line: c.session.history.len(), baseline: json.get(c.session.meta, "file_change_summary"),
         cache: ctx.cache_restore(previous, sessions.replay_time(json.get(previous, "created_at"), -1.0))
     }
+    c.begin_changes(c.run.started)
     c.step.text = ""
     if c.surface == .Acp { c.acp.frames.push(acp.state(c.session.id, .Running)) }
     c.inject_tasks()

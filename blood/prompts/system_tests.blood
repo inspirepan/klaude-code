@@ -7,7 +7,11 @@ test "prompts route editing, vision, delegation and unattended roles" {
     let child = tool_names(gpt, "general-purpose", false)
     assert child.contains("apply_patch") && !child.contains("Agent") && !child.contains("Edit")
     let forked = tool_names(gpt, "general-purpose-fork-context", false)
-    assert forked.contains("apply_patch") && forked.contains("Agent")
+    assert forked.contains("apply_patch") && !forked.contains("Agent")
+    assert forked.contains("AskUserQuestion") && child.contains("AskUserQuestion")
+    assert !json.str(profile("general-purpose"), "invoker_summary").contains("cannot ask")
+    let finder = tool_names(gpt, "finder", false)
+    assert finder.len() == 3 && finder.contains("Bash") && finder.contains("ManageShell") && finder.contains("Read")
     json.set(mut gpt, "model_id", json.s("gpt-6.3-astra"))
     json.set(mut gpt, "supports_vision", json.b(false))
     json.set(mut gpt, "allow_user_interaction", json.b(false))
@@ -20,6 +24,7 @@ test "prompts route editing, vision, delegation and unattended roles" {
     assert !tool_names(gpt, "general-purpose-fork-context", false).contains("AskUserQuestion")
     let reviewer = tool_names(gpt, "code-reviewer", false)
     assert reviewer.contains("LookAt") && !reviewer.contains("apply_patch")
+    assert tool_names(gpt, "finder", false).contains("LookAt")
     let vanilla = tool_names(gpt, "main", true)
     assert vanilla.len() == 8 && vanilla.contains("Edit") && !vanilla.contains("LookAt")
     assert tool_names(gpt, "no-such-agent", false).is_empty()
@@ -27,6 +32,12 @@ test "prompts route editing, vision, delegation and unattended roles" {
 }
 
 test "prompts gate delegation and review advice on available tools" {
+    for role in ["general-purpose", "general-purpose-fork-context"] {
+        let strategy = tool_strategy(tool_names(.Null, role, false))
+        assert strategy.contains("MessagePeer") && !strategy.contains("Agent")
+        assert !strategy.contains("ManageTasks") && strategy.contains(PROMPT_EDIT_VALIDATION_LOOP_INST)
+    }
+    assert !tool_strategy(["Agent"]).contains("ManageTasks")
     assert !tool_strategy(["Read"]).contains(PROMPT_AGENT_FINDER_INST)
     assert !tool_strategy(["Read", "Agent"]).contains(PROMPT_AGENT_REVIEW_INST)
     assert tool_strategy(["apply_patch", "Agent"]).contains(PROMPT_AGENT_REVIEW_INST)
@@ -80,14 +91,35 @@ test "prompts load Markdown resources and substitute all placeholders" {
         std.sys.write_text("$home/.klaude/APPEND_SYSTEM.md", "user addendum")?
         std.sys.write_text("$work/.klaude/APPEND_SYSTEM.md", "project addendum")?
         let system = system_prompt(model, "main", home, work, false)
-        assert system.starts_with(kc.asset("prompts/system/base-system-prompt-gpt.md").trim())
+        assert system.starts_with(kc.asset("prompts/system/base-system-prompt.md").trim())
         assert system.contains("project addendum\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__")
         assert !system.contains("user addendum")
         assert system.contains("Today's Date: 2026-01-02")
         assert system.contains("Current directory is a jj repo")
         let finder = system_prompt(model, "finder", home, work, false)
         assert finder.contains("Workspace root: ") && finder.contains(PROMPT_SUB_AGENT_RESULT_PROMPT)
-        assert !finder.contains("project addendum") && !finder.contains(kc.PROMPT_BOUNDARY)
+        assert !finder.contains("project addendum") && !finder.contains("MessagePeer")
+        let parts = kc.llm_system_parts(finder)
+        assert parts.len() == 2 && !parts[0].contains(work) && parts[1].contains(work)
         assert system_prompt(model, "", home, work, true) == PROMPT_VANILLA_SYSTEM
+    }
+}
+
+test "main prompt is shared across model families and progress advice belongs to interactive sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let base = kc.asset("prompts/system/base-system-prompt.md").trim()
+        assert base != ""
+        for id in ["gpt-6.3-astra", "sonnet"] {
+            let model = json.obj([("model_id", json.s(id)), ("protocol", json.s("openai"))])
+            let system = system_prompt(model, "main", dir, dir, false)
+            assert system.starts_with(base) && system.contains("share brief progress")
+            assert !system.contains("commentary") && !system.contains("sequenceDiagram")
+            assert kc.llm_system_parts(system)[0].len <= 8000
+            json.set(mut model, "unattended", json.b(true))
+            assert !system_prompt(model, "main", dir, dir, false).contains("share brief progress")
+        }
     }
 }

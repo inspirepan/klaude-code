@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-31
+
+### Added
+
+- `klaude doctor` 可离线检查模型配置、凭据、ACP 入口和命令行依赖。`klaude run --wait --stats` 将用量写入标准错误，方便脚本读取回答。
+- `/changes` 展示本轮文件编辑和检查记录。改过文件时，耗时行会附上文件数、增删行数和检查结果。
+
+### Changed
+
+- 让角色提示词与实际工具权限保持一致，精简技能目录、工具声明和 Finder 的初始上下文。`/context` 与模型请求共用上下文规划。
+- 连续成功的只读探索会折叠，按 Ctrl-O 可展开。侧问在原位显示，失败的工具突出关键错误行，文件差异标出行内改动。
+- 输入时可按 Tab 接受匹配的续写建议。长输入框可滚动，文件候选会缩短长路径并突出匹配部分。
+
 ## [3.0.1] - 2026-12-31
 
 ### Fixed
@@ -3045,7 +3058,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - centralize constants into dedicated module (`06e26ec`)
 - simplify skill loading by consolidating directory management (`586edf2`)
 
-[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v3.0.1...HEAD
+[Unreleased]: https://github.com/inspirepan/klaude-code/compare/v3.0.2...HEAD
+[3.0.2]: https://github.com/inspirepan/klaude-code/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/inspirepan/klaude-code/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/inspirepan/klaude-code/compare/v2.45.0...v3.0.0
 [2.45.0]: https://github.com/inspirepan/klaude-code/compare/v2.44.0...v2.45.0

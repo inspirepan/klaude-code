@@ -1,0 +1,38 @@
+namespace sessions
+
+priv struct SideAnchor { line: u64, order: u64, id: str }
+
+pub fn terminal_history(home: str, meta: std.json.Value, events: Vec<std.json.Value>, tree: bool) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<u64> = if tree { [] } else { scan(events).active }
+    let rows = if tree { replay(home, meta, events) } else { lines.map { line => events[line].clone() } }
+    let anchors: Vec<SideAnchor> = []
+    let main = json.str(meta, "id")
+    for i in 0..rows.len() {
+        let kind = json.str(rows[i], "type")
+        if kind != "SideQuestionEntry" && kind != "SideQuestionEvent" { continue }
+        if tree && json.str(json.get(rows[i], "data"), "session_id") != main { continue }
+        let line = if tree { json.u64(rows[i], "line_index") } else { lines[i] }
+        let data = json.get(events[line], "data")
+        let .Some(at) = json.get(data, "asked_at_line").as_u64() else { continue }
+        let id = json.str(data, "request_id")
+        if id != "" && at <= line { anchors.push(SideAnchor { line: at, order: json.u64(data, "asked_order"), id }) }
+    }
+    if anchors.is_empty() { return rows }
+    anchors.sort_by { a, b => if a.line == b.line { a.order.cmp(b.order) } else { a.line.cmp(b.line) } }
+    let output: Vec<std.json.Value> = []
+    let i = 0u64
+    let next = 0u64
+    for row in move rows {
+        if next < anchors.len() && (!tree || json.str(json.get(row, "data"), "session_id") == main) {
+            let line = if tree { json.u64(row, "line_index") } else { lines[i] }
+            while next < anchors.len() && anchors[next].line <= line {
+                output.push(json.obj([("type", json.s("SideQuestionStarted")), ("request_id", json.s(anchors[next].id))]))
+                next += 1
+            }
+        }
+        output.push(move row)
+        i += 1
+    }
+    output
+}

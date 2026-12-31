@@ -137,12 +137,7 @@ priv fn tui_change_counts(added: u64, removed: u64, theme: TuiTheme) -> str {
 
 priv fn tui_agent_changes(mut rows: Vec<str>, files: Vec<std.json.Value>, style: TuiStyle, marker: str) {
     if files.is_empty() { return }
-    let added = 0u64
-    let removed = 0u64
-    for file in files {
-        added = added.saturating_add(json.u64(file, "added"))
-        removed = removed.saturating_add(json.u64(file, "removed"))
-    }
+    let (added, removed) = flow.change_counts(files)
     let label = if files.len() == 1 { "1 file" } else { "${files.len()} files" }
     rows.push("$marker  ± $label${tui_change_counts(added, removed, style.theme)}")
     let width = style.width.saturating_sub(6)
@@ -261,4 +256,22 @@ priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>
         }
     }
     rows
+}
+
+pub fn turn_changes(report: flow.TurnChanges, cwd: str, width: u64) -> str {
+    let style = TuiStyle { work_dir: cwd.clone(), width, theme: .Plain }
+    let rows: Vec<str> = ["this turn"]
+    if report.files.is_empty() { rows.push("  no recorded file changes") }
+    else { tui_agent_changes(mut rows, report.files, style, "") }
+    if report.checks.is_empty() { rows.push("  no recorded checks") }
+    for check in report.checks {
+        let state = match check.1 {
+            .Completed => "passed",
+            .TimedOut => "timed out",
+            .Lost => "unknown",
+            _ => shell.status(check.1),
+        }
+        rows.push("  $state  ${check.0}")
+    }
+    std.text.join(rows, "\n")
 }

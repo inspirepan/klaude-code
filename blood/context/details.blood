@@ -120,9 +120,11 @@ priv fn ctx_leak(line: str) -> bool {
 
 priv fn ctx_strip_continuation(summary: str) -> str {
     let out = std.text.trim_end(summary)
-    while out.ends_with(CTX_COMPACTION_CONTINUATION_INSTRUCTION) {
-        let index = out.len() - CTX_COMPACTION_CONTINUATION_INSTRUCTION.len()
-        out = std.text.trim_end(out[0..index])
+    let legacy = "Continue the task from the current conversation state. Do not stop because of this summary; keep going with the user's latest request."
+    loop {
+        let suffix = if out.ends_with(legacy) { legacy } else { CTX_COMPACTION_CONTINUATION_INSTRUCTION }
+        if !out.ends_with(suffix) { break }
+        out = std.text.trim_end(out[0..out.len() - suffix.len()])
     }
     out
 }

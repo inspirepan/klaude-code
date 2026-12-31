@@ -1,0 +1,56 @@
+namespace tui
+
+priv fn tui_error_priority(line: str) -> u64 {
+    let s = std.text.lower(line)
+    if s.starts_with("timeout after ") || s.starts_with("--- fail:") { return 4 }
+    if s.contains("error:") || s.starts_with("error[") || s.starts_with("error ") || s.contains("fatal:")
+        || s.contains("panic:") || s.contains("exception:") || s.contains("permission denied") || s.contains("not found") { return 3 }
+    if s.contains("failed") || s.starts_with("fail") { return 2 }
+    for i in 1..s.len() {
+        if s.byte(i - 1) == 58 && s.byte(i) >= 48 && s.byte(i) <= 57 { return 1 }
+    }
+    0
+}
+
+priv fn tui_error_preview(result: str, bash: bool, exit_code: i64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let stderr = false
+    let split = 0u64
+    let best = 0u64
+    let score = 0u64
+    for raw in result.lines() {
+        let line = raw.trim()
+        line = line.strip_prefix("<tool_use_error>") ?? line
+        line = line.strip_suffix("</tool_use_error>") ?? line
+        if line == "" || line.starts_with("<system-reminder>Output truncated") || (line.starts_with("<...") && line.ends_with(" omitted...>")) { continue }
+        if bash {
+            if line == "Command exited with code $exit_code" || line == "[stdout]" || line == "[stdout before timeout]" { continue }
+            if line == "[stderr]" || line == "[stderr before timeout]" {
+                stderr = true
+                split = lines.len()
+                continue
+            }
+            let rank = tui_error_priority(line) * 2 + (if stderr { 1 } else { 0 })
+            if rank > score { best = lines.len(); score = rank }
+        }
+        lines.push(line)
+    }
+    let start = if stderr && best >= split { split } else { 0 }
+    let end = if stderr && best < split { split } else { lines.len() }
+    if bash && score < 2 { best = tui_max(start, end.saturating_sub(3)) }
+    let preview: Vec<str> = []
+    let before = best
+    while before > tui_max(start, best.saturating_sub(3)) {
+        before -= 1
+        let line = lines[before]
+        if (line.starts_with("File \"") && line.contains(", line ")) || tui_error_priority(line) == 1 {
+            preview.push(line.clone())
+            break
+        }
+    }
+    for i in best..end {
+        if !preview.contains(lines[i]) { preview.push(lines[i].clone()) }
+        if preview.len() == 3 { break }
+    }
+    preview
+}

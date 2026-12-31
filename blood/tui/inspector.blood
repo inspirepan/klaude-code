@@ -270,6 +270,8 @@ priv fn tui_inspect_symbol(item: flow.Allocation) -> str {
         .Memory => "●"
         .Skills => "▲"
         .Messages => "█"
+        .Mcp => "□"
+        .Results => "▤"
         .Reserve => "▒"
         .Free => "·"
     }

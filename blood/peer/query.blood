@@ -139,9 +139,35 @@ priv fn peer_query_request(op: str, id: str, params: std.json.Value) -> std.json
     request
 }
 
+priv fn peer_run_stats(events: Vec<std.json.Value>, message: str) -> std.json.Value {
+    let started = false
+    let total = json.obj([])
+    let tools = 0u64
+    for row in events {
+        let .Some(data) = row.get_view("data") else { continue }
+        let kind = sessions.entry_kind(row)
+        if kind == "UserMessage" {
+            if started && (sessions.operator_input(data) || json.str(data, "source") == "peer_message") { break }
+            if message == "" || json.str(data, "id") == message { started = true }
+        }
+        if !started { continue }
+        if kind == "ToolResultMessage" { tools += 1 }
+        if kind == "AssistantMessage" && data.get_view("usage") is .Some(usage) && usage.is_object() {
+            tokens.merge(mut total, usage)
+        }
+    }
+    if !started { return .Null }
+    json.set(mut total, "tools", json.u(tools))
+    total
+}
+
 pub fn query(home: str, op: str, params: std.json.Value) -> std.json.Value
     needs { PeerRuntime } {
     if !std.path.is_abs(home) { return peer_error("Cannot determine the home directory.") }
+    if op == "run-stats" {
+        let .Some(dir) = sessions.locate(home, json.str(params, "session_id")) else { return .Null }
+        return peer_run_stats(sessions.events(dir), json.str(params, "message_id"))
+    }
     let server = Server { local: PeerIdentity { home: home.clone() } }
     let records = peer_online(mut server)
     let online = peer_index(records)

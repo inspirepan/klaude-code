@@ -34,6 +34,8 @@ test "context rewind matches the selected user verbatim and projects the prior s
         let text = ctx_test_prompt(standalone)
         assert standalone.request.label() == "fallback" && !text.contains("old prefix")
         assert text.contains("previous rewind notes") && text.contains("<conversation>")
+        assert text.contains("<pivot-user-message>\n${std.text.repeat("中", 400)}...(truncated)\n</pivot-user-message>")
+        assert !text.contains("__SCOPE_NOTE__") && !text.contains("__PIVOT_QUOTE__")
         assert !json.has(json.get(ctx_test_complete(standalone, answer, .Null), "data"), "cache_hit_rate")
         let .Some(all) = plan_summary(rows, ctx_test_source(model), .Rewind(-1)) else { assert false; return }
         assert ctx_test_prompt(all).contains("(session start)") && ctx_test_prompt(all).contains("old prefix")
@@ -65,6 +67,8 @@ test "context handoff keeps the requested goal and raw file operations after ear
         let .Some(fallback) = plan_summary(rows, ctx_test_source(model), .Handoff, "pass to team", compact) else { assert false; return }
         assert fallback.request.fallback() && fallback.request.input.prompt.tools.is_empty()
         assert ctx_test_prompt(fallback).contains("prior summary") && !ctx_test_prompt(fallback).contains("discarded")
+        assert ctx_test_prompt(fallback).contains(ctx_test_prompt(plan))
+        assert ctx_test_prompt(plan).contains("<goal>\npass to team\n</goal>")
         let measured = Answer { text: "summary", cache_rate: .Some(0.75) }
         assert ctx_fork_rate(plan, measured) == .Some(0.75)
         assert ctx_fork_rate(fallback, measured).is_none()

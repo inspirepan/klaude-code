@@ -24,3 +24,72 @@ test "turn billing follows reported routes without changing model selection or d
         assert c.model.current.encode() == model.encode()
     }
 }
+
+test "turn changes include partial writes and only checks started this turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/sessions/main")?
+        let c = Chat {
+            surface: .Terminal, step: .{ stream: llm.new_stream(.Null) },
+            session: .{ home: "/home", id: "main", cwd: "/work", dir: "/sessions/main", agent: "main", meta: json.obj([]) },
+            run: .{ started: 2.0 }
+        }
+        c.record("TaskFileChangeSummaryEntry", json.parse(r#"{"files":[{"path":"/work/old"}]}"#))
+        c.begin_changes(2.0)
+        let summary = files.empty_summary()
+        files.merge_changes(mut summary, [json.parse(r#"{"path":"/work/new","created":true,"added":2}"#)])
+        json.set(mut c.session.meta, "file_change_summary", summary)
+        let commands: Vec<(str, shell.Status, f64)> = [
+            ("make test", shell.Status.Completed, 1.0), ("go test ./...", shell.Status.Failed, 4.0),
+            ("uv run pytest -q", shell.Status.Completed, 3.0), ("git status", shell.Status.Completed, 5.0),
+        ]
+        for (cmd, state, start) in commands {
+            let item = shell.Snapshot { command: cmd.clone(), status: state, started_at: start,
+                task_id: "0123456789abcdef0123456789abcdef", session_id: "main" }
+            let .Some(task) = shell.restore(shell.snapshot_wire(item), c.session.dir) else { assert false; return }
+            c.jobs.shells.push(move task)
+        }
+        let live = c.changes()
+        assert live.files.len() == 1 && json.str(live.files[0], "path") == "/work/new"
+        assert live.checks.len() == 2 && live.checks[0].0 == "uv run pytest" && live.checks[1].1 == .Failed
+        c.turn_metadata(.Interrupted("user_interrupt"))
+        let done = c.changes()
+        assert done.files.len() == 1 && json.u64(done.files[0], "added") == 2
+        c.begin_changes(6.0)
+        assert c.changes().files.is_empty() && c.changes().checks.is_empty()
+    }
+}
+
+test "turn numbers use the latest attempt per command and never record command arguments" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/sessions/main")?
+        let c = Chat {
+            surface: .Terminal, step: .{ stream: llm.new_stream(.Null) },
+            session: .{ home: "/home", id: "main", cwd: "/work", dir: "/sessions/main", agent: "main", meta: json.obj([]) },
+            run: .{ started: 2.0 }
+        }
+        let changes: Vec<std.json.Value> = [json.parse(r#"{"path":"client.go","added":1,"removed":1}"#),
+            json.parse(r#"{"path":"client_test.go","added":2,"removed":1}"#)]
+        let summary = files.empty_summary()
+        files.merge_changes(mut summary, changes)
+        json.set(mut c.session.meta, "file_change_summary", summary)
+        let commands: Vec<(str, shell.Status, f64)> = [
+            ("make lint", shell.Status.Failed, 1.0), ("go test ./client", shell.Status.Failed, 2.0),
+            ("go test ./other", shell.Status.Completed, 3.0), ("go test ./client", shell.Status.Completed, 4.0)
+        ]
+        for (cmd, state, start) in commands {
+            let item = shell.Snapshot { command: cmd.clone(), status: state, started_at: start,
+                task_id: "0123456789abcdef0123456789abcdef", session_id: "main" }
+            let .Some(task) = shell.restore(shell.snapshot_wire(item), c.session.dir) else { assert false; return }
+            c.jobs.shells.push(move task)
+            if start == 3.0 { assert json.str(turn_totals(c, 2.0, changes), "test") == "failed" }
+        }
+        c.turn_metadata(.Completed)
+        let totals = json.get(json.get(c.session.history[0], "data"), "changes")
+        assert json.u64(totals, "files") == 2 && json.u64(totals, "added") == 3 && json.u64(totals, "removed") == 2
+        assert json.str(totals, "test") == "passed" && !totals.encode().contains("client")
+        c.run.started = 5.0
+        c.run.baseline = summary.clone()
+        c.turn_metadata(.Completed)
+        assert !json.has(json.get(c.session.history[2], "data"), "changes")
+    }
+}

@@ -27,6 +27,7 @@ priv struct HeadRun {
     @cli.Command(last_wins: true, allow_hyphen_values: true) group: Option<str>,
     @cli.Command(last_wins: true, allow_hyphen_values: true) session: Option<str>,
     wait: bool,
+    stats: bool,
     @cli.Command(last_wins: true, allow_hyphen_values: true) timeout: Option<f64>,
     json: bool,
 }

@@ -1,0 +1,73 @@
+namespace tui
+
+test "path rows fold middle directories and insert the original quoted path" {
+    let path = "src/long folder/deep/lib/tool.py"
+    let menu = provide { std.sys.MemFs } { tui_file_completions("/work", [path.clone()], "@tool", 0) }
+    let size = TuiSize { cols: 19 }
+    assert tui_completion_rows(menu, .Plain, size) == ["→ src/…/lib/tool.py"]
+    assert tui_compact_path(path, 9) == "…/tool.py"
+    assert tui_compact_path(path, 7) == "tool.py"
+    assert tui_compact_path("src/long folder/deep/lib/", 10) == "src/…/lib/"
+    let editor = TuiEditor { text: "@tool", cursor: 5 }
+    assert !tui_accept_completion(mut editor, menu)
+    assert editor.text == "@\"src/long folder/deep/lib/tool.py\" "
+}
+
+test "filename clipping keeps graphemes and suffixes at narrow widths" {
+    assert tui_compact_path("src/abcdefghijkl.blood", 10) == "abc….blood"
+    assert tui_compact_path("src/abcdefghijkl.blood", 7) == "….blood"
+    assert tui_compact_path("src/index.abcdefghijk", 6) == "in…ijk"
+    assert tui_compact_path("src/程序测试文件.py", 8) == "程…件.py"
+    assert tui_compact_path("src/ééééééé.md", 5) == "é….md"
+    let menu = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["中文/子目录/程序测试文件.py", "中文/测试/👩‍💻程序工具.py"], "@程py", 0)
+    }
+    assert menu.entries.len() == 2
+    for cols in 0u64..40 {
+        let size = TuiSize { cols }
+        let plain = tui_completion_rows(menu, .Plain, size)
+        for theme in [TuiTheme.Light, .Dark] {
+            let rows = tui_completion_rows(menu, theme, size)
+            for i in 0..rows.len() {
+                assert tui_width(rows[i]) <= cols
+                assert tui_plain(rows[i]) == plain[i]
+            }
+        }
+    }
+}
+
+test "path matches emphasize visible hits in both selected and unselected rows" {
+    let menu = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["tool/Tool.py", "tool/Tooling.py"], "@tool", 0)
+    }
+    for theme in [TuiTheme.Light, .Dark] {
+        let rows = tui_completion_rows(menu, theme, TuiSize {})
+        assert rows[0].contains(tui_paint(theme, .BoldGreen, "Tool"))
+        assert rows[0].contains(tui_paint(theme, .Green, ".py"))
+        assert rows[1].contains(tui_paint(theme, .Grey, "tool/"))
+        assert rows[1].contains(tui_paint(theme, .Bold, "Tool"))
+    }
+    let fuzzy = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["src/工具/配置说明.md", "src/工具/说明.md"], "@具说", 0)
+    }
+    let rows = tui_completion_rows(fuzzy, .Dark, TuiSize {})
+    assert rows[0].contains(tui_paint(.Dark, .BoldGreen, "具"))
+    assert rows[0].contains(tui_paint(.Dark, .BoldGreen, "说"))
+    assert rows[1].contains(tui_paint(.Dark, .BoldGrey, "具"))
+    assert rows[1].contains(tui_paint(.Dark, .Bold, "说"))
+}
+
+test "path hits stay aligned after folding and clipping" {
+    let menu = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["src/ẞ/İstanbul.py"], "@i̇st", 0)
+    }
+    let row = tui_completion_rows(menu, .Dark, TuiSize { cols: 15 })[0]
+    assert row.contains(tui_paint(.Dark, .BoldGreen, "İst"))
+    assert tui_plain(row) == "→ …/İstanbul.py"
+    let suffix = provide { std.sys.MemFs } {
+        tui_file_completions("/work", ["src/abcdefghijkl.blood"], "@blood", 0)
+    }
+    let clipped = tui_completion_rows(suffix, .Light, TuiSize { cols: 12 })[0]
+    assert clipped.contains(tui_paint(.Light, .BoldGreen, "blood"))
+    assert tui_plain(clipped) == "→ abc….blood"
+}

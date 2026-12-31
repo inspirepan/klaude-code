@@ -274,3 +274,41 @@ test "copy numbers search newest first and skip duplicate code, child agents and
     assert reply.items.len() == 2 && reply.items[1].id == "first"
     assert outputs.commas(1234567) == "1,234,567"
 }
+
+test "assistant highlights only short plain strong phrases and keeps the original text" {
+    for theme in [TuiTheme.Light, TuiTheme.Dark] {
+        let style = TuiStyle { theme, width: 96 }
+        let tone = tui_sgr(theme, .Highlight)
+        let skip = "# **Heading**\n\n> **quote**\n\n[**link**](https://example.com) **a `code` span** **12345678901234567890123456789012345678901**"
+        assert !std.text.join(tui_markdown(skip, style, "●"), "\n").contains(tone)
+        let source = "结论 **已经修好**。\n\n**tests passed** and **more**"
+        let rows = tui_markdown(source, style, "●")
+        assert rows[0].contains("${tone}已经修好")
+        assert rows[2].contains("${tone}tests") && rows[2].contains("${tone}passed")
+        assert rows[2].contains("\x1b[1mmore")
+        assert !std.text.join(tui_markdown(source, style, " "), "\n").contains(tone)
+        style.theme = .Plain
+        let plain = tui_markdown(source, style, "●")
+        for i in 0..rows.len() { assert tui_plain(rows[i]) == plain[i] }
+    }
+}
+
+test "unmarked paragraphs inside a side question share the same left margin" {
+    let style = TuiStyle { theme: .Plain, width: 16 }
+    assert tui_markdown("first\n\nsecond\n\nthird", style, "") == ["first", "", "second", "", "third"]
+}
+
+test "highlight limits are stable across streaming previews and reflow" {
+    let style = TuiStyle { theme: .Dark, width: 28 }
+    let cache = TuiLiveMarkdown {}
+    let text = ""
+    for part in ["**重", "点**\n\n", "**second", " phrase**\n\n", "**third**"] {
+        text.push(part)
+        tui_live_markdown(mut cache, text, style, false)
+        assert cache.rows == tui_markdown(text, style, "●")
+    }
+    style.width = 9
+    tui_live_markdown(mut cache, text, style, true)
+    assert cache.rows == tui_markdown(text, style, "●")
+    for row in cache.rows { assert tui_width(row) <= style.width }
+}

@@ -8,6 +8,8 @@ priv struct TuiInline {
     col: u64 = 0
     spaces: u64 = 0
     bold: u64 = 0
+    highlights: u64 = 0
+    highlight: bool = false
     italic: u64 = 0
     strike: u64 = 0
     href: str = ""
@@ -33,7 +35,7 @@ priv fn tui_inline_piece(mut out: TuiInline, text: str, code: bool) {
     let href = styled && out.href != ""
     let attrs = styled && (out.bold != 0 || out.italic != 0 || out.strike != 0 || href)
     if href { out.line.push("\x1b]8;;${out.href}\x1b\\\x1b[4m") }
-    if styled && out.bold != 0 { out.line.push("\x1b[1m") }
+    if styled && out.bold != 0 { out.line.push(tui_sgr(out.theme, if out.highlight { .Highlight } else { .Bold })) }
     if styled && out.italic != 0 { out.line.push("\x1b[3m") }
     if styled && out.strike != 0 { out.line.push("\x1b[9m") }
     if code { out.line.push(tui_paint(out.theme, .Cyan, text)) } else { out.line.push(text) }
@@ -89,7 +91,9 @@ priv fn tui_inline_text(mut out: TuiInline, text: str, code: bool) {
         if out.col > 0 && out.spaces > 0 {
             if out.col + out.spaces >= out.width { tui_inline_line(mut out) }
             else {
-                out.line.push(std.text.repeat(" ", out.spaces))
+                let gap = std.text.repeat(" ", out.spaces)
+                if out.highlight && at > 0 { out.line.push(tui_paint(out.theme, .Highlight, gap)) }
+                else { out.line.push(gap) }
                 out.col += out.spaces
             }
         }
@@ -164,11 +168,28 @@ priv fn tui_inline_event(mut out: TuiInline, event: md.Inline) {
     }
 }
 
-priv fn tui_inlines(mut parser: md.Inlines, text: [u8], width: u64, theme: TuiTheme) -> Vec<str> {
-    let out = TuiInline { width: tui_max(1, width), theme }
-    parser.parse(text) { event => tui_inline_event(mut out, event) }
+priv fn tui_inlines(mut parser: md.Inlines, text: [u8], width: u64, theme: TuiTheme, remaining: u64 = 0) -> TuiInline {
+    let out = TuiInline { width: tui_max(1, width), theme, highlights: remaining }
+    let candidate = false
+    let pending = ""
+    parser.parse(text) { event =>
+        if pending != "" {
+            out.highlight = event is .Close { tag: .Strong }
+            if out.highlight { out.highlights -= 1 }
+            tui_inline_text(mut out, pending, false)
+            out.highlight = false
+            pending = ""
+        }
+        if candidate && event is .Text { text: bytes } {
+            let phrase = tui_single(std.text.from_utf8_lossy(bytes))
+            if std.text.str_width(phrase) <= 40 { pending = move phrase }
+        }
+        candidate = out.highlights > 0 && out.bold == 0 && out.href == "" && out.image == "" &&
+            out.strike == 0 && out.italic == 0 && event is .Open { tag: .Strong }
+        if pending == "" { tui_inline_event(mut out, event) }
+    }
     if out.line != "" || out.lines.is_empty() { tui_inline_line(mut out) }
-    out.lines
+    out
 }
 
 priv fn tui_table_cell(mut parser: md.Inlines, text: [u8], theme: TuiTheme) -> str {

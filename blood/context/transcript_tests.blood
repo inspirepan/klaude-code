@@ -38,6 +38,33 @@ test "context summary preserves only real recent instructions and removes compac
     assert ctx_clean_summary("## Constraints & Preferences\n- Do not call any tools") == "## Constraints & Preferences\n- Do not call any tools"
 }
 
+test "context checkpoint updates preserve later corrections across fork and standalone retry" {
+    let legacy = "Continue the task from the current conversation state. Do not stop because of this summary; keep going with the user's latest request."
+    let old = "## Goal\nShip today."
+    assert ctx_clean_summary("$old\n\n$legacy\n\n$CTX_COMPACTION_CONTINUATION_INSTRUCTION") == old
+    let model = ctx_test_model()
+    let correction = "Cancel the release. Only run local checks."
+    let rows: Vec<std.json.Value> = [
+        ctx_test_user("discarded"),
+        ctx_test_row("CompactionEntry", json.obj([("summary", json.s("$old\n\n$legacy")), ("first_kept_index", json.u(1))])),
+        ctx_test_user(correction), ctx_test_assistant("Local checks passed."),
+        ctx_test_user(std.text.repeat("tail ", 2000)),
+    ]
+    let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Manual, "local checks") else { assert false; return }
+    assert plan.request.label() == "fork"
+    let messages = plan.request.input.messages
+    assert kc.session_text(messages[0]).contains(old) && kc.session_text(messages[1]) == correction
+    assert ctx_test_prompt(plan).contains(CTX_CHECKPOINT)
+    assert plan.retry(rows, model, "length", "")
+    assert plan.request.label() == "summary"
+    let prompt = ctx_test_prompt(plan)
+    assert prompt.contains("<previous-summary>\n$old\n</previous-summary>") && !prompt.contains(legacy)
+    assert prompt.contains(correction) && prompt.contains("Local checks passed.")
+    assert prompt.contains(CTX_CHECKPOINT) && prompt.ends_with("Additional focus: local checks")
+    assert !prompt.contains("discarded") && !prompt.contains("tail tail")
+    assert plan.preserved == "<user-messages>\n- $correction\n</user-messages>"
+}
+
 test "context small summarizer drops tool chatter before operator text or checkpoint" {
     let rows: Vec<std.json.Value> = [
         ctx_test_user("discarded"),

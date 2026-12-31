@@ -159,13 +159,17 @@ priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
 }
 
 priv fn ui_history(c: runtime.Chat) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let tree = false
+    let anchored = false
     for event in c.session.history {
         let kind = sessions.entry_kind(event)
-        if kind == "SpawnSubAgentEntry" ||
-            (kind == "ToolResultMessage" && event.get_view("data") is .Some(data) && sessions.result_child(data) != "") {
-            return sessions.replay(c.session.home, c.session.meta, c.session.history)
-        }
+        if kind == "SideQuestionEntry" && event.get_view("data") is .Some(data) && json.has(data, "asked_at_line") { anchored = true }
+        if !tree && (kind == "SpawnSubAgentEntry" ||
+            (kind == "ToolResultMessage" && event.get_view("data") is .Some(data) && sessions.result_child(data) != "")) { tree = true }
+        if anchored && tree { break }
     }
+    if anchored { return sessions.terminal_history(c.session.home, c.session.meta, c.session.history, tree) }
+    if tree { return sessions.replay(c.session.home, c.session.meta, c.session.history) }
     sessions.history(c.session.history)
 }
 
@@ -232,6 +236,8 @@ priv fn submit_ui(mut c: runtime.Chat, mut ui: tui.Tui, input: tui.Submission) n
     if error != "" {
         c.notify(error, true)
         if tui.can_retract(ui) { tui.prefill(mut ui, input.text) }
+    } else if input.follow_up && !input.continuation {
+        tui.shortcut_used(mut ui, .Follow)
     }
 }
 

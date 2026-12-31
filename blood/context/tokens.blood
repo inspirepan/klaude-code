@@ -82,9 +82,9 @@ priv fn ctx_tool_tokens(tool: std.json.Value) -> u64 {
     + text_tokens(kc.tool_parameters(tool).encode())
 }
 
-pub fn estimate(messages: Vec<std.json.Value>) -> u64 {
+pub fn estimate(messages: Vec<std.json.Value>, vision: bool = true) -> u64 {
     let total: u64 = 0
-    for m in messages { total += ctx_message_tokens(m, true) }
+    for m in messages { total += ctx_message_tokens(m, vision) }
     total
 }
 
@@ -92,8 +92,7 @@ pub fn input_tokens(messages: Vec<std.json.Value>, model: std.json.Value, prompt
     let total = text_tokens(prompt.system)
     for tool in prompt.tools { total += ctx_tool_tokens(tool) }
     let vision = json.get(model, "supports_vision").as_bool() ?? true
-    for m in messages { total += ctx_message_tokens(m, vision) }
-    total
+    total + estimate(messages, vision)
 }
 
 priv fn ctx_thinking_budget(model: std.json.Value) -> u64 {

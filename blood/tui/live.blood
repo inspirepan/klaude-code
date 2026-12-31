@@ -40,6 +40,7 @@ pub struct Live {
 
 pub fn live(mut ui: Tui, busy: bool, move state: Live) {
     set_busy(mut ui, busy)
+    if ui.tape.pending_side.len() > 0 { state.side.clear() }
     if ui.live == state { return }
     if ui.live.model != state.model { ui.style.model = state.model.render(.Plain) }
     ui.live = move state

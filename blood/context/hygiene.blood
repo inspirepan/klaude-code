@@ -217,3 +217,29 @@ pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool) -> Proje
     let projected = ctx_apply_edits(move messages, edits)
     Projection { messages: move projected, entries: move entries, saved_chars: saved }
 }
+
+pub struct ContextPlan {
+    pub messages: Vec<std.json.Value>
+    pub entries: Vec<std.json.Value>
+    pub tokens: u64
+    pub budget: Budget
+}
+
+pub fn plan_input(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt,
+                  options: BudgetOptions = BudgetOptions {}, pending: Vec<std.json.Value> = []) -> ContextPlan
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let view = hygiene(events, json.str(model, "work_dir"), false)
+    view.messages.append_cloned(pending)
+    let count = input_tokens(view.messages, model, prompt)
+    let budget = measure_budget(model, count, options)
+    if budget.should_compact {
+        let pruned = hygiene(events, json.str(model, "work_dir"), true)
+        if pruned.saved_chars > 0 {
+            view = move pruned
+            view.messages.append_cloned(pending)
+            count = input_tokens(view.messages, model, prompt)
+            budget = measure_budget(model, count, options)
+        }
+    }
+    ContextPlan { messages: move view.messages, entries: move view.entries, tokens: count, budget }
+}

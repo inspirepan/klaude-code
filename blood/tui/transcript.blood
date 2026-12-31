@@ -36,6 +36,7 @@ priv struct TuiTape {
     shell_lines: u64 = 0
     reported: Set<str> = Set.new()
     child_calls: Map<str, Vec<u64>> = Map.new()
+    pending_side: Map<str, u64> = Map.new()
     entries: Vec<TuiEntry> = []
     live: Vec<TuiStream> = [TuiStream {}]
     calls: Vec<TuiEntry> = []
@@ -310,9 +311,17 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
         }
         "TodoChangeEvent" | "todos" => tape.entries.push(TuiEntry { kind: .Todo, child, data })
         "TaskFileChangeSummaryEntry" | "TaskFileChangeSummaryEvent" if child == "" => tui_flush(mut tape, child)
+        "SideQuestionStarted" => {
+            tape.pending_side.put(json.str(data, "request_id"), tape.entries.len())
+            tape.entries.push(TuiEntry { kind: .SideQuestion })
+        }
         "SideQuestionEvent" | "SideQuestionEntry" | "btw" => {
             let text = strings.or_else(json.str(data, "answer"), tui_content(data))
-            tape.entries.push(TuiEntry { kind: .SideQuestion, child, data, text })
+            let id = json.str(data, "request_id")
+            let row = TuiEntry { kind: .SideQuestion, child, data, text }
+            if row.child == "" && tape.pending_side.remove(id) is .Some(index) {
+                tape.entries[index] = move row
+            } else { tape.entries.push(move row) }
         }
         _ => ()
     }

@@ -1,0 +1,102 @@
+namespace tui
+
+priv fn tui_explore_fixture() -> Vec<std.json.Value> {
+    json.items(json.parse(r#"[
+        {"type":"tool","name":"Read","call_id":"a","args":{"file_path":"first.blood"}},
+        {"type":"tool_result","call_id":"a","status":"success","ui_extra":{"type":"read_preview"}},
+        {"type":"tool","name":"Bash","call_id":"b","args":{"command":"rg -n entry src"}},
+        {"type":"tool_result","call_id":"b","status":"success","ui_extra":{"type":"bash","exit_code":0}},
+        {"type":"tool","name":"Bash","call_id":"c","args":{"command":"ls 目录"}},
+        {"type":"tool_result","call_id":"c","status":"success","exit_code":0}
+    ]"#))
+}
+
+test "live exploration groups at three, keeps active targets and replays the original order" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.viewport.active = true
+        ui.style.theme = .Plain
+        ui.status = json.parse(r#"{"welcome":false}"#)
+        ui.busy = true
+        let term = vt.Terminal.new(24, 80)
+        let events = tui_explore_fixture()
+        for i in 0..events.len() {
+            apply_event(mut ui, .Protocol(events[i].clone()))
+            term.feed_str(tui_alt_frame(mut ui, i + 1))
+            if i == 3 {
+                assert tui_grid_contains(term, "first.blood") && tui_grid_contains(term, "rg -n entry")
+                assert !tui_grid_contains(term, "explored")
+            }
+        }
+        assert term.row_text(0).contains("1 read · 1 search · 1 listing · ls 目录")
+        assert !tui_grid_contains(term, "first.blood")
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","name":"Read","call_id":"d","args":{"file_path":"active.blood"}}"#)))
+        term.feed_str(tui_alt_frame(mut ui, 7))
+        assert term.row_text(0).contains("explored") && term.row_text(1).contains("active.blood")
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool_result","call_id":"d","status":"error","text":"denied"}"#)))
+        ui.busy = false
+        term.feed_str(tui_alt_frame(mut ui, 8))
+        assert ui.viewport.starts == [0, 0, 0, 1]
+        assert term.row_text(0).contains("explored") && !term.row_text(0).contains("目录")
+        assert term.row_text(1).contains("denied")
+        ui.style.expanded = true
+        ui.screen.replay = true
+        term.feed_str(tui_alt_frame(mut ui, 9))
+        assert !tui_grid_contains(term, "explored")
+        assert term.row_text(0).contains("first.blood") && term.row_text(2).contains("rg -n entry")
+        assert term.row_text(4).contains("ls 目录") && term.row_text(5).contains("active.blood")
+        history(mut ui, events)
+        ui.style.expanded = false
+        tui_resize(mut ui, TuiSize { cols: 24, rows: 20 })
+        let _ = tui_alt_frame(mut ui, 10)
+        assert ui.viewport.rows.len() == 1 && ui.viewport.rows[0].contains("3 tools")
+        assert tui_width(ui.viewport.rows[0]) <= 24
+    }
+}
+
+test "inline streaming commits only the final exploration row" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.status = json.parse(r#"{"welcome":false}"#)
+        ui.busy = true
+        let term = vt.Terminal.new(24, 80)
+        for event in tui_explore_fixture() {
+            apply_event(mut ui, .Protocol(event.clone()))
+            term.feed_str(tui_frame(mut ui, 1))
+        }
+        assert tui_grid_contains(term, "explored") && !tui_grid_contains(term, "first.blood")
+        ui.busy = false
+        term.feed_str(tui_frame(mut ui, 2))
+        assert ui.screen.occupied == 1 && term.row_text(0).contains("explored")
+        assert !tui_frame(mut ui, 3).contains("explored")
+    }
+}
+
+test "only successful foreground reads and simple searches enter exploration" {
+    let run = TuiExploration {}
+    let data = json.parse(r#"{"status":"success","ui_extra":{"type":"bash","exit_code":0}}"#)
+    let entry = TuiEntry { kind: .Tool, name: "Bash", data }
+    for command in ["rg foo && mv a b", "ls > out", "ls `touch file`", "rg --pre=foo x", "rg x | tee log", "sed -i x", "custom"] {
+        entry.args = json.obj([("command", json.s(command))])
+        assert !tui_record_exploration(mut run, entry)
+    }
+    entry.args = json.parse(r#"{"command":"rg foo"}"#)
+    for result in [r#"{"status":"success","ui_extra":{"type":"bash","exit_code":1}}"#, r#"{"status":"success"}"#,
+        r#"{"status":"aborted","exit_code":0}"#, r#"{"status":"error"}"#] {
+        entry.data = json.parse(result)
+        assert !tui_record_exploration(mut run, entry)
+    }
+    entry.data = json.parse(r#"{"status":"success"}"#)
+    entry.args = json.parse(r#"{"file_path":"README.md"}"#)
+    for name in ["Edit", "Write", "apply_patch", "Agent", "ManageTasks"] {
+        entry.name = name.clone()
+        assert !tui_record_exploration(mut run, entry)
+    }
+    entry.name = "Read"
+    entry.child = "finder"
+    assert !tui_record_exploration(mut run, entry)
+    entry.child = ""
+    entry.args = json.parse(r#"{"file_path":"skills/foo/SKILL.md"}"#)
+    assert !tui_record_exploration(mut run, entry)
+    assert run.reads == 0 && run.searches == 0 && run.listings == 0
+}

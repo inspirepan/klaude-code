@@ -15,7 +15,7 @@ async function history(t, size, configure) {
   const c = await fixture(t);
   if (configure) writeFileSync(c.configPath, configure(readFileSync(c.configPath, "utf8")));
   const sid = await c.session();
-  await c.reply(c.prompt(sid, "earlier " + "E".repeat(31000)));
+  await c.reply(c.prompt(sid, "earlier " + "E".repeat(44000)));
   (await c.model()).finish("past answer");
   await c.idle(sid);
   const start = c.frames.length;
@@ -24,7 +24,7 @@ async function history(t, size, configure) {
 }
 
 async function parallel(t) {
-  const state = await history(t, 83000);
+  const state = await history(t, 92000);
   const { c } = state;
   const a = await c.model();
   const b = await c.model();
@@ -123,7 +123,7 @@ test("cancelling the foreground while a speculative summary reads closes both st
 
 for (const fix of ["accept", "bad format", "error"]) {
   test("a long unstructured summary gets one optional formatting pass: " + fix, async (t) => {
-    const { c, sid, start } = await history(t, 105000);
+    const { c, sid, start } = await history(t, 130000);
     const first = await c.model();
     assert.ok(fork(first));
     first.finish("original answer ".repeat(20));
@@ -144,7 +144,7 @@ for (const fix of ["accept", "bad format", "error"]) {
 }
 
 test("a failed threshold summary keeps the live turn and original uncompressed history", async (t) => {
-  const { c, sid, start } = await history(t, 105000);
+  const { c, sid, start } = await history(t, 130000);
   const summary = await c.model();
   assert.ok(fork(summary));
   reject(summary, "summary request failed");
@@ -161,7 +161,7 @@ test("a failed threshold summary keeps the live turn and original uncompressed h
 });
 
 test("a truncated cache-sharing fork retries as a standalone summary", async (t) => {
-  const { c, sid, start } = await history(t, 105000);
+  const { c, sid, start } = await history(t, 130000);
   const summary = await c.model();
   assert.ok(fork(summary));
   summary.finish("do not retain this", "length");

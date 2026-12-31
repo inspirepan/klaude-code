@@ -11,7 +11,7 @@ priv fn prompt_explicit_names(tracker: std.json.Value) -> std.Set<str> needs { s
     names
 }
 
-pub fn nested_listing(mut tracker: std.json.Value, nested: Vec<std.json.Value>) -> std.json.Value
+pub fn nested_listing(mut tracker: std.json.Value, nested: Vec<std.json.Value>, budget: SkillBudget = SkillBudget {}) -> std.json.Value
     needs { std.sys.Fs } {
     if nested.is_empty() { return .Null }
     let explicit = prompt_explicit_names(tracker)
@@ -19,7 +19,7 @@ pub fn nested_listing(mut tracker: std.json.Value, nested: Vec<std.json.Value>) 
     let ui: Vec<std.json.Value> = []
     for skill in nested {
         let name = json.str(skill, "name")
-        if explicit.contains(name) { continue }
+        if explicit.contains(name) || json.bool(skill, "disable_model_invocation") { continue }
         let path = json.str(skill, "skill_path")
         let status = json.get(tracker, path)
         let tracked = json.str(status, "skill_attachment_source") == "dynamic"
@@ -33,7 +33,7 @@ pub fn nested_listing(mut tracker: std.json.Value, nested: Vec<std.json.Value>) 
         ui.push(json.obj([("type", json.s("skill_discovered")), ("name", json.s(name))]))
     }
     if changed.is_empty() { return .Null }
-    let text = PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE.replace("{skills_xml}", skills_xml(changed, 0))
+    let text = PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE.replace("{skills_xml}", skills_xml(changed, budget.window, budget.hint))
     prompt_developer("<system-reminder>$text\n</system-reminder>", "append", ui)
 }
 

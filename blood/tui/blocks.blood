@@ -215,8 +215,21 @@ priv fn tui_side_question(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         }
         rows.push("")
     }
-    tui_append(mut rows, tui_markdown(entry.text.trim(), inner, ""))
-    if json.get(entry.data, "cache_hit_rate").as_f64() is .Some(rate) {
+    let failure = json.str(entry.data, "error")
+    if failure != "" {
+        for line in tui_hanging(tui_clean(failure), inner.width, "", "") {
+            rows.push(tui_paint(style.theme, .Red, line))
+        }
+    } else if entry.text == "" {
+        rows.push(tui_paint(style.theme, .Grey, "answering…"))
+    } else {
+        let answer = tui_markdown(entry.text.trim(), inner, "")
+        if !style.expanded && answer.len() > 4 {
+            for i in 0..3 { rows.push(answer[i].clone()) }
+            rows.push(tui_paint(style.theme, .Dim, "… ctrl-o to expand"))
+        } else { tui_append(mut rows, answer) }
+    }
+    if style.expanded && json.get(entry.data, "cache_hit_rate").as_f64() is .Some(rate) {
         let pct = std.text.fmt_f64_fixed_ties_even(rate * 100.0, 0)
         rows.push(tui_paint(style.theme, .Dim, "cache hit $pct%"))
     }

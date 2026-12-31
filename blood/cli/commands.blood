@@ -28,7 +28,7 @@ priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64)
     let pending: Vec<std.json.Value> = []
     if !c.session.vanilla {
         let meta = c.session.meta.clone()
-        pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [])
+        pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [], json.u64(model, "context_limit"))
     }
     let usage = ctx.analyze(c.session.history, model, c.run.prompt, pending)
     c.notify(tui.context_usage(usage, width))
@@ -58,6 +58,10 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             let stats = ctx.session_stats(live.chats[i].session.history, live.chats[i].session.meta, live.home)
             stats.warming = .Some(live.chats[i].aux.warmer.status(live.settings.config))
             live.chats[i].notify(tui.session_stats(stats, terminal_width()))
+        }
+        .Changes => {
+            let report = tui.turn_changes(live.chats[i].changes(), live.chats[i].session.cwd, terminal_width())
+            live.chats[i].notify(report)
         }
         .Context => inspect_context(mut live.chats[i], live.settings.config, terminal_width())
         .Btw(text) => live.chats[i].ask_side(live.settings.config, text)

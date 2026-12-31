@@ -113,7 +113,7 @@ priv fn prompt_unwrap(message: std.json.Value) -> str {
 }
 
 pub fn references(mut tracker: std.json.Value, home: str, work: str, id: str,
-    inputs: Vec<std.json.Value>, refresh: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    inputs: Vec<std.json.Value>, refresh: bool, budget: SkillBudget = SkillBudget {}) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let refs = prompt_at_refs(home, work, inputs)
     if refs.is_empty() { return .Null }
     let blocks: Vec<str> = []
@@ -169,7 +169,7 @@ pub fn references(mut tracker: std.json.Value, home: str, work: str, id: str,
     if blocks.is_empty() { return .Null }
     let ui: Vec<std.json.Value> = [json.obj([("type", json.s("at_file_ops")), ("ops", json.arr(ops))])]
     if !directories.is_empty() {
-        let nested = nested_listing(mut tracker, skills_near(directories, work))
+        let nested = nested_listing(mut tracker, skills_near(directories, work), budget)
         if !nested.is_null() {
             blocks.push(prompt_unwrap(nested))
             ui.append_move(json.array(json.get(nested, "ui_extra"), "items"))

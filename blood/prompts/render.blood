@@ -5,61 +5,97 @@ pub fn read_text(path: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(raw).replace("\r\n", "\n").replace("\r", "\n")
 }
 
-priv fn prompt_prefix_chars(text: str, limit: u64) -> str {
-    let count: u64 = 0
-    for pair in text.char_indices() {
-        if count >= limit { return text[0..pair.0].clone() }
-        count += 1
-    }
-    text.clone()
-}
+priv const PROMPT_SKILL_DESCRIPTION_CAP: u64 = 240
+
+@derive(Copy)
+pub struct SkillBudget { pub window: u64 = 0, pub hint: u64 = PROMPT_SKILL_DESCRIPTION_CAP }
 
 priv fn prompt_xml(text: str) -> str {
-    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-priv fn prompt_entry(skill: std.json.Value, include_description: bool) -> str {
+priv fn prompt_skill_description(skill: std.json.Value) -> str {
+    let short = json.str(skill, "short_description").trim()
+    let text = if short == "" { json.str(skill, "description") } else { short }
+    text.replace("\n", " ").trim()
+}
+
+priv fn prompt_description_hint(text: str, limit: u64) -> str {
+    if text.char_count() <= limit { return text.clone() }
+    if limit < 4 { return strings.truncate(text, limit, "") }
+    let end = strings.offset(text, (limit - 2) / 2)
+    let start = text.len()
+    for _ in 0..((limit - 3) / 2) { start = std.text.char_start_before(text, start) }
+    "${text[0..end].trim_end()} … ${text[start..].trim_start()}"
+}
+
+priv fn prompt_base_override(skill: std.json.Value) -> str {
+    let base = json.str(skill, "base_dir")
+    if base == (std.path.parent(json.str(skill, "skill_path")) ?? "") { "" } else { base }
+}
+
+priv fn prompt_skill_root(skill: std.json.Value) -> str {
+    let name = json.str(skill, "name")
+    if name.contains("/") || prompt_base_override(skill) != "" { return "" }
+    json.str(skill, "skill_path").strip_suffix("/$name/SKILL.md") ?? ""
+}
+
+priv fn prompt_skill_open(skill: std.json.Value, root: str) -> str {
     let name = prompt_xml(json.str(skill, "name"))
     let path = json.str(skill, "skill_path")
-    let base = json.str(skill, "base_dir")
-    let extra = if base == (std.path.parent(path) ?? "") || base == "" { "" }
-        else { " base_dir=\"${prompt_xml(base)}\"" }
-    let description = ""
-    if include_description {
-        description = json.str(skill, "description").replace("\n", " ").trim()
-        if description.char_count() > 1024 {
-            description = "${prompt_prefix_chars(description, 1023).trim_end()}…"
-        }
-    }
-    "  <skill name=\"$name\" path=\"${prompt_xml(path)}\"$extra>${prompt_xml(description)}</skill>"
+    let base = prompt_base_override(skill)
+    let attrs = if root == "" { " path=\"${prompt_xml(path)}\"" } else { "" }
+    if base != "" { attrs.push(" base_dir=\"${prompt_xml(base)}\"") }
+    "<skill name=\"$name\"$attrs>"
 }
 
-pub fn skills_xml(skills: Vec<std.json.Value>, context_limit: u64) -> str {
+pub fn skills_xml(skills: Vec<std.json.Value>, context_limit: u64, cap: u64 = PROMPT_SKILL_DESCRIPTION_CAP) -> str {
     let budget: u64 = if context_limit == 0 { 32000 }
         else { std.num.max(512, std.num.min(context_limit, 500000) * 2 / 25) }
     let visible = skills.filter { skill => !json.bool(skill, "disable_model_invocation") }
     prompt_sort_skills(mut visible)
+    let roots = visible.map { skill => prompt_skill_root(skill) }
     let entries: Vec<str> = []
-    for describe in [true, false] {
-        let used: u64 = 0
-        entries.clear()
-        for skill in visible {
-            let entry = prompt_entry(skill, describe)
-            used += entry.char_count() + 1
-            entries.push(move entry)
-        }
-        if used <= budget { return std.text.join(entries, "\n") }
-    }
-    let kept: u64 = 0
     let used: u64 = 0
-    for entry in entries {
-        used += entry.char_count() + 1
-        if kept > 0 && used > budget - 72 { break }
-        kept += 1
+    let active = ""
+    for i in 0..visible.len() {
+        let root = roots[i]
+        let prefix = ""
+        if root != "" && root != active {
+            if i + 1 < visible.len() && roots[i + 1] == root {
+                active = root.clone()
+                prefix = "<root path=\"${prompt_xml(root)}\"/>\n"
+            } else { root = "" }
+        }
+        let entry = "$prefix${prompt_skill_open(visible[i], root)}"
+        used += entry.char_count() + "</skill>\n".len()
+        entries.push(move entry)
     }
-    let omitted = entries.len() - kept
-    entries.truncate(kept)
-    if omitted > 0 { entries.push("  <!-- $omitted additional skills omitted due to context budget -->") }
+    let minimum = std.num.min(32u64, cap)
+    if used > budget {
+        while used + 72 + minimum > budget && !entries.is_empty() {
+            let entry = entries.pop() ?? break
+            used -= entry.char_count() + "</skill>\n".len()
+        }
+    }
+    let omitted = visible.len() - entries.len()
+    let notice = "<!-- $omitted additional skills omitted due to context budget -->"
+    if omitted > 0 { used += notice.char_count() + 1 }
+    let hints: Vec<str> = []
+    for _ in 0..entries.len() { hints.push("") }
+    let limits: Vec<u64> = [minimum, cap]
+    for limit in limits {
+        for i in 0..entries.len() {
+            let hint = prompt_xml(prompt_description_hint(prompt_skill_description(visible[i]), limit))
+            let next = used - hints[i].char_count() + hint.char_count()
+            if next <= budget {
+                used = next
+                hints[i] = move hint
+            }
+        }
+    }
+    for i in 0..entries.len() { entries[i].push("${hints[i]}</skill>") }
+    if omitted > 0 { entries.push(notice) }
     std.text.join(entries, "\n")
 }
 

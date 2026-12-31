@@ -50,10 +50,21 @@ pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
 
 pub fn Chat.turn_metadata(mut c: Chat, end: flow.TurnEnd) needs { std.sys.Clock, std.sys.Fs } {
     if c.run.started <= 0.0 { return }
-    let elapsed = kc.now() - c.run.started
+    let started = c.run.started
     c.run.started = 0.0
     let baseline = std.mem.replace(mut c.run.baseline, .Null)
-    if end is .Failed(_) { return }
+    let files = files.changes_since(baseline, json.get(c.session.meta, "file_change_summary"))
+    if !(end is .Failed(_)) {
+        let changes = if files.is_empty() || c.surface == .Child { std.json.Value.Null }
+            else { turn_totals(c, started, files) }
+        c.record_usage(end, kc.now() - started, changes)
+    }
+    if !files.is_empty() {
+        c.record("TaskFileChangeSummaryEntry", json.obj([("files", json.arr(files)), ("created_at", json.s(kc.iso()))]))
+    }
+}
+
+priv fn Chat.record_usage(mut c: Chat, end: flow.TurnEnd, elapsed: f64, changes: std.json.Value) needs { std.sys.Clock, std.sys.Fs } {
     let interrupted = end is .Interrupted(_)
     let partial = interrupted || end is .MaxTokens(_)
     let usage: Vec<std.json.Value> = []
@@ -84,13 +95,10 @@ pub fn Chat.turn_metadata(mut c: Chat, end: flow.TurnEnd) needs { std.sys.Clock,
     }
     c.jobs.metadata = metadata.clone()
     if steps > 0 || !interrupted {
-        c.record("TaskMetadataItem", json.obj([("main_agent", metadata), ("is_partial", json.b(partial)),
-            ("sub_agent_task_metadata", json.arr([])), ("created_at", json.s(kc.iso()))]))
-    }
-    if interrupted { return }
-    let files = files.changes_since(baseline, json.get(c.session.meta, "file_change_summary"))
-    if !files.is_empty() {
-        c.record("TaskFileChangeSummaryEntry", json.obj([("files", json.arr(files)), ("created_at", json.s(kc.iso()))]))
+        let item = json.obj([("main_agent", metadata), ("is_partial", json.b(partial)),
+            ("sub_agent_task_metadata", json.arr([])), ("created_at", json.s(kc.iso()))])
+        if !changes.is_null() { json.set(mut item, "changes", changes) }
+        c.record("TaskMetadataItem", item)
     }
 }
 

@@ -91,14 +91,12 @@ pub fn Chat.todos(mut c: Chat, args: std.json.Value) -> std.json.Value {
     let before = json.array(c.session.meta, "todos")
     let todos = json.array(args, "todos")
     let completed: Vec<std.json.Value> = []
-    let rows: Vec<str> = []
     for todo in todos {
         let text = json.str(todo, "content")
         let status = json.str(todo, "status")
         if !json.get(todo, "content").is_str() || (status != "completed" && status != "in_progress" && status != "pending") {
             return tool_error("Invalid arguments: expected todo content and status")
         }
-        rows.push("[$status] $text")
         if status == "completed" {
             let known = false
             for old in before {
@@ -109,8 +107,7 @@ pub fn Chat.todos(mut c: Chat, args: std.json.Value) -> std.json.Value {
     }
     json.set(mut c.session.meta, "todos", json.arr(todos))
     if c.surface == .Acp { c.acp.frames.push(acp.plan(c.session.id, todos)) }
-    let summary = std.text.join(rows, "\n")
-    let result = tool_reply("Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable\n\n<system-reminder>\nYour todo list has changed. DO NOT mention this explicitly to the user. Here are the latest contents of your todo list:\n\n[$summary]\n\n\nContinue on with the tasks at hand if applicable.\n</system-reminder>")
+    let result = tool_reply(if todos.is_empty() { "Task list cleared." } else { "Task list updated." })
     let extra = json.obj([("todos", json.arr(todos)), ("new_completed", json.arr(completed))])
     json.set(mut result, "ui_extra", json.obj([("type", json.s("todo_list")), ("todo_list", extra)]))
     result

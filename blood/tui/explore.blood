@@ -1,0 +1,80 @@
+namespace tui
+
+@derive(Copy)
+priv struct TuiExploration {
+    reads: u64 = 0
+    searches: u64 = 0
+    listings: u64 = 0
+}
+
+priv fn TuiExploration.len(run: TuiExploration) -> u64 { run.reads + run.searches + run.listings }
+
+priv fn tui_record_exploration(mut run: TuiExploration, entry: TuiEntry) -> bool {
+    if entry.kind != .Tool || entry.child != "" || json.str(entry.data, "status") != "success" { return false }
+    let extra = json.get(entry.data, "ui_extra")
+    let kind = json.str(extra, "type")
+    let exit = tui_tool_exit(entry.data, extra)
+    if exit is .Some(code) && code != 0 { return false }
+    match entry.name {
+        "Read" => {
+            let path = json.first(entry.args, ["file_path", "path", "file"])
+            if path == "" || path.ends_with("SKILL.md") || (kind != "" && kind != "read_preview") { return false }
+            run.reads += 1
+        }
+        "Bash" => {
+            if exit is .None || (kind != "" && kind != "bash") || json.bool(entry.args, "run_in_background") { return false }
+            let command = json.str(entry.args, "command")
+            for token in ["\n", ";", "|", "&", ">", "<", "`", "$$(", "--pre", "\\"] {
+                if command.contains(token) { return false }
+            }
+            let words = command.split_whitespace()
+            match words.get(0) ?? "" {
+                "cat" | "head" | "tail" => run.reads += 1
+                "ls" => run.listings += 1
+                "rg" if words.contains("--files") => run.listings += 1
+                "rg" | "grep" => run.searches += 1
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn tui_explore_rows(mut rows: Vec<str>, mut previous: TuiGroup, run: TuiExploration, entries: Vec<TuiEntry>,
+    end: u64, style: TuiStyle, live: bool) {
+    if run.len() < 3 {
+        for i in end - run.len()..end { tui_append(mut rows, tui_render_entry(entries[i], style, mut previous)) }
+        return
+    }
+    tui_begin_block(mut rows, mut previous, .Tool)
+    let parts: Vec<str> = []
+    if run.reads > 0 { parts.push(tui_count_label(run.reads, "read")) }
+    if run.searches > 0 { parts.push(if run.searches == 1 { "1 search" } else { "${run.searches} searches" }) }
+    if run.listings > 0 { parts.push(tui_count_label(run.listings, "listing")) }
+    let line = if style.width < 21 { tui_paint(style.theme, .Dim, "  ◇ ") } else { tui_tool_prefix(style.theme, "◇", "explored") }
+    let detail = std.text.join(parts, " · ")
+    if tui_width(line) + tui_width(detail) > style.width { detail = "${run.len()} tools" }
+    line.push(tui_paint(style.theme, .Grey, detail))
+    if live && tui_width(line) + 6 < style.width {
+        let target = tui_single(tui_subject(entries[end - 1], style))
+        if target != "" { line.push(tui_paint(style.theme, .DimGrey, " · $target")) }
+    }
+    rows.push(tui_clip(line, style.width))
+}
+
+priv fn tui_commit_exploration(mut ui: Tui, mut rows: Vec<str>, end: u64) {
+    let run = ui.screen.exploration
+    if run.len() == 0 { return }
+    let start = ui.viewport.stable + rows.len()
+    tui_explore_rows(mut rows, mut ui.screen.group, run, ui.tape.entries, end, ui.style, false)
+    if ui.viewport.active {
+        if run.len() == 2 {
+            ui.viewport.starts.push(start)
+            ui.viewport.starts.push(ui.viewport.stable + rows.len() - 1)
+        } else {
+            for _ in 0..run.len() { ui.viewport.starts.push(start) }
+        }
+    }
+    ui.screen.exploration = TuiExploration {}
+}

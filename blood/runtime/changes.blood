@@ -1,0 +1,90 @@
+namespace runtime
+
+pub fn Chat.begin_changes(mut c: Chat, started: f64) {
+    json.set(mut c.session.meta, "change_window", json.obj([
+        ("first_line", json.u(c.session.history.len())), ("started_at", json.f(started)),
+    ]))
+}
+
+priv fn check_label(command: str) -> str {
+    for op in ["|", "&", ";", "\n", "`", "$("] {
+        if command.contains(op) { return "" }
+    }
+    let words = command.split_whitespace()
+    let program = std.path.file_name(words.get(0) ?? "") ?? ""
+    let arg = words.get(1) ?? ""
+    let third = words.get(2) ?? ""
+    match program {
+        "pytest" | "vitest" | "jest" | "ruff" | "mypy" | "eslint" | "tsc" => program,
+        "node" if arg == "--test" => "node --test",
+        "uv" if arg == "run" && third == "pytest" => "uv run pytest",
+        "python" | "python3" if arg == "-m" && third == "pytest" => "$program -m pytest",
+        "make" | "go" | "cargo" | "blood" | "npm" | "pnpm" | "yarn" | "bun" | "deno" => {
+            let target = if arg == "run" { third } else { arg }
+            if strings.one_of(target, ["test", "check", "lint", "typecheck", "check-context", "test-blood", "test-web", "pre-push", "vet", "clippy"]) {
+                "$program $target"
+            } else { "" }
+        },
+        _ => "",
+    }
+}
+
+priv fn turn_totals(c: Chat, started: f64, files: Vec<std.json.Value>) -> std.json.Value {
+    let (added, removed) = flow.change_counts(files)
+    let totals = json.obj([("files", json.u(files.len())), ("added", json.u(added)), ("removed", json.u(removed))])
+    let seen = std.Set.new<str>()
+    let outcome = "passed"
+    let tests = true
+    let i = c.jobs.shells.len()
+    while i > 0 {
+        i -= 1
+        let job = c.jobs.shells[i].snapshot
+        if job.started_at < started { continue }
+        let label = check_label(job.command)
+        if label == "" || !seen.insert("${job.work_dir}\x00${job.command}") { continue }
+        if !label.contains("test") && label != "jest" { tests = false }
+        match job.status {
+            .Completed => ()
+            .Failed | .TimedOut => outcome = "failed"
+            _ => if outcome != "failed" { outcome = "incomplete" }
+        }
+    }
+    if seen.len() > 0 { json.set(mut totals, if tests { "test" } else { "checks" }, json.s(outcome)) }
+    totals
+}
+
+pub fn Chat.changes(c: Chat) -> flow.TurnChanges {
+    let report = flow.TurnChanges {}
+    let window = json.get(c.session.meta, "change_window")
+    let .Some(started) = json.get(window, "started_at").as_f64() else { return report }
+    if c.run.started > 0.0 {
+        report.files = files.changes_since(c.run.baseline, json.get(c.session.meta, "file_change_summary"))
+    } else {
+        let at = c.session.history.len()
+        while at > json.u64(window, "first_line") {
+            at -= 1
+            if json.str(c.session.history[at], "type") == "TaskFileChangeSummaryEntry" {
+                report.files = json.array(json.get(c.session.history[at], "data"), "files")
+                break
+            }
+        }
+    }
+    let checks: Vec<(f64, str, shell.Status)> = []
+    for job in c.jobs.shells {
+        if job.snapshot.started_at < started { continue }
+        let label = check_label(job.snapshot.command)
+        if label != "" { checks.push((job.snapshot.started_at, move label, job.snapshot.status)) }
+    }
+    checks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for check in checks { report.checks.push((check.1.clone(), check.2)) }
+    report
+}
+
+test "check labels exclude arguments and compound shell status" {
+    assert check_label("make check-context") == "make check-context"
+    assert check_label("/usr/local/bin/node --test tests/blood/runtime/*.mjs") == "node --test"
+    assert check_label("pnpm run lint --token secret") == "pnpm lint"
+    for cmd in ["echo go test", "make test || true", "pytest ; echo ok", "npm install", ""] {
+        assert check_label(cmd) == ""
+    }
+}

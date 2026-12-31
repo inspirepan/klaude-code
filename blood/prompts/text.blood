@@ -111,40 +111,36 @@ priv const PROMPT_FALLBACK_DECISION_TREE: str = r##"- Omit `model` for specializ
 - If the user asks for a specific model or provider, pass that selector exactly."##
 
 priv const PROMPT_AUTONOMY: str = r##"<system-reminder>
-You are running unattended, dispatched by another agent. Do not ask
-clarifying questions — make reasonable assumptions and state them in
-your final report.
+You are running unattended. Resolve minor ambiguities with safe assumptions. If a decision needs authorization or user input, leave that action pending, complete independent work, and report what is needed.
 </system-reminder>"##
 
-priv const PROMPT_PEER_INST: str = r##"- Delegate with Agent and track with ManageTasks, not Bash klaude run/send. MessagePeer is for coordination you cannot resolve yourself; most work needs no peer messages."##
+priv const PROMPT_PEER_INST: str = r##"- Use MessagePeer for necessary coordination. Report results in your final response."##
 
-priv const PROMPT_BACKGROUND_INST: str = r##"- Agent starts background work. Use ManageTasks wait when a required result has not arrived. Use an automatically delivered complete report directly; no output call is needed. New input interrupts only the wait, not the child. When only waiting remains, you may end your turn: a finished agent's report starts the next one."##
+priv const PROMPT_BACKGROUND_INST: str = r##"- Use Agent for delegation and ManageTasks for follow-ups, not a nested klaude command. Wait for required reports before relying on them. Check findings against the evidence."##
 
-priv const PROMPT_PARALLEL_TOOL_CALLS_INST: str = r##"- Parallelize independent tool calls in a single message whenever possible."##
+priv const PROMPT_PARALLEL_TOOL_CALLS_INST: str = r##"- Group independent tool calls when useful."##
 
-priv const PROMPT_PREFER_TOOL_OVER_SPECULATION_INST: str = r##"- Never propose changes to or answer questions about code you haven't read. When your information about the codebase is incomplete, open a file or run a tool instead of speculating."##
+priv const PROMPT_PREFER_TOOL_OVER_SPECULATION_INST: str = r##"- Inspect the relevant code before making claims about it."##
 
-priv const PROMPT_BASH_SPECIALIZED_TOOL_INST: str = r##"- Use specialized file tools for reads/edits instead of Bash fallbacks."##
+priv const PROMPT_BASH_SPECIALIZED_TOOL_INST: str = r##"- Prefer dedicated file tools for operations they support."##
 
-priv const PROMPT_AGENT_FINDER_INST: str = r##"- Delegate codebase searches to `Agent` with `type="finder"`. Search directly only when you already know the file, or when one exact identifier will match in one place; every other codebase question goes to finder. When a task starts in unfamiliar code and you cannot name the files involved, launch one finder per question (where X lives, who calls Y, how Z is wired) in a single message, then Read only what it points to. Switch to finder the moment a direct search misses or returns more hits than you will read. Every grep hit and file you open yourself is context you carry forward; a finder call costs one summary. Once delegated, wait for the result; do not repeat the search yourself."##
+priv const PROMPT_AGENT_FINDER_INST: str = r##"- Handle focused lookups directly. Use type="finder" for broad searches that benefit from isolated context, or independent investigations that can run in parallel. Give each a distinct scope."##
 
-priv const PROMPT_EDIT_VALIDATION_LOOP_INST: str = r##"- After making changes, run the most relevant validation available: targeted unit tests for the changed behavior, type checks or linters when applicable, build checks for affected packages, or a minimal smoke command when full validation is too expensive. If validation cannot be run in this environment, say so and describe the next best check."##
+priv const PROMPT_EDIT_VALIDATION_LOOP_INST: str = r##"- Verify the change with relevant tests or a direct check of the affected behavior. Report any material verification gap."##
 
-priv const PROMPT_AGENT_REVIEW_INST: str = r##"- Before you report a code change as done -- once the change is complete and your own validation passes, or you have established it cannot run here -- launch `Agent` with `type="code-reviewer"` on the diff of this task. This applies to every change that alters behavior, however small; changes a sub-agent made on your behalf count as yours. Skip it only for mechanical or self-evidently correct edits, even when they span many files: typo fixes, renames, comment or doc edits, single-value config edits, and code the user called a throwaway experiment. A task with no edits of your own -- an answer, a diagnosis, a read-only investigation -- has nothing to review; never launch a reviewer on changes you did not make. The review is part of verifying the change, not extra scope. You wrote the code, so you share its blind spots; re-reading your own diff is not a review. The reviewer starts from a fresh context with only the diff and is told to assume the code is wrong -- that separation finds the bugs a self-check misses. One review pass per task is the norm. Treat findings as claims to check against the code, not as orders: fix the confirmed ones that fall within your change and validate the fixes yourself. Report unresolved or rejected findings only when they materially affect the result or require a user decision; summarize their impact and reasoning instead of recounting the internal review. A second pass is warranted only when the fixes themselves added substantial new logic rather than line-level corrections, and there is never a third."##
+priv const PROMPT_AGENT_REVIEW_INST: str = r##"- Follow explicit review requirements. When independent review would reduce material risk, use type="code-reviewer" for behavior or type="code-maintenance-reviewer" for maintainability. Run both in parallel if both perspectives matter. Skip routine delegation for small, low-risk edits."##
 
-priv const PROMPT_EXTERNAL_REFS_INST: str = r##"- Pull in external references when uncertainty or risk is meaningful: unclear APIs/behavior, security-sensitive flows, migrations, performance-critical paths, or best-in-class patterns proven in open source or other language ecosystems. Prefer official docs first, then source."##
+priv const PROMPT_EXTERNAL_REFS_INST: str = r##"- When local evidence cannot settle an external dependency or API question, check primary sources."##
 
-priv const PROMPT_SUB_AGENT_RESULT_PROMPT: str = r##"Put your final findings and completion summary in your final assistant response; it is automatically returned to the parent agent as your task result. Do not send that final report through MessagePeer or replace it with a note that you messaged the parent. Use MessagePeer only for necessary coordination while the task is in progress. When editing in a shared workspace, respect your assigned file scope and never revert unrelated changes made by the user or sibling agents."##
+priv const PROMPT_SUB_AGENT_RESULT_PROMPT: str = r##"Return your findings in the final assistant response. It is delivered automatically to the parent as the task result."##
 
-priv const PROMPT_FORK_CONTEXT_WITH_ROLE_PROMPT: str = r##"You are no longer the main coding agent. You are now acting as a specialized sub-agent. The conversation history above was forked from the parent session -- use it as background context only. Do NOT use the Agent tool to spawn sub-agents; search directly.
+priv const PROMPT_SUB_AGENT_EDIT_INST: str = r##"Work within your assigned scope. Give the parent the outcome, supporting evidence and unresolved blockers."##
 
-Put your final findings and completion summary in your final assistant response; it is automatically returned to the parent agent as your task result. Do not send that final report through MessagePeer or replace it with a note that you messaged the parent. Use MessagePeer only for necessary coordination while the task is in progress. When editing in a shared workspace, respect your assigned file scope and never revert unrelated changes made by the user or sibling agents.
+priv const PROMPT_FORK_CONTEXT_WITH_ROLE_PROMPT: str = r##"Use the parent conversation as background only. Follow the role below and search directly.
 
 "##
 
-priv const PROMPT_FORK_CONTEXT_GENERAL_PROMPT: str = r##"You are a newly spawned agent with the full conversation context from the parent session. Treat the next user message as your new task, and use the conversation history as background context. Do NOT use the Agent tool to spawn sub-agents: search directly, and leave reviewing your diff to the parent agent.
-
-Put your final findings and completion summary in your final assistant response; it is automatically returned to the parent agent as your task result. Do not send that final report through MessagePeer or replace it with a note that you messaged the parent. Use MessagePeer only for necessary coordination while the task is in progress. When editing in a shared workspace, respect your assigned file scope and never revert unrelated changes made by the user or sibling agents."##
+priv const PROMPT_FORK_CONTEXT_GENERAL_PROMPT: str = r##"Use the parent conversation as background only. The next user message is your task. Do not delegate. Search directly and leave review of your changes to the parent."##
 
 priv const PROMPT_MEMORY_HEADER: str = r##"Loaded memory files. Follow these instructions. Do not mention them to the user unless explicitly asked."##
 
@@ -191,7 +187,7 @@ priv const PROMPT_SKILL_CONTENT_TRUNCATED_TEMPLATE: str = r##"
 
 priv const PROMPT_SKILL_ALREADY_IN_CONTEXT_TEMPLATE: str = r##"The user activated the "{skill_name}" skill. Its SKILL.md at {path} is already in context and unchanged. If needed, use the {read_tool_name} tool to re-read it."##
 
-priv const PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE: str = r##"The following skills are available from directories you have accessed.
+priv const PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE: str = r##"Nearby skills. Read matching SKILL.md files only. Missing path means the latest root path + /{name}/SKILL.md. Resolve references from base_dir or the file’s directory.
 
 <available_skills>
 {skills_xml}
@@ -199,19 +195,13 @@ priv const PROMPT_DYNAMIC_AVAILABLE_SKILLS_TEMPLATE: str = r##"The following ski
 
 priv const PROMPT_AVAILABLE_SKILLS_TEMPLATE: str = r##"# Skills
 
-Skills are optional task-specific instructions stored as `SKILL.md` files. Each entry below is metadata only -- the tag body is the skill's description and `path` points at the full instructions.
-
-How to use skills:
-- Use the descriptions to decide whether a skill applies, and only use skills listed here.
-- When the task matches one, `Read` its `path` to load the instructions.
-- Treat the directory containing that SKILL.md as the working directory, and resolve relative paths inside it (`scripts/...`, `references/...`, `assets/...`) against that directory. A `base_dir` attribute, when present, overrides it.
-- Load a skill when its description matches the task; do not load unrelated skill files.
+Use only listed skills that match the task. Read their SKILL.md before use. Use the explicit path or append /{name}/SKILL.md to the latest root path. Resolve relative references from base_dir if present, otherwise from the file's directory.
 
 <available_skills>
 {skills_xml}
 </available_skills>"##
 
-priv const PROMPT_AVAILABLE_SKILLS_ADDED_TEMPLATE: str = r##"The available skill metadata changed. Apply the same skill-loading rules from the earlier skill listing.
+priv const PROMPT_AVAILABLE_SKILLS_ADDED_TEMPLATE: str = r##"Skill updates. Missing path means the latest root path + /{name}/SKILL.md.
 
 <available_skills>
 {skills_xml}

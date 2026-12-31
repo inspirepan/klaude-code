@@ -1,6 +1,6 @@
 namespace headless
 
-priv fn head_send(home: str, args: HeadSend) -> u8 needs { HeadRuntime } fails { HeadFailure } {
+priv fn head_send(home: str, args: HeadSend, stats: Option<std.time.Timer> = .None) -> u8 needs { HeadRuntime } fails { HeadFailure } {
     if args.text.len() == 0 { fail head_invalid("Missing argument 'TEXT...'.") }
     let text = std.text.join(args.text, " ").trim()
     if text == "" { fail HeadFailure { message: "message text is empty" } }
@@ -9,7 +9,7 @@ priv fn head_send(home: str, args: HeadSend) -> u8 needs { HeadRuntime } fails {
         ("message_id", head_str(args.message_id)), ("reply_to", head_str(args.reply_to)),
     ]))?
     let id = json.str(receipt, "session_id")
-    if args.wait { return head_wait_one(home, id, args.timeout, args.session.json, receipt)? }
+    if args.wait { return head_wait_one(home, id, args.timeout, args.session.json, receipt, stats)? }
     if args.session.json {
         head_json(receipt)
     } else if json.str(receipt, "mode") == "queued" {

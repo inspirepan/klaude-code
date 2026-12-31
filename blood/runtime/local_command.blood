@@ -67,6 +67,7 @@ pub fn Chat.start_local(mut c: Chat, text: str) -> bool needs { Engine } {
         return true
     }
     if !c.turn.schedule(kc.id(), .Operator) || !c.turn.accept(.Begin) { return true }
+    c.begin_changes(kc.now())
     c.show(.LocalStart { command: command.clone(), raw_index: c.session.history.len() })
     let task = shell.start_local(command, c.session.cwd, c.session.dir)
     c.jobs.local = LocalCommand { id: task.snapshot.task_id.clone(), command }

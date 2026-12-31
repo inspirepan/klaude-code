@@ -1,5 +1,12 @@
 namespace ctx
 
+priv fn ctx_test_report(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
+                        pending: Vec<std.json.Value> = []) -> flow.ContextUsage {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        analyze(events, model, prompt, pending)
+    }
+}
+
 priv fn ctx_test_developer(text: str, items: str) -> std.json.Value {
     let data = sessions.text_message("developer", text)
     json.set(mut data, "ui_extra", json.obj([("items", json.parse(items))]))
@@ -15,7 +22,7 @@ test "context counts developer memory and skills once and attributes by the actu
         ctx_test_row("DeveloperMessage", memory), ctx_test_row("DeveloperMessage", skills),
         ctx_test_row("DeveloperMessage", sessions.text_message("developer", "other")), ctx_test_user("hello"),
     ]
-    let report = analyze(events, .Null)
+    let report = ctx_test_report(events, .Null)
     let categories = report.categories
     assert categories.len() == 5 && !report.calibrated
     assert report.used == estimate(sessions.messages(events))
@@ -36,6 +43,15 @@ test "context counts developer memory and skills once and attributes by the actu
     assert ctx_skill_weights("no entries", ["x", "y"]) == [1u64, 1u64]
 }
 
+test "context charges a partial skill listing only to visible entries" {
+    let skills = ctx_test_developer("<available_skills>\n<skill name=\"visible\">read</skill>\n<!-- 1 additional skills omitted due to context budget -->\n</available_skills>",
+        r#"[{"type":"skill_listing","names":["visible","omitted"]}]"#)
+    let report = ctx_test_report([], .Null, flow.ModelPrompt {}, [skills])
+    let group = report.categories[3]
+    assert group.entries.len() == 1 && group.entries[0].0 == "visible"
+    assert group.entries[0].1 == group.tokens
+}
+
 test "context previews pending attachments and sorts tools without changing live state" {
     let model = ctx_test_model()
     let skill = ctx_test_developer("guidance", r#"[{"type":"skill_activated","name":"one"},{"type":"skill_discovered","name":"two"}]"#)
@@ -43,7 +59,7 @@ test "context previews pending attachments and sorts tools without changing live
     let pending: Vec<std.json.Value> = [skill.clone(), memory.clone(), sessions.text_message("user", "ignored")]
     json.set(mut model, "tools", json.parse(r#"[{"name":"Z","description":"d","parameters":{}},{"name":"A","description":"d","parameters":{}}]"#))
     let original = model.clone()
-    let report = analyze([], model, ctx_test_prefix(model), pending)
+    let report = ctx_test_report([], model, ctx_test_prefix(model), pending)
     let categories = report.categories
     assert categories.len() == 7
     assert report.used == input_tokens([skill, memory], model, ctx_test_prefix(model))
@@ -61,14 +77,57 @@ test "context calibrates against the exact successful prefix until compaction" {
         ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"usage":{"input_tokens":8,"output_tokens":10}}"#)),
     ]
     let model = json.obj([("context_limit", json.u(12))])
-    let report = analyze(rows, model)
+    let report = ctx_test_report(rows, model)
     assert report.calibrated && report.used == 18
     assert report.used.to_f64() / report.limit.to_f64() == 1.5 && report.categories[5].tokens == 0
     rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"stop_reason":"aborted","usage":{"context_size":10000}}"#)))
     rows.push(ctx_test_user("next"))
-    let later = analyze(rows, model)
+    let later = ctx_test_report(rows, model)
     assert later.calibrated && later.used == 36
     rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"new","first_kept_index":4}"#)))
-    let fresh = analyze(rows, model)
+    let fresh = ctx_test_report(rows, model)
     assert !fresh.calibrated && fresh.used == 5
+}
+
+test "context plan previews pressure pruning without changing history and replays identical model input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        let header = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n"
+        let rows: Vec<std.json.Value> = [ctx_test_user("start")]
+        ctx_test_batch(mut rows, "old", "Bash", json.obj([]), "$header${std.text.repeat("x", 47000)}", "success")
+        for id in ["recent", "last"] { ctx_test_batch(mut rows, id, "Read", json.obj([]), "keep", "success") }
+        rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"usage":{"input_tokens":12500}}"#)))
+        let original = rows.clone()
+        let model = ctx_test_model()
+        let prefix = ctx_test_prefix(model)
+        let plan = plan_input(rows, model, prefix)
+        let report = plan.report(rows, model, prefix)
+        assert rows == original && plan.entries.len() == 1
+        assert !plan.budget.should_compact && plan.tokens < 500
+        assert report.used == plan.tokens && !report.calibrated
+        assert plan.tokens == input_tokens(plan.messages, model, prefix)
+        assert report.categories[5].kind == .Results && report.categories[5].entries.len() == 2
+        rows.append_cloned(plan.entries)
+        let replay = plan_input(rows, model, prefix)
+        assert replay.entries.is_empty() && replay.messages == plan.messages
+        assert analyze(rows, model, prefix).used == plan.tokens
+        assert !analyze(rows, model, prefix).calibrated
+    }
+}
+
+test "context counts pending reminders and nonvisual placeholders and separates MCP schemas" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let model = json.parse(r#"{"supports_vision":false}"#)
+        let prefix = flow.ModelPrompt { tools: json.items(json.parse(r#"[{"name":"mcp__demo__run"},{"name":"Read"}]"#)) }
+        let rows: Vec<std.json.Value> = [ctx_test_row("UserMessage", json.parse(r#"{"parts":[{"type":"image_file","file_path":"a.png"}]}"#))]
+        let pending: Vec<std.json.Value> = [sessions.text_message("developer", "date changed")]
+        let plan = plan_input(rows, model, prefix, BudgetOptions {}, pending)
+        let report = plan.report(rows, model, prefix)
+        assert report.used == plan.tokens && report.used < 200
+        assert report.used == analyze(rows, model, prefix, pending).used
+        assert report.used > analyze(rows, model, prefix).used
+        assert report.categories[1].entries.len() == 1
+        assert report.categories[5].kind == .Mcp
+        assert report.categories[5].entries[0].0 == "mcp__demo__run"
+    }
 }

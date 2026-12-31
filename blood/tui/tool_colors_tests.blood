@@ -78,3 +78,81 @@ test "Read previews and Edit diffs distinguish line numbers, file names and chan
     assert edit[0].contains(tui_paint(.Light, .Blue, "app.py"))
     assert edit[1].ends_with(tui_paint(.Light, .Added, "1    + x"))
 }
+
+test "inline diffs emphasize only changed fragments and restore the row background" {
+    let diff = json.parse(r#"{"file_path":"/work/app.py","lines":[
+        {"kind":"remove","old_line_no":7,"spans":[{"op":"equal","text":"print("},{"op":"delete","text":"旧"},{"op":"equal","text":")"}]},
+        {"kind":"add","new_line_no":7,"spans":[{"op":"equal","text":"print("},{"op":"insert","text":"🦋"},{"op":"equal","text":")"}]},
+        {"kind":"remove","old_line_no":8,"spans":[{"op":"delete","text":"old"}]},
+        {"kind":"add","new_line_no":8,"spans":[{"op":"equal","text":"new"}]},
+        {"kind":"ctx","new_line_no":9,"spans":[{"op":"equal","text":"end"}]}
+    ]}"#)
+    let style = TuiStyle { theme: .Plain, work_dir: "/work" }
+    let plain = tui_diff(diff, style)
+    assert plain == ["    app.py +0 -0", "    7    - print(旧)", "    7    + print(🦋)", "    8    - old", "    8    + new", "    9      end"]
+    for theme in [TuiTheme.Light, TuiTheme.Dark] {
+        style.theme = theme
+        let rows = tui_diff(diff, style)
+        for i in 0..rows.len() { assert tui_plain(rows[i]) == plain[i] }
+        assert rows[1].contains("print(${tui_sgr(theme, .DeletedText)}旧${tui_sgr(theme, .Removed)})")
+        assert rows[2].contains("print(${tui_sgr(theme, .InsertedText)}🦋${tui_sgr(theme, .Added)})")
+        assert rows[3].ends_with(tui_paint(theme, .Removed, "8    - old"))
+        assert rows[4].ends_with(tui_paint(theme, .Added, "8    + new"))
+        assert rows[5].ends_with(tui_paint(theme, .ToolResult, "9      end"))
+    }
+}
+
+test "narrow diff headers keep the filename and stats" {
+    let diff = json.parse(r#"{"file_path":"/work/services/very-long-directory/subdir/client_test.go","stats_add":23,"stats_remove":11}"#)
+    let header = tui_diff(diff, TuiStyle { theme: .Plain, width: 45, work_dir: "/work" })[0]
+    assert tui_width(header) <= 45 && header.ends_with("client_test.go +23 -11") && !header.contains("/work")
+}
+
+test "compact shell failures surface diagnostics before build summaries and keep full output on expansion" {
+    let entry = TuiEntry { kind: .Tool, name: "Bash", args: json.parse(r#"{"command":"make test"}"#),
+        data: json.parse(r#"{"status":"success","ui_extra":{"type":"bash","exit_code":2}}"#),
+        text: "Command exited with code 2\n[stdout]\ncompiling\n--- FAIL: TestRetryTimeout\n    client_test.go:87: got 30s, want 10s\nFAIL\n[stderr]\nmake: *** [test] Error 1" }
+    let style = TuiStyle { theme: .Plain, width: 45 }
+    let rows = tui_tool_rows(entry, style, false)
+    assert rows[0].ends_with("make test ✘ exit 2")
+    assert rows[1].contains("--- FAIL: TestRetryTimeout") && rows[2].ends_with("client_test.go:87: got 30s, want 10s")
+    assert rows.len() <= 4
+    for row in rows { assert tui_width(row) <= style.width }
+    style.expanded = true
+    let full = std.text.join(tui_tool_rows(entry, style, false), "\n")
+    assert full.contains("compiling") && full.contains("[stderr]") && full.contains("make: *** [test] Error 1")
+    assert full.count("TestRetryTimeout") == 1 && full.count("client_test.go:87") == 1
+}
+
+test "failure previews keep relevant stderr and traceback locations without duplicate control lines" {
+    let output = "Command exited with code 1\n[stdout]\nbuild\n[stderr]\n\nerror[E0001]: bad call\nerror[E0001]: bad call\n --> src/lib.rs:4:8\n4 | wrong()\nmore"
+    assert tui_error_preview(output, true, 1) == ["error[E0001]: bad call", "--> src/lib.rs:4:8", "4 | wrong()"]
+    assert tui_error_preview("one\ntwo\nthree\nfour", true, 1) == ["two", "three", "four"]
+    let trace = "Traceback (most recent call last):\n  File \"main.py\", line 21\n   run()\n    ^^^\nValueError: bad input"
+    assert tui_error_preview(trace, true, 1) == ["File \"main.py\", line 21", "ValueError: bad input"]
+    let timeout = "Timeout after 100 ms running: go test\n[stdout before timeout]\nstarting\n[stderr before timeout]\nwarning"
+    assert tui_error_preview(timeout, true, 0)[0].starts_with("Timeout after 100")
+}
+
+test "compact errors suppress wrappers, keep short messages inline and avoid success or interrupt previews" {
+    let style = TuiStyle { theme: .Plain }
+    let entry = TuiEntry { kind: .Tool, name: "Read", args: json.parse(r#"{"file_path":"x"}"#),
+        data: json.parse(r#"{"status":"error"}"#), text: "<tool_use_error>file not found</tool_use_error>" }
+    let short = tui_tool_rows(entry, style, false)
+    assert short.len() == 1 && short[0].ends_with("x ✘ · file not found")
+    entry.text = "<tool_use_error>invalid input\n  config.py:18: bad key\n</tool_use_error>"
+    let long = tui_tool_rows(entry, style, false)
+    assert long.len() == 3 && long[1].ends_with("invalid input") && long[2].ends_with("config.py:18: bad key")
+    entry.name = "Bash"
+    entry.text = "Command exited with code 3\n[stdout]\n\n[stderr]\n"
+    entry.data = json.parse(r#"{"status":"success","exit_code":3}"#)
+    assert tui_tool_rows(entry, style, false).len() == 1
+    entry.text = "first\nsecond\nthird\nfourth"
+    entry.data = json.parse(r#"{"status":"success"}"#)
+    assert tui_tool_rows(entry, style, false).len() == 1
+    let active = tui_tool_rows(entry, style, true)
+    assert active.len() == 4 && active[1].ends_with("second") && active[3].ends_with("fourth")
+    entry.data = json.parse(r#"{"status":"aborted"}"#)
+    let cancelled = tui_tool_rows(entry, style, false)
+    assert cancelled.len() == 1 && cancelled[0].ends_with("interrupted")
+}

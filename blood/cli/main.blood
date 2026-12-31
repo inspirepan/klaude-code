@@ -42,6 +42,7 @@ Setup:
   upgrade      Upgrade Klaude
 
 Inspect:
+  doctor       Check local models, credentials, ACP and dependencies
   models       List configured models and role bindings
   cost         Show usage and costs
   web          Open a read-only viewer of saved history
@@ -102,6 +103,7 @@ priv fn cli() -> u8 needs { App } {
     if !std.path.is_abs(home) { return cli_error("Set HOME to an absolute directory.") }
     let cwd = std.sys.Fs.resolve(".") ?? return cli_error("Cannot determine the working directory")
     if command != "" { net.KcIO.scrub() }
+    if command == "doctor" { return doctor(args, home) }
     if command == "acp" && !args.is_empty() {
         if args.contains("--help") || args.contains("-h") {
             kc.out("Usage: klaude acp\n\nRun the Agent Client Protocol v2 provider over stdin/stdout.\n")

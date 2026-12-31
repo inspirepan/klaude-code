@@ -1,0 +1,80 @@
+namespace klaude
+
+priv fn doctor_model(home: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, net.KcIO } {
+    if !init_assets() || !kc.is_file("${kc.asset_root()}/config/assets/builtin_config.yaml")
+        || kc.asset("prompts/system/base-system-prompt.md").is_empty() {
+        kc.out("error  assets missing; reinstall Klaude or check KLAUDE_ASSETS\n")
+        return false
+    }
+    let config = cfg.load(home)
+    if json.has(config, "error") {
+        kc.out("error  cannot load configuration; check klaude-config.yaml and klaude-auth.json in ~/.klaude\n")
+        return false
+    }
+    if !json.array(config, "warnings").is_empty() {
+        kc.out("warn   some configuration entries were skipped; run `klaude models --all`\n")
+    }
+    let main = json.get(config, "main_model")
+    if main.is_null() {
+        if cfg.picker_rows(config).is_empty() {
+            kc.out("error  no available model; run `klaude login` or check `klaude models --all`\n")
+            return false
+        }
+        kc.out("warn   main_model unset; run `klaude` to select a default from available models\n")
+        return true
+    }
+    let models = cfg.preference_candidates(config, main)
+    if models.is_empty() {
+        let reason = if main.as_str() is .Some(name) { json.str(cfg.diagnose(config, name), "availability") } else { "" }
+        let hint = match reason {
+            "missing_credentials" => "missing credentials; run `klaude login`",
+            "model_disabled" | "provider_disabled" => "disabled; check `klaude config`",
+            _ => "unavailable; check `klaude models --all` and `klaude config`",
+        }
+        kc.out("error  main_model $hint\n")
+        return false
+    }
+    let model = models[0]
+    let source = match json.str(model, "protocol") {
+        "chatgpt_oauth" => "saved login",
+        "bedrock" if json.str(model, "aws_profile") != "" => "AWS profile configured",
+        "bedrock" => "AWS keys configured",
+        _ if json.str(model, "api_key").trim() == "" => {
+            kc.out("warn   model ${json.str(model, "selector")} has an empty API key; check `klaude config` if authentication is required\n")
+            return true
+        },
+        _ => "API key configured",
+    }
+    kc.out("ok     model ${json.str(model, "selector")} ($source)\n")
+    true
+}
+
+priv fn doctor_acp() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe == "" || !kc.is_file(exe) {
+        kc.out("error  cannot locate the running executable; reinstall Klaude\n")
+        return false
+    }
+    let path = std.sys.which("klaude", .AllowScripts) ?? ""
+    if path == "" { kc.out("warn   klaude missing from PATH; use the absolute path below\n") }
+    else if kc.resolve(path) != kc.resolve(exe) { kc.out("warn   PATH selects another klaude; use the absolute path below\n") }
+    kc.out("ok     ACP v2 command: $exe\n       argument: acp\n")
+    true
+}
+
+priv fn doctor(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, net.KcIO } {
+    let opts = cli.parse<kc.Options>(args) catch { usage => return kc.cli_error("doctor", move usage) }
+    let page = "Usage: klaude doctor [OPTIONS]\n\nCheck local setup without making network requests or changing credentials.\nExit 1 for blocking problems. Warnings are informational.\n\n  -h, --help  Show this message and exit.\n"
+    if kc.cli_info("doctor", opts, page) is .Some(code) { return code }
+    kc.out("Klaude ${kc.version()} (local checks only)\n")
+    let ready = doctor_model(home)
+    if !doctor_acp() { ready = false }
+    if std.sys.which("/bin/bash", .AllowScripts) is .None {
+        kc.out("error  install /bin/bash for the Bash tool\n")
+        ready = false
+    } else { kc.out("ok     /bin/bash\n") }
+    for (name, feature) in [("git", "worktrees"), ("rg", "code search"), ("/usr/bin/curl", "web fetch and login")] {
+        if std.sys.which(name, .AllowScripts) is .None { kc.out("warn   missing $name (optional for $feature)\n") }
+    }
+    if ready { 0 } else { 1 }
+}

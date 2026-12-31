@@ -108,13 +108,31 @@ priv fn tui_fold_limit(file: std.json.Value, fold: bool) -> u64 {
     tui_min(lines, cap / 2)
 }
 
+priv fn tui_diff_text(line: std.json.Value, theme: TuiTheme, tone: TuiTone) -> str {
+    let spans = json.array(line, "spans")
+    let text = ""
+    for span in spans {
+        let part = tui_single(json.str(span, "text"))
+        let op = json.str(span, "op")
+        if theme != .Plain && spans.len() > 1 && ((tone == .Added && op == "insert") || (tone == .Removed && op == "delete")) {
+            text.push(tui_sgr(theme, if tone == .Added { .InsertedText } else { .DeletedText }))
+            text.push(part)
+            text.push(tui_sgr(theme, tone))
+        } else { text.push(part) }
+    }
+    if text == "" { tui_single(json.str(line, "content")) } else { text }
+}
+
 priv fn tui_diff(file: std.json.Value, style: TuiStyle) -> Vec<str> {
     let lines = json.array(file, "lines")
     let n = tui_fold_limit(file, !style.details)
     let add = json.u64(file, "stats_add")
     let removed = json.u64(file, "stats_remove")
-    let path = tui_paint(style.theme, .Blue, tui_single(json.str(file, "file_path")))
     let stats = "${tui_paint(style.theme, .Green, "+$add")} ${tui_paint(style.theme, .Red, "-$removed")}"
+    let raw = json.str(file, "file_path")
+    let short = if style.work_dir == "" { raw.clone() } else { raw.strip_prefix("${style.work_dir}/") ?? raw.clone() }
+    let room = style.width.saturating_sub(5 + tui_width(stats))
+    let path = tui_paint(style.theme, .Blue, tui_compact_path(short, room))
     let rows: Vec<str> = ["    $path $stats"]
     for i in 0..n {
         let line = lines[i]
@@ -124,11 +142,9 @@ priv fn tui_diff(file: std.json.Value, style: TuiStyle) -> Vec<str> {
             continue
         }
         let num = if kind == "remove" { json.u64(line, "old_line_no") } else { json.u64(line, "new_line_no") }
-        let text = ""
-        for span in json.array(line, "spans") { text.push(tui_single(json.str(span, "text"))) }
-        if text == "" { text = tui_single(json.str(line, "content")) }
         let sign = if kind == "remove" { "-" } else if kind == "add" { "+" } else { " " }
         let tone: TuiTone = if kind == "remove" { .Removed } else if kind == "add" { .Added } else { .ToolResult }
+        let text = tui_diff_text(line, style.theme, tone)
         let gutter = tui_pad("$num", 4)
         rows.push("    ${tui_paint(style.theme, tone, "$gutter $sign $text")}")
     }
@@ -192,6 +208,11 @@ priv fn tui_tool_extra(extra: std.json.Value, style: TuiStyle) -> Vec<str> {
     rows
 }
 
+priv fn tui_tool_exit(data: std.json.Value, extra: std.json.Value) -> Option<i64> {
+    if json.has(extra, "exit_code") { return json.get(extra, "exit_code").as_i64() }
+    json.get(data, "exit_code").as_i64()
+}
+
 priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: Vec<TuiEntry> = []) -> Vec<str> {
     let theme = style.theme
     let extra = json.get(entry.data, "ui_extra")
@@ -219,7 +240,7 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     let (mark, label) = tui_mark(entry.name)
     if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "skill" }
     let status = json.str(entry.data, "status")
-    let exit_code = if json.has(extra, "exit_code") { json.i64(extra, "exit_code") } else { json.i64(entry.data, "exit_code") }
+    let exit_code = tui_tool_exit(entry.data, extra) ?? 0
     let failed = status == "error" || status == "aborted" || exit_code != 0
     let start = tui_tool_prefix(theme, mark, label)
     let result = tui_clean(entry.text).trim_matches("\n")
@@ -230,10 +251,6 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
             if exit_code != 0 { error.push(tui_paint(theme, .DimRed, " exit $exit_code")) }
             error
         } else if style.expanded { "" } else { " ${tui_paint(theme, .GreyGreen, "✓")}" }
-    if failed && !style.expanded && !active && exit_code == 0 && result != "" {
-        tail.push(tui_paint(theme, .DimGrey, " · "))
-        tail.push(tui_paint(theme, .Red, result.lines()[0]))
-    }
     let width = style.width.saturating_sub(tui_width(start))
     let suffix = tui_clip(tail, width)
     let room = width.saturating_sub(tui_width(suffix))
@@ -249,7 +266,19 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     }
     let details = tui_tool_extra(extra, style)
     if details.len() > 0 { tui_append(mut rows, details) }
-    else if (style.expanded || active) && result != "" {
+    else if failed && status != "aborted" && !active && !style.expanded {
+        let errors = tui_error_preview(result, entry.name == "Bash", exit_code)
+        if entry.name != "Bash" && errors.len() == 1 && tui_width(rows[0]) + 3 + tui_width(errors[0]) <= style.width {
+            rows[0].push(tui_paint(theme, .DimGrey, " · "))
+            rows[0].push(tui_paint(theme, .Red, errors[0]))
+        } else {
+            let rail = tui_paint(theme, .DimRed, "│")
+            let indent = if style.width < 50 { "  " } else { "          " }
+            for line in errors {
+                rows.push(tui_clip("$indent$rail ${tui_paint(theme, .Red, line)}", style.width))
+            }
+        }
+    } else if (style.expanded || active) && result != "" {
         let lines = result.lines()
         let start_at = if active { lines.len().saturating_sub(3) } else { 0 }
         let (tone, border) = match status {

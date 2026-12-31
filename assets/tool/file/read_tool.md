@@ -1,5 +1,1 @@
-Read a local text file, notebook, PDF or image. Batch independent reads when you know the paths.
-
-Text output uses one-based line numbers. The default limit is ${line_cap} lines. Lines over ${char_limit_per_line} characters are truncated and the full result is capped at ${max_chars} characters. Use offset and limit to continue.
-
-PDFs return text by page. For images, use Read with a vision model or LookAt when the model cannot accept images.
+Read local text, notebooks, PDFs (by page) or images. For text, offset is one-based. Continue at next_offset. Limits are ${line_cap} lines, ${char_limit_per_line} characters per line and ${max_chars} characters per result. Use LookAt for images if the model lacks vision.

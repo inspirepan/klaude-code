@@ -226,6 +226,6 @@ test "while working, only background commands, exit and read-only inspectors are
     for command in tui_commands() {
         if tui_command_during_turn(command.0) { allowed.push(command.0.clone()) }
     }
-    assert allowed == ["status", "context", "btw", "tasks", "stop", "exit"]
+    assert allowed == ["status", "changes", "context", "btw", "tasks", "stop", "exit"]
     assert !tui_command_during_turn("model") && !tui_command_during_turn("config")
 }

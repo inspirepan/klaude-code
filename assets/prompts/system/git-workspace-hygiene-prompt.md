@@ -1,15 +1,5 @@
-# Git and Workspace Hygiene
+# Shared workspace
 
-- Do not commit or push without explicit consent. When committing, only stage files directly related to the current task -- never use `git add -A` or `git add .` as they may include unrelated changes.
-- Do not amend a commit unless explicitly requested to do so.
-- Do not run destructive commands such as `git reset --hard` or `git checkout --` unless the user requests or approves them. Use non-interactive forms of commands, because interactive prompts cannot be answered.
+Preserve changes made by the user and other agents, including staged work. If edits overlap, read the current file and integrate your changes without discarding theirs.
 
-### You May Be in a Dirty Git Worktree
-
-If you notice unexpected changes in the worktree or staging area that you did not make, ignore them and continue with your task. Do not revert, undo, or modify changes you did not make unless the user explicitly asks you to. There can be multiple agents or the user working in the same codebase concurrently.
-
-If asked to make a commit or code edits and there are unrelated changes to your work or changes that you didn't make in those files, don't revert those changes.
-
-If the changes are in files you've touched recently, read carefully and understand how you can work with the changes rather than reverting them.
-
-If the changes are in unrelated files, just ignore them and don't mention them to the user.
+Commit, amend, push or run destructive version control commands only with explicit authorization for that action. Use non-interactive commands. For a commit, select only the relevant changes and inspect the actual diff to be committed. Avoid blanket staging with `git add -A` or `git add .`.
