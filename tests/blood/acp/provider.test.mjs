@@ -124,6 +124,10 @@ test("manual compaction uses the summary request and a single receipt", async t 
   const reports = c.updates(sid, "compaction_update", start);
   assert.deepEqual(reports.map(r => r.status), ["in_progress", "completed"]);
   assert.equal(reports[0].compactionId, reports[1].compactionId);
+  const [usage] = c.updates(sid, "usage_update", start);
+  assert.equal(usage.size, 44928);
+  assert.ok(usage.used > 11000 && usage.used < 22000);
+  assert.equal(usage.cost, undefined);
   assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 1);
   assert.equal(c.updates(sid, "user_message", start).length, 0);
 });

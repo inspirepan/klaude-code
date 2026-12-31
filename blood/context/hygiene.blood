@@ -223,6 +223,47 @@ pub struct ContextPlan {
     pub entries: Vec<std.json.Value>
     pub tokens: u64
     pub budget: Budget
+    pub calibrated: bool
+}
+
+priv fn ctx_measured_input(events: Vec<std.json.Value>, messages: Vec<std.json.Value>, model: std.json.Value) -> Option<u64> {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        match sessions.entry_kind(events[i]) {
+            "CompactionEntry" | "ContextEditEntry" | "RetractEntry" | "RewindEntry" | "ForkSummaryEntry" => return .None,
+            "AssistantMessage" => (),
+            _ => continue,
+        }
+        let usage = ctx_successful_usage(events[i])
+        if !usage.is_object() { continue }
+        let actual = ctx_default(json.u64(usage, "context_size"), json.u64(usage, "total_tokens"))
+        if actual == 0 && tokens.inclusive_input(usage) > 0 {
+            actual = tokens.inclusive_input(usage).saturating_add(json.u64(usage, "output_tokens"))
+        }
+        if actual == 0 { continue }
+        let id = json.str(model, "model_id")
+        let previous = json.str(usage, "model_name")
+        if id != "" && previous != "" && previous != id { return .None }
+        let vision = json.get(model, "supports_vision").as_bool() ?? true
+        return ctx_append_estimate(messages, usage, actual, vision)
+    }
+    .None
+}
+
+priv fn ctx_append_estimate(messages: Vec<std.json.Value>, usage: std.json.Value, measured: u64, vision: bool) -> Option<u64> {
+    let count = measured
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let msg = messages[i]
+        if json.str(msg, "role") == "assistant" && json.get(msg, "usage") == usage {
+            let stop = json.str(msg, "stop_reason")
+            if stop != "error" && stop != "aborted" { return .Some(count) }
+        }
+        count = count.saturating_add(ctx_message_tokens(msg, vision))
+    }
+    .None
 }
 
 pub fn plan_input(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt,
@@ -230,16 +271,18 @@ pub fn plan_input(events: Vec<std.json.Value>, model: std.json.Value, prompt: fl
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let view = hygiene(events, json.str(model, "work_dir"), false)
     view.messages.append_cloned(pending)
-    let count = input_tokens(view.messages, model, prompt)
+    let measured: Option<u64> = if view.entries.is_empty() { ctx_measured_input(events, view.messages, model) } else { .None }
+    let count = measured ?? input_tokens(view.messages, model, prompt)
     let budget = measure_budget(model, count, options)
     if budget.should_compact {
         let pruned = hygiene(events, json.str(model, "work_dir"), true)
         if pruned.saved_chars > 0 {
             view = move pruned
             view.messages.append_cloned(pending)
+            measured = .None
             count = input_tokens(view.messages, model, prompt)
             budget = measure_budget(model, count, options)
         }
     }
-    ContextPlan { messages: move view.messages, entries: move view.entries, tokens: count, budget }
+    ContextPlan { messages: move view.messages, entries: move view.entries, tokens: count, budget, calibrated: measured.is_some() }
 }

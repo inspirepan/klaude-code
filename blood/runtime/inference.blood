@@ -8,6 +8,7 @@ pub struct ModelLink {
 
 pub struct ModelStep {
     pub stream: llm.Stream
+    pub compact_threshold: u64 = 0
     pub id: str = ""
     pub request_id: str = ""
     pub started: f64 = 0.0
@@ -74,6 +75,7 @@ priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest 
         for entry in plan.entries { c.session.remember(entry) }
     }
     let budget = plan.budget
+    c.step.compact_threshold = budget.threshold
     if !c.run.skip_threshold && budget.should_precompact {
         let _ = c.context_plan(config, .Precompact(plan.tokens))
     }

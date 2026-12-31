@@ -92,7 +92,7 @@ test("T3-style content and usage survive fragmented UTF-8, CRLF and coalesced fr
   stream.finish("答✓");
   await c.idle(sessionId);
   assert.equal(answer(c, sessionId), "回答✓");
-  assert.deepEqual(c.updates(sessionId, "usage_update").map(({ used, size }) => [used, size]), [[144, 64000]]);
+  assert.deepEqual(c.updates(sessionId, "usage_update").map(({ used, size }) => [used, size]), [[144, 44928]]);
   assert.deepEqual(c.updates(sessionId, "state_update").map((s) => s.state), ["running", "idle"]);
 });
 

@@ -56,6 +56,25 @@ test "context preflight clamps headroom detects warm window and validates fixed 
     assert (measure_budget(thinking, 2048).output_error ?? "").contains("no room")
 }
 
+test "Astra uses the input window for both background and foreground thresholds" {
+    let model = json.parse(r#"{"context_limit":400000,"max_tokens":128000,"model_name":"gpt-6.3-astra"}"#)
+    for id in ["gpt-6.3-astra", "openai/gpt-6.3-astra"] {
+        json.set(mut model, "model_id", json.s(id))
+        let budget = measure_budget(model, 204000)
+        assert budget.reserve_tokens == 27200 && budget.threshold == 244800
+        assert !budget.should_compact && !budget.should_precompact
+        assert !measure_budget(model, 208079).should_precompact
+        assert measure_budget(model, 208080).should_precompact
+        assert measure_budget(model, 244799).should_precompact
+        let full = measure_budget(model, 244800)
+        assert full.should_compact && !full.should_precompact && full.max_tokens == 128000
+        assert !measure_budget(model, 244800, .{ child: true }).should_compact
+        assert measure_budget(model, 300000).max_tokens == 100000
+    }
+    json.set(mut model, "model_id", json.s("gpt-5.5"))
+    assert measure_budget(model, 0).threshold == 204000
+}
+
 test "context overflow classification separates errors from rate limits" {
     for s in ["prompt is too long", "This exceeds the context window", "400 status code (no body)", "429 (no body)", "context length exceeded", "context_length_exceeded", "413 Request Entity Too Large", "input is too long", "maximum context length is 8192 tokens"] {
         assert kc.ctx_overflow(s)

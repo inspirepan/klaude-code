@@ -276,11 +276,11 @@ test "footer accumulates settled main responses and uses only the latest context
         json.parse(r#"{"type":"AssistantMessage","data":{"stop_reason":"error","usage":{"output_tokens":100}}}"#),
         json.parse(r#"{"type":"CacheHitRateEntry","data":{"cache_hit_rate":0.78}}"#),
         json.parse(r#"{"type":"TaskMetadataItem","data":{"main_agent":{"usage":{"input_tokens":8000}}}}"#)]
-    let expected = "in 800 · cache 1.1k (78%) · cache+ 100 · out 150 · thought 70 · 2k/10k (20.0%) · compact 1 · cost $$0.2000"
+    let expected = "in 800 · cache 1.1k (78%) · cache+ 100 · out 150 · thought 70 · 2k/7.5k (26.7%) · compact 1 · cost $$0.2000"
     for event in events { apply_event(mut ui, .Protocol(event.clone())) }
     let fallback = json.get(json.get(second, "data"), "usage")
     assert tui_footer_usage(ui.tape.usage, fallback, 160) == expected
-    assert tui_footer_usage(ui.tape.usage, fallback, 80).starts_with("↑800 ◎1.1k ⊕100 ↓150 ∵70 · 2k/10k")
+    assert tui_footer_usage(ui.tape.usage, fallback, 80).starts_with("↑800 ◎1.1k ⊕100 ↓150 ∵70 · 2k/7.5k")
     history(mut ui, events)
     assert tui_footer_usage(ui.tape.usage, fallback, 160) == expected
     retracted(mut ui, [first], "")

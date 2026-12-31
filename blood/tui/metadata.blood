@@ -70,7 +70,7 @@ priv fn tui_add_usage(mut stats: TuiUsage, usage: std.json.Value) {
         tokens.merge(mut stats.total, usage)
     }
     if json.get(usage, "context_size").is_number() && json.u64(usage, "context_limit") > 0 {
-        for key in ["context_size", "context_limit", "max_tokens"] { json.set(mut stats.total, key, json.get(usage, key)) }
+        for key in ["model_name", "context_size", "context_limit", "max_tokens"] { json.set(mut stats.total, key, json.get(usage, key)) }
     }
     if tokens.total_cost(usage).as_f64() is .Some(cost) {
         let currency = tokens.currency(usage)
@@ -112,7 +112,7 @@ priv fn tui_money(currency: str, amount: f64) -> str {
 @derive(Copy, Eq)
 priv enum TuiUsageFormat { Brief, Compact, Full }
 
-priv fn tui_usage(usage: std.json.Value, format: TuiUsageFormat) -> str {
+priv fn tui_usage(usage: std.json.Value, format: TuiUsageFormat, model_name: str = "") -> str {
     if !(usage is .Object { .. }) { return "" }
     let output = json.u64(usage, "output_tokens")
     let read = json.u64(usage, "cached_tokens")
@@ -143,14 +143,13 @@ priv fn tui_usage(usage: std.json.Value, format: TuiUsageFormat) -> str {
     if write > 0 { values.push("cache+ ${tui_count(write)}") }
     values.push("out ${tui_count(content)}")
     if reasoning > 0 { values.push("thought ${tui_count(reasoning)}") }
-    let context = tui_context_count(usage)
+    let context = tui_context_count(usage, false, model_name)
     if context != "" { values.push(context) }
     std.text.join(values, " · ")
 }
 
-priv fn tui_context_count(usage: std.json.Value, brief: bool = false) -> str {
-    let reserved = json.u64(usage, "max_tokens")
-    let limit = json.u64(usage, "context_limit").saturating_sub(if reserved > 0 { reserved } else { 32000 })
+priv fn tui_context_count(usage: std.json.Value, brief: bool = false, model_name: str = "") -> str {
+    let limit = tokens.context_window(usage, model_name).threshold
     let size = json.u64(usage, "context_size")
     if limit > 0 && size > 0 {
         let percent = std.text.fmt_f64_fixed(size.to_f64() * 100.0 / limit.to_f64(), 1)
@@ -226,7 +225,7 @@ priv fn tui_metadata(entry: TuiEntry, style: TuiStyle) -> Vec<str> {
         let identity = tui_model_label(agent, style.theme, true)
         if identity == "" { identity = tui_paint(style.theme, .Blue, style.model) }
         let usage = json.get(agent, "usage")
-        let values = tui_usage(usage, .Full)
+        let values = tui_usage(usage, .Full, json.str(agent, "model_name"))
         let duration = tui_elapsed(agent)
         if identity == "" && values == "" && duration == "" { continue }
         let agent_name = tui_single(json.str(agent, "sub_agent_name"))

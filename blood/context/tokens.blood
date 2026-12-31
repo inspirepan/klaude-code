@@ -1,7 +1,5 @@
 namespace ctx
 
-priv const CTX_DEFAULT_OUTPUT: u64 = 32_000
-
 priv fn ctx_or(value: str, fallback: str) -> str {
     if value.is_empty() { fallback.clone() } else { value.clone() }
 }
@@ -105,11 +103,6 @@ priv fn ctx_thinking_budget(model: std.json.Value) -> u64 {
     0
 }
 
-priv fn ctx_reserve(limit: u64, output: u64) -> u64 {
-    let window = ctx_default(limit.saturating_sub(ctx_default(output, CTX_DEFAULT_OUTPUT)), limit)
-    if limit > 524288 { window / 2 } else { window / 4 }
-}
-
 pub struct Budget {
     pub max_tokens: u64
     pub reserve_tokens: u64
@@ -125,9 +118,10 @@ pub struct Budget {
 pub struct BudgetOptions { pub manual: bool = false, pub child: bool = false }
 
 pub fn measure_budget(model: std.json.Value, input: u64, options: BudgetOptions = BudgetOptions {}) -> Budget {
-    let limit = json.u64(model, "context_limit")
-    let requested = json.get(model, "max_tokens").as_u64() ?? CTX_DEFAULT_OUTPUT
-    let reserve = if limit > 0 { ctx_reserve(limit, requested) } else { 16384u64 }
+    let window = tokens.context_window(model)
+    let limit = window.limit
+    let requested = window.output
+    let reserve = window.buffer
     let keep: u64 = 20000
     if limit > 0 {
         keep = std.num.min(keep, std.num.max(4096u64, (limit.to_f64() * 0.35).to_u64()))
@@ -135,12 +129,9 @@ pub fn measure_budget(model: std.json.Value, input: u64, options: BudgetOptions 
     }
     if options.manual { keep = std.num.min(keep, std.num.max(2048u64, keep / 4)) }
     let summary = std.num.max(1024u64, std.num.min(reserve, 16384u64) * 4 / 5)
-    let window = limit.saturating_sub(requested)
-    let threshold = window.saturating_sub(reserve)
-    let triggered = window > 0 && input >= threshold && !options.child
-    let warm_window = ctx_default(limit.saturating_sub(ctx_default(requested, CTX_DEFAULT_OUTPUT)), limit)
-    let warm_threshold = warm_window.saturating_sub(reserve)
-    let precompact = input > 0 && input < warm_threshold && input >= (warm_threshold.to_f64() * 0.85).to_u64()
+    let threshold = window.threshold
+    let triggered = threshold > 0 && input >= threshold && !options.child
+    let precompact = input > 0 && input < threshold && input >= (threshold.to_f64() * 0.85).to_u64()
         && !options.child
     let available = if limit > 0 { std.num.min(requested, limit.saturating_sub(input)) } else { requested }
     let minimum = ctx_thinking_budget(model) + 1

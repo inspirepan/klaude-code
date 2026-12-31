@@ -40,6 +40,8 @@ pub struct ContextUsage {
     pub model_id: str = ""
     pub used: u64 = 0
     pub limit: u64 = 0
+    pub compact_threshold: u64 = 0
+    pub max_output: u64 = 0
     pub calibrated: bool = false
     pub categories: Vec<Allocation> = []
 }

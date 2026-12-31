@@ -11,12 +11,14 @@ const reject = (request, message, code = 400) => {
   request.response.end(JSON.stringify({ error: { type: code === 400 ? "invalid_request_error" : "server_error", message } }));
 };
 
-async function history(t, size, configure) {
+async function history(t, size, configure, previousTokens = 16000) {
   const c = await fixture(t);
   if (configure) writeFileSync(c.configPath, configure(readFileSync(c.configPath, "utf8")));
   const sid = await c.session();
   await c.reply(c.prompt(sid, "earlier " + "E".repeat(44000)));
-  (await c.model()).finish("past answer");
+  const previous = await c.model();
+  previous.usage = { prompt_tokens: previousTokens - 4, completion_tokens: 4, total_tokens: previousTokens };
+  previous.finish("past answer");
   await c.idle(sid);
   const start = c.frames.length;
   await c.reply(c.prompt(sid, "current " + "C".repeat(size)));
@@ -50,9 +52,39 @@ function closed({ response }) {
 }
 
 function crossThreshold(main) {
+  main.usage = { prompt_tokens: 40250, completion_tokens: 6900, total_tokens: 47150 };
   main.chunk({ content: "tool step " + "x".repeat(26000) });
   main.tools({ id: "update", name: "TodoWrite", args: { todos: [] } });
 }
+
+test("Astra reports the same 244.8k budget that triggers compaction after a tool result", async t => {
+  const { c, sid, start } = await history(t, 130000, s => s
+    .replace("offline-main", "gpt-6.3-astra")
+    .replace("context_limit: 64000", "context_limit: 400000")
+    .replace("max_tokens: 4096", "max_tokens: 128000"), 180000);
+  const [a, b] = [await c.model(), await c.model()];
+  assert.notEqual(fork(a), fork(b));
+  const [main, summary] = fork(a) ? [b, a] : [a, b];
+  const usage = () => c.updates(sid, "usage_update").map(({ used, size }) => [used, size]);
+  assert.deepEqual(usage(), [[180000, 244800]]);
+  await ready(c, sid, summary);
+  main.usage = { prompt_tokens: 214250, completion_tokens: 30549, total_tokens: 244799 };
+  main.tools({ id: "update", name: "TodoWrite", args: { todos: [] } });
+  const next = await c.model();
+  assert.match(JSON.stringify(next.body.messages), /background summary/);
+  assert.equal(next.body.messages.at(-1).role, "tool");
+  assert.deepEqual(usage().at(-3), [244799, 244800]);
+  const [trigger, threshold] = usage().at(-2);
+  assert.equal(threshold, 244800);
+  assert.ok(trigger >= threshold && trigger < threshold + 100);
+  const [refreshed, limit] = usage().at(-1);
+  assert.equal(limit, 244800);
+  assert.ok(refreshed > 34000 && refreshed < 50000);
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+  assert.deepEqual(usage().at(-1), [144, 244800]);
+  assert.equal(summaries(c, sid).filter(e => e.type === "CompactionEntry").length, 1);
+});
 
 test("early compaction runs alongside the agent and commits once on crossing the threshold", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);

@@ -46,13 +46,14 @@ priv fn Chat.usage(mut c: Chat, usage: std.json.Value) needs { std.sys.Fs, std.s
         if (try ctx.save_cache_report(c.session.home, report)) is .Ok(path) { message.push("\nReport: $path") }
         c.notify(message, true)
     }
-    if c.surface != .Acp { return }
-    let tokens = ctx.display_usage(usage)
-    let used = json.get(tokens, "context_size").as_u64() ?? json.u64(tokens, "total_tokens")
-    let val = json.obj([("used", json.u(used))])
-    let size = json.u64(tokens, "context_limit")
+    if c.surface != .Acp || json.u64(usage, "context_limit") == 0 { return }
+    let used = json.get(usage, "context_size").as_u64() ?? json.u64(usage, "total_tokens")
+    c.acp_context(used, c.step.compact_threshold, usage)
+}
+
+pub fn Chat.acp_context(mut c: Chat, used: u64, size: u64, usage: std.json.Value = .Null) {
     if size == 0 { return }
-    json.set(mut val, "size", json.u(size))
+    let val = json.obj([("used", json.u(used)), ("size", json.u(size))])
     if json.get(usage, "total_cost").is_number() {
         json.set(mut val, "cost", json.obj([("amount", json.get(usage, "total_cost")), ("currency", json.get(usage, "currency"))]))
     }

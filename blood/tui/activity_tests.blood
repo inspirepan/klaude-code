@@ -93,7 +93,7 @@ test "the footer preserves the input row, workspace and model as a session grows
     let done = tui_prompt(mut ui)
     assert start.lines.len() == done.lines.len() && start.row == done.row
     assert done.lines[4].starts_with("  session  ↑36.6k ↓24")
-    assert done.lines[4].ends_with("context 6.7% · $$0.2942")
+    assert done.lines[4].ends_with("context 9.0% · $$0.2942")
     set_busy(mut ui, true)
     let working = tui_prompt(mut ui)
     assert working.lines.len() == done.lines.len() && working.row == done.row
@@ -102,7 +102,7 @@ test "the footer preserves the input row, workspace and model as a session grows
     for (cols, expected) in [(54u64, "klaude-code · GPT 6.3 Astra low via ChatGPT"), (36, "klaude-code · GPT 6.3 Astra low")] {
         ui.screen.size.cols = cols
         let footer = tui_footer(ui)
-        assert footer[0].trim() == expected && footer[1].contains("context 6.7%")
+        assert footer[0].trim() == expected && footer[1].contains("context 9.0%")
         for row in footer { assert tui_width(row) <= cols && !row.contains("…") }
     }
     ui.toast = "Saved"

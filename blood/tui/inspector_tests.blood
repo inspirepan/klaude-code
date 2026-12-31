@@ -47,7 +47,7 @@ test "inspector status separates currencies, preserves individual runs and sorts
         let flat = std.text.join(std.text.split_whitespace(text), " ")
         for metric in ["session status", "total cost CNY 3.0000 + USD 5.2300 (1 unknown)",
             "main agent · USD 1.0000", "sub-agents · 5 runs", "主模型 via OpenRouter / Amazon Bedrock",
-            "in 5k", "cache 20k", "cache write 5k", "out 1.5k", "thought 500", "ctx 1k/9k (11.1%)",
+            "in 5k", "cache 20k", "cache write 5k", "out 1.5k", "thought 500", "ctx 1k/6.8k (14.8%)",
             "29m55s", "23.9 tok/s", "49 steps", "1,234 user", "5 assistant", "3 calls", "2 results",
             "in 4m 30s", "est. savings $$0.075", "usage unavailable", "running usage excluded"] {
             assert flat.contains(metric)
@@ -83,6 +83,26 @@ test "inspector status distinguishes empty, older records, warm-only usage and r
     let raw = tui_test_stats(json.parse(r#"{"usage":{"input_tokens":20,"output_tokens":6}}"#), 40)
     assert raw.contains("all agents") && raw.contains("in 20 · out 6") && raw.contains("1 unknown")
     assert tui_inspect_cost(json.parse(r#"{"input_cost":0}"#)).is_none()
+}
+
+test "Astra footer and status track compaction while context explains the full window" {
+    let usage = json.parse(r#"{"model_name":"openai/gpt-6.3-astra","context_limit":400000,"max_tokens":128000,
+        "input_tokens":120000,"output_tokens":2400,"context_size":122400}"#)
+    let stats = TuiUsage {}
+    tui_add_usage(mut stats, usage)
+    assert tui_context_count(stats.total, true) == "context 50.0%"
+    assert tui_footer_usage(stats, .Null, 160).contains("122.4k/244.8k (50.0%)")
+    json.remove(mut usage, "model_name")
+    assert tui_usage(usage, .Full, "gpt-6.3-astra").contains("122.4k/244.8k (50.0%)")
+    let meta = flow.ModelStats { model_name: "gpt-6.3-astra", usage }
+    assert tui_inspect_metrics(meta, false).contains("ctx 122.4k/244.8k (50.0%)")
+    let report = flow.ContextUsage { used: 122400, limit: 400000, compact_threshold: 244800, max_output: 128000 }
+    for width in [40u64, 80u64] {
+        let text = context_usage(report, width)
+        tui_inspect_check(text, width)
+        assert text.contains("122.4k/400k tokens (30.6%)")
+        assert text.contains("auto-compact at 244.8k") && text.contains("max output 128k") && text.contains("buffer 27.2k")
+    }
 }
 
 test "inspector context allocates only occupied cells and keeps reserve separate from used" {

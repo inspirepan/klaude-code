@@ -39,6 +39,7 @@ provider_list:
 }
 
 class Completion {
+  usage = { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 };
   constructor(body, response) {
     this.body = body;
     this.response = response;
@@ -59,7 +60,7 @@ class Completion {
 
   finish(content, reason = "stop") {
     this.chunk(content ? { content } : {});
-    this.response.write(this.event({}, reason, { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 }));
+    this.response.write(this.event({}, reason, this.usage));
     this.response.end("data: [DONE]\n\n");
   }
 

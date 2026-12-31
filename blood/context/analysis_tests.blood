@@ -83,10 +83,48 @@ test "context calibrates against the exact successful prefix until compaction" {
     rows.push(ctx_test_row("AssistantMessage", json.parse(r#"{"parts":[],"stop_reason":"aborted","usage":{"context_size":10000}}"#)))
     rows.push(ctx_test_user("next"))
     let later = ctx_test_report(rows, model)
-    assert later.calibrated && later.used == 36
+    assert later.calibrated && later.used == 18 + 4 + 5
     rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"new","first_kept_index":4}"#)))
     let fresh = ctx_test_report(rows, model)
     assert !fresh.calibrated && fresh.used == 5
+}
+
+test "context uses measured history once and estimates only subsequent tools and attachments" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let model = ctx_test_model()
+        let prefix = ctx_test_prefix(model)
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user(std.text.repeat("history", 20000)),
+            ctx_test_usage_row(r#"{"model_name":"test","input_tokens":10,"output_tokens":5,"context_size":1000}"#),
+            ctx_test_row("ToolResultMessage", json.parse(r#"{"output_text":"tool result","tool_name":"Read"}"#)),
+            ctx_test_row("UserMessage", json.parse(r#"{"parts":[{"type":"image_file","file_path":"a.png"}]}"#)),
+        ]
+        let pending: Vec<std.json.Value> = [sessions.text_message("developer", "note")]
+        let plan = plan_input(rows, model, prefix, BudgetOptions {}, pending)
+        assert plan.calibrated && plan.tokens == 1000 + 7 + 1604 + 5
+        assert !plan.budget.should_compact && input_tokens(plan.messages, model, prefix) > plan.budget.threshold
+        let report = analyze(rows, model, prefix, pending)
+        assert report.used == plan.tokens && report.compact_threshold == plan.budget.threshold
+        assert report.max_output == 2048 && report.limit == 16000
+        json.set(mut model, "model_id", json.s("other"))
+        let changed = plan_input(rows, model, prefix)
+        assert !changed.calibrated && changed.budget.should_compact
+        assert changed.tokens == input_tokens(changed.messages, model, prefix)
+    }
+}
+
+test "context ignores measurements invalidated by edits and compaction even if the message survives" {
+    let model = ctx_test_model()
+    let rows: Vec<std.json.Value> = [ctx_test_user("before"), ctx_test_usage_row(r#"{"context_size":13000}"#)]
+    for kind in ["ContextEditEntry", "CompactionEntry", "RewindEntry", "RetractEntry", "ForkSummaryEntry"] {
+        let history = rows.clone()
+        history.push(ctx_test_row(kind, json.parse(r#"{"summary":"short","first_kept_index":0}"#)))
+        let report = ctx_test_report(history, model)
+        assert !report.calibrated && report.used < 1000
+        history.push(ctx_test_usage_row(r#"{"input_tokens":25,"cached_tokens":100,"output_tokens":5}"#))
+        let fresh = ctx_test_report(history, model)
+        assert fresh.calibrated && fresh.used == 130
+    }
 }
 
 test "context plan previews pressure pruning without changing history and replays identical model input" {
@@ -101,7 +139,7 @@ test "context plan previews pressure pruning without changing history and replay
         let model = ctx_test_model()
         let prefix = ctx_test_prefix(model)
         let plan = plan_input(rows, model, prefix)
-        let report = plan.report(rows, model, prefix)
+        let report = plan.report(model, prefix)
         assert rows == original && plan.entries.len() == 1
         assert !plan.budget.should_compact && plan.tokens < 500
         assert report.used == plan.tokens && !report.calibrated
@@ -122,7 +160,7 @@ test "context counts pending reminders and nonvisual placeholders and separates 
         let rows: Vec<std.json.Value> = [ctx_test_row("UserMessage", json.parse(r#"{"parts":[{"type":"image_file","file_path":"a.png"}]}"#))]
         let pending: Vec<std.json.Value> = [sessions.text_message("developer", "date changed")]
         let plan = plan_input(rows, model, prefix, BudgetOptions {}, pending)
-        let report = plan.report(rows, model, prefix)
+        let report = plan.report(model, prefix)
         assert report.used == plan.tokens && report.used < 200
         assert report.used == analyze(rows, model, prefix, pending).used
         assert report.used > analyze(rows, model, prefix).used

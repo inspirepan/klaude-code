@@ -44,9 +44,31 @@ pub fn inclusive_input(usage: std.json.Value) -> u64 {
     if input < cache { input.saturating_add(cache) } else { input }
 }
 
+pub const DEFAULT_OUTPUT: u64 = 32_000
+
+@derive(Copy)
+pub struct ContextWindow {
+    pub limit: u64
+    pub output: u64
+    pub buffer: u64
+    pub threshold: u64
+}
+
+pub fn context_window(model: std.json.Value, fallback_name: str = "") -> ContextWindow {
+    let limit = json.u64(model, "context_limit")
+    let output = json.get(model, "max_tokens").as_u64() ?? DEFAULT_OUTPUT
+    let input = limit.saturating_sub(output)
+    let basis = if input == 0 { limit } else { input }
+    let id = strings.or_else(json.first(model, ["model_id", "model_name"]), fallback_name)
+    let buffer = if limit == 0 { 16384u64 }
+        else if id == "gpt-6.3-astra" || id.ends_with("/gpt-6.3-astra") { basis / 10 }
+        else if limit > 524288 { basis / 2 } else { basis / 4 }
+    ContextWindow { limit, output, buffer, threshold: input.saturating_sub(buffer) }
+}
+
 pub fn context(mut usage: std.json.Value, include_limit: bool) {
     let reserved = json.u64(usage, "max_tokens")
-    let limit = json.u64(usage, "context_limit").saturating_sub(if reserved == 0 { 32_000 } else { reserved })
+    let limit = json.u64(usage, "context_limit").saturating_sub(if reserved == 0 { DEFAULT_OUTPUT } else { reserved })
     let percent: std.json.Value = .Null
     if limit > 0 {
         if json.get(usage, "context_size").as_u64() is .Some(size) {

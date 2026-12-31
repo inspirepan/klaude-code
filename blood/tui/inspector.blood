@@ -136,8 +136,7 @@ priv fn tui_inspect_metrics(meta: flow.ModelStats, legacy: bool) -> Vec<str> {
         if write > 0 { parts.push("cache write ${tui_count(write)}") }
         parts.push("out ${tui_count(output)}")
         if reasoning > 0 { parts.push("thought ${tui_count(reasoning)}") }
-        let reserved = json.u64(usage, "max_tokens")
-        let limit = json.u64(usage, "context_limit").saturating_sub(if reserved > 0 { reserved } else { 32000 })
+        let limit = tokens.context_window(usage, meta.model_name).threshold
         if !legacy && limit > 0 && json.get(usage, "context_size").as_u64() is .Some(size) {
             parts.push("ctx ${tui_count(size)}/${tui_count(limit)} (${tui_inspect_percent(size, limit)})")
         }
@@ -399,6 +398,10 @@ pub fn context_usage(usage: flow.ContextUsage, width: u64) -> str {
     let limit = usage.limit
     if limit > 0 {
         out.field("", "${tui_count(used)}/${tui_count(limit)} tokens (${tui_inspect_percent(used, limit)})")
+        if usage.compact_threshold > 0 {
+            out.flow("", ["auto-compact at ${tui_count(usage.compact_threshold)}", "max output ${tui_count(usage.max_output)}",
+                "buffer ${tui_count(limit - usage.compact_threshold - usage.max_output)}"], " · ")
+        }
     } else { out.field("", "${tui_count(used)} tokens (limit unknown)") }
     out.categories(usage, limit)
     for section in usage.categories { out.details(section) }

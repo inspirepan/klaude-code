@@ -132,6 +132,7 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
     }
     if background { return true }
     c.aux.warmer.cancel("conversation context changed")
+    if mode is .Auto(input) { c.context_estimate(input) }
     if c.surface == .Acp {
         if mode == .Manual { c.acp.frames.push(c.acp_state(.Running)) }
         c.acp.compaction = kc.id()
@@ -179,6 +180,17 @@ priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { E
     c.end_turn(.Failed(error))
 }
 
+priv fn Chat.context_estimate(mut c: Chat, used: u64) {
+    let model = c.model.current
+    let window = tokens.context_window(model)
+    if window.threshold == 0 { return }
+    if c.surface == .Acp { c.acp_context(used, window.threshold); return }
+    if c.surface != .Terminal { return }
+    let usage = json.obj([("model_name", json.get(model, "model_id")), ("context_size", json.u(used)),
+        ("context_limit", json.u(window.limit)), ("max_tokens", json.u(window.output))])
+    c.show(.Protocol(envelope("UsageEvent", json.obj([("usage", move usage)]))))
+}
+
 priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) needs { Engine } {
     if mode is .Rewind(pivot) { c.rewind_success(pivot, entry); return }
     let cause = std.mem.take(mut c.aux.summary.original_error)
@@ -186,6 +198,10 @@ priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) n
     if c.session.fault == "" { c.record("CompactionEntry", json.get(entry, "data")) }
     if c.session.fault != "" { c.compaction_update("failed", c.session.fault); return }
     c.compaction_update("completed")
+    if c.surface == .Acp || c.surface == .Terminal {
+        let used = ctx.input_tokens(ctx.project(c.session.history, -1), c.model.current, c.run.prompt)
+        c.context_estimate(used)
+    }
     let tracker = json.get(c.session.meta, "file_tracker")
     prompts.reset_attachments(mut tracker)
     json.set(mut c.session.meta, "file_tracker", tracker)

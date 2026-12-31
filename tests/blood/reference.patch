@@ -375,16 +375,19 @@ diff --git a/tests/blood/inspector/compare.py b/tests/blood/inspector/compare.py
 @@ -149 +150 @@
 -        assert "Session status Total cost " + total in flat
 +        assert "session status total cost " + total in flat
-@@ -151,0 +153,6 @@
+@@ -151,0 +153,7 @@
 +            for original, label in (
 +                ("Main agent · USD 1.0000", "main agent · USD 1.0000"),
 +                ("Sub-agents · 4 runs", "sub-agents · 4 runs"),
 +                ("Usage unavailable", "usage unavailable"),
++                ("ctx 1k/9k (11.1%)", "ctx 1k/6.8k (14.8%)"),
 +            ):
 +                assert original in reference and label in flat, (width, label, flat)
-@@ -153,2 +159,0 @@
+@@ -153,2 +160,0 @@
 -                "Main agent · USD 1.0000",
 -                "Sub-agents · 4 runs",
+@@ -162 +167,0 @@
+-                "ctx 1k/9k (11.1%)",
 @@ -168 +172,0 @@
 -                "Usage unavailable",
 @@ -174 +178 @@

@@ -111,37 +111,14 @@ priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.
     }
 }
 
-priv fn ctx_scale(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt) -> Option<f64> {
-    let scan = sessions.scan(events)
-    let i = scan.active.len()
-    while i > 0 {
-        i -= 1
-        let row = events[scan.active[i]]
-        if sessions.entry_kind(row) == "CompactionEntry" || sessions.entry_kind(row) == "ContextEditEntry" { break }
-        let usage = ctx_successful_usage(row)
-        if !usage.is_object() { continue }
-        let actual = ctx_default(json.u64(usage, "context_size"), json.u64(usage, "input_tokens") + json.u64(usage, "output_tokens"))
-        if actual == 0 { continue }
-        let estimate = input_tokens(project(events, (i + 1).to_i64()), model, prompt)
-        if estimate > 0 { return .Some(actual.to_f64() / estimate.to_f64()) }
-        break
-    }
-    .None
-}
-
-priv fn ctx_scaled(tokens: u64, scale: f64) -> u64 {
-    (tokens.to_f64() * scale).round_ties_even().to_u64()
-}
-
 pub fn analyze(events: Vec<std.json.Value>, model: std.json.Value, prompt: flow.ModelPrompt = flow.ModelPrompt {},
                pending: Vec<std.json.Value> = []) -> flow.ContextUsage needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let notes = pending.filter { msg => json.str(msg, "role") == "developer" }
     let plan = plan_input(events, model, prompt, BudgetOptions {}, notes)
-    plan.report(events, model, prompt)
+    plan.report(model, prompt)
 }
 
-pub fn ContextPlan.report(plan: ContextPlan, events: Vec<std.json.Value>, model: std.json.Value,
-                          prompt: flow.ModelPrompt) -> flow.ContextUsage {
+pub fn ContextPlan.report(plan: ContextPlan, model: std.json.Value, prompt: flow.ModelPrompt) -> flow.ContextUsage {
     let system = text_tokens(prompt.system)
     let buckets: Vec<flow.Allocation> = [
         .{ kind: .System, tokens: system }, .{ kind: .Tools }, .{ kind: .Memory },
@@ -161,13 +138,11 @@ pub fn ContextPlan.report(plan: ContextPlan, events: Vec<std.json.Value>, model:
     }
     if !mcp.entries.is_empty() { buckets.push(move mcp) }
     ctx_split_messages(mut buckets, plan.messages, json.get(model, "supports_vision").as_bool() ?? true)
-    let calibration: Option<f64> = if plan.entries.is_empty() { ctx_scale(events, model, prompt) } else { .None }
-    let scale = calibration ?? 1.0
-    let used: u64 = 0
+    let used = plan.tokens
+    let amounts = ctx_distribute(used, buckets.map { bucket => bucket.tokens })
     let categories: Vec<flow.Allocation> = []
     for bucket in move buckets {
-        bucket.tokens = ctx_scaled(bucket.tokens, scale)
-        used += bucket.tokens
+        bucket.tokens = amounts[categories.len()]
         bucket.entries.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
         let shares = ctx_distribute(bucket.tokens, bucket.entries.map { pair => pair.1 })
         for i in 0..bucket.entries.len() { bucket.entries[i].1 = shares[i] }
@@ -183,6 +158,7 @@ pub fn ContextPlan.report(plan: ContextPlan, events: Vec<std.json.Value>, model:
     let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
     flow.ContextUsage {
         model_label: json.str(model, "model_label"), model_id: ctx_or(json.str(model, "model_id"), name),
-        model_name: name, limit, used, calibrated: calibration.is_some(), categories,
+        model_name: name, limit, used, calibrated: plan.calibrated, categories,
+        compact_threshold: plan.budget.threshold, max_output: tokens.context_window(model).output,
     }
 }

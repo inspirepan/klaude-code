@@ -298,7 +298,10 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
         }
         "CompactionEntry" | "CompactionEndEvent" => {
             if !json.bool(data, "aborted") {
-                if child == "" && json.str(data, "reason") != "handoff" { tape.usage.compactions += 1 }
+                if child == "" && json.str(data, "reason") != "handoff" {
+                    tape.usage.compactions += 1
+                    json.remove(mut tape.usage.total, "context_size")
+                }
                 tape.entries.push(TuiEntry { kind: .Summary, child, raw, text: json.str(data, "summary"), data })
             }
         }
