@@ -14,6 +14,8 @@ User settings merge with the [built-in configuration](../assets/config/assets/bu
 
 API keys configured through login are stored in `~/.klaude/klaude-auth.json`. Environment variables take precedence over stored keys. Provider configuration supports `${VAR_NAME}` references and `${FIRST_VAR|SECOND_VAR}` alternatives.
 
+Run `klaude login --from-env` from a shell that has the keys to save them for clients such as T3 Code. Add a provider name to limit the import, for example `klaude login opencode-go --from-env`. Klaude imports only recognized provider and search API keys, excludes AWS and OAuth, and skips providers with a saved key under any recognized name. OpenCode Go checks `OPENCODE_GO_API_KEY` before `OPENCODE_API_KEY` and saves the detected name. The file contains plaintext credentials with owner-only permissions. Changes to the shell variables do not update the saved copy.
+
 Common credential variables include:
 
 | Provider | Environment variables |
@@ -25,7 +27,7 @@ Common credential variables include:
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | Moonshot | `MOONSHOT_API_KEY` |
 | MiniMax | `MINIMAX_API_KEY` |
-| OpenCode Go | `OPENCODE_API_KEY` |
+| OpenCode Go | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
 | Azure OpenAI Responses | `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` or `AZURE_OPENAI_BASE_URL` |
 | AWS Bedrock | `AWS_BEDROCK_ACCESS_KEY_ID`, `AWS_BEDROCK_SECRET_ACCESS_KEY`, and `AWS_BEDROCK_REGION` |
 

@@ -86,3 +86,43 @@ test "auth Bedrock resolves only the configured profile, uses explicit keys firs
         assert (try prepare(home, model)).is_err()
     }
 }
+
+test "auth imports only known environment keys and preserves saved providers and OAuth" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture,
+        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess
+    } {
+        let home = "/fixture"
+        std.sys.Fs.make_dir_all(home)?
+        let original = json.parse(r#"{"chatgpt":{"client_id":"issued"},"env":{"GEMINI_API_KEY":"saved"}}"#)
+        auth_update(home, "", original)?
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "private-go")
+        std.sys.Env.Test.set("GEMINI_API_KEY", "private-new")
+        std.sys.Env.Test.set("OTHER_API_KEY", "private-unknown")
+        std.sys.Env.Test.set("BRAVE_API_KEY", "private-brave")
+        assert cli("logout", ["--from-env"], home, .Null) == 2
+        assert cli("login", ["--from-env", "openai"], home, .Null) == 1
+        assert cli("login", ["--from-env", "OTHER_API_KEY"], home, .Null) == 1
+        assert auth_read(home)? == original
+        assert cli("login", ["opencode-go", "--from-env"], home, .Null) == 0
+        let single = json.get(auth_read(home)?, "env")
+        assert single.len() == 2 && json.str(single, "OPENCODE_API_KEY") == "private-go"
+        std.sys.Env.Test.set("OPENCODE_GO_API_KEY", "private-alternate")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "private-bad\nvalue")
+        assert cli("login", ["--from-env"], home, .Null) == 1
+        assert json.get(auth_read(home)?, "env") == single
+        std.sys.Env.Test.set("OPENAI_API_KEY", "private-openai")
+        assert cli("login", ["--from-env"], home, .Null) == 0
+        let store = auth_read(home)?
+        let env = json.get(store, "env")
+        assert json.get(store, "chatgpt") == json.get(original, "chatgpt")
+        assert env.len() == 4 && !json.has(env, "OPENCODE_GO_API_KEY")
+        assert json.str(env, "GEMINI_API_KEY") == "saved"
+        assert json.str(env, "BRAVE_API_KEY") == "private-brave"
+        assert json.str(env, "OPENAI_API_KEY") == "private-openai"
+        assert cli("login", ["--from-env"], home, .Null) == 0
+        assert auth_read(home)? == store
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("private-")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("private-")
+    }
+}

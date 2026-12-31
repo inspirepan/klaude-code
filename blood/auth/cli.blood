@@ -1,5 +1,42 @@
 namespace auth
 
+@derive(cli.Command)
+priv struct AuthArgs {
+    opts: kc.Options,
+    @cli.Command(long: "from-env") from_env: bool,
+}
+
+priv fn auth_import(home: str, provider: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AuthError } {
+    let keys: Vec<AuthApiKey> = if provider == "" { auth_api_keys() } else { [auth_key_match(provider)?] }
+    let lock = auth_lock(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let store = auth_read(home)?
+    let env = json.get(store, "env")
+    if !env.is_null() && !env.is_object() { fail auth_error("Invalid credential section in klaude-auth.json.") }
+    let imported: Vec<str> = []
+    for key in keys {
+        if key.names.any({ name => json.str(env, name).trim() != "" }) {
+            kc.out("Skipped ${key.label} (already configured).\n")
+            continue
+        }
+        for name in key.names {
+            let .Some(value) = std.sys.Env.var_non_empty(name) else { continue }
+            if !auth_header_value(value) { fail auth_error("Invalid credential format for $name.") }
+            json.set(mut env, name, json.s(value))
+            imported.push(name.clone())
+            break
+        }
+        if provider != "" && imported.is_empty() {
+            fail auth_error("No environment key found for ${key.label}.")
+        }
+    }
+    if imported.is_empty() { kc.out("No new API keys to import.\n"); return }
+    json.set(mut store, "env", env)
+    auth_write(home, store)?
+    kc.out("Imported ${imported.len()} API keys: ${std.text.join(imported, ", ")}\n")
+}
+
 priv fn auth_configure(home: str, env: std.json.Value, names: Vec<str>, bedrock: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { AuthError } {
     let edits = json.obj([])
@@ -95,12 +132,20 @@ priv fn auth_dispatch(cmd: str, args: Vec<str>, home: str, browser: AuthBrowser)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
         std.sys.Net, std.sys.Poll, std.sys.Process } fails { AuthError } {
     if cmd != "login" && cmd != "logout" { fail auth_error("Expected login or logout.") }
-    let opts = cli.parse<kc.Options>(args) catch { usage => return kc.cli_error(cmd, move usage) }
+    let parsed = cli.parse<AuthArgs>(args) catch { usage => return kc.cli_error(cmd, move usage) }
+    let opts = parsed.opts
     let page = "Usage: klaude $cmd [OPTIONS] [PROVIDER]\n\nProvider name; omit to choose interactively.\n"
+    if cmd == "login" {
+        page.push("\n  --from-env  Save detected API keys for one provider or all providers. Skip saved keys.\n")
+    } else if parsed.from_env { return kc.cli_usage(cmd, "No such option: --from-env") }
     if kc.cli_info(cmd, opts, page, 1) is .Some(code) { return code }
     if opts.extra.len() == 1 && opts.extra[0].trim() == "" {
         kc.err("Usage: klaude $cmd [PROVIDER]\n")
         return 2
+    }
+    if parsed.from_env {
+        auth_import(home, opts.extra.get(0) ?? "")?
+        return 0
     }
     let store = auth_read(home)?
     let logout = cmd == "logout"

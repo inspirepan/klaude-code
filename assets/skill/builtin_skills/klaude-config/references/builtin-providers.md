@@ -28,6 +28,7 @@ Bedrock also supports an `aws_profile` plus `aws_region` in provider configurati
 ## Credential Setup
 
 - Set the relevant environment variable, or run `klaude login` to choose a provider and save an API key in `~/.klaude/klaude-auth.json`.
+- For desktop clients that lack shell variables, use `klaude login <provider> --from-env` with permission to persist the key. Omit the provider only when importing all recognized API keys. Existing saved credentials are skipped.
 - Use `klaude login chatgpt` for subscription OAuth. `klaude logout <provider>` removes a login.
 - Provider config can reference `${ENV_VAR}` or `${FIRST_VAR|SECOND_VAR}`. For each name, the environment takes precedence over stored credentials.
 

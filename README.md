@@ -42,6 +42,8 @@ Both install targets put `klaude` and `klaude-code` in `~/.local/bin`. Add that 
 
 To add credentials, run `klaude login` or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Pick a model on first use.
 
+If a desktop client such as T3 Code cannot see your shell variables, run `klaude login --from-env` in your terminal. This saves recognized API keys locally and skips providers with saved keys. Use `klaude login opencode-go --from-env` to import just OpenCode Go.
+
 Klaude restores your shell screen on exit. Run `klaude --no-alt-screen` to keep the conversation in scrollback. The TUI follows your terminal’s colors. Set `theme: light` or `theme: dark` in `~/.klaude/klaude-config.yaml` to pin a theme, or set `NO_COLOR=1` to disable colors.
 
 In the default alternate screen, scroll to review the conversation. Drag over the text and press `Ctrl+C` to copy it. In Rex on macOS, `⌘C` also works. Press `Esc` to clear the selection, or `Ctrl+]` to switch between Klaude scrolling and your terminal’s native selection.

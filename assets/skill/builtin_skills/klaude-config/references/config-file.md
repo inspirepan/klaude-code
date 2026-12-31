@@ -88,7 +88,7 @@ Use `klaude models` for configured available models and role bindings, or `klaud
 
 `klaude login` opens the provider chooser; `klaude login <provider>` configures a provider. For OAuth, use `klaude login chatgpt`. API keys saved through login are stored in `~/.klaude/klaude-auth.json`.
 
-Login recognizes the installed version's supported builtin credential names, not arbitrary custom provider names. For a custom credential, use an environment variable or, where appropriate and authorized, Klaude's `klaude_code.auth.env.set_auth_env(name, value)` mechanism; it updates the `env` section of the auth store. The store is ordinary JSON and the current implementation does not set restrictive permissions itself. Protect the file and avoid passing the value through command arguments or exposing existing credentials. Prefer the user's own secure input mechanism over copying a key from chat.
+Login recognizes the installed version's builtin credential names. For a custom credential, use an environment variable. With permission, `klaude login <provider> --from-env` copies a recognized key from the shell into the local auth store. The native CLI writes this plaintext JSON file with owner-only permissions. Keep keys out of command arguments, logs and chat.
 
 A value such as `${MY_API_KEY}` resolves from the environment first, then the stored credential. `${FIRST_VAR|SECOND_VAR}` tries each name in order, checking environment and stored credentials for each name. See [builtin-providers.md](builtin-providers.md) for provider-specific credentials.
 
