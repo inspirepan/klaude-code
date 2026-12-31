@@ -19,7 +19,7 @@ priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64
     live.close_branch(mut locks, i)
     live.active = id.clone()
     let .Some(index) = live.index(id) else { return }
-    load_ui(live, mut ui, index)
+    load_ui(mut live, mut ui, index)
     live.chats[index].notify("session $id\nreturn to the previous session with klaude -r $old")
 }
 

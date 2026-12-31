@@ -28,7 +28,10 @@ test "prompts user roots retain priority, project roots cross git and nearest ag
         std.sys.Fs.symlink("$work/.agents/skills", "$work/.agents/skills/local/cycle")?
         std.sys.Fs.make_dir_all("$repo/.claude")?
         std.sys.Fs.symlink("$work/.agents/skills", "$repo/.claude/skills")?
-        let view = skill_view(home, work)
+        let watch = SkillWatch.new()
+        let view = watch.poll(home, work)
+        watch.next_check = 0
+        assert watch.poll(home, work).is_null()
         let skills = json.array(view, "skills")
         assert skills.len() == 3
         assert json.str(skills[0], "name") == "above"

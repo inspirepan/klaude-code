@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixture, text } from "./harness.mjs";
@@ -10,6 +10,37 @@ async function turn(c, sid, input, output) {
   (await c.model()).finish(output);
   return c.idle(sid, "end_turn", start);
 }
+
+test("idle sessions receive skill command changes only for their workspace", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  const sibling = join(c.cwd, "..", "sibling");
+  mkdirSync(sibling);
+  const other = await c.session({ cwd: sibling });
+  const unrelated = join(sibling, ".agents", "skills", "private");
+  mkdirSync(unrelated, { recursive: true });
+  writeFileSync(join(unrelated, "SKILL.md"), "Incomplete skill");
+  const updates = id => c.updates(id, "available_commands_update");
+  const next = index => c.wait("skill command update", () => updates(sid)[index]?.availableCommands);
+  const initial = await next(0);
+  const path = join(c.cwd, ".agents", "skills", "group", "reviewer");
+  mkdirSync(path, { recursive: true });
+  const write = desc => writeFileSync(join(path, "SKILL.md"), `---\nname: reviewer\ndescription: ${desc}\n---\nReview changes.`);
+  write("Check the manifest");
+  const added = await next(1);
+  assert.deepEqual(added.find(cmd => cmd.name === "$reviewer"), { name: "$reviewer", description: "Check the manifest" });
+  assert.deepEqual(added, (await c.call("session/options", { cwd: c.cwd, sessionId: sid })).availableCommands);
+  write("Check the build");
+  assert.equal((await next(2)).find(cmd => cmd.name === "$reviewer").description, "Check the build");
+  assert.equal(updates(other).length, 1);
+  writeFileSync(join(path, "SKILL.md"), "---\nname: reviewer\ndescription: Check the build\n---\nChanged body.");
+  writeFileSync(join(unrelated, "SKILL.md"), "---\nname: private\ndescription: Local only\n---\nBody.");
+  const repaired = await c.wait("repaired skill", () => updates(other)[1]);
+  assert.equal(repaired.availableCommands.find(cmd => cmd.name === "$private").description, "Local only");
+  renameSync(path, join(sibling, "retired"));
+  assert.deepEqual(await next(3), initial);
+  assert.equal(updates(other).length, 2);
+});
 
 test("session commands match workspace skills and forked sessions share only their prefix", async t => {
   const c = await fixture(t);

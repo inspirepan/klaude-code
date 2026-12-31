@@ -173,12 +173,12 @@ priv fn ui_history(c: runtime.Chat) -> Vec<std.json.Value> needs { std.sys.Fs, s
     sessions.history(c.session.history)
 }
 
-priv fn load_ui(live: runtime.Live, mut ui: tui.Tui, i: u64) needs { App } {
+priv fn load_ui(mut live: runtime.Live, mut ui: tui.Tui, i: u64) needs { App } {
     let cwd = live.chats[i].session.cwd.clone()
     tui.session(mut ui, live.chats[i].session.id, cwd)
     tui.status(mut ui, ui_preferences(live.home, live.settings.config, live.chats[i].model.current))
     tui.status(mut ui, json.obj([("version", json.s(kc.version())), ("memory", prompts.memory_paths(live.home, cwd))]))
-    tui.status(mut ui, prompts.skill_view(live.home, cwd))
+    tui.status(mut ui, live.chats[i].poll_skills(true))
     display_state(live, mut ui, i)
     tui.history(mut ui, ui_history(live.chats[i]))
 }
@@ -264,7 +264,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
     let ui = tui.new(live.home, live.chats[0].session.cwd, live.active)
     tui.status(mut ui, json.obj([("alt_screen", json.b(opts.alt)), ("debug", json.b(opts.debug)), ("theme", json.get(live.settings.config, "theme"))]))
     prompts.sync(live.home)
-    load_ui(live, mut ui, 0)
+    load_ui(mut live, mut ui, 0)
     let location = UiLocation {}
     tui.status(mut ui, ui_location(mut location, live.chats[0].session.cwd))
     if !tui.start(mut ui) { return cli_error("Could not initialize the terminal.", 2) }
@@ -281,6 +281,8 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
             continue
         }
         poll_task_command(mut live, mut locks, i, mut ui)
+        let skills = live.chats[i].poll_skills()
+        if !skills.is_null() { tui.status(mut ui, skills) }
         if live.chats[i].terminal.menu_dirty {
             tui.status(mut ui, ui_preferences(live.home, live.settings.config, live.chats[i].model.current))
             live.chats[i].terminal.menu_dirty = false

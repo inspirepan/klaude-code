@@ -208,7 +208,11 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
             "alt_screen" | "theme" | "login_providers" | "logout_providers" | "search_providers" |
             "models" | "sessions" | "providers" | "subagents" | "version" |
             "status" | "repo_display" | "branch" | "can_interrupt" => ()
-            "welcome" | "debug" | "memory" | "skills" | "skill_warnings" => ui.screen.replay = true
+            "skills" => {
+                tui_refresh_skills(mut ui, json.items(value))
+                ui.screen.replay = true
+            }
+            "welcome" | "debug" | "memory" | "skill_warnings" => ui.screen.replay = true
             _ => continue
         }
         json.set(mut ui.status, key, value)

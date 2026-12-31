@@ -1,5 +1,21 @@
 namespace tui
 
+test "skill changes refresh an open slash query without changing input or reopening a dismissed menu" {
+    let ui = new("/home", "/work", "test")
+    tui_set_input(mut ui.editor, "//rev")
+    ui.completion = tui_slash_completions(ui.editor.text, [])
+    assert ui.completion.entries.is_empty()
+    status(mut ui, json.parse(r#"{"skills":[{"name":"review"}]}"#))
+    assert ui.completion.entries[0].text == "//skill:review "
+    status(mut ui, json.parse(r#"{"skills":[{"name":"rev"},{"name":"review","description":"New"}]}"#))
+    assert ui.completion.selected == 1 && ui.completion.entries[1].detail == "New"
+    status(mut ui, json.parse(r#"{"skills":[]}"#))
+    assert ui.completion.entries.is_empty() && ui.editor.text == "//rev"
+    ui.completion = TuiCompletion {}
+    status(mut ui, json.parse(r#"{"skills":[{"name":"review"}]}"#))
+    assert ui.completion.entries.is_empty()
+}
+
 test "only unambiguous command prefixes dispatch" {
     assert tui_command_line(" /mode local-high ") == ("model", "local-high")
     assert tui_command_line("/co") == ("", "")

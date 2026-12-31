@@ -16,6 +16,7 @@ pub fn Live.do_tool(mut live: Live, mut locks: sessions.Locks, i: u64) needs { E
 }
 
 priv fn Chat.poll_services(mut c: Chat) needs { Engine } {
+    if c.surface == .Acp && !c.closing { c.refresh_commands() }
     c.reap()
     c.poll_shells()
     mcp.poll(mut c.acp.mcp)

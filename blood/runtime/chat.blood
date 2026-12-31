@@ -18,6 +18,7 @@ pub struct Chat {
     pub turn: flow.Turn = flow.Turn.new()
     pub inbox: InputQueue = InputQueue {}
     pub terminal: TerminalFeed = TerminalFeed {}
+    priv skill_watch: prompts.SkillWatch = prompts.SkillWatch.new()
     pub acp: AcpChannel = AcpChannel {}
     pub model: ModelChoice = ModelChoice {}
     pub link: ModelLink = ModelLink {}
@@ -27,6 +28,10 @@ pub struct Chat {
     pub jobs: SessionJobs = SessionJobs {}
     pub aux: AuxiliaryJobs = AuxiliaryJobs {}
     pub closing: bool = false
+}
+
+pub fn Chat.poll_skills(mut c: Chat, force: bool = false) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    c.skill_watch.poll(c.session.home, c.session.cwd, force)
 }
 
 pub struct Live {

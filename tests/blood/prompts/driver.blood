@@ -28,7 +28,8 @@ priv fn prompt_probe(query: std.json.Value) -> std.json.Value
         "registry" => json.arr(prompt_schemas(json.keys(json.parse(PROMPT_SCHEMAS)), config)),
         "fork" => json.s(fork_identity(agent, work)),
         "skills" => {
-            let view = skill_view(home, work)
+            let watch = SkillWatch.new()
+            let view = watch.poll(home, work)
             let skills = json.array(view, "skills")
             let paths = prompt_strings(json.get(query, "paths"))
             let xml = skills_xml(skills, json.u64(query, "context_limit"))

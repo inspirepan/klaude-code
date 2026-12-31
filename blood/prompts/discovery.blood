@@ -1,9 +1,33 @@
 namespace prompts
 
+priv struct SkillPath {
+    path: str
+    stamp: Option<(i64, i64, u64)>
+}
+
+priv fn skill_stamp(path: str) -> Option<(i64, i64, u64)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some((st.modified.ns, st.changed.ns, st.len))
+}
+
+pub struct SkillWatch {
+    priv paths: Vec<SkillPath> = []
+    priv next_check: u64 = 0
+}
+
+pub fn SkillWatch.new() -> SkillWatch { SkillWatch {} }
+
 priv struct PromptCatalog {
-    selected: Map<str, std.json.Value>,
-    user_warnings: Vec<str>,
-    project_warnings: Vec<str>,
+    selected: Map<str, std.json.Value>
+    user_warnings: Vec<str>
+    project_warnings: Vec<str>
+    watching: bool = false
+    paths: Vec<SkillPath> = []
+}
+
+priv fn PromptCatalog.observe(mut catalog: PromptCatalog, path: str) needs { std.sys.Fs } {
+    // Track missing roots and invalid manifests too, so creation and repairs are visible.
+    if catalog.watching { catalog.paths.push(SkillPath { path: path.clone(), stamp: skill_stamp(path) }) }
 }
 
 priv fn prompt_catalog_new() -> PromptCatalog {
@@ -124,6 +148,7 @@ pub fn load_skill(path: str, location: str) -> std.json.Value needs { std.sys.Fs
 }
 
 priv fn prompt_collect_skill(mut catalog: PromptCatalog, path: str, location: str) needs { std.sys.Fs } {
+    catalog.observe(path)
     let skill = load_skill(path, location)
     if skill.is_null() { return }
     let name = json.str(skill, "name")
@@ -146,6 +171,7 @@ priv fn prompt_scan_skills(mut catalog: PromptCatalog, root: str, location: str)
     let visited = std.Set.new<str>()
     while !pending.is_empty() {
         let path = pending.pop() ?? ""
+        catalog.observe(path)
         let real = std.path.resolve(path) ?? continue
         if !visited.insert(move real) { continue }
         let entries = std.sys.Fs.list(path) ?? continue
@@ -163,8 +189,9 @@ priv fn prompt_scan_skills(mut catalog: PromptCatalog, root: str, location: str)
     }
 }
 
-priv fn prompt_catalog(home: str, work_dir: str) -> PromptCatalog needs { std.sys.Fs } {
+priv fn prompt_catalog(home: str, work_dir: str, watching: bool = false) -> PromptCatalog needs { std.sys.Fs } {
     let catalog = prompt_catalog_new()
+    catalog.watching = watching
     let seen = std.Set.new<str>()
     for dir in [".claude", ".klaude", ".agents", ".config/agents"] {
         let root = "$home/$dir/skills"
@@ -175,7 +202,10 @@ priv fn prompt_catalog(home: str, work_dir: str) -> PromptCatalog needs { std.sy
     for dir in prompt_parents(kc.resolve(work_dir), "") {
         for scope in [".agents/skills", ".claude/skills"] {
             let candidate = std.path.join(dir, scope)
-            if !kc.is_dir(candidate) { continue }
+            if !kc.is_dir(candidate) {
+                catalog.observe(candidate)
+                continue
+            }
             let resolved = kc.resolve(candidate)
             if seen.insert(resolved.clone()) { roots.push(move resolved) }
         }
@@ -206,8 +236,16 @@ priv fn PromptCatalog.warnings(mut catalog: PromptCatalog) -> std.json.Value {
     json.obj([("user", prompt_string_array(catalog.user_warnings)), ("project", prompt_string_array(catalog.project_warnings))])
 }
 
-pub fn skill_view(home: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
-    let catalog = prompt_catalog(home, work_dir)
+pub fn SkillWatch.poll(mut watch: SkillWatch, home: str, work_dir: str, force: bool = false) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !force && now < watch.next_check { return .Null }
+    watch.next_check = now.saturating_add(1_000_000_000)
+    if !force && !watch.paths.is_empty() && !watch.paths.any({ item => skill_stamp(item.path) != item.stamp }) {
+        return .Null
+    }
+    let catalog = prompt_catalog(home, work_dir, true)
+    watch.paths = std.mem.take(mut catalog.paths)
     json.obj([("skills", json.arr(catalog.skills())), ("skill_warnings", catalog.warnings())])
 }
 

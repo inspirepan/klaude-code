@@ -13,6 +13,7 @@ priv struct TuiCandidate {
 
 priv struct TuiCompletion {
     from: u64 = 0
+    slash: bool = false
     entries: Vec<TuiCandidate> = []
     selected: u64 = 0
 }
@@ -116,7 +117,7 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
     if !tui_boundary(s, at) { return TuiCompletion {} }
     let leading = s[0..at].trim() == ""
     let from = if leading { tui_line_start(s, at) } else { at }
-    let result = TuiCompletion { from }
+    let result = TuiCompletion { from, slash: true }
     let q = std.text.lower(frag)
     if leading && !double {
         for cmd in tui_commands() {
@@ -152,6 +153,18 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
     }
     result.entries.sort_by { a, b => if a.rank == b.rank { a.letters.cmp(b.letters) } else { a.rank.cmp(b.rank) } }
     result
+}
+
+priv fn tui_refresh_skills(mut ui: Tui, skills: Vec<std.json.Value>) {
+    if ui.surface != .Prompt || !ui.completion.slash { return }
+    let next = tui_slash_completions(ui.editor.text[0..ui.editor.cursor], skills)
+    if ui.completion.selected < ui.completion.entries.len() {
+        let previous = ui.completion.entries[ui.completion.selected].text
+        for i in 0..next.entries.len() {
+            if next.entries[i].text == previous { next.selected = i; break }
+        }
+    }
+    ui.completion = move next
 }
 
 priv fn tui_git_paths(cwd: str, nested: bool) -> Option<str> needs { std.sys.Process } {

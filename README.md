@@ -161,7 +161,7 @@ The bundled skills `klaude-config`, `klaude-session-logs` and `klaude-visuals` s
 
 Shared user skills can live in `~/.agents/skills/`. Project skills can live in `.agents/skills/` or `.claude/skills/`. Same-name project skills override user skills; later user directories override earlier ones, so `~/.agents/skills/` takes precedence over `~/.klaude/skills/`. See the full order in the [configuration reference](docs/configuration.md#skill-directories).
 
-Type `//` for skill-only completion. Use `/skill:name` or `//skill:name` to invoke a skill explicitly. The agent can also select a skill from its description and read its instructions.
+Type `//` for skill-only completion. Klaude checks for skill changes about once a second, refreshes open completion menus and sends updated command lists to ACP clients. Use `/skill:name` or `//skill:name` to invoke a skill explicitly. The agent can also select a skill from its description and read its instructions.
 
 Set `metadata.klaude-command` to `"true"` in a skill’s YAML frontmatter to accept `/name` at the start of a message. This repository’s [`/delete-comment`](.claude/skills/delete-comment/SKILL.md) uses that shortcut and stays out of the automatic skill list.
 

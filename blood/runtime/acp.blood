@@ -2,6 +2,7 @@ namespace runtime
 
 pub struct AcpChannel {
     pub client: acp.Client = acp.Client {}
+    pub commands: std.json.Value = .Null
     pub sid: str = ""
     pub streams: Vec<AcpStream> = []
     pub compaction: str = ""
@@ -100,9 +101,9 @@ priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.V
     acp.ok(id, result)
 }
 
-priv fn acp_session_options(home: str, cwd: str, config: std.json.Value, model: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn acp_commands(skills: Vec<std.json.Value>) -> std.json.Value {
     let commands: Vec<std.json.Value> = [json.obj([("name", json.s("compact")), ("description", json.s("Summarize the conversation, optionally with a focus"))])]
-    for skill in prompts.skills(home, cwd) {
+    for skill in skills {
         let name = json.str(skill, "name")
         if name == "" { continue }
         let command = if kc.skill_command(skill) && name != "compact" { name.clone() } else { "$$$name" }
@@ -110,7 +111,20 @@ priv fn acp_session_options(home: str, cwd: str, config: std.json.Value, model: 
         let description = if short == "" { json.str(skill, "description") } else { short }
         commands.push(json.obj([("name", json.s(command)), ("description", json.s(description))]))
     }
-    json.obj([("configOptions", acp_config_options(config, model)), ("availableCommands", json.arr(commands))])
+    json.arr(commands)
+}
+
+priv fn acp_session_options(commands: std.json.Value, config: std.json.Value, model: std.json.Value) -> std.json.Value {
+    json.obj([("configOptions", acp_config_options(config, model)), ("availableCommands", commands.clone())])
+}
+
+pub fn Chat.refresh_commands(mut c: Chat, force: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let view = c.poll_skills(force)
+    if view.is_null() { return }
+    let commands = acp_commands(json.array(view, "skills"))
+    if !force && commands == c.acp.commands { return }
+    c.acp.commands = move commands
+    acp.write(acp.update(c.session.id, "available_commands_update", json.obj([("availableCommands", c.acp.commands.clone())])))
 }
 
 pub fn Chat.acp_state(c: Chat, state: acp.State, usage: std.json.Value = .Null) -> std.json.Value {
@@ -148,7 +162,8 @@ priv fn acp_preview(live: Live, cwd: str, id: std.json.Value, p: std.json.Value)
     if !json.get(p, "sessionId").is_null() {
         if live.index(sid) is .Some(i) {
             if live.chats[i].surface != .Acp || live.chats[i].session.cwd != cwd { return acp.invalid(id, "Session workspace mismatch") }
-            return acp.ok(id, acp_session_options(live.home, cwd, live.settings.config, live.chats[i].chosen(live.settings.config)))
+            let commands = acp_commands(prompts.skills(live.home, cwd))
+            return acp.ok(id, acp_session_options(commands, live.settings.config, live.chats[i].chosen(live.settings.config)))
         }
         let meta = acp_stored(sessions.dir(live.home, cwd, sid), sid)
         if meta.is_null() { return acp_not_found(id, sid) }
@@ -157,7 +172,7 @@ priv fn acp_preview(live: Live, cwd: str, id: std.json.Value, p: std.json.Value)
     }
     let models = cfg.candidates(live.settings.config, selector, "main")
     let selected = if models.is_empty() { std.json.Value.Null } else { models[0].clone() }
-    return acp.ok(id, acp_session_options(live.home, cwd, live.settings.config, selected))
+    return acp.ok(id, acp_session_options(acp_commands(prompts.skills(live.home, cwd)), live.settings.config, selected))
 }
 
 priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id: std.json.Value, p: std.json.Value)
@@ -225,8 +240,8 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
     }
     mcp.start(mut live.chats[index].acp.mcp, servers, cwd)
     live.chats[index].acp.mcp_reported = false
-    let result = acp_session_options(live.home, cwd, live.settings.config, live.chats[index].chosen(live.settings.config))
-    acp.write(acp.update(sid, "available_commands_update", json.obj([("availableCommands", json.get(result, "availableCommands"))])))
+    live.chats[index].refresh_commands(true)
+    let result = acp_session_options(live.chats[index].acp.commands, live.settings.config, live.chats[index].chosen(live.settings.config))
     if op is .New | .Fork { json.set(mut result, "sessionId", json.s(sid)) }
     else { acp_snapshot(live.chats[index], !replay.is_null()) }
     acp.ok(id, result)
