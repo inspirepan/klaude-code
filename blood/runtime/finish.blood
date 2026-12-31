@@ -64,6 +64,10 @@ priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
     if !outcome.failure.is_null() { c.session.remember(envelope("StreamErrorItem", outcome.failure)) }
     if !outcome.assistant.is_null() {
         let assistant = outcome.assistant.clone()
+        if c.step.effort_key != "" && c.step.effort != "" {
+            json.set(mut assistant, "response_effort_key", json.s(c.step.effort_key))
+            json.set(mut assistant, "response_effort", json.s(c.step.effort))
+        }
         json.set(mut assistant, "id", json.s(c.step.id))
         json.set(mut assistant, "created_at", json.s(kc.iso()))
         c.record("AssistantMessage", assistant)
@@ -107,6 +111,27 @@ pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value)
     diagnostics.response(c.step.request_id, c.step.started, reply)
     let outcome = llm.outcome(mut c.run.recovery, c.model.current, reply, c.step.stream, c.step.text, !c.inbox.steer.is_empty(), c.surface)
     c.persist_reply(outcome)
+    if c.link.ws.done {
+        let queued = if c.inbox.steer.is_empty() { "" } else { c.inbox.steer[0].id.clone() }
+        let retry = c.link.ws.steer_sent() && !outcome.failure.is_null()
+        let tools = !c.plan.calls.is_empty()
+        let accept = c.session.fault == "" && (outcome.action is .Deliver ||
+            (outcome.action is .Next && outcome.prompt == "" && outcome.failure.is_null()))
+        if c.link.ws.continue_steer(if accept { queued.clone() } else { "" }, tools) {
+            c.record_steer()
+            if c.session.fault != "" { c.link.ws.close(); return }
+            if !tools {
+                c.step = ModelStep {
+                    stream: llm.new_stream(c.model.current), compact_threshold: c.step.compact_threshold,
+                    effort_key: c.step.effort_key.clone(), effort: c.step.effort.clone()
+                }
+                c.begin_request()
+                return
+            }
+        }
+        c.link.ws.release()
+        if retry && queued != "" { c.insert(false) }
+    }
     if c.session.fault != "" { return }
     match outcome.action {
         .Compact => {

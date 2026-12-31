@@ -142,6 +142,16 @@ priv fn input_message(c: Chat, row: flow.QueuedInput) -> std.json.Value
     msg
 }
 
+pub fn Chat.record_steer(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let row = c.inbox.steer.remove(0) ?? return
+    let msg = input_message(c, row)
+    json.set(mut msg, "response_steered", json.b(true))
+    c.record("UserMessage", msg)
+    if c.session.fault != "" { return }
+    c.acknowledge(row.id)
+    c.save()
+}
+
 pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     if admit_follow && c.inbox.steer.is_empty() && !c.inbox.follow.is_empty() {
         let item = c.inbox.follow.remove(0) ?? return

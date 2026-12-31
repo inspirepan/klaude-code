@@ -1,6 +1,13 @@
 namespace runtime
 
-priv fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chat.pending_effort(c: Chat, config: std.json.Value) -> bool {
+    if !(c.model.pending is .Select(_)) { return false }
+    let next = c.chosen(config)
+    model_key(next) == model_key(c.model.current) && cfg.effective_speed(next) == cfg.effective_speed(c.model.current) &&
+        cfg.effective_effort(next) != cfg.effective_effort(c.model.current)
+}
+
+pub fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let explicit = c.model.pending is .Select(_)
     let selector = if explicit { c.model.queued() } else { json.str(c.session.meta, "model_config_name") }
     if !explicit && selector == "" && !json.bool(c.session.meta, "model_from_role") {

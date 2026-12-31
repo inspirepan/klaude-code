@@ -46,8 +46,9 @@ priv fn llm_flush_text(mut input: LlmResponsesInput, mut turn: LlmResponsesTurn)
 
 priv fn llm_flush_reasoning(mut input: LlmResponsesInput, mut turn: LlmResponsesTurn) {
     if !turn.thinking { return }
-    let summary = llm_responses_text("summary_text", turn.summary)
-    let item = json.obj([("type", json.s("reasoning")), ("summary", json.arr([summary]))])
+    let summary: Vec<std.json.Value> = []
+    if turn.summary != "" { summary.push(llm_responses_text("summary_text", turn.summary)) }
+    let item = json.obj([("type", json.s("reasoning")), ("summary", json.arr(summary))])
     llm_string(mut item, "encrypted_content", turn.signature)
     if input.volces { json.set(mut item, "status", json.s("completed")) }
     input.items.push(move item)
@@ -105,9 +106,29 @@ priv fn llm_image_detail(id: str) -> str {
     if gpt5(id) { "high" } else { "auto" }
 }
 
-priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, freeform: bool) -> std.json.Value {
+priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, freeform: bool,
+                             key: str, mut body: std.json.Value) -> std.json.Value {
     let input = LlmResponsesInput { volces, freeform, detail: llm_image_detail(id) }
-    for msg in history {
+    let changes = Map<u64, str>.new()
+    let reasoning = json.get(body, "reasoning")
+    let level = json.str(reasoning, "effort")
+    if key != "" && level != "" {
+        let i = history.len()
+        while i > 0 {
+            i -= 1
+            if history[i].role != "assistant" { continue }
+            if history[i].effort_key != key || history[i].effort == "" { break }
+            if history[i].effort != level {
+                let after = if i + 1 < history.len() && history[i + 1].steered { i + 1 } else { i }
+                changes.put(after, level.clone())
+                level = history[i].effort.clone()
+            }
+        }
+        json.set(mut reasoning, "effort", json.s(level))
+        json.set(mut body, "reasoning", reasoning)
+    }
+    for i in 0..history.len() {
+        let msg = history[i]
         match msg.role {
             "user" => {
                 let blocks = llm_responses_content(msg, input.detail)
@@ -125,6 +146,10 @@ priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, fre
                 input.items.push(move output)
             },
             _ => ()
+        }
+        if (try changes.get(i)) is .Ok(next) {
+            input.items.push(json.obj([("type", json.s("configuration_update")),
+                ("reasoning", json.obj([("effort", json.s(next))]))]))
         }
     }
     json.arr(input.items)
@@ -170,7 +195,7 @@ priv fn llm_chatgpt_effort(id: str, effort: str) -> str {
     effort.clone()
 }
 
-priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Env } {
+priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>, tools: Vec<std.json.Value>, key: str) -> std.json.Value needs { std.sys.Env } {
     let chatgpt = protocol_of(model) == .ChatGPT
     let id = json.str(model, "model_id")
     let volces = !chatgpt && std.text.ascii_lower_str(json.str(model, "base_url")).contains("volces.com")
@@ -205,6 +230,7 @@ priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>
     if prompt != "" { json.set(mut body, "instructions", json.s(prompt)) }
     else if !chatgpt { json.set(mut body, "instructions", .Null) }
     if !chatgpt || tools.len() > 0 { json.set(mut body, "tools", llm_openai_tools(tools, false, freeform)) }
-    json.set(mut body, "input", llm_responses_history(history, id, volces, freeform))
+    let items = llm_responses_history(history, id, volces, freeform, key, mut body)
+    json.set(mut body, "input", items)
     body
 }

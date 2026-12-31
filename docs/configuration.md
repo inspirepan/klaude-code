@@ -60,6 +60,14 @@ The helper settings have these roles:
 
 An unavailable helper preference falls back to its built-in default, then to the main model. An unset helper preference inherits the main model.
 
+## In-flight changes
+
+Changing only reasoning effort takes effect on the next model request in the current turn. A model or speed change waits until the turn ends. For GPT-6 on the official OpenAI Responses endpoint, Klaude keeps the initial effort in the request and records later changes as `configuration_update` items.
+
+During generation, Klaude sends plain-text follow-ups over the active GPT-6 WebSocket. An automatic continuation inherits the original settings. Commands, attachments and references wait for the next input boundary. If steering fails, Klaude keeps the message for regular submission.
+
+Set `KLAUDE_OPENAI_WEBSOCKET=0` to use HTTP streaming and keep effort updates. Set `KLAUDE_OPENAI_GPT6=0` to disable both GPT-6 extensions. Third-party Responses endpoints require explicit opt-in with `KLAUDE_OPENAI_GPT6=1` and, for live steering, `KLAUDE_OPENAI_WEBSOCKET=1`.
+
 ## Sub-agent models
 
 `sub_agent_models` maps registered agent types to model preferences:

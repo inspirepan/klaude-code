@@ -83,6 +83,11 @@ priv struct LlmWsTurn {
     retried: bool = false
     offset: u64 = 0
     since: u64 = 0
+    steer_input: str = ""
+    steer_item: str = ""
+    accepted: str = ""
+    refused: bool = false
+    awaiting_ack: bool = false
 }
 
 priv fn llm_ws_event(mut turn: LlmWsTurn, first: bool, data: std.json.Value) -> LlmWsAction {

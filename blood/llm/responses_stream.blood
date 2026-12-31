@@ -126,8 +126,9 @@ priv fn llm_response_end(mut s: Stream, response: std.json.Value, fallback: str,
         llm_response_failed(mut s, response)
         return
     }
-    let stop = llm_stop_reason(.Responses, strings.or_else(reason, status))
-    if stop != "length" && stop != "aborted" && status != "completed" {
+    let steered = status == "incomplete" && reason == "steered"
+    let stop = if steered { "stop" } else { llm_stop_reason(.Responses, strings.or_else(reason, status)) }
+    if !steered && stop != "length" && stop != "aborted" && status != "completed" {
         let message = "LLM response finished with status '$status'"
         if reason != "" { message.push(": $reason") }
         llm_fail(mut s, json.obj([("error", json.s(message))]), .Provider)
@@ -142,10 +143,17 @@ priv fn llm_response_end(mut s: Stream, response: std.json.Value, fallback: str,
         s.outputs.signatures.clear()
     }
     for i in 0..output.len() {
-        if stop == "aborted" && strings.one_of(json.str(output[i], "status"), ["incomplete", "in_progress"]) { continue }
-        if json.str(output[i], "type") == "reasoning" {
-            if !full && stop != "aborted" { continue }
-            if full {
+        let kind = json.str(output[i], "type")
+        if strings.one_of(json.str(output[i], "status"), ["incomplete", "in_progress"]) {
+            if stop == "aborted" { continue }
+            if steered && (kind == "function_call" || kind == "custom_tool_call") {
+                llm_output_discard(mut s, i)
+                continue
+            }
+        }
+        if kind == "reasoning" {
+            if !full && stop != "aborted" && !steered { continue }
+            if full || (steered && !s.outputs.signatures.contains(i)) {
                 let summaries = json.array(output[i], "summary")
                 for k in 0..summaries.len() {
                     llm_output_summary(mut s, i, k, json.str(summaries[k], "text"), false)

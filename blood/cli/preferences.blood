@@ -106,7 +106,10 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         if save { live.chats[i].notify("saved default: ${cfg.display_selector(live.settings.config, selector)}") }
     }
     live.chats[i].model.pending = .Select(selector.clone())
-    if live.chats[i].busy() { live.chats[i].notify("after this task: ${cfg.display_selector(live.settings.config, selector)}") }
+    if live.chats[i].busy() {
+        let when = if live.chats[i].pending_effort(live.settings.config) { "next model request" } else { "after this task" }
+        live.chats[i].notify("$when: ${cfg.display_selector(live.settings.config, selector)}")
+    }
     else { live.apply_preferences(i) }
 }
 

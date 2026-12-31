@@ -211,6 +211,54 @@ test "LLM Router uses model-specific reasoning, provider routing and cache marke
     for item in items { assert json.has(json.array(item, "content")[0], "cache_control") }
 }
 
+test "GPT-6 effort updates preserve the HTTP request prefix for API keys and OAuth" {
+    for protocol in ["responses", "chatgpt_oauth"] {
+        let model = llm_test_model(protocol, "gpt-6.3-astra")
+        let initial = llm_test_message("user", [llm_text("first")])
+        let reply = llm_test_message("assistant", [llm_text("answer")])
+        let next = llm_test_message("user", [llm_text("more")])
+        json.set(mut model, "thinking", json.parse(r#"{"reasoning_effort":"low"}"#))
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+            std.sys.Env.Test.set("KLAUDE_OPENAI_WEBSOCKET", "0")
+            let first = request(model, "", [initial.clone()], [])
+            assert !json.bool(first, "ws")
+            assert json.str(first, "response_effort") == "low"
+            json.set(mut reply, "response_effort_key", json.get(first, "response_effort_key"))
+            json.set(mut reply, "response_effort", json.get(first, "response_effort"))
+            let history: Vec<std.json.Value> = [initial, reply, next]
+            let unchanged = json.get(request(model, "", history, []), "body")
+            assert json.array(unchanged, "input").len() == 3
+            json.set(mut model, "thinking", json.parse(r#"{"reasoning_effort":"high"}"#))
+            let changed = request(model, "", history, [])
+            let body = json.get(changed, "body")
+            let items = json.array(body, "input")
+            assert json.str(changed, "response_effort") == "high"
+            assert !json.has(body, "response_effort_key") && !json.has(body, "response_effort")
+            assert json.str(json.get(body, "reasoning"), "effort") == "low"
+            assert items.len() == 4 && json.str(items[2], "type") == "configuration_update"
+            assert json.str(json.get(items[2], "reasoning"), "effort") == "high"
+            assert json.str(items[3], "role") == "user"
+            std.sys.Env.Test.set("KLAUDE_OPENAI_GPT6", "0")
+            let disabled = json.get(request(model, "", history, []), "body")
+            assert json.str(json.get(disabled, "reasoning"), "effort") == "high"
+            assert json.array(disabled, "input").len() == 3
+        }
+    }
+}
+
+test "GPT-6 controls stay off for gateways, older models and unrelated histories" {
+    let model = llm_test_model("responses", "gpt-6.3-astra")
+    json.set(mut model, "thinking", json.parse(r#"{"reasoning_effort":"high"}"#))
+    let reply = llm_test_message("assistant", [llm_text("answer")])
+    json.set(mut reply, "response_effort", json.s("low"))
+    json.set(mut reply, "response_effort_key", json.s("other/gpt-6.3-astra"))
+    let body = json.get(llm_test_request(model, "", [reply], []), "body")
+    assert json.array(body, "input").len() == 1 && json.str(json.get(body, "reasoning"), "effort") == "high"
+    json.set(mut model, "base_url", json.s("https://proxy.example/v1"))
+    assert !json.has(llm_test_request(model, "", [], []), "response_effort_key")
+    assert !json.has(llm_test_request(llm_test_model("responses", "gpt-5.5"), "", [], []), "response_effort_key")
+}
+
 test "LLM Responses preserves phases, custom-call identity and native encrypted reasoning" {
     let model = llm_test_model("responses", "gpt-6.3-astra")
     let call = llm_test_call("Patch", "p")

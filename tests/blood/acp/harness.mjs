@@ -253,7 +253,7 @@ class Client extends EventEmitter {
   }
 }
 
-export async function fixture(t, { initialize = true, protocol = "openai", environment = {} } = {}) {
+export async function fixture(t, { initialize = true, protocol = "openai", environment = {}, upgrade } = {}) {
   const root = mkdtempSync(join(stage, "run-"));
   const cwd = join(root, "work");
   const home = join(root, "home");
@@ -283,6 +283,7 @@ export async function fixture(t, { initialize = true, protocol = "openai", envir
       client.emit("change");
     } catch (error) { client.fail(error); res.destroy(); }
   });
+  if (upgrade) server.on("upgrade", (req, socket) => upgrade(client, req, socket));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {

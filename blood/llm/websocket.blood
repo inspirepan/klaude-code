@@ -14,6 +14,9 @@ pub struct Ws {
     priv history: LlmWsHistory = LlmWsHistory {}
     priv turn: LlmWsTurn = LlmWsTurn {}
     priv buffer: Vec<u8> = []
+    priv deferred: Vec<str> = []
+    priv previous_steer: str = ""
+    priv unsupported: bool = false
 }
 
 pub fn Ws.new() -> Ws { Ws {} }
@@ -23,6 +26,8 @@ priv fn Ws.disconnect(mut ws: Ws) needs { KcWs } {
     ws.id = 0
     ws.client = http.WsClient.closed()
     ws.history = LlmWsHistory {}
+    ws.previous_steer = ""
+    ws.deferred.clear()
 }
 
 pub fn Ws.close(mut ws: Ws) needs { KcWs } {
@@ -112,7 +117,7 @@ pub fn Ws.start(mut ws: Ws, req: std.json.Value, prewarm: bool) -> bool
     ws.turn = LlmWsTurn { request: req.clone(), history: llm_ws_history(json.get(req, "body")), prewarm }
     if ws.id != 0 {
         if !prewarm { ws.turn.offset = llm_ws_prefix(ws.history, ws.turn.history) }
-        if ws.create() { return true }
+        if (ws.previous_steer == "" || ws.turn.offset > 0) && ws.create() { return true }
         ws.disconnect()
         ws.turn.offset = 0
     }
@@ -143,10 +148,51 @@ pub fn Ws.interrupt(mut ws: Ws) -> bool needs { KcWs, std.sys.Random } {
     ws.enqueue(body.encode()) && ws.flush()
 }
 
+pub fn Ws.can_steer(ws: Ws) -> bool {
+    ws.phase == .Receiving && ws.turn.history.id != "" && !ws.turn.prewarm && !ws.turn.interrupted &&
+        !ws.unsupported && ws.turn.steer_input == "" && !ws.turn.refused
+}
+
+pub fn Ws.steer(mut ws: Ws, input_id: str, text: str) needs { KcWs, std.sys.Random, std.sys.Clock } {
+    if !ws.can_steer() || input_id == "" || text.trim() == "" { return }
+    let item = json.obj([("type", json.s("message")), ("role", json.s("user")),
+                         ("content", json.arr([llm_responses_text("input_text", text)]))])
+    let frame = json.obj([("type", json.s("response.steer")), ("previous_response_id", json.s(ws.turn.history.id)),
+                          ("input", json.arr([item.clone()]))])
+    ws.turn.steer_input = input_id.clone()
+    ws.turn.steer_item = llm_ws_item(item)
+    if !ws.enqueue(frame.encode()) || !ws.flush() { ws.lost("WebSocket steering send failed.", false) }
+}
+
+pub fn Ws.steer_sent(ws: Ws) -> bool { ws.turn.steer_input != "" }
+
+pub fn Ws.continue_steer(mut ws: Ws, input_id: str, tools: bool) -> bool needs { KcWs, std.sys.Clock } {
+    if ws.phase != .Complete || ws.turn.accepted == "" || ws.id == 0 { return false }
+    if input_id != ws.turn.steer_input {
+        ws.disconnect()
+        return false
+    }
+    ws.history.items.push(ws.turn.steer_item.clone())
+    ws.previous_steer = ws.turn.accepted.clone()
+    ws.release()
+    if !tools {
+        ws.active = true
+        ws.phase = .Receiving
+        ws.history.id = ""
+        ws.turn = LlmWsTurn { history: std.mem.replace(mut ws.history, LlmWsHistory {}), since: std.sys.Clock.now() }
+    }
+    true
+}
+
 priv fn Ws.lost(mut ws: Ws, message: str, permanent: bool)
     needs { KcWs, std.sys.Clock, std.sys.Random } {
     ws.disconnect()
     if ws.done { return }
+    if ws.turn.awaiting_ack {
+        ws.done = true
+        ws.phase = .Complete
+        return
+    }
     if ws.phase == .First && !ws.turn.retried && !ws.turn.prewarm && !permanent {
         ws.turn.offset = 0
         ws.turn.retried = true
@@ -167,11 +213,40 @@ priv fn Ws.lost(mut ws: Ws, message: str, permanent: bool)
 
 priv fn Ws.message(mut ws: Ws, line: str, mut out: Vec<str>)
     needs { KcWs, std.sys.Clock, std.sys.Random } {
+    if ws.done {
+        if ws.turn.accepted != "" { ws.deferred.push(line.clone()) }
+        return
+    }
     let event = json.parse(line)
     if !event.is_object() {
         ws.lost("Invalid WebSocket response.", false)
         return
     }
+    let kind = json.str(event, "type")
+    if kind.starts_with("response.steer.") {
+        let steer = json.get(event, "steer")
+        let id = json.str(steer, "id")
+        if kind == "response.steer.failed" && id != "" && id == ws.previous_steer {
+            ws.lost("WebSocket steering continuation rejected.", false)
+            return
+        }
+        if ws.turn.steer_input == "" || ws.turn.refused { return }
+        let parent = json.str(steer, "previous_response_id")
+        let current = if ws.turn.awaiting_ack { ws.history.id.clone() } else { ws.turn.history.id.clone() }
+        if parent != "" && parent != current { return }
+        if kind == "response.steer.failed" {
+            if ws.turn.accepted != "" && id != ws.turn.accepted { return }
+            ws.turn.refused = true
+            ws.turn.accepted = ""
+            if json.str(json.get(event, "error"), "code") == "steering_not_supported" { ws.unsupported = true }
+        } else if kind == "response.steer.accepted" && id != "" && parent == current {
+            ws.turn.accepted = id.clone()
+        } else { return }
+        if ws.turn.awaiting_ack { ws.done = true; ws.phase = .Complete }
+        return
+    }
+    if ws.turn.awaiting_ack { return }
+    if kind == "response.created" { ws.previous_steer = "" }
     let action = llm_ws_event(mut ws.turn, ws.phase == .First, event)
     if action == .Ignore { return }
     if action == .Retry {
@@ -184,8 +259,9 @@ priv fn Ws.message(mut ws: Ws, line: str, mut out: Vec<str>)
     }
     if !ws.turn.prewarm { out.push(line.clone()) }
     if action == .Commit {
-        ws.done = true
-        ws.phase = .Complete
+        ws.turn.awaiting_ack = ws.turn.steer_input != "" && ws.turn.accepted == "" && !ws.turn.refused
+        ws.done = !ws.turn.awaiting_ack
+        if ws.done { ws.phase = .Complete }
         ws.failures = 0
         ws.history = std.mem.replace(mut ws.turn.history, LlmWsHistory {})
     } else if action == .Reject {
@@ -201,7 +277,7 @@ priv fn Ws.read(mut ws: Ws, n: u64, mut out: Vec<str>)
     let events: Vec<http.WsEvent> = []
     let result = try ws.client.receive(ws.buffer[..n], mut events)
     for e in events {
-        if ws.done || ws.phase == .Connecting { break }
+        if ws.id == 0 || ws.phase == .Connecting { break }
         match e {
             .Opened { .. } => { if !ws.create() { ws.lost("WebSocket send failed.", false) } },
             .Message(.Text(line)) => ws.message(line, mut out),
@@ -225,7 +301,16 @@ priv fn Ws.read(mut ws: Ws, n: u64, mut out: Vec<str>)
 pub fn Ws.receive(mut ws: Ws) -> Vec<str> needs { KcWs, std.sys.Clock, std.sys.Random } {
     let lines: Vec<str> = []
     if !ws.active || ws.done { return lines }
-    let timeout = if ws.phase == .Receiving && !ws.turn.prewarm { 285_000_000_000u64 } else { 15_000_000_000u64 }
+    if !ws.deferred.is_empty() {
+        for line in move std.mem.take(mut ws.deferred) {
+            ws.message(line, mut lines)
+            if ws.id == 0 || ws.phase == .Connecting { break }
+        }
+        if ws.done { return lines }
+    }
+    let timeout = if ws.turn.awaiting_ack { 5_000_000_000u64 }
+        else if ws.previous_steer != "" { 15_000_000_000u64 }
+        else if ws.phase == .Receiving && !ws.turn.prewarm { 285_000_000_000u64 } else { 15_000_000_000u64 }
     if std.sys.Clock.now() - ws.turn.since >= timeout {
         ws.lost("WebSocket response timeout.", false)
         return lines

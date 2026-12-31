@@ -158,10 +158,13 @@ pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>
     for key in json.keys(headers) {
         if !llm_header_value(json.str(headers, key)) { return llm_invalid("Invalid model request header.") }
     }
+    let gpt6 = (protocol is .Responses | .ChatGPT) && (id.starts_with("gpt-6.") || id.starts_with("gpt-6-") || id == "gpt-6")
+    let native = gpt6 && (std.sys.Env.var("KLAUDE_OPENAI_GPT6") ?? if llm_openai_endpoint(url) { "1" } else { "0" }) == "1"
+    let key = if native { "${json.str(model, "provider_name")}/$id" } else { "" }
     let prepared = llm_prepare(model, messages, false)
     let body: std.json.Value = match protocol {
         .Chat | .Router => llm_chat(model, system, prepared.messages, tools, mut headers),
-        .Responses | .ChatGPT => llm_responses(model, system, prepared.messages, tools),
+        .Responses | .ChatGPT => llm_responses(model, system, prepared.messages, tools, key),
         .Google => llm_google(model, system, prepared.messages, tools),
         .Anthropic | .Bedrock => {
             let direct = protocol == .Anthropic && llm_first_party(json.str(model, "base_url"), "api.anthropic.com")
@@ -185,6 +188,11 @@ pub fn request(model: std.json.Value, system: str, messages: Vec<std.json.Value>
         ("timeout_s", json.u(if slow { 1200 } else { 300 })),
     ])
     if protocol is .Responses | .ChatGPT { llm_transport(mut request, url) }
+    if native {
+        json.set(mut request, "response_effort_key", json.s(key))
+        let effort = json.str(llm_reasoning(json.get(model, "thinking")), "effort")
+        json.set(mut request, "response_effort", json.s(if protocol == .ChatGPT { llm_chatgpt_effort(id, effort) } else { effort.clone() }))
+    }
     llm_option(mut request, "request_image_hashes", hashes)
     llm_option(mut request, "image_watermark", prepared.media.watermark)
     llm_string(mut request, "image_cache_warning", prepared.media.cache_warning)
