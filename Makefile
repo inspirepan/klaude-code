@@ -13,13 +13,20 @@ WEB := $(NPM) --prefix web
 WEB_FLAGS := --no-package-lock
 endif
 
-.PHONY: help check-context pre-push lint test build install web web-deps test-web comments
-.PHONY: blood blood-check test-blood compare-blood blood-package blood-wheel verify-blood install-python build-python
+WEB_DEPS := web/node_modules/.klaude-deps
+WEB_INDEX := assets/server/web/index.html
+WEB_MANIFESTS := web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml
+
+.PHONY: help check-context pre-push lint test build install install-cli web web-deps test-web comments
+.PHONY: blood blood-cli blood-check test-blood compare-blood blood-package blood-wheel verify-blood install-python build-python
 
 help:
 	@printf "%s\n" \
 		"make install        Install the native CLI and viewer under PREFIX (default ~/.local)" \
+		"make install-cli    Install only the native CLI, leaving any installed viewer intact" \
+		"make web            Rebuild the web viewer" \
 		"make blood          Build the native CLI and viewer" \
+		"make blood-cli      Build only the native CLI" \
 		"make build          Build a native archive with bundled assets" \
 		"make blood-wheel    Build and test the native PyPI wheel for this platform" \
 		"make lint           Check types, dependencies, modules and comments" \
@@ -46,13 +53,26 @@ comments: web-deps
 
 build: blood-package
 
-web-deps:
-	$(WEB) install $(WEB_FLAGS)
+web-deps: $(WEB_DEPS)
 
-web: web-deps
+$(WEB_DEPS): $(WEB_MANIFESTS)
+	$(WEB) install $(WEB_FLAGS)
+	touch $@
+
+web: $(WEB_INDEX)
+
+# Only an explicit "make web" forces a rebuild.
+ifneq ($(filter web,$(MAKECMDGOALS)),)
+.PHONY: $(WEB_INDEX)
+endif
+
+# Include directories so removing a source file also invalidates the bundle.
+$(WEB_INDEX): $(WEB_DEPS) web/index.html web/vite.config.ts web/tsconfig.json $(shell find web/src web/public)
 	$(WEB) run build
 
-blood: web
+blood: web blood-cli
+
+blood-cli:
 	scripts/blood-build
 
 blood-check:
@@ -85,8 +105,10 @@ blood-wheel: blood
 verify-blood: blood-check test-blood compare-blood blood-package
 
 install: blood
+install-cli: blood-cli
+install install-cli:
 	@test ! -d "$(PREFIX)/bin/klaude-code" || { echo "error: $(PREFIX)/bin/klaude-code is a directory" >&2; exit 1; }
-	scripts/blood-package --prefix "$(PREFIX)"
+	scripts/blood-package --prefix "$(PREFIX)" $(if $(filter install-cli,$@),--cli-only)
 	ln -sfn klaude "$(PREFIX)/bin/klaude-code"
 	@echo "Native Klaude installed. Restart Klaude and use 'klaude -r' to resume a session."
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "Add $(PREFIX)/bin to PATH to use klaude and klaude-code." ;; esac

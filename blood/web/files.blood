@@ -120,8 +120,8 @@ priv fn web_missing_bundle(dist: str) -> std.bytes.Bytes {
 <h1>Web bundle not built</h1>
 <p>The history viewer is running, but its static files are missing from
 <code>$display</code>.</p>
-<p>Build them from a source checkout:</p>
-<pre style="background:#f4f4f5;padding:0.75rem;border-radius:6px"><code>make web</code></pre>
+<p>Run <code>make install</code> from the source checkout to install the viewer.
+For a development build, run <code>make web</code> instead.</p>
 </body>
 </html>
 """)

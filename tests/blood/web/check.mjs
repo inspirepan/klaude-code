@@ -303,6 +303,7 @@ try {
   await withServer({ args: [], env: { KLAUDE_ASSETS: missing } }, async origin => {
     const result = await raw(origin, '/')
     assert.equal(result.status, 503)
+    assert(result.body.includes('make install'))
     assert(result.body.includes('make web'))
     assert.equal((await raw(origin, '/assets/key.txt')).status, 404)
     for (let i = 0; !existsSync(opened) && i < 40; i++) await delay(25)

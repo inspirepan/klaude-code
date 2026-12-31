@@ -26,7 +26,7 @@ Download the [latest release](https://github.com/inspirepan/klaude-code/releases
 
 ### Build from source
 
-Build from a checkout on Apple silicon or Linux (arm64 or x86-64). You need Clang, curl, libcurl development headers, Git, Node.js and pnpm or npm. The build downloads Blood 0.0.26 and checks its SHA-256.
+Build from a checkout on Apple silicon or Linux (arm64 or x86-64). You need Clang, curl, libcurl development headers and Git. The build downloads Blood 0.0.26 and checks its SHA-256. The web viewer also needs Node.js and pnpm or npm to build.
 
 ```bash
 make install
@@ -34,7 +34,11 @@ klaude models
 klaude
 ```
 
-`make install` builds the native CLI and web viewer. It installs `klaude` and `klaude-code` in `~/.local/bin`. Add that directory to `PATH` if needed. Both commands use your existing configuration and sessions. Restart Klaude after installing and run `klaude -r` to resume.
+- `make install` installs the native CLI and web viewer. It reuses the viewer until its sources, configuration or dependencies change.
+- `make install-cli` installs the CLI, TUI and ACP support without Node.js. It leaves any installed viewer untouched.
+- `make web` forces a viewer rebuild in the checkout. Run `make install` to install it.
+
+Both install targets put `klaude` and `klaude-code` in `~/.local/bin`. Add that directory to `PATH` if needed. Both commands use your existing configuration and sessions. Restart Klaude after installing and run `klaude -r` to resume.
 
 To add credentials, run `klaude login` or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Pick a model on first use.
 
@@ -197,7 +201,7 @@ klaude cost --all      # All recorded usage
 
 ## Develop Klaude
 
-Run `make blood` and launch `./build/klaude` to try a change without installing it. The [Blood compiler](https://github.com/anomalyco/blood) and locked dependencies are cached after the first build. Use `BLOOD_OFFLINE=1` to rebuild from that cache.
+Run `make blood-cli` (or `make blood` to include the viewer) and launch `./build/klaude` to try a change without installing it. The [Blood compiler](https://github.com/anomalyco/blood) and locked dependencies are cached after the first build. Use `BLOOD_OFFLINE=1` to rebuild from that cache.
 
 ```sh
 make lint
