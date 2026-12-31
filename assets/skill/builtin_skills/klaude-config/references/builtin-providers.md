@@ -9,6 +9,8 @@ Run `klaude models` to see locally available models and role bindings. `klaude m
 
 ## Maintaining the built-in catalog
 
+For the full repository workflow, see `.claude/skills/update-builtin-models/SKILL.md` in a Klaude checkout or invoke `/update-builtin-models` there.
+
 When asked to add a built-in model in a Klaude checkout, run `node scripts/builtin-models.mjs <provider>` to list compatible candidates. Append the requested model IDs for a preview. Add `--write` to insert only those IDs. Inspect the YAML diff for provider-specific prices, limits and reasoning defaults. Keep existing overrides. See `docs/configuration.md` for offline use and setup.
 
 ## Providers and Credentials

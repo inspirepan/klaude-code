@@ -131,6 +131,8 @@ Run `klaude models --all --json` to inspect resolved model settings. See the [na
 
 ## Add selected models to the built-in catalog
 
+In a Klaude session opened in this checkout, use `/update-builtin-models` with a provider and optional model IDs. The [repository skill](../.claude/skills/update-builtin-models/SKILL.md) also covers manual review of existing entries.
+
 From a source checkout, run the following commands to list compatible models, preview a selection, and apply it to [the built-in YAML](../assets/config/assets/builtin_config.yaml). Substitute the exact IDs you want. The script reuses the viewer's YAML parser. If the viewer dependencies are absent, install just the parser with `npm install --prefix scripts --no-save --no-package-lock --ignore-scripts yaml@2.9.1`.
 
 ```sh
