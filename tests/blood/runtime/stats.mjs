@@ -29,13 +29,16 @@ test("run --stats totals requests, cache reads and tools on stderr without chang
   const done = run(c, "--wait", "--json", "--stats", "read a file");
   (await c.model()).tools({ id: "r", name: "Read", args: { file_path: "absent" } });
   const response = await c.model();
+  const replyToHints = () => {
+    for (const request of c.requests.splice(0)) request.finish("hint");
+  };
+  c.on("change", replyToHints);
+  t.after(() => c.off("change", replyToHints));
   response.chunk({ content: "result" });
   response.response.write(response.event({}, "stop", {
     prompt_tokens: 240, completion_tokens: 30, total_tokens: 270, prompt_tokens_details: { cached_tokens: 60 },
   }));
   response.response.end("data: [DONE]\n\n");
-  (await c.model()).finish("hint");
-  (await c.model()).finish("hint");
   const { stdout, stderr } = await done;
   const body = JSON.parse(stdout);
   assert.equal(body.output, "result");

@@ -1,5 +1,15 @@
 namespace runtime
 
+test "fork reminders start child replay without adding an operator turn" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        for role in ["general-purpose-fork-context", "finder"] {
+            let reminder = sessions.text_message("user", prompts.fork_identity(role, "/work"))
+            assert sessions.fork_context(reminder) && !sessions.operator_input(reminder)
+        }
+        assert sessions.operator_input(sessions.text_message("user", "Use the parent conversation as background only."))
+    }
+}
+
 test "turn billing follows reported routes without changing model selection or display labels" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/sessions/main")?

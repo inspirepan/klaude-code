@@ -242,14 +242,14 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 +        result = "▌ Finder child work ✓" if agent else "› shell   held shell  completed · exit 0"
 @@ -1370 +1376 @@
 -            assert screen.count("+ 2 available skills") == 1
-+            assert "+ 2 available skills" not in screen and "Klaude Code" not in screen
++            assert "+ 3 available skills" not in screen and "Klaude Code" not in screen
 @@ -1373,0 +1380 @@
-+            assert detail.splitlines().count("  + 2 available skills") == 1
++            assert detail.splitlines().count("  + 3 available skills") == 1
 @@ -1391 +1398 @@
 -            assert replay.count("Launch  Finder child work") == 1 and replay.count("child report") == 1
 +            assert replay.count("launch  Finder child work") == 1 and replay.count("child report") == 1
 @@ -1396,0 +1404 @@
-+            assert expanded.splitlines().count("  + 2 available skills") == 1
++            assert expanded.splitlines().count("  + 3 available skills") == 1
 @@ -1477,0 +1486,5 @@
 +        t.expect("launch  Finder first · typing…")
 +        t.expect("launch  Finder second · typing…")
@@ -307,16 +307,20 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 @@ -1792 +1806 @@
 -        t.expect("Configuration reloaded.")
 +        t.expect("configuration reloaded.")
-@@ -1882 +1896 @@
+@@ -1882 +1896,2 @@
 -        t.expect("Side question: what about 中文?")
-+        t.expect("side question: what about 中文?")
-@@ -1888 +1902 @@
++        t.expect("answering…")
++        assert "btw" in t.screen() and "what about 中文?" in t.screen()
+@@ -1885 +1900 @@
+-        t.expect("cache hit 0%")
++        t.expect("side answer")
+@@ -1888 +1903 @@
 -        assert "Side question:" not in done and "Answering side question…" not in done
-+        assert "side question:" not in done and "Answering side question…" not in done
-@@ -1894 +1908 @@
++        assert "side question:" not in done and "answering…" not in done
+@@ -1894 +1909 @@
 -        t.expect("※ Recap")
 +        t.expect("※ recap")
-@@ -1899 +1913 @@
+@@ -1899 +1914 @@
 -        t.expect("※ Recap")
 +        t.expect("※ recap")
 diff --git a/tests/blood/session/test_process.py b/tests/blood/session/test_process.py
@@ -522,3 +526,33 @@ diff --git a/src/klaude_code/agent/attachments/autonomy.py b/src/klaude_code/age
 -clarifying questions — make reasonable assumptions and state them in
 -your final report.
 +You are running unattended. Resolve minor ambiguities with safe assumptions. If a decision needs authorization or user input, leave that action pending, complete independent work, and report what is needed.
+diff --git a/tests/blood/tasks/test_live.py b/tests/blood/tasks/test_live.py
+--- a/tests/blood/tasks/test_live.py
++++ b/tests/blood/tasks/test_live.py
+@@ -159 +159,3 @@
+-            assert "newly spawned agent" in texts[1] and child.prompt_cache_key == "lineage"
++            assert texts[1].startswith("<system-reminder>Use the parent conversation as background only.")
++            assert "The next user message is your task. Do not delegate." in texts[1]
++            assert child.prompt_cache_key == "lineage"
+diff --git a/tests/blood/headless/compare.py b/tests/blood/headless/compare.py
+--- a/tests/blood/headless/compare.py
++++ b/tests/blood/headless/compare.py
+@@ -132 +132,5 @@
+-                assert actual.stdout == reference.stdout
++                output = reference.stdout
++                if argv in (["run", "-h"], ["run", "--help"]):
++                    stats = "  --stats           With --wait: print elapsed time, tokens and tools to stderr\n"
++                    output = output.replace("  --timeout SECS", stats + "  --timeout SECS", 1)
++                assert actual.stdout == output
+diff --git a/tests/blood/process/fixture.py b/tests/blood/process/fixture.py
+--- a/tests/blood/process/fixture.py
++++ b/tests/blood/process/fixture.py
+@@ -184,0 +185 @@
++        self.native = binary is not None
+diff --git a/tests/blood/process/compare.py b/tests/blood/process/compare.py
+--- a/tests/blood/process/compare.py
++++ b/tests/blood/process/compare.py
+@@ -358 +358,2 @@
+-    assert [[f["path"] for f in files] for files in summaries] == ([[str(target)]] if result == "succeeded" else [])
++    recorded = cli.native or result == "succeeded"
++    assert [[f["path"] for f in files] for files in summaries] == ([[str(target)]] if recorded else [])

@@ -11,7 +11,8 @@ pub fn fork_context(data: std.json.Value) -> bool {
     let source = json.str(data, "source")
     if source != "" && source != "user" { return false }
     let text = strings.trim(kc.session_text(data))
-    return text.starts_with("<system-reminder>You are no longer the main coding agent. You are now acting as a specialized sub-agent. The conversation history above was forked from the parent session -- use it as background context only. ")
+    return text.starts_with("<system-reminder>Use the parent conversation as background only. ")
+        || text.starts_with("<system-reminder>You are no longer the main coding agent. You are now acting as a specialized sub-agent. The conversation history above was forked from the parent session -- use it as background context only. ")
         || text.starts_with("<system-reminder>You are a newly spawned agent with the full conversation context from the parent session. Treat the next user message as your new task, and use the conversation history as background context. ")
 }
 

@@ -82,6 +82,7 @@ priv fn trace_request(command: Command) -> std.json.Value {
         .Rewind { index, pivot_text } => trace_pivot("rewind", index, pivot_text)
         .Status => trace_command("status")
         .Context => trace_command("context")
+        .Changes => trace_command("changes")
         .Btw(text) => trace_command("btw", text)
         .Recap => trace_command("recap")
         .Tasks(task) => trace_task(task)
