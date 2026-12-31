@@ -1,6 +1,5 @@
 namespace auth
 
-// Keep the active registration at the original path for existing CLI and ACP clients.
 priv fn auth_accounts(store: std.json.Value) -> std.json.Value {
     let accounts = json.get(store, "chatgpt_accounts")
     let active = json.get(store, "chatgpt")

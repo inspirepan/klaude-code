@@ -62,12 +62,10 @@ $(WEB_DEPS): $(WEB_MANIFESTS)
 
 web: $(WEB_INDEX)
 
-# Only an explicit "make web" forces a rebuild.
 ifneq ($(filter web,$(MAKECMDGOALS)),)
 .PHONY: $(WEB_INDEX)
 endif
 
-# Include directories so removing a source file also invalidates the bundle.
 $(WEB_INDEX): $(WEB_DEPS) web/index.html web/vite.config.ts web/tsconfig.json $(shell find web/src web/public)
 	$(WEB) run build
 

@@ -8,7 +8,6 @@ install_from_build() {
     make -o blood-cli WEB=false install "$@"
 }
 
-# Simulate edits without touching the checkout or running the package manager.
 check_web_steps() {
     expected=$1
     shift

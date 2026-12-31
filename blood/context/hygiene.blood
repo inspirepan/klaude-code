@@ -277,8 +277,6 @@ pub fn plan_input(events: Vec<std.json.Value>, model: std.json.Value, prompt: fl
     let count = measured ?? input_tokens(view.messages, model, prompt)
     let budget = measure_budget(model, count, options)
     if budget.should_compact && !options.summary_ready {
-        // A full recount can underestimate a measured prefix. Require the edit itself
-        // to take us below precompaction before discarding the calibrated count.
         let target = ctx_precompact_threshold(budget.threshold)
         let required = if options.child || target == 0 { 0u64 } else { count.saturating_sub(target - 1) }
         let pruned = hygiene(events, json.str(model, "work_dir"), true, required)

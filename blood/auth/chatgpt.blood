@@ -55,7 +55,6 @@ priv fn auth_new_state(data: std.json.Value, client: str, previous: std.json.Val
     if kc.chatgpt_granted(state) && json.str(state, "refresh_token").trim() == "" {
         fail auth_error("Token response is missing refresh_token")
     }
-    // Refresh never replaces the ID token validated during interactive authorization.
     state
 }
 

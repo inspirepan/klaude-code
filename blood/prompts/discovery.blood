@@ -26,7 +26,6 @@ priv struct PromptCatalog {
 }
 
 priv fn PromptCatalog.observe(mut catalog: PromptCatalog, path: str) needs { std.sys.Fs } {
-    // Track missing roots and invalid manifests too, so creation and repairs are visible.
     if catalog.watching { catalog.paths.push(SkillPath { path: path.clone(), stamp: skill_stamp(path) }) }
 }
 
