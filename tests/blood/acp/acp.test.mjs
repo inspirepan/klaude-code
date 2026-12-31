@@ -230,6 +230,45 @@ test("initial options ignore stale selections but explicit changes reject them",
   assert.equal(selected(resumed), "tiny@fixture");
 });
 
+test("model choices advertise individual effort levels and keep speed model-specific", async (t) => {
+  const c = await fixture(t, { environment: { GEMINI_API_KEY: "fake", OPENCODE_API_KEY: "fake" } });
+  const option = (result, key) => result.configOptions.find(o => o.configId === key);
+  const meta = (result, value) => option(result, "model").options.find(o => o.value === value)._meta;
+  const preview = await c.call("session/options", { cwd: c.cwd });
+  const go = "deepseek-flash@opencode-go";
+  const gemini = "gemini-4-neon@google";
+  assert.equal(meta(preview, go).reasoningEffort, "low");
+  assert.deepEqual(meta(preview, go).reasoningEfforts.map(o => o.value), ["low", "high", "max"]);
+  assert.deepEqual(meta(preview, gemini).reasoningEfforts.map(o => o.value), ["low", "medium", "high", "xhigh"]);
+  assert.equal(meta(preview, "gemini-flash-lite@google").supportsReasoningEffort, false);
+  const created = await c.call("session/new", { cwd: c.cwd, configOptions: [modelOption(go)] });
+  const set = (configId, value) => c.call("session/set_config_option", { sessionId: created.sessionId, configId, type: "id", value });
+  assert.equal(option(created, "effort").category, "thought_level");
+  assert.equal(meta(await set("effort", "max"), go).reasoningEffort, "max");
+  const next = await set("model", gemini);
+  assert.equal(meta(next, go).reasoningEffort, "low");
+  assert.equal(option(next, "effort").currentValue, "medium");
+  assert.equal(option(next, "speed"), undefined);
+  assert.equal(option(await set("model", "gemini-flash-lite@google"), "effort"), undefined);
+});
+
+test("models without an explicit default effort allow selecting and restoring the provider default", async (t) => {
+  const c = await fixture(t);
+  const initial = readFileSync(c.configPath, "utf8");
+  writeFileSync(c.configPath, initial.replace("model_id: offline-main", `model_id: offline-main
+        supported_efforts: [low, high]
+        speeds: {fast: {fast_mode: true}}`));
+  const created = await c.call("session/new", { cwd: c.cwd });
+  const effort = result => result.configOptions.find(o => o.configId === "effort");
+  assert.equal(created.configOptions.find(o => o.configId === "speed").category, "model_config");
+  assert.equal(effort(created).currentValue, "default");
+  assert.deepEqual(effort(created).options.map(o => o.value), ["default", "low", "high"]);
+  for (const value of ["high", "default"]) {
+    const result = await c.call("session/set_config_option", { sessionId: created.sessionId, configId: "effort", type: "id", value });
+    assert.equal(effort(result).currentValue, value);
+  }
+});
+
 test("model options apply per session, including changes during a live request", async (t) => {
   const c = await fixture(t);
   const options = await c.call("session/options", { cwd: c.cwd });

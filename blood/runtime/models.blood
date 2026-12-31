@@ -64,26 +64,46 @@ priv fn acp_select(field: AcpField, value: str, choices: Vec<std.json.Value>) ->
     let (key, name, category) = match field {
         .Model => ("model", "Model", "model")
         .Effort => ("effort", "Thinking effort", "thought_level")
-        .Speed => ("speed", "Speed", "speed")
+        .Speed => ("speed", "Speed", "model_config")
     }
     json.obj([("configId", json.s(key)), ("name", json.s(name)), ("type", json.s("select")), ("category", json.s(category)),
         ("currentValue", json.s(value)), ("options", json.arr(choices))])
+}
+
+priv fn acp_efforts(row: std.json.Value) -> std.json.Value {
+    let levels = json.array(row, "supported_efforts")
+    if levels.is_empty() { return json.obj([("supportsReasoningEffort", json.b(false))]) }
+    let choices: Vec<std.json.Value> = []
+    if json.str(row, "default_effort") == "" {
+        choices.push(json.obj([("value", json.s("default")), ("label", json.s("Default"))]))
+    }
+    for level in levels {
+        choices.push(json.obj([("value", level.clone()), ("label", level.clone())]))
+    }
+    json.obj([
+        ("supportsReasoningEffort", json.b(true)),
+        ("reasoningEffort", json.s(strings.or_else(json.str(row, "effort"), "default"))),
+        ("reasoningEfforts", json.arr(choices)),
+    ])
 }
 
 pub fn acp_config_options(config: std.json.Value, model: std.json.Value) -> std.json.Value {
     let choices: Vec<std.json.Value> = []
     let options: Vec<std.json.Value> = []
     let current = model_key(model)
-    for row in json.array(cfg.inventory(config, false), "models") {
+    let selected = std.json.Value.Null
+    for row in model_rows(config, model) {
         let label = json.str(row, "model_name")
         let provider = json.str(row, "provider")
-        choices.push(json.obj([("value", json.get(row, "selector")), ("name", json.s("$label ($provider)"))]))
+        let meta = acp_efforts(row)
+        if json.bool(row, "current") { selected = meta.clone() }
+        choices.push(json.obj([("value", json.get(row, "selector")), ("name", json.s("$label ($provider)")), ("_meta", meta)]))
     }
     if !choices.is_empty() && current != "" { options.push(acp_select(.Model, current, choices)) }
     let efforts: Vec<std.json.Value> = []
-    let effort = cfg.effective_effort(model)
-    for item in json.array(model, "supported_efforts") {
-        efforts.push(json.obj([("value", item.clone()), ("name", item.clone())]))
+    let effort = json.str(selected, "reasoningEffort")
+    for item in json.array(selected, "reasoningEfforts") {
+        efforts.push(json.obj([("value", json.get(item, "value")), ("name", json.get(item, "label"))]))
     }
     if effort != "" && !efforts.is_empty() {
         options.push(acp_select(.Effort, effort, efforts))
@@ -140,7 +160,7 @@ pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Valu
     if !accepted || value == "" { return "Unknown config option or value" }
     let selector = match key {
         "model" => value.clone()
-        "effort" => model_variant(model, value, cfg.effective_speed(model))
+        "effort" => model_variant(model, if value == "default" { "" } else { value.clone() }, cfg.effective_speed(model))
         "speed" => model_variant(model, cfg.effective_effort(model), value)
         _ => return "Unknown config option"
     }
