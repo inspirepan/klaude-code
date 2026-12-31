@@ -140,6 +140,7 @@ pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     if c.link.auth.is_none() && c.run.purpose == .Reply {
         if c.pending_effort(config) { c.preferences_changed(config) }
+        if !c.inbox.steer.is_empty() && c.inbox.next_active().is_none() { c.insert(false) }
         c.inject_tasks()
         if c.run.recovery.attempts == 0 { c.shell_context() }
     }
@@ -208,8 +209,8 @@ pub fn Chat.read_model(mut c: Chat) -> Option<std.json.Value> needs { net.KcIO, 
         return .Some(llm.finish(mut c.step.stream))
     }
     if c.link.ws.active {
-        if c.step.effort_key != "" && c.link.ws.can_steer() && !c.inbox.steer.is_empty() {
-            let queued = c.inbox.steer[0]
+        if c.step.effort_key != "" && c.link.ws.can_steer() && c.inbox.next_active() is .Some(index) {
+            let queued = c.inbox.steer[index]
             let input = queued.input
             let text = input.text.trim()
             if input.from_user() && input.images.is_empty() && !text.starts_with("/") &&

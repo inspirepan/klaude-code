@@ -29,12 +29,18 @@ pub fn Chat.task_page(c: Chat, page: tasks.Page) -> shell.Read needs { std.sys.F
 pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
     if c.jobs.tasks.is_empty() { return }
     c.reconcile_tasks()
+    let notices: Vec<std.json.Value> = []
     for i in tasks.pending_indices(c.jobs.tasks) {
         let issue = tasks.delivery_error(c.jobs.tasks[i], c.session.history)
         if issue != "" { c.session.fault = issue; return }
         match tasks.report(c.jobs.tasks[i]) {
             .Skip => continue
-            .Message(report) => c.record("UserMessage", report)
+            .Message(report) => {
+                if c.surface == .Acp && c.acp.client.inbox == .Notice {
+                    c.session.remember(envelope("UserMessage", report))
+                    notices.push(move report)
+                } else { c.record("UserMessage", report) }
+            }
             .Shell(request) => {
                 let page = c.task_page(request)
                 let report = tasks.shell_report(mut c.jobs.tasks[i], page)
@@ -44,6 +50,7 @@ pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
         }
         if c.session.fault != "" { return }
     }
+    if !notices.is_empty() { c.acp.frames.append_move(acp.agent_notices(c.session.id, notices)) }
     c.reconcile_tasks()
     c.jobs.reports = .None
 }

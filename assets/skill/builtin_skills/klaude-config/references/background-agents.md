@@ -11,6 +11,14 @@ Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and
 
 ## Targets and status
 
+In a native team, give an Agent a short `name` such as `gallery`. Use the team roster's ID prefix, a unique name, or `parent` with MessagePeer. Use ListPeers when a target is missing or ambiguous.
+
+MessagePeer defaults to `info`. It waits for the next normal model step without waking the recipient or ending a wait. Use `question` when a decision is needed or `blocker` when work cannot proceed. Only a verified parent can send `directive` to redirect its child. Return finished work in the final response.
+
+Use `PostBoard({topic, title, body})` once for agreed interfaces, decisions or findings that several teammates need. The lead and its native children share one board. Independent sessions have separate boards, even in the same directory. Finder can only read.
+
+Posting wakes nobody. The next regular step shows the unread count and up to eight new titles. Late joiners can read earlier posts. Use `ReadBoard({})` for unread posts or specify a `topic` or `id` to revisit a post. Only returned posts count as read for that reader. For more results, pass `next_after` as `after` and keep any topic filter. Use MessagePeer for blockers.
+
 A TARGET is a session ID, unique prefix, or `run --name` name. Ambiguous targets fail. Commands accepting multiple targets allow space- or comma-separated values; `--group` selects sessions tagged with `run --group NAME`.
 
 ```sh

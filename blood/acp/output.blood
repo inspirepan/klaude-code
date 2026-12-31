@@ -81,7 +81,7 @@ pub fn notice(sid: str, title: str, level: Severity = .Info, description: str = 
 
 priv fn acp_tool_kind(name: str) -> str {
     match name {
-        "Read" | "LookAt" | "ListPeers" => "read"
+        "Read" | "LookAt" | "ListPeers" | "ReadBoard" => "read"
         "Edit" | "Write" | "apply_patch" => "edit"
         "Bash" | "ManageShell" => "execute"
         "WebSearch" => "search"
@@ -238,14 +238,39 @@ pub fn elicit(sid: str, request: str, call: flow.ToolCall, questions: Vec<flow.Q
         ("requestedSchema", schema)]), json.s(request))
 }
 
+pub fn agent_notices(sid: str, reports: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if reports.is_empty() { return [] }
+    if reports.len() == 1 { return acp_incoming(sid, "", reports[0], .Notice) }
+    let lines: Vec<str> = []
+    for data in reports {
+        let report = json.get(data, "task_response")
+        let tasks = json.array(report, "tasks")
+        if tasks.len() != 1 { continue }
+        let task = tasks[0]
+        let label = strings.truncate(std.text.join(json.str(task, "description").split_whitespace(), " "), 64, "…")
+        let status = json.str(task, "status")
+        let body = strings.or_else(json.str(report, "summary"), json.str(report, "output"))
+        let preview = strings.truncate(std.text.join(body.split_whitespace(), " "), 120, "…")
+        lines.push("$label ($status) $preview")
+    }
+    [notice(sid, "Subagent results (${lines.len()})", .Info, std.text.join(lines, "\n"))]
+}
+
 priv fn acp_incoming(sid: str, id: str, data: std.json.Value, inbox: Inbox) -> Vec<std.json.Value> {
     let source = json.str(data, "source")
     let sender = ""
     let body = ""
     if source == "peer_message" {
         let peer = json.get(data, "peer_message")
+        let kind = json.str(peer, "kind")
+        if kind == "info" { return [] }
         sender = json.str(peer, "sender_session_id")
         body = json.str(peer, "body")
+        if inbox == .Notice && kind != "" && body != "" {
+            let label = strings.or_else(json.str(peer, "sender_label"), sender)
+            let name = strings.truncate(std.text.join(label.split_whitespace(), " "), 64, "…")
+            return [notice(sid, "Peer $kind · $name", .Info, body)]
+        }
     } else if source == "task_completion" {
         let report = json.get(data, "task_response")
         let tasks = json.array(report, "tasks")

@@ -11,7 +11,9 @@ test "prompts route editing, vision, delegation and unattended roles" {
     assert forked.contains("AskUserQuestion") && child.contains("AskUserQuestion")
     assert !json.str(profile("general-purpose"), "invoker_summary").contains("cannot ask")
     let finder = tool_names(gpt, "finder", false)
-    assert finder.len() == 3 && finder.contains("Bash") && finder.contains("ManageShell") && finder.contains("Read")
+    assert finder.len() == 4 && finder.contains("Bash") && finder.contains("ManageShell") && finder.contains("Read")
+    assert finder.contains("ReadBoard") && !finder.contains("PostBoard")
+    assert child.contains("ReadBoard") && child.contains("PostBoard")
     json.set(mut gpt, "model_id", json.s("gpt-6.3-astra"))
     json.set(mut gpt, "supports_vision", json.b(false))
     json.set(mut gpt, "allow_user_interaction", json.b(false))
@@ -26,7 +28,7 @@ test "prompts route editing, vision, delegation and unattended roles" {
     assert reviewer.contains("LookAt") && !reviewer.contains("apply_patch")
     assert tool_names(gpt, "finder", false).contains("LookAt")
     let vanilla = tool_names(gpt, "main", true)
-    assert vanilla.len() == 8 && vanilla.contains("Edit") && !vanilla.contains("LookAt")
+    assert vanilla.len() == 10 && vanilla.contains("Edit") && !vanilla.contains("LookAt")
     assert tool_names(gpt, "no-such-agent", false).is_empty()
     assert profiles().len() == 5
 }
@@ -70,7 +72,7 @@ test "prompts load Markdown resources and substitute all placeholders" {
     provide { std.sys.Host } {
         let model = json.obj([("model_id", json.s("gpt-5.4")), ("baseline_date", json.s("2026-01-02"))])
         let schemas = prompt_tools(model, "", false)
-        assert schemas.len() == 12
+        assert schemas.len() == 14
         for schema in schemas {
             assert json.get(schema, "input_schema").is_object()
             let description = json.str(schema, "description")

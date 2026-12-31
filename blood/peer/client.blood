@@ -93,19 +93,22 @@ priv fn peer_target(peers: Vec<std.json.Value>, target: str) -> str {
     ""
 }
 
-pub fn send(mut server: Server, sender: str, target: str, body: str, reply_to: std.json.Value = .Null)
+pub fn send(mut server: Server, sender: str, target: str, body: str, reply_to: std.json.Value = .Null,
+            kind: str = "info")
     -> std.json.Value needs { PeerRuntime } {
     let origin = peer_find(server.local.record, sender)
     if origin.is_null() { return peer_error("Sender is not owned by this process") }
     let records = peer_online(mut server)
-    let id = peer_target(peer_candidates(server.local, origin, records), target)
+    let parent = server.local.parents.get(sender) ?? ""
+    let id = if target == "parent" && parent != "" { parent.clone() }
+        else { peer_target(peer_candidates(server.local, origin, records), target) }
     if target.is_empty() || id.is_empty() { return peer_error("Peer target is unavailable or ambiguous") }
     let label = json.str(origin, "name")
     if label.is_empty() { label = json.str(origin, "description") }
     if label.is_empty() { label = sender.clone() }
     let message = peer_message(json.obj([
         ("sender_session_id", json.s(sender)), ("sender_label", json.s(label)), ("recipient", json.s(id)),
-        ("body", json.s(body)), ("reply_to", reply_to.clone()),
+        ("body", json.s(body)), ("reply_to", reply_to.clone()), ("kind", json.s(kind)),
     ]))
     if json.has(message, "error") { return message }
     if !peer_find(server.local.record, id).is_null() {

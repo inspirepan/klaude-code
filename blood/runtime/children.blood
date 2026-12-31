@@ -18,6 +18,7 @@ pub enum ChildContext { Independent, Fork, Directory(str), Worktree }
 
 pub struct ChildRequest {
     pub kind: str
+    pub name: str = ""
     pub description: str
     pub prompt: str
     pub model: str = ""
@@ -98,9 +99,13 @@ priv fn child_request(c: Chat, call_index: u64, args: std.json.Value, config: st
         else if workdir == "" { .Independent }
         else { .Directory(child_directory(c, workdir)?) }
     let model = json.str(args, "model").trim()
+    let name = json.str(args, "name").trim()
+    if name == "parent" || name.char_count() > 32 || name.split_whitespace().len() > 1 {
+        fail LaunchError { message: "Use a single team name of at most 32 characters other than parent." }
+    }
     if model != "" && cfg.candidates(config, model, kind).is_empty() { fail LaunchError { message: "Unknown model: $model" } }
     ChildRequest {
-        kind, description: json.str(args, "description"), prompt: json.str(args, "prompt"), model, context,
+        kind, name, description: json.str(args, "description"), prompt: json.str(args, "prompt"), model, context,
         batch: child_batch(c, call_index)
     }
 }
@@ -136,6 +141,7 @@ priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: st
         json.set(mut meta, "vanilla", json.b(c.session.vanilla))
     }
     json.set(mut meta, "sub_agent_state", state.wire())
+    if state.name != "" { json.set(mut meta, "name", json.s(state.name)) }
     json.set(mut meta, "parent_session_id", json.s(c.session.id))
     json.set(mut meta, "agent_type", json.s(kind))
     json.set(mut meta, "spawn_kind", json.s("subagent"))

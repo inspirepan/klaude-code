@@ -109,10 +109,11 @@ priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
 
 pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value) needs { Engine } {
     diagnostics.response(c.step.request_id, c.step.started, reply)
-    let outcome = llm.outcome(mut c.run.recovery, c.model.current, reply, c.step.stream, c.step.text, !c.inbox.steer.is_empty(), c.surface)
+    let active = c.inbox.next_active()
+    let outcome = llm.outcome(mut c.run.recovery, c.model.current, reply, c.step.stream, c.step.text, active.is_some(), c.surface)
     c.persist_reply(outcome)
     if c.link.ws.done {
-        let queued = if c.inbox.steer.is_empty() { "" } else { c.inbox.steer[0].id.clone() }
+        let queued = if active is .Some(index) { c.inbox.steer[index].id.clone() } else { "" }
         let retry = c.link.ws.steer_sent() && !outcome.failure.is_null()
         let tools = !c.plan.calls.is_empty()
         let accept = c.session.fault == "" && (outcome.action is .Deliver ||
@@ -160,7 +161,7 @@ pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value)
             if !c.plan.calls.is_empty() { let _ = c.turn.accept(.ToolCalls); return }
             let before = c.session.history.len()
             c.inject_tasks()
-            let injected = !c.inbox.steer.is_empty() || c.session.history.len() != before
+            let injected = c.inbox.next_active().is_some() || c.session.history.len() != before
             if injected || !c.inbox.follow.is_empty() {
                 c.insert(!injected)
                 let _ = c.turn.accept(.NextStep)

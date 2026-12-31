@@ -160,6 +160,7 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
             let cmd = shell.command(args) catch { err => return .Ready(err.reply()) }
             return live.chats[i].manage_shell(move cmd)
         }
+        "ReadBoard" | "PostBoard" => live.board_tool(i, name, args),
         "ListPeers" | "MessagePeer" => {
             let sender = live.chats[i].session.id.clone()
             live.peer_tool(sender, name, args)

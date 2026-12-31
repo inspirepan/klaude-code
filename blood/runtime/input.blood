@@ -23,8 +23,16 @@ pub struct ReplyRun {
 
 pub fn chat_text(text: str) -> flow.Input { .{ text: text.clone() } }
 
+pub fn InputQueue.next_active(q: InputQueue) -> Option<u64> {
+    for i in 0..q.steer.len() {
+        if q.steer[i].input.source is .Peer { message, .. } && json.str(message, "kind") == "info" { continue }
+        return .Some(i)
+    }
+    .None
+}
+
 pub fn Chat.queue_ready(c: Chat) -> bool {
-    !c.inbox.steer.is_empty() || (!c.inbox.follow.is_empty() && !c.turn.interrupted())
+    c.inbox.next_active().is_some() || (!c.inbox.follow.is_empty() && !c.turn.interrupted())
 }
 
 pub fn Chat.schedule(mut c: Chat, direct_id: str = "") needs { std.sys.Clock } {
@@ -35,8 +43,9 @@ pub fn Chat.schedule(mut c: Chat, direct_id: str = "") needs { std.sys.Clock } {
         }
         return
     }
-    let id = if !c.inbox.steer.is_empty() { c.inbox.steer[0].id.clone() } else { c.inbox.follow[0].id.clone() }
-    let peer = peer_agent_batch(c.inbox.steer)
+    let active = c.inbox.next_active()
+    let id = if active is .Some(i) { c.inbox.steer[i].id.clone() } else { c.inbox.follow[0].id.clone() }
+    let peer = active.is_some() && peer_agent_batch(c.inbox.steer)
     if c.turn.blocked() || (peer && c.work().peer_limited) { return }
     let origin: flow.TurnOrigin = if peer { .AgentPeer } else if id == direct_id { .Operator } else { .Queue }
     if c.turn.schedule(id, origin) { c.session.dirty = true }
@@ -143,7 +152,8 @@ priv fn input_message(c: Chat, row: flow.QueuedInput) -> std.json.Value
 }
 
 pub fn Chat.record_steer(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
-    let row = c.inbox.steer.remove(0) ?? return
+    let index = c.inbox.next_active() ?? return
+    let row = c.inbox.steer.remove(index) ?? return
     let msg = input_message(c, row)
     json.set(mut msg, "response_steered", json.b(true))
     c.record("UserMessage", msg)
@@ -153,7 +163,7 @@ pub fn Chat.record_steer(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
-    if admit_follow && c.inbox.steer.is_empty() && !c.inbox.follow.is_empty() {
+    if admit_follow && c.inbox.next_active().is_none() && !c.inbox.follow.is_empty() {
         let item = c.inbox.follow.remove(0) ?? return
         c.inbox.steer.push(move item)
     }
@@ -226,7 +236,7 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     if c.surface == .Acp {
         if event is .Fail { c.reject_held(-32603, reason) }
         if event is .Interrupt && !stopping { c.reject_held(-32800, "Request cancelled") }
-        if !(event is .Succeed) || (c.inbox.follow.is_empty() && c.inbox.steer.is_empty() && !c.jobs.reports.pending()) {
+        if !(event is .Succeed) || (!c.queue_ready() && !c.jobs.reports.pending()) {
             c.acp.frames.push(c.acp_state(.Finished(end.clone()), json.get(c.jobs.metadata, "usage")))
         }
     } else if event is .Fail { c.notify(reason, true) }

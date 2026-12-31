@@ -53,7 +53,13 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
                 .Queued => live.chats[i].start_turn()
                 .Preparing => {
                     if !live.chats[i].poll_local() && mcp.ready(live.chats[i].acp.mcp) {
-                        if live.chats[i].link.auth.is_none() { live.check_config(true) }
+                        if live.chats[i].link.auth.is_none() {
+                            live.check_config(true)
+                            if live.chats[i].run.purpose == .Reply {
+                                live.update_team(i)
+                                live.board_reminder(i)
+                            }
+                        }
                         live.chats[i].connect(live.settings.config)
                     }
                 }

@@ -185,7 +185,7 @@ priv fn load_ui(mut live: runtime.Live, mut ui: tui.Tui, i: u64) needs { App } {
 
 priv fn unanswered(c: runtime.Chat) -> str {
     if !c.turn.phase.running() || c.run.purpose != .Reply || c.has_visible_output()
-        || !c.inbox.steer.is_empty() || !c.inbox.follow.is_empty() || c.jobs.local.id != "" { return "" }
+        || c.inbox.next_active().is_some() || !c.inbox.follow.is_empty() || c.jobs.local.id != "" { return "" }
     for n in c.run.first_line..c.session.history.len() {
         if json.str(c.session.history[n], "type") != "UserMessage" { continue }
         let msg = json.get(c.session.history[n], "data")

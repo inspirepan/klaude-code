@@ -52,6 +52,19 @@ test "peer json framing keeps newlines inside UTF-8 messages escaped" {
     assert json.str(std.json.Value.parse_bytes(frame[0..end])?, "body") == text
 }
 
+test "peer transport retains explicit delivery kinds and leaves older messages untyped" {
+    let raw = json.parse(r#"{"id":"m","recipient":"r","body":"schema updated"}"#)
+    provide { std.sys.Random.Fixed } {
+        assert !json.has(peer_message(raw), "kind")
+        for kind in ["info", "question", "blocker", "directive"] {
+            json.set(mut raw, "kind", json.s(kind))
+            assert json.str(peer_message(raw), "kind") == kind
+        }
+        json.set(mut raw, "kind", json.s("invalid"))
+        assert json.has(peer_message(raw), "error")
+    }
+}
+
 test "peer receipt keeps the transport fields and rejects malformed acknowledgements" {
     let row = json.parse(r#"{"message_id":"m","target":"receiver","extra":"private"}"#)
     assert peer_receipt(row) == json.parse(r#"{"message_id":"m","target":"receiver","accepted":true,"mode":"queued"}"#)

@@ -1,6 +1,9 @@
 namespace runtime
 
 pub struct SessionJobs {
+    pub team: Vec<str> = []
+    pub board: TeamBoard = TeamBoard {}
+    pub board_announced: u64 = 0
     pub tasks: Vec<tasks.Record> = []
     pub shells: Vec<shell.Task> = []
     pub local: LocalCommand = LocalCommand {}
@@ -11,15 +14,18 @@ pub struct SessionJobs {
     pub metadata: std.json.Value = .Null
 }
 
-pub fn Live.belongs(live: Live, root: u64, child: u64) -> bool {
+pub fn Live.team_root(live: Live, child: u64, stop: Option<u64> = .None) -> Option<u64> {
     let current = child
-    while current > root {
-        if live.chats[current].surface != .Child { return false }
-        let .Some(parent) = live.index(json.str(live.chats[current].session.meta, "parent_session_id")) else { return false }
-        if parent >= current { return false }
+    while stop != .Some(current) && live.chats[current].surface == .Child {
+        let parent = live.index(json.str(live.chats[current].session.meta, "parent_session_id")) ?? return .None
+        if parent >= current { return .None }
         current = parent
     }
-    current == root
+    .Some(current)
+}
+
+pub fn Live.belongs(live: Live, root: u64, child: u64) -> bool {
+    child >= root && live.team_root(child, .Some(root)) == .Some(root)
 }
 
 priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, force: bool) needs { Engine } {

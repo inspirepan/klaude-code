@@ -9,6 +9,8 @@ priv fn tui_mark(name: str) -> (str, str) {
         "Agent" | "Task" => ("◈", "Agent")
         "ListPeers" => ("◈", "peers")
         "MessagePeer" => ("›", "message peer")
+        "PostBoard" => ("◈", "post to board")
+        "ReadBoard" => ("→", "read board")
         "Read" => ("→", "Read")
         "LookAt" => ("◎", "look")
         "Edit" => ("±", "Edit")

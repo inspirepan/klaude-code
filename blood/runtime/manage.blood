@@ -73,7 +73,7 @@ pub fn Live.manage(mut live: Live, mut locks: sessions.Locks, i: u64, command: t
     result
 }
 
-pub fn Chat.pending_activity(c: Chat) -> bool { !c.inbox.steer.is_empty() || c.jobs.reports.pending() }
+pub fn Chat.pending_activity(c: Chat) -> bool { c.inbox.next_active().is_some() || c.jobs.reports.pending() }
 
 pub fn Live.manage_clients(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
     for pending in move std.mem.take(mut live.requests) {

@@ -50,7 +50,7 @@ for (const type of ["finder", "general-purpose", "code-reviewer", "code-maintena
       assert.doesNotMatch(system, /Confidence:/);
     }
     if (type === "finder") {
-      assert.deepEqual(names.toSorted(), ["Bash", "ManageShell", "Read"]);
+      assert.deepEqual(names.toSorted(), ["Bash", "ManageShell", "Read", "ReadBoard"]);
       assert.doesNotMatch(system, /MessagePeer|ManageTasks/);
       assert.match(system, /grep/);
     }

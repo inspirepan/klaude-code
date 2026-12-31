@@ -236,6 +236,7 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
             tui_shell_end(mut tape, result)
         }
         "UserMessage" | "UserMessageEvent" | "user" => {
+            if json.str(data, "source") == "peer_message" && json.str(json.get(data, "peer_message"), "kind") == "info" { return }
             tui_flush(mut tape, child)
             let text = tui_content(data)
             let origin = json.str(data, "source")

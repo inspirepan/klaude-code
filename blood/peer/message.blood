@@ -15,6 +15,10 @@ priv fn peer_message(raw: std.json.Value) -> std.json.Value needs { std.sys.Rand
         return peer_error("Message body must contain 1 to 100000 characters")
     }
     let reply = json.get(raw, "reply_to")
+    let kind = json.str(raw, "kind")
+    if json.has(raw, "kind") && !strings.one_of(kind, ["info", "question", "blocker", "directive"]) {
+        return peer_error("Expected peer kind info, question, blocker or directive")
+    }
     if !peer_optional_string(reply) || std.text.char_count(json.str(raw, "reply_to")) > 256 {
         return peer_error("reply_to must be a string of at most 256 characters")
     }
@@ -22,11 +26,13 @@ priv fn peer_message(raw: std.json.Value) -> std.json.Value needs { std.sys.Rand
         || (json.has(raw, "sender_label") && !json.get(raw, "sender_label").is_str()) {
         return peer_error("Invalid peer message")
     }
-    json.obj([
+    let message = json.obj([
         ("id", json.s(id)), ("sender_session_id", json.get(raw, "sender_session_id")),
         ("sender_label", json.s(json.get(raw, "sender_label").as_str() ?? "external")),
         ("recipient", json.get(raw, "recipient")), ("body", json.s(body)), ("reply_to", move reply),
     ])
+    if kind != "" { json.set(mut message, "kind", json.s(kind)) }
+    message
 }
 
 priv fn peer_resolved(path: str) -> str needs { std.sys.Fs } {

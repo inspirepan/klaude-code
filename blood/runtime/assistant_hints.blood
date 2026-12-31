@@ -353,7 +353,7 @@ priv fn Chat.hints_available(c: Chat) -> bool {
 }
 
 priv fn Chat.suggestion_available(c: Chat) -> bool {
-    if !c.inbox.steer.is_empty() || !c.inbox.follow.is_empty() || c.jobs.reports.pending() || c.busy() { return false }
+    if c.inbox.next_active().is_some() || !c.inbox.follow.is_empty() || c.jobs.reports.pending() || c.busy() { return false }
     let work = c.work()
     work.agents == 0 && work.shells == 0
 }

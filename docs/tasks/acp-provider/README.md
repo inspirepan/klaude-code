@@ -18,3 +18,18 @@
 3. 旧 Python 版在 `ccdff81f4` 移除 WebSocket，未记录原因。`b7febef67` 重新接入 v2，`82279e7f8` 迁移到 Blood。可用 `KLAUDE_OPENAI_WEBSOCKET=0` 单独回退 HTTP。
 4. `make blood-check`、626 项原生测试、110 项集成测试通过。`tests/blood/acp/steering.test.mjs` 覆盖并发取消、握手回退、自动续答、工具去重、断线和改档重放。已运行 `make install-cli`，本机 3.0.2 与测试二进制一致。
 5. 下一步用真实 GPT-6 会话核对服务端接受事件、缓存用量和 T3 显示，当前只验证到本地回环。
+
+## Peer 消息与团队名单
+
+1. `MessagePeer` 默认 `info`，随下次正常请求投递。问题、阻塞和已验证的父级指令保留唤醒能力。旧版未分类 CLI 消息沿用原行为。
+2. `Agent.name` 可选。团队名单增量显示可联系的活跃成员、短 ID 和职责。能自行决定的细节由执行者处理，依赖直接找负责人，结果用最终答复。
+3. T3 通知隐藏普通信息，标明重要消息的发送者，合并同批子任务结果。原始记录保留。见 `blood/runtime/peer.blood`、`blood/acp/output.blood`。
+4. `make blood-check`、627 项原生测试、114 项集成测试通过。首次 Shell 存储测试超时，单项与全量复跑通过。新增场景见 `tests/blood/acp/peer.test.mjs`。下一步在真实 T3 多人重构中核验通知与通信调用占比。
+
+## 团队公告板
+
+1. `PostBoard` 把公告写入主会话目录的 `team-board.json`。主会话与所属子 Agent 共享，同目录的其他主会话隔离。Finder 只读。见 `blood/runtime/board.blood`。
+2. 发布不唤醒成员。下次正常推理提示未读总数和最多 8 个新标题。新成员能补读，重启或压缩后可再次提醒未读。阻塞继续用 `MessagePeer`。
+3. `ReadBoard` 默认读未读，支持按主题或编号回查。每页最多 8 条，每位成员的 `board_read` 仅记录返回的条目。
+4. `make blood-check`、627 项原生测试、118 项集成测试通过。`tests/blood/acp/board.test.mjs` 覆盖隔离、静默发布、补读、重启、损坏文件和分页。
+5. 已运行 `make install-cli`，本机 3.0.2 与测试二进制一致，`klaude --skill` 已列出公告板能力。下一步在真实 T3 多人会话中观察重复消息量。
