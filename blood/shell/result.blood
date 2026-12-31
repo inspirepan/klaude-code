@@ -74,7 +74,7 @@ pub fn preserve(snapshot: Snapshot) -> str needs { std.sys.Fs } fails { std.sys.
 }
 
 pub fn bounded_result(snapshot: Snapshot, output: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(clip) = outputs.clip(output, output.char_count(), outputs.Limits {}) else { return output.clone() }
+    let .Some(clip) = outputs.clip(output, output.char_count(), outputs.Limits { max_chars: 16000, head_chars: 4000, tail_chars: 4000 }) else { return output.clone() }
     outputs.render(clip, preserve(snapshot)?)
 }
 

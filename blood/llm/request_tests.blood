@@ -282,6 +282,7 @@ test "LLM Responses preserves phases, custom-call identity and native encrypted 
     assert json.str(items[3], "type") == "custom_tool_call" && !json.has(items[3], "id")
     assert json.str(items[4], "type") == "custom_tool_call_output" && json.str(items[4], "output") == "ok"
     assert json.str(json.array(body, "tools")[0], "type") == "custom"
+    assert !json.has(json.array(body, "tools")[0], "strict")
     assert json.str(json.get(body, "prompt_cache_options"), "ttl") == "30m"
     json.set(mut model, "base_url", json.s("https://ark.cn-beijing.volces.com/api/v3"))
     let proxy = json.get(llm_test_request(model, "", history, []), "body")
@@ -426,4 +427,16 @@ test "LLM preserves negative thinking budgets and distinguishes zero from automa
         assert json.i64(cfg, "thinking_budget") == budget
         assert json.has(cfg, "thinking_budget") == (budget != 0)
     }
+}
+
+test "Responses preserves optional function arguments without changing Chat or custom tools" {
+    let spec = json.parse(r#"{"name":"ReadBoard","input_schema":{"type":"object","properties":{"id":{"type":"integer"}}}}"#)
+    for protocol in ["responses", "chatgpt_oauth"] {
+        let body = json.get(llm_test_request(llm_test_model(protocol, "gpt-6.3-astra"), "", [], [spec.clone()]), "body")
+        let tool = json.array(body, "tools")[0]
+        assert json.get(tool, "strict") == json.b(false)
+        assert json.get(tool, "parameters") == json.canonical(kc.tool_parameters(spec))
+    }
+    let chat = json.items(llm_openai_tools([spec], true, false))
+    assert !json.has(json.get(chat[0], "function"), "strict")
 }

@@ -62,13 +62,34 @@ priv fn ctx_file_details(messages: Vec<std.json.Value>, tracker: std.json.Value,
     json.obj([("read_files", ctx_json_strings(read)), ("modified_files", ctx_json_strings(modified))])
 }
 
-priv fn ctx_file_sections(details: std.json.Value) -> str {
+priv fn ctx_read_preview(files: Vec<str>, previous: Vec<str>) -> str {
+    let full = std.text.join(files, "\n")
+    if text_tokens(full) <= 1024 { return full }
+    let old = Set<str>.new()
+    for path in previous { old.insert(path.clone()) }
+    let visible: Vec<str> = []
+    let remaining = 1000u64
+    for historical in [false, true] {
+        for path in files {
+            if old.contains(path) != historical { continue }
+            let cost = text_tokens(path) + 1
+            if cost > remaining { continue }
+            visible.push(path.clone())
+            remaining -= cost
+        }
+    }
+    visible.push("[${files.len() - visible.len()} more paths in checkpoint metadata]")
+    std.text.join(visible, "\n")
+}
+
+priv fn ctx_file_sections(plan: Plan) -> str {
     let out = ""
     for name in ["read_files", "modified_files"] {
-        let files = ctx_strings(json.get(details, name))
+        let files = ctx_strings(json.get(plan.details, name))
         if files.is_empty() { continue }
         let section = name.replace("_", "-")
-        let text = std.text.join(files, "\n")
+        let text = if name == "read_files" && plan.mode.compacting() { ctx_read_preview(files, plan.previous_reads) }
+            else { std.text.join(files, "\n") }
         out.push("\n\n<$section>\n$text\n</$section>")
     }
     out

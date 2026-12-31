@@ -55,6 +55,38 @@ test("board titles reach a late teammate once, with isolated reads and no access
   lead.finish("done");
 });
 
+test("ReadBoard accepts filled optional fields and only marks the requested ID read", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "root"));
+  const first = await invoke(c, sid, await c.model(), post("a", "continuation", "Resume", "details-a"));
+  const second = await invoke(c, sid, first, post("b", "preview", "Preview", "details-b"));
+  const [lead, child] = await spawn(c, sid, second, "client");
+  let stream = child;
+  for (const [key, args] of [
+    ["exact", { after: 0, id: 1, topic: "continuation" }],
+    ["blank", { after: 0, id: 1, topic: "" }],
+    ["conflict", { after: 0, id: 1, topic: "preview" }],
+    ["unread", { after: 0, id: 1, topic: "unread" }],
+    ["space", { after: 0, id: 1, topic: " " }],
+    ["default", { after: 0, id: 1, topic: "default" }],
+  ]) {
+    stream = await invoke(c, sid, stream, read(key, args));
+    assert.deepEqual(posts(stream, key).map(p => p.body), ["details-a"]);
+  }
+  const invalid = await invoke(c, sid, stream, read("bad", { id: -1 }));
+  assert.match(receipt(invalid, "bad"), /non-negative/);
+  const remaining = await invoke(c, sid, invalid, read("remaining", { id: 0, topic: " ", after: 0 }));
+  assert.deepEqual(posts(remaining, "remaining").map(p => p.id), [2]);
+  stream = remaining;
+  for (const [key, topic, after] of [["match", "preview", 0], ["revisit", "preview", 1], ["empty", "", 0], ["padding", " ", 0]]) {
+    stream = await invoke(c, sid, stream, read(key, { id: 2, topic, after }));
+    assert.deepEqual(posts(stream, key).map(p => p.id), [2]);
+  }
+  stream.finish("done");
+  lead.finish("done");
+});
+
 test("posting never wakes the lead and selective reads survive a restart", async t => {
   const c = await fixture(t, { initialize: false });
   await c.initialize({ name: "t3-code", version: "0.0.0" });

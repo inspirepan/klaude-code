@@ -141,6 +141,30 @@ test "context manual fork uses the real prefix skips the retained tail and store
     }
 }
 
+test "compaction bounds the read index, prioritizes new paths and keeps full metadata and writes" {
+    provide { std.sys.Clock.Fixed } {
+        let old: Vec<str> = []
+        for i in 0..200 { old.push("/project/src/old-directory/file-$i.blood") }
+        let details = json.obj([("read_files", ctx_json_strings(old)), ("modified_files", ctx_json_strings(["src/edit.blood"]))])
+        let rows: Vec<std.json.Value> = [
+            ctx_test_user("before"),
+            ctx_test_row("CompactionEntry", json.obj([("summary", json.s("checkpoint")), ("first_kept_index", json.u(1)), ("details", details)])),
+            ctx_test_user("next"), ctx_test_assistant("checked"), ctx_test_user(std.text.repeat("tail ", 2000)),
+        ]
+        let source = ctx_test_source(ctx_test_model())
+        source.tracker = json.obj([("z/new.blood", json.obj([]))])
+        let .Some(plan) = plan_summary(rows, source, .Manual) else { assert false; return }
+        let result = json.get(ctx_test_finish(plan, "progress"), "data")
+        let text = json.str(result, "summary")
+        assert text.contains("<read-files>\nz/new.blood") && text.contains("more paths in checkpoint metadata")
+        assert text.contains("<modified-files>\nsrc/edit.blood\n</modified-files>")
+        assert text_tokens(text) < 1200
+        assert json.strings(json.get(result, "details"), "read_files").len() == 201
+        plan.mode = .Handoff
+        assert ctx_file_sections(plan).contains(std.text.join(json.strings(plan.details, "read_files"), "\n"))
+    }
+}
+
 test "context repeated compaction honors first_kept_line when prior checkpoint comes after new cut" {
     provide { std.sys.Clock.Fixed } {
         let rows: Vec<std.json.Value> = [

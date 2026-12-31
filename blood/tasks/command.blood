@@ -38,29 +38,40 @@ priv fn tasks_blank(value: str) -> bool {
 }
 
 pub fn parse(args: std.json.Value) -> Command fails { ParseError } {
-    for key in ["task_id", "message", "view", "status"] {
-        let value = json.get(args, key)
-        if !value.is_null() && !value.is_str() { fail ParseError { message: "$key must be a string" } }
-    }
     let action: Operation = match json.str(args, "action") {
         "list" => .List, "output" => .Output, "wait" => .Wait, "stop" => .Stop, "send" => .Send,
         _ => fail ParseError { message: "action must be list, output, wait, stop, or send" },
     }
-    let view = json.str(args, "view")
+    let output = action is .Output | .Wait
+    for key in ["task_id", "message", "view", "status"] {
+        if key == "message" && action != .Send || key == "status" && action != .List ||
+            key == "view" && !output || key == "task_id" && action == .List { continue }
+        let value = json.get(args, key)
+        if !value.is_null() && !value.is_str() { fail ParseError { message: "$key must be a string" } }
+    }
+    let view = if output { json.str(args, "view") } else { "" }
     if !tasks_blank(view) && view != "result" && view != "status" {
         fail ParseError { message: "view must be status or result" }
     }
-    let filter = json.str(args, "status")
+    let filter = if action == .List { json.str(args, "status") } else { "" }
     let status = tasks_parse_status(filter)
     if !tasks_blank(filter) && status.is_none() { fail ParseError { message: "Invalid task status" } }
-    let offset = tasks_number(args, "offset", 0)
-    let limit: Option<i64> = if json.has(args, "limit") { .Some(tasks_number(args, "limit", -1)) } else { .None }
-    let wait = tasks_number(args, "wait_ms", 10000)
+    let paged = action == .List || (output && view != "status")
+    let offset = if paged { tasks_number(args, "offset", 0) } else { 0 }
+    let limit: Option<i64> = if paged && !json.get(args, "limit").is_null() { .Some(tasks_number(args, "limit", -1)) } else { .None }
+    let wait = if action == .Wait { tasks_number(args, "wait_ms", 10000) } else { 10000 }
     let command = command(action, json.str(args, "task_id"), offset, limit, wait)?
-    command.message = json.str(args, "message")
+    if action == .Send { command.message = json.str(args, "message") }
     command.status = status
     command.view = if view == "status" { .Status } else { .Result }
     command
+}
+
+pub fn parse_tool(args: std.json.Value) -> Command fails { ParseError } {
+    let cmd = parse(args)?
+    if cmd.action == .List { cmd.limit = .Some(std.num.min(cmd.limit ?? 20, 20)) }
+    else if cmd.action is .Output | .Wait && cmd.limit.is_none() { cmd.limit = .Some(8192) }
+    cmd
 }
 
 pub fn command(action: Operation, id: str, offset: i64 = 0, limit: Option<i64> = .None, wait: i64 = 10000)

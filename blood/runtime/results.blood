@@ -19,9 +19,11 @@ pub fn Chat.task_index(c: Chat, id: str) -> Option<u64> {
     .None
 }
 
-pub fn Chat.task_page(c: Chat, page: tasks.Page) -> shell.Read needs { std.sys.Fs } {
+pub fn Chat.task_page(c: Chat, page: tasks.Page, report: bool = false) -> shell.Read needs { std.sys.Fs } {
     for job in c.jobs.shells {
-        if job.snapshot.task_id == page.task_id { return job.output(page.offset, page.limit) }
+        if job.snapshot.task_id != page.task_id { continue }
+        if report { return job.report_output(page.limit) }
+        return job.output(page.offset, page.limit)
     }
     .Error("Shell output is unavailable.")
 }
@@ -31,6 +33,7 @@ pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
     c.reconcile_tasks()
     let notices: Vec<std.json.Value> = []
     for i in tasks.pending_indices(c.jobs.tasks) {
+        c.run.failures = FailureState {}
         let issue = tasks.delivery_error(c.jobs.tasks[i], c.session.history)
         if issue != "" { c.session.fault = issue; return }
         match tasks.report(c.jobs.tasks[i]) {
@@ -42,7 +45,7 @@ pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
                 } else { c.record("UserMessage", report) }
             }
             .Shell(request) => {
-                let page = c.task_page(request)
+                let page = c.task_page(request, true)
                 let report = tasks.shell_report(mut c.jobs.tasks[i], page)
                 if report.is_null() { c.save_task(i) }
                 else { c.record("UserMessage", report) }

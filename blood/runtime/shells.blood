@@ -95,7 +95,12 @@ pub fn Chat.collect_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
             let snapshot = c.jobs.shells[i].snapshot.clone()
             if c.surface == .Terminal {
                 c.show(.BackgroundShell(move snapshot))
-            } else { c.notify("Background shell ${snapshot.description}: ${shell.status(snapshot.status)}") }
+            } else {
+                let label = strings.truncate(std.text.join(snapshot.description.split_whitespace(), " "), 80, "…")
+                let status = shell.status(snapshot.status)
+                if snapshot.exit_code is .Some(code) { status.push(", exit $code") }
+                c.notify("Background shell $label: $status [${snapshot.task_id}]")
+            }
         }
         changed = true
     }
@@ -139,7 +144,9 @@ pub fn Chat.shell_context(mut c: Chat) needs { std.sys.Fs } {
         if !task.active() || !task.snapshot.background { continue }
         active.push("- ${task.snapshot.task_id}: ${shell.status(task.snapshot.status)}; log: ${task.snapshot.output_path}")
     }
-    if active.is_empty() { return }
-    let note = sessions.text_message("developer", "Active background shell tasks in this session:\n${std.text.join(active, "\n")}")
+    if active == c.jobs.shell_roster { return }
+    c.jobs.shell_roster = move active
+    if c.jobs.shell_roster.is_empty() { return }
+    let note = sessions.text_message("developer", "Active background shell tasks in this session:\n${std.text.join(c.jobs.shell_roster, "\n")}")
     c.session.remember(envelope("DeveloperMessage", note))
 }

@@ -26,10 +26,11 @@ priv struct TasksReceipt {
     notification: bool = false,
     read: bool = false,
     ranges: Vec<Range> = [],
+    shell_end: i64 = 0,
 }
 
 priv fn tasks_cover(mut receipt: TasksReceipt, task: Record) -> Vec<Range> {
-    let total = if task.result is .Some(result) { result.text.len().to_i64() } else { 0i64 }
+    let total = if task.result is .Some(result) { result.text.len().to_i64() } else { receipt.shell_end }
     receipt.ranges.append_cloned(task.result_read_ranges)
     receipt.ranges.sort_by_key { pair => pair.start }
     let merged: Vec<Range> = []
@@ -91,6 +92,7 @@ pub fn reconcile(mut tasks: Vec<Record>, events: Vec<std.json.Value>) -> Vec<u64
                 let .Some(start) = json.get(page, "start").as_i64() else { continue }
                 let .Some(end) = json.get(page, "end").as_i64() else { continue }
                 if start < 0 || end < 0 { continue }
+                if tasks[i].reference.kind == .Shell && json.bool(page, "final") { receipts[i].shell_end = end }
                 receipts[i].ranges.push(Range { start, end })
             },
             "UserMessage" if json.str(data, "source") == "task_completion" => {

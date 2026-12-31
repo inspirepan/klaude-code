@@ -49,13 +49,14 @@ priv fn ctx_compact(events: Vec<std.json.Value>, h: CtxHistory, source: SummaryS
         move split
     }
     let summarized = ctx_collect(h, h.start, cut)
-    let details = ctx_file_details(summarized, source.tracker, json.get(h.previous, "details"))
+    let previous = json.get(h.previous, "details")
+    let details = ctx_file_details(summarized, source.tracker, previous)
     .Some(Plan {
         mode, request: move batch.request, parts: move batch.parts, focus: focus.clone(),
         guard: if mode is .Precompact(_) { .Some(ctx_precompact_guard(h, source.model, h.lines.len())) } else { .None },
         cut: Boundary { index: cut, line: h.lines[cut] },
         tokens_before: ctx_tokens_before(h, true), kept: ctx_kept(h, cut),
-        details, preserved: ctx_preserve(summarized),
+        details, previous_reads: json.strings(previous, "read_files"), preserved: ctx_preserve(summarized),
     })
 }
 

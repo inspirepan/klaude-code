@@ -6,6 +6,7 @@ pub struct SessionJobs {
     pub board_announced: u64 = 0
     pub tasks: Vec<tasks.Record> = []
     pub shells: Vec<shell.Task> = []
+    pub shell_roster: Vec<str> = []
     pub local: LocalCommand = LocalCommand {}
     pub retired: Vec<retrieval.Task> = []
     pub reports: flow.Reports = .None

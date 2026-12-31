@@ -9,6 +9,12 @@ Each klaude process owns its conversation and child tasks. CLI control connects 
 
 Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and `ListPeers` / `MessagePeer` for peer coordination. The CLI is for external orchestration or fallback. Run `klaude --skill` for the current guide and agent types; `klaude models` lists models.
 
+## Background Bash tools
+
+- Use the returned task ID. `ManageShell wait` reports status. `ManageTasks wait` also reads results unless `view=status`.
+- A finished shell reports at the next model step. It does not wake an idle agent. Explicit stops and fully read terminal logs suppress this report. Reading live output or just one partial page keeps the report pending.
+- Use short reports directly. Long reports show the log tail. Read the log with `ManageShell output` from offset 0. Both managers default to 8,192 bytes per output page and at most 20 tasks per list page. Use `next_offset` for the next byte or list row.
+
 ## Targets and status
 
 In a native team, give an Agent a short `name` such as `gallery`. Use the team roster's ID prefix, a unique name, or `parent` with MessagePeer. Use ListPeers when a target is missing or ambiguous.
@@ -17,7 +23,7 @@ MessagePeer defaults to `info`. It waits for the next normal model step without 
 
 Use `PostBoard({topic, title, body})` once for agreed interfaces, decisions or findings that several teammates need. The lead and its native children share one board. Independent sessions have separate boards, even in the same directory. Finder can only read.
 
-Posting wakes nobody. The next regular step shows the unread count and up to eight new titles. Late joiners can read earlier posts. Use `ReadBoard({})` for unread posts or specify a `topic` or `id` to revisit a post. Only returned posts count as read for that reader. For more results, pass `next_after` as `after` and keep any topic filter. Use MessagePeer for blockers.
+Posting wakes nobody. The next regular step shows the unread count and up to eight new titles. Late joiners can read earlier posts. Use `ReadBoard({})` for unread posts. A positive `id` selects one post and overrides other filters. For topic or unread pages, omit `id` or set it to 0 and pass `next_after` as `after` with the same topic filter. Only returned posts count as read for that reader. Use MessagePeer for blockers.
 
 A TARGET is a session ID, unique prefix, or `run --name` name. Ambiguous targets fail. Commands accepting multiple targets allow space- or comma-separated values; `--group` selects sessions tagged with `run --group NAME`.
 

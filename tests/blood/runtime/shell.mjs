@@ -145,6 +145,10 @@ for (const name of ["ManageShell", "ManageTasks"]) {
     const answer = interrupted.body.messages.find(m => m.tool_call_id === "wait").content;
     assert.match(answer, /interrupted-wait; still-running/);
     assert.match(JSON.stringify(interrupted.body.messages), /give me the current status/);
+    const reminders = c.ledger(sid).filter(e => e.type === "DeveloperMessage" &&
+      e.data.parts[0].text.startsWith("Active background shell tasks"));
+    assert.equal(reminders.length, 1);
+    assert.ok(reminders[0].data.parts[0].text.includes(task_id));
     interrupted.tools({ id: "stop", name, args: { action: "stop", task_id } });
     (await c.permission(sid, "stop")).allow();
     (await c.model()).finish("stopped");

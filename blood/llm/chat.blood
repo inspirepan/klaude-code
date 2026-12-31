@@ -174,7 +174,7 @@ priv fn llm_openai_tools(tools: Vec<std.json.Value>, chat: bool, freeform: bool)
         } else {
             json.set(mut spec, "parameters", llm_schema(tool))
             if chat { spec = json.obj([("type", json.s("function")), ("function", spec)]) }
-            else { json.set(mut spec, "type", json.s("function")) }
+            else { json.set(mut spec, "type", json.s("function")); json.set(mut spec, "strict", json.b(false)) }
         }
         schemas.push(move spec)
     }

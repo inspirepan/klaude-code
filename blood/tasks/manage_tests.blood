@@ -62,6 +62,10 @@ test "owner filter, terminal status and list limits stay independent from output
         assert manage(mut list, "other", filter) is .Reply(other) && other.tasks.is_empty()
         let .Reply(found) = manage(mut list, "owner", filter) else { assert false; return }
         assert found.tasks.len() == 1 && id(found.tasks[0]) == "second"
+        assert found.truncated && found.next_offset == 1
+        filter.offset = found.next_offset
+        let .Reply(last) = manage(mut list, "owner", filter) else { assert false; return }
+        assert !last.truncated && id(last.tasks[0]) == "third"
         let output = parse(json.parse(r#"{"action":"output","task_id":"third","view":"status"}"#))?
         let .Reply(result) = manage(mut list, "owner", output) else { assert false; return }
         assert result.output == "" && result.delivery_id.is_none()
@@ -137,4 +141,18 @@ test "an interrupted shell wait reads the requested page without delivering an a
     assert record_shell(mut list, shell) == .Some(0)
     assert manage(mut list, "owner", stop) is .Reply(_)
     assert list[0].expected_stop && pending_indices(list).is_empty()
+}
+
+test "task actions ignore irrelevant placeholders and keep defaults bounded" {
+    let send = parse_tool(json.parse(r#"{"action":"send","task_id":"a","message":"continue","view":"result","status":null,"offset":0,"limit":400,"wait_ms":1000}"#))?
+    let agents: Vec<Record> = [tasks_test_agent("a")]
+    assert manage(mut agents, "owner", send) is .Send(request) && request.message == "continue" && !request.follow_up
+    let stop = parse(json.parse(r#"{"action":"stop","task_id":"s","view":"","status":"all","offset":-1,"limit":0,"wait_ms":-1}"#))?
+    assert stop.action == .Stop && stop.task_id == "s" && stop.limit.is_none()
+    let wait = parse(json.parse(r#"{"action":"wait","task_id":"s","message":"","view":"status","status":"all","limit":0}"#))?
+    assert wait.view == .Status && wait.status.is_none()
+    let list = parse_tool(json.parse(r#"{"action":"list","limit":16384,"task_id":null,"message":null,"status":null}"#))?
+    assert list.limit == .Some(20)
+    assert parse_tool(json.parse(r#"{"action":"output","task_id":"s"}"#))?.limit == .Some(8192)
+    assert (try parse(json.parse(r#"{"action":"output","task_id":"s","limit":0}"#))) is .Err(_)
 }

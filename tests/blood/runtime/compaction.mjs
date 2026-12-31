@@ -113,10 +113,16 @@ test("an eligible old Bash result cannot displace a ready summary at the thresho
   const { c, sid, start, main, summary } = await parallel(t);
   await ready(c, sid, summary);
   main.usage = { prompt_tokens: 34996, completion_tokens: 4, total_tokens: 35000 };
-  main.tools({ id: "large", name: "Bash", args: { command: "awk 'BEGIN {for(i=0;i<2005;i++) print \"123456789012345\"}'" } });
-  (await c.permission(sid, "large")).allow();
+  const large = ["a", "b", "c"].map(id => ({
+    id, name: "Bash", args: { command: "awk 'BEGIN {for(i=0;i<2005;i++) print \"123456789012345\"}'" },
+  }));
+  main.tools(...large);
+  for (const { id } of large) (await c.permission(sid, id)).allow();
   const step = await c.model();
-  assert.match(step.body.messages.at(-1).content, /Full output saved to/);
+  const old = step.body.messages.filter(m => large.some(call => call.id === m.tool_call_id));
+  assert.equal(old.length, 3);
+  for (const m of old) assert.match(m.content, /Full output saved to/);
+  assert.ok(old.reduce((sum, m) => sum + m.content.length, 0) > 20000);
   step.usage = { prompt_tokens: 43500, completion_tokens: 4, total_tokens: 43504 };
   step.tools({ id: "recent", name: "TodoWrite", args: { todos: [] } });
   const last = await c.model();

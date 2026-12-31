@@ -46,14 +46,31 @@ pub fn tool_result(action: Action, compact: bool = false) -> std.json.Value need
     ])
     if action is .Reply(response) {
         json.set(mut data, "ui_extra", json.obj([("type", json.s("control")), ("data", tasks_response_wire(response))]))
-        if response.delivery_id is .Some(id) { json.set(mut data, "task_delivery_id", json.s(id)) }
-        if response.result_page is .Some(page) {
-            json.set(mut data, "task_result_page", json.obj([
-                ("delivery_id", json.s(page.delivery_id)), ("start", json.u(page.start)), ("end", json.u(page.end)),
-            ]))
-        }
+        tasks_write_receipt(mut data, response)
     }
     data
+}
+
+priv fn tasks_write_receipt(mut data: std.json.Value, response: Response) {
+    if response.delivery_id is .Some(id) { json.set(mut data, "task_delivery_id", json.s(id)) }
+    if response.result_page is .Some(page) {
+        json.set(mut data, "task_result_page", json.obj([
+            ("delivery_id", json.s(page.delivery_id)), ("start", json.u(page.start)), ("end", json.u(page.end)),
+            ("final", json.b(!response.truncated)),
+        ]))
+    }
+}
+
+pub fn shell_output_receipt(mut data: std.json.Value, offset: u64) {
+    let extra = json.get(data, "ui_extra")
+    if json.str(extra, "action") != "output" { return }
+    let rows = json.array(extra, "tasks")
+    if rows.len() != 1 { return }
+    let .Some(snapshot) = shell.snapshot_decode(rows[0]) else { return }
+    let .Some(task) = shell(snapshot) else { return }
+    if task.active() || task.output_unavailable { return }
+    let page = shell.OutputPage { next_offset: json.u64(extra, "next_offset"), truncated: json.bool(extra, "truncated") }
+    tasks_write_receipt(mut data, tasks_output(task, offset, 0, .Some(page)))
 }
 
 pub enum Report { Skip, Shell(Page), Message(std.json.Value) }
@@ -61,7 +78,11 @@ pub enum Report { Skip, Shell(Page), Message(std.json.Value) }
 priv fn tasks_receipt(task: Record, shell_page: Option<shell.OutputPage>) -> Response {
     let response = tasks_output(task, 0, 6000, shell_page)
     if response.truncated || response.output.char_count() > 1500 {
-        response.summary = .Some(tasks_prefix(response.output, 300).trim().clone())
+        if task.reference.kind == .Shell {
+            let text = response.output.trim_end()
+            let start = strings.offset(text, text.char_count().saturating_sub(290))
+            response.summary = .Some("Tail: ${text[start..text.len]}")
+        } else { response.summary = .Some(tasks_prefix(response.output, 300).trim().clone()) }
         response.output = ""
         response.next_offset = 0
         response.truncated = true

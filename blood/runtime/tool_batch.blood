@@ -153,7 +153,7 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
     let result = match name {
         "Agent" => live.agent_tool(mut locks, i, args, index),
         "ManageTasks" => {
-            let cmd = tasks.parse(args) catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
+            let cmd = tasks.parse_tool(args) catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
             return live.manage_tool(mut locks, i, move cmd)
         }
         "ManageShell" => {

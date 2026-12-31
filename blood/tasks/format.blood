@@ -32,13 +32,15 @@ priv fn tasks_activity_lines(mut lines: Vec<str>, activity: Activity, end: f64, 
 
 priv fn tasks_full_lines(mut lines: Vec<str>, task: Record, now: f64) {
     let end = task.ended_at ?? now
-    lines.push("Task: ${task.reference.task_id} - ${task.description}")
+    let desc = tasks_prefix(task.description, 120, "…")
+    lines.push("Task: ${task.reference.task_id} - $desc")
     lines.push("Status: ${status(task.status)}")
     if task.reference.session_id is .Some(child) && !child.is_empty() { lines.push("Session: $child") }
     if task.agent_type is .Some(agent) && !agent.is_empty() { lines.push("Agent: $agent") }
     lines.push("Elapsed: ${tasks_duration(end, task.started_at)}s")
     if task.shell is .Some(shell) {
-        lines.push("Command: ${shell.command}")
+        let command = tasks_prefix(shell.command, 240, "…")
+        if command != desc { lines.push("Command: $command") }
         if shell.exit_code is .Some(code) { lines.push("Exit code: $code") }
         if shell.reason is .Some(reason) && !reason.is_empty() { lines.push("Reason: $reason") }
     }
@@ -49,9 +51,14 @@ priv fn tasks_full_lines(mut lines: Vec<str>, task: Record, now: f64) {
 priv fn tasks_compact_lines(mut lines: Vec<str>, task: Record, response: Response) {
     lines.push("Task: ${task.reference.task_id} (${kind(task.reference.kind)})")
     lines.push("Status: ${status(task.status)}")
+    if task.shell is .Some(shell) {
+        if !task.description.is_empty() { lines.push(tasks_prefix(std.text.join(task.description.split_whitespace(), " "), 100, "…")) }
+        if shell.exit_code is .Some(code) { lines.push("Exit code: $code") }
+    }
     if task.output_unavailable { lines.push("Output expired or unavailable.") }
     let diagnostic = if task.shell is .Some(shell) { shell.reason ?? "" } else { "" }
     if diagnostic.is_empty() { diagnostic = response.summary ?? "" }
+    else if response.summary is .Some(summary) { lines.push(tasks_prefix(summary, 300)) }
     if diagnostic.is_empty() && response.output.is_empty() && task.result is .Some(result) { diagnostic = result.summary ?? "" }
     if !diagnostic.is_empty() {
         let label = if task.status == .Completed { "Summary" } else { "Diagnostic" }
@@ -69,6 +76,13 @@ priv fn tasks_render(response: Response, now: f64, completion: bool, compact: bo
     if response.tasks.is_empty() { lines.push("No background tasks.") }
     let available = !response.output_unavailable
     for task in response.tasks {
+        if response.listing {
+            let label = tasks_prefix(std.text.join(task.description.split_whitespace(), " "), 100, "…")
+            let line = "Task: ${task.reference.task_id} (${kind(task.reference.kind)}) [${status(task.status)}] $label"
+            if task.output_unavailable { line.push(" (output expired)") }
+            lines.push(move line)
+            continue
+        }
         lines.push("")
         if compact { tasks_compact_lines(mut lines, task, response) }
         else { tasks_full_lines(mut lines, task, now) }
@@ -81,11 +95,16 @@ priv fn tasks_render(response: Response, now: f64, completion: bool, compact: bo
         lines.push(response.output.clone())
     }
     let next = response.next_offset
-    if response.truncated && !response.tasks.is_empty() {
+    if response.listing && response.truncated {
+        lines.push("More tasks: ManageTasks list with the same filter; next_offset=$next.")
+    } else if response.truncated && !response.tasks.is_empty() {
         let id = id(response.tasks[0])
-        if compact && completion {
+        if completion && response.tasks[0].reference.kind == .Shell {
+            lines.push("Full log: ManageShell action=output task_id=$id offset=0.")
+        } else if compact && completion {
             lines.push("Read the full result with ManageTasks action=\"output\" task_id=\"$id\" view=\"result\".")
         } else {
+            lines.push("next_offset=$next; truncated=true")
             lines.push("Report continues: read the rest with ManageTasks output task_id=$id offset=$next.")
         }
     } else if next > 0 {

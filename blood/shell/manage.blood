@@ -9,6 +9,7 @@ priv fn shell_task_line(task: Snapshot) -> str {
     if task.exit_code is .Some(rc) { text.push(", exit $rc") }
     let desc = shell_oneline(task.description)
     if desc == "" { desc = shell_oneline(task.command) }
+    desc = strings.truncate(desc, 99, "…")
     text.push("]: $desc")
     if task.reason is .Some(reason) {
         let line = shell_oneline(reason)
@@ -29,7 +30,7 @@ priv fn shell_managed(action: str, text: str, snapshots: Vec<std.json.Value>, pa
     shell_message("ManageShell", "success", text, extra)
 }
 
-priv fn shell_list(mut tasks: Vec<Task>) -> std.json.Value needs { std.sys.Clock } {
+priv fn shell_list(mut tasks: Vec<Task>, offset: u64, limit: u64) -> std.json.Value needs { std.sys.Clock } {
     let visible: Vec<u64> = []
     for i in 0..tasks.len() {
         let _ = tasks[i].poll()
@@ -42,11 +43,17 @@ priv fn shell_list(mut tasks: Vec<Task>) -> std.json.Value needs { std.sys.Clock
     }
     let lines: Vec<str> = []
     let snapshots: Vec<std.json.Value> = []
-    for i in visible {
+    let end = std.num.min(visible.len(), offset.saturating_add(limit))
+    for index in std.num.min(offset, end)..end {
+        let i = visible[index]
         lines.push(shell_task_line(tasks[i].snapshot))
         snapshots.push(snapshot(tasks[i]))
     }
     let text = if lines.is_empty() { "No background shell tasks." } else { std.text.join(lines, "\n") }
+    if end < visible.len() {
+        text.push("\nMore tasks: ManageShell list; next_offset=$end.")
+        return shell_managed("list", text, snapshots, .Some(OutputPage { truncated: true, next_offset: end }))
+    }
     shell_managed("list", text, snapshots)
 }
 
@@ -74,10 +81,12 @@ pub fn command(args: std.json.Value) -> Command fails { CommandError } {
         _ => fail CommandError { message: "action must be list, output, wait, or stop" },
     }
     let id = json.str(args, "task_id")
-    if !(action is .List) && id == "" { fail CommandError { message: "task_id is required for output, wait, and stop" } }
-    let .Some(offset) = shell_natural(args, "offset", 0) else { fail CommandError { message: "offset must be nonnegative" } }
-    let limit = shell_natural(args, "limit", 16384) ?? 0
-    let wait_ms = shell_natural(args, "wait_ms", SHELL_WAIT_MS) ?? 300001
+    if !(action is .List) && id.trim() == "" { fail CommandError { message: "task_id is required for output, wait, and stop" } }
+    let paged = action is .List | .Output
+    let amount: Option<u64> = if paged { shell_natural(args, "offset", 0) } else { .Some(0) }
+    let .Some(offset) = amount else { fail CommandError { message: "offset must be nonnegative" } }
+    let limit = if paged { shell_natural(args, "limit", 8192) ?? 0 } else { 8192u64 }
+    let wait_ms = if action is .Wait { shell_natural(args, "wait_ms", SHELL_WAIT_MS) ?? 300001 } else { SHELL_WAIT_MS }
     if limit == 0 || limit > SHELL_PAGE_MAX { fail CommandError { message: "limit must be between 1 and 1048576" } }
     if wait_ms > 300000 { fail CommandError { message: "wait_ms must be between 0 and 300000" } }
     Command { action, id, offset, limit, wait_ms }
@@ -97,7 +106,7 @@ pub fn Command.advance(cmd: Command, mut tasks: Vec<Task>, interrupt: bool)
             return .Some(shell_manage_error("Shell task not found in this session"))
         }
     }
-    if action is .List { return .Some(shell_list(mut tasks)) }
+    if action is .List { return .Some(shell_list(mut tasks, offset, std.num.min(limit, 20))) }
     for task in mut tasks {
         if task.snapshot.task_id != id || !task.snapshot.background { continue }
         let done = task.poll()

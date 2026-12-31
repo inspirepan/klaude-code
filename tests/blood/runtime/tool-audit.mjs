@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fixture } from "../acp/harness.mjs";
+
+const reply = (stream, id) => stream.body.messages.find(m => m.tool_call_id === id)?.content;
+const reports = (c, sid) => c.ledger(sid).filter(e => e.type === "UserMessage" && e.data.source === "task_completion");
+
+async function invoke(c, sid, stream, id, name, args) {
+  stream.tools({ id, name, args });
+  (await c.permission(sid, id)).allow();
+  return c.model();
+}
+
+async function start(t, command, background = true) {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "run"));
+  const stream = await invoke(c, sid, await c.model(), "launch", "Bash", {
+    command: background ? "while [ ! -f release ]; do sleep 0.02; done; " + command : command,
+    description: "audit job", run_in_background: background, timeout_ms: 30000, wait_ms: 10000,
+  });
+  const task_id = reply(stream, "launch").match(/Shell task (\S+) is running/)?.[1];
+  if (background) assert.ok(task_id);
+  const release = async () => {
+    writeFileSync(join(c.cwd, "release"), "");
+    return c.wait("background exit", () => c.updates(sid, "terminal_update").find(u => u.exitStatus));
+  };
+  return { c, sid, stream, task_id, release };
+}
+
+test("foreground Bash preserves the original log and the exit diagnostic beyond 16k", async t => {
+  const { c, sid, stream } = await start(t, "awk 'BEGIN {printf \"HEAD%18000sTAIL\", \"x\"}'; printf diagnostic >&2; exit 7", false);
+  const text = reply(stream, "launch");
+  assert.match(text, /Command exited with code 7[\s\S]*HEAD[\s\S]*chars omitted[\s\S]*TAIL[\s\S]*diagnostic/);
+  assert.ok(text.length < 9000);
+  const path = text.match(/Full output saved to: (.*?) <\/system-reminder>/)[1];
+  const log = readFileSync(path, "utf8");
+  assert.ok(log.includes("diagnostic"));
+  assert.equal(log.replace("diagnostic", ""), "HEAD" + " ".repeat(17999) + "xTAIL");
+  stream.finish("done");
+  await c.idle(sid);
+});
+
+test("a failed idle shell reports the tail once, keeps pages readable and survives resume", async t => {
+  const { c, sid, stream, task_id, release } = await start(t, "awk 'BEGIN {printf \"start%12000s最后一行\", \"x\"}'; exit 7");
+  stream.finish("started");
+  await c.idle(sid);
+  assert.equal((await release()).exitStatus.exitCode, 7);
+  const notice = await c.wait("shell notice", () => c.updates(sid, "notice").find(u => u.title.includes(task_id)));
+  assert.match(notice.title, /audit job: failed, exit 7/);
+  assert.equal(c.requests.length, 0);
+  const from = c.frames.length;
+  await c.reply(c.prompt(sid, "check"));
+  const next = await c.model();
+  const events = reports(c, sid);
+  assert.equal(events.length, 1);
+  const report = events[0].data;
+  assert.equal(report.task_response.truncated, true);
+  assert.equal(report.task_response.delivery_id, null);
+  const text = report.parts[0].text;
+  assert.ok(text.includes(task_id) && text.length < 900);
+  assert.match(text, /Status: failed[\s\S]*Exit code: 7[\s\S]*最后一行[\s\S]*ManageShell/);
+  assert.match(JSON.stringify(next.body.messages), /最后一行/);
+  const page = await invoke(c, sid, next, "page", "ManageShell", { action: "output", task_id });
+  assert.match(reply(page, "page"), /next_offset=8192; truncated=true[\s\S]*start/);
+  const last = await invoke(c, sid, page, "last", "ManageTasks", {
+    action: "output", task_id, message: null, view: "result", status: null, offset: 8192, limit: 5000, wait_ms: 1000,
+  });
+  assert.match(reply(last, "last"), /最后一行/);
+  last.finish("done");
+  await c.idle(sid, "end_turn", from);
+  const resumed = await c.restart();
+  await resumed.call("session/resume", { sessionId: sid, cwd: resumed.cwd, mcpServers: [] });
+  await resumed.reply(resumed.prompt(sid, "check again"));
+  (await resumed.model()).finish("done");
+  await resumed.idle(sid);
+  assert.equal(reports(resumed, sid).length, 1);
+});
+
+for (const [action, limit, count] of [["output", 4000, 0], ["output", 3, 1], ["wait", 2000, 1]]) {
+  test(`ManageShell ${action} limit=${limit} receives ${count} shell callbacks`, async t => {
+    const { c, sid, stream, task_id, release } = await start(t, "printf finished");
+    await release();
+    const next = await invoke(c, sid, stream, "inspect", "ManageShell", {
+      action, task_id, offset: 0, limit, wait_ms: 10000,
+    });
+    assert.match(reply(next, "inspect"), /completed, exit 0/);
+    assert.equal(reports(c, sid).length, count);
+    if (count) assert.match(reports(c, sid)[0].data.parts[0].text, /finished[\s\S]*Complete report/);
+    else assert.match(reply(next, "inspect"), /finished/);
+    const status = await invoke(c, sid, next, "state", "ManageTasks", {
+      action: "wait", task_id, message: null, status: null, view: "status", offset: 0, limit: 300, wait_ms: 5,
+    });
+    assert.doesNotMatch(reply(status, "state"), /finished/);
+    status.finish("done");
+    await c.idle(sid);
+    assert.equal(reports(c, sid).length, count);
+  });
+}
+
+test("identical failures skip execution and approval, retain pairing and reset on the next turn", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "bad input"));
+  const args = { action: "wait", task_id: "", offset: 0, limit: 2000, wait_ms: 10000 };
+  const name = "ManageShell";
+  let r = await c.model();
+  for (const id of ["first", "second"]) {
+    r = await invoke(c, sid, r, id, name, args);
+    assert.match(reply(r, id), /task_id is required/);
+  }
+  r.tools({ id: "skip", name, args });
+  r = await c.model();
+  assert.match(reply(r, "skip"), /Skipped ManageShell/);
+  r.tools({ id: "halt", name, args });
+  await c.idle(sid, "error");
+  assert.deepEqual(c.ledger(sid).filter(e => e.type === "ToolResultMessage").map(e => e.data.call_id),
+    ["first", "second", "skip", "halt"]);
+  const from = c.frames.length;
+  await c.reply(c.prompt(sid, "try again"));
+  r = await invoke(c, sid, await c.model(), "retry", name, args);
+  assert.match(reply(r, "retry"), /task_id is required/);
+  r.finish("done");
+  await c.idle(sid, "end_turn", from);
+});
+
+test("a live read preserves completion and new shell evidence resets repeated failures", async t => {
+  const { c, sid, stream, task_id, release } = await start(t, "printf evidence");
+  let r = await invoke(c, sid, stream, "live", "ManageShell", {
+    action: "output", task_id, offset: 0, limit: 5000, wait_ms: 1000,
+  });
+  assert.match(reply(r, "live"), /running/);
+  assert.equal(reports(c, sid).length, 0);
+  const name = "ManageTasks";
+  const args = { action: "output", task_id: "unknown" };
+  for (const id of ["one", "two"]) {
+    r = await invoke(c, sid, r, id, name, args);
+    assert.match(reply(r, id), /Task not found/);
+  }
+  await release();
+  r.tools({ id: "blocked", name, args });
+  r = await c.model();
+  assert.match(reply(r, "blocked"), /Skipped ManageTasks/);
+  assert.equal(reports(c, sid).length, 1);
+  assert.match(reports(c, sid)[0].data.parts[0].text, /evidence/);
+  r = await invoke(c, sid, r, "after-report", name, args);
+  assert.match(reply(r, "after-report"), /Task not found/);
+  r = await invoke(c, sid, r, "corrected", name, {
+    action: "list", task_id: null, message: null, view: "result", status: "completed", offset: 0, limit: 20, wait_ms: 1000,
+  });
+  assert.ok(reply(r, "corrected").includes(task_id));
+  assert.doesNotMatch(reply(r, "corrected"), /evidence|Command:/);
+  r.finish("done");
+  await c.idle(sid);
+  assert.equal(reports(c, sid).length, 1);
+});

@@ -28,19 +28,24 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
             json.set(mut data, "output_text", .Str(move excerpt.text))
         }
     }
+    if name == "ManageShell" { tasks.shell_output_receipt(mut data, json.u64(c.plan.calls[index].arguments(), "offset")) }
     c.record("ToolResultMessage", data)
     if c.jobs.child is .Some(_) && index >= c.plan.batch.end() {
         c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
     }
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_end(data)) }
-    if name == "ManageTasks" { c.reconcile_tasks() }
+    if name == "ManageTasks" || json.has(data, "task_delivery_id") || json.has(data, "task_result_page") { c.reconcile_tasks() }
 }
 
-pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value) needs { Engine } {
+pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value, skipped: bool = false) needs { Engine } {
     if c.plan.cursor >= c.plan.calls.len() || c.turn.phase != .Tools || raw.is_null() { return }
     let probe = if c.plan.batch.slots.is_empty() { ReadProbe.Other }
         else { std.mem.replace(mut c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].probe, .Other) }
-    c.run.read_repeat.observe(move probe, raw)
+    if skipped { c.run.failures.skipped += 1 }
+    else {
+        c.run.failures.observe(c.plan.calls[c.plan.cursor], raw)
+        c.run.read_repeat.observe(move probe, raw)
+    }
     c.record_call(c.plan.cursor, raw)
     let more = json.get(raw, "continue_agent").as_bool() ?? true
     c.plan.cursor += 1
@@ -66,6 +71,11 @@ priv fn Chat.ask(mut c: Chat, args: std.json.Value) -> ToolWork needs { std.sys.
 }
 
 priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if c.run.failures.skipped >= 2 && c.inbox.steer.is_empty() && tasks.pending_indices(c.jobs.tasks).is_empty() {
+        let name = c.plan.calls[c.plan.calls.len() - 1].name.clone()
+        c.end_turn(.Failed("Stopped repeated $name failures. Change the arguments or try another approach."))
+        return
+    }
     c.plan = ToolPlan {}
     if !c.inbox.steer.is_empty() { c.insert(false) }
     else if !c.session.vanilla {
@@ -95,6 +105,10 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
     if c.plan.cursor >= c.plan.calls.len() { c.next_step(config); return false }
     if !c.plan.batch.slots.is_empty() { return true }
     let name = c.plan.calls[c.plan.cursor].name.clone()
+    if c.run.failures.blocks(c.plan.calls[c.plan.cursor]) {
+        c.finish_call(tool_error("Skipped $name after two identical errors. Fix the arguments or use a different approach. Repeating this call will stop the turn."), true)
+        return false
+    }
     if !c.has_tool(name) { c.finish_call(tool_error("Tool $name not exists")); return false }
     if c.acp.sid != "" && c.plan.approved != .Some(c.plan.cursor) && name != "AskUserQuestion" && name != "TodoWrite"
         && c.plan.calls[c.plan.cursor].arguments().is_object() {
@@ -107,7 +121,7 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
         let call = c.plan.calls[index].clone()
         if index > c.plan.cursor {
             let next = call.name.clone()
-            if policy == .Serial || c.acp.sid != "" || tool_policy(next) != policy || !c.has_tool(next) { break }
+            if c.run.failures.blocks(call) || policy == .Serial || c.acp.sid != "" || tool_policy(next) != policy || !c.has_tool(next) { break }
         }
         let args = call.arguments()
         let probe = read_probe(call, args)

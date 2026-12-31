@@ -29,7 +29,7 @@ priv fn ctx_compact_text(plan: Plan, summary: str) -> str {
         .PrefixOnly(history) => body = ctx_join_summary(history, body)
     }
     if !plan.preserved.is_empty() { body.push("\n\n${plan.preserved}") }
-    body.push(ctx_file_sections(plan.details))
+    body.push(ctx_file_sections(plan))
     body.push("\n\n$CTX_COMPACTION_CONTINUATION_INSTRUCTION")
     body
 }
@@ -42,7 +42,7 @@ priv fn ctx_handoff_text(plan: Plan, summary: str) -> str {
     let text = ctx_strip_reminders(ctx_omit_images(summary))
     if text.is_empty() { return "" }
     let goal = plan.focus.clone()
-    let files = ctx_file_sections(plan.details)
+    let files = ctx_file_sections(plan)
     "$CTX_HANDOFF_SUMMARY_PREFIX\n<original-handoff-goal>\n$goal\n</original-handoff-goal>\n<summary>\n$text\n</summary>$files"
 }
 

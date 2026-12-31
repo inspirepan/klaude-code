@@ -19,6 +19,7 @@ pub struct Response {
     pub summary: Option<str> = .None
     pub next_offset: u64 = 0
     pub truncated: bool = false
+    pub listing: bool = false
     pub interrupted_wait: bool = false
     pub delivery_id: Option<str> = .None
     pub result_page: Option<ResultPage> = .None
@@ -41,16 +42,13 @@ pub fn sent(task: Record, note: str = "", follow_up: bool = false) -> Action {
     .Reply(move response)
 }
 
-priv fn tasks_page(mut response: Response, task: Record, data: [u8], offset: u64, limit: u64) {
+priv fn tasks_page(mut response: Response, data: [u8], offset: u64, limit: u64) {
     let end = std.num.min(data.len(), offset.saturating_add(limit))
     while end < data.len() && (data[end] & 0xc0u8) == 0x80u8 { end += 1 }
     let start = std.num.min(offset, end)
     response.output = std.text.from_utf8_lossy(data[start..end])
     response.next_offset = end
     response.truncated = end < data.len()
-    if !task.active() && !task.result_read && offset < end && (offset > 0 || response.truncated) {
-        response.result_page = .Some(ResultPage { delivery_id: task.delivery_id.clone(), start: offset, end })
-    }
 }
 
 priv fn tasks_output(task: Record, offset: u64, limit: u64, shell_page: Option<shell.OutputPage>) -> Response {
@@ -64,10 +62,12 @@ priv fn tasks_output(task: Record, offset: u64, limit: u64, shell_page: Option<s
         response.next_offset = page.next_offset
         response.truncated = page.truncated
     } else if task.result is .Some(result) {
-        tasks_page(mut response, task, result.text, offset, limit)
+        tasks_page(mut response, result.text, offset, limit)
     }
     if !task.active() && offset == 0 && !response.truncated {
         response.delivery_id = .Some(task.delivery_id.clone())
+    } else if !task.active() && !task.result_read && offset < response.next_offset {
+        response.result_page = .Some(ResultPage { delivery_id: task.delivery_id.clone(), start: offset, end: response.next_offset })
     }
     response
 }
@@ -89,13 +89,17 @@ pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: 
                     interrupted: bool = false, shell_page: Option<shell.Read> = .None) -> Action {
     if command.action == .List {
         let records: Vec<Record> = []
+        let skipped = 0u64
         for task in tasks {
             if task.reference.owner_session_id != owner { continue }
             if command.status is .Some(status) && task.status != status { continue }
+            if skipped < command.offset { skipped += 1; continue }
+            if command.limit is .Some(limit) && records.len() >= limit {
+                return .Reply(Response { tasks: records, listing: true, truncated: true, next_offset: skipped + limit })
+            }
             records.push(tasks_preview(task))
-            if command.limit is .Some(limit) && records.len() >= limit { break }
         }
-        return .Reply(Response { tasks: records })
+        return .Reply(Response { tasks: records, listing: true })
     }
     if tasks_blank(command.task_id) { return .Error("task_id is required except for list") }
     for i in 0..tasks.len() {

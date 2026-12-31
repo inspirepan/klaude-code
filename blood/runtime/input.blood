@@ -16,6 +16,7 @@ pub struct ReplyRun {
     pub compacted: bool = false
     pub skip_threshold: bool = false
     pub visible: bool = false
+    pub failures: FailureState = FailureState {}
     pub read_repeat: ReadRepeatState = ReadRepeatState {}
     pub handoff: Option<str> = .None
     pub cache: ctx.PromptCache = ctx.PromptCache.new()
@@ -168,6 +169,7 @@ pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.
         c.inbox.steer.push(move item)
     }
     if c.inbox.steer.is_empty() { return }
+    c.run.failures = FailureState {}
     let inputs: Vec<std.json.Value> = []
     let previous = sessions.messages(c.session.history)
     let seen = sessions.input_index(c.session.history)
@@ -241,6 +243,7 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
         }
     } else if event is .Fail { c.notify(reason, true) }
     c.run.purpose = .Reply
+    c.run.failures = FailureState {}
     c.run.read_repeat = ReadRepeatState {}
     c.run.recovery = llm.Recovery.new()
     c.plan = ToolPlan {}

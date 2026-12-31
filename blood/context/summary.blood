@@ -71,6 +71,7 @@ pub struct Plan {
     priv tokens_before: Option<u64> = .None
     priv cut: Boundary = Boundary {}
     priv details: std.json.Value = .Null
+    priv previous_reads: Vec<str> = []
     priv kept: std.json.Value = .Null
     priv preserved: str = ""
     priv source_count: u64 = 0

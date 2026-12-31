@@ -93,6 +93,14 @@ pub fn read_page(task: Task, offset: u64, limit: u64, mut pending: ansi.Pending,
     OutputPage { output: shell_strip(bytes.view_range(0, end), mut pending), next_offset: next, truncated: next < st.len }
 }
 
+pub fn Task.report_output(task: Task, limit: u64) -> Read needs { std.sys.Fs } {
+    let size = (std.sys.Fs.lstat(task.snapshot.output_path) ?? return .Error("Shell output unavailable")).len
+    let start = size.saturating_sub(limit)
+    let .Page(page) = task.output(start, limit) else { return .Error("Shell output unavailable") }
+    page.truncated = page.truncated || start > 0
+    .Page(move page)
+}
+
 pub fn Task.output(task: Task, offset: u64, limit: u64) -> Read needs { std.sys.Fs } {
     let page = shell_page(task, offset, limit) catch { e => return .Error("$e") }
     .Page(page)

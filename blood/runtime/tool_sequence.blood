@@ -58,3 +58,33 @@ pub fn ReadRepeatState.observe(mut state: ReadRepeatState, move probe: ReadProbe
     let repeated = state.last is .Some(last) && last.key == key && last.digest == digest
     state.last = .Some(ReadSample { key, digest, repeated })
 }
+
+priv struct ToolFailure {
+    key: [u8; 32]
+    error: [u8; 32]
+    repeated: bool
+}
+
+pub struct FailureState {
+    priv last: Option<ToolFailure> = .None
+    priv skipped: u64 = 0
+}
+
+priv fn failure_key(call: flow.ToolCall) -> [u8; 32] {
+    let args = call.arguments()
+    let input = if args.is_null() { call.raw.clone() } else { json.canonical(args).encode() }
+    std.crypto.sha256("${call.name}\0$input")
+}
+
+pub fn FailureState.blocks(state: FailureState, call: flow.ToolCall) -> bool {
+    state.last is .Some(last) && last.repeated && last.key == failure_key(call)
+}
+
+pub fn FailureState.observe(mut state: FailureState, call: flow.ToolCall, result: std.json.Value) {
+    state.skipped = 0
+    if json.str(result, "status") != "error" { state.last = .None; return }
+    let key = failure_key(call)
+    let error = std.crypto.sha256(json.str(result, "output_text"))
+    let repeated = state.last is .Some(last) && last.key == key && last.error == error
+    state.last = .Some(ToolFailure { key, error, repeated })
+}

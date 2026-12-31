@@ -162,3 +162,23 @@ test "cancellation transfers the pending foreground shell ID only once" {
         assert batch.cancel(mut retired).is_none() && retired.is_empty()
     }
 }
+
+test "failure guard only blocks consecutive identical arguments and errors" {
+    let state = FailureState {}
+    let a = seq_call("ReadBoard", r#"{"id":1,"after":0}"#)
+    let b = seq_call("ReadBoard", r#"{"after":0, "id":1}"#)
+    state.observe(a, tool_error("missing"))
+    assert !state.blocks(b)
+    state.observe(b, tool_error("invalid"))
+    assert !state.blocks(a)
+    state.observe(a, tool_error("invalid"))
+    assert state.blocks(b)
+    assert !state.blocks(seq_call("ReadBoard", r#"{"id":2,"after":0}"#))
+    assert !state.blocks(seq_call("PostBoard", a.raw))
+    state.observe(b, tool_reply("running"))
+    state.observe(b, tool_reply("running"))
+    assert !state.blocks(a)
+    state.observe(a, tool_error("missing"))
+    state.observe(b, tool_reply("cancelled", "aborted"))
+    assert !state.blocks(a)
+}

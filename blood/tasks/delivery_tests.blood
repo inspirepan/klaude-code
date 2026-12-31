@@ -153,3 +153,26 @@ test "legacy signed ranges are preserved until a valid page fills the remaining 
         assert list[0].result_read && list[0].result_read_ranges.is_empty()
     }
 }
+
+test "terminal shell pages from both managers acknowledge only gap-free coverage" {
+    provide { std.sys.Clock.Fixed } {
+        let snapshot = shell.Snapshot { task_id: "s", session_id: "owner", command: "cmd", work_dir: "/repo",
+            background: true, status: .Completed, output_path: "/log", exit_code: .Some(0) }
+        let list: Vec<Record> = []
+        assert record_shell(mut list, snapshot) == .Some(0)
+        let data = json.obj([("ui_extra", json.obj([
+            ("tasks", json.arr([shell.snapshot_wire(snapshot)])), ("action", json.s("output")),
+            ("next_offset", json.u(6)), ("truncated", json.b(false)),
+        ]))])
+        shell_output_receipt(mut data, 3)
+        let rows: Vec<std.json.Value> = [tasks_event("ToolResultMessage", data)]
+        assert reconcile(mut list, rows) == [0u64] && !list[0].result_read
+        assert pending_indices(list) == [0u64]
+        let page = shell.OutputPage { output: "甲", next_offset: 3, truncated: true }
+        let cmd = Command { action: .Output, task_id: "s" }
+        let reply = manage(mut list, "owner", cmd, 0, false, .Some(.Page(page)))
+        rows.push(tasks_event("ToolResultMessage", tool_result(reply)))
+        assert reconcile(mut list, rows) == [0u64] && list[0].result_read
+        assert pending_indices(list).is_empty() && reconcile(mut list, rows).is_empty()
+    }
+}

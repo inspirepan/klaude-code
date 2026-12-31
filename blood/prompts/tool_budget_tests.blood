@@ -18,6 +18,10 @@ priv fn prompt_check_bytes(name: str, bytes: u64, limit: u64) needs { std.r#test
 priv fn prompt_check_parameters(path: str, schema: std.json.Value) needs { std.r#test.Asserts } {
     prompt_check_bytes(path, json.str(schema, "description").len, 240)
     let properties = json.get(schema, "properties")
+    if json.str(schema, "type") == "object" {
+        assert properties.is_object() && json.get(schema, "additionalProperties") == json.b(false)
+    }
+    for branch in json.array(schema, "anyOf") { prompt_check_parameters(path, branch) }
     for field in json.strings(schema, "required") { assert json.has(properties, field) }
     for key in json.keys(properties) { prompt_check_parameters("$path.$key", json.get(properties, key)) }
     if json.has(schema, "items") { prompt_check_parameters("$path[]", json.get(schema, "items")) }
@@ -91,5 +95,28 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         let override = prompt_schemas(["Agent"], config)
         let changed = json.str(override[0], "description")
         assert changed.contains("Use flash for small tasks.") && !changed.contains(PROMPT_FALLBACK_DECISION_TREE)
+    }
+}
+
+test "every builtin declares a closed object with explicit required arguments" {
+    provide { std.sys.Host } {
+        let catalog = json.parse(PROMPT_SCHEMAS)
+        let required = json.parse(r#"{
+            "Agent":["description","prompt"],"AskUserQuestion":["questions"],"apply_patch":["patch"],
+            "Edit":["file_path","old_string","new_string"],"LookAt":["file_path","question"],"Read":["file_path"],
+            "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],"ManageShell":["action"],
+            "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
+            "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"]
+        }"#)
+        let tools = prompt_schemas(json.keys(catalog), prompt_budget_config())
+        assert tools.len() == json.keys(required).len()
+        for tool in tools {
+            let name = json.str(tool, "name")
+            let schema = kc.tool_parameters(tool)
+            assert json.has(required, name) && json.str(schema, "type") == "object"
+            assert json.strings(schema, "required") == json.strings(required, name)
+            assert !json.has(schema, "oneOf") && !json.has(schema, "anyOf") && !json.has(schema, "allOf")
+            prompt_check_parameters(name, schema)
+        }
     }
 }

@@ -140,11 +140,31 @@ test "ManageShell validates actions and bounded input without touching unknown t
     provide { std.sys.Host } {
         let tasks: Vec<Task> = []
         for raw in [r#"{"action":"wait"}"#, r#"{"action":"invalid"}"#, r#"{"action":"list","limit":0}"#,
-                    r#"{"action":"list","offset":-1}"#, r#"{"action":"list","wait_ms":300001}"#,
+                    r#"{"action":"list","offset":-1}"#, r#"{"action":"wait","task_id":"s","wait_ms":300001}"#,
                     r#"{"action":"list","limit":1048577}"#, r#"{"action":"stop","task_id":"unknown"}"#] {
             let reply = shell_manage(json.parse(raw), mut tasks)
             assert json.str(reply, "status") == "error"
             assert json.get(reply, "ui_extra").is_null()
         }
+    }
+}
+
+test "ManageShell bounds list rows and ignores unused placeholders on wait" {
+    provide { std.sys.Host } {
+        let tasks: Vec<Task> = []
+        for n in 0..21 {
+            tasks.push(Task { snapshot: Snapshot {
+                task_id: "$n", session_id: "owner", command: "长".repeat(300), status: .Completed,
+                started_at: n.to_f64(), background: true, exit_code: .Some(0),
+            } })
+        }
+        let first = shell_manage(json.parse(r#"{"action":"list","task_id":"","offset":0,"limit":16384,"wait_ms":1000}"#), mut tasks)
+        let extra = json.get(first, "ui_extra")
+        assert json.u64(extra, "next_offset") == 20 && json.bool(extra, "truncated")
+        assert json.array(extra, "tasks").len() == 20 && json.str(first, "output_text").char_count() < 3000
+        let rest = shell_manage(json.parse(r#"{"action":"list","offset":20}"#), mut tasks)
+        assert json.str(rest, "output_text").starts_with("Task 20 ") && !json.bool(json.get(rest, "ui_extra"), "truncated")
+        let wait = shell_manage(json.parse(r#"{"action":"wait","task_id":"0","offset":-1,"limit":0,"wait_ms":0}"#), mut tasks)
+        assert json.str(wait, "status") == "success"
     }
 }
