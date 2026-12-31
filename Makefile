@@ -43,6 +43,7 @@ lint: blood-check comments web-deps
 	$(WEB) run typecheck
 
 test: test-blood test-web
+	node --test tests/blood/config/builtin-models.test.mjs
 
 test-web: web-deps
 	$(WEB) run test

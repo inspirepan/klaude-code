@@ -7,6 +7,10 @@ description: Builtin provider credentials, protocols, and model discovery
 
 Run `klaude models` to see locally available models and role bindings. `klaude models --all` includes disabled models and unavailable providers; `--json` emits machine-readable output. Availability reflects local configuration and credentials, not a live request. For the current builtin catalog, provider order, model IDs, variants, prices, and default preferences, inspect `assets/config/assets/builtin_config.yaml` in the klaude-code source. User configuration can override these defaults.
 
+## Maintaining the built-in catalog
+
+When asked to add a built-in model in a Klaude checkout, run `node scripts/builtin-models.mjs <provider>` to list compatible candidates. Append the requested model IDs for a preview. Add `--write` to insert only those IDs. Inspect the YAML diff for provider-specific prices, limits and reasoning defaults. Keep existing overrides. See `docs/configuration.md` for offline use and setup.
+
 ## Providers and Credentials
 
 | Provider | Protocol | Credentials or login |

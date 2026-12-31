@@ -129,6 +129,22 @@ Supported protocols
 
 Run `klaude models --all --json` to inspect resolved model settings. See the [native configuration schema](../blood/config/schema.blood) for supported fields.
 
+## Add selected models to the built-in catalog
+
+From a source checkout, run the following commands to list compatible models, preview a selection, and apply it to [the built-in YAML](../assets/config/assets/builtin_config.yaml). Substitute the exact IDs you want. The script reuses the viewer's YAML parser. If the viewer dependencies are absent, install just the parser with `npm install --prefix scripts --no-save --no-package-lock --ignore-scripts yaml@2.9.1`.
+
+```sh
+node scripts/builtin-models.mjs opencode-go
+node scripts/builtin-models.mjs opencode-go glm-5.4
+node scripts/builtin-models.mjs opencode-go glm-5.4 --write
+git diff -- assets/config/assets/builtin_config.yaml
+make install-cli
+```
+
+- Only this maintenance command fetches the public models.dev v2 catalog. Pass `--catalog FILE` to reuse an offline snapshot.
+- The list compares local context and output limits with the catalog. Existing IDs and aliases are protected. Pass several IDs together or use `--name` to set a selector for one ID.
+- Review model access, pricing tiers, peak rates, reasoning defaults, and routing before committing. For a gateway or subscription with no matching catalog, use `--source PROVIDER` only after verifying access and limits.
+
 ## WebSearch providers
 
 `/manage-providers` controls which WebSearch providers are enabled and their order. The default order is Parallel, Exa, Brave, DeepSeek, then OpenAI. Providers without credentials are skipped. Request failures fall back to the next provider.
