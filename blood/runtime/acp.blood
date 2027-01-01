@@ -230,8 +230,7 @@ priv fn acp_preview(live: Live, cwd: str, id: std.json.Value, p: std.json.Value)
         if std.path.normalize(json.str(meta, "work_dir")) != cwd { return acp.invalid(id, "Session workspace mismatch") }
         if selector == "" { selector = json.str(meta, "model_config_name") }
     }
-    let models = cfg.candidates(live.settings.config, selector, "main")
-    let selected = if models.is_empty() { std.json.Value.Null } else { models[0].clone() }
+    let selected = cfg.resolve_model(live.settings.config, selector, "main")
     return acp.ok(id, acp_session_options(acp_commands(prompts.skills(live.home, cwd)), live.settings.config, selected))
 }
 

@@ -35,8 +35,8 @@ test "debug requests use the active retry counter and never serialize model conf
         let path = cfg.path.clone()
         let model = json.parse(r#"{"protocol":"private-protocol","api_key":"private-key","headers":{"Authorization":"private"}}"#)
         provide { std.Log.Null, log.File(move cfg) } {
-            request("a", model, .Reply, 0, 3)
-            request("b", model, .Compact, 0, 1)
+            request("a", model, .Reply, 3)
+            request("b", model, .Compact, 1)
         }
         let text = std.sys.Fs.read_text(path)?
         assert !text.contains("private")

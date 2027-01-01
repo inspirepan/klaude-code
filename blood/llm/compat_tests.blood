@@ -179,7 +179,7 @@ test "LLM Bedrock respects response headers and never replays a started stream" 
     }
 }
 
-test "LLM protocol errors distinguish unclassified, permanent, and fallback failures" {
+test "LLM protocol errors stop on quota and routing errors without switching models" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let model = llm_test_model("openrouter", "x")
         let stream = new_stream(model)
@@ -192,11 +192,11 @@ test "LLM protocol errors distinguish unclassified, permanent, and fallback fail
         let bad = json.obj([("error", json.s("Invalid assistant message: content or tool_calls must be set"))])
         assert outcome(mut state, model, bad, stream, "", false).action == .Fail
         let quota = response_error(429, r#"{"error":{"code":"insufficient_quota","message":"unavailable"}}"#, "")
-        let moved = outcome(mut state, model, quota, stream, "", false)
-        assert moved.action == .Fallback && !json.has(moved.failure, "fallback") && state.attempts == 0
+        let rejected = outcome(mut state, model, quota, stream, "", false)
+        assert rejected.action == .Fail && !json.has(quota, "fallback") && !json.bool(rejected.failure, "retryable")
         let routing = response_error(404, "No allowed providers.\nprovider details", "")
         let next = outcome(mut state, model, routing, stream, "", false)
-        assert next.action == .Fallback && next.notice == "No allowed providers."
+        assert next.action == .Fail && next.notice.contains("No allowed providers.")
     }
 }
 

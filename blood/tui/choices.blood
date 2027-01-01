@@ -1,0 +1,145 @@
+namespace tui
+
+priv fn tui_filter_line(query: TuiEditor, theme: TuiTheme, width: u64) -> str {
+    let prefix = tui_paint(theme, .BoldBlue, "/ ")
+    if query.text == "" { return "$prefix${tui_paint(theme, .Context, "Type to filter")}" }
+    let start = query.cursor
+    let cells = 0u64
+    while start > 0 {
+        let prev = query.text.prev_grapheme(start)
+        cells += std.text.grapheme_width(query.text[prev..start])
+        if cells + 5 > width { break }
+        start = prev
+    }
+    if start != 0 { prefix.push("…") }
+    let caret = tui_paint(theme, .BoldBlue, "▏")
+    "$prefix${tui_single(query.text[start..query.cursor])}$caret${tui_single(query.text[query.cursor..])}"
+}
+
+priv fn tui_choice_title(picker: TuiPicker) -> str {
+    match picker.kind {
+        .Model => "Switch model"
+        .History => "Input history"
+        .Session => "Resume session"
+        .Rewind => "Rewind to a message"
+        .Fork => "Fork from a message"
+        .Copy => "Copy to clipboard"
+        .Login => "Sign in"
+        .Logout => "Sign out"
+        _ => picker.title.clone()
+    }
+}
+
+priv fn tui_choice_detail(picker: TuiPicker, item: TuiItem, theme: TuiTheme, width: u64, split: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if item.data is .Model(model) {
+        let name = tui_single(tui_model_selector(item, picker.speed))
+        let effort = tui_model_level(model)
+        if split {
+            lines.push(tui_paint(theme, .Bold, strings.or_else(tui_single(item.group), "Model")))
+            tui_append(mut lines, tui_session_lines(name, width))
+            lines.push("")
+        } else { lines.push(tui_paint(theme, .Context, name)) }
+        if model.efforts.len() > 1 {
+            if split { lines.push(tui_paint(theme, .Context, "Reasoning effort")) }
+            let levels: Vec<str> = []
+            for level in model.efforts {
+                levels.push(if effort == level { tui_paint(theme, .BoldBlue, "[$level]") } else { tui_paint(theme, .Context, level) })
+            }
+            let bar = std.text.join(levels, "  ")
+            lines.push(if tui_width(bar) <= width { bar } else { "Effort   ‹ $effort ›" })
+        }
+        if !model.speeds.is_empty() {
+            let speed = if model.speeds.contains(picker.speed) { picker.speed.clone() } else { "default" }
+            lines.push("Speed    $speed")
+        }
+    } else {
+        let text = if item.detail == "" { tui_rewind_preview(item.label, 1024) } else { tui_rewind_preview(item.detail, 1024) }
+        if item.data is .Session(info) {
+            let end = item.id.floor_char_boundary(tui_min(8, item.id.len()))
+            let heading = if split { "${info.directory}  ·  ${tui_single(item.id[..end])}" } else { info.directory.clone() }
+            if heading != "" { lines.push(tui_paint(theme, .BoldBlue, heading)) }
+        } else if split {
+            lines.push(tui_paint(theme, .Bold, if item.id == "__default__" { "Default" } else { "Preview" }))
+        }
+        if item.disabled { lines.push(tui_paint(theme, .Warning, if picker.kind == .Session { "Already open" } else { "Unavailable" })) }
+        for line in tui_wrap_line(tui_session_plain(text), tui_max(width, 1)) {
+            if lines.len() >= (if split { 9u64 } else { 2u64 }) { break }
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+priv fn tui_choice_line(item: TuiItem, theme: TuiTheme, width: u64, selected: bool) -> str {
+    let mark = if item.current { tui_paint(theme, .BoldBlue, "✓ ") } else { "  " }
+    let text = tui_single(tui_rewind_preview(item.label, 512))
+    let room = width.saturating_sub(4)
+    if item.data is .Model(model) {
+        let effort = tui_model_level(model)
+        let end = if room > 20 { tui_pad(effort, 7) } else { "" }
+        let group = if room >= 40 { "${tui_pad(tui_single(item.group), 14)} " } else { "" }
+        let label = tui_pad(text, room.saturating_sub(tui_width(end) + tui_width(group) + 1))
+        text = "$label ${tui_paint(theme, .Context, "$group$end")}"
+    } else if item.data is .Session(info) {
+        let stamp = if item.disabled { "open" } else if room < 32 { strings.or_else(item.group, info.time) }
+            else { "${item.group} ${info.time}" }
+        let title = tui_clip(text, room.saturating_sub(tui_width(stamp) + 2))
+        text = tui_sides(title, tui_paint(theme, .Context, stamp), room)
+    } else if item.disabled {
+        text = tui_paint(theme, .Context, "${tui_pad(text, room.saturating_sub(12))} unavailable")
+    } else if item.detail != "" && room >= 44 && item.group != "" {
+        text = "${tui_pad(text, 20)} ${tui_paint(theme, .Context, tui_session_plain(tui_rewind_preview(item.detail, 256)))}"
+    }
+    tui_panel_row(theme, width, selected, "$mark$text")
+}
+
+priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
+    let total = picker.visible.len()
+    let width = size.cols.saturating_sub(4)
+    let left = tui_list_width(size)
+    let split = left < width
+    let model = picker.kind == .Model
+    let rows: Vec<str> = []
+    let detail: Vec<str> = []
+    let first = picker.selected.saturating_sub(size.rows)
+    for i in first..tui_min(total, picker.selected + size.rows) {
+        let item = picker.items[picker.visible[i]]
+        rows.push(tui_choice_line(item, theme, left, i == picker.selected))
+        if i == picker.selected {
+            detail = tui_choice_detail(picker, item, theme, if split { width - left - 3 } else { width }, split)
+        }
+    }
+    if rows.is_empty() {
+        rows.push("  No matches")
+        detail.push(if picker.kind == .History { "Esc closes history" } else { "Esc clears the filter" })
+    }
+    let count = if total == 0 { "0 matches" } else { "${picker.selected + 1} / $total" }
+    let back = if picker.query.text != "" && picker.kind != .History { "clear" } else { "cancel" }
+    let accept = match picker.kind {
+        .Session => "resume"
+        .Copy => "copy"
+        .History => "insert"
+        .Model if picker.allow_save => "use"
+        _ => "select"
+    }
+    let hints: Vec<str> = [if tui_chosen(picker).is_some() { "↑↓ move  ↵ $accept  esc $back" } else { "esc $back" }]
+    if model {
+        let keys = ""
+        if tui_chosen(picker) is .Some(item) && item.data is .Model(option) {
+            let parts: Vec<str> = []
+            if option.efforts.len() > 1 { parts.push("←→ effort") }
+            if !option.speeds.is_empty() { parts.push("tab speed") }
+            if picker.allow_save { parts.push("^S default") }
+            keys = std.text.join(parts, "  ")
+        }
+        if width >= 70 { hints[0].push("  $keys") } else { hints.push(keys) }
+    }
+    if !split {
+        let n = if model { 3u64 } else { 2u64 }
+        while detail.len() < n { detail.push("") }
+    }
+    let header: Vec<str> = [tui_filter_line(picker.query, theme, width)]
+    let reserve = tui_max(if model { 9u64 } else { 3u64 }, picker.items.len())
+    tui_panel(theme, size, tui_choice_title(picker), rows, picker.selected - first, detail, hints, count, header, reserve)
+}

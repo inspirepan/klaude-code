@@ -58,7 +58,6 @@ priv fn startup_model(mut settings: cfg.Watch, row: std.json.Value) -> str
     let main = json.get(config, "main_model")
     let available = cfg.preference_candidates(config, main)
     if !available.is_empty() {
-        if main.is_array() && saved == "" { return "" }
         return main.as_str() ?? json.str(available[0], "selector")
     }
     let initial = ""
@@ -70,8 +69,6 @@ priv fn startup_model(mut settings: cfg.Watch, row: std.json.Value) -> str
             kc.out("Did you mean: ${std.text.join(suggestions, ", ")} ?\n")
             initial = suggestions[0].clone()
         }
-    } else if !main.is_null() {
-        kc.out("Error: main_model '${cfg.format_preference(main)}' has no available candidates\n")
     }
     let selected = startup_picker(config, "", initial)
     if selected == "" { fail StartupExit {} }

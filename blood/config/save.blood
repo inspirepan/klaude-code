@@ -84,7 +84,7 @@ pub fn save_preferences(home: str, default_model: str, efforts: Map<str, str>) -
     let name = default_model.trim()
     if name != "" {
         let previous = json.get(files.user, "main_model")
-        let chosen = prioritize(previous, name)
+        let chosen = json.s(name)
         let detail = resolution_error(config, json.s(name))
         if detail != "" { return cfg_error(detail) }
         if chosen != previous { json.set(mut patch, "main_model", chosen) }

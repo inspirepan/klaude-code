@@ -558,18 +558,8 @@ web_search:
 model_profile: auto
 
 sub_agent_models:
-  finder:
-  - gpt-6-luna
-  - gemini-flash-lite
-  - haiku
-  code-reviewer:
-  - gpt-6.2-sol:max
-  - opus
-  code-maintenance-reviewer:
-  - gpt-6.2-sol:max
-  - opus
+  finder: gpt-6-luna
+  code-reviewer: gpt-6.2-sol:max
+  code-maintenance-reviewer: gpt-6.2-sol:max
 
-fast_model:
-- gpt-6-luna
-- gemini-flash-lite
-- haiku
+fast_model: gpt-6-luna

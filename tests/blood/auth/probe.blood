@@ -47,10 +47,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
         if json.has(config, "error") { kc.err("Configuration could not be loaded."); return 1 }
         let bytes = std.sys.Stdio.read_all_bytes(65_536) catch { _ => return 2 }
         let request = std.json.Value.parse_bytes(bytes) ?? .Null
-        let models = cfg.candidates(config, json.str(request, "selector"), "main")
-        if models.len() == 0 { kc.err("No configured model."); return 1 }
+        let model = cfg.resolve_model(config, json.str(request, "selector"), "main")
+        if model.is_null() { kc.err("No configured model."); return 1 }
         let ready = provide { std.sys.Threads.Live, Refresh.Live } {
-            probe_prepare(home, models[0], browser.token_url) catch {
+            probe_prepare(home, model, browser.token_url) catch {
                 err => { kc.err(err.message); return 1 },
             }
         }

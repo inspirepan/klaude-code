@@ -13,12 +13,13 @@ priv fn tui_auth_menu(rows: Vec<std.json.Value>, login: bool) -> TuiPicker {
 }
 
 priv fn tui_provider_menu(status: std.json.Value) -> TuiPicker {
-    let picker = TuiPicker { kind: .Providers, title: "manage providers" }
+    let picker = TuiPicker { kind: .Providers, title: "Providers" }
     for row in json.array(status, "providers") {
         let id = json.first(row, ["name", "provider_name"])
         if id == "" { continue }
         let label = strings.or_else(json.first(row, ["label", "provider_label"]), id)
-        let detail = "${json.str(row, "source")}  ${json.u64(row, "model_count")} models"
+        let count = json.u64(row, "model_count")
+        let detail = "${json.str(row, "source")}  $count ${if count == 1 { "model" } else { "models" }}"
         picker.items.push(TuiItem { id, label, detail, current: !json.bool(row, "disabled") })
     }
     picker.split = picker.items.len()
@@ -26,10 +27,21 @@ priv fn tui_provider_menu(status: std.json.Value) -> TuiPicker {
         let name = json.first(row, ["name", "provider"])
         if name == "" { continue }
         let detail = json.str(row, "model")
-        if !json.bool(row, "has_api_key") { detail.push("  no api key") }
+        if !json.bool(row, "has_api_key") { detail.push("  No API key") }
         picker.items.push(TuiItem { id: name.clone(), label: name, detail: detail.trim(), current: json.bool(row, "enabled") })
     }
+    picker.enabled = tui_enabled_providers(picker)
     picker
+}
+
+priv fn tui_enabled_providers(picker: TuiPicker) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..picker.items.len() {
+        if !picker.items[i].current { continue }
+        let kind = if i < picker.split { "model" } else { "search" }
+        ids.push("$kind/${picker.items[i].id}")
+    }
+    ids
 }
 
 priv fn tui_provider_save(picker: TuiPicker) -> Providers {
@@ -53,9 +65,9 @@ priv fn tui_provider_key(mut picker: TuiPicker, key: TuiKey) -> TuiPick {
         .Up => picker.selected = (i + end) % (end + 1)
         .Tab => picker.selected = if i == end { 0 } else if i < first { first } else { end }
         .Backtab => picker.selected = if i == 0 { end } else if i >= end && first != end { first } else { 0 }
-        .Text("s") => return .Accept
+        .Text("s") | .Ctrl(19) => return .Accept
         .Text(" ") | .Enter if i == end => return .Accept
-        .Text(" ") => picker.items[i].current = !picker.items[i].current
+        .Text(" ") | .Enter => picker.items[i].current = !picker.items[i].current
         .AltUp | .AltDown | .Text("j") | .Text("k") | .Text("J") | .Text("K") if i >= first && i < end => {
             let next = if key is .AltDown | .Text("j") | .Text("J") { i + 1 } else { i.saturating_sub(1) }
             if next >= first && next < end {
@@ -73,36 +85,40 @@ priv fn tui_provider_key(mut picker: TuiPicker, key: TuiKey) -> TuiPick {
 priv fn tui_provider_rows(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
     let body: Vec<str> = []
     let detail: Vec<str> = []
-    let split = size.cols >= 98
+    let width = tui_list_width(size)
+    let split = width < size.cols.saturating_sub(4)
+    let changed = picker.enabled != tui_enabled_providers(picker)
     let focus = 0u64
     let label_width = 0u64
     for item in picker.items { label_width = tui_max(label_width, tui_width(item.label)) }
     for i in 0..=picker.items.len() {
         let selected = i == picker.selected
         if i < picker.items.len() {
-            if i == 0 && picker.split > 0 { body.push(tui_paint(theme, .Bold, "  llm providers")) }
-            if i == picker.split { body.push(tui_paint(theme, .Bold, "  web search · priority order")) }
+            if i == 0 && picker.split > 0 { body.push(tui_paint(theme, .Context, "  Models")) }
+            if i == picker.split { body.push(tui_paint(theme, .Context, "  Web search · priority order")) }
         }
         if selected { focus = body.len() }
-        let marker = if selected { "  → " } else { "    " }
         if i == picker.items.len() {
-            body.push("$marker${tui_paint(theme, .Green, "save changes")}")
+            body.push(tui_panel_row(theme, width, selected, tui_paint(theme, .BoldBlue, "Save changes")))
             if selected && split { detail.push("Enter to save provider settings") }
             break
         }
         let item = picker.items[i]
-        let status = if item.current { tui_paint(theme, .Green, "enabled   ") } else { tui_paint(theme, .Red, "disabled  ") }
-        let name = tui_paint(theme, if selected { .Selected } else { .Normal }, tui_pad(tui_single(item.label), label_width))
+        let status = if item.current { tui_paint(theme, .BoldBlue, "[x]") } else { tui_paint(theme, .Context, "[ ]") }
+        let name = tui_pad(tui_single(item.label), label_width)
         if selected && split {
-            detail.push(tui_paint(theme, .Cyan, tui_single(item.id)))
+            detail.push(tui_paint(theme, .BoldBlue, tui_single(item.id)))
+            detail.push(if item.current { "Enabled" } else { "Disabled" })
+            detail.push("")
             detail.push(tui_single(item.detail))
             if i >= picker.split { detail.push("Search priority · ${i - picker.split + 1}") }
         }
         let extra = if split { "" } else { "  ${tui_paint(theme, .Grey, tui_single(item.detail))}" }
-        body.push("$marker$status$name$extra")
+        body.push(tui_panel_row(theme, width, selected, "$status $name$extra"))
     }
+    let cancel = if changed { "discard" } else { "cancel" }
     let hints: Vec<str> = if size.cols < 60 {
-        ["↑↓ move  space toggle", "tab section  j/k reorder", "s save  esc cancel"]
-    } else { ["↑↓ move  space toggle  tab section  j/k reorder search", "s save  esc cancel"] }
-    tui_panel(theme, size, picker.title, body, focus, detail, hints)
+        ["↑↓ move  space toggle", "tab section  j/k reorder", "s save  esc $cancel"]
+    } else { ["↑↓ move  space toggle  tab section  j/k reorder search", "s save  esc $cancel"] }
+    tui_panel(theme, size, picker.title, body, focus, detail, hints, if changed { "Unsaved" } else { "" })
 }

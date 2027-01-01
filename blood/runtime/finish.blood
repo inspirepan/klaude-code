@@ -1,31 +1,5 @@
 namespace runtime
 
-pub fn fallback_record(old: std.json.Value, next: std.json.Value, reason: str) -> std.json.Value needs { std.sys.Clock } {
-    json.obj([
-        ("from_model", json.get(old, "model_name")), ("from_provider", json.get(old, "provider_name")),
-        ("to_model", json.get(next, "model_name")), ("to_provider", json.get(next, "provider_name")),
-        ("reason", json.s(reason)), ("created_at", json.s(kc.iso()))
-    ])
-}
-
-priv fn Chat.fallback(mut c: Chat, reason: str) -> bool needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
-    if c.model.index + 1 >= c.model.candidates.len() || c.run.purpose != .Reply { return false }
-    let old = c.model.candidates[c.model.index].clone()
-    c.aux.warmer.cancel("model changed")
-    c.model.index += 1
-    let next = c.model.candidates[c.model.index].clone()
-    c.record("FallbackModelConfigWarnEntry", fallback_record(old, next, reason))
-    c.discard_summary("model_changed")
-    c.run.compacted = false
-    c.run.cache.reset()
-    c.run.prompt.system = ""
-    c.run.recovery = llm.Recovery.new()
-    let label = notice_label(c, "Switching to")
-    if c.acp_child() { c.acp.frames.push(child_options(c.session.id, next)) }
-    c.notify("$label ${json.str(next, "selector")}: $reason")
-    c.turn.accept(.NextStep)
-}
-
 priv fn Chat.delay(mut c: Chat, ns: u64) needs { std.sys.Clock } {
     let _ = c.turn.accept(.Retry { until_ns: std.sys.Clock.now().saturating_add(ns) })
 }
@@ -152,7 +126,6 @@ pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value)
             }
             c.delay(outcome.delay_ns)
         }
-        .Fallback => { if !c.fallback(outcome.notice) { c.end_turn(.Failed(outcome.notice)) } }
         .Limit => c.end_turn(.MaxTokens(outcome.notice))
         .Fail => c.end_turn(.Failed(outcome.notice))
         .Interrupt => c.end_turn(.Interrupted("user_interrupt"))

@@ -92,11 +92,14 @@ test "TUI preferences redact secrets and preserve overrides across atomic provid
         let status = ui_preferences(live.home, live.settings.config, live.chats[0].model.current)
         assert !status.encode().contains("fixture-secret") && !status.encode().contains("private-credential")
         assert json.array(status, "models").len() == 2 && json.array(status, "providers").len() == 1
+        let roles = json.array(status, "subagents").map { row => json.str(row, "role") }
+        assert roles.contains("fast") && roles.contains("finder")
+        assert !roles.contains("compact") && !roles.contains("general-purpose-fork-context")
         assert json.array(status, "logout_providers").len() == 1
         let changes = tui.Providers { search_provider_names: .Some(["exa", "openai"]) }
         changes.disabled_by_name.put("Example", true)
         ui_manage_providers(mut live, 0, changes)
-        assert live.chats[0].model.candidates.is_empty()
+        assert live.chats[0].model.base.is_null()
         let search = json.array(json.get(live.settings.config, "web_search"), "providers")
         assert json.str(search[1], "model") == "custom" && json.str(search[1], "api_key") == "private-credential"
         let saved = std.sys.Fs.read_text(cfg.path(live.home))?
@@ -106,7 +109,7 @@ test "TUI preferences redact secrets and preserve overrides across atomic provid
         changes.disabled_by_name.put("Example", false)
         changes.search_provider_names = .None
         ui_manage_providers(mut live, 0, changes)
-        assert !live.chats[0].model.candidates.is_empty()
+        assert !live.chats[0].model.base.is_null()
     }
 }
 

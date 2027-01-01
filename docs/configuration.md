@@ -35,11 +35,22 @@ Bedrock also accepts the standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, 
 
 ## Model preferences
 
-Use `/model` to inspect role bindings. Select a role with ↑/↓, preview a model with ←/→ and adjust effort with [ or ]. Press Enter to apply a preview or open the searchable picker. Esc discards a preview or returns to the previous panel. Use `r` to reset a role, `a` to choose a profile, `f` to prefer a provider and `p` to manage providers.
+Open `/model` or press Ctrl-L. Focus starts on the main conversation’s model. Use ←/→ to switch columns and ↑/↓ to change the selection in the focused column. Narrow terminals show one column at a time. The pointer `›` marks focus and `✓` marks the active model.
 
-- `auto` (default) uses an available `preferred_provider`, then ChatGPT, then the first available provider. With the built-in ChatGPT catalog, the default is Sol for the main role, Luna for fast tasks and Finder, and Sol at high effort for both reviewers.
-- `inherit` uses the main model for unassigned roles.
-- `custom` uses your configured preferences and the built-in fallback lists. Set `main_model` to skip the initial model picker.
+- In Models, type to filter. Esc clears a filter first. Enter applies the main model to this session or saves a sub-agent binding. Ctrl-S saves the main default.
+- In Effort, select a reasoning level with ↑/↓. The [ and ] keys also change effort from the model list. Tab cycles through the selected model’s available speeds.
+- The left column keeps showing each role’s active model while you preview alternatives. Press `r` there to reset one role or Ctrl-R from the model list.
+- Open `/manage-providers` separately. Space toggles an entry, `j` and `k` reorder search providers, `s` saves changes and Esc discards them.
+
+The `light` role uses `fast_model` for session titles, recaps and background memory. LookAt also checks this list for a vision-capable model. Open it with `/sub-agent-model light` or the existing `/sub-agent-model fast`. Tab changes the selected model’s speed independently.
+
+The picker omits context compaction and context forks. Compaction follows the current model by default and still supports `compact_model` in YAML. Forked agents inherit the parent model.
+
+To change defaults for unassigned roles, set `model_profile` in your configuration.
+
+- `auto` (the default) tries `preferred_provider`, then ChatGPT, then the first available provider. With the built-in ChatGPT catalog, the default is Sol for the main role, Luna for light tasks and Finder, and Sol at high effort for both reviewers.
+- `inherit` uses the current main model for unassigned roles.
+- `custom` uses your configured models and the built-in role defaults. Provider priority has no effect in this mode. Set `main_model` to skip the initial model picker.
 
 Explicit role settings override profile defaults. A model supplied to an individual Agent call applies only to that call. Forks otherwise follow the active parent. Changing a profile leaves the current session model in place.
 
@@ -53,30 +64,28 @@ klaude config validate
 
 The agent can use Read with `klaude://help`, `klaude://config/schema`, `klaude://config`, `klaude://models`, `klaude://providers` and `klaude://skills`. The installed CLI supplies the help pages. The live configuration view includes session overrides and excludes credentials.
 
-The model settings accept a selector or an ordered list of selectors:
+Each model setting takes one selector.
 
 ```yaml
-main_model:
-  - sonnet
-  - gpt-6.2-sol
+main_model: sonnet@anthropic
 
 fast_model: haiku
 compact_model: gemini-flash
 ```
 
-Use `model_name@provider` to select a provider, such as `sonnet@anthropic`. An unqualified selector expands into available providers in `provider_list` order. Klaude tries those candidates before the next selector in the list.
+Use `model_name@provider` to pin a provider. An unqualified name uses the first available match in `provider_list` order. Temporary errors retry the same model. Quota and access errors stop the request. Choose a different model with `/model`.
 
-Runtime fallback handles non-retryable failures such as quota, billing, permission, and unavailable-model errors. Enter switches the main model for this session. Ctrl-S also saves the selection at the front of `main_model`, preserving the remaining fallback order.
+Enter switches the main model for this session. Ctrl-S replaces the saved default. For compatibility, Klaude reads the first non-empty selector from each legacy list. Reading the file leaves it untouched. The next configuration write stores these settings as single selectors.
 
 The helper settings have these roles:
 
 | Setting | Role |
 | --- | --- |
 | `main_model` | Main conversation |
-| `fast_model` | Session-title generation |
-| `compact_model` | Compaction and helper tasks |
+| `fast_model` | Session titles, recaps, background memory and LookAt |
+| `compact_model` | Context compaction |
 
-An unavailable helper preference falls back to its built-in default, then to the main model. An unset helper preference inherits the main model.
+Helpers without an available role model inherit the main model at selection time.
 
 ## In-flight changes
 
@@ -93,9 +102,7 @@ Set `KLAUDE_OPENAI_WEBSOCKET=0` to use HTTP streaming and keep effort updates. S
 ```yaml
 sub_agent_models:
   general-purpose: sonnet
-  finder:
-    - haiku
-    - gemini-flash
+  finder: haiku
   code-reviewer: opus
 ```
 

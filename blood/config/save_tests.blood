@@ -16,11 +16,12 @@ test "config writes changed user fields only and keeps independently edited sett
         fixture_install(cfg_test_defaults())?
         let home = "/fixture"
         let initial = fixture("main_model: [a, b]\nfast_model: a\n", r#"{"env":{"EXAMPLE_KEY":"fixture-secret"}}"#)?
-        assert candidates(initial, "", "").len() == 2
+        assert json.str(initial, "main_model") == "a"
         let chosen = set_model(home, "main", "b")
-        assert format_preference(json.get(chosen, "main_model")) == "b > a"
+        assert format_preference(json.get(chosen, "main_model")) == "b"
         let path = path(home)
         let first = std.sys.Fs.read_text(path)?
+        assert first.contains("main_model: b") && !first.contains("main_model: [")
         assert !first.contains("fast_model") && !first.contains("provider_list") && !first.contains("fixture-secret")
         std.sys.write_text(path, "${first}\ntheme: external\nsub_agent_models: {finder: c}\n")?
         let edited = set_model(home, "code-reviewer", "b")
@@ -144,7 +145,7 @@ test "config picker persists defaults and effort deltas atomically and skips unc
         let fail_save = save_preferences(home, "b", cfg_test_effort("b@Example", "unsupported"))
         assert json.has(fail_save, "error") && std.sys.Fs.read_text(path)? == before
         let ok = save_preferences(home, "b", cfg_test_effort("b@Example", "max"))
-        assert format_preference(json.get(ok, "main_model")) == "b > a"
+        assert format_preference(json.get(ok, "main_model")) == "b"
         let updated = save_preferences(home, "", cfg_test_effort("b@Example", "low"))
         assert json.get(updated, "model_efforts") == json.parse(r#"{"a@Example":"high","b@Example":"low"}"#)
         assert !std.sys.Fs.read_text(path)?.contains("fake-key")

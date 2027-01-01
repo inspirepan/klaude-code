@@ -214,23 +214,14 @@ priv fn cfg_candidate(p: std.json.Value, found: CfgMatch) -> std.json.Value {
 pub fn preference_candidates(config: std.json.Value, preference: std.json.Value) -> Vec<std.json.Value> {
     let result: Vec<std.json.Value> = []
     let .Some(providers) = config.get_view("provider_list") else { return result }
-    let seen: Vec<str> = []
-    for selector in cfg_strings(preference) {
-        let query = cfg_split(selector)
-        if cfg_removed(query.provider) { return [] }
-        if query.error != "" { continue }
-        for i in 0..providers.len() {
-            let .Some(p) = providers.at_view(i) else { continue }
-            if !cfg_provider_matches(p, query.provider) || !provider_available(p) { continue }
-            let .Some(found) = cfg_resolve_in(p, query.name) else { continue }
-            if json.bool(found.model, "disabled") { continue }
-            let row = cfg_candidate(p, found)
-            let canonical = json.str(row, "selector")
-            if !seen.contains(canonical) {
-                seen.push(canonical)
-                result.push(row)
-            }
-        }
+    let selector = preference.as_str() ?? return []
+    let query = cfg_split(selector)
+    if cfg_removed(query.provider) || query.error != "" { return [] }
+    for i in 0..providers.len() {
+        let .Some(p) = providers.at_view(i) else { continue }
+        if !cfg_provider_matches(p, query.provider) || !provider_available(p) { continue }
+        let .Some(found) = cfg_resolve_in(p, query.name) else { continue }
+        if !json.bool(found.model, "disabled") { result.push(cfg_candidate(p, found)) }
     }
     result
 }
@@ -251,63 +242,24 @@ pub fn role_preference(config: std.json.Value, agent: str) -> std.json.Value {
     else { json.get(json.get(config, "sub_agent_models"), role) }
 }
 
-priv fn cfg_first_model(config: std.json.Value) -> Vec<std.json.Value> {
-    for p in json.array(config, "provider_list") {
-        if !provider_available(p) { continue }
-        for model in json.array(p, "model_list") {
-            if !json.bool(model, "disabled") { return [cfg_candidate(p, CfgMatch { model: model.clone() })] }
-        }
-    }
-    []
-}
-
 priv fn cfg_has_removed(preference: std.json.Value) -> bool {
-    for item in cfg_strings(preference) {
-        if cfg_removed(cfg_split(item).provider) { return true }
-    }
-    false
+    cfg_removed(cfg_split(preference.as_str() ?? "").provider)
 }
 
-pub fn candidates(config: std.json.Value, selector: str, agent: str, parent: std.json.Value = .Null) -> Vec<std.json.Value> {
+pub fn resolve_model(config: std.json.Value, selector: str, agent: str,
+                     parent: std.json.Value = .Null, parent_provider: str = "") -> std.json.Value {
     let role = cfg_role(agent)
-    if role == "general-purpose-fork-context" && selector.trim() == "" {
-        if parent.is_object() { return [parent.clone()] }
-        return candidates(config, "", "main")
-    }
-    let pref = role_preference(config, role)
-    if selector.trim() != "" {
-        let direct = preference_candidates(config, json.s(selector))
-        if direct.is_empty() || !role.ends_with("_model") || pref.is_null() { return direct }
-        if cfg_has_removed(pref) { return [] }
-        let chain = preference_candidates(config, pref)
-        for i in 0..chain.len() {
-            for entry in direct {
-                if json.str(entry, "selector") == json.str(chain[i], "selector") { return chain.slice(i, chain.len()) }
-            }
-        }
-        return direct
-    }
-    if cfg_has_removed(pref) { return [] }
-    let configured = preference_candidates(config, pref)
-    if !configured.is_empty() {
-        if model_roles().contains(role) && pref.is_array() {
-            let tail_models: Vec<std.json.Value> = if parent.is_object() { [parent.clone()] } else { preference_candidates(config, json.get(config, "main_model")) }
-            for tail in tail_models {
-                let name = json.str(tail, "selector")
-                if !(configured.any { row => json.str(row, "selector") == name }) { configured.push(tail.clone()) }
-            }
-        }
-        return configured
-    }
-    if role == "main_model" && pref.is_null() { return [] }
-    if role.ends_with("_model") {
-        let builtin = json.get(json.get(config, "_builtin"), role)
-        if builtin != pref {
-            let fallback = preference_candidates(config, builtin)
-            if !fallback.is_empty() { return fallback }
+    let explicit = selector.trim() != ""
+    let pref = if explicit { json.s(selector) } else if role == "general-purpose-fork-context" { std.json.Value.Null }
+        else { role_preference(config, role) }
+    let matches = preference_candidates(config, pref)
+    if parent_provider != "" {
+        for model in matches {
+            if json.str(model, "provider_name") == parent_provider { return model.clone() }
         }
     }
-    if role == "main_model" { return cfg_first_model(config) }
-    if parent.is_object() { return [parent.clone()] }
-    candidates(config, "", "main")
+    if !matches.is_empty() { return matches[0].clone() }
+    if explicit || role == "main_model" || cfg_has_removed(pref) { return .Null }
+    if parent.is_object() { return parent.clone() }
+    resolve_model(config, "", "main")
 }

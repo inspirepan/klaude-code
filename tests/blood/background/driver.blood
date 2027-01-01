@@ -143,7 +143,7 @@ priv fn background_probe(row: std.json.Value) -> std.json.Value needs { Engine }
     let c = Chat {
         session: .{ home: home.clone(), cwd, dir: "$home/session", id: "root_now", agent: "main", meta: json.obj([]) },
         surface: if json.bool(row, "child") { .Child } else { .Headless },
-        model: .{ current: model.clone(), candidates: [model.clone()] }, step: .{ stream: llm.new_stream(model) }
+        model: .{ current: model.clone(), base: model.clone() }, step: .{ stream: llm.new_stream(model) }
     }
     defer c.aux.memory.close()
     defer c.aux.warmer.close()

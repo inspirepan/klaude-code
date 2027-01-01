@@ -29,8 +29,7 @@ pub struct SummaryJob {
     priv record: Option<AuxRecord> = .None
     priv phase: SummaryPhase = .Idle
     priv source: ctx.SummarySource = ctx.SummarySource {}
-    priv candidates: Vec<std.json.Value> = []
-    priv candidate: u64 = 0
+    priv model: std.json.Value = .Null
     priv original_error: str = ""
 }
 
@@ -41,7 +40,7 @@ pub fn SummaryJob.clear(mut job: SummaryJob) needs { net.KcIO } {
 
 priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, move plan: ctx.Plan,
                         move original: Option<ctx.Answer> = .None) needs { Engine } {
-    let model = if plan.request.fallback() { job.candidates[job.candidate].clone() } else { job.source.model.clone() }
+    let model = if plan.request.fallback() { job.model.clone() } else { job.source.model.clone() }
     let disabled = cfg.disabled_reason(config, json.str(model, "provider_name"), json.str(model, "model_name"))
     if disabled != "" {
         job.phase = .Failed(plan.mode, "model_not_available: ${json.str(model, "selector")}: $disabled (see /manage-providers)")
@@ -49,7 +48,7 @@ priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, 
     }
     let kind = if plan.mode is .Rewind(_) { "fork" } else if plan.mode == .Handoff { "handoff" } else { "compaction" }
     let record = aux_record(llm.call_model(model, plan.request.input), kind, plan.request.label(), std.sys.Clock.wall())
-    diagnostics.request(record.id, model, .Compact, job.candidate, plan.request.attempt)
+    diagnostics.request(record.id, model, .Compact, plan.request.attempt)
     job.record = .Some(move record)
     job.client.start(home, model, plan.request.input)
     job.phase = match move original {
@@ -60,7 +59,7 @@ priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, 
 
 priv fn SummaryJob.begin(mut job: SummaryJob, events: Vec<std.json.Value>, home: str, config: std.json.Value,
                          mode: ctx.Mode, note: str) -> bool needs { Engine } {
-    let .Some(plan) = ctx.plan_summary(events, job.source, mode, note, job.candidates[job.candidate])
+    let .Some(plan) = ctx.plan_summary(events, job.source, mode, note, job.model)
         else { return false }
     job.send(home, config, move plan)
     true
@@ -108,19 +107,11 @@ priv fn SummaryJob.advance(mut job: SummaryJob, events: Vec<std.json.Value>, hom
         other => { job.phase = move other; return }
     }
     let message = json.str(reply, "error")
-    if plan.retry(events, job.candidates[job.candidate], json.str(reply, "stop_reason"), message) {
+    if plan.retry(events, job.model, json.str(reply, "stop_reason"), message) {
         job.send(home, config, move plan)
         return
     }
     if json.has(reply, "error") {
-        if !(plan.mode is .Precompact(_)) && plan.mode.compacting()
-            && llm.allows_fallback(reply) && job.candidate + 1 < job.candidates.len() {
-            let previous = job.candidates[job.candidate].clone()
-            job.candidate += 1
-            let next = job.candidates[job.candidate].clone()
-            job.log.push(envelope("FallbackModelConfigWarnEntry", fallback_record(previous, next, message)))
-            if job.begin(events, home, config, plan.mode, plan.focus) { return }
-        }
         job.phase = .Failed(plan.mode, message)
         return
     }
@@ -163,9 +154,7 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
             tracker: json.get(c.session.meta, "file_tracker"), child: c.surface == .Child,
         }
         c.aux.summary.original_error = error.clone()
-        let choices = cfg.role_choices(config, "compact", c.model.current)
-        if choices.is_empty() { choices.push(c.model.current.clone()) }
-        c.aux.summary.candidates = move choices
+        c.aux.summary.model = cfg.role_model(config, "compact", c.model.current)
         if !c.aux.summary.begin(c.session.history, c.session.home, config, mode, note) { c.aux.summary.clear(); return false }
     }
     if background {

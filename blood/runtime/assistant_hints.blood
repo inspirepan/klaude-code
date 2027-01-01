@@ -255,9 +255,9 @@ priv fn hint_title_request(users: Vec<str>, previous: str) -> Option<flow.ModelI
     .Some(.{ prompt: .{ system: HINT_SESSION_TITLE_SYSTEM_PROMPT.clone() }, messages: [sessions.text_message("user", body)], max_tokens: 4096 })
 }
 
-pub fn hint_fast_models(config: std.json.Value, parent: std.json.Value) -> Vec<std.json.Value> {
-    if json.get(config, "fast_model").is_null() && json.str(config, "model_profile") != "inherit" { return [] }
-    cfg.role_choices(config, "fast", parent)
+pub fn hint_fast_model(config: std.json.Value, parent: std.json.Value) -> std.json.Value {
+    if json.get(config, "fast_model").is_null() && json.str(config, "model_profile") != "inherit" { return .Null }
+    cfg.role_model(config, "fast", parent)
 }
 
 priv fn hint_can_suggest(history: Vec<std.json.Value>, model: std.json.Value) -> bool {
@@ -302,8 +302,7 @@ pub struct AssistantHints {
     priv suggestion: AuxClient = AuxClient {}
     priv users: Vec<str> = []
     priv before: str = ""
-    priv candidates: Vec<std.json.Value> = []
-    priv index: u64 = 0
+    priv model: std.json.Value = .Null
     priv tries: u64 = 0
     priv deferred: bool = false
 }
@@ -316,9 +315,9 @@ pub fn AssistantHints.close(mut hints: AssistantHints) needs { net.KcIO } {
 
 priv fn AssistantHints.ask_title(mut hints: AssistantHints, home: str)
     needs { Engine } {
-    if hints.index >= hints.candidates.len() { return }
+    if hints.model.is_null() { return }
     let .Some(request) = hint_title_request(hints.users, hints.before) else { return }
-    let model = hints.candidates[hints.index].clone()
+    let model = hints.model.clone()
     for key in ["session_id", "prompt_cache_key", "image_watermark"] { json.remove(mut model, key) }
     hints.tries += 1
     hints.title.start(home, model, request, false, "title")
@@ -333,19 +332,13 @@ priv fn AssistantHints.title_result(mut hints: AssistantHints, mut session: Sess
     let result = ""
     if json.strings(meta, "user_messages") == hints.users && json.str(meta, "title") == hints.before {
         if !json.has(reply, "error") { result = hint_title(aux_text(reply)).trim() }
-        if result == "" {
-            if llm.allows_fallback(reply) && !kc.ctx_overflow(json.str(reply, "error")) && hints.index + 1 < hints.candidates.len() {
-                hints.index += 1
-                hints.tries = 0
-            }
-            if hints.tries < 3 {
-                hints.ask_title(session.home)
-                return ""
-            }
+        if result == "" && hints.tries < 3 && (json.get(reply, "retryable").as_bool() ?? true) {
+            hints.ask_title(session.home)
+            return ""
         }
     }
     hints.users.clear()
-    hints.candidates.clear()
+    hints.model = .Null
     result
 }
 
@@ -400,8 +393,8 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     if (c.aux.hints.phase is .Waiting | .Report) && c.run.purpose == .Reply && c.turn.phase == .Streaming {
         if json.array(c.session.meta, "user_messages").is_empty() { c.aux.hints.phase = .Idle; return }
         if c.surface != .Acp && c.aux.hints.phase == .Waiting && !json.bool(c.session.meta, "title_pinned") {
-            c.aux.hints.candidates = hint_fast_models(config, c.model.current)
-            c.aux.hints.deferred = c.aux.hints.candidates.is_empty()
+            c.aux.hints.model = hint_fast_model(config, c.model.current)
+            c.aux.hints.deferred = c.aux.hints.model.is_null()
             if !c.aux.hints.deferred {
                 c.aux.hints.users = json.strings(c.session.meta, "user_messages")
                 c.aux.hints.before = json.str(c.session.meta, "title")
@@ -411,10 +404,10 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
         c.aux.hints.phase = .Active
     }
     if c.aux.hints.phase is .Succeeded | .Stopped {
-        if c.aux.hints.deferred && c.model.index < c.model.candidates.len() {
+        if c.aux.hints.deferred && !c.model.base.is_null() {
             c.aux.hints.users = json.strings(c.session.meta, "user_messages")
             c.aux.hints.before = json.str(c.session.meta, "title")
-            c.aux.hints.candidates = c.model.candidates.slice(c.model.index, c.model.candidates.len())
+            c.aux.hints.model = c.model.base.clone()
             c.aux.hints.ask_title(c.session.home)
         }
         if c.aux.hints.phase == .Succeeded && c.suggestion_available() && hint_can_suggest(c.session.history, c.model.current) {

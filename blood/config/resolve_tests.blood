@@ -2,12 +2,12 @@ namespace cfg
 
 priv fn cfg_small_config() -> std.json.Value needs { std.sys.Env } {
     let user = parse_yaml("""
-        main_model: [old, shared@Main, secondary, shared]
+        main_model: [shared@Main, secondary, shared]
         model_efforts: {shared@Main: high}
         fast_model: fast
         compact_model: old
         sub_agent_models:
-          finder: [unknown, shared@Other]
+          finder: [shared@Other, shared@Main]
           general-purpose: missing
           general-purpose-fork-context: shared@Other
           code-reviewer: shared
@@ -58,57 +58,57 @@ priv fn cfg_test_selectors(candidates: Vec<std.json.Value>) -> str {
     std.text.join(selectors, ",")
 }
 
-test "config selectors preserve provider priority, alias precedence and fallback tails" {
+test "config resolves a single model while the picker can list multiple providers" {
     let c = provide { std.sys.Env.Empty } { cfg_small_config() }
-    assert cfg_test_selectors(candidates(c, "", "main")) == "shared@Main,secondary@Main,shared@Other"
-    assert cfg_test_selectors(candidates(c, "secondary", "")) == "secondary@Main,shared@Other"
-    assert cfg_test_selectors(candidates(c, "shared@oThEr", "")) == "shared@Other"
-    assert cfg_test_selectors(candidates(c, "shared:fast@main", "")) == "secondary@Main,shared@Other"
+    assert json.str(resolve_model(c, "", "main"), "selector") == "shared@Main"
+    assert json.str(resolve_model(c, "secondary", ""), "selector") == "secondary@Main"
+    assert json.str(resolve_model(c, "shared@oThEr", ""), "selector") == "shared@Other"
+    assert json.str(resolve_model(c, "shared:fast@main", ""), "selector") == "secondary@Main"
     assert cfg_test_selectors(preference_candidates(c, json.s("shared:pro:max@Main"))) == "secondary@Main"
     assert cfg_test_selectors(preference_candidates(c, json.s("secondary"))) == "secondary@Main"
     assert cfg_test_selectors(preference_candidates(c, json.s("shared"))) == "shared@Main,shared@Other"
-    let prefs = cfg_list(["bad@", "@nope", "shared", "shared@Other", "gpt54", "shared:medium@Main", "secondary"])
-    assert cfg_test_selectors(preference_candidates(c, prefs)) == "shared@Main,shared@Other,secondary@Main"
-    assert preference_candidates(c, cfg_list(["shared", "gone@copilot", "secondary"])).is_empty()
+    assert json.str(resolve_model(c, "shared", "main"), "selector") == "shared@Main"
+    assert json.str(resolve_model(c, "shared", "finder", .Null, "Other"), "selector") == "shared@Other"
+    assert json.str(resolve_model(c, "shared@Main", "finder", .Null, "Other"), "selector") == "shared@Main"
     for name in ["deactivated", "missing", "shared@missing", "shared@Disabled", "SHARED", "shared:slow"] {
-        assert candidates(c, name, "main").is_empty()
+        assert resolve_model(c, name, "main").is_null()
     }
 }
 
-test "config role lists use main as a tail, explicit models stay strict and fork contexts inherit" {
+test "config resolves one model per role and fork contexts inherit" {
     let c = provide { std.sys.Env.Empty } { cfg_small_config() }
-    let main = "shared@Main,secondary@Main,shared@Other"
-    assert cfg_test_selectors(candidates(c, "", "finder")) == "shared@Other,shared@Main,secondary@Main"
-    assert cfg_test_selectors(candidates(c, "", "general-purpose")) == main
-    assert cfg_test_selectors(candidates(c, "", "general-purpose-fork-context")) == main
-    assert cfg_test_selectors(candidates(c, "", "code-reviewer")) == "shared@Main,shared@Other"
-    assert cfg_test_selectors(candidates(c, "", "fast_model")) == "fast@Main"
-    assert cfg_test_selectors(candidates(c, "", "__compact__")) == main
-    assert cfg_test_selectors(candidates(c, "secondary", "finder")) == "secondary@Main"
-    assert candidates(c, "missing", "finder").is_empty()
+    let main = "shared@Main"
+    assert json.str(resolve_model(c, "", "finder"), "selector") == "shared@Other"
+    assert json.str(resolve_model(c, "", "general-purpose"), "selector") == main
+    assert json.str(resolve_model(c, "", "general-purpose-fork-context"), "selector") == main
+    assert json.str(resolve_model(c, "", "code-reviewer"), "selector") == "shared@Main"
+    assert json.str(resolve_model(c, "", "fast_model"), "selector") == "fast@Main"
+    assert json.str(resolve_model(c, "", "__compact__"), "selector") == main
+    assert json.str(resolve_model(c, "secondary", "finder"), "selector") == "secondary@Main"
+    assert resolve_model(c, "missing", "finder").is_null()
     json.set(mut c, "main_model", json.s("stale"))
-    assert cfg_test_selectors(candidates(c, "", "main")) == "shared@Main"
+    assert resolve_model(c, "", "main").is_null()
     json.set(mut c, "main_model", json.s("shared@github-copilot"))
-    assert candidates(c, "", "").is_empty()
+    assert resolve_model(c, "", "").is_null()
     json.remove(mut c, "main_model")
-    assert candidates(c, "", "").is_empty()
+    assert resolve_model(c, "", "").is_null()
 }
 
 test "config maps modifiers to protocol fields, clamps effort and leaves defaults intact" {
     let c = provide { std.sys.Env.Empty } { cfg_small_config() }
-    let fast = candidates(c, "gpt54:fast:max@mAIn", "")
-    assert fast.len() == 1 && json.str(fast[0], "selector") == "shared:xhigh:fast@Main"
-    assert json.str(fast[0], "model_id") == "vendor/gpt-5.4" && json.str(fast[0], "api_key") == "fake-secret"
-    assert json.bool(fast[0], "fast_mode") && json.str(fast[0], "service_tier") == "priority"
-    assert effective_effort(fast[0]) == "xhigh" && json.str(fast[0], "default_effort") == "medium"
-    let off = candidates(c, "shared:off@Main", "")
-    assert effective_effort(off[0]) == "off" && json.str(json.get(off[0], "thinking"), "reasoning_effort") == "none"
-    let claude = candidates(c, "shared:off@Other", "")
-    assert json.str(json.get(claude[0], "thinking"), "type") == "disabled" && !json.has(claude[0], "effort")
-    let up = candidates(c, "opus:xhigh:fast@other", "")
-    assert json.str(up[0], "selector") == "shared:max:fast@Other" && json.str(up[0], "effort") == "max"
-    let base = candidates(c, "shared@Main", "")
-    assert effective_effort(base[0]) == "medium" && !json.bool(base[0], "fast_mode")
+    let fast = resolve_model(c, "gpt54:fast:max@mAIn", "")
+    assert json.str(fast, "selector") == "shared:xhigh:fast@Main"
+    assert json.str(fast, "model_id") == "vendor/gpt-5.4" && json.str(fast, "api_key") == "fake-secret"
+    assert json.bool(fast, "fast_mode") && json.str(fast, "service_tier") == "priority"
+    assert effective_effort(fast) == "xhigh" && json.str(fast, "default_effort") == "medium"
+    let off = resolve_model(c, "shared:off@Main", "")
+    assert effective_effort(off) == "off" && json.str(json.get(off, "thinking"), "reasoning_effort") == "none"
+    let claude = resolve_model(c, "shared:off@Other", "")
+    assert json.str(json.get(claude, "thinking"), "type") == "disabled" && !json.has(claude, "effort")
+    let up = resolve_model(c, "opus:xhigh:fast@other", "")
+    assert json.str(up, "selector") == "shared:max:fast@Other" && json.str(up, "effort") == "max"
+    let base = resolve_model(c, "shared@Main", "")
+    assert effective_effort(base) == "medium" && !json.bool(base, "fast_mode")
     assert next_effort(["low", "medium", "high"], "xhigh") == "low"
     assert next_effort(["high"], "high") == "" && clamp_effort([], "low") == ""
     assert clamp_effort(["low", "high", "max"], "minimal") == "low"

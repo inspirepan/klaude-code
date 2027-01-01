@@ -31,13 +31,13 @@ pub fn message_text(msg: std.json.Value) -> str {
 pub struct ModelUnavailable { pub message: str }
 
 pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value needs { Engine } fails { ModelUnavailable } {
-    if c.model.index >= c.model.candidates.len() {
+    if c.model.base.is_null() {
         fail ModelUnavailable { message: "No model is available. Run 'klaude models' or 'klaude login'." }
     }
-    let model = c.model.candidates[c.model.index].clone()
+    let model = c.model.base.clone()
     if c.model.effort != "" || c.model.speed != "" {
-        let picked = cfg.candidates(config, model_variant(model, c.model.effort, c.model.speed), c.session.agent)
-        if !picked.is_empty() { model = picked[0].clone() }
+        let picked = cfg.resolve_model(config, model_variant(model, c.model.effort, c.model.speed), c.session.agent)
+        if !picked.is_null() { model = move picked }
     }
     json.set(mut model, "work_dir", json.s(c.session.cwd))
     json.set(mut model, "session_id", json.s(c.session.id))
@@ -58,8 +58,8 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
 }
 
 pub fn Chat.attachment_limit(c: Chat) -> u64 {
-    if c.model.index >= c.model.candidates.len() { return 0 }
-    json.u64(c.model.candidates[c.model.index], "context_limit")
+    if c.model.base.is_null() { return 0 }
+    json.u64(c.model.base, "context_limit")
 }
 
 priv enum ModelRequest {
@@ -131,7 +131,7 @@ pub fn Chat.begin_request(mut c: Chat) needs { std.sys.Clock, std.sys.Random, st
     c.step.id = kc.id()
     c.step.request_id = kc.id()
     c.step.started = kc.now()
-    diagnostics.request(c.step.request_id, c.model.current, c.run.purpose, c.model.index, c.run.recovery.attempts)
+    diagnostics.request(c.step.request_id, c.model.current, c.run.purpose, c.run.recovery.attempts)
     c.task_activity(.Phase(.WaitingModel))
 }
 

@@ -11,17 +11,17 @@ test "config watcher coalesces local reads and reports model changes only once" 
         std.sys.write_text(path, "main_model: first\n")?
         assert json.str(refresh(mut watch), "main_model") == "first"
         std.sys.write_text(path, "main_model: [second, third]\ncompact_model: final\nsub_agent_models: {finder: b}\n")?
-        assert format_preference(json.get(refresh(mut watch), "main_model")) == "second > third"
+        assert format_preference(json.get(refresh(mut watch), "main_model")) == "second"
         let notice = check_change(mut watch)
         assert json.u64(notice, "revision") == 3
-        assert json.str(notice, "summary") == "main model: none -> second > third; compact model: none -> final; finder model: main -> b"
+        assert json.str(notice, "summary") == "main model: none -> second; compact model: none -> final; finder model: main -> b"
         assert check_change(mut watch).is_null()
         std.sys.write_text(path, "main_model: [")?
         assert check_change(mut watch).is_null() && watch.revision == 3
         assert json.has(refresh(mut watch), "error")
         std.sys.write_text(path, "main_model: recovered\n")?
         let fixed = check_change(mut watch)
-        assert json.str(fixed, "summary").starts_with("main model: second > third -> recovered")
+        assert json.str(fixed, "summary").starts_with("main model: second -> recovered")
         std.sys.Fs.remove(path)?
         assert json.str(check_change(mut watch), "summary") == "main model: recovered -> none"
         assert watch.revision == 5

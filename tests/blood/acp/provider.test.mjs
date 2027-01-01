@@ -11,6 +11,37 @@ async function turn(c, sid, input, output) {
   return c.idle(sid, "end_turn", start);
 }
 
+test("a legacy list and a second provider never switch models after a quota error", async t => {
+  const c = await fixture(t);
+  const config = readFileSync(c.configPath, "utf8").replace("main_model: local", "main_model: [local, tiny]");
+  const other = config.slice(config.indexOf("  - provider_name:"))
+    .replace("provider_name: fixture", "provider_name: other").replace("offline-main", "other-main");
+  writeFileSync(c.configPath, config + other);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "quota"));
+  const req = await c.model();
+  assert.equal(req.body.model, "offline-main");
+  req.response.writeHead(429, { "Content-Type": "application/json" });
+  req.response.end(JSON.stringify({ error: { code: "insufficient_quota", message: "quota exceeded" } }));
+  const state = await c.idle(sid, "error");
+  assert.match(state.error.message, /quota/);
+  assert.equal(c.requests.length, 0);
+  assert.ok(!c.ledger(sid).some(e => e.type === "FallbackModelConfigWarnEntry"));
+});
+
+test("temporary errors retry the selected model", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "retry"));
+  const req = await c.model();
+  req.response.writeHead(503, { "Content-Type": "application/json", "Retry-After": "0" });
+  req.response.end(JSON.stringify({ error: { message: "temporarily unavailable" } }));
+  const retry = await c.model();
+  assert.equal(retry.body.model, req.body.model);
+  retry.finish("ok");
+  await c.idle(sid);
+});
+
 test("idle sessions receive skill command changes only for their workspace", async t => {
   const c = await fixture(t);
   const sid = await c.session();

@@ -214,7 +214,7 @@ test "LLM HTTP diagnostics never retain headers, nested payloads or echoed crede
         let html = http_error(model, 503, "<html>hidden</html>", "")
         assert json.str(html, "error") == "InternalServerError Error code: 503"
         assert json.bool(html, "retryable")
-        assert allows_fallback(http_error(model, 404, "No allowed providers.", ""))
+        assert json.get(http_error(model, 404, "No allowed providers.", ""), "retryable").as_bool() == .Some(false)
     }
 }
 

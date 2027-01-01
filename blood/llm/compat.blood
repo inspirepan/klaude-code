@@ -1,7 +1,7 @@
 namespace llm
 
 @derive(Copy, Eq)
-pub enum Action { Deliver, Next, Retry, Compact, Fallback, Limit, Fail, Interrupt }
+pub enum Action { Deliver, Next, Retry, Compact, Limit, Fail, Interrupt }
 
 pub struct Outcome {
     pub action: Action = .Deliver
@@ -67,7 +67,7 @@ priv fn Recovery.reduce(mut state: Recovery, model: std.json.Value) -> bool {
     true
 }
 
-priv fn llm_fallback_marker(message: str) -> bool {
+priv fn llm_permanent_error(message: str) -> bool {
     strings.contains_any(std.text.ascii_lower_str(message), [
         "insufficient_quota", "exceeded your current quota", "quota exceeded", "quota_exceeded",
         "billing", "credit balance", "credits exhausted", "insufficient credits", "payment required",
@@ -75,25 +75,6 @@ priv fn llm_fallback_marker(message: str) -> bool {
         "permission_denied", "permission denied", "usage_limit_reached", "usage limit exceeded",
         "no allowed providers", "no endpoints found", "not available in your region",
     ])
-}
-
-pub fn allows_fallback(failure: std.json.Value) -> bool {
-    json.bool(failure, "fallback") || llm_fallback_marker(json.str(failure, "error"))
-}
-
-priv fn llm_fallback_reason(message: str) -> str {
-    let lines = std.text.lines(message.trim())
-    let reason = ""
-    let count = 0u64
-    for line in lines {
-        for ch in line.chars() {
-            if count == 500 { break }
-            reason.push_char(ch)
-            count += 1
-        }
-        break
-    }
-    strings.or_else(reason, "LLM request failed")
 }
 
 priv fn llm_unreachable(error: std.json.Value) -> bool {
@@ -179,13 +160,7 @@ priv fn llm_retry(mut state: Recovery, model: std.json.Value, failure: std.json.
         result.action = .Compact
         return result
     }
-    if allows_fallback(failure) {
-        state.reset_step()
-        result.action = .Fallback
-        result.notice = llm_fallback_reason(message)
-        return result
-    }
-    if !(json.get(item, "retryable").as_bool() ?? true) || kind == "invalid_request" || kind == "auth"
+    if llm_permanent_error(message) || !(json.get(item, "retryable").as_bool() ?? true) || kind == "invalid_request" || kind == "auth"
         || std.text.ascii_lower_str(message).contains("invalid assistant message: content or tool_calls must be set") {
         return result
     }

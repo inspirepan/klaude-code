@@ -71,12 +71,9 @@ priv fn mcp_work(move response: Option<std.json.Value>) -> ToolWork {
 priv fn Chat.vision_request(c: Chat, args: std.json.Value, config: std.json.Value) -> ToolWork needs { Engine } {
     let image = files.prepare_look_at(args, c.session.cwd, c.session.id)
     if json.str(image, "status") != "success" { return .Ready(image) }
-    let model = std.json.Value.Null
-    for candidate in cfg.role_choices(config, "fast", c.model.current) {
-        if json.bool(candidate, "supports_vision") { model = candidate.clone(); break }
-    }
-    if model.is_null() {
-        return .Ready(tool_error("<tool_use_error>No vision-capable fast model is available. Configure a multimodal model under \u{60}fast_model\u{60} in klaude-config.yaml.</tool_use_error>"))
+    let model = cfg.role_model(config, "fast", c.model.current)
+    if !json.bool(model, "supports_vision") {
+        return .Ready(tool_error("<tool_use_error>No vision-capable light model is available. Configure a multimodal model under \u{60}fast_model\u{60} in klaude-config.yaml.</tool_use_error>"))
     }
     let text = acp.text_block("Fully describe this image, then answer the following question:\n\n${json.str(args, "question")}")
     let parts: Vec<std.json.Value> = [text]

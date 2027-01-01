@@ -141,6 +141,10 @@ priv fn tui_copy_command(mut ui: Tui, args: str, now: u64) needs { std.sys.Env, 
 priv fn tui_model_command(mut ui: Tui, query: str) -> Action {
     let models = json.array(ui.status, "models")
     if models.len() == 0 || query != "" { return .Command(.Model(.Search(query.clone()))) }
+    if !json.array(ui.status, "subagents").is_empty() {
+        tui_roles(mut ui, "main")
+        return .None
+    }
     let picker = tui_models(models, "", ui.live.model.selector)
     tui_menu(mut ui, picker)
     .None
@@ -148,6 +152,12 @@ priv fn tui_model_command(mut ui: Tui, query: str) -> Action {
 
 pub fn filtered_models(mut ui: Tui, rows: Vec<std.json.Value>, query: str, speed: str) {
     let picker = tui_models(rows, query, ui.live.model.selector)
+    if !json.array(ui.status, "subagents").is_empty() {
+        picker.kind = .Roles
+        picker.parent_role = "main"
+        picker.allow_save = false
+        tui_restore_speed(mut picker)
+    }
     if speed != "" { picker.speed = speed.clone() }
     tui_menu(mut ui, picker)
 }
@@ -175,10 +185,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
         "stop" => return .Command(.Stop)
         "config" => return tui_foreground(.Config, args)
         "refresh-terminal" => ui.screen.replay = true
-        "model" => {
-            if args != "" || json.array(ui.status, "subagents").is_empty() { return tui_model_command(mut ui, args) }
-            tui_roles(mut ui, "main")
-        }
+        "model" => return tui_model_command(mut ui, args)
         "login" | "logout" => {
             let field = "${name}_providers"
             if args != "" || !json.has(ui.status, field) {
@@ -197,8 +204,12 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
             else { tui_message(mut ui, "no configured providers to manage.", false) }
         }
         "sub-agent-model" => {
-            if json.array(ui.status, "subagents").is_empty() { tui_message(mut ui, "no roles available.", true) }
-            else { tui_roles(mut ui, if args == "" { "finder" } else { args }) }
+            let roles = json.array(ui.status, "subagents")
+            let focus = if args == "" { "finder" } else { args }
+            if roles.is_empty() { tui_message(mut ui, "no roles available.", true) }
+            else if roles.find({ row => json.str(row, "role") == focus || role_label(json.str(row, "role")) == focus }) is .Some(row) {
+                tui_roles(mut ui, json.str(row, "role"))
+            } else { tui_message(mut ui, "No editable role named '$focus'.", true) }
         }
         "tasks" if args == "" => open_tasks(mut ui)
         "tasks" => return .Command(.Tasks(.Line(args.clone())))
@@ -233,7 +244,7 @@ priv fn tui_command_during_turn(name: str) -> bool {
 
 priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if ui.picker.kind == .Roles { return tui_roles_key(mut ui, key, now) }
+    if ui.picker.kind == .Roles { return tui_roles_key(mut ui, key) }
     if ui.picker.kind == .Providers {
         let result = TuiPick.Changed
         if key is .Text(chars) {
@@ -244,14 +255,14 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
         } else { result = tui_provider_key(mut ui.picker, key) }
         if result == .Changed { return .None }
         let action: Action = if result == .Accept { .Command(.Providers(tui_provider_save(ui.picker))) } else { .None }
-        tui_panel_back(mut ui)
+        tui_dismiss(mut ui)
         if result == .Cancel && ui.surface == .Prompt { tui_message(mut ui, "(cancelled)", false) }
         return action
     }
     match tui_pick_key(mut ui.picker, key) {
         .Changed => return .None
         .Cancel => {
-            tui_panel_back(mut ui)
+            tui_dismiss(mut ui)
             return .None
         }
         .Accept => ()
@@ -260,14 +271,11 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
     let kind = ui.picker.kind
     let save = ui.picker.save_default
     let speed = ui.picker.speed.clone()
-    let target = ui.picker.target.clone()
     let efforts = ui.picker.efforts.clone()
-    tui_panel_back(mut ui)
+    tui_dismiss(mut ui)
     match kind {
-        .Policy => return .Command(.Subagent { target, selector: item.id })
         .Model => {
             let selector = tui_model_selector(item, speed)
-            if target != "" { return .Command(.Subagent { target, selector }) }
             return .Command(.Model(.Select(ModelSelection {
                 selector, save_default: save, model_efforts: efforts, speed, effort: if item.data is .Model(model) { model.effort.clone() } else { "" }
             })))

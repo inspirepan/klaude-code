@@ -95,7 +95,7 @@ klaude -m sonnet              # Choose by name
 klaude -m sonnet@anthropic    # Choose a specific provider
 ```
 
-If a model query has several matches, Klaude opens a filtered picker. Use `Ctrl-L` for a quick switch or `/model` to see the active model, effort and source for every role. `/sub-agent-model` opens the same panel at Finder.
+If a model query has several matches, Klaude opens a filtered picker. Press `Ctrl-L` or run `/model` to choose the main model. Use ↑/↓ to browse models, ← to choose another role, → to adjust reasoning effort, and Tab to switch speed. `/sub-agent-model` opens at Finder.
 
 The model catalog comes from your installed version and configuration. Use `klaude models` to check availability.
 
@@ -170,7 +170,7 @@ Set `metadata.klaude-command` to `"true"` in a skill’s YAML frontmatter to acc
 
 ## Configure providers and models
 
-Run `klaude config` to edit `~/.klaude/klaude-config.yaml`. You can add providers, override built-in models, and set model fallback lists.
+Run `klaude config` to edit `~/.klaude/klaude-config.yaml`. You can add providers, override built-in models, and choose one model per role.
 
 Run `klaude config show` to inspect effective role bindings and `klaude config validate` to check your settings. The agent can read `klaude://help` for the installed version's configuration reference and `klaude://models` for available models.
 

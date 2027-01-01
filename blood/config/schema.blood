@@ -44,25 +44,14 @@ pub fn format_preference(v: std.json.Value) -> str {
     std.text.join(cfg_strings(v), " > ")
 }
 
-pub fn prioritize(current: std.json.Value, selected: str) -> std.json.Value {
-    let name = selected.trim()
-    if name == "" { return current.clone() }
-    if !current.is_array() && (current.is_null() || current.as_str() == .Some(name.clone())) { return json.s(name) }
-    let values: Vec<std.json.Value> = [json.s(name)]
-    for item in cfg_strings(current) {
-        if item != name { values.push(json.s(item)) }
-    }
-    json.arr(values)
-}
-
 priv fn cfg_preference(value: std.json.Value, path: str) -> std.json.Value fails { Invalid } {
     if !value.is_str() && !value.is_array() && !value.is_null() {
         fail Invalid { detail: "$path: Input should be a valid string or list" }
     }
     let names = cfg_strings(value)
     if names.is_empty() { return .Null }
-    if value.is_str() { return json.s(names[0]) }
-    cfg_list(names)
+    // Read only the first non-empty selector from legacy lists.
+    json.s(names[0])
 }
 
 priv fn cfg_fields(group: str) -> Vec<str> {

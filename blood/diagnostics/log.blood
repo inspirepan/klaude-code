@@ -42,13 +42,13 @@ pub fn action(kind: str) needs { std.Log } {
     }
 }
 
-pub fn request(id: str, model: std.json.Value, purpose: llm.Inference, candidate: u64, retries: u64) needs { std.Log } {
+pub fn request(id: str, model: std.json.Value, purpose: llm.Inference, retries: u64) needs { std.Log } {
     if !std.Log.enabled(.Debug, "LLM_CONFIG") { return }
     let label = "$purpose"
     let protocol = if llm.protocol_of(model) == .Unknown { "unknown" } else { json.str(model, "protocol") }
     std.Log.log(.Debug, "LLM_CONFIG", "request.start", [
         .Str("request_id", id), .Str("purpose", label), .Str("protocol", protocol),
-        .Uint("candidate", candidate), .Uint("retries", retries)
+        .Uint("retries", retries)
     ])
 }
 

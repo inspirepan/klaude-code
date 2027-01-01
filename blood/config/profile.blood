@@ -57,15 +57,15 @@ priv fn cfg_profile(builtin: std.json.Value, user: std.json.Value, providers: Ve
     defaults
 }
 
-pub fn role_choices(config: std.json.Value, agent: str, parent: std.json.Value, reset: bool = false) -> Vec<std.json.Value> {
+pub fn role_model(config: std.json.Value, agent: str, parent: std.json.Value, reset: bool = false) -> std.json.Value {
     let role = cfg_role(agent)
-    if !reset { return candidates(config, "", role, parent) }
+    if !reset { return resolve_model(config, "", role, parent) }
     let defaults = json.get(config, "_builtin")
     let pref = role_preference(defaults, role)
     let choices = preference_candidates(config, pref)
-    if role == "main_model" || !choices.is_empty() { return choices }
-    if parent.is_object() { return [parent.clone()] }
-    candidates(config, "", "main")
+    if role == "main_model" || !choices.is_empty() { return choices.get(0) ?? .Null }
+    if parent.is_object() { return parent.clone() }
+    resolve_model(config, "", "main")
 }
 
 pub fn role_rows(config: std.json.Value, parent: std.json.Value) -> Vec<std.json.Value> {
@@ -73,11 +73,9 @@ pub fn role_rows(config: std.json.Value, parent: std.json.Value) -> Vec<std.json
     let targets: Vec<str> = ["main", "fast", "compact"]
     targets.append_cloned(model_roles())
     for role in targets {
-        let choices = role_choices(config, role, parent)
-        let first = choices.get(0) ?? .Null
+        let first = role_model(config, role, parent)
         let active = if role == "main" && parent.is_object() { parent } else { first }
-        let reset = role_choices(config, role, parent, true)
-        let base = reset.get(0) ?? .Null
+        let base = role_model(config, role, parent, true)
         let pin = role_preference(json.get(config, "_pins"), role)
         let fixed = role == "general-purpose-fork-context"
         let origin = if role == "main" && parent.is_object() && json.str(active, "selector") != json.str(first, "selector") { "session" }

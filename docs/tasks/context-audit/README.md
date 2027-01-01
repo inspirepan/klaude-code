@@ -6,7 +6,22 @@
 2. `blood/tui/panels.blood` 统一模型、角色与 Provider 面板。子角色变更只刷新菜单，主会话保留提示词。`blood/config/commands.blood` 支持 show、set、reset、validate。
 3. `blood/runtime/resources.blood` 与 `assets/help/` 提供 `klaude://` 资源。模型列表和自定义选型建议移出 Agent 工具定义。停止分发配置技能，旧版仅隐藏与同步记录一致的副本。
 4. 已通过 `make blood-check`、647 项原生测试、174 项集成与上下文测试、15 项契约与模型目录测试。模拟 ACP 验证模型热更新前后 Agent 定义相同，以及 Finder 固定值与单次覆盖。宽窄伪终端、发行包、Wheel 和临时副本安装测试通过。
-5. 未覆盖用户安装或修改个人配置。后续可在新版 T3 会话中检查角色选择和实际 Prompt Cache 命中情况，尚未调用真实模型。
+5. Git 提交 `6002a9639` 已执行 `make install-cli`。安装后二进制、帮助文件比对与配置校验通过。未修改个人配置，未在真实服务端测缓存命中。
+
+## 备用屏幕选择面板
+
+1. `blood/tui/dialog.blood` 和 `choices.blood` 统一选择面板布局。Provider 编辑显示未保存状态。
+2. `blood/tui/model_panel.blood` 与 `panels.blood` 提供角色、模型、推理三栏。`/model` 与 Ctrl-L 默认选中主对话模型，左右切列，上下选项，Tab 切速度。窄屏显示焦点列。
+3. 角色列表隐藏压缩和上下文分叉。`light` 沿用 `fast_model`。左栏显示已生效模型，预览不更新左栏。三栏底部只保留一行提示。服务商管理用 `/manage-providers`。
+4. `make blood-check`、654 项原生测试、12 项契约与注释测试通过。伪终端验证了角色名称、速度、服务商分组和独立管理入口。临时配置验证了 `light` 保存到 `fast_model`。
+5. 已执行 `make install-cli`，安装比对与配置校验通过。40、68、108 列伪终端检查了最终版本。下次启动可用 Ctrl-L 体验。
+
+## 单模型选择
+
+1. `blood/config/schema.blood` 兼容旧列表的第一个非空值。读取不改文件，配置写入改用单值。`blood/config/resolve.blood` 为每次执行确定一个模型。
+2. `blood/runtime/` 主对话、子 Agent、标题和压缩不再因请求失败切换模型。保留同模型重试、上下文溢出恢复和历史事件读取。
+3. 通过 `make blood-check`、654 项原生测试、177 项集成测试和 15 项契约、注释与模型目录测试。模拟额度耗尽时没有第二个请求，503 后重试原模型。临时配置验证 Ctrl-S 覆盖旧列表。
+4. 已执行 `make install-cli`，安装文件比对和配置校验通过，个人配置未改。重启 CLI 或 ACP 进程后生效。
 
 ## 编辑歧义给出位置，运行中可预约压缩
 

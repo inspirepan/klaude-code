@@ -137,28 +137,24 @@ pub fn disabled_reason(config: std.json.Value, provider: str, name: str) -> str 
 }
 
 pub fn resolution_error(config: std.json.Value, pref: std.json.Value) -> str {
-    if cfg_has_removed(pref) { return cfg_removed_error() }
-    let selectors = cfg_strings(pref)
-    if selectors.is_empty() { return "No model specified. Set main_model in the config or pass --model." }
-    let detail = "no available candidates"
-    for selector in selectors {
-        let query = cfg_split(selector)
-        if query.error != "" { detail = query.error; continue }
-        if !preference_candidates(config, json.s(selector)).is_empty() { return "" }
-        detail = "Unknown model: $selector"
-        if query.provider == "" { continue }
+    let selector = pref.as_str() ?? ""
+    if selector == "" { return "No model specified. Set main_model in the config or pass --model." }
+    let query = cfg_split(selector)
+    if cfg_removed(query.provider) { return cfg_removed_error() }
+    if query.error != "" { return query.error.clone() }
+    if !preference_candidates(config, pref).is_empty() { return "" }
+    if query.provider != "" {
         for p in json.array(config, "provider_list") {
             if !cfg_provider_matches(p, query.provider) { continue }
             let name = json.str(p, "provider_name")
-            if json.bool(p, "disabled") { detail = "Provider '$name' is disabled for: $selector"; break }
-            if cfg_missing_credentials(p) { detail = "Provider '$name' is not available (missing credentials) for: $selector"; break }
+            if json.bool(p, "disabled") { return "Provider '$name' is disabled for: $selector" }
+            if cfg_missing_credentials(p) { return "Provider '$name' is not available (missing credentials) for: $selector" }
             if cfg_resolve_in(p, query.name) is .Some(found) && json.bool(found.model, "disabled") {
-                detail = "Model '${query.name}' is disabled in provider '$name' for: $selector"
-                break
+                return "Model '${query.name}' is disabled in provider '$name' for: $selector"
             }
         }
     }
-    detail
+    "Unknown model: $selector"
 }
 
 pub fn model_warnings(config: std.json.Value) -> Vec<str> {
@@ -173,19 +169,12 @@ pub fn model_warnings(config: std.json.Value) -> Vec<str> {
         let detail = resolution_error(config, pref)
         if detail == "" { continue }
         let name = format_preference(pref)
-        let fallback = "falling back to the main model"
         if role == "main_model" {
             if pref.is_null() { return [detail] }
-            let main = candidates(config, "", role)
-            if main.is_empty() { return ["main_model '$name' could not be resolved: $detail"] }
-            fallback = "using '${json.str(main[0], "selector")}'"
-        } else {
-            let builtin = role_preference(json.get(config, "_builtin"), role)
-            if pref == builtin { continue }
-            let candidates = preference_candidates(config, builtin)
-            if !candidates.is_empty() { fallback = "using builtin default '${json.str(candidates[0], "selector")}'" }
+            return ["main_model '$name' could not be resolved: $detail"]
         }
-        warnings.push("$role '$name' is unavailable ($detail); $fallback. Run `klaude config` to update it.")
+        if pref == role_preference(json.get(config, "_builtin"), role) { continue }
+        warnings.push("$role '$name' is unavailable ($detail); using the main model. Run `klaude config` to update it.")
     }
     warnings
 }

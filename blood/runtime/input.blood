@@ -205,7 +205,6 @@ pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.
 
 pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     if !c.turn.accept(.Begin) { return }
-    c.model.index = 0
     let previous = sessions.last_usage(c.session.history)
     c.run = ReplyRun {
         started: kc.now(), first_line: c.session.history.len(), baseline: json.get(c.session.meta, "file_change_summary"),

@@ -2,13 +2,17 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiMenu {
-    Roles, Policy, Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Operation, Logout, Login
+    Roles, Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Operation, Logout, Login
 }
+
+@derive(Copy, Eq)
+priv enum ModelColumn { Role, Model, Effort }
 
 priv struct ModelOption {
     name: str
     effort: str
     default_effort: str
+    speed: str = ""
     efforts: Vec<str>
     speeds: Vec<str>
 }
@@ -56,10 +60,10 @@ priv struct TuiPicker {
     save_default: bool = false
     allow_save: bool = true
     efforts: Map<str, str> = Map<str, str>.new()
-    target: str = ""
     parent_role: str = ""
-    draft: Option<TuiItem> = .None
+    column: ModelColumn = .Model
     split: u64 = 0
+    enabled: Vec<str> = []
 }
 
 priv fn tui_search_key(text: str) -> str {
@@ -103,15 +107,16 @@ priv fn tui_matches(kind: TuiMenu, item: TuiItem, tokens: Vec<str>, fallback: bo
 }
 
 priv fn tui_filter(mut picker: TuiPicker) {
+    let kind = if picker.kind == .Roles { TuiMenu.Model } else { picker.kind }
     let tokens = std.text.lower(picker.query.text).split_whitespace()
     picker.visible = []
     picker.top = 0
     let selected = picker.items.len()
     for fallback in [false, true] {
-        if fallback && (picker.kind != .Model || !picker.visible.is_empty()) { break }
+        if fallback && (kind != .Model || !picker.visible.is_empty()) { break }
         for i in 0..picker.items.len() {
             let item = picker.items[i]
-            if !tui_matches(picker.kind, item, tokens, fallback) { continue }
+            if !tui_matches(kind, item, tokens, fallback) { continue }
             if !item.disabled && (selected == picker.items.len() || (tokens.is_empty() && item.current)) {
                 selected = picker.visible.len()
             }
@@ -162,6 +167,7 @@ priv fn tui_models(rows: Vec<std.json.Value>, query: str, current: str) -> TuiPi
             disabled: json.bool(row, "disabled"), current: is_current,
             data: .Model(.{
                 name, effort: json.str(row, "effort"), default_effort: json.str(row, "default_effort"),
+                speed: if is_current { json.str(row, "speed") } else { "" },
                 efforts: json.strings(row, "supported_efforts"), speeds: json.strings(row, "supported_speeds")
             })
         })
@@ -180,6 +186,8 @@ priv fn tui_model_step(mut picker: TuiPicker, key: TuiKey) {
         let i = speeds.index_of(picker.speed) ?? speeds.len()
         picker.speed = if i == speeds.len() { speeds[0].clone() }
             else if i + 1 == speeds.len() { "" } else { speeds[i + 1].clone() }
+        model.speed = picker.speed.clone()
+        picker.items[picker.visible[picker.selected]].data = .Model(move model)
         return
     }
     let choices = model.efforts

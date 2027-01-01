@@ -11,7 +11,7 @@ test "profiles resolve enabled providers, preserve user pins and inherit the liv
         let auto = cfg_merge(builtin, json.obj([]), .Null, "test")
         assert json.str(auto, "main_model") == "gpt-6.2-sol@chatgpt"
         assert json.str(auto, "fast_model") == "gpt-6-luna@chatgpt"
-        let parent = candidates(auto, "other-main", "main")[0]
+        let parent = resolve_model(auto, "other-main", "main")
         let rows = role_rows(auto, parent)
         assert json.str(rows[2], "selector") == "other-main@other"
         assert json.str(rows[3], "selector") == "gpt-6-luna@chatgpt"

@@ -3,9 +3,8 @@ namespace runtime
 pub enum ModelChange { None, Reload, Select(str) }
 
 pub struct ModelChoice {
-    pub candidates: Vec<std.json.Value> = []
+    pub base: std.json.Value = .Null
     pub current: std.json.Value = .Null
-    pub index: u64 = 0
     pub effort: str = ""
     pub speed: str = ""
     pub pending: ModelChange = .None
@@ -20,11 +19,10 @@ pub fn ModelChoice.queued(m: ModelChoice) -> str {
 }
 
 pub fn Chat.select(mut c: Chat, config: std.json.Value, selector: str) -> bool {
-    let candidates = cfg.candidates(config, selector, c.session.agent)
-    if candidates.is_empty() { return false }
-    if !c.model.candidates.is_empty() { c.aux.warmer.cancel("model changed") }
-    let current = candidates[0].clone()
-    c.model = ModelChoice { candidates: move candidates, current: move current }
+    let selected = cfg.resolve_model(config, selector, c.session.agent)
+    if selected.is_null() { return false }
+    if !c.model.base.is_null() { c.aux.warmer.cancel("model changed") }
+    c.model = ModelChoice { base: selected.clone(), current: move selected }
     if selector != "" {
         json.set(mut c.session.meta, "model_config_name", json.s(selector))
         json.set(mut c.session.meta, "model_from_role", json.b(false))
@@ -140,10 +138,10 @@ pub fn acp_validate_initial(changes: Vec<std.json.Value>) -> str {
 
 pub fn Chat.chosen(c: Chat, config: std.json.Value) -> std.json.Value {
     if c.model.pending is .Select(selector) {
-        let matches = cfg.candidates(config, selector, c.session.agent)
-        if !matches.is_empty() { return matches[0].clone() }
+        let selected = cfg.resolve_model(config, selector, c.session.agent)
+        if !selected.is_null() { return move selected }
     }
-    if !c.model.candidates.is_empty() { return c.model.candidates[0].clone() }
+    if !c.model.base.is_null() { return c.model.base.clone() }
     c.model.current.clone()
 }
 
@@ -164,8 +162,8 @@ pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Valu
         "speed" => model_variant(model, cfg.effective_effort(model), value)
         _ => return "Unknown config option"
     }
-    let candidates = cfg.candidates(config, selector, c.session.agent)
-    if candidates.is_empty() { return "Model is unavailable: $selector" }
+    let selected = cfg.resolve_model(config, selector, c.session.agent)
+    if selected.is_null() { return "Model is unavailable: $selector" }
     if c.busy() {
         c.model.pending = .Select(selector.clone())
         json.set(mut c.session.meta, "model_config_name", json.s(selector))
@@ -174,8 +172,8 @@ pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Valu
         let _ = c.select(config, selector)
         c.run.prompt.system = ""
     }
-    json.set(mut c.session.meta, "model_effort", json.s(cfg.effective_effort(candidates[0])))
-    json.set(mut c.session.meta, "model_speed", json.s(cfg.effective_speed(candidates[0])))
+    json.set(mut c.session.meta, "model_effort", json.s(cfg.effective_effort(selected)))
+    json.set(mut c.session.meta, "model_speed", json.s(cfg.effective_speed(selected)))
     json.set(mut c.session.meta, "model_effort_recorded", json.b(true))
     c.session.dirty = true
     ""

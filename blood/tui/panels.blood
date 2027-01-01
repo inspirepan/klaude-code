@@ -1,38 +1,8 @@
 namespace tui
 
-priv fn tui_panel(theme: TuiTheme, size: TuiSize, title: str, items: Vec<str>, focus: u64,
-                  detail: Vec<str>, hints: Vec<str>) -> Vec<str> {
-    let width = size.cols.saturating_sub(4)
-    let split = width >= 94 && !detail.is_empty()
-    let left = if split { width * 3 / 5 } else { width }
-    let footer = tui_min(hints.len(), size.rows.saturating_sub(5))
-    let extra = if split { 0u64 } else { tui_min(detail.len(), size.rows.saturating_sub(footer + 6)) }
-    let capacity = tui_max(1, size.rows.saturating_sub(3 + footer + extra))
-    let start = tui_min(focus.saturating_sub(capacity / 2), items.len().saturating_sub(capacity))
-    let count = tui_min(capacity, tui_max(items.len(), if split { detail.len() } else { 0u64 }))
-    let body: Vec<str> = []
-    for i in 0..count {
-        let row = items.get(start + i) ?? ""
-        if split {
-            let sep = tui_paint(theme, .Rule, " │ ")
-            body.push("${tui_pad(row, left)}$sep${detail.get(i) ?? ""}")
-        } else { body.push(move row) }
-    }
-    for i in 0..extra { body.push(detail[i].clone()) }
-    for i in 0..footer { body.push(tui_paint(theme, .Grey, hints[i])) }
-    if size.rows < 4 { return [tui_clip(items.get(focus) ?? title.clone(), size.cols)] }
-    tui_border(theme, size.cols, title, body)
-}
-
-priv fn tui_panel_back(mut ui: Tui) {
-    let role = ui.picker.parent_role.clone()
-    if role == "" { tui_dismiss(mut ui) }
-    else { tui_roles(mut ui, role) }
-}
-
-priv fn tui_role_label(role: str) -> str {
+pub fn role_label(role: str) -> str {
     match role {
-        "general-purpose-fork-context" => "fork"
+        "fast" => "light"
         "general-purpose" => "general"
         "code-maintenance-reviewer" => "maintenance"
         "code-reviewer" => "reviewer"
@@ -40,14 +10,15 @@ priv fn tui_role_label(role: str) -> str {
     }
 }
 
+priv fn tui_role_index(rows: Vec<std.json.Value>, role: str) -> u64 {
+    for i in 0..rows.len() { if json.str(rows[i], "role") == role { return i } }
+    0
+}
+
 priv fn tui_roles(mut ui: Tui, focus: str) {
-    let picker = TuiPicker { kind: .Roles, title: "models" }
-    for row in json.array(ui.status, "subagents") {
-        let id = json.str(row, "role")
-        if id == "" { continue }
-        picker.items.push(TuiItem { id: id.clone(), label: tui_role_label(id), current: id == focus })
-    }
-    tui_filter(mut picker)
+    let roles = json.array(ui.status, "subagents")
+    if roles.is_empty() { tui_dismiss(mut ui); return }
+    let picker = tui_role_picker(ui, roles[tui_role_index(roles, focus)])
     tui_menu(mut ui, picker)
 }
 
@@ -63,153 +34,76 @@ priv fn tui_role_picker(ui: Tui, row: std.json.Value) -> TuiPicker {
         }
     }
     let picker = tui_models(rows, "", current)
+    picker.kind = .Roles
     picker.parent_role = role.clone()
-    picker.title = "models / $role"
-    if role != "main" {
-        picker.target = role.clone()
-        picker.allow_save = false
-        let preset = !json.bool(row, "pinned") || json.str(row, "source") == "fallback"
-        if preset { for item in mut picker.items { item.current = false } }
-        let detail = strings.or_else(json.str(row, "default_selector"), "follow main")
-        picker.items.insert(0, TuiItem { id: "__default__", label: "Use default · $detail", current: preset }) ?? ()
-        tui_filter(mut picker)
-    }
+    picker.allow_save = false
     picker
 }
 
-priv fn tui_policy(status: std.json.Value, role: str, provider: bool) -> TuiPicker {
-    let key = if provider { "preferred_provider" } else { "model_profile" }
-    let current = json.str(status, key)
-    let picker = TuiPicker { kind: .Policy, title: "models / $key", target: key.clone(), parent_role: role.clone() }
-    if provider {
-        picker.items.push(TuiItem { id: "__default__", label: "Automatic · prefer ChatGPT", current: current == "" })
-        for row in json.array(status, "providers") {
-            let id = json.str(row, "name")
-            picker.items.push(TuiItem { id: id.clone(), label: id.clone(), current: current == id, disabled: json.bool(row, "disabled") })
-        }
-    } else {
-        for pair in [("auto", "Use provider recommendations"), ("inherit", "Follow the main model"), ("custom", "Use configured fallback lists")] {
-            picker.items.push(TuiItem { id: pair.0.clone(), label: pair.0.clone(), detail: pair.1.clone(), current: current == pair.0 })
-        }
-    }
-    tui_filter(mut picker)
-    picker
-}
-
-priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
-    let focus = ui.picker.selected
-    let theme = ui.style.theme
-    let profile = json.str(ui.status, "model_profile")
-    let provider = strings.or_else(json.str(ui.status, "preferred_provider"), "automatic")
-    let title = "models · $profile · $provider"
-    let data = json.array(ui.status, "subagents")
-    let rows: Vec<str> = []
-    let detail: Vec<str> = []
-    let width = size.cols.saturating_sub(4)
-    if width >= 94 { width = width * 3 / 5 }
-    let short = width < 48
-    for i in 0..data.len() {
-        let row = data[i]
-        let role = json.str(row, "role")
-        let selected = i == focus
-        let origin = json.str(row, "source")
-        let name = strings.or_else(json.str(row, "label"), "unavailable")
-        let effort = json.str(row, "effort")
-        let selector = json.str(row, "selector")
-        if selected {
-            if ui.picker.draft is .Some(item) {
-                name = item.label.clone()
-                if item.data is .Model(option) { effort = option.effort.clone() }
-                selector = tui_model_selector(item, ui.picker.speed)
-                origin = "draft"
-            }
-            detail.push(tui_paint(theme, .Cyan, tui_single(selector)))
-            detail.push("Default · ${tui_single(json.str(row, "default_selector"))}")
-            detail.push(if json.bool(row, "locked") { "Forks keep the parent model" }
-                else if origin == "fallback" { "Configured model unavailable" }
-                else if origin == "draft" { "Enter to apply · Esc to discard" }
-                else if role == "main" { "↵ session · Ctrl-S default" }
-                else { "$role · $origin" })
-        }
-        let prefix = if selected { "› " } else { "  " }
-        let text = if short && role == "code-maintenance-reviewer" { "maint." } else { tui_role_label(role) }
-        let label = tui_pad(text, if short { 9 } else { 13 })
-        let model = tui_pad(tui_single(name), width.saturating_sub(if short { 19 } else { 34 }))
-        let suffix = if short { effort } else { "${tui_pad(effort, 8)} $origin" }
-        let line = "$prefix$label $model $suffix"
-        rows.push(if selected { tui_paint(theme, .Selected, line) } else { line })
-    }
-    let hints: Vec<str> = if short { ["↑↓ role  ←→ model  [] effort", "↵ edit  r reset  esc back", "a profile  f prefer  p providers"] }
-        else { ["↑↓ role  ←→ model  [ ] effort  ↵ edit/apply  r reset", "a profile  f prefer  p providers  esc back"] }
-    tui_panel(theme, size, title, rows, focus, detail, hints)
-}
-
-priv fn tui_role_action(role: str, item: TuiItem, speed: str, save: bool) -> Action {
-    let selector = tui_model_selector(item, speed)
-    if role != "main" { return .Command(.Subagent { target: role.clone(), selector }) }
-    .Command(.Model(.Select(ModelSelection { selector, save_default: save, model_efforts: Map.new(), speed: speed.clone(),
-        effort: if item.data is .Model(m) { m.effort.clone() } else { "" } })))
-}
-
-priv fn tui_roles_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
-    if key is .Eof | .Ctrl(3) | .Ctrl(12) | .Ctrl(17) { tui_dismiss(mut ui); return .None }
+priv fn tui_roles_key(mut ui: Tui, key: TuiKey) -> Action {
+    if key is .Eof | .Ctrl(3) | .Ctrl(4) | .Ctrl(12) | .Ctrl(17) { tui_dismiss(mut ui); return .None }
+    let roles = json.array(ui.status, "subagents")
+    let role = ui.picker.parent_role.clone()
+    let index = tui_role_index(roles, role)
+    if roles.is_empty() { return .None }
+    let column = ui.picker.column
     if key is .Esc {
-        if ui.picker.draft.is_some() { ui.picker.draft = .None }
+        if column != .Model { ui.picker.column = .Model }
+        else if ui.picker.query.text != "" {
+            let _ = tui_pick_key(mut ui.picker, key)
+            tui_restore_speed(mut ui.picker)
+        }
         else { tui_dismiss(mut ui) }
         return .None
     }
-    if key is .Up | .Down | .PageUp | .PageDown | .Ctrl(14) | .Ctrl(16) {
-        ui.picker.draft = .None
-        let _ = tui_pick_key(mut ui.picker, key)
-        return .None
+    if key is .Ctrl(18) || column == .Role && (key == .Text("r") || key == .Text("R")) {
+        return .Command(.Subagent { target: if role == "main" { "main_model" } else { role }, selector: "__default__" })
     }
-    let row = json.array(ui.status, "subagents").get(ui.picker.selected) ?? return .None
-    let role = json.str(row, "role")
-    if key == .Text("p") || key is .Tab {
-        let picker = tui_provider_menu(ui.status)
-        picker.parent_role = role.clone()
-        tui_menu(mut ui, picker)
-        return .None
-    }
-    if key == .Text("a") || key == .Text("f") {
-        let picker = tui_policy(ui.status, role, key == .Text("f"))
-        tui_menu(mut ui, picker)
-        return .None
-    }
-    if key == .Text("r") || key == .Text("R") {
-        ui.picker.draft = .None
-        return .Command(.Subagent { target: if role == "main" { "main_model" } else { role.clone() }, selector: "__default__" })
-    }
-    if json.bool(row, "locked") { tui_toast(mut ui, "Forks follow the parent", now); return .None }
-    let picker = tui_role_picker(ui, row)
-    if key is .Enter | .Ctrl(19) {
-        if ui.picker.draft is .Some(item) {
-            let action = tui_role_action(role, item, ui.picker.speed, key is .Ctrl(19))
-            ui.picker.draft = .None
-            return action
+    let down = key is .Down | .Ctrl(14) | .PageDown
+    let move_row = down || key is .Up | .Ctrl(16) | .PageUp
+    if column == .Role {
+        if move_row {
+            let n = roles.len()
+            let next = (index + if down { 1 } else { n - 1 }) % n
+            ui.picker = tui_role_picker(ui, roles[next])
+            ui.picker.column = .Role
+        } else if key is .Right | .Enter {
+            ui.picker.column = .Model
         }
-        tui_menu(mut ui, picker)
         return .None
     }
-    let step = key == .Text("[") || key == .Text("]")
-    if !(key is .Left | .Right) && !step { return .None }
-    let active = if ui.picker.draft is .Some(draft) { draft.id.clone() } else { json.str(row, "base_selector") }
-    for i in 0..picker.items.len() {
-        if picker.items[i].id != active { continue }
-        picker.selected = i
-        if ui.picker.draft is .Some(item) { picker.items[i] = item.clone() }
-    }
-    if step {
-        if (tui_chosen(picker) ?? return .None).data is .Model(m) && m.efforts.len() < 2 { return .None }
-        tui_model_step(mut picker, if key == .Text("[") { .Left } else { .Right })
-    } else {
-        tui_focus(mut picker, key is .Right)
-        if picker.selected == 0 && role != "main" { tui_focus(mut picker, key is .Right) }
-    }
-    let next = tui_chosen(picker) ?? return .None
-    if next.data is .Model(_) {
-        ui.picker.speed = if active == next.id { picker.speed.clone() } else { "" }
-        ui.picker.draft = .Some(move next)
+    if key is .Left {
+        ui.picker.column = if column == .Effort { .Model } else { .Role }
+    } else if key is .Right {
+        if tui_chosen(ui.picker) is .Some(item) && item.data is .Model(model) && model.efforts.len() > 1 {
+            ui.picker.column = .Effort
+        }
+    } else if key is .Tab {
+        tui_model_step(mut ui.picker, .Tab)
+    } else if column == .Effort && move_row || key == .Text("[") || key == .Text("]") {
+        tui_model_step(mut ui.picker, if down || key == .Text("]") { .Right } else { .Left })
+    } else if key is .Enter | .Ctrl(19) {
+        let item = tui_chosen(ui.picker) ?? return .None
+        let speed = ui.picker.speed.clone()
+        let selector = tui_model_selector(item, speed)
+        if role != "main" {
+            ui.picker.column = .Model
+            return .Command(.Subagent { target: role, selector })
+        }
+        tui_dismiss(mut ui)
+        return .Command(.Model(.Select(ModelSelection { selector, save_default: key is .Ctrl(19), model_efforts: Map.new(),
+            speed, effort: if item.data is .Model(m) { tui_model_level(m) } else { "" } })))
+    } else if column == .Model {
+        if key == .Text("/") && ui.picker.query.text == "" { return .None }
+        let before = (ui.picker.visible.get(ui.picker.selected) ?? ui.picker.items.len())
+        let _ = tui_pick_key(mut ui.picker, key)
+        if (ui.picker.visible.get(ui.picker.selected) ?? ui.picker.items.len()) != before {
+            tui_restore_speed(mut ui.picker)
+        }
     }
     .None
+}
+
+priv fn tui_restore_speed(mut picker: TuiPicker) {
+    picker.speed = if tui_chosen(picker) is .Some(item) && item.data is .Model(model) { model.speed.clone() } else { "" }
 }

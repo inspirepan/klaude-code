@@ -19,9 +19,10 @@ pub fn ui_preferences(home: str, config: std.json.Value, current: std.json.Value
     let auth = auth.menu_rows(home)
     for key in ["login_providers", "logout_providers"] { json.set(mut result, key, json.get(auth, key)) }
     json.set(mut result, "models", json.arr(ui_model_rows(config, current)))
-    json.set(mut result, "subagents", json.arr(cfg.role_rows(config, current)))
-    json.set(mut result, "model_profile", json.get(config, "model_profile"))
-    json.set(mut result, "preferred_provider", json.get(config, "preferred_provider"))
+    let roles = cfg.role_rows(config, current).filter { row =>
+        json.str(row, "role") != "compact" && !json.bool(row, "locked")
+    }
+    json.set(mut result, "subagents", json.arr(roles))
     json.set(mut result, "model", json.s(runtime.model_key(current)))
     json.set(mut result, "model_name", json.s(json.first(current, ["base_model_name", "model_name"])))
     for key in ["model_label", "provider_name", "provider_label"] {
@@ -77,12 +78,12 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         save = model.save_default
         efforts = model.model_efforts.clone()
     }
-    let options = cfg.candidates(live.settings.config, selector, live.chats[i].session.agent)
-    if selector == "" || options.is_empty() { live.chats[i].notify("model is unavailable: $selector", true); return }
+    let chosen = cfg.resolve_model(live.settings.config, selector, live.chats[i].session.agent)
+    if selector == "" || chosen.is_null() { live.chats[i].notify("model is unavailable: $selector", true); return }
     if save || efforts.len() > 0 {
-        let level = cfg.effective_effort(options[0])
-        if save && level != "" && json.array(options[0], "supported_efforts").len() > 1 {
-            efforts.put(runtime.model_key(options[0]), level)
+        let level = cfg.effective_effort(chosen)
+        if save && level != "" && json.array(chosen, "supported_efforts").len() > 1 {
+            efforts.put(runtime.model_key(chosen), level)
         }
         let saved = cfg.save_preferences(live.home, if save { selector.clone() } else { "" }, efforts)
         if json.has(saved, "error") { live.chats[i].notify(json.str(saved, "error"), true); return }
@@ -153,13 +154,13 @@ priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, act
 }
 
 priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if role == "model_profile" || role == "preferred_provider" || role == "main_model" {
+    if role == "main_model" {
         let config = cfg.change_setting(live.home, role, if selector == "__default__" { .None } else { .Some(selector.clone()) })
         preference_update(mut live, i, config, "$role updated", false)
-        if role == "main_model" && !json.has(config, "error") {
-            let defaults = cfg.candidates(config, "", "main")
-            if !defaults.is_empty() {
-                live.chats[i].model.pending = .Select(json.str(defaults[0], "selector"))
+        if !json.has(config, "error") {
+            let defaults = cfg.resolve_model(config, "", "main")
+            if !defaults.is_null() {
+                live.chats[i].model.pending = .Select(json.str(defaults, "selector"))
                 live.apply_preferences(i)
             }
         }
@@ -171,7 +172,8 @@ priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) ne
     }
     let config = cfg.set_model(live.home, role, selector)
     let label = if selector == "__default__" { "(use default behavior)" } else { selector.clone() }
-    preference_update(mut live, i, config, "${role.trim_matches("_")} model: $label (saved in ~/.klaude/klaude-config.yaml)", false)
+    let name = tui.role_label(role.trim_matches("_"))
+    preference_update(mut live, i, config, "$name model: $label (saved in ~/.klaude/klaude-config.yaml)", false)
 }
 
 priv fn ui_run_program(mut live: runtime.Live, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, action: tui.Foreground)

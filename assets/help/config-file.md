@@ -4,7 +4,7 @@ Path: `~/.klaude/klaude-config.yaml` (open with `klaude config`). An example is 
 
 ## Model settings
 
-Use klaude config show to inspect defaults. Live sessions can override the main model. Choose model_profile auto (default, preferred_provider then ChatGPT then another available provider), inherit (follow the main model), or custom (builtin role lists). Explicit role settings take precedence. Forks inherit the live parent unless the individual Agent call specifies a model.
+Use klaude config show to inspect defaults. Live sessions can override the main model. Choose model_profile auto (default, preferred_provider then ChatGPT then another available provider), inherit (follow the main model), or custom (built-in role defaults). Explicit role settings take precedence. Forks inherit the live parent unless the individual Agent call specifies a model.
 
     klaude config set model_profile auto
     klaude config set preferred_provider chatgpt
@@ -15,11 +15,11 @@ Use klaude config show to inspect defaults. Live sessions can override the main 
 ## Example
 
 ```yaml
-main_model: [sonnet, gpt-6.2-sol] # selectors are tried in order
+main_model: sonnet@anthropic
 fast_model: haiku
 compact_model: gemini-flash
 sub_agent_models:
-  finder: [haiku, gemini-flash]
+  finder: haiku
   code-reviewer: opus
 theme: dark
 provider_list:
@@ -80,10 +80,11 @@ provider_list:
 
 | Form | Example | Behavior |
 |------|---------|----------|
-| Unqualified | `sonnet` | Tries matching available providers in `provider_list` order |
+| Unqualified | `sonnet` | Uses the first available match in `provider_list` order |
 | Provider-qualified | `sonnet@anthropic` | Selects a specific provider |
 | Variant | `opus:max` | Selects a configured model variant |
-| Preference list | `[sonnet, gpt-6.2-sol]` | Tries each selector and its matching providers in order |
+
+Set one selector per role. Legacy lists use the first non-empty selector and become single values on the next configuration write. A failed request never switches to another model or provider.
 
 Use `klaude models` for configured available models and role bindings, or `klaude models --all` to include disabled models and unavailable providers. `klaude models --json --all` provides machine-readable output. These inspect local configuration; availability is not a live API check.
 

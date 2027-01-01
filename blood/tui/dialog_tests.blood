@@ -1,0 +1,111 @@
+namespace tui
+
+test "model panel marks one active model and one focused column across filters" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
+        ui.viewport.active = true
+        ui.screen.size = TuiSize { cols: 112, rows: 28 }
+        let _ = tui_picker_key(mut ui, .Down, 0)
+        let frame = tui_prompt(mut ui)
+        let text = tui_plain(std.text.join(frame.lines, "\n"))
+        assert text.contains("sol ✓") && text.contains("› d") && !text.contains("tab speed")
+        assert text.contains("Role") && text.contains("Models") && text.contains("Effort")
+        let _ = tui_picker_key(mut ui, .Text("notfound"), 0)
+        let empty = tui_prompt(mut ui)
+        assert empty.lines.len() == frame.lines.len()
+        let message = tui_plain(std.text.join(empty.lines, "\n"))
+        assert message.contains("No matches") && message.contains("esc clear")
+        assert tui_picker_key(mut ui, .Enter, 0) is .None
+        let _ = tui_picker_key(mut ui, .Esc, 0)
+        assert ui.picker.visible.len() == 3 && ui.picker.selected == 0
+        let _ = tui_picker_key(mut ui, .Right, 0)
+        let _ = tui_picker_key(mut ui, .Up, 0)
+        let preview = tui_plain(std.text.join(tui_prompt(mut ui).lines, "\n"))
+        assert preview.contains("› medium") && preview.contains("tab speed")
+        let _ = tui_picker_key(mut ui, .Esc, 0)
+        assert ui.picker.column == .Model && ui.picker.parent_role == "finder"
+    }
+}
+
+test "model panel keeps a stable frame across columns, capabilities and filters" {
+    provide { std.sys.Host } {
+        for cols in [40u64, 68u64, 80u64, 108u64] {
+            let ui = panel_fixture()
+            ui.viewport.active = true
+            ui.screen.size = TuiSize { cols, rows: 24 }
+            status(mut ui, json.parse(r#"{"models":[
+                {"selector":"sol@p","model_name":"sol","supported_speeds":["fast"],"supported_efforts":["low","medium","high","xhigh","max"]},
+                {"selector":"d@p","model_name":"d"}
+            ]}"#))
+            let height = tui_prompt(mut ui).lines.len()
+            for key in [TuiKey.Right, .Tab, .Left, .Down, .Left, .Down, .Up, .Right, .Text("none"), .Esc] {
+                let _ = tui_picker_key(mut ui, key, 0)
+                let frame = tui_prompt(mut ui)
+                assert frame.lines.len() == height
+                for line in frame.lines { assert tui_width(line) <= cols }
+            }
+        }
+    }
+}
+
+test "role labels reflect active assignments until an updated binding arrives" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
+        let size = TuiSize { cols: 108, rows: 22 }
+        let _ = tui_picker_key(mut ui, .Down, 0)
+        let preview = tui_plain(std.text.join(tui_roles_view(ui, size), "\n"))
+        assert preview.contains("Current") && preview.contains("main         DeepSeek")
+        assert preview.contains("finder       Sol") && preview.contains("› d")
+        status(mut ui, json.parse(r#"{"subagents":[{"role":"finder","selector":"d@p","base_selector":"d@p","label":"DeepSeek"}]}"#))
+        let saved = tui_plain(std.text.join(tui_roles_view(ui, size), "\n"))
+        assert saved.contains("finder       DeepSeek") && saved.contains("d ✓")
+    }
+}
+
+test "provider panel shows pending state until changes are reversed or discarded" {
+    let status = json.parse(r#"{"providers":[{"name":"local","model_count":1}],"search_providers":[{"name":"one","enabled":true},{"name":"two","enabled":true}]}"#)
+    let picker = tui_provider_menu(status)
+    let size = TuiSize { cols: 104, rows: 18 }
+    assert tui_provider_key(mut picker, .Enter) == .Changed
+    let dirty = std.text.join(tui_provider_rows(picker, .Plain, size), "\n")
+    assert dirty.contains("Unsaved") && dirty.contains("esc discard") && dirty.contains("[ ] local")
+    let _ = tui_provider_key(mut picker, .Text(" "))
+    assert !std.text.join(tui_provider_rows(picker, .Plain, size), "\n").contains("Unsaved")
+    let _ = tui_provider_key(mut picker, .Tab)
+    let _ = tui_provider_key(mut picker, .Text("j"))
+    assert std.text.join(tui_provider_rows(picker, .Plain, size), "\n").contains("Unsaved")
+    assert tui_provider_key(mut picker, .Esc) == .Cancel
+    assert tui_provider_save(tui_provider_menu(status)).search_provider_names == .Some(["one", "two"])
+}
+
+test "alternate panels respect terminal bounds, CJK text and no-color navigation" {
+    let ui = panel_fixture()
+    ui.viewport.active = true
+    let sessions = provide { std.sys.Clock.Fixed } {
+        tui_sessions(json.items(json.parse(r#"[{"id":"old","active":true,"title":"使用中"},{"id":"new","title":"历史","work_dir":"/work/目录","preview":"上次讨论"}]"#)))
+    }
+    let models = tui_role_picker(ui, json.array(ui.status, "subagents")[1])
+    let long = models.clone()
+    tui_set_input(mut long.query, "模型名字".repeat(22))
+    tui_filter(mut long)
+    for picker in [ui.picker.clone(), models, long, sessions, tui_provider_menu(ui.status)] {
+        ui.picker = picker.clone()
+        for size in [TuiSize { cols: 24, rows: 4 }, TuiSize { cols: 36, rows: 9 }, TuiSize { cols: 74, rows: 16 }, TuiSize { cols: 122, rows: 32 }] {
+            ui.screen.size = size
+            ui.style.theme = .Plain
+            let lines = tui_prompt(mut ui).lines
+            assert lines.len() <= size.rows
+            for line in lines { assert tui_width(line) <= size.cols }
+            let plain = std.text.join(lines, "\n")
+            if size.cols > 100 && ui.picker.kind == .Session {
+                assert plain.contains("目录") && plain.contains("历史") && plain.contains("上次讨论") && plain.contains("open")
+            }
+            for theme in [TuiTheme.Dark, .Light] {
+                ui.style.theme = theme
+                let colored = std.text.join(tui_prompt(mut ui).lines, "\n")
+                assert tui_plain(colored) == plain
+                if size.cols > 100 && !picker.visible.is_empty() { assert colored.contains(tui_sgr(theme, .PanelFocus)) }
+            }
+        }
+    }
+}

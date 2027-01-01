@@ -51,7 +51,7 @@ pub fn spawn(home: str, payload: std.json.Value) -> std.json.Value
     let config = cfg.load(home)
     if json.has(config, "error") { return config }
     let model = json.str(payload, "model")
-    if model != "" && cfg.candidates(config, model, agent).is_empty() {
+    if model != "" && cfg.resolve_model(config, model, agent).is_null() {
         return rpc.failure("Model is unavailable: $model")
     }
     let name = json.str(payload, "name")

@@ -12,12 +12,12 @@ priv fn hint_probe_config(profile: std.json.Value, fast: bool) -> std.json.Value
     let provider = profile.clone()
     for key in ["model_name", "model_id", "session_id", "prompt_cache_key", "max_tokens"] { json.remove(mut provider, key) }
     let choices: Vec<std.json.Value> = []
-    for name in ["primary", "backup", "main"] {
+    for name in ["primary", "main"] {
         choices.push(json.obj([("model_name", json.s(name)), ("model_id", json.s(name))]))
     }
     json.set(mut provider, "model_list", json.arr(choices))
     let result = json.obj([("provider_list", json.arr([move provider])), ("main_model", json.s("main"))])
-    if fast { json.set(mut result, "fast_model", json.arr([json.s("primary"), json.s("backup")])) }
+    if fast { json.set(mut result, "fast_model", json.s("primary")) }
     result
 }
 
@@ -47,7 +47,7 @@ priv fn hint_probe_network(port: u64, mode: str) -> std.json.Value needs { Engin
     let surface: flow.Surface = if mode == "acp" { .Acp } else if mode == "child" { .Child } else { .Terminal }
     let c = Chat {
         session: .{ home: home.clone(), cwd: home.clone(), dir: "$home/session", id: "test", agent: "main", meta },
-        surface, model: .{ current: profile.clone(), candidates: [profile.clone()] }, step: .{ stream: llm.new_stream(profile) },
+        surface, model: .{ current: profile.clone(), base: profile.clone() }, step: .{ stream: llm.new_stream(profile) },
         run: .{ prompt: .{ system: "same system", tools: [json.parse(r#"{"name":"Read","description":"read","input_schema":{"type":"object"}}"#)] } }
     }
     c.session.history.push(envelope("UserMessage", sessions.text_message("user", "first")))

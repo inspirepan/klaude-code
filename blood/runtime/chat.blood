@@ -138,19 +138,8 @@ pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config:
     if usage.is_null() { json.remove(mut chat.session.meta, "last_request_usage") }
     else { json.set(mut chat.session.meta, "last_request_usage", usage) }
     let selector = json.str(meta, "model_config_name")
-    let chain = json.bool(meta, "model_from_role") && cfg.role_preference(config, chat.session.agent).is_array()
-    chat.model.candidates = cfg.candidates(config, if chain { "" } else { selector }, chat.session.agent)
-    if surface == .Child && chat.model.candidates.is_empty() {
-        chat.model.candidates = cfg.candidates(config, "", "main")
-    } else if parent_provider != "" && !selector.contains("@") && chat.model.candidates.len() > 1 {
-        let leading = json.str(chat.model.candidates[0], "model_name")
-        chat.model.candidates.sort_by_key { item =>
-            if json.str(item, "model_name") != leading { 2u64 }
-            else if json.str(item, "provider_name") == parent_provider { 0u64 }
-            else { 1u64 }
-        }
-    }
-    if !chat.model.candidates.is_empty() { chat.model.current = chat.model.candidates[0].clone() }
+    chat.model.base = cfg.resolve_model(config, selector, chat.session.agent, .Null, parent_provider)
+    chat.model.current = chat.model.base.clone()
     chat.model.effort = json.str(chat.session.meta, "model_effort")
     chat.model.speed = json.str(meta, "model_speed")
     chat

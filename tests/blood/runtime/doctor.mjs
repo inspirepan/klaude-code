@@ -66,10 +66,29 @@ test("structured config edits preserve credentials and role pins, reset to live 
   }
 });
 
+test("legacy lists select only the first entry and saving a model replaces the old choice", t => {
+  const { config, auth, run } = setup(t);
+  writeFileSync(auth, JSON.stringify({ env: { OPENCODE_API_KEY: secret, OPENAI_API_KEY: secret } }));
+  const stale = "main_model: [unknown, deepseek-flash@opencode-go]\n";
+  writeFileSync(config, stale);
+  assert.match(run(1, {}, ["config", "validate"]), /unavailable/);
+  assert.equal(readFileSync(config, "utf8"), stale);
+  const roles = () => JSON.parse(run(0, {}, ["config", "show"])).roles;
+  const legacy = "main_model: [gpt-6.2-sol@openai, deepseek-flash@opencode-go]\nfast_model: [gpt-6-luna@openai, unknown]\n";
+  writeFileSync(config, legacy);
+  assert.equal(roles().find(r => r.role === "main").selector, "gpt-6.2-sol@openai");
+  assert.equal(readFileSync(config, "utf8"), legacy);
+  run(0, {}, ["config", "set", "main_model", "deepseek-flash@opencode-go"]);
+  const updated = readFileSync(config, "utf8");
+  assert.match(updated, /main_model: deepseek-flash@opencode-go/);
+  assert.match(updated, /fast_model: gpt-6-luna@openai/);
+  assert.doesNotMatch(updated, /gpt-6.2-sol|unknown/);
+});
+
 test("doctor uses separate ACP command and argument, respects symlinks and leaves credentials untouched", t => {
   const { home, dir, config, auth, run } = setup(t);
   symlinkSync(binary, join(home, "klaude"));
-  writeFileSync(config, "main_model: [unknown, deepseek-flash@opencode-go]\n");
+  writeFileSync(config, "main_model: [deepseek-flash@opencode-go, unknown]\n");
   const creds = JSON.stringify({ env: { OPENCODE_API_KEY: secret } });
   writeFileSync(auth, creds);
   const text = run(0);

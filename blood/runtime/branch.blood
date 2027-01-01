@@ -75,7 +75,6 @@ pub fn Chat.drain_compact(mut c: Chat, config: std.json.Value) needs { Engine } 
 
 pub fn Chat.summarize(mut c: Chat, config: std.json.Value, mode: ctx.Mode, note: str) needs { Engine } {
     if c.busy() { c.notify("wait until the current turn finishes.", true); return }
-    c.model.index = 0
     let model = c.prepared(config) catch { err => { c.notify(err.message, true); return } }
     c.model.current = move model
     if !c.context_plan(config, mode, note) {

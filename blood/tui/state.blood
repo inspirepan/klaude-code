@@ -180,6 +180,7 @@ pub fn set_busy(mut ui: Tui, value: bool) {
 
 pub fn status(mut ui: Tui, status: std.json.Value) {
     let changed = false
+    let bindings_changed = false
     if json.has(status, "session_id") || json.has(status, "work_dir") {
         let id = json.get(status, "session_id").as_str() ?? ui.session_id.clone()
         session(mut ui, id, json.str(status, "work_dir"))
@@ -206,7 +207,7 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
             "suggestion" => { ui.hint.current = json.str(status, key); changed = true; continue }
             "prompt_suggestion" => { ui.hint.legacy = json.str(status, key); changed = true; continue }
             "alt_screen" | "theme" | "login_providers" | "logout_providers" | "search_providers" |
-            "model_profile" | "preferred_provider" | "models" | "sessions" | "providers" | "subagents" | "version" |
+            "models" | "sessions" | "providers" | "subagents" | "version" |
             "status" | "repo_display" | "branch" | "can_interrupt" => ()
             "skills" => {
                 tui_refresh_skills(mut ui, json.items(value))
@@ -215,8 +216,15 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
             "welcome" | "debug" | "memory" | "skill_warnings" => ui.screen.replay = true
             _ => continue
         }
+        if key == "models" || key == "subagents" { bindings_changed = true }
         json.set(mut ui.status, key, value)
         changed = true
+    }
+    if bindings_changed && ui.surface == .Picker && ui.picker.kind == .Roles {
+        let role = ui.picker.parent_role.clone()
+        let column = ui.picker.column
+        tui_roles(mut ui, role)
+        if column == .Role { ui.picker.column = .Role }
     }
     if changed {
         ui.style.model = ui.live.model.render(.Plain)

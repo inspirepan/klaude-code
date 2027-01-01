@@ -5,7 +5,7 @@ priv enum TuiTone {
     Grey, Dim, Rule, Red, Green, Yellow, Orange, Blue, Purple, Cyan, Normal, Bold, Highlight
     BoldPurple, Reference, ShellWord, User, Peer, Code, Added, Removed, InsertedText, DeletedText, Selected, Emphasis, Thinking
     BoldGrey, ItalicGrey, BoldGreen, BoldRed, BoldBlue, BoldCyan, BoldYellow, BoldMagenta, Magenta, Context, ItalicContext
-    Warning, BoldWarning, ToolResult, GreyGreen, DimRed, DimBlue, DimGrey, BashOperator, BashArgument, ReverseGrey, ReverseMagenta, ReverseBoldGreen, History
+    Warning, BoldWarning, ToolResult, GreyGreen, DimRed, DimBlue, DimGrey, BashOperator, BashArgument, ReverseGrey, ReverseMagenta, ReverseBoldGreen, History, PanelFocus
 }
 
 @derive(Copy, Eq)
@@ -36,6 +36,7 @@ priv fn tui_sgr(theme: TuiTheme, tone: TuiTone) -> str {
         .Purple | .Reference | .BoldPurple => if light { "38;2;95;95;183" } else { "38;2;144;144;204" }
         .Cyan | .BoldCyan => if light { "38;2;42;144;144" } else { "38;2;77;184;184" }
         .User => if light { "38;2;154;80;138;48;2;240;240;240" } else { "38;2;184;122;176;48;2;31;41;51" }
+        .PanelFocus => if light { "1;38;2;24;70;128;48;2;224;237;253" } else { "1;38;2;198;224;255;48;2;37;61;90" }
         .History => if light { "48;2;240;240;240" } else { "48;2;56;58;60" }
         .Peer => if light { "38;2;85;104;121;48;2;236;241;249" } else { "38;2;153;170;187;48;2;44;56;70" }
         .Code => if light { "48;2;235;235;235" } else { "48;2;40;44;56" }

@@ -3,15 +3,15 @@ namespace tui
 priv fn panel_fixture() -> Tui {
     let ui = new("", "/work", "main")
     ui.status = json.parse(r#"{
-        "model_profile":"auto","providers":[{"name":"p"}],
+        "providers":[{"name":"p"}],
         "subagents":[
           {"role":"main","selector":"d@p","base_selector":"d@p","label":"DeepSeek","source":"pinned","pinned":true},
           {"role":"finder","selector":"sol:high@p","base_selector":"sol@p","label":"Sol","effort":"high","pinned":true,"default_selector":"luna@p","source":"pinned"},
-          {"role":"general-purpose-fork-context","locked":true,"source":"inherit","label":"DeepSeek","selector":"d@p"}
+          {"role":"fast","source":"auto","label":"Luna","selector":"luna@p","base_selector":"luna@p"}
         ],
         "models":[
-          {"selector":"sol@p","model_name":"sol","effort":"low","default_effort":"medium","supported_efforts":["low","medium","high"]},
-          {"selector":"d@p","model_name":"d","current":true},
+          {"selector":"sol@p","model_name":"sol","provider_label":"Example","supported_speeds":["fast"],"effort":"low","default_effort":"medium","supported_efforts":["low","medium","high"]},
+          {"selector":"d@p","model_name":"d","provider_label":"Example","current":true},
           {"selector":"luna@p","model_name":"luna"}
         ]
     }"#)
@@ -19,31 +19,83 @@ priv fn panel_fixture() -> Tui {
     ui
 }
 
-test "model panel keeps one role current, applies effort to the role and restores parent focus" {
+test "model command and quick switch open the main model list and navigate three columns" {
     provide { std.sys.Host } {
         let ui = panel_fixture()
         assert tui_command_line("/subagent") == ("sub-agent-model", "")
-        let _ = tui_picker_key(mut ui, .Enter, 0)
-        assert ui.picker.target == "finder" && ui.picker.selected == 1
-        assert ui.picker.items[0].label.contains("luna@p") && !ui.picker.items[2].current
-        assert ui.picker.items[1].current && tui_model_selector(ui.picker.items[1], "") == "sol:high@p"
-        let _ = tui_picker_key(mut ui, .Esc, 0)
-        assert ui.picker.kind == .Roles && ui.picker.selected == 1
-        let _ = tui_picker_key(mut ui, .Text("["), 0)
-        let _ = tui_picker_key(mut ui, .Text("["), 0)
-        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "sol:low@p" })
+        for quick in [false, true] {
+            let _ = if quick { tui_model_command(mut ui, "") } else { tui_dispatch(mut ui, "model", "", 0) }
+            assert ui.picker.parent_role == "main" && ui.picker.column == .Model
+            assert ui.picker.selected == 1
+            let _ = tui_picker_key(mut ui, .Up, 0)
+            assert ui.picker.selected == 0 && ui.picker.parent_role == "main"
+            let _ = tui_picker_key(mut ui, .Right, 0)
+            assert ui.picker.column == .Effort
+            let _ = tui_picker_key(mut ui, .Down, 0)
+            let _ = tui_picker_key(mut ui, .Down, 0)
+            let _ = tui_picker_key(mut ui, .Tab, 0)
+            let action = tui_picker_key(mut ui, .Enter, 0)
+            assert action is .Command(.Model(.Select(model))) && model.selector == "sol:high:fast@p" && !model.save_default
+            assert ui.surface == .Prompt
+        }
+        let _ = tui_model_command(mut ui, "")
+        assert ui.picker.parent_role == "main" && ui.picker.column == .Model
+        let _ = tui_picker_key(mut ui, .Down, 0)
         let _ = tui_picker_key(mut ui, .Right, 0)
-        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "d@p" })
-        assert tui_picker_key(mut ui, .Text("r"), 0) is .Command(.Subagent { target: "finder", selector: "__default__" })
+        assert ui.picker.column == .Model
+        let save = tui_picker_key(mut ui, .Ctrl(19), 0)
+        assert save is .Command(.Model(.Select(model))) && model.selector == "luna@p" && model.save_default
+    }
+}
+
+test "role navigation keeps the live model and isolates speed, search and settings" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
         let _ = tui_picker_key(mut ui, .Text("p"), 0)
-        assert ui.picker.kind == .Providers
+        assert ui.picker.kind == .Roles && ui.picker.query.text == "p"
         let _ = tui_picker_key(mut ui, .Esc, 0)
-        let _ = tui_picker_key(mut ui, .Text("a"), 0)
+        let _ = tui_picker_key(mut ui, .Left, 0)
+        assert ui.picker.column == .Role && ui.picker.parent_role == "finder"
         let _ = tui_picker_key(mut ui, .Down, 0)
-        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "model_profile", selector: "inherit" })
+        assert ui.picker.column == .Role && ui.picker.parent_role == "fast"
+        let view = tui_plain(std.text.join(tui_roles_view(ui, TuiSize { cols: 108, rows: 24 }), "\n"))
+        assert view.contains("› light") && view.contains("Titles, recaps & memory")
+        assert !view.contains("preferred provider") && !view.contains("Reset to")
+        assert view.split("Example").len() == 2
+        let _ = tui_picker_key(mut ui, .Up, 0)
+        for key in ["a", "F", "p"] {
+            assert tui_picker_key(mut ui, .Text(key.clone()), 0) is .None
+            assert ui.picker.kind == .Roles && ui.picker.parent_role == "finder"
+        }
+        let _ = tui_picker_key(mut ui, .Right, 0)
+        let _ = tui_picker_key(mut ui, .Text("["), 0)
+        let _ = tui_picker_key(mut ui, .Tab, 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "sol:fast@p" })
         let _ = tui_picker_key(mut ui, .Down, 0)
-        let _ = tui_picker_key(mut ui, .Enter, 0)
-        assert ui.picker.kind == .Roles && ui.picker.selected == 2
+        assert ui.picker.speed == ""
+        let _ = tui_picker_key(mut ui, .Up, 0)
+        assert ui.picker.speed == "fast"
+        let _ = tui_picker_key(mut ui, .Down, 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "d@p" })
+        assert tui_picker_key(mut ui, .Ctrl(18), 0) is .Command(.Subagent { target: "finder", selector: "__default__" })
+    }
+}
+
+test "light keeps the fast model setting separate from the speed toggle" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
+        for name in ["light", "fast"] {
+            let _ = tui_dispatch(mut ui, "sub-agent-model", name, 0)
+            assert ui.picker.parent_role == "fast" && ui.picker.selected == 2
+            let _ = tui_picker_key(mut ui, .Up, 0)
+            assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "fast", selector: "d@p" })
+            assert tui_picker_key(mut ui, .Ctrl(18), 0) is .Command(.Subagent { target: "fast", selector: "__default__" })
+            tui_dismiss(mut ui)
+        }
+        for name in ["compact", "fork", "general-purpose-fork-context"] {
+            let _ = tui_dispatch(mut ui, "sub-agent-model", name, 0)
+            assert ui.surface == .Prompt
+        }
     }
 }
 
@@ -58,11 +110,11 @@ test "model panel fits narrow and wide terminals and preserves the draft editor"
         for line in panel.lines { assert tui_width(line) <= size.cols }
         let view = std.text.join(panel.lines, "\n")
         assert view.contains("finder") && !view.contains("unsent")
-        if size.cols > 100 { assert view.contains("luna@p") && view.contains("pinned") }
+        if size.cols > 100 { assert !view.contains("sol:high@p") && !view.contains("pinned") }
         let providers = tui_provider_rows(tui_provider_menu(ui.status), ui.style.theme, size)
         assert providers.len() <= size.rows
         for line in providers { assert tui_width(line) <= size.cols }
-        let options = std.text.join(providers, "\n")
+        let options = tui_plain(std.text.join(providers, "\n"))
         assert options.contains("esc cancel") && options.contains("0 models")
     }
     tui_dismiss(mut ui)

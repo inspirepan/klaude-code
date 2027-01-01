@@ -84,13 +84,13 @@ priv fn llm_failure(status: u64, code: str, message: str, retry_after: str, netw
     let text = llm_error_text(message)
     if llm_plan_limit(lower) { text.push(LLM_PLAN_HELP) }
     let error = json.obj([("error", json.s(text)), ("had_reasoning", json.b(false))])
-    if llm_fallback_marker(lower) { json.set(mut error, "fallback", json.b(true)) }
     if status > 0 { json.set(mut error, "status_code", json.u(status)) }
     if kind != "" {
         let retry = strings.one_of(kind, ["timeout", "connection", "rate_limit", "server", "premature_eof", "invalid_response"])
         json.set(mut error, "error_kind", json.s(kind))
         json.set(mut error, "retryable", json.b(retry))
     }
+    if llm_permanent_error(lower) || llm_permanent_error(text) { json.set(mut error, "retryable", json.b(false)) }
     let delay = llm_retry_header(retry_after, kc.now())
     if delay < 0.0 && std.text.ascii_lower_str(message).contains("try again in") { delay = llm_retry_message(message) }
     if delay >= 0.0 && delay.is_finite() { json.set(mut error, "retry_after_s", json.f(std.f64.min(delay, 60.0))) }
@@ -174,7 +174,6 @@ pub fn http_error(model: std.json.Value, status: u64, body: str, retry_after: st
         text.push(" - ${json.repr(projected)}")
     }
     if protocol == .ChatGPT && plan { text.push(LLM_PLAN_HELP) }
-    if allows_fallback(failure) { json.set(mut failure, "fallback", json.b(true)) }
     json.set(mut failure, "error", json.s(text))
     failure
 }

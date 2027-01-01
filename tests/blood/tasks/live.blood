@@ -115,7 +115,7 @@ priv fn test_owner(mut live: Live, mut locks: sessions.Locks, input: std.json.Va
         }
         test_drive(mut live, mut locks, i, json.array(input, "child_replies"))
         let selectors: Vec<std.json.Value> = []
-        for model in live.chats[i].model.candidates { selectors.push(json.get(model, "selector")) }
+        if !live.chats[i].model.base.is_null() { selectors.push(json.get(live.chats[i].model.base, "selector")) }
         children.push(json.obj([("id", json.s(live.chats[i].session.id)), ("models", json.arr(selectors)),
                           ("fault", json.s(live.chats[i].session.fault)), ("dir", json.s(live.chats[i].session.cwd))]))
     }

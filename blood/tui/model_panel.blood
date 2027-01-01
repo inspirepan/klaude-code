@@ -1,0 +1,165 @@
+namespace tui
+
+priv fn tui_column_start(count: u64, selected: u64, height: u64) -> u64 {
+    tui_min(selected.saturating_sub(height / 2), count.saturating_sub(height))
+}
+
+priv fn tui_model_cell(theme: TuiTheme, text: str, width: u64, focus: bool, chosen: bool) -> str {
+    if focus { return tui_panel_row(theme, width, true, text) }
+    if chosen { return tui_paint(theme, .BoldBlue, tui_pad("• $text", width)) }
+    tui_pad("  $text", width)
+}
+
+priv fn tui_model_heading(theme: TuiTheme, label: str, focused: bool, width: u64) -> str {
+    tui_pad(tui_paint(theme, if focused { .BoldBlue } else { .Bold }, label), width)
+}
+
+priv fn tui_role_cell(theme: TuiTheme, entry: std.json.Value, width: u64, focus: bool, chosen: bool) -> str {
+    let role = role_label(json.str(entry, "role"))
+    let name = tui_single(strings.or_else(json.first(entry, ["label", "base_selector", "selector"]), "—"))
+    let room = width.saturating_sub(15)
+    if tui_width(name) > room {
+        let parts = name.splitn(" ", 2)
+        if parts.len() == 2 && tui_width(parts[1]) <= room { name = parts[1].clone() }
+    }
+    let text = "${tui_pad(role, 13)}${tui_paint(theme, .Context, name)}"
+    tui_model_cell(theme, text, width, focus, chosen)
+}
+
+priv fn tui_model_hint(column: ModelColumn, main: bool, filtered: bool, adjustable: bool, narrow: bool) -> str {
+    if column == .Role { return "→ models  r reset" }
+    let accept = if main { "↵ use  ^S default" } else { "↵ save" }
+    if column == .Effort { return "← models  $accept" }
+    if filtered { return "$accept  esc clear" }
+    if narrow { return "←→  $accept" }
+    let move_hint = if adjustable { "← roles  → effort" } else { "← roles" }
+    "$move_hint  $accept"
+}
+
+priv fn tui_model_speed(theme: TuiTheme, option: ModelOption, speed: str) -> str {
+    if option.speeds.is_empty() { return "" }
+    let values: Vec<str> = []
+    let speeds: Vec<str> = ["standard"]
+    speeds.append_cloned(option.speeds)
+    let active = if option.speeds.contains(speed) { speed.clone() } else { "standard" }
+    for name in speeds {
+        let label = tui_single(name)
+        values.push(if name == active { tui_paint(theme, .BoldBlue, "[$label]") } else { tui_paint(theme, .Context, label) })
+    }
+    "${tui_key_hint(theme, "tab", "speed")}  ${std.text.join(values, "  ")}"
+}
+
+priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
+    let theme = ui.style.theme
+    let picker = ui.picker
+    let roles = json.array(ui.status, "subagents")
+    let role = picker.parent_role
+    let index = tui_role_index(roles, role)
+    if roles.is_empty() { return [] }
+    let column = picker.column
+    let width = size.cols.saturating_sub(4)
+    let wide = width >= 64
+    let role_width = if wide { tui_min(35, tui_max(25, width - 42)) } else { width }
+    let effort_width = if wide { 13u64 } else { width }
+    let model_width = if wide { width - role_width - effort_width - 6 } else { width }
+    let item = tui_chosen(picker)
+    let levels: Vec<str> = []
+    let effort = ""
+    let speed = ""
+    let model_name = ""
+    if item is .Some(target) && target.data is .Model(model) {
+        levels = model.efforts.clone()
+        effort = tui_model_level(model)
+        if levels.is_empty() && effort != "" { levels.push(effort.clone()) }
+        if column != .Role { speed = tui_model_speed(theme, model, picker.speed) }
+        model_name = tui_single(target.label)
+    }
+    let level = levels.index_of(effort) ?? 0
+    let name = role_label(role)
+    let query = if picker.query.text == "" { "Models" } else { tui_filter_line(picker.query, theme, model_width) }
+    let rule = size.rows >= 12
+    let footer = size.rows >= 5
+    let extra = !wide && size.rows >= 8
+    let occupied = 3 + (if rule { 2u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 }) + (if extra { 1u64 } else { 0u64 })
+    // Size the panel for the whole catalog, independent of focus and filtering.
+    let needed = tui_max(roles.len(), picker.items.len())
+    for option in picker.items {
+        if needed >= 8 { break }
+        if option.data is .Model(model) { needed = tui_max(needed, model.efforts.len()) }
+    }
+    let height = tui_max(1, tui_min(tui_min(8, needed), size.rows.saturating_sub(occupied)))
+    let count = if picker.visible.len() > height { "${picker.selected + 1}/${picker.visible.len()}" } else { "" }
+    let title = tui_sides(query, tui_paint(theme, .Context, count), model_width)
+    let bar = tui_paint(theme, .Rule, " │ ")
+    let headings = if wide {
+        let heading = "Role           Current"
+        let l = tui_model_heading(theme, heading, column == .Role, role_width)
+        let m = tui_model_heading(theme, title, column == .Model, model_width)
+        let r = tui_model_heading(theme, "Effort", column == .Effort, effort_width)
+        "$l$bar$m$bar$r"
+    } else {
+        let focus = match column {
+            .Role => "Role           Current"
+            .Model => if picker.query.text == "" { "$name / Models" } else { query.clone() }
+            .Effort => "$name / Effort"
+        }
+        tui_sides(tui_paint(theme, .BoldBlue, focus), if column == .Model { count } else { "" }, width)
+    }
+    let start_role = tui_column_start(roles.len(), index, height)
+    let start_effort = tui_column_start(levels.len(), level, height)
+    let start_model = tui_column_start(picker.visible.len(), picker.selected, height)
+    let rule_line = if wide { "${"─".repeat(role_width + 1)}┼${"─".repeat(model_width + 2)}┼${"─".repeat(effort_width + 1)}" }
+        else { "─".repeat(width) }
+    let lines: Vec<str> = [headings]
+    if rule { lines.push(tui_paint(theme, .Rule, rule_line.replace("┼", "┬"))) }
+    let previous_group = ""
+    for i in 0..height {
+        let left = " ".repeat(role_width)
+        let center = " ".repeat(model_width)
+        let right = " ".repeat(effort_width)
+        if (try roles.get(start_role + i)) is .Ok(entry) {
+            let active = start_role + i == index
+            left = tui_role_cell(theme, entry, role_width, active && column == .Role, active)
+        }
+        if (try picker.visible.get(start_model + i)) is .Ok(slot) {
+            let model = picker.items[slot]
+            let active = start_model + i == picker.selected
+            let label = tui_single(model.label)
+            if model.current { label.push(tui_paint(theme, .BoldBlue, " ✓")) }
+            let group = if model.group != previous_group { tui_paint(theme, .Context, tui_single(model.group)) } else { "" }
+            previous_group = model.group.clone()
+            let text = tui_sides(label, group, model_width.saturating_sub(2))
+            center = tui_model_cell(theme, text, model_width, active && column == .Model, active && !model.current)
+        } else if i == 0 { center = tui_pad("  No matches", model_width) }
+        if (try levels.get(start_effort + i)) is .Ok(value) {
+            let active = value == effort
+            right = tui_model_cell(theme, value, effort_width, active && column == .Effort, active)
+        } else if i == 0 && item.is_some() { right = tui_pad("  Fixed", effort_width) }
+        if wide { lines.push("$left$bar$center$bar$right") }
+        else { lines.push(match column { .Role => left, .Model => center, .Effort => right }) }
+    }
+    if size.rows < 4 || size.cols < 8 { return [tui_clip(lines[1], size.cols)] }
+    if rule { lines.push(tui_paint(theme, .Rule, rule_line.replace("┼", "┴"))) }
+    let light = column == .Role && role == "fast"
+    if extra {
+        let detail = match column {
+            .Role => if light { "Titles, recaps & memory" } else { model_name.clone() }
+            .Model => effort.clone()
+            .Effort => model_name.clone()
+        }
+        if speed != "" && tui_width(detail) + tui_width(speed) + 2 > width {
+            speed = "tab · ${strings.or_else(picker.speed, "standard")}"
+        }
+        lines.push(tui_sides(tui_paint(theme, .Context, detail), speed, width))
+    }
+    if footer {
+        let hint = if column == .Model && item.is_none() { "esc clear" }
+            else { tui_model_hint(column, role == "main", picker.query.text != "", levels.len() > 1, !wide) }
+        if wide && speed != "" && tui_width(hint) + tui_width(speed) + 2 > width {
+            speed = "tab · ${strings.or_else(picker.speed, "standard")}"
+        }
+        let right = if !wide { "" } else if light { tui_paint(theme, .Context, "Titles, recaps & memory") } else { speed.clone() }
+        lines.push(tui_sides(tui_panel_hint(theme, hint), right, width))
+    }
+    tui_border(theme, size.cols, "", lines)
+}

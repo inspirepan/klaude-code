@@ -258,11 +258,7 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
     let size = ui.screen.size
     let width = size.cols.saturating_sub(2)
     let theme = ui.style.theme
-    if ui.viewport.active && ui.surface == .Picker {
-        let lines = if ui.picker.kind == .Roles { tui_roles_view(ui, size) } else { tui_picker_rows(mut ui.picker, theme, size) }
-        if lines.len() > size.rows { lines = lines.slice(lines.len() - size.rows, lines.len()) }
-        return TuiFrame { lines, cursor: false }
-    }
+    if ui.viewport.active && ui.surface == .Picker { return tui_dialog(mut ui, size) }
     let layout = tui_layout(ui.editor, width, theme)
     let question = ui.editor.text.starts_with("/btw ")
     let rule = if question { TuiTone.Magenta } else { TuiTone.Rule }

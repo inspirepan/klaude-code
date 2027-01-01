@@ -35,8 +35,8 @@ test "config validates only supplied fields and normalizes preferences, lists, r
     let v = parse_yaml(source, "test")
     assert json.str(v, "error") == ""
     assert json.str(v, "main_model") == "opus" && json.str(v, "cache_warming") == "off"
-    assert !json.has(v, "fast_model") && format_preference(json.get(v, "compact_model")) == "local > one"
-    assert json.get(v, "sub_agent_models").encode() == r#"{"finder":"haiku","code-reviewer":["a","b"]}"#
+    assert !json.has(v, "fast_model") && format_preference(json.get(v, "compact_model")) == "local"
+    assert json.get(v, "sub_agent_models").encode() == r#"{"finder":"haiku","code-reviewer":"a"}"#
     let p = json.array(v, "provider_list")
     let m = json.array(p[0], "model_list")
     assert json.str(m[0], "model_name") == "test"

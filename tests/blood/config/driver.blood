@@ -69,7 +69,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty,
         let output = json.obj([("warnings", cfg_list(model_warnings(config)))])
         for role in ["main", "fast", "compact"] {
             let selectors: Vec<std.json.Value> = []
-            for row in candidates(config, "", role) { selectors.push(json.get(row, "selector")) }
+            let row = resolve_model(config, "", role)
+            if !row.is_null() { selectors.push(json.get(row, "selector")) }
             json.set(mut output, role, json.arr(selectors))
         }
         kc.out("${output.encode()}\n")

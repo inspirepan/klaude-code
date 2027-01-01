@@ -18,8 +18,8 @@ pub fn Chat.preferences_changed(mut c: Chat, config: std.json.Value) needs { std
     if c.select(config, selector) {
         if !explicit && (effort != "" || speed != "") {
             let variant = model_variant(c.model.current, effort, speed)
-            let matches = cfg.candidates(config, variant, c.session.agent)
-            if !matches.is_empty() { c.model.current = matches[0].clone() }
+            let match_model = cfg.resolve_model(config, variant, c.session.agent)
+            if !match_model.is_null() { c.model.current = move match_model }
         }
         c.model.effort = cfg.effective_effort(c.model.current)
         c.model.speed = cfg.effective_speed(c.model.current)
