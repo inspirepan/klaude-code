@@ -226,13 +226,9 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     }
     if !style.expanded && entry.name == "Agent" && (active || json.str(entry.data, "status") == "success") {
         let kind = strings.or_else(json.str(entry.args, "type"), "general-purpose")
-        let title = tui_agent_title(kind)
-        let desc = tui_single(json.str(entry.args, "description"))
-        let text = tui_paint(theme, .BoldPurple, title)
-        if desc != "" { text.push(" ${tui_paint(theme, .Reference, desc)}") }
-        let prefix = if style.width < 50 { tui_paint(theme, .Dim, "  ◈ ") } else { tui_tool_prefix(theme, "◈", "launch") }
+        let text = tui_agent_header(kind, json.str(entry.args, "description"), theme)
         let suffix = if json.str(extra, "session_id") == "" { tui_paint(theme, .DimGrey, " · in background") } else { "" }
-        return ["$prefix$text$suffix"]
+        return ["$text$suffix"]
     }
     if entry.name == "TodoWrite" && !active && json.str(entry.data, "status") != "error" {
         if json.str(extra, "type") == "todo_list" { return tui_tool_extra(extra, style) }

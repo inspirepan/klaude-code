@@ -53,7 +53,7 @@ test "agent launches and repeated waits keep a single result beside peer and too
         {"type":"UserMessageEvent","data":{"source":"peer_message","peer_message":{"sender_label":"Review","body":"done"}}}
     ]"#))
     let compact = tui_test_transcript(events)
-    assert compact.contains("◈ launch  CodeReview Inspect · in background")
+    assert compact.contains("▌ CodeReview Inspect · in background") && !compact.contains("launch")
     assert compact.count("waiting for Inspect") == 1 && compact.contains("▌ CodeReview Inspect ✓ · 3s")
     assert compact.count("No issues") == 1 && compact.contains("No issues\n  › Review · received")
     assert !compact.contains("private") && !compact.contains("untrusted") && !compact.contains("\n\n")

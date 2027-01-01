@@ -168,7 +168,7 @@ test "parallel progress follows launch rows across scroll, resize, selection and
         let _ = tui_alt_frame(mut ui, 3)
         assert !ui.viewport.follow && ui.viewport.top == 0
         assert tui_view_line(ui.viewport, 2).ends_with("Finder 依赖 · running…")
-        assert tui_view_line(ui.viewport, 3) == "    → Read  README.md …"
+        assert tui_view_line(ui.viewport, 3) == "▌   → Read  README.md …"
         assert tui_view_line(ui.viewport, 4).ends_with("Finder 测试 · needs input")
         a.tools[0].summary = "${std.text.repeat("长目录/", 12)}入口.blood"
         tasks(mut ui, [a.clone(), b.clone()])

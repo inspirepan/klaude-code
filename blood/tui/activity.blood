@@ -39,6 +39,14 @@ priv fn tui_agent_title(name: str) -> str {
     tui_single(strings.or_else(title, "tasking"))
 }
 
+priv fn tui_agent_header(kind: str, description: str, theme: TuiTheme) -> str {
+    let line = tui_paint(theme, .Purple, "▌ ")
+    line.push(tui_paint(theme, .BoldPurple, tui_agent_title(kind)))
+    let text = tui_single(description)
+    if text != "" { line.push(" ${tui_paint(theme, .Emphasis, text)}") }
+    line
+}
+
 priv fn tui_agent_phase(task: Task) -> str {
     if task.status == "queued" || task.status == "stopping" { return task.status.clone() }
     match task.phase {
@@ -50,10 +58,7 @@ priv fn tui_agent_phase(task: Task) -> str {
 
 priv fn tui_activity_tool(entry: TuiEntry, style: TuiStyle, active: bool) -> TaskTool {
     let summary = tui_subject(entry, style)
-    if entry.name == "Bash" {
-        let command = json.str(entry.args, "command").lines().get(0) ?? ""
-        summary = "${json.str(entry.args, "description")} $command".trim()
-    }
+    if entry.name == "Bash" { summary = summary.lines().get(0) ?? "" }
     let status = json.str(entry.data, "status")
     TaskTool { name: entry.name.clone(), summary, active, error: status == "error" || status == "aborted" }
 }
@@ -96,23 +101,25 @@ priv fn tui_recent_tools(tape: TuiTape, task: Task, style: TuiStyle) -> Vec<str>
     }
     count += tools.len() - completed
     let rows: Vec<str> = []
+    let content_width = style.width.saturating_sub(2)
     if count > 4 {
-        rows.push(tui_paint(style.theme, .Dim, tui_clip("    … ${count - 3} more tools", style.width)))
+        let more = tui_clip("  … ${count - 3} more tools", content_width)
+        rows.push("  ${tui_paint(style.theme, .Dim, more)}")
     }
     let start = if count > 4 { tools.len() - 3 } else { 0u64 }
     for i in start..tools.len() {
         let tool = tools[i]
         let (mark, name) = tui_mark(tool.name)
         let summary = tui_single(tool.summary)
-        let tone = if tool.error { TuiTone.Red } else { TuiTone.Grey }
         let tail = if tool.error { " ✘" } else if tool.active { " …" } else { "" }
-        let width = style.width.saturating_sub(tui_width(tail))
-        let prefix = "    $mark $name  "
+        let width = content_width.saturating_sub(tui_width(tail))
+        let prefix = "  $mark $name  "
         if tool.name == "Read" || tool.name == "Edit" || tool.name == "Write" || tool.name == "LookAt" {
             summary = tui_activity_path(summary, width.saturating_sub(tui_width(prefix)))
         }
         let body = tui_clip("$prefix$summary", width)
-        rows.push(tui_paint(style.theme, tone, "$body$tail"))
+        let end = tui_paint(style.theme, if tool.error { .Red } else { .Grey }, tail)
+        rows.push("  ${tui_paint(style.theme, .Grey, body)}$end")
     }
     rows
 }
@@ -131,7 +138,7 @@ priv fn tui_update_launches(mut view: TuiViewport, tasks: Vec<Task>, work: Work,
         let suffix = tui_clip(" · $label", width)
         let title = tui_clip(view.rows[row], style.width.saturating_sub(tui_width(suffix)))
         let lines: Vec<str> = ["$title${tui_paint(style.theme, tone, suffix)}"]
-        lines.append_move(tui_recent_tools(tape, task, style))
+        tui_child_lines(mut lines, tui_recent_tools(tape, task, style), style)
         groups.push(TuiProgress { row, lines: move lines })
     }
     tui_set_progress(mut view, move groups)
@@ -139,10 +146,7 @@ priv fn tui_update_launches(mut view: TuiViewport, tasks: Vec<Task>, work: Work,
 
 priv fn tui_agent_rows(task: Task, attention: str, style: TuiStyle, tape: TuiTape) -> Vec<str> {
     let theme = style.theme
-    let title = tui_paint(theme, .Bold, tui_agent_title(task.agent_type))
-    let description = tui_single(task.description)
-    let line = "  $title"
-    if description != "" { line.push(" ${tui_paint(theme, .Emphasis, description)}") }
+    let line = tui_agent_header(task.agent_type, task.description, theme)
     let model = task.model_label
     if model != "" { line.push(tui_paint(theme, .Dim, " · $model")) }
     let count = task.tool_count
@@ -150,7 +154,7 @@ priv fn tui_agent_rows(task: Task, attention: str, style: TuiStyle, tape: TuiTap
     if attention != "" { line.push(tui_paint(theme, .Yellow, " · $attention")) }
     else { line.push(tui_paint(theme, .Grey, " · ${tui_agent_phase(task)}")) }
     let rows: Vec<str> = [tui_clip(line, style.width)]
-    rows.append_move(tui_recent_tools(tape, task, style))
+    tui_child_lines(mut rows, tui_recent_tools(tape, task, style), style)
     rows
 }
 

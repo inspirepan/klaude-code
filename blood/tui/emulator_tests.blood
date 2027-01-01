@@ -120,22 +120,26 @@ test "TUI main screen preserves the transcript and removes the editor on exit" {
     }
 }
 
-test "Finder keeps the latest tool rows under its launch and separates thoughts from calls and reports" {
+test "running agent keeps its latest tool rows together and separates thoughts from calls and reports" {
     provide { std.sys.MemFs } {
         let ui = new("", "/work", "main")
         ui.viewport.active = true
-        ui.style.theme = .Plain
+        ui.style.theme = .Dark
         let term = vt.Terminal.new(24, 80)
         history(mut ui, json.items(json.parse(r#"[
-            {"type":"user","text":"演示 Finder"},
-            {"type":"tool","name":"Agent","call_id":"launch","args":{"type":"finder","description":"定位入口"}},
+            {"type":"user","text":"查找入口"},
+            {"type":"tool","name":"Agent","call_id":"launch","args":{"type":"general-purpose","description":"定位入口"}},
             {"type":"tool_result","call_id":"launch","status":"success","ui_extra":{"session_id":"a"}}
         ]"#)))
         set_busy(mut ui, true)
         tasks(mut ui, [Task { task_id: "one", session_id: "a", status: "running" }])
         apply_event(mut ui, .Thinking { session_id: "main", text: "等子任务" })
         term.feed_str(tui_alt_frame(mut ui, 1))
-        assert term.row_text(2).contains("launch  Finder 定位入口") && term.row_text(3).trim() == ""
+        assert term.row_text(2).trim_end() == "▌ GeneralPurpose 定位入口 · running…"
+        assert !tui_grid_contains(term, "launch") && term.row_text(3).trim() == ""
+        let title = tui_view_text(ui.viewport, 2)
+        assert title.contains(tui_paint(.Dark, .Purple, "▌ "))
+        assert title.contains(tui_paint(.Dark, .BoldPurple, "GeneralPurpose"))
         assert term.row_text(4).starts_with("∵ 等子任务") && term.row_text(5).trim() == ""
         apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","call_id":"w","name":"ManageTasks","args":{"action":"wait","task_id":"one"}}"#)))
         for i in 1..6 {
@@ -150,24 +154,26 @@ test "Finder keeps the latest tool rows under its launch and separates thoughts 
             ])))
             term.feed_str(tui_alt_frame(mut ui, i + 1))
             if i == 4 {
-                assert term.row_text(3).trim() == "→ Read  1.md" && term.row_text(6).trim() == "→ Read  4.md ✘"
+                assert term.row_text(3).trim_end() == "▌   → Read  1.md"
+                assert term.row_text(6).trim_end() == "▌   → Read  4.md ✘"
             }
         }
-        assert term.row_text(3).trim() == "… 2 more tools" && term.row_text(4).contains("3.md")
+        assert term.row_text(3).trim_end().ends_with("… 2 more tools") && term.row_text(4).contains("3.md")
         for event in json.items(json.parse(r#"[
             {"type":"tool","session_id":"other","call_id":"b","name":"Read","args":{"file_path":"elsewhere"}},
-            {"type":"tool","session_id":"a","call_id":"b","name":"Bash","args":{"command":"pwd"}}
+            {"type":"tool","session_id":"a","call_id":"b","name":"Bash","args":{"command":"pwd","description":"查看目录"}}
         ]"#)) { apply_event(mut ui, .Protocol(event.clone())) }
         term.feed_str(tui_alt_frame(mut ui, 7))
-        assert term.row_text(3).trim() == "… 3 more tools" && term.row_text(4).trim() == "→ Read  4.md ✘"
-        assert term.row_text(5).trim() == "→ Read  5.md" && term.row_text(6).trim() == "$$ Bash  pwd …"
+        assert term.row_text(3).trim_end().ends_with("… 3 more tools") && term.row_text(4).trim_end() == "▌   → Read  4.md ✘"
+        assert term.row_text(5).trim_end() == "▌   → Read  5.md"
+        assert term.row_text(6).trim_end() == "▌   $ Bash  查看目录 …" && !tui_grid_contains(term, "pwd")
         assert term.row_text(7).trim() == "" && term.row_text(8).starts_with("∵ 等子任务")
         assert term.row_text(9).trim() == "" && term.row_text(10).contains("tasks   wait one")
         assert !tui_grid_contains(term, "private") && !tui_grid_contains(term, "elsewhere")
         for event in json.items(json.parse(r#"[
             {"type":"tool_result","session_id":"a","call_id":"b","status":"success","text":"/work"},
             {"type":"tool_result","call_id":"w","status":"success","ui_extra":{"type":"control","data":{"tasks":[
-                {"ref":{"task_id":"one","kind":"agent","session_id":"a"},"agent_type":"finder","description":"定位入口",
+                {"ref":{"task_id":"one","kind":"agent","session_id":"a"},"agent_type":"general-purpose","description":"定位入口",
                  "status":"completed","result":{"summary":"找到入口"}}
             ]}}},
             {"type":"thinking","text":"整理结果"},
@@ -177,8 +183,8 @@ test "Finder keeps the latest tool rows under its launch and separates thoughts 
         tasks(mut ui, [])
         set_busy(mut ui, false)
         term.feed_str(tui_alt_frame(mut ui, 8))
-        assert !tui_grid_contains(term, "more tools") && !tui_grid_contains(term, "pwd")
-        assert term.row_text(6).contains("tasks   waiting for 定位入口") && term.row_text(7).contains("Finder 定位入口 ✓")
+        assert !tui_grid_contains(term, "more tools") && !tui_grid_contains(term, "查看目录")
+        assert term.row_text(6).contains("tasks   waiting for 定位入口") && term.row_text(7).contains("GeneralPurpose 定位入口 ✓")
         assert term.row_text(8).contains("找到入口") && term.row_text(9).trim() == ""
         assert term.row_text(10).starts_with("∵ 整理结果") && term.row_text(11).trim() == ""
         assert term.row_text(12).starts_with("● 检查完成")

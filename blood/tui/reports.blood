@@ -163,10 +163,7 @@ priv fn tui_agent_report(task: std.json.Value, response: std.json.Value, style: 
     let end = if status == "completed" { tui_paint(style.theme, .Green, "✓") }
         else if status == "stopped" { tui_paint(style.theme, .Yellow, "cancelled") }
         else { tui_paint(style.theme, .Red, "✗") }
-    let title = tui_paint(style.theme, .BoldPurple, tui_agent_title(json.first(task, ["agent_type", "sub_agent_type"])))
-    let description = tui_single(json.str(task, "description"))
-    let line = "$title"
-    if description != "" { line.push(" ${tui_paint(style.theme, .Emphasis, description)}") }
+    let line = tui_agent_header(json.first(task, ["agent_type", "sub_agent_type"]), json.str(task, "description"), style.theme)
     line.push(" $end")
     let data = json.get(task, "result")
     let metadata = json.get(data, "metadata")
@@ -183,7 +180,7 @@ priv fn tui_agent_report(task: std.json.Value, response: std.json.Value, style: 
         let amount = tokens.normalized(usage).saturating_add(json.u64(usage, "output_tokens"))
         line.push(" · ${tui_count(amount)} tokens")
     }
-    let rows: Vec<str> = ["$marker$line"]
+    let rows: Vec<str> = [move line]
     let result = json.first(data, ["text", "summary"])
     if result == "" && json.array(response, "tasks").len() == 1 { result = json.first(response, ["output", "summary"]) }
     let lines: Vec<str> = []
