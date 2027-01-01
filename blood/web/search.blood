@@ -94,7 +94,7 @@ priv fn web_search(id: str, ledger: WebLedger, query: str, limit: u64) -> std.by
         if total > limit { continue }
         hits.push(json.obj([
             ("line_index", json.u(i)), ("turn_index", json.u(ledger.ordinals[i].turn_index)),
-            ("kind", json.s(kind)), ("status", json.s(web_line_status(ledger.lines[i]))),
+            ("kind", json.s(kind)), ("status", json.s(web_line_status(ledger.scan.lines[i]))),
             ("snippet", json.s(web_snippet(text, lower, first))),
         ]))
     }

@@ -51,10 +51,42 @@ pub fn active(home: str, id: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn read_meta(dir: str) -> std.json.Value needs { std.sys.Fs } {
+pub fn read_header(dir: str) -> std.json.Value needs { std.sys.Fs } {
     if dir.is_empty() { return .Null }
     let v = json.parse(std.sys.Fs.read_text("$dir/meta.json") ?? "")
     if v.is_object() { v } else { .Null }
+}
+
+priv const SESSION_PARTS: [str; 3] = ["user_messages", "file_tracker", "file_change_summary"]
+
+priv fn session_users(dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let users = json.parse(std.sys.Fs.read_text("$dir/user_messages.json") ?? "")
+    if users.is_array() { return users }
+    let rows = events(dir)
+    json.arr(session_stats(rows, scan(rows).active).users)
+}
+
+pub fn read_users(dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let header = read_header(dir)
+    if json.bool(json.get(header, "stored_fields"), "user_messages") { session_users(dir) }
+    else { json.get(header, "user_messages") }
+}
+
+pub fn read_meta(dir: str, include_tracker: bool = true) -> std.json.Value needs { std.sys.Fs } {
+    let meta = read_header(dir)
+    let split = json.get(meta, "stored_fields")
+    if !split.is_object() { return meta }
+    for key in SESSION_PARTS {
+        if !json.bool(split, key) || (key == "file_tracker" && !include_tracker) { continue }
+        if key == "user_messages" {
+            json.set(mut meta, key, session_users(dir))
+        } else {
+            let value = json.parse(std.sys.Fs.read_text("$dir/$key.json") ?? "")
+            if value.is_object() { json.set(mut meta, key, value) }
+        }
+    }
+    json.remove(mut meta, "stored_fields")
+    meta
 }
 
 priv fn session_meta_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -65,17 +97,55 @@ priv fn session_meta_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { st
     lock
 }
 
-priv fn session_write_meta(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub struct SavedFields {
+    priv values: std.json.Value = .Null
+}
+
+pub fn SavedFields.new() -> SavedFields { SavedFields {} }
+
+priv fn session_persist(dir: str, meta: std.json.Value, mut saved: SavedFields) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !meta.is_object() { fail std.sys.io(.Invalid, dir) }
-    std.sys.Fs.write_atomic("$dir/meta.json", meta.encode())?
+    let header = std.json.object()
+    let split = json.obj([])
+    for key in json.keys(meta) {
+        let .Some(value) = meta.get_view(key) else { continue }
+        if (key == "file_tracker" || key == "file_change_summary" || key == "user_messages") && value.len() > 0 {
+            let same = if saved.values.get_view(key) is .Some(previous) { previous == value } else { false }
+            if !same {
+                let path = "$dir/$key.json"
+                let bytes = value.encode()
+                if json.has(saved.values, key) || (std.sys.Fs.read_text(path) ?? "") != bytes {
+                    std.sys.Fs.write_atomic(path, bytes)?
+                }
+                json.set(mut saved.values, key, value)
+            }
+            json.set(mut split, key, json.b(true))
+            if key == "user_messages" {
+                let first = (value.at(0) ?? .Null).as_str() ?? ""
+                header.push(key, json.arr([json.s(strings.truncate(first, 240, "…"))]))
+            }
+        } else { header.push(key, value.to_owned()) }
+    }
+    if split.len() > 0 { header.push("stored_fields", split) }
+    std.sys.Fs.write_atomic("$dir/meta.json", header.finish().encode())?
+}
+
+priv fn session_write_meta(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = SavedFields {}
+    session_persist(dir, meta, mut saved)?
 }
 
 pub fn save(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = SavedFields {}
+    save_changes(dir, meta, mut saved)?
+}
+
+pub fn save_changes(dir: str, meta: std.json.Value, mut saved: SavedFields) needs { std.sys.Fs } fails { std.sys.IoError } {
     if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
     std.sys.Fs.make_dir_all(dir)?
     let lock = session_meta_lock(dir)?
     defer std.sys.Fs.close_quiet(move lock)
-    session_write_meta(dir, meta)?
+    session_persist(dir, meta, mut saved)?
 }
 
 priv fn session_save_history(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -83,7 +153,7 @@ priv fn session_save_history(dir: str, meta: std.json.Value) needs { std.sys.Fs 
     std.sys.Fs.make_dir_all(dir)?
     let lock = session_meta_lock(dir)?
     defer std.sys.Fs.close_quiet(move lock)
-    let current = read_meta(dir)
+    let current = read_header(dir)
     if current.is_null() { return session_write_meta(dir, meta)? }
     let snapshot = meta.clone()
     for key in ["runtime", "pending_follow_ups", "follow_up_queue", "headless_queued_turn",
@@ -175,4 +245,31 @@ pub fn append_many(dir: str, entries: Vec<std.json.Value>) needs { std.sys.Fs } 
     defer std.sys.Fs.close(move fd)?
     let offset = session_repair_tail(fd)?
     for entry in entries { offset = session_write_line(fd, offset, entry)? }
+}
+
+pub struct EventCursor {
+    pub offset: u64 = 0
+    pub boundary: Vec<u8> = []
+    pub unterminated: bool = false
+}
+
+pub fn EventCursor.read(mut cursor: EventCursor, path: str, size: u64) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = cursor.offset.saturating_sub(cursor.boundary.len())
+    if size < cursor.offset || (cursor.offset > 0 && std.sys.Fs.read_exact_at(fd, start, cursor.offset - start)? != cursor.boundary) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let bytes = std.sys.Fs.read_exact_at(fd, cursor.offset, size - cursor.offset)?
+    let end = if std.bytes.rfind_byte(bytes.view_of(), '\n') is .Some(pos) { pos + 1 } else { 0u64 }
+    let rows = decode_lines(bytes.view_of()[0..end])
+    if end < bytes.len() {
+        let tail = session_decode_event(bytes.view_of()[end..bytes.len()])
+        if !tail.is_null() { rows.push(move tail); cursor.unterminated = true }
+    }
+    cursor.offset += end
+    let guard = std.num.min(cursor.offset, 256u64)
+    cursor.boundary = std.sys.Fs.read_exact_at(fd, cursor.offset - guard, guard)?
+    rows
 }

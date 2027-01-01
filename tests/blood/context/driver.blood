@@ -92,7 +92,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Rand
     let home = kc.home()
     if !home.ends_with("/context-smoke-home") { return 2 }
     match args[0] {
-        "cost" => cost_cli(args.slice(1, args.len()), home),
+        "cost" => provide { sessions.KcIndex } { cost_cli(args.slice(1, args.len()), home) },
         "price" => ctx_probe_price() ?? 1,
         "roundtrip" => ctx_probe_ledger(home) ?? 1,
         "reports" => ctx_probe_reports(home) ?? 1,

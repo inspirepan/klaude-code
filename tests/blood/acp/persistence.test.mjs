@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixture, modelOption } from "./harness.mjs";
@@ -249,4 +249,35 @@ test("session/list paginates recent activity across canonical workspace paths", 
   for (const params of [{ cwd: "" }, { cwd: 5 }, { cursor: 0 }, { cwd: "./" }]) {
     await c.call("session/list", params, -32602);
   }
+});
+
+test("session index tracks external edits, rebuilds and tolerates an unavailable database", async t => {
+  const c = await fixture(t);
+  const sid = "indexed";
+  const path = c.sessionPath(sid, "meta.json");
+  const db = join(c.configPath, "..", "index.db");
+  mkdirSync(c.sessionPath(sid), { recursive: true });
+  const write = fields => writeFileSync(path, JSON.stringify({
+    id: sid, work_dir: c.cwd, updated_at: 123, file_tracker: { secret: "private-tracker" },
+    user_messages: ["first", "private-previous-input"], api_key: "private-credential", ...fields,
+  }));
+  const list = async () => (await c.call("session/list", { cwd: c.cwd })).sessions;
+  write({ title: "before" });
+  assert.equal((await list())[0].title, "before");
+  assert.equal(statSync(db).mode & 0o777, 0o600);
+  for (const marker of ["private-tracker", "private-previous-input", "private-credential"]) {
+    assert(!readFileSync(db).includes(marker));
+  }
+  write({ title: "after" });
+  assert.equal((await list())[0].title, "after");
+  renameSync(db, db + ".old");
+  assert.equal((await list())[0].title, "after");
+  assert.ok(statSync(db).size > 0);
+  write({ deleted_at: 300 });
+  assert.deepEqual(await list(), []);
+  renameSync(db, db + ".rebuilt");
+  writeFileSync(db, "invalid database");
+  write({ title: "fallback" });
+  assert.equal((await list())[0].title, "fallback");
+  assert.equal(readFileSync(db, "utf8"), "invalid database");
 });

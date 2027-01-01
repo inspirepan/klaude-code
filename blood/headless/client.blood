@@ -1,6 +1,6 @@
 namespace headless
 
-priv bundle HeadRuntime = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, peer.KcHost, std.sys.Stdio, std.sys.Random }
+priv bundle HeadRuntime = { peer.QueryRuntime, std.sys.Env, std.sys.Stdio }
 priv bundle HeadCli = { HeadRuntime, std.sys.Tty, std.sys.Signals, std.sys.Poll }
 
 priv struct HeadFailure {

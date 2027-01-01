@@ -28,64 +28,75 @@ pub fn operator_input(data: std.json.Value) -> bool {
     (source == "" || source == "user") && !auto_user(data)
 }
 
-pub fn ordinals(events: Vec<std.json.Value>) -> Vec<Ordinal> {
-    let out: Vec<Ordinal> = []
-    let turn: u64 = 0
-    let step: u64 = 0
-    for row in events {
-        let ordinal = Ordinal { turn_index: turn }
-        match entry_kind(row) {
-            "UserMessage" => {
-                let auto = auto_user(json.get(row, "data"))
-                if !auto {
-                    turn += 1
-                    step = 0
-                }
-                ordinal.turn_index = turn
-                ordinal.auto = .Some(auto)
-            },
-            "AssistantMessage" => {
-                step += 1
-                ordinal.step_index = .Some(step)
-            },
-            _ => (),
-        }
-        out.push(ordinal)
-    }
-    out
+@derive(Copy)
+pub struct OrdinalCursor {
+    pub turn: u64 = 0
+    pub step: u64 = 0
 }
 
-priv struct SessionStats {
-    count: u64,
-    users: Vec<std.json.Value>,
+pub fn OrdinalCursor.next(mut cursor: OrdinalCursor, row: std.json.Value) -> Ordinal {
+    let ordinal = Ordinal { turn_index: cursor.turn }
+    match entry_kind(row) {
+        "UserMessage" => {
+            let auto = auto_user(json.get(row, "data"))
+            if !auto {
+                cursor.turn += 1
+                cursor.step = 0
+            }
+            ordinal.turn_index = cursor.turn
+            ordinal.auto = .Some(auto)
+        },
+        "AssistantMessage" => {
+            cursor.step += 1
+            ordinal.step_index = .Some(cursor.step)
+        },
+        _ => (),
+    }
+    ordinal
+}
+
+pub struct SessionStats {
+    count: u64 = 0,
+    users: Vec<std.json.Value> = [],
+    changed: bool = true,
+}
+
+pub fn SessionStats.observe(mut stats: SessionStats, row: std.json.Value) {
+    match entry_kind(row) {
+        "ToolResultMessage" | "AssistantMessage" => { stats.count += 1 },
+        "UserMessage" => {
+            stats.count += 1
+            let .Some(data) = row.get_view("data") else { return }
+            if !operator_input(data) { return }
+            let text = kc.session_text(data)
+            if !text.is_empty() {
+                stats.users.push(json.s(text))
+                stats.changed = true
+            }
+        },
+        _ => (),
+    }
 }
 
 priv fn session_stats(events: Vec<std.json.Value>, active: Vec<u64>) -> SessionStats {
-    let users: Vec<std.json.Value> = []
-    let count: u64 = 0
-    for line in active {
-        match entry_kind(events[line]) {
-            "ToolResultMessage" | "AssistantMessage" => { count += 1 },
-            "UserMessage" => {
-                count += 1
-                let .Some(data) = events[line].get_view("data") else { continue }
-                if !operator_input(data) { continue }
-                let text = kc.session_text(data)
-                if !text.is_empty() { users.push(json.s(text)) }
-            },
-            _ => (),
-        }
+    let stats = SessionStats {}
+    for line in active { stats.observe(events[line]) }
+    stats
+}
+
+pub fn SessionStats.apply(mut stats: SessionStats, mut meta: std.json.Value, now: f64) {
+    json.set(mut meta, "updated_at", json.f(now))
+    json.set(mut meta, "messages_count", json.u(stats.count))
+    if stats.changed {
+        json.set(mut meta, "user_messages", json.arr(stats.users))
+        json.set(mut meta, "user_messages_filtered", json.b(true))
+        stats.changed = false
     }
-    SessionStats { count, users }
 }
 
 pub fn refresh(mut meta: std.json.Value, events: Vec<std.json.Value>, now: f64) {
-    let scan = scan(events)
-    let stats = session_stats(events, scan.active)
-    json.set(mut meta, "updated_at", json.f(now))
-    json.set(mut meta, "messages_count", json.u(stats.count))
-    json.set(mut meta, "user_messages", json.arr(stats.users))
-    json.set(mut meta, "user_messages_filtered", json.b(true))
+    let stats = session_stats(events, scan(events).active)
+    stats.apply(mut meta, now)
 }
 
 pub fn retract(events: Vec<std.json.Value>, text: str) -> std.json.Value needs { std.sys.Clock } {

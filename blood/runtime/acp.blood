@@ -84,7 +84,7 @@ priv fn acp_session_info(meta: std.json.Value) -> std.json.Value {
     info
 }
 
-priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.Value needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock } {
     let cwd = json.str(p, "cwd")
     if !json.get(p, "cwd").is_null() {
         if !std.path.is_abs(cwd) { return acp.invalid(id, "Expected an absolute cwd") }

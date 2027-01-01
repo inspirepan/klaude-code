@@ -13,9 +13,7 @@ priv fn startup_history(home: str, cwd: str, row: std.json.Value) -> bool needs 
     let dir = sessions.dir(home, cwd, id)
     if dir == "" { return false }
     if json.i64(row, "messages_count") > 0 || json.get(row, "user_messages").len() > 0 { return true }
-    for key in ["follow_up_queue", "pending_follow_ups", "headless_queued_turn", "headless_queued_prompt"] {
-        if json.get(row, key).len() > 0 { return true }
-    }
+    if json.bool(row, "has_pending_input") { return true }
     for path in ["$dir/events.jsonl", tui.draft_path(tui.input_dir(home, cwd), id)] {
         match try std.sys.Fs.stat(path) {
             .Ok(file) => if file.len > 0 { return true }
@@ -49,8 +47,13 @@ priv fn history_refresh(home: str, id: str, mut file: HistoryFile, include_bash:
 }
 
 priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals } fails { StartupExit } {
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals } fails { StartupExit } {
     let rows = sessions.browse(home, "").filter { row => startup_history(home, cwd, row) }
+    for row in mut rows {
+        let dir = sessions.dir(home, json.str(row, "work_dir"), json.str(row, "id"))
+        let users = sessions.read_users(dir)
+        if users.is_array() { json.set(mut row, "user_messages", users) }
+    }
     let files = rows.map { row => HistoryFile { path: "${sessions.dir(home, cwd, json.str(row, "id"))}/events.jsonl" } }
     let id = tui.pick_session(rows, theme) { i, include_bash =>
         history_refresh(home, json.str(rows[i], "id"), mut files[i], include_bash)

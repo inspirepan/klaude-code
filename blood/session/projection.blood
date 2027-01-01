@@ -105,6 +105,7 @@ pub struct Projection {
     pub charges: Charges = Charges {}
     pub tools: Vec<OpenTool> = []
     pub changes: Option<u64> = .None
+    priv stats: SessionStats = SessionStats {}
     priv lines: u64 = 0
 }
 
@@ -117,6 +118,7 @@ pub fn Projection.observe(mut view: Projection, row: std.json.Value) {
 
 priv fn Projection.reduce(mut view: Projection, row: std.json.Value, line: u64) {
     view.lines = line + 1
+    view.stats.observe(row)
     let .Some(data) = row.get_view("data") else { return }
     match entry_kind(row) {
         "AssistantMessage" => {
@@ -166,4 +168,9 @@ pub fn Projection.usage(view: Projection) -> std.json.Value {
         .Estimated(used) => json.obj([("context_size", json.u(used))])
         .Unknown => .Null
     }
+}
+
+pub fn Projection.refresh(mut view: Projection, mut meta: std.json.Value, now: f64) {
+    view.stats.apply(mut meta, now)
+    json.set(mut meta, "usage_summary", view.charges.summary())
 }

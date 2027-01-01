@@ -104,7 +104,7 @@ test "context cost recovers mixed fallback prices once, only from matching main 
 }
 
 test "context cost CLI handles date flags bad input and empty projects" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { sessions.KcIndex, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let home = "/unit"
         assert cost_cli([], home) == 0
         assert std.sys.Stdio.CaptureControl.stdout_text()? == "No usage data found.\n"
@@ -126,7 +126,7 @@ test "context cost CLI handles date flags bad input and empty projects" {
 }
 
 test "context cost caches raw names skips child ledgers and refreshes by file identity" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { sessions.KcIndex, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let home = "/unit"
         let project = "/project"
         let main = sessions.dir(home, project, "a")
@@ -174,7 +174,7 @@ test "context cost caches raw names skips child ledgers and refreshes by file id
 }
 
 test "context cost invalidates stale paths and exposes cache write errors" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { sessions.KcIndex, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cache = "/home/.klaude/cache/cost_cache.json"
         std.sys.Fs.make_dir_all("/home/.klaude/cache")?
         std.sys.Fs.write_atomic(cache, r#"{"version":4,"sessions":{"old":{"entries":[]}}}"#)?

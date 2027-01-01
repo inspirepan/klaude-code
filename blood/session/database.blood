@@ -1,0 +1,45 @@
+namespace sessions
+
+pub shareable extern service KcIndex {
+    fn open(path: [u8], usage: i32) -> i64 = "kc_index_open"
+    fn get(handle: i64, key: [u8], stamp: [u8], mut buffer: [u8]) -> i64 = "kc_index_get"
+    fn put(handle: i64, key: [u8], stamp: [u8], body: [u8]) = "kc_index_put"
+    fn close(handle: i64) = "kc_index_close"
+}
+
+pub struct Index {
+    priv handle: i64 = 0
+    priv buffer: Vec<u8> = []
+}
+
+pub fn open_index(home: str, usage: bool) -> Index needs { std.sys.Fs, KcIndex } {
+    if !(std.sys.Fs.exists("$home/.klaude/projects") ?? false) { return Index {} }
+    let handle = KcIndex.open("$home/.klaude/index.db", if usage { 1 } else { 0 })
+    Index { handle, buffer: Vec.zeroed_u8(4096) }
+}
+
+pub fn Index.close(mut index: Index) needs { KcIndex } {
+    if index.handle != 0 { KcIndex.close(index.handle); index.handle = 0 }
+}
+
+pub fn index_stamp(info: std.sys.Stat) -> str {
+    "${info.dev}:${info.inode}:${info.changed.ns}:${info.modified.ns}:${info.len}"
+}
+
+pub fn Index.get(mut index: Index, dir: str, stamp: str) -> std.json.Value needs { KcIndex } {
+    if index.handle == 0 { return .Null }
+    loop {
+        let size = KcIndex.get(index.handle, dir, stamp, mut index.buffer.view_of_mut())
+        if size <= 0 || size > 64 * 1024 * 1024 { return .Null }
+        if size.to_u64() <= index.buffer.len() {
+            return std.json.Value.parse_bytes(index.buffer[0..size.to_u64()]) ?? .Null
+        }
+        index.buffer = Vec.zeroed_u8(size.to_u64())
+    }
+}
+
+pub fn Index.put(index: Index, dir: str, stamp: str, body: std.json.Value) needs { KcIndex } {
+    if index.handle != 0 { KcIndex.put(index.handle, dir, stamp, body.encode()) }
+}
+
+pub fn Index.available(index: Index) -> bool { index.handle != 0 }

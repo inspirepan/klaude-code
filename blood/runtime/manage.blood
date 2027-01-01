@@ -33,7 +33,7 @@ priv fn Live.task_send(mut live: Live, mut locks: sessions.Locks, i: u64, send: 
     tasks.sent(live.chats[i].jobs.tasks[index])
 }
 
-pub fn Chat.check_stop(c: Chat, scope: StopScope, id: str = "") -> str needs { std.sys.Fs } {
+pub fn Chat.check_stop(mut c: Chat, scope: StopScope, id: str = "") -> str needs { std.sys.Fs } {
     let error = c.session.prepare_action()
     if error != "" { return error }
     for task in c.jobs.tasks {

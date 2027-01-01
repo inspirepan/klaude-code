@@ -21,6 +21,7 @@ pub fn spawn(exe: str, options: SpawnOptions) -> i64 needs { KcHost } {
 
 pub fn spawn_exited(pid: i64) -> bool needs { KcHost } { KcHost.exited(pid) != 0 }
 
+pub bundle QueryRuntime = { PeerRuntime, sessions.KcIndex }
 priv bundle PeerRuntime = { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, KcHost }
 priv const PEER_LIMIT: u64 = 64 * 1024 * 1024
 

@@ -75,7 +75,7 @@ priv fn peer_test_worker(home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, KcHost } {
+    provide { std.sys.Host, KcHost, sessions.KcIndex } {
         let home = kc.home()
         if !std.path.is_abs(home) { return 2 }
         let mode = std.sys.Env.arg(0) ?? ""

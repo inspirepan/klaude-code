@@ -68,7 +68,29 @@ pub fn summary(meta: std.json.Value, fallback_id: str, now: f64) -> std.json.Val
     row
 }
 
-pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+priv fn session_catalog_row(dir: str, fallback_id: str, now: f64) -> std.json.Value needs { std.sys.Fs } {
+    let raw = read_header(dir)
+    if !raw.is_object() { return .Null }
+    let slim = std.json.object()
+    for key in ["id", "work_dir", "created_at", "updated_at", "archived", "deleted_at", "title", "name",
+                "model_name", "model_config_name", "group", "agent_type", "parent_session_id", "spawn_kind",
+                "messages_count", "unattended", "todos", "usage_summary"] {
+        if raw.get_view(key) is .Some(v) { slim.push(key, v) }
+    }
+    slim.push("runtime", runtime(raw))
+    if !json.get(raw, "sub_agent_state").is_null() { slim.push("sub_agent_state", json.b(true)) }
+    for key in ["follow_up_queue", "pending_follow_ups", "headless_queued_turn", "headless_queued_prompt"] {
+        if raw.get_view(key) is .Some(v) && v.len() > 0 { slim.push("has_pending_input", json.b(true)); break }
+    }
+    if raw.get_view("user_messages") is .Some(users) && users.len() > 0 {
+        let first = (users.at(0) ?? .Null).as_str() ?? ""
+        slim.push("user_messages", json.arr([json.s(strings.truncate(first, 240, "…"))]))
+    }
+    summary(slim.finish(), fallback_id, now)
+}
+
+pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock, KcIndex } {
+    let db = open_index(home, false)
     let root = "$home/.klaude/projects"
     let now = kc.now()
     let rows: Vec<std.json.Value> = []
@@ -76,8 +98,14 @@ pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock 
     for project in std.sys.Fs.list(root) ?? [] {
         let base = std.path.join(std.path.join(root, project.name), "sessions")
         for dir in std.sys.Fs.list(base) ?? [] {
-            let meta = read_meta(std.path.join(base, dir.name))
-            let row = summary(meta, dir.name, now)
+            let path = std.path.join(base, dir.name)
+            let .Ok(info) = try std.sys.Fs.stat("$path/meta.json") else { continue }
+            let stamp = index_stamp(info)
+            let row = db.get(path, stamp)
+            if !row.is_object() {
+                row = session_catalog_row(path, dir.name, now)
+                if row.is_object() { db.put(path, stamp, row) }
+            }
             if row.is_null() { continue }
             let id = json.str(row, "id")
             if (try by_id.get(id)) is .Ok(index) {
@@ -88,6 +116,7 @@ pub fn list(home: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock 
             }
         }
     }
+    db.close()
     rows
 }
 
@@ -123,7 +152,7 @@ pub fn is_root(row: std.json.Value) -> bool {
     json.str(row, "parent_session_id") == "" && json.get(row, "sub_agent_state").is_null()
 }
 
-pub fn browse(home: str, cwd: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+pub fn browse(home: str, cwd: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock, KcIndex } {
     let rows = list(home)
     rows.retain { row =>
         let path = json.str(row, "work_dir")

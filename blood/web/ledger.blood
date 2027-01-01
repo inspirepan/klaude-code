@@ -17,9 +17,10 @@ priv struct WebLedger {
     dir: str = "",
     stamp: Option<WebStamp> = .None,
     events: Vec<std.json.Value> = [],
-    lines: Vec<sessions.Line> = [],
+    scan: sessions.Scan = sessions.Scan {},
+    cursor: sessions.EventCursor = sessions.EventCursor {},
     ordinals: Vec<sessions.Ordinal> = [],
-    turns: u64 = 0,
+    counter: sessions.OrdinalCursor = sessions.OrdinalCursor {},
 }
 
 priv fn web_line_status(line: sessions.Line) -> str {
@@ -29,19 +30,38 @@ priv fn web_line_status(line: sessions.Line) -> str {
     }
 }
 
+priv fn web_extend(mut ledger: WebLedger, move events: Vec<std.json.Value>) {
+    for event in move events {
+        web_public_event(mut event)
+        ledger.ordinals.push(ledger.counter.next(event))
+        ledger.events.push(move event)
+    }
+    ledger.scan.extend_history(ledger.events)
+}
+
 priv fn web_scan(move events: Vec<std.json.Value>) -> WebLedger {
-    for event in mut events { web_public_event(mut event) }
-    let ordinals = sessions.ordinals(events)
-    let turn = if ordinals.is_empty() { 0u64 } else { ordinals[ordinals.len()-1].turn_index }
-    let scan = sessions.scan(events)
-    WebLedger { events: move events, lines: move scan.lines, ordinals: move ordinals, turns: turn }
+    let ledger = WebLedger {}
+    web_extend(mut ledger, move events)
+    ledger
 }
 
 priv fn web_refresh(mut ledger: WebLedger, dir: str) needs { std.sys.Fs } {
-    let stamp = web_stamp("$dir/events.jsonl")
+    let path = "$dir/events.jsonl"
+    let stamp = web_stamp(path)
     if ledger.dir == dir && stamp == ledger.stamp { return }
-    ledger = WebLedger {}
-    if stamp.is_some() { ledger = web_scan(sessions.events(dir)) }
+    let .Some(next) = stamp else { ledger = WebLedger {}; return }
+    if ledger.dir == dir && !ledger.cursor.unterminated && ledger.stamp is .Some(old)
+        && old.dev == next.dev && old.inode == next.inode && old.size < next.size {
+        if (try ledger.cursor.read(path, next.size)) is .Ok(rows) {
+            web_extend(mut ledger, move rows)
+            ledger.stamp = stamp
+            return
+        }
+    }
+    let cursor = sessions.EventCursor {}
+    let .Ok(rows) = try cursor.read(path, next.size) else { ledger = WebLedger {}; return }
+    ledger = web_scan(move rows)
+    ledger.cursor = move cursor
     ledger.dir = dir.clone()
     ledger.stamp = stamp
 }
@@ -63,12 +83,12 @@ priv fn web_history(id: str, ledger: WebLedger, before: Option<i64>, after: Opti
     writer.begin_object()
     writer.field_str("session_id", id)
     writer.field_u64("line_count", count)
-    writer.field_u64("turn_count", ledger.turns)
+    writer.field_u64("turn_count", ledger.counter.turn)
     writer.key("rows")
     writer.begin_array()
     for i in start..end {
         let ordinal = ledger.ordinals[i]
-        let line = ledger.lines[i]
+        let line = ledger.scan.lines[i]
         writer.begin_object()
         writer.field_u64("line_index", i)
         writer.field_str("status", web_line_status(line))

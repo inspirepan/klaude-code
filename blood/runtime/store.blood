@@ -10,6 +10,7 @@ pub struct SessionLog {
     pub meta: std.json.Value
     pub projection: sessions.Projection = sessions.Projection.new()
     pub history: Vec<std.json.Value> = []
+    pub saved: sessions.SavedFields = sessions.SavedFields.new()
     pub fault: str = ""
     pub dirty: bool = true
     pub refresh: bool = false
@@ -36,11 +37,15 @@ priv fn save_session_meta(dir: str, meta: std.json.Value) -> str needs { std.sys
     ""
 }
 
-pub fn SessionLog.write_meta(s: SessionLog) -> str needs { std.sys.Fs } {
-    if s.fault != "" { s.fault.clone() } else { save_session_meta(s.dir, s.meta) }
+pub fn SessionLog.write_meta(mut s: SessionLog) -> str needs { std.sys.Fs } {
+    if s.fault != "" { return s.fault.clone() }
+    sessions.save_changes(s.dir, s.meta, mut s.saved) catch {
+        std.sys.IoError { kind, path } => return "Cannot save session: $path: ${kind.message()}"
+    }
+    ""
 }
 
-pub fn SessionLog.prepare_action(s: SessionLog) -> str needs { std.sys.Fs } {
+pub fn SessionLog.prepare_action(mut s: SessionLog) -> str needs { std.sys.Fs } {
     if !s.history.is_empty() {
         sessions.check_history(s.dir) catch {
             std.sys.IoError { kind, path } => return "Cannot save history: $path: ${kind.message()}"
@@ -52,8 +57,7 @@ pub fn SessionLog.prepare_action(s: SessionLog) -> str needs { std.sys.Fs } {
 pub fn SessionLog.flush(mut s: SessionLog, turn: flow.Turn, inbox: InputQueue) needs { std.sys.Fs, std.sys.Clock } {
     if !s.dirty || s.fault != "" { return }
     if s.refresh {
-        sessions.refresh(mut s.meta, s.history, kc.now())
-        json.set(mut s.meta, "usage_summary", s.projection.charges.summary())
+        s.projection.refresh(mut s.meta, kc.now())
     }
     sessions.sync_inputs(mut s.meta, turn.facts(), inbox.steer, inbox.follow)
     let error = s.write_meta()

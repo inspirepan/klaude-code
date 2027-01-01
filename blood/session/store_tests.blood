@@ -8,7 +8,7 @@ test "session paths preserve project keys and reject path components as IDs" {
 }
 
 test "metadata is indexed by exact ID, name and case insensitive prefix" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { KcIndex, std.sys.MemFs, std.sys.Clock.Fixed } {
         let home = "/unit"
         let work = "/repo"
         for id in ["abcd1", "abcd2", "abcd3", "abcd4", "abcd5", "abcd6"] {
@@ -177,5 +177,36 @@ test "a stale queue acknowledgement and a delayed log snapshot preserve newer wo
         assert !session_update(dir, json.obj([("title", json.s("stale"))]), "first")?
         assert session_update(dir, json.obj([("title", json.s("saved"))]))?
         assert json.str(read_meta(dir), "title") == "saved"
+    }
+}
+
+test "split metadata restores old inline fields and saves only modified state" {
+    provide { std.sys.MemFs } {
+        let path = "/unit/session"
+        let meta = new("s", "/work", 1.0)
+        let tracker = json.parse(r#"{"file":{"size":42}}"#)
+        json.set(mut meta, "file_tracker", tracker)
+        json.set(mut meta, "file_change_summary", json.parse(r#"{"diff_lines_added":14}"#))
+        json.set(mut meta, "user_messages", json.arr([json.s("first"), json.s("second")]))
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write_atomic("$path/meta.json", meta.encode())?
+        assert read_meta(path) == meta
+        let saved = SavedFields.new()
+        save_changes(path, meta, mut saved)?
+        let header = read_header(path)
+        assert !json.has(header, "file_tracker") && !json.has(header, "file_change_summary")
+        assert json.strings(header, "user_messages") == ["first"]
+        let restored = read_meta(path)
+        for key in SESSION_PARTS { assert json.get(restored, key) == json.get(meta, key) }
+        let inode = std.sys.Fs.stat("$path/file_tracker.json")?.inode
+        json.set(mut meta, "title", json.s("new title"))
+        save_changes(path, meta, mut saved)?
+        assert std.sys.Fs.stat("$path/file_tracker.json")?.inode == inode
+        json.set(mut meta, "file_tracker", json.obj([]))
+        save_changes(path, meta, mut saved)?
+        assert json.get(read_meta(path), "file_tracker").len() == 0
+        append(path, session_test_event("UserMessage", text_message("user", "recovered")))?
+        std.sys.Fs.write_atomic("$path/user_messages.json", "invalid")?
+        assert json.strings(read_meta(path), "user_messages") == ["recovered"]
     }
 }

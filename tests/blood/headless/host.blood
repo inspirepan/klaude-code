@@ -1,5 +1,7 @@
 namespace peer
 
+pub bundle QueryRuntime = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, KcHost }
+
 extern service KcHost { fn pid() -> i32 = "getpid" }
 
 namespace worker

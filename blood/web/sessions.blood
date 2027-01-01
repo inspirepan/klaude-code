@@ -62,7 +62,7 @@ priv fn web_bases(home: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv fn web_read_session(dir: str, id: str) -> Option<WebSession> needs { std.sys.Fs } {
     if !web_is_dir(dir) || web_stamp("$dir/meta.json").is_none() { return .None }
-    let meta = sessions.read_meta(dir)
+    let meta = sessions.read_header(dir)
     if !meta.is_object() || !json.get(meta, "deleted_at").is_null() { return .None }
     let stored = if json.has(meta, "id") { json.str(meta, "id") } else { std.path.file_name(dir) ?? "" }
     let work = json.str(meta, "work_dir")
@@ -118,7 +118,7 @@ priv fn web_reindex(mut index: WebIndex, home: str) needs { std.sys.Fs, std.sys.
             let .Some(stamp) = web_stamp("$dir/meta.json") else { continue }
             let row = match index.by_dir.remove(dir) {
                 .Some(hit) if hit.stamp == stamp => move hit,
-                _ => WebSummary { stamp, data: web_public_summary(sessions.read_meta(dir), folder.name, now) },
+                _ => WebSummary { stamp, data: web_public_summary(sessions.read_meta(dir, false), folder.name, now) },
             }
             if !row.data.is_null() { updated.by_id.insert(json.str(row.data, "id"), dir.clone()) }
             updated.by_dir.insert(move dir, move row)

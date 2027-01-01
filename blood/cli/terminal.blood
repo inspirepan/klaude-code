@@ -14,7 +14,7 @@ priv struct StartupExit {
 }
 
 priv fn startup_target(home: str, args: StartupArgs) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock } fails { StartupExit } {
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock } fails { StartupExit } {
     let .Some(raw) = args.target else { return .Null }
     let target = raw.trim()
     if target == "" { fail StartupExit { message: "Error: --resume <id> cannot be empty", code: 2 } }

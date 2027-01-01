@@ -21,7 +21,7 @@ priv struct CtxCostArgs {
     @cli.Command(short: "d", alias: "recent", default: "7", last_wins: true, allow_hyphen_values: true) days: str,
 }
 
-pub fn cost_cli(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn cost_cli(args: Vec<str>, home: str) -> u8 needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let parsed = cli.parse<CtxCostArgs>(args) catch { usage => return kc.cli_error("cost", move usage) }
     if kc.cli_info("cost", parsed.opts, CTX_COST_HELP) is .Some(code) { return code }
     let all = parsed.all

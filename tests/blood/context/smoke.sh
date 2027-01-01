@@ -41,11 +41,34 @@ write_config 'First label'
 run_context cost --all > "$stage/first"
 grep -q 'First label' "$stage/first"
 grep -Eq '\(total\) +95 +220 +5 +350 +\$0.15 +¥0.25' "$stage/first"
-cache="$HOME/.klaude/cache/cost_cache.json"
+cache="$HOME/.klaude/index.db"
 cp "$cache" "$stage/cache-before"
 write_config 'Renamed [v1]'
 run_context cost --all > "$stage/second"
 grep -Fq 'Renamed [v1]' "$stage/second"
 cmp "$stage/cache-before" "$cache"
 if grep -F 'fake-never-copy' "$stage/first" "$stage/second" "$cache" "$ledger"; then exit 1; fi
+cat >> "$ledger" <<'JSONL'
+{"type":"PrecompactionEntry","data":{"reason":"stale","input_tokens":14,"output_tokens":2}}
+{"type":"PrecompactionEntry","data":{"reason":"adopted"}}
+{"type":"CompactionEntry","data":{"first_kept_index":1,"summary":"private-summary","context_after":123}}
+JSONL
+run_context cost --all > "$stage/updated"
+cmp "$stage/second" "$stage/updated"
+node --input-type=module - "$cache" <<'JS'
+import { DatabaseSync } from 'node:sqlite'
+import assert from 'node:assert/strict'
+const db = new DatabaseSync(process.argv[2], { readOnly: true })
+const row = db.prepare('select * from compactions where context_after = 123').get()
+assert.deepEqual([row.attempts, row.adopted, row.adoption_rate, row.discarded_tokens], [2, 1, 0.5, 16])
+assert.equal(JSON.parse(row.reasons).stale, 1)
+const usage = db.prepare('select sum(cached_tokens) cached, sum(cache_write_tokens) written from daily_usage').get()
+assert.deepEqual([usage.cached, usage.written], [220, 30])
+db.close()
+JS
+if grep -F 'private-summary' "$cache"; then exit 1; fi
+mv "$cache" "$stage/old.db"
+run_context cost --all > "$stage/rebuilt"
+cmp "$stage/second" "$stage/rebuilt"
+test -s "$cache"
 printf 'Context smoke passed\n'

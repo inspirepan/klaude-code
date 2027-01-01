@@ -59,7 +59,7 @@ priv fn peer_list_row(mut server: Server, summary: std.json.Value, record: std.j
 }
 
 priv fn peer_query_list(mut server: Server, params: std.json.Value, records: Vec<std.json.Value>,
-    online: Map<str, u64>) -> std.json.Value needs { PeerRuntime } {
+    online: Map<str, u64>) -> std.json.Value needs { QueryRuntime } {
     let targets = json.array(params, "targets")
     let history = json.bool(params, "include_history")
     if online.len() == 0 && !history && targets.is_empty() { return json.arr([]) }
@@ -100,6 +100,14 @@ priv fn peer_query_list(mut server: Server, params: std.json.Value, records: Vec
     }
     let limit = json.i64(params, "limit")
     if limit > 0 && limit.to_u64() < rows.len() { rows.truncate(limit.to_u64()) }
+    for row in mut rows {
+        if json.bool(row, "online") { continue }
+        let id = json.str(row, "id")
+        let dir = sessions.dir(server.local.home, json.str(row, "work_dir"), id)
+        let stored = sessions.summary(sessions.read_meta(dir, false), id, kc.now())
+        if stored.is_null() { continue }
+        for key in ["user_messages", "file_change_summary"] { json.set(mut row, key, json.get(stored, key)) }
+    }
     .List(rows.items)
 }
 
@@ -162,7 +170,7 @@ priv fn peer_run_stats(events: Vec<std.json.Value>, message: str) -> std.json.Va
 }
 
 pub fn query(home: str, op: str, params: std.json.Value) -> std.json.Value
-    needs { PeerRuntime } {
+    needs { QueryRuntime } {
     if !std.path.is_abs(home) { return peer_error("Cannot determine the home directory.") }
     if op == "run-stats" {
         let .Some(dir) = sessions.locate(home, json.str(params, "session_id")) else { return .Null }
@@ -190,7 +198,8 @@ pub fn query(home: str, op: str, params: std.json.Value) -> std.json.Value
         return peer_error("Session $id is offline; resume it explicitly with klaude -r")
     }
     let dir = sessions.dir(home, json.str(summary, "work_dir"), id)
-    let result = sessions.snapshot(summary, sessions.events(dir), json.i64(params, "turns"), json.bool(params, "transcript"))
+    let stored = sessions.read_meta(dir, false)
+    let result = sessions.snapshot(if stored.is_object() { stored } else { summary }, sessions.events(dir), json.i64(params, "turns"), json.bool(params, "transcript"))
     if json.bool(params, "include_model_source") { json.set(mut result, "_model_source", peer_model_source(summary)) }
     result
 }

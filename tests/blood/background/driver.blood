@@ -151,7 +151,7 @@ priv fn background_probe(row: std.json.Value) -> std.json.Value needs { Engine }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
         defer net.KcIO.shutdown()
         let input = std.sys.Stdio.read_all_bytes(4 * 1024 * 1024) ?? return 1
         let cases = json.items(json.parse(input.to_str() ?? return 2))

@@ -120,7 +120,13 @@ priv fn session_rewind(mut scan: Scan, events: Vec<std.json.Value>, line: u64, d
 
 pub fn scan(events: Vec<std.json.Value>) -> Scan {
     let scan = Scan {}
-    for line in 0..events.len() {
+    scan.extend_history(events)
+    scan
+}
+
+pub fn Scan.extend_history(mut scan: Scan, events: Vec<std.json.Value>) {
+    let recalculate = false
+    for line in scan.lines.len()..events.len() {
         let kind = entry_kind(events[line])
         let status: LineStatus = if kind == "" { .Unknown } else if session_sidecar(kind) { .Sidecar } else { .Active }
         scan.lines.push(Line { status })
@@ -131,14 +137,16 @@ pub fn scan(events: Vec<std.json.Value>) -> Scan {
                 scan.cache_warm.push(line)
                 continue
             },
-            "RewindEntry" => session_rewind(mut scan, events, line, data),
+            "RewindEntry" => { recalculate = true; session_rewind(mut scan, events, line, data) },
             "RetractEntry" => {
+                recalculate = true
                 if session_retract_index(events, scan.active, data) is .Some(i) {
                     let removed = scan.active.remove(i) ?? line
                     scan.lines[removed] = Line { status: .Retracted, dropped_by: .Some(line) }
                 }
             },
             "CompactionEntry" => {
+                recalculate = true
                 for i in 0..session_cut(scan.active, data) {
                     let kept = scan.active[i]
                     if scan.lines[kept].status == .Active {
@@ -150,6 +158,8 @@ pub fn scan(events: Vec<std.json.Value>) -> Scan {
         }
         scan.active.push(line)
     }
+    if !recalculate { return }
+    scan.first_kept = .None
     let i = scan.active.len()
     while i > 0 {
         i -= 1
@@ -159,7 +169,6 @@ pub fn scan(events: Vec<std.json.Value>) -> Scan {
             break
         }
     }
-    scan
 }
 
 pub fn history(events: Vec<std.json.Value>) -> Vec<std.json.Value> {

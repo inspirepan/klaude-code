@@ -143,7 +143,7 @@ priv fn cli() -> u8 needs { App } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
         cli()
     }
 }

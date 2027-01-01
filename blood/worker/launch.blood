@@ -42,7 +42,7 @@ priv fn spawn_wait(input: str, id: str, cwd: str, payload: std.json.Value) -> st
 }
 
 pub fn spawn(home: str, payload: std.json.Value) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, peer.KcHost } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, peer.KcHost, sessions.KcIndex } {
     let path = json.str(payload, "work_dir")
     let cwd = std.sys.Fs.resolve(path) ?? path.clone()
     if !kc.directory(cwd) { return rpc.failure("work_dir does not exist: $cwd") }

@@ -48,7 +48,9 @@ test "physical lines, retraction, compaction and cache warming use distinct proj
     assert json.u64(json.get(forked[4], "data"), "first_kept_line") == 3
     assert json.u64(json.get(forked[4], "data"), "first_kept_index") == 3
     assert json.u64(json.get(rows[8], "data"), "first_kept_line") == 7
-    let ordinals = ordinals(rows)
+    let cursor = OrdinalCursor {}
+    let ordinals: Vec<Ordinal> = []
+    for row in rows { ordinals.push(cursor.next(row)) }
     assert ordinals[3].turn_index == 2
     assert ordinals[9].turn_index == 3
     let meta = json.obj([])
@@ -132,4 +134,36 @@ test "checkpoint restores missing user constraints once and preserves the saved 
     assert text.split("Only local tests").len() == 2
     assert text.contains("No deployment") && text.contains("verify changes")
     assert json.array(json.get(json.get(events[0], "data"), "checkpoint"), "user_constraints").len() == 2
+}
+
+test "incremental statistics match replay after compaction, rewind and retract" {
+    let rows: Vec<std.json.Value> = []
+    let meta = json.obj([])
+    let view = Projection.new()
+    let state = Scan {}
+    for row in [
+        test_text("UserMessage", "first"),
+        test_text("AssistantMessage", "reply"),
+        session_test_event("CompactionEntry", json.parse(r#"{"first_kept_index":1,"summary":"short"}"#)),
+        test_text("DeveloperMessage", "<system-reminder>Checkpoint 9</system-reminder>"),
+        test_text("UserMessage", "rewound"),
+        session_test_event("RewindEntry", json.parse(r#"{"checkpoint_id":9,"rationale":"reason","note":"summary"}"#)),
+        test_text("UserMessage", "removed"),
+        session_test_event("RetractEntry", json.parse(r#"{"retracted_text":"removed","retracted_line":6}"#)),
+        test_text("UserMessage", "last"),
+    ] {
+        rows.push(row.clone())
+        state.extend_history(rows)
+        assert state.active == scan(rows).active
+        assert state.first_kept == scan(rows).first_kept
+        if entry_kind(row) == "RewindEntry" || entry_kind(row) == "RetractEntry" {
+            view = project_session(meta, rows)
+        } else { view.observe(row) }
+        view.refresh(mut meta, 3.0)
+        let expected = json.obj([])
+        refresh(mut expected, rows, 3.0)
+        assert json.u64(meta, "messages_count") == json.u64(expected, "messages_count")
+        assert json.strings(meta, "user_messages") == json.strings(expected, "user_messages")
+    }
+    assert json.strings(meta, "user_messages") == ["first", "last"]
 }

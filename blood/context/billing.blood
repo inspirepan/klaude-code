@@ -179,7 +179,7 @@ priv fn ctx_billing_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
         let directory = "${root}/${project.name}/sessions"
         for item in std.sys.Fs.list(directory) ?? [] {
             let dir = "$directory/${item.name}"
-            let meta = sessions.read_meta(dir)
+            let meta = sessions.read_header(dir)
             if !json.get(meta, "sub_agent_state").is_null() || !json.str(meta, "parent_session_id").is_empty() { continue }
             dirs.push(move dir)
         }
@@ -199,9 +199,11 @@ priv fn ctx_load_bill_index(path: str) -> Map<str, std.json.Value> needs { std.s
 }
 
 priv fn ctx_cost_ledger(home: str, today: str) -> Vec<CtxBill>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, sessions.KcIndex } fails { std.sys.IoError } {
     let path = "$home/.klaude/cache/cost_cache.json"
-    let cached = ctx_load_bill_index(path)
+    let db = sessions.open_index(home, true)
+    let indexed = db.available()
+    let cached = if indexed { Map<str, std.json.Value>.new() } else { ctx_load_bill_index(path) }
     let fresh = std.json.object()
     let ledger = CtxLedger {}
     let changed = false
@@ -209,10 +211,11 @@ priv fn ctx_cost_ledger(home: str, today: str) -> Vec<CtxBill>
         let file = "$dir/events.jsonl"
         let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) else { continue }
         if !(stat.kind is .File) { continue }
-        let entry = cached.take_or(file, .Null)
+        let stamp = sessions.index_stamp(stat)
+        let entry = if indexed { db.get(dir, stamp) } else { cached.take_or(file, .Null) }
         if ctx_cache_hit(entry, stat) is .Some(rows) {
             for row in move rows { ctx_add_bill(mut ledger, move row) }
-            fresh.push(file, entry)
+            if !indexed { fresh.push(file, entry) }
             continue
         }
         changed = true
@@ -224,10 +227,24 @@ priv fn ctx_cost_ledger(home: str, today: str) -> Vec<CtxBill>
             encoded.push(ctx_bill_json(row))
             ctx_add_bill(mut ledger, move row)
         }
-        fresh.push(file, json.obj([("size", json.u(stat.len)), ("mtime_ns", json.i(stat.modified.ns)),
-                             ("billing_revision", json.u(CTX_BILLING_REVISION)), ("entries", json.arr(encoded))]))
+        let data = json.obj([("size", json.u(stat.len)), ("mtime_ns", json.i(stat.modified.ns)),
+            ("billing_revision", json.u(CTX_BILLING_REVISION)), ("entries", json.arr(encoded))])
+        if indexed {
+            let pre = sessions.precompaction_stats(events)
+            if pre.is_object() { json.remove(mut pre, "last") }
+            let count = 0u64
+            for row in events {
+                if sessions.entry_kind(row) != "CompactionEntry" { continue }
+                count += 1
+                json.set(mut data, "context_after", json.get(json.get(row, "data"), "context_after"))
+            }
+            json.set(mut data, "compactions", json.u(count))
+            json.set(mut data, "precompaction", pre)
+            db.put(dir, stamp, data)
+        } else { fresh.push(file, data) }
     }
-    if changed || !cached.is_empty() {
+    db.close()
+    if !indexed && (changed || !cached.is_empty()) {
         let cache = json.obj([("version", json.u(CTX_COST_VERSION)), ("sessions", fresh.finish())])
         std.sys.Fs.make_dir_all("$home/.klaude/cache")?
         std.sys.Fs.write_atomic(path, cache.encode())?

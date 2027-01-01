@@ -61,7 +61,8 @@ pub fn snapshot(meta: std.json.Value, events: Vec<std.json.Value>, turns: i64, t
     snapshot_live(meta, events, .Turns(if transcript { -1 } else { turns }), .Null, false)
 }
 
-priv fn precompaction_stats(events: Vec<std.json.Value>) -> std.json.Value {
+pub fn precompaction_stats(events: Vec<std.json.Value>) -> std.json.Value {
+    let reasons = json.obj([])
     let count = 0u64
     let adopted = 0u64
     let wasted = 0u64
@@ -70,10 +71,12 @@ priv fn precompaction_stats(events: Vec<std.json.Value>) -> std.json.Value {
         if entry_kind(row) != "PrecompactionEntry" { continue }
         last = json.get(row, "data")
         count += 1
-        if json.str(last, "reason") == "adopted" { adopted += 1 }
+        let reason = json.str(last, "reason")
+        json.set(mut reasons, reason, json.u(json.u64(reasons, reason) + 1))
+        if reason == "adopted" { adopted += 1 }
         else { wasted += json.u64(last, "input_tokens") + json.u64(last, "output_tokens") }
     }
     if count == 0 { return .Null }
     json.obj([("attempts", json.u(count)), ("adopted", json.u(adopted)),
-        ("adoption_rate", json.f(adopted.to_f64() / count.to_f64())), ("discarded_known_tokens", json.u(wasted)), ("last", last)])
+        ("adoption_rate", json.f(adopted.to_f64() / count.to_f64())), ("discarded_known_tokens", json.u(wasted)), ("reasons", reasons), ("last", last)])
 }

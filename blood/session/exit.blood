@@ -6,7 +6,7 @@ pub fn exit_notice(home: str, work_dir: str, id: str) -> str needs { std.sys.Fs 
     let root = std.path.parent(dir) ?? return ""
     let rows: Vec<std.json.Value> = []
     for entry in std.sys.Fs.list(root) ?? [] {
-        let meta = read_meta(std.path.join(root, entry.name))
+        let meta = read_header(std.path.join(root, entry.name))
         if meta.is_null() || !json.get(meta, "sub_agent_state").is_null() || json.str(meta, "parent_session_id") != "" { continue }
         let other = json.get(meta, "id").as_str() ?? entry.name.clone()
         rows.push(json.obj([("id", json.s(other)), ("work_dir", json.s(work_dir))]))

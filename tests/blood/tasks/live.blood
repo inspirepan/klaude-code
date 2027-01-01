@@ -37,7 +37,7 @@ priv fn test_follow_up(mut live: Live, mut locks: sessions.Locks, replies: Vec<s
     let busy = live.manage(mut locks, 0, request, std.sys.Clock.now(), false)
     let kept = live.chats[j].acp.client.forms && live.chats[j].session.id == id
     test_drive(mut live, mut locks, j, replies)
-    if stop { live.stop_branch(0, false) }
+    if stop { live.stop_branch(0, .Agents) }
     live.collect(mut locks)
     let start = std.sys.Clock.now()
     while stop && live.chats[j].jobs.child is .Some(_) && std.sys.Clock.now() - start < 2_000_000_000 {
@@ -59,7 +59,7 @@ priv fn test_branch(mut live: Live, mut locks: sessions.Locks, mode: str) -> std
         if !(response is .Wait) { return tasks.wire(response) }
         live.stop_jobs()
     } else if mode == "acp" { live.cancel_branch(0) }
-    else { live.stop_branch(0, mode == "all") }
+    else { live.stop_branch(0, if mode == "all" { .Tree } else { .Agents }) }
     let start = std.sys.Clock.now()
     while mode != "children" && live.chats[1].work().shells > 0 && std.sys.Clock.now() - start < 2_000_000_000 {
         std.sys.Clock.sleep(std.time.millis(5))
@@ -102,7 +102,7 @@ priv fn test_owner(mut live: Live, mut locks: sessions.Locks, input: std.json.Va
         }
         json.set(mut result, "response", tasks.wire(response))
     }
-    if json.bool(input, "stop_children") { live.stop_branch(0, false) }
+    if json.bool(input, "stop_children") { live.stop_branch(0, .Agents) }
     let children: Vec<std.json.Value> = []
     for i in 1..live.chats.len() {
         if json.has(input, "steer") || json.bool(input, "stop") {
@@ -140,7 +140,7 @@ priv fn test_owner(mut live: Live, mut locks: sessions.Locks, input: std.json.Va
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
         let bytes = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024) ?? return 2
         let input = std.json.Value.parse_bytes(bytes.view_of()) ?? return 2
         let home = kc.home()
