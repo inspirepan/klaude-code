@@ -250,7 +250,7 @@ test "GPT-6 subscription changes use top-level effort and API keys preserve the 
     }
 }
 
-test "Astra persistent uses the Responses wire value and exits on a low suggestion" {
+test "Astra persistent uses the Responses wire value and exits when switching to low" {
     for protocol in ["chatgpt_oauth", "responses"] {
         let model = llm_test_model(protocol, "gpt-6.3-astra")
         json.set(mut model, "thinking", json.parse(r#"{"reasoning_effort":"persistent"}"#))
@@ -264,12 +264,12 @@ test "Astra persistent uses the Responses wire value and exits on a low suggesti
         json.set(mut reply, "response_effort_key", json.get(first, "response_effort_key"))
         json.set(mut reply, "response_effort", json.get(first, "response_effort"))
         json.set(mut model, "thinking", json.parse(r#"{"reasoning_effort":"low"}"#))
-        let hint = json.get(llm_test_request(model, "", [user, reply], []), "body")
+        let changed = json.get(llm_test_request(model, "", [user, reply], []), "body")
         if protocol == "chatgpt_oauth" {
-            assert json.str(json.get(hint, "reasoning"), "effort") == "low"
-            assert json.array(hint, "input").len() == 2 && !hint.encode().contains("configuration_update")
+            assert json.str(json.get(changed, "reasoning"), "effort") == "low"
+            assert json.array(changed, "input").len() == 2 && !changed.encode().contains("configuration_update")
         } else {
-            let items = json.array(hint, "input")
+            let items = json.array(changed, "input")
             assert json.str(json.get(items[3], "reasoning"), "effort") == "low"
             assert items[4].encode().contains("Persistent mode is off")
         }

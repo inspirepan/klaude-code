@@ -19,11 +19,11 @@
 
 ## 运行中追加输入和改档
 
-1. 只改 Klaude。同模型、同速度切换推理档位，在同轮下一次客户端请求生效。GPT-6 官方 API Key 请求保留首档，按历史响应重放 `configuration_update`。ChatGPT 订阅改用顶层 `reasoning.effort`，预测单独请求 `low`。Astra 的 `persistent` 在请求中映射为 `disabled` 并附持续工作指令。见 `blood/llm/responses.blood`、`blood/runtime/preferences.blood`。
+1. 只改 Klaude。同模型、同速度切换推理档位，在同轮下一次客户端请求生效。GPT-6 官方 API Key 请求保留首档，按历史响应重放 `configuration_update`。ChatGPT 订阅使用顶层 `reasoning.effort`。输入建议沿用主对话的模型和推理档位，仅在历史末尾追加预测指令。Astra 的 `persistent` 在请求中映射为 `disabled` 并附持续工作指令。见 `blood/llm/responses.blood`、`blood/runtime/preferences.blood`。
 2. 官方端点沿用 WebSocket 默认设置。GPT-6 生成期间用 `response.steer` 发送单条纯文本。自动续答继承原档位。若需工具结果，沿用连接并跳过服务端已经接收的消息。拒绝或断线时从本地队列或会话恢复。见 `blood/llm/websocket.blood`、`blood/runtime/finish.blood`。
 3. 旧 Python 版在 `ccdff81f4` 移除 WebSocket，未记录原因。`b7febef67` 重新接入 v2，`82279e7f8` 迁移到 Blood。可用 `KLAUDE_OPENAI_WEBSOCKET=0` 单独回退 HTTP。
-4. `make blood-check`、660 项原生测试、109 项 ACP 集成测试通过。`tests/blood/acp/steering.test.mjs` 覆盖并发取消、握手回退、自动续答、工具去重、断线和改档重放。已运行 `make install-cli`，本机 3.0.2 与测试二进制一致。
-5. 已验证模拟拒绝预测后记录错误且下一轮可以恢复。旧版零用量失败未落盘，无法追溯。下一步用真实订阅核对改档、预测和缓存用量。
+4. `make blood-check`、660 项原生测试、110 项 ACP 集成测试通过。`tests/blood/acp/steering.test.mjs` 覆盖并发取消、握手回退、自动续答、工具去重、断线和改档重放。已运行 `make install-cli`，本机 3.0.2 与测试二进制一致。
+5. 本地回环已验证 `high` 和 `persistent` 的输入建议保留主请求前缀、缓存键和推理档位。模拟拒绝预测后记录错误，下一轮可以恢复。旧版零用量失败未落盘，无法追溯。下一步用真实订阅核对改档、预测和缓存用量。
 
 ## T3 创建子任务卡片需要子会话收到委派
 

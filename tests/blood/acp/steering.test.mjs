@@ -75,17 +75,18 @@ function finish(stream, id, output = "done") {
   stream.response.end(`data: ${JSON.stringify(completed(id, text(output)))}\n\n`);
 }
 
-for (const [mode, native, levels, lower] of [
-  ["native", "1", "low, medium, high", true],
-  ["gateway", "0", "low, medium, high", false],
-  ["no low effort", "1", "medium, high", false],
+for (const [mode, native, levels, effort] of [
+  ["native", "1", "low, medium, high", "high"],
+  ["gateway", "0", "low, medium, high", "high"],
+  ["no low effort", "1", "medium, high", "high"],
+  ["persistent", "1", "low, medium, high, persistent", "persistent"],
 ]) {
   test(`GPT-6 prompt suggestions preserve the main effort and request prefix (${mode})`, async t => {
     const c = await fixture(t, { initialize: false, protocol: "responses",
       environment: { KLAUDE_OPENAI_GPT6: native, KLAUDE_OPENAI_WEBSOCKET: "0" } });
     writeFileSync(c.configPath, readFileSync(c.configPath, "utf8").replace("model_id: offline-main", `model_id: gpt-6.3-astra
         supported_efforts: [${levels}]
-        thinking: {reasoning_effort: high, reasoning_summary: concise}`));
+        thinking: {reasoning_effort: ${effort}, reasoning_summary: concise}`));
     await c.call("initialize", {
       protocolVersion: 2, info: { name: "t3-code", version: "0.0.0" }, capabilities: { session: { promptSuggestions: {} } },
     });
@@ -94,7 +95,7 @@ for (const [mode, native, levels, lower] of [
       const from = c.frames.length;
       await c.reply(c.prompt(sid, id));
       const main = await c.model();
-      assert.equal(main.body.reasoning.effort, "high");
+      assert.equal(main.body.reasoning.effort, effort === "persistent" ? "disabled" : effort);
       assert.deepEqual(changes(main.body), []);
       finish(main, id);
       await c.idle(sid, "end_turn", from);
@@ -103,12 +104,12 @@ for (const [mode, native, levels, lower] of [
     await turn("first");
     const main = await turn("second");
     const hint = await c.model();
-    for (const key of ["prompt_cache_key", "instructions", "tools", "reasoning"]) {
+    for (const key of ["model", "prompt_cache_key", "instructions", "tools", "reasoning"]) {
       assert.deepEqual(hint.body[key], main[key]);
     }
     assert.deepEqual(hint.body.input.slice(0, main.input.length), main.input);
-    assert.deepEqual(changes(hint.body), lower ? [level("low")] : []);
-    if (lower) assert.deepEqual(hint.body.input.at(-2), level("low"));
+    assert.deepEqual(changes(hint.body), []);
+    assert.equal(hint.body.input.at(-2).role, "assistant");
     assert.match(hint.body.input.at(-1).content[0].text, /SUGGESTION MODE/);
     finish(hint, "hint", "Run tests");
     await c.wait("suggestion", () => c.updates(sid, "prompt_suggestions_update").at(-1)?.suggestions[0]);
