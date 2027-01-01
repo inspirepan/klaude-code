@@ -1,5 +1,7 @@
 namespace runtime
 
+pub enum Retired { Search(retrieval.Task), Read(u64) }
+
 pub struct SessionJobs {
     pub team: Vec<str> = []
     pub board: TeamBoard = TeamBoard {}
@@ -8,7 +10,7 @@ pub struct SessionJobs {
     pub shells: Vec<shell.Task> = []
     pub roster: tasks.Roster = tasks.Roster.new()
     pub local: LocalCommand = LocalCommand {}
-    pub retired: Vec<retrieval.Task> = []
+    pub retired: Vec<Retired> = []
     pub reports: flow.Reports = .None
     pub child: Option<ChildRun> = .None
     pub activity: Vec<tasks.ActivityEvent> = []
@@ -29,7 +31,22 @@ pub fn Live.belongs(live: Live, root: u64, child: u64) -> bool {
     child >= root && live.team_root(child, .Some(root)) == .Some(root)
 }
 
-priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, force: bool) needs { Engine } {
+@derive(Copy, Eq)
+priv enum Collection { Poll, Shutdown }
+
+@derive(Copy, Eq)
+priv enum ChildDisposition { Wait, Retain, Release }
+
+priv fn child_disposition(child: Chat, run: ChildRun, stopping: bool, mode: Collection) -> ChildDisposition {
+    if mode == .Shutdown { return .Release }
+    let work = child.work()
+    if child.busy() || work.agents > 0 || work.has_report && !child.turn.blocked() { return .Wait }
+    if run.checkout.is_some() || child.closing { return .Release }
+    if stopping && child.jobs.shells.any({ task => task.active() && task.agent_task == run.task }) { return .Wait }
+    .Retain
+}
+
+priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, mode: Collection) needs { Engine } {
     let .Some(run) = live.chats[j].jobs.child else { return }
     let .Some(i) = live.index(run.owner) else { return }
     let .Some(idx) = live.chats[i].task_index(run.task) else { return }
@@ -39,18 +56,10 @@ priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, fo
         let output = std.mem.take(mut live.chats[j].terminal.events)
         live.chats[i].terminal.events.append_move(move output)
     }
-    let work = live.chats[j].work()
-    let release = force || run.checkout.is_some() || live.chats[j].closing
-    if !force {
-        if live.chats[j].busy() || work.agents > 0 || work.has_report && !live.chats[j].turn.blocked() { return }
-        if !release && work.shells > 0 && live.chats[i].jobs.tasks[idx].expected_stop {
-            for shell in live.chats[j].jobs.shells {
-                if shell.active() && shell.agent_task == run.task { return }
-            }
-        }
-    }
-    if release && work.shells > 0 {
-        live.chats[j].stop_owned(true)
+    let disposition = child_disposition(live.chats[j], run, live.chats[i].jobs.tasks[idx].expected_stop, mode)
+    if disposition == .Wait { return }
+    if disposition == .Release && live.chats[j].work().shells > 0 {
+        live.chats[j].stop_owned(.Tree)
         while !shell.close(mut live.chats[j].jobs.shells) { std.sys.Clock.sleep(std.time.millis(5)) }
         live.chats[j].poll_shells()
     }
@@ -64,16 +73,16 @@ priv fn Live.collect_child(mut live: Live, mut locks: sessions.Locks, j: u64, fo
         _ => .Completed
     }
     let child_id = live.chats[j].session.id.clone()
-    live.chats[i].show(.ChildEnd { session_id: child_id, end })
+    if !live.chats[j].acp_child() { live.chats[i].show(.ChildEnd { session_id: child_id, end }) }
     tasks.finish(mut live.chats[i].jobs.tasks[idx], status, result)
     live.chats[i].save_task(idx)
-    if !force && !live.chats[i].jobs.tasks[idx].expected_stop {
+    if mode == .Poll && !live.chats[i].jobs.tasks[idx].expected_stop {
         let idle = live.chats[i].turn.phase == .Idle && !live.chats[i].turn.blocked()
         live.chats[i].jobs.reports.arrive(live.chats[i].jobs.tasks[idx].delivery_id, idle, std.sys.Clock.now())
     }
     live.chats[i].reconcile_tasks()
     live.chats[i].save()
-    if release {
+    if disposition == .Release {
         live.release(mut locks, j)
     } else {
         live.chats[j].jobs.child = .None
@@ -86,7 +95,7 @@ pub fn Live.collect(mut live: Live, mut locks: sessions.Locks) needs { Engine } 
     let j = live.chats.len()
     while j > 0 {
         j -= 1
-        if live.chats[j].jobs.child is .Some(_) { live.collect_child(mut locks, j, false) }
+        if live.chats[j].jobs.child is .Some(_) { live.collect_child(mut locks, j, .Poll) }
     }
 }
 
@@ -94,27 +103,39 @@ pub fn Live.close_branch(mut live: Live, mut locks: sessions.Locks, root: u64) n
     if root >= live.chats.len() { return }
     for j in root..live.chats.len() {
         if !live.belongs(root, j) { continue }
-        live.chats[j].stop_owned(true)
+        live.chats[j].stop_owned(.Tree)
         live.chats[j].shutdown()
     }
     let j = live.chats.len()
     while j > root + 1 {
         j -= 1
         if !live.belongs(root, j) { continue }
-        if live.chats[j].jobs.child is .Some(_) { live.collect_child(mut locks, j, true) }
+        if live.chats[j].jobs.child is .Some(_) { live.collect_child(mut locks, j, .Shutdown) }
         else { live.release(mut locks, j) }
     }
     live.release(mut locks, root)
 }
 
-pub fn Live.stop_branch(mut live: Live, root: u64, all: bool) needs { Engine } {
+@derive(Copy, Eq)
+pub enum StopScope { Foreground, Agents, Tree }
+
+pub fn Live.stop_branch(mut live: Live, root: u64, scope: StopScope) needs { Engine } {
+    if scope == .Foreground {
+        if !live.chats[root].busy() && live.chats[root].inbox.steer.is_empty() && live.chats[root].inbox.follow.is_empty()
+            && (live.chats[root].acp.client.t3 || live.chats[root].work().agents == 0) { return }
+        live.chats[root].stop_dependencies()
+        live.chats[root].interrupt(.User)
+        live.stop_jobs()
+        return
+    }
+    let all = scope == .Tree
     let owner = live.chats[root].session.id.clone()
-    live.chats[root].stop_owned(all)
+    live.chats[root].stop_owned(scope)
     if all { live.chats[root].interrupt(.User) }
     for j in root + 1..live.chats.len() {
         if all {
             if !live.belongs(root, j) { continue }
-            live.chats[j].stop_owned(true)
+            live.chats[j].stop_owned(.Tree)
         } else if live.chats[j].surface != .Child || json.str(live.chats[j].session.meta, "parent_session_id") != owner { continue }
         if all || live.chats[j].busy() || !live.chats[j].inbox.steer.is_empty() || !live.chats[j].inbox.follow.is_empty() {
             live.chats[j].interrupt(.User)
@@ -124,7 +145,7 @@ pub fn Live.stop_branch(mut live: Live, root: u64, all: bool) needs { Engine } {
 }
 
 pub fn Live.cancel_branch(mut live: Live, root: u64) needs { Engine } {
-    live.stop_branch(root, true)
+    live.stop_branch(root, .Foreground)
     for j in root + 1..live.chats.len() {
         if live.belongs(root, j) { live.chats[j].drain_wire() }
     }

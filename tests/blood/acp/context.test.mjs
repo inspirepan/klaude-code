@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixture } from "./harness.mjs";
@@ -73,7 +73,11 @@ test("ACP publishes the task list without echoing it into the tool receipt", asy
     const receipt = request.body.messages.at(-1);
     assert.equal(receipt.tool_call_id, id);
     assert.equal(receipt.content, todos.length ? "Task list updated." : "Task list cleared.");
-    assert.deepEqual(c.updates(sid, "plan_update").at(-1).plan.entries, todos.map(item => ({ ...item, priority: "medium" })));
+    if (todos.length) {
+      assert.deepEqual(c.updates(sid, "plan_update").at(-1).plan.entries, todos.map(item => ({ ...item, priority: "medium" })));
+    } else {
+      assert.deepEqual(c.updates(sid, "plan_removed"), [{ sessionUpdate: "plan_removed", planId: "todos" }]);
+    }
   }
   request.finish("done");
   await c.idle(sid);
@@ -92,4 +96,33 @@ test("the diagram tutorial enters context only on demand", async t => {
   const next = await c.model();
   assert.match(userText(next.body), /sequenceDiagram/);
   next.finish("done");
+});
+
+test("a running process pins built-in tool descriptions and a restart diagnoses resource changes", async t => {
+  const c = await fixture(t, { isolatedAssets: true });
+  const root = join(c.cwd, "..", "assets");
+  const sid = await c.session();
+  async function turn(client, text, cached) {
+    const start = client.frames.length;
+    await client.reply(client.prompt(sid, text));
+    const request = await client.model();
+    request.usage = { prompt_tokens: 12000, completion_tokens: 100, total_tokens: 12100, prompt_tokens_details: { cached_tokens: cached } };
+    request.finish("ok");
+    await client.idle(sid, "end_turn", start);
+    return request.body.tools;
+  }
+  const before = await turn(c, "sensitive-input", 10000);
+  writeFileSync(join(root, "tool/shell/bash_tool.md"), "private-new-description");
+  const pinned = await turn(c, "continue", 10000);
+  assert.deepEqual(pinned, before);
+  const next = await c.restart();
+  await next.call("session/resume", { sessionId: sid, cwd: next.cwd, mcpServers: [] });
+  const updated = await turn(next, "new process", 0);
+  assert.notDeepEqual(updated, before);
+  const notice = next.updates(sid, "notice").find(n => n.title.includes("Prompt cache break"));
+  assert.match(notice.title, /tool descriptions changed \(Bash\)/);
+  assert.doesNotMatch(notice.title, /model changed|message prefix changed/);
+  const meta = JSON.parse(readFileSync(next.sessionPath(sid, "meta.json"), "utf8"));
+  assert.ok(meta.last_cache_prefix.digest);
+  assert.doesNotMatch(JSON.stringify(meta.last_cache_prefix), /sensitive-input|private-new-description/);
 });

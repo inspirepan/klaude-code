@@ -18,16 +18,17 @@ test "context cost ledger combines inclusive and legacy prompts, child work and 
         ctx_test_bill("bad-date", "broken", "broken", 10, 0, 1.0, "USD"),
     ]
     let bills = ctx_session_bills(events, "2026-08-18")
-    assert bills.len() == 3
+    assert bills.len() == 4
+    assert bills[2].model == "claude" && bills[2].input == 3000
     assert bills[0].date == "2026-08-17" && bills[0].input == 520
     assert bills[0].cached == 200 && bills[0].written == 50 && bills[0].output == 25
     assert bills[0].usd == 1.3 && bills[1].cny == 0.4
-    assert bills[2].model == "warm" && bills[2].provider == "router"
+    assert bills[3].model == "warm" && bills[3].provider == "router"
     assert ctx_bill_cells(bills[0], "claude")[1] == "270"
     let rendered = ctx_render_bills(move bills, .Null, 100)
     assert rendered.contains("2026 8-17 MON") && rendered.contains("2026 8-18 TUE")
     assert rendered.contains("$$1.40") && rendered.contains("¥0.40")
-    assert rendered.contains("(total)") && rendered.contains("766")
+    assert rendered.contains("(total)") && rendered.contains("3.8K")
 }
 
 test "context cost display resolves model labels without conflating providers or mutating cached identities" {

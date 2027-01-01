@@ -144,7 +144,7 @@ priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
         },
         side: c.aux.questions.map { item => item.question.clone() }, recapping: c.aux.recap.client.active(),
         title: json.str(c.session.meta, "title"), name: json.str(c.session.meta, "name"),
-        usage: json.get(c.session.meta, "last_request_usage"), has_messages: !c.session.history.is_empty(),
+        usage: c.session.projection.usage(), has_messages: !c.session.history.is_empty(),
         vanilla: c.session.vanilla
     }
     for row in c.inbox.steer {

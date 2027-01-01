@@ -180,3 +180,12 @@ pub fn Chat.configure(mut c: Chat, config: std.json.Value, change: std.json.Valu
     c.session.dirty = true
     ""
 }
+
+pub fn child_options(sid: str, model: std.json.Value) -> std.json.Value {
+    let fields: Vec<std.json.Value> = []
+    for pair in [(AcpField.Model, model_key(model)), (AcpField.Effort, cfg.effective_effort(model)), (AcpField.Speed, cfg.effective_speed(model))] {
+        if pair.1 == "" { continue }
+        fields.push(acp_select(pair.0, pair.1, [json.obj([("value", json.s(pair.1)), ("name", json.s(pair.1))])]))
+    }
+    acp.update(sid, "config_option_update", json.obj([("configOptions", json.arr(fields))]))
+}

@@ -72,7 +72,7 @@ priv fn init_assets() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, 
 priv fn run_app(home: str, move settings: cfg.Watch, command: str, args: Vec<str>, opts: Startup, cwd: str) -> u8 needs { App } {
     let locks = sessions.new_locks()
     defer sessions.unlock_all(move locks)
-    let live = runtime.Live { home: home.clone(), settings: move settings, peer: peer.start(home) }
+    let live = runtime.Live { home: home.clone(), settings: move settings, peer: peer.start(home), tool_templates: prompts.tool_templates() }
     let code = match command {
         "acp" => {
             prompts.sync(home)

@@ -9,7 +9,14 @@ pub fn Chat.save_task(mut c: Chat, index: u64) needs { std.sys.Fs } {
 
 pub fn Chat.reconcile_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
     if c.jobs.tasks.is_empty() { return }
-    for row in move tasks.account(mut c.session.meta, c.jobs.tasks, c.session.history) { c.record_row(move row) }
+    for row in move tasks.account(mut c.session.meta, c.jobs.tasks, c.session.history) {
+        let id = json.str(json.get(row, "data"), "background_task_id")
+        if c.task_index(id) is .Some(index) && c.jobs.tasks[index].result is .Some(result)
+            && result.file_changes is .Some(files) && !files.is_empty() {
+            json.set(mut c.session.meta, "last_edit_at", json.f(kc.now()))
+        }
+        c.record_row(move row)
+    }
     for i in tasks.reconcile(mut c.jobs.tasks, c.session.history) { c.save_task(i) }
     if c.jobs.reports.pending() { c.jobs.reports.reconcile(tasks.pending_agent(c.jobs.tasks)) }
 }
@@ -39,7 +46,10 @@ pub fn Chat.inject_tasks(mut c: Chat) needs { std.sys.Fs, std.sys.Clock } {
         match tasks.report(c.jobs.tasks[i]) {
             .Skip => continue
             .Message(report) => {
-                if c.surface == .Acp && c.acp.client.inbox == .Notice {
+                let task = c.jobs.tasks[i]
+                if task.status == .Completed && task.reference.operation_id is .Some(id) && c.acp.child_cards.remove(id) {
+                    c.session.remember(envelope("UserMessage", report))
+                } else if c.surface == .Acp && c.acp.client.inbox == .Notice {
                     c.session.remember(envelope("UserMessage", report))
                     notices.push(move report)
                 } else { c.record("UserMessage", report) }
@@ -92,7 +102,7 @@ priv fn Chat.record_usage(mut c: Chat, end: flow.TurnEnd, elapsed: f64, changes:
     }
     let steps = usage.len()
     let metadata = json.obj([
-        ("model_name", json.s(name)),
+        ("request_metered", json.b(true)), ("model_name", json.s(name)),
         ("provider", provider), ("model_label", json.get(c.model.current, "model_label")),
         ("provider_label", json.get(c.model.current, "provider_label")), ("step_count", json.u(steps)), ("task_duration_s", json.f(elapsed))
     ])
@@ -117,6 +127,7 @@ pub fn Chat.task_activity(mut c: Chat, move event: tasks.ActivityEvent) {
 }
 
 pub fn Chat.task_context(mut c: Chat) needs { std.sys.Fs } {
+    c.remind_verification()
     let text = c.jobs.roster.update(c.jobs.tasks, c.session.id)
     if text != "" { c.session.remember(envelope("DeveloperMessage", sessions.text_message("developer", text))) }
 }

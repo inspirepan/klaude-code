@@ -60,15 +60,15 @@ test("agent messages distinguish quiet facts, questions, blockers and verified p
   const childId = c.updates(sid, "subagent_update")[0].sessionId;
   assert.match(messages(child), /parent \(lead\)/);
   assert.ok(messages(parent).includes(childId.slice(0, 8) + " gallery"));
-  await invoke(c, sid, child, peer("no", "parent", "invalid-direction", "directive"));
+  await invoke(c, childId, child, peer("no", "parent", "invalid-direction", "directive"));
   const rejected = await c.model();
   assert.match(receipt(rejected, "no"), /verified parent/);
-  await invoke(c, sid, rejected, peer("fact", "parent", "quiet-fact", "info"));
+  await invoke(c, childId, rejected, peer("fact", "parent", "quiet-fact", "info"));
   const informed = await c.model();
   parent.finish("ready");
   await c.idle(sid);
   assert.equal(c.requests.length, 0);
-  await invoke(c, sid, informed, peer("ask", "parent", "which-schema", "question"));
+  await invoke(c, childId, informed, peer("ask", "parent", "which-schema", "question"));
   const awake = [await c.model(), await c.model()];
   const lead = awake.find(r => inputs(r).includes("source=peer_message"));
   const worker = awake.find(r => r !== lead);
@@ -78,7 +78,7 @@ test("agent messages distinguish quiet facts, questions, blockers and verified p
   await invoke(c, sid, lead, peer("assign", childId.slice(0, 8), "use-v2", "directive"));
   const pending = await c.model();
   assert.match(receipt(pending, "assign"), /Accepted: true/);
-  await invoke(c, sid, worker, peer("stop", "parent", "needs-migration", "blocker"));
+  await invoke(c, childId, worker, peer("stop", "parent", "needs-migration", "blocker"));
   const redirected = await c.model();
   assert.match(messages(redirected), /runtime-verified parent agent/);
   assert.match(messages(redirected), /use-v2/);
@@ -90,7 +90,7 @@ test("agent messages distinguish quiet facts, questions, blockers and verified p
   result.finish("done");
 });
 
-test("a team learns sibling targets once and T3 groups reports delivered together", async t => {
+test("T3 announces sibling tasks independently and delivers their reports without duplicate notices", async t => {
   const c = await t3(t);
   const sid = await c.session();
   await c.reply(c.prompt(sid, "coordinate"));
@@ -103,16 +103,17 @@ test("a team learns sibling targets once and T3 groups reports delivered togethe
   const main = requests.find(r => receipt(r, "gallery"));
   const gallery = requests.find(r => inputs(r).includes("task-gallery"));
   const storage = requests.find(r => inputs(r).includes("task-storage"));
-  const short = c.updates(sid, "subagent_update").find(u => u.description === "gallery").sessionId.slice(0, 8);
+  const owner = name => c.updates(sid, "subagent_update").find(u => u.description === name).sessionId;
+  const short = owner("gallery").slice(0, 8);
   assert.ok(messages(storage).includes(short + " [images] gallery"));
-  await invoke(c, sid, storage, peer("invalid", "images", "take over", "directive"));
+  await invoke(c, owner("storage"), storage, peer("invalid", "images", "take over", "directive"));
   const blocked = await c.model();
   assert.match(receipt(blocked, "invalid"), /verified parent/);
-  await invoke(c, sid, blocked, peer("share", "images", "new-contract", "info"));
+  await invoke(c, owner("storage"), blocked, peer("share", "images", "new-contract", "info"));
   const next = await c.model();
   assert.match(receipt(next, "share"), /Accepted: true/);
   assert.equal(messages(next).split("Team changes").length, 2);
-  await invoke(c, sid, gallery, peer("ack", "parent", "local-result", "info"));
+  await invoke(c, owner("gallery"), gallery, peer("ack", "parent", "local-result", "info"));
   const updated = await c.model();
   assert.match(messages(updated), /new-contract/);
   next.finish("storage-result");
@@ -124,9 +125,11 @@ test("a team learns sibling targets once and T3 groups reports delivered togethe
   assert.match(messages(reports), /gallery-result/);
   assert.ok(messages(reports).includes("- " + short));
   const notices = c.updates(sid, "notice").filter(x => x.title.startsWith("Subagent result"));
-  assert.deepEqual(notices.map(x => x.title), ["Subagent results (2)"]);
-  assert.match(notices[0].description, /storage-result/);
-  assert.match(notices[0].description, /gallery-result/);
+  assert.deepEqual(notices, []);
+  const launches = c.updates(sid, "subagent_update").filter(u => u.description && u.state.state === "running");
+  assert.equal(launches.length, 2);
+  const ids = launches.map(u => c.updates(u.sessionId, "session_message")[0].messageId);
+  assert.equal(new Set(ids).size, 2);
   assert.equal(c.ledger(sid).filter(x => x.data.source === "task_completion").length, 2);
   reports.finish("done");
 });
@@ -142,11 +145,11 @@ for (const action of ["wait", "wait_any"]) test(`info leaves ${action} intact un
   const task_id = receipt(main, "storage").match(/task_id=([^;]+)/)[1];
   await invoke(c, sid, main, { id: "wait", name: "ManageTasks", args: { action, task_id: action === "wait" ? task_id : undefined, wait_ms: 20000 } });
   await c.wait("waiting", () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === "wait" && u.status === "in_progress"));
-  await invoke(c, sid, worker, peer("update", "parent", "queued-info", "info"));
+  await invoke(c, c.updates(sid, "subagent_update")[0].sessionId, worker, peer("update", "parent", "queued-info", "info"));
   const next = await c.model();
   assert.match(receipt(next, "update"), /Accepted: true/);
   assert.equal(c.ledger(sid).some(x => x.data.call_id === "wait"), false);
-  await invoke(c, sid, next, peer("decision", "parent", "need-decision", "question"));
+  await invoke(c, c.updates(sid, "subagent_update")[0].sessionId, next, peer("decision", "parent", "need-decision", "question"));
   const replies = [await c.model(), await c.model()];
   const awake = replies.find(r => receipt(r, "wait"));
   assert.match(receipt(awake, "wait"), /interrupted-wait; still-running/);
@@ -174,7 +177,7 @@ test("wait_any tracks an Agent and a foreground Bash handed off to the backgroun
     await c.wait(id, () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === id && u.status === "in_progress"));
   };
   await wait(both, "first");
-  await invoke(c, sid, worker, { id: "post", name: "PostBoard", args: { topic: "build", title: "Decision", body: "Use v2" } });
+  await invoke(c, c.updates(sid, "subagent_update")[0].sessionId, worker, { id: "post", name: "PostBoard", args: { topic: "build", title: "Decision", body: "Use v2" } });
   const posted = await c.model();
   assert.ok(receipt(posted, "post"));
   assert.equal(c.ledger(sid).some(e => e.data.call_id === "first"), false);
@@ -191,4 +194,33 @@ test("wait_any tracks an Agent and a foreground Bash handed off to the backgroun
   assert.equal(c.updates(sid, "notice").some(n => n.title.startsWith("Background shell")), false);
   built.finish("done");
   await c.idle(sid);
+});
+
+test("T3 receives a fresh delegation for a resumed child and for steering", async t => {
+  const c = await t3(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "start"));
+  await invoke(c, sid, await c.model(), agent("storage"));
+  const pair = [await c.model(), await c.model()];
+  const main = pair.find(r => receipt(r, "storage"));
+  const worker = pair.find(r => r !== main);
+  const task_id = receipt(main, "storage").match(/task_id=([^;]+)/)[1];
+  const child = c.updates(sid, "subagent_update")[0].sessionId;
+  const send = id => ({ id, name: "ManageTasks", args: { action: "send", task_id, message: id } });
+  await invoke(c, sid, main, send("correction"));
+  const after = await c.model();
+  assert.match(receipt(after, "correction"), /Steered/);
+  worker.finish("first");
+  const steered = await c.model();
+  assert.match(inputs(steered), /correction/);
+  steered.finish("revised");
+  await c.wait("child idle", () => c.updates(sid, "subagent_update").find(u => u.state.state === "idle"));
+  await invoke(c, sid, after, send("followup"));
+  const again = [await c.model(), await c.model()];
+  const messages = c.updates(child, "session_message");
+  assert.deepEqual(messages.map(m => m.content[0].text), ["task-storage", "correction", "followup"]);
+  assert.equal(new Set(messages.map(m => m.messageId)).size, 3);
+  assert.ok(messages.every(m => m.senderSessionId === sid && m.recipientSessionId === child));
+  assert.equal(c.updates(sid, "subagent_update").filter(u => u.sessionId === child && u.description && u.state.state === "running").length, 2);
+  for (const r of again) r.finish("done");
 });

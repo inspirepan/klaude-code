@@ -16,6 +16,7 @@ priv enum AuxPhase {
 
 pub struct AuxClient {
     pub text: str = ""
+    priv meter: Option<AuxRecord> = .None
     priv phase: AuxPhase = .Idle
     priv http: net.Http = net.Http {}
     priv model: std.json.Value = .Null
@@ -37,10 +38,11 @@ priv fn AuxClient.send(mut client: AuxClient, move stream: llm.Stream, move repl
     client.phase = .Reading { stream: move stream, replay: move keep }
 }
 
-pub fn AuxClient.start(mut client: AuxClient, home: str, model: std.json.Value, request: flow.ModelInput, retry: bool = true)
+pub fn AuxClient.start(mut client: AuxClient, home: str, model: std.json.Value, request: flow.ModelInput, retry: bool = true, kind: str = "")
     needs { Engine } {
     client.close()
     client.model = llm.call_model(model, request)
+    if kind != "" { client.meter = .Some(aux_record(client.model, kind, "", std.sys.Clock.wall())) }
     let wait = auth.Wait.new()
     let progress = auth.poll(home, mut client.model, mut wait) catch {
         e => { client.phase = .Rejected(rpc.failure(e.message)); return }
@@ -80,6 +82,16 @@ priv fn AuxClient.read(mut client: AuxClient, mut stream: llm.Stream) -> Option<
         return .Some(llm.http_error(client.model, client.http.status, std.text.from_utf8_lossy(client.http.pending), after))
     }
     .Some(llm.finish(mut stream))
+}
+
+pub fn AuxClient.metered(mut client: AuxClient, mut session: SessionLog) -> Option<std.json.Value> needs { Engine } {
+    let .Some(reply) = client.poll() else { return .None }
+    let usage = json.get(reply, "usage")
+    if move client.meter.take() is .Some(record) && (tokens.normalized(usage) > 0 || json.u64(usage, "output_tokens") > 0
+        || json.u64(usage, "reasoning_tokens") > 0 || tokens.charged(usage).is_some()) {
+        session.remember(record.entry(reply, if json.has(reply, "error") { "error" } else { "completed" }))
+    }
+    .Some(move reply)
 }
 
 pub fn AuxClient.poll(mut client: AuxClient) -> Option<std.json.Value> needs { Engine } {
@@ -313,13 +325,14 @@ priv fn AssistantHints.ask_title(mut hints: AssistantHints, home: str)
     let model = hints.candidates[hints.index].clone()
     for key in ["session_id", "prompt_cache_key", "image_watermark"] { json.remove(mut model, key) }
     hints.tries += 1
-    hints.title.start(home, model, request, false)
+    hints.title.start(home, model, request, false, "title")
 }
 
-priv fn AssistantHints.title_result(mut hints: AssistantHints, home: str, meta: std.json.Value) -> str
+priv fn AssistantHints.title_result(mut hints: AssistantHints, mut session: SessionLog) -> str
     needs { Engine } {
     if !hints.title.active() { return "" }
-    let .Some(reply) = hints.title.poll() else { return "" }
+    let .Some(reply) = hints.title.metered(mut session) else { return "" }
+    let meta = session.meta
     hints.title.close()
     let result = ""
     if json.strings(meta, "user_messages") == hints.users && json.str(meta, "title") == hints.before {
@@ -330,7 +343,7 @@ priv fn AssistantHints.title_result(mut hints: AssistantHints, home: str, meta: 
                 hints.tries = 0
             }
             if hints.tries < 3 {
-                hints.ask_title(home)
+                hints.ask_title(session.home)
                 return ""
             }
         }
@@ -410,11 +423,11 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
         }
         if c.aux.hints.phase == .Succeeded && c.suggestion_available() && hint_can_suggest(c.session.history, c.model.current) {
             let request = c.suggestion_request()
-            c.aux.hints.suggestion.start(c.session.home, c.model.current, request, false)
+            c.aux.hints.suggestion.start(c.session.home, c.model.current, request, false, "suggestion")
         }
         c.aux.hints.phase = .Idle
     }
-    let title = c.aux.hints.title_result(c.session.home, c.session.meta)
+    let title = c.aux.hints.title_result(mut c.session)
     if title != "" && title != json.str(c.session.meta, "title") {
         json.set(mut c.session.meta, "title", json.s(title))
         if !c.session.dirty && c.session.fault == "" {
@@ -428,7 +441,7 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     if !c.aux.hints.suggestion.active() { return }
     if !c.suggestion_available() { c.aux.hints.suggestion.close(); return }
-    let .Some(reply) = c.aux.hints.suggestion.poll() else { return }
+    let .Some(reply) = c.aux.hints.suggestion.metered(mut c.session) else { return }
     c.aux.hints.suggestion.close()
     if json.has(reply, "error") { return }
     let text = hint_suggestion(aux_text(reply))

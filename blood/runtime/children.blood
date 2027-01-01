@@ -7,6 +7,7 @@ pub struct ChildRun {
     pub follow_up: bool
     pub terminal: bool = false
     pub baseline: std.json.Value
+    pub charge_start: u64 = 0
     pub start_line: u64
     pub checkout: Option<tasks.Checkout>
 }
@@ -153,6 +154,10 @@ priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: st
     }
     if model == "" { model = json.str(c.session.meta, "model_config_name") }
     if model != "" { json.set(mut meta, "model_config_name", json.s(model)) }
+    if !fork {
+        let group = std.enc.hex_32(std.crypto.sha256("${c.session.id}\0$kind\0$cwd\0$model"))
+        json.set(mut meta, "prompt_cache_key", json.s(group))
+    }
     if fork {
         sessions.save(sessions.dir(c.session.home, cwd, id), meta) catch {
             std.sys.IoError { kind: failure, path } => fail LaunchError { message: "Cannot save $path: ${failure.message()}" }
@@ -255,11 +260,12 @@ pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: Chi
         let spawn = state.wire(true)
         json.set(mut spawn, "session_id", json.s(id))
         json.set(mut spawn, "work_dir", json.s(cwd))
+        json.set(mut spawn, "operation_id", json.s(operation))
         json.set(mut spawn, "created_at", json.s(kc.iso()))
         live.chats[i].record("SpawnSubAgentEntry", spawn)
     }
     let terminal = live.chats[i].terminal_feed()
-    let run = ChildRun { owner, task: task_id, description, follow_up: resume != "", terminal, checkout, start_line: live.chats[j].session.history.len(),
+    let run = ChildRun { owner, task: task_id, description, follow_up: resume != "", terminal, checkout, charge_start: live.chats[j].session.projection.charges.rows.len(), start_line: live.chats[j].session.history.len(),
         baseline: json.get(live.chats[j].session.meta, "file_change_summary") }
     live.chats[j].jobs.metadata = .Null
     live.chats[j].jobs.child = .Some(move run)
@@ -269,8 +275,25 @@ pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: Chi
         live.chats[j].shutdown()
         fail LaunchError { message: "Could not start child session $id" }
     }
-    live.chats[i].show(.ChildStart { session_id: id.clone(), name: kind.clone(), description: label.clone() })
+    if live.chats[j].acp_child() {
+        let title = if label == "" { kind.clone() } else { "$kind · $label" }
+        live.chats[j].acp.published = .Announced
+        let frame = acp.subagent(live.chats[i].session.id, id, .Running, title, label, cwd)
+        live.chats[i].acp.frames.push(move frame)
+    } else { live.chats[i].show(.ChildStart { session_id: id.clone(), name: kind.clone(), description: label.clone() }) }
+    live.chats[i].announce_delegation(id, operation, state.prompt, true)
+    if live.chats[j].acp_child() {
+        let frame = child_options(id, live.chats[j].model.current)
+        live.chats[j].acp.frames.push(move frame)
+    }
     index
+}
+
+pub fn Chat.announce_delegation(mut c: Chat, child: str, operation: str, prompt: str, launch: bool = false) {
+    if c.acp.sid != "" && c.acp.client.t3 {
+        c.acp.frames.push(acp.session_message(.{ recipient: child.clone(), sender: c.session.id.clone() }, operation, prompt))
+        if launch { let _ = c.acp.child_cards.insert(operation.clone()) }
+    }
 }
 
 pub fn Live.agent_tool(mut live: Live, mut locks: sessions.Locks, i: u64, args: std.json.Value, call_index: u64 = 0)
@@ -308,20 +331,23 @@ pub fn Chat.child_result(c: Chat, run: ChildRun) -> tasks.Result needs { std.sys
     else if c.turn.interrupted() { answer = "task cancelled" }
     else if failed && answer == "" { answer = "Agent interrupted." }
     let changes = files.changes_since(run.baseline, json.get(c.session.meta, "file_change_summary"))
+    let metadata = if c.jobs.metadata.is_object() { c.jobs.metadata.clone() } else { json.obj([]) }
+    let charges = c.session.projection.charges.rows
+    json.set(mut metadata, "request_usage", json.arr(charges.slice(run.charge_start, charges.len())))
     tasks.Result {
-        text: answer, error: failed, metadata: c.jobs.metadata.clone(), file_changes: .Some(move changes),
+        text: answer, error: failed, metadata, file_changes: .Some(move changes),
         worktree: if run.checkout is .Some(tree) { tasks.checkout_finish(tree) } else { .None }
     }
 }
 
-pub fn Chat.stop_owned(mut c: Chat, all: bool) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chat.stop_owned(mut c: Chat, scope: StopScope) needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..c.jobs.tasks.len() {
         if !c.jobs.tasks[i].active() || c.jobs.tasks[i].status == .Stopping { continue }
-        if !all && c.jobs.tasks[i].reference.kind != .Agent { continue }
+        if scope == .Agents && c.jobs.tasks[i].reference.kind != .Agent { continue }
         c.jobs.tasks[i].stop()
         c.save_task(i)
     }
-    if all { for job in mut c.jobs.shells { job.stop() } }
+    if scope == .Tree { for job in mut c.jobs.shells { job.stop() } }
 }
 
 priv fn Chat.stop_shells_for(mut c: Chat, kind: tasks.Kind, id: str) needs { std.sys.Clock, std.sys.Fs } {
@@ -342,7 +368,7 @@ pub fn Live.stop_jobs(mut live: Live) needs { Engine } {
             } else if live.index(ref.session_id ?? "") is .Some(child) {
                 if live.chats[child].jobs.child is .Some(run) && run.task == ref.task_id {
                     if live.chats[child].busy() { live.chats[child].interrupt(.User) }
-                    live.chats[child].stop_owned(false)
+                    live.chats[child].stop_owned(.Agents)
                     live.chats[child].stop_shells_for(.Agent, run.task)
                 }
             }

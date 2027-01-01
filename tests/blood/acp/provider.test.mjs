@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixture, text } from "./harness.mjs";
@@ -68,6 +68,9 @@ test("session commands match workspace skills and forked sessions share only the
   second.finish("branch result");
   await c.idle(sessionId);
   assert.doesNotMatch(JSON.stringify(c.ledger(sid)), /private branch|branch result/);
+  const forkUsage = JSON.parse(readFileSync(c.sessionPath(sessionId, "meta.json"), "utf8")).usage_summary;
+  assert.equal(forkUsage.tokens.input_tokens, 120);
+  assert.ok(c.ledger(sessionId).some(e => e.type === "AssistantMessage" && e.data.inherited_usage));
   await c.call("session/close", { sessionId: sid });
   const offline = await c.call("session/fork", fork);
   assert.notEqual(offline.sessionId, sessionId);
@@ -89,6 +92,10 @@ test("suggestions are negotiated and idle reports turn usage separately from con
   hint.finish("Run the tests");
   const last = () => c.updates(sid, "prompt_suggestions_update").at(-1)?.suggestions;
   assert.deepEqual(await c.wait("suggestion", () => last()?.[0]), { prompt: [text("Run the tests")] });
+  const billed = c.ledger(sid).filter(e => e.type === "LLMRequestEntry" && e.data.kind === "suggestion");
+  assert.equal(billed.length, 1);
+  assert.equal(billed[0].data.usage.input_tokens, 120);
+  assert.equal(c.updates(sid, "usage_update").at(-1).used, 144);
   await c.reply(c.prompt(sid, "continue"));
   const main = await c.model();
   assert.deepEqual(last(), []);
@@ -132,6 +139,8 @@ test("shell output streams before exit and keeps the tool result", async t => {
   const end = await c.model();
   assert.match(output(), /开始\nend/);
   assert.equal(terminal().at(-1).exitStatus.exitCode, 7);
+  const receipt = c.updates(sid, "tool_call_update").find(u => u.toolCallId === "run" && u.rawOutput);
+  assert.deepEqual(receipt.rawOutput, { tool: "success", command: "failed", exit_code: 7 });
   assert.ok(c.updates(sid, "tool_call_update").some(u => u.toolCallId === "run" && u.content?.[0]?.terminalId === terminal()[0].terminalId));
   assert.match(JSON.stringify(end.body.messages), /开始/);
   end.finish("finished");
@@ -155,12 +164,30 @@ test("manual compaction uses the summary request and a single receipt", async t 
   const reports = c.updates(sid, "compaction_update", start);
   assert.deepEqual(reports.map(r => r.status), ["in_progress", "completed"]);
   assert.equal(reports[0].compactionId, reports[1].compactionId);
+  const [chunk] = c.updates(sid, "compaction_summary_chunk", start);
+  assert.equal(chunk.compactionId, reports[0].compactionId);
+  assert.deepEqual(reports[1].summary, [chunk.content]);
+  assert.doesNotMatch(chunk.content.text, /Remember the files|E{50}|C{50}/);
   const [usage] = c.updates(sid, "usage_update", start);
   assert.equal(usage.size, 44928);
   assert.ok(usage.used > 11000 && usage.used < 22000);
   assert.equal(usage.cost, undefined);
   assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 1);
   assert.equal(c.updates(sid, "user_message", start).length, 0);
+  const next = await c.restart();
+  await next.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  assert.deepEqual(next.updates(sid, "compaction_update"), [reports.at(-1)]);
+  assert.deepEqual(next.updates(sid, "usage_update"), [usage]);
+  assert.equal(next.requests.length, 0);
+  await next.reply(next.prompt(sid, "continue after restart"));
+  const restored = await next.model();
+  const body = JSON.stringify(restored.body.messages);
+  assert.match(body, /Runtime checkpoint/);
+  assert.equal(body.match(/previous E{100}/g)?.length, 1);
+  assert.doesNotMatch(body, /E{44000}/);
+  assert.equal(body.match(/recent C{100}/g)?.length, 1);
+  restored.finish("continued");
+  await next.idle(sid);
 });
 
 function document() {
@@ -254,4 +281,24 @@ test("cancelling manual compaction closes its progress without committing the su
   await c.idle(sid, "cancelled", start);
   assert.deepEqual(c.updates(sid, "compaction_update", start).map(u => u.status), ["in_progress", "cancelled"]);
   assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 0);
+});
+
+test("ACP accumulates priced requests, restores cost once and keeps context separate from turn totals", async t => {
+  const c = await fixture(t);
+  const cfg = readFileSync(c.configPath, "utf8").replace("max_tokens: 4096", "max_tokens: 4096\n        cost: { input: 10, output: 50 }");
+  writeFileSync(c.configPath, cfg);
+  const sid = await c.session();
+  await turn(c, sid, "first", "done");
+  const idle = await turn(c, sid, "second", "done");
+  const usage = c.updates(sid, "usage_update");
+  assert.equal(usage.length, 2);
+  assert.equal(usage[0].cost.currency, "USD");
+  assert.ok(Math.abs(usage[0].cost.amount - 0.0024) < 1e-9);
+  assert.ok(Math.abs(usage[1].cost.amount - 0.0048) < 1e-9);
+  assert.equal(usage[1].used, 144);
+  assert.equal(idle.usage.totalTokens, 144);
+  const next = await c.restart();
+  await next.call("session/resume", { sessionId: sid, cwd: c.cwd });
+  await next.call("session/list", {});
+  assert.deepEqual(next.updates(sid, "usage_update"), [usage[1]]);
 });

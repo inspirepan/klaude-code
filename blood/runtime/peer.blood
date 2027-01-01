@@ -231,16 +231,17 @@ pub fn Live.publish(mut live: Live) needs { std.sys.Fs } {
     peer.refresh(mut live.peer, rows)
 }
 
-pub fn Live.stop_session(mut live: Live, mut locks: sessions.Locks, root: u64, all: bool) -> str needs { Engine } {
+pub fn Live.stop_session(mut live: Live, mut locks: sessions.Locks, root: u64, scope: StopScope) -> str needs { Engine } {
+    let all = scope == .Tree
     for j in root + 1..live.chats.len() {
         let child = live.chats[j]
         if !all && !child.busy() && child.inbox.steer.is_empty() && child.inbox.follow.is_empty() { continue }
         if !live.belongs(root, j) { continue }
-        let error = child.check_stop(all)
+        let error = child.check_stop(scope)
         if error != "" { return error }
     }
     if live.chats[root].work().agents > 0 || all && !live.chats[root].jobs.tasks.is_empty() {
-        let error = live.chats[root].check_stop(all)
+        let error = live.chats[root].check_stop(scope)
         if error != "" { return error }
     }
     if all {
@@ -249,7 +250,7 @@ pub fn Live.stop_session(mut live: Live, mut locks: sessions.Locks, root: u64, a
         live.chats[root].terminal.queries.clear()
     }
     let id = live.chats[root].session.id.clone()
-    live.stop_branch(root, all)
+    live.stop_branch(root, scope)
     let error = ""
     for j in root..live.chats.len() {
         if live.chats[j].session.fault != "" && live.belongs(root, j) {
@@ -285,7 +286,7 @@ pub fn Live.inbox(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
         let result = if live.index(id) is .Some(i) {
             if method == "deliver" { live.chats[i].deliver(msg, json.str(request, "expected_operation_id")) }
             else if method == "stop" || method == "stop-children" {
-                let error = live.stop_session(mut locks, i, method == "stop")
+                let error = live.stop_session(mut locks, i, if method == "stop" { .Tree } else { .Agents })
                 if error != "" { rpc.failure(error) }
                 else if live.index(id) is .Some(owner) { live.snapshot(owner, request) }
                 else { rpc.failure("Session is offline") }

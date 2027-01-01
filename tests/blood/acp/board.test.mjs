@@ -95,8 +95,9 @@ test("posting never wakes the lead and selective reads survive a restart", async
   const [lead, child] = await spawn(c, sid, await c.model(), "server");
   lead.finish("waiting");
   await c.idle(sid);
-  const first = await invoke(c, sid, child, post("a", "api", "API ready", "server-v2"));
-  const second = await invoke(c, sid, first, post("b", "finding", "Check SQL", "migration-29"));
+  const worker = c.updates(sid, "subagent_update")[0].sessionId;
+  const first = await invoke(c, worker, child, post("a", "api", "API ready", "server-v2"));
+  const second = await invoke(c, worker, first, post("b", "finding", "Check SQL", "migration-29"));
   assert.match(receipt(second, "b"), /Posted #2/);
   assert.equal(c.requests.length, 0);
   assert.doesNotMatch(JSON.stringify(c.updates(sid, "notice")), /API ready|Check SQL/);

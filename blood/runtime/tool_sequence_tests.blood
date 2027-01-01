@@ -146,7 +146,7 @@ test "a batch releases each completed slot once and leaves pending work intact" 
         ] }
         assert batch.take(2).is_none() && batch.take(3).is_none() && batch.take(5).is_none()
         assert batch.slots[0].work is .Mcp
-        let retired: Vec<retrieval.Task> = []
+        let retired: Vec<Retired> = []
         assert batch.cancel(mut retired).is_none()
         assert batch.slots[0].work is .Released && batch.take(3).is_none()
         assert batch.take(4) is .Some(reply) && json.str(reply, "output_text") == "saved"
@@ -157,7 +157,7 @@ test "a batch releases each completed slot once and leaves pending work intact" 
 test "cancellation transfers the pending foreground shell ID only once" {
     provide { net.KcIO } {
         let batch = ToolBatch { slots: [ToolSlot { probe: .Other, after: false, work: .Bash("fg-1") }] }
-        let retired: Vec<retrieval.Task> = []
+        let retired: Vec<Retired> = []
         assert batch.cancel(mut retired) == .Some("fg-1")
         assert batch.cancel(mut retired).is_none() && retired.is_empty()
     }

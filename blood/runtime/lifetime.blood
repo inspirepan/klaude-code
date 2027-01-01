@@ -30,6 +30,7 @@ pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value
         sessions.unlock(mut locks, id)
         return "Model is unavailable: ${live.default_model}"
     }
+    chat.tool_templates = live.tool_templates.clone()
     chat.acp.client = live.acp.client
     chat.save()
     if chat.session.fault != "" {
@@ -85,6 +86,7 @@ priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
     if c.turn.phase == .Streaming && c.run.purpose == .Reply {
         let partial = llm.interrupted(c.step.stream, c.step.text)
         if !partial.is_null() {
+            json.set(mut partial, "usage_id", json.s(c.step.request_id))
             json.set(mut partial, "id", json.s(c.step.id))
             json.set(mut partial, "created_at", json.s(kc.iso()))
             c.session.remember(envelope("AssistantMessage", partial))
@@ -94,6 +96,11 @@ priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
     c.link.http.close()
     if c.link.ws.active { let _ = c.link.ws.interrupt(); c.link.ws.close() }
     mcp.cancel(mut c.acp.mcp)
+    for slot in c.plan.batch.slots {
+        if slot.work is .Approval(id, _) {
+            c.acp.frames.push(acp.rpc("$/cancel_request", json.obj([("requestId", json.s(id))])))
+        }
+    }
     let foreground = c.plan.batch.cancel(mut c.jobs.retired)
     for i in c.plan.cursor..c.plan.calls.len() {
         if c.plan.batch.take(i) is .Some(completed) { c.record_call(i, completed); continue }
@@ -107,7 +114,9 @@ priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
                 }
             }
         }
-        c.record_call(i, tool_reply(text, "aborted"))
+        let aborted = tool_reply(text, "aborted")
+        if i == c.plan.cursor && foreground is .Some(id) { json.set(mut aborted, "terminal_id", json.s(id)) }
+        c.record_call(i, aborted)
     }
     c.plan.batch = ToolBatch {}
     if c.busy() {

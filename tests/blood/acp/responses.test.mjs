@@ -82,3 +82,36 @@ for (const choice of ["allow", "deny"]) {
     assert.equal(existsSync(path), choice === "allow");
   });
 }
+
+test("independent siblings share the Responses cache key and stable prefix, with separate task inputs", async t => {
+  const c = await fixture(t, { protocol: "responses" });
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "root-request"));
+  const root = await c.model();
+  async function launch(request, id, type = "general-purpose") {
+    const s = stream(request, "resp_" + id);
+    const args = { type, description: id, prompt: "private-job-" + id };
+    const tool = { type: "function_call", id: "fc_" + id, call_id: id, name: "Agent" };
+    s.send("output_item.added", { item: { ...tool, status: "in_progress", arguments: "" } });
+    s.finish({ ...tool, status: "completed", arguments: JSON.stringify(args) });
+    (await c.permission(sid, id)).allow();
+    const pair = [await c.model(), await c.model()];
+    const parent = pair.find(r => r.body.input.some(i => i.type === "function_call_output" && i.call_id === id));
+    assert.ok(parent);
+    return [parent, pair.find(r => r !== parent).body];
+  }
+  const [first, a] = await launch(root, "alpha");
+  const [second, b] = await launch(first, "bravo");
+  const [, finder] = await launch(second, "charlie", "finder");
+  assert.ok(a.prompt_cache_key);
+  assert.equal(a.prompt_cache_key, b.prompt_cache_key);
+  assert.notEqual(root.body.prompt_cache_key, a.prompt_cache_key);
+  assert.notEqual(finder.prompt_cache_key, a.prompt_cache_key);
+  assert.deepEqual(a.tools, b.tools);
+  assert.deepEqual(a.instructions, b.instructions);
+  const left = JSON.stringify(a.input);
+  const right = JSON.stringify(b.input);
+  assert.ok(left.includes("private-job-alpha") && right.includes("private-job-bravo"));
+  assert.equal(left.slice(0, left.indexOf("private-job-alpha")), right.slice(0, right.indexOf("private-job-bravo")));
+  assert.ok(!right.includes("private-job-alpha"));
+});

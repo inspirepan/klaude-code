@@ -26,17 +26,19 @@ priv fn Live.task_send(mut live: Live, mut locks: sessions.Locks, i: u64, send: 
     }
     let .Some(j) = live.index(send.session_id) else { return .Error("Agent task cannot accept messages right now") }
     let .Some(index) = live.chats[i].task_index(send.task_id) else { return .Error("Task not found") }
-    let error = live.chats[j].offer(chat_text(send.message), false, kc.id())
+    let operation = kc.id()
+    let error = live.chats[j].offer(chat_text(send.message), false, operation)
     if error != "" { return .Error(error) }
+    live.chats[i].announce_delegation(send.session_id, operation, send.message)
     tasks.sent(live.chats[i].jobs.tasks[index])
 }
 
-pub fn Chat.check_stop(c: Chat, all: bool, id: str = "") -> str needs { std.sys.Fs } {
+pub fn Chat.check_stop(c: Chat, scope: StopScope, id: str = "") -> str needs { std.sys.Fs } {
     let error = c.session.prepare_action()
     if error != "" { return error }
     for task in c.jobs.tasks {
         if !task.active() || id != "" && task.reference.task_id != id { continue }
-        if !all && task.reference.kind != .Agent { continue }
+        if scope == .Agents && task.reference.kind != .Agent { continue }
         tasks.save(c.session.dir, task, true) catch {
             std.sys.IoError { kind, path } => return "Cannot save background task at $path: ${kind.message()}"
         }
@@ -52,11 +54,11 @@ pub fn Live.manage(mut live: Live, mut locks: sessions.Locks, i: u64, command: t
     let index = live.chats[i].task_index(command.task_id)
     let before: Option<tasks.Status> = if index is .Some(n) { .Some(live.chats[i].jobs.tasks[n].status) } else { .None }
     if command.action == .Stop && before != .Some(.Stopping) && index is .Some(n) && live.chats[i].jobs.tasks[n].active() {
-        let error = live.chats[i].check_stop(true, command.task_id)
+        let error = live.chats[i].check_stop(.Tree, command.task_id)
         if error != "" { return .Error(error) }
         let ref = live.chats[i].jobs.tasks[n].reference
         if ref.kind == .Agent && ref.session_id is .Some(id) && live.index(id) is .Some(j) {
-            let child_error = live.chats[j].check_stop(true)
+            let child_error = live.chats[j].check_stop(.Tree)
             if child_error != "" { return .Error(child_error) }
         }
     }

@@ -1,0 +1,19 @@
+namespace sessions
+
+test "request charges deduplicate retries and child reports without mixing currencies or inherited history" {
+    let main = json.parse(r#"{"type":"AssistantMessage","data":{"usage_id":"r1","usage":{"input_tokens":100,"input_cost":1,"currency":"USD"}}}"#)
+    let child = json.parse(r#"{"type":"TaskMetadataItem","data":{"background_task_id":"task","sub_agent_task_metadata":[{"request_usage":[{"request_id":"r2","kind":"reply","usage":{"input_tokens":50,"total_cost":2,"currency":"CNY"}}]}]}}"#)
+    let aux = json.parse(r#"{"type":"LLMRequestEntry","data":{"request_id":"r3","kind":"suggestion","usage":{"input_tokens":3,"input_cost":0.5}}}"#)
+    let fork = json.parse(r#"{"type":"AssistantMessage","data":{"usage_id":"r4","inherited_usage":true,"usage":{"input_tokens":987}}}"#)
+    let total = json.parse(r#"{"type":"TaskMetadataItem","data":{"main_agent":{"request_metered":true,"usage":{"input_tokens":100}}}}"#)
+    let book = Charges.new()
+    book.observe(main)
+    book.observe(main)
+    assert json.f64(book.cost(), "amount") == 1.0
+    for row in [child.clone(), child, aux, fork, total] { book.observe(row) }
+    assert book.rows.len() == 3 && book.cost().is_null()
+    assert json.f64(book.costs, "USD") == 1.5 && json.f64(book.costs, "CNY") == 2.0
+    assert json.u64(book.totals, "input_tokens") == 153
+    assert json.u64(json.get(book.sources, "subagent"), "input_tokens") == 50
+    assert json.u64(json.get(book.sources, "suggestion"), "input_tokens") == 3
+}

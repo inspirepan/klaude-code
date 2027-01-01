@@ -1,5 +1,12 @@
 # 上下文审计
 
+## 工具说明在进程启动时固定，跨轮保留缓存诊断指纹
+
+1. 现场 08:56 与 08:58 均为 `chatgpt/gpt-6.3-astra`、`high`。08:57 安装更新了三份工具说明。08:58 缓存从 208,061 降至 0，之后才发生压缩。旧进程离线复现描述变化、参数不变。上一请求未留指纹，具体失效原因未获服务端确认。
+2. `blood/prompts/tools.blood` 固定内置工具说明模板。技能、MCP 与配置仍按原逻辑更新。`blood/context/snapshot.blood` 使用模型 ID，在会话元数据保存上一请求的摘要，区分工具参数、说明和消息前缀变化。旧记录证据不足时返回未知。
+3. 独立子任务按父会话、角色、工作目录和模型配置生成缓存键。ChatGPT 会话头独立，fork 保持原继承关系。回环对照见 `tests/blood/acp/responses.test.mjs` 与 `context.test.mjs`。
+4. `make blood-check`、637 项原生测试、139 项集成测试和上下文冒烟通过。已执行 `make install-cli` 并比对二进制。下一步对比新进程的子任务首轮命中量、Peer 消息占比和跨轮缓存报告。
+
 ## 会话内的 Agent 和后台 Bash 共用等待与报告
 
 1. `blood/tasks/manage.blood` 和 `blood/tasks/roster.blood` 使用同一份 `Record`。覆盖 Agent、显式后台和前台转后台 Bash。保留 `ManageShell` 和进程控制。Agent 完成可唤醒空闲会话，Bash 在下一步投递。

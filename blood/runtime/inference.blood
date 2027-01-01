@@ -42,6 +42,9 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     json.set(mut model, "work_dir", json.s(c.session.cwd))
     json.set(mut model, "session_id", json.s(c.session.id))
     json.set(mut model, "prompt_cache_key", json.get(c.session.meta, "prompt_cache_key"))
+    if c.surface == .Child && !json.bool(json.get(c.session.meta, "sub_agent_state"), "fork_context") {
+        json.set(mut model, "independent_agent", json.b(true))
+    }
     json.set(mut model, "image_watermark", json.get(c.session.meta, "image_watermark"))
     json.set(mut model, "unattended", json.b(json.bool(c.session.meta, "unattended")))
     json.set(mut model, "allow_user_interaction", json.b(c.acp.sid == "" || c.acp.client.forms))
@@ -49,7 +52,7 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
         json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
         c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd, c.session.vanilla)
     }
-    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.session.vanilla, config)
+    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.session.vanilla, config, c.tool_templates)
     if c.surface == .Acp { c.run.prompt.tools.append_cloned(mcp.tools(c.acp.mcp)) }
     model
 }
@@ -60,6 +63,7 @@ pub fn Chat.attachment_limit(c: Chat) -> u64 {
 }
 
 priv enum ModelRequest {
+    Waiting
     Authorizing(ModelAuth)
     Compact
     Ready(std.json.Value)
@@ -77,7 +81,7 @@ priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest 
     let plan = ctx.plan_input(c.session.history, c.model.current, c.run.prompt, c.input_options())
     if !plan.entries.is_empty() {
         c.run.cache.reset()
-        c.aux.summary.clear()
+        c.discard_summary("context_edited")
         c.aux.warmer.cancel("conversation context changed")
         for entry in plan.entries { c.session.remember(entry) }
     }
@@ -87,6 +91,7 @@ priv fn Chat.model_request(mut c: Chat, config: std.json.Value) -> ModelRequest 
         let _ = c.context_plan(config, .Precompact(plan.tokens))
     }
     if budget.should_compact && !c.run.compacted && !c.run.skip_threshold {
+        if c.wait_summary() { return .Waiting }
         if c.context_plan(config, .Auto(plan.tokens)) { return .Compact }
     }
     if budget.output_error is .Some(message) { return .Rejected(rpc.failure(message)) }
@@ -131,6 +136,7 @@ pub fn Chat.begin_request(mut c: Chat) needs { std.sys.Clock, std.sys.Random, st
 }
 
 pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if c.summary_grace_active() { return }
     if !c.run.recovery.bedrock_request.is_null() {
         if c.turn.accept(.Connect) {
             c.step.stream.restart_timeout()
@@ -152,10 +158,11 @@ pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
             c.model_request(config)
         },
     }
+    if plan is .Waiting { return }
     if !(plan is .Authorizing(_)) && !c.turn.accept(.Connect) { return }
     let req = match move plan {
         .Authorizing(auth) => { c.link.auth = .Some(move auth); return }
-        .Compact => return
+        .Waiting | .Compact => return
         .Ready(value) => move value
         .Rejected(problem) => {
             c.begin_request()

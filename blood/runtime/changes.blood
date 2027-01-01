@@ -6,50 +6,41 @@ pub fn Chat.begin_changes(mut c: Chat, started: f64) {
     ]))
 }
 
-priv fn check_label(command: str) -> str {
-    for op in ["|", "&", ";", "\n", "`", "$("] {
-        if command.contains(op) { return "" }
+priv fn Chat.checks(c: Chat, since: f64) -> Vec<(str, shell.Verification)> {
+    let edited = json.f64(c.session.meta, "last_edit_at")
+    let order: Vec<(f64, u64)> = []
+    for i in 0..c.jobs.shells.len() {
+        let job = c.jobs.shells[i].snapshot
+        if job.started_at >= since && shell.check_label(job.command) != "" { order.push((job.started_at, i)) }
     }
-    let words = command.split_whitespace()
-    let program = std.path.file_name(words.get(0) ?? "") ?? ""
-    let arg = words.get(1) ?? ""
-    let third = words.get(2) ?? ""
-    match program {
-        "pytest" | "vitest" | "jest" | "ruff" | "mypy" | "eslint" | "tsc" => program,
-        "node" if arg == "--test" => "node --test",
-        "uv" if arg == "run" && third == "pytest" => "uv run pytest",
-        "python" | "python3" if arg == "-m" && third == "pytest" => "$program -m pytest",
-        "make" | "go" | "cargo" | "blood" | "npm" | "pnpm" | "yarn" | "bun" | "deno" => {
-            let target = if arg == "run" { third } else { arg }
-            if strings.one_of(target, ["test", "check", "lint", "typecheck", "check-context", "test-blood", "test-web", "pre-push", "vet", "clippy"]) {
-                "$program $target"
-            } else { "" }
-        },
-        _ => "",
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let seen = Set<str>.new()
+    let checks: Vec<(str, shell.Verification)> = []
+    for item in order {
+        let job = c.jobs.shells[item.1].snapshot
+        if !seen.insert("${job.work_dir}\x00${job.command}") { continue }
+        checks.push((shell.check_label(job.command), job.verification(edited)))
     }
+    checks.reverse()
+    checks
 }
 
 priv fn turn_totals(c: Chat, started: f64, files: Vec<std.json.Value>) -> std.json.Value {
     let (added, removed) = flow.change_counts(files)
     let totals = json.obj([("files", json.u(files.len())), ("added", json.u(added)), ("removed", json.u(removed))])
-    let seen = std.Set.new<str>()
+    let checks = c.checks(started)
     let outcome = "passed"
     let tests = true
-    let i = c.jobs.shells.len()
-    while i > 0 {
-        i -= 1
-        let job = c.jobs.shells[i].snapshot
-        if job.started_at < started { continue }
-        let label = check_label(job.command)
-        if label == "" || !seen.insert("${job.work_dir}\x00${job.command}") { continue }
-        if !label.contains("test") && label != "jest" { tests = false }
-        match job.status {
-            .Completed => ()
+    for check in checks {
+        if !check.0.contains("test") && check.0 != "jest" { tests = false }
+        match check.1 {
+            .Passed => ()
             .Failed | .TimedOut => outcome = "failed"
+            .Stale => if outcome == "passed" { outcome = "stale" }
             _ => if outcome != "failed" { outcome = "incomplete" }
         }
     }
-    if seen.len() > 0 { json.set(mut totals, if tests { "test" } else { "checks" }, json.s(outcome)) }
+    if !checks.is_empty() { json.set(mut totals, if tests { "test" } else { "checks" }, json.s(outcome)) }
     totals
 }
 
@@ -59,32 +50,74 @@ pub fn Chat.changes(c: Chat) -> flow.TurnChanges {
     let .Some(started) = json.get(window, "started_at").as_f64() else { return report }
     if c.run.started > 0.0 {
         report.files = files.changes_since(c.run.baseline, json.get(c.session.meta, "file_change_summary"))
-    } else {
-        let at = c.session.history.len()
-        while at > json.u64(window, "first_line") {
-            at -= 1
-            if json.str(c.session.history[at], "type") == "TaskFileChangeSummaryEntry" {
-                report.files = json.array(json.get(c.session.history[at], "data"), "files")
-                break
-            }
-        }
+    } else if c.session.projection.changes is .Some(at) && at >= json.u64(window, "first_line") {
+        report.files = json.array(json.get(c.session.history[at], "data"), "files")
     }
-    let checks: Vec<(f64, str, shell.Status)> = []
-    for job in c.jobs.shells {
-        if job.snapshot.started_at < started { continue }
-        let label = check_label(job.snapshot.command)
-        if label != "" { checks.push((job.snapshot.started_at, move label, job.snapshot.status)) }
-    }
-    checks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
-    for check in checks { report.checks.push((check.1.clone(), check.2)) }
+    report.checks = c.checks(started)
     report
 }
 
+pub fn Chat.verification(c: Chat, since: f64) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let checks = c.checks(since)
+    for i in checks.len().saturating_sub(12)..checks.len() {
+        rows.push(json.obj([("check", json.s(checks[i].0)), ("state", json.s(checks[i].1.label()))]))
+    }
+    rows
+}
+
+pub fn Chat.remind_verification(mut c: Chat) needs { std.sys.Fs } {
+    if c.jobs.shells.is_empty() { return }
+    let rows = c.verification(c.run.started)
+    let issues = rows.filter { r => strings.one_of(json.str(r, "state"), ["stale", "failed", "timed_out"]) }
+    let note = json.arr(issues).encode()
+    if c.run.verification_notice == note { return }
+    c.run.verification_notice = note.clone()
+    if note == "[]" { return }
+    c.record("DeveloperMessage", sessions.text_message("developer",
+        "<system-reminder>Verification for this turn: $note. Stale means changes followed the check. Before reporting success, rerun relevant checks or mention what remains unverified.</system-reminder>"))
+}
+
+pub fn Chat.annotate_result(c: Chat, mut data: std.json.Value) {
+    let name = json.str(data, "tool_name")
+    let status = json.str(data, "status")
+    let denied = json.bool(data, "denied")
+    let tool = if denied { "denied" } else if status == "aborted" { "cancelled" } else { status.clone() }
+    let execution = json.obj([("tool", json.s(tool))])
+    if name == "Bash" {
+        let id = json.str(data, "terminal_id")
+        for task in c.jobs.shells {
+            let s = task.snapshot
+            if id == "" || s.task_id != id { continue }
+            let outcome = shell.status(s.status)
+            if s.exit_code is .Some(code) {
+                json.set(mut execution, "exit_code", json.i(code))
+                let program = std.path.file_name(s.command.split_whitespace().get(0) ?? "") ?? ""
+                if code == 1 && strings.one_of(program, ["rg", "grep"]) && !s.command.contains("|")
+                    && !s.command.contains(";") && !s.command.contains("&") && !s.command.contains("\n") { outcome = "no_match" }
+            }
+            json.set(mut execution, "command", json.s(outcome))
+            let label = shell.check_label(s.command)
+            if label != "" {
+                json.set(mut execution, "check", json.s(label))
+                json.set(mut execution, "verification", json.s(s.verification(json.f64(c.session.meta, "last_edit_at")).label()))
+            }
+            break
+        }
+    }
+    if strings.one_of(name, ["Write", "Edit", "apply_patch"]) && status == "success" {
+        let checks = c.verification(c.run.started)
+        if !checks.is_empty() { json.set(mut execution, "checks", json.arr(checks)) }
+    }
+    json.set(mut data, "execution", execution)
+}
+
 test "check labels exclude arguments and compound shell status" {
-    assert check_label("make check-context") == "make check-context"
-    assert check_label("/usr/local/bin/node --test tests/blood/runtime/*.mjs") == "node --test"
-    assert check_label("pnpm run lint --token secret") == "pnpm lint"
+    assert shell.check_label("pnpm run test:worker --verbose") == "pnpm test:worker"
+    assert shell.check_label("make check-context") == "make check-context"
+    assert shell.check_label("/usr/local/bin/node --test tests/blood/runtime/*.mjs") == "node --test"
+    assert shell.check_label("pnpm run lint --token secret") == "pnpm lint"
     for cmd in ["echo go test", "make test || true", "pytest ; echo ok", "npm install", ""] {
-        assert check_label(cmd) == ""
+        assert shell.check_label(cmd) == ""
     }
 }

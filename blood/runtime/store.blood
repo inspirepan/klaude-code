@@ -8,6 +8,7 @@ pub struct SessionLog {
     pub agent: str
     pub vanilla: bool = false
     pub meta: std.json.Value
+    pub projection: sessions.Projection = sessions.Projection.new()
     pub history: Vec<std.json.Value> = []
     pub fault: str = ""
     pub dirty: bool = true
@@ -20,6 +21,10 @@ pub fn SessionLog.remember(mut s: SessionLog, item: std.json.Value) needs { std.
         std.sys.IoError { kind, path } => { s.fault = "Cannot save history: $path: ${kind.message()}"; return }
     }
     s.history.push(item.clone())
+    let kind = sessions.entry_kind(item)
+    if kind == "RewindEntry" || kind == "RetractEntry" {
+        s.projection = sessions.project_session(s.meta, s.history)
+    } else { s.projection.observe(item) }
     s.refresh = true
     s.dirty = true
 }
@@ -46,7 +51,10 @@ pub fn SessionLog.prepare_action(s: SessionLog) -> str needs { std.sys.Fs } {
 
 pub fn SessionLog.flush(mut s: SessionLog, turn: flow.Turn, inbox: InputQueue) needs { std.sys.Fs, std.sys.Clock } {
     if !s.dirty || s.fault != "" { return }
-    if s.refresh { sessions.refresh(mut s.meta, s.history, kc.now()) }
+    if s.refresh {
+        sessions.refresh(mut s.meta, s.history, kc.now())
+        json.set(mut s.meta, "usage_summary", s.projection.charges.summary())
+    }
     sessions.sync_inputs(mut s.meta, turn.facts(), inbox.steer, inbox.follow)
     let error = s.write_meta()
     if error != "" { s.fault = move error; return }

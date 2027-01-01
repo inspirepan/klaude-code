@@ -73,7 +73,7 @@ pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs
     }
     c.aux.recap.manual = manual
     c.aux.recap.lines = c.session.history.len()
-    c.aux.recap.client.start(c.session.home, model, plan)
+    c.aux.recap.client.start(c.session.home, model, plan, true, "recap")
 }
 
 pub fn Chat.recap_activity(mut c: Chat) needs { net.KcIO, std.sys.Clock } {
@@ -96,8 +96,9 @@ pub fn Chat.poll_side(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     if c.aux.recap.after != 0 && std.sys.Clock.now() >= c.aux.recap.after { c.recap_start(config, false) }
     if !c.aux.recap.client.active() { return }
-    let .Some(reply) = c.aux.recap.client.poll() else { return }
-    if c.aux.recap.lines != c.session.history.len() { return }
+    let current = c.aux.recap.lines == c.session.history.len()
+    let .Some(reply) = c.aux.recap.client.metered(mut c.session) else { return }
+    if !current { return }
     let entry = ctx.recap_entry(reply, c.aux.recap.manual)
     if !entry.is_null() { c.record("AwaySummaryEntry", json.get(entry, "data")) }
     else if c.aux.recap.manual { c.notify("could not generate a recap.", true) }

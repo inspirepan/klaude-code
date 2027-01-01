@@ -8,12 +8,12 @@ pub struct ToolPlan {
 }
 
 @derive(Copy, Eq)
-priv enum ToolPolicy { Serial, Shared, Write }
+priv enum ToolPolicy { Serial, Shared, Parallel }
 
 priv fn tool_policy(name: str) -> ToolPolicy {
     match name {
-        "Read" | "LookAt" | "Agent" | "ManageTasks" | "ListPeers" | "MessagePeer" | "WebSearch" | "WebFetch" => .Shared
-        "Edit" | "Write" => .Write
+        "Read" | "LookAt" | "WebSearch" | "WebFetch" => .Parallel
+        "Agent" | "ManageTasks" | "ListPeers" | "MessagePeer" => .Shared
         _ => .Serial
     }
 }
@@ -27,6 +27,7 @@ priv struct VisionRequest {
 }
 
 priv enum ToolWork {
+    Approval(str, std.json.Value)
     Start(std.json.Value)
     Bash(str)
     Mcp
@@ -34,6 +35,7 @@ priv enum ToolWork {
     Manage(tasks.Command)
     Shell(shell.Command)
     Vision(VisionRequest)
+    Read(u64)
     Search(retrieval.Task)
     Ready(std.json.Value)
     Released
@@ -43,6 +45,7 @@ priv struct ToolSlot {
     probe: ReadProbe
     after: bool
     work: ToolWork
+    published: bool = false
     watch: Option<u64> = .None
 }
 
@@ -85,16 +88,16 @@ priv fn Chat.vision_request(c: Chat, args: std.json.Value, config: std.json.Valu
         started: std.sys.Clock.now(), model: json.str(model, "selector"),
         prefix: json.str(image, "output_text"), extra: json.get(image, "ui_extra"),
     }
-    vision.client.start(c.session.home, model, request, false)
+    vision.client.start(c.session.home, model, request, false, "vision")
     .Vision(move vision)
 }
 
-priv fn VisionRequest.poll(mut vision: VisionRequest) -> Option<std.json.Value> needs { Engine } {
+priv fn VisionRequest.poll(mut vision: VisionRequest, mut session: SessionLog) -> Option<std.json.Value> needs { Engine } {
     if std.sys.Clock.now() - vision.started >= 120_000_000_000u64 {
         vision.client.close()
         return .Some(tool_error("<tool_use_error>Vision model call timed out after 120s.</tool_use_error>"))
     }
-    let .Some(answer) = vision.client.poll() else { return .None }
+    let .Some(answer) = vision.client.metered(mut session) else { return .None }
     let error = json.str(answer, "error")
     if error != "" { return .Some(tool_error("<tool_use_error>Vision model call failed (${vision.model}): $error</tool_use_error>")) }
     let text = aux_text(answer).trim()
@@ -104,7 +107,7 @@ priv fn VisionRequest.poll(mut vision: VisionRequest) -> Option<std.json.Value> 
     .Some(move reply)
 }
 
-pub fn ToolBatch.cancel(mut batch: ToolBatch, mut retired: Vec<retrieval.Task>) -> Option<str> needs { net.KcIO } {
+pub fn ToolBatch.cancel(mut batch: ToolBatch, mut retired: Vec<Retired>) -> Option<str> needs { net.KcIO } {
     let foreground: Option<str> = .None
     for slot in mut batch.slots {
         if slot.work is .Ready(_) { continue }
@@ -112,9 +115,10 @@ pub fn ToolBatch.cancel(mut batch: ToolBatch, mut retired: Vec<retrieval.Task>) 
         match move work {
             .Bash(id) => foreground = .Some(move id),
             .Vision(vision) => vision.client.close(),
+            .Read(id) => retired.push(.Read(id)),
             .Search(task) => {
                 retrieval.cancel(task)
-                retired.push(move task)
+                retired.push(.Search(move task))
             },
             _ => (),
         }
@@ -151,6 +155,9 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
         return .Ready(tool_error("Invalid arguments:\n- arguments: Invalid JSON: EOF while parsing a value at line 1 column 0\nPlease fix the arguments and retry."))
     }
     if !args.is_object() { return .Ready(tool_error("Invalid arguments for $name: expected a JSON object")) }
+    if name == "Read" && live.chats[i].plan.batch.slots.len() > 1 && live.chats[i].read_async(args) is .Some(id) {
+        return .Read(id)
+    }
     let result = match name {
         "Agent" => live.agent_tool(mut locks, i, args, index),
         "ManageTasks" => {
@@ -178,10 +185,21 @@ pub fn Live.advance_tool(mut live: Live, mut locks: sessions.Locks, i: u64, inde
     match move work {
         .Manage(cmd) => live.manage_tool(mut locks, i, move cmd),
         .Shell(cmd) => live.chats[i].manage_shell(move cmd),
+        .Read(id) => live.chats[i].poll_read(id),
         .Search(task) => if retrieval.poll(mut task) { .Ready(task.result()) } else { .Search(move task) },
         .Vision(vision) => {
-            if move vision.poll() is .Some(value) { .Ready(move value) } else { .Vision(move vision) }
+            let previous = vision.client.text.clone()
+            let result = vision.poll(mut live.chats[i].session)
+            if live.chats[i].acp.sid != "" && vision.client.text != previous
+                && !(result is .Some(reply) && json.str(reply, "status") != "success") {
+                let delta = vision.client.text.strip_prefix(previous) ?? ""
+                let id = live.chats[i].plan.calls[index].id.clone()
+                let sid = live.chats[i].acp_output_id()
+                if delta != "" { live.chats[i].acp.frames.push(acp.tool_chunk(sid, id, delta)) }
+            }
+            if move result is .Some(value) { .Ready(move value) } else { .Vision(move vision) }
         },
+        .Approval(id, args) => .Approval(move id, move args),
         .Start(args) => live.start_tool(mut locks, i, index, args),
         .Bash(id) => live.chats[i].poll_bash(move id),
         .Mcp => mcp_work(mcp.take_result(mut live.chats[i].acp.mcp)),
@@ -225,8 +243,48 @@ pub fn Chat.commit_tools(mut c: Chat) needs { Engine } {
     let wait: flow.WaitFor = match c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].work {
         .Bash(_) | .Shell(_) => .Shell,
         .Manage(_) => .TaskOutput,
-        .Mcp | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
+        .Approval(_, _) | .Mcp | .Read(_) | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
         .Question | .Ready(_) | .Released => return,
     }
     let _ = c.turn.accept(.Suspend(wait))
+}
+
+@derive(Copy, Eq)
+pub enum Attachment { Foreground, Background }
+
+pub fn Chat.agent_attachment(c: Chat, id: str) -> Attachment {
+    if !c.acp.client.t3 { return .Foreground }
+    let awaited = c.plan.batch.slots.any { slot => slot.work is .Manage(cmd) && cmd.action == .Wait && cmd.task_id == id }
+    if awaited { .Foreground } else { .Background }
+}
+
+pub fn Chat.stop_dependencies(mut c: Chat) needs { std.sys.Fs } {
+    for i in 0..c.jobs.tasks.len() {
+        let task = c.jobs.tasks[i]
+        if task.reference.kind != .Agent || !task.active() { continue }
+        if c.agent_attachment(task.reference.task_id) == .Background { continue }
+        c.jobs.tasks[i].stop()
+        c.save_task(i)
+    }
+}
+
+pub fn ToolBatch.awaiting(batch: ToolBatch) -> bool {
+    batch.slots.any { slot => slot.work is .Approval(_, _) }
+}
+
+pub fn Chat.resolve_slot(mut c: Chat, id: str, msg: std.json.Value) -> bool {
+    if c.closing || !(c.turn.phase is .Tools | .Waiting(.Auxiliary)) { return false }
+    for at in 0..c.plan.batch.slots.len() {
+        if !(c.plan.batch.slots[at].work is .Approval(key, _) && key == id) { continue }
+        let .Approval(_, args) = move std.mem.replace(mut c.plan.batch.slots[at].work, .Released) else { return false }
+        if acp.approved(msg) {
+            c.plan.batch.slots[at].work = .Start(move args)
+            c.announce_tool(c.plan.calls[c.plan.batch.start + at])
+        } else {
+            c.plan.batch.slots[at].work = .Ready(denied_tool())
+        }
+        if !c.plan.batch.awaiting() { c.publish_state(.Running) }
+        return true
+    }
+    false
 }

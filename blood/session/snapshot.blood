@@ -37,6 +37,8 @@ pub fn snapshot_live(meta: std.json.Value, events: Vec<std.json.Value>, view: Ou
         ("archived", json.b(json.bool(meta, "archived"))), ("activity", json.get(state, "execution")), ("pending", json.b(pending)),
         ("todos", session_todos(meta)), ("file_change_summary", session_file_summary(meta)),
     ])
+    let pre = precompaction_stats(events)
+    if pre.is_object() { json.set(mut result, "precompaction_stats", pre) }
     let .Turns(turns) = view else { return result }
     let last = last_assistant(events, scan.active)
     let output = if turns != 0 { session_transcript_from(events, scan.active, turns) } else { last.clone() }
@@ -44,8 +46,12 @@ pub fn snapshot_live(meta: std.json.Value, events: Vec<std.json.Value>, view: Ou
     let activity = session_activity(events, scan.active, "")
     for key in json.keys(activity) { json.set(mut result, key, json.get(activity, key)) }
     json.set(mut result, "last_assistant_message", json.s(last))
-    json.set(mut result, "current_tool_call", .Null)
-    json.set(mut result, "usage", session_usage_view(last_usage(events)))
+    let projection = project_session(meta, events)
+    let running = status.is_object() && (json.str(state, "execution") == "running" || pending)
+    let current: std.json.Value = if running && !projection.tools.is_empty() { json.s(projection.tools[0].name) } else { .Null }
+    json.set(mut result, "current_tool_call", current)
+    json.set(mut result, "usage", session_usage_view(projection.usage()))
+    json.set(mut result, "usage_summary", projection.charges.summary())
     json.set(mut result, "user_messages", json.arr(stats.users))
     json.set(mut result, "user_message_count", json.u(stats.users.len()))
     result
@@ -53,4 +59,21 @@ pub fn snapshot_live(meta: std.json.Value, events: Vec<std.json.Value>, view: Ou
 
 pub fn snapshot(meta: std.json.Value, events: Vec<std.json.Value>, turns: i64, transcript: bool) -> std.json.Value {
     snapshot_live(meta, events, .Turns(if transcript { -1 } else { turns }), .Null, false)
+}
+
+priv fn precompaction_stats(events: Vec<std.json.Value>) -> std.json.Value {
+    let count = 0u64
+    let adopted = 0u64
+    let wasted = 0u64
+    let last = std.json.Value.Null
+    for row in events {
+        if entry_kind(row) != "PrecompactionEntry" { continue }
+        last = json.get(row, "data")
+        count += 1
+        if json.str(last, "reason") == "adopted" { adopted += 1 }
+        else { wasted += json.u64(last, "input_tokens") + json.u64(last, "output_tokens") }
+    }
+    if count == 0 { return .Null }
+    json.obj([("attempts", json.u(count)), ("adopted", json.u(adopted)),
+        ("adoption_rate", json.f(adopted.to_f64() / count.to_f64())), ("discarded_known_tokens", json.u(wasted)), ("last", last)])
 }

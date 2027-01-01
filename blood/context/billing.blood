@@ -1,7 +1,7 @@
 namespace ctx
 
 priv const CTX_COST_VERSION: u64 = 4
-priv const CTX_BILLING_REVISION: u64 = 1
+priv const CTX_BILLING_REVISION: u64 = 2
 
 priv struct CtxBill {
     date: str = "",
@@ -46,7 +46,7 @@ priv fn ctx_bill_usage(mut ledger: CtxLedger, date: str, meta: std.json.Value, r
     if model.is_empty() { return }
     let provider = if request { ctx_or(json.str(usage, "provider"), json.str(meta, "provider")) }
         else { ctx_or(json.str(meta, "provider"), json.str(usage, "provider")) }
-    let amount = tokens.total_cost(usage).as_f64() ?? 0.0
+    let amount = tokens.charged(usage) ?? 0.0
     let yuan = tokens.currency(usage) == "CNY"
     let row = CtxBill {
         date: date.clone(), model, provider,
@@ -116,24 +116,30 @@ priv fn ctx_bill_fallback(mut ledger: CtxLedger, date: str, main: std.json.Value
 
 priv fn ctx_session_bills(events: Vec<std.json.Value>, today: str) -> Vec<CtxBill> {
     let ledger = CtxLedger {}
+    let book = sessions.Charges.new()
     let start = 0u64
     let switched = false
     for i in 0..events.len() {
         let kind = sessions.entry_kind(events[i])
         if kind == "FallbackModelConfigWarnEntry" { switched = true; continue }
-        if kind != "TaskMetadataItem" && kind != "LLMRequestEntry" { continue }
-        let .Some(data) = events[i].get_view("data") else { continue }
-        let date = ctx_bill_date(data, today)
+        let before = book.rows.len()
+        let restored = false
         if kind == "TaskMetadataItem" {
-            let owner = json.get(data, "background_task_id").is_null()
-            let main = json.get(data, "main_agent")
-            let restored = owner && switched && !date.is_empty() && ctx_bill_fallback(mut ledger, date, main, events, start, i)
-            if owner { start = i + 1; switched = false }
-            if date.is_empty() { continue }
-            if !restored { ctx_bill_usage(mut ledger, date, main, false) }
-            for meta in json.array(data, "sub_agent_task_metadata") { ctx_bill_usage(mut ledger, date, meta, false) }
-        } else if !date.is_empty() && json.str(data, "kind") == "cache_warm" {
-            ctx_bill_usage(mut ledger, date, data, true)
+            let .Some(data) = events[i].get_view("data") else { continue }
+            if json.get(data, "background_task_id").is_null() {
+                let date = ctx_bill_date(data, today)
+                let main = json.get(data, "main_agent")
+                restored = switched && !json.bool(main, "request_metered") && !date.is_empty()
+                    && ctx_bill_fallback(mut ledger, date, main, events, start, i)
+                start = i + 1
+                switched = false
+            }
+        }
+        book.observe(events[i])
+        for j in before..book.rows.len() {
+            if restored && j == before { continue }
+            let date = ctx_bill_date(book.rows[j], today)
+            if !date.is_empty() { ctx_bill_usage(mut ledger, date, book.rows[j], true) }
         }
     }
     ledger.rows

@@ -25,11 +25,17 @@
 4. `make blood-check`、626 项原生测试、110 项集成测试通过。`tests/blood/acp/steering.test.mjs` 覆盖并发取消、握手回退、自动续答、工具去重、断线和改档重放。已运行 `make install-cli`，本机 3.0.2 与测试二进制一致。
 5. 下一步用真实 GPT-6 会话核对服务端接受事件、缓存用量和 T3 显示，当前只验证到本地回环。
 
+## T3 创建子任务卡片需要子会话收到委派
+
+1. 现场第 56 轮有 7 次成功的 Agent 调用，T3 子任务表为 0。旧 CLI 只发布父会话的 `subagent_update`。本机 Nightly 还要求子会话收到 `session_message`。
+2. `blood/runtime/children.blood` 先宣布子会话，再以实际输入 ID 发布委派。运行中追加输入和恢复后继续使用新的消息 ID。仅发送协议事件，不重复写入模型输入。
+3. `tests/blood/acp/acp.test.mjs`、`peer.test.mjs` 检查顺序、追加输入、恢复和通知去重。本机 Nightly 的消息校验和委派解析逻辑已识别运行、委派、完成。下一步在新进程核对卡片与详情显示。
+
 ## Peer 消息与团队名单
 
 1. `MessagePeer` 默认 `info`，随下次正常请求投递。问题、阻塞和已验证的父级指令保留唤醒能力。旧版未分类 CLI 消息沿用原行为。
-2. `Agent.name` 可选。团队名单增量显示可联系的活跃成员、短 ID 和职责。能自行决定的细节由执行者处理，依赖直接找负责人，结果用最终答复。
-3. T3 通知隐藏普通信息，标明重要消息的发送者，合并同批子任务结果。原始记录保留。见 `blood/runtime/peer.blood`、`blood/acp/output.blood`。
+2. `Agent.name` 可选。团队名单增量显示可联系的活跃成员、短 ID 和职责。仅在对方需要提前行动时私信。共享决定发一次公告，结果用最终答复。
+3. T3 通知隐藏普通信息，标明重要消息的发送者，已发送卡片委派的成功任务省略额外通知，其余同批结果合并。原始记录保留。见 `blood/runtime/peer.blood`、`blood/acp/output.blood`。
 4. `make blood-check`、627 项原生测试、114 项集成测试通过。首次 Shell 存储测试超时，单项与全量复跑通过。新增场景见 `tests/blood/acp/peer.test.mjs`。下一步在真实 T3 多人重构中核验通知与通信调用占比。
 
 ## 团队公告板
@@ -39,3 +45,30 @@
 3. `ReadBoard` 优先按正整数编号读取，兼容同时传入主题和游标。编号为 0 或省略时按主题、游标查询，空主题表示未读。每页最多 8 条，每位成员的 `board_read` 仅记录返回的条目。
 4. `make blood-check`、627 项原生测试、118 项集成测试通过。`tests/blood/acp/board.test.mjs` 覆盖隔离、静默发布、补读、重启、损坏文件和分页。
 5. 真实 T3 团队的 129 次读取都携带多个参数，旧版全部拒绝。用相同参数和模拟公告本地回放，修复后 129 次均命中指定编号。后续验证见 [长会话审计](../context-audit/README.md)。
+
+## 运行时五项 P0
+
+1. `blood/session/projection.blood` 从 JSONL 还原计划、上下文、工具和文件变更。追加时增量更新，回退或撤回时重算。压缩后保留估算值，后续主请求用实测值替换。
+2. `blood/runtime/collect.blood` 区分前台中断、停止子任务和整树停止。T3 的指定等待把目标子任务接入前台，`wait_any` 不接入。独立终端支持 `terminal/cancel`。其他客户端保留父会话审批与取消。
+3. `Charges` 按请求 ID 去重，分来源、币种累计。分叉历史不重复收费。预压缩即使未采用也保留已完成请求的用量。旧记录保留聚合回退。
+4. `blood/shell/budget.blood` 区分检查成败、搜索、查看、差异和普通命令。入模预览与原日志分开。Web 和 MCP 文本单独限制，保留分页读取。
+5. `blood/runtime/projection.blood` 恢复委派和子会话。T3 子会话独立发布状态、授权和用量，父会话同步状态。回放跳过已关联的完成回执，避免反向委派。普通消息保留 ID。
+6. 验证
+   1. Blood 原生 639 项、ACP 等集成 144 项、MCP 14 项、Web 178 项、仓库与模型 15 项通过。上下文冒烟、Web 服务、类型和注释检查通过。Shell 停止用例一次超时，单独及全量复跑通过。
+   2. Image Playground 的 36 笔压缩用量脱敏回放共 2.17M token，按记录单价估算 0.56 美元。连续两次 `cost --all` 输出一致。
+   3. 本机 T3 Nightly 的 v2 校验器和子任务解析器通过模拟实时与重启回放，均只识别一次委派。未安装本次构建。
+7. 下一步在真实 T3 界面核对子任务卡片、取消和后台终端折叠。
+
+## 运行时五项 P1
+
+1. `blood/runtime/summary.blood` 记录后台摘要的采用率、废弃原因、增量和已知消耗。生成已出字时最多等 180 ms。新增超过触发线的 1/4 或 24k，或预计压后余量低于触发线的 1/12，重新规划。
+   - `blood/runtime/checkpoint.blood` 保存未完成计划、任务、终端、文件、验证和最多 3 条被压缩的用户原文摘录。保留尾部不重复注入。
+2. `blood/runtime/changes.blood` 区分工具状态、命令结果与验证。跟踪到文件编辑后，之前通过的检查标记过期。
+3. `blood/runtime/tool_batch.blood` 每批最多 4 个独立读取或查询。ACP 逐项授权，完成即展示，按调用顺序入账。写入和 Bash 串行。
+4. `blood/acp/output.blood` 增加 LookAt 增量与子会话引用。压缩只展示用量和任务计数，恢复时回放最终快照。
+5. `make check-context` 运行 5 个脱敏样本的指标断言和读取回放。用 `node scripts/trajectory.mjs <events.jsonl>` 评测其他会话。
+   - 每个主任务按元数据分段。输出 token 为估算。可附 `--grades verdicts.json`，按顺序传布尔值或 null。无独立验收时不计算成功率。
+   - `--export` 输出脱敏 JSONL。样本只保留白名单工具名、匿名序号、数值和布尔值。
+6. 本期不做 Goal、文件撤回和 MCP Tool Search。
+7. 验证通过。Blood 检查、上下文冒烟、641 项原生、154 项集成、15 项契约与配置、178 项 Web 测试及 Web 服务检查。Shell 停止用例曾超时，单独复跑与限制 4 个测试文件并发的全量复跑通过。
+8. 本机 T3 Nightly v2 协议及委派解析回放通过。未安装。下一步在真实 T3 界面核对并行授权、子会话引用和压缩摘要。

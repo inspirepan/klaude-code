@@ -588,11 +588,11 @@ pub fn Chat.poll_memory(mut c: Chat, config: std.json.Value) needs { Engine } {
             c.aux.memory.model = .Null
             return
         }
-        c.aux.memory.client.start(c.session.home, c.aux.memory.model, turn.request)
+        c.aux.memory.client.start(c.session.home, c.aux.memory.model, turn.request, true, "memory")
         c.aux.memory.phase = .Model(move turn.job)
         return
     }
-    let .Some(reply) = c.aux.memory.client.poll() else { return }
+    let .Some(reply) = c.aux.memory.client.metered(mut c.session) else { return }
     c.aux.memory.client.close()
     let step = std.mem.replace(mut c.aux.memory.phase, .Idle)
     if move step is .Model(job) {

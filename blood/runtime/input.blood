@@ -15,6 +15,7 @@ pub struct ReplyRun {
     pub recovery: llm.Recovery = llm.Recovery.new()
     pub compacted: bool = false
     pub skip_threshold: bool = false
+    pub verification_notice: str = ""
     pub visible: bool = false
     pub lists: ListChecks = ListChecks {}
     pub failures: FailureState = FailureState {}
@@ -150,6 +151,9 @@ priv fn input_message(c: Chat, row: flow.QueuedInput) -> std.json.Value
     }
     let msg = json.obj([("role", json.s("user")), ("id", json.s(row.id)), ("parts", json.arr(parts)), ("created_at", json.s(kc.iso()))])
     sessions.input_metadata(mut msg, row)
+    if c.surface == .Child && row.input.source is .Local {
+        json.set(mut msg, "delegated_by", json.get(c.session.meta, "parent_session_id"))
+    }
     msg
 }
 
@@ -202,11 +206,11 @@ pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.E
     let previous = sessions.last_usage(c.session.history)
     c.run = ReplyRun {
         started: kc.now(), first_line: c.session.history.len(), baseline: json.get(c.session.meta, "file_change_summary"),
-        cache: ctx.cache_restore(previous, sessions.replay_time(json.get(previous, "created_at"), -1.0))
+        cache: ctx.cache_restore(previous, sessions.replay_time(json.get(previous, "created_at"), -1.0), json.get(c.session.meta, "last_cache_prefix"))
     }
     c.begin_changes(c.run.started)
     c.step.text = ""
-    if c.surface == .Acp { c.acp.frames.push(c.acp_state(.Running)) }
+    c.publish_state(.Running)
     c.inject_tasks()
     c.insert(c.turn.origin == .Queue)
     c.hints_begin()
@@ -235,14 +239,14 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     if c.surface == .Terminal && event is .Succeed {
         c.aux.recap.after = std.sys.Clock.now().saturating_add(120_000_000_000)
     }
-    if c.surface == .Acp { c.jobs.metadata = .Null }
+    if c.acp_visible() { c.jobs.metadata = .Null }
     c.turn_metadata(end)
     c.task_activity(.Phase(.Finished))
-    if c.surface == .Acp {
+    if c.acp_visible() {
         if event is .Fail { c.reject_held(-32603, reason) }
         if event is .Interrupt && !stopping { c.reject_held(-32800, "Request cancelled") }
         if !(event is .Succeed) || (!c.queue_ready() && !c.jobs.reports.pending()) {
-            c.acp.frames.push(c.acp_state(.Finished(end.clone()), json.get(c.jobs.metadata, "usage")))
+            c.publish_state(.Finished(end.clone()), json.get(c.jobs.metadata, "usage"))
         }
     } else if event is .Fail { c.notify(reason, true) }
     c.run.purpose = .Reply

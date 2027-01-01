@@ -1,12 +1,13 @@
 namespace acp
 
-pub enum State { Idle, Running, RequiresAction, Finished(flow.TurnEnd) }
+pub enum State { Idle, Running, RequiresAction, Unknown, Finished(flow.TurnEnd) }
 
 priv fn state_body(state: State, usage: std.json.Value = .Null) -> std.json.Value {
     match state {
         .Running => json.obj([("state", json.s("running"))])
         .RequiresAction => json.obj([("state", json.s("requires_action"))])
         .Idle => json.obj([("state", json.s("idle"))])
+        .Unknown => json.obj([("state", json.s("unknown"))])
         .Finished(end) => {
             let reason = match end {
                 .Completed => "end_turn"
@@ -34,12 +35,9 @@ priv fn state_body(state: State, usage: std.json.Value = .Null) -> std.json.Valu
     }
 }
 
-pub fn state(sid: str, state: State, usage: std.json.Value = .Null, terminals: Vec<str> = []) -> std.json.Value {
+pub fn state(sid: str, state: State, usage: std.json.Value = .Null, background: Vec<std.json.Value> = [], clear: bool = false) -> std.json.Value {
     let body = state_body(state, usage)
-    if !terminals.is_empty() {
-        let tasks = terminals.map { id => json.obj([("type", json.s("terminal")), ("terminalId", json.s(id))]) }
-        json.set(mut body, "background", json.arr(tasks))
-    }
+    if clear || !background.is_empty() { json.set(mut body, "background", json.arr(background)) }
     update(sid, "state_update", body)
 }
 
@@ -62,8 +60,17 @@ pub fn render(client: Client, sid: str, message_id: str, event: flow.SessionUpda
     })
 }
 
-priv fn subagent(parent: str, sid: str, state: State, title: str = "", description: str = "") -> std.json.Value {
-    let body = json.obj([("sessionId", json.s(sid)), ("state", state_body(state))])
+pub fn cancel_capability() -> std.json.Value {
+    json.obj([("cancel", json.obj([]))])
+}
+
+pub fn subagent(parent: str, sid: str, state: State, title: str = "", description: str = "", cwd: str = "", usage: std.json.Value = .Null,
+                background: Vec<std.json.Value> = [], clear: bool = false) -> std.json.Value {
+    let detail = state_body(state, usage)
+    if clear || !background.is_empty() { json.set(mut detail, "background", json.arr(background)) }
+    let body = json.obj([("sessionId", json.s(sid)), ("state", detail)])
+    if cwd != "" { json.set(mut body, "cwd", json.s(cwd)) }
+    json.set(mut body, "capabilities", cancel_capability())
     if title != "" { json.set(mut body, "title", json.s(title)) }
     if description != "" { json.set(mut body, "description", json.s(description)) }
     update(parent, "subagent_update", body)
@@ -151,7 +158,12 @@ priv fn tool_diff(extra: std.json.Value, cwd: str, mut blocks: Vec<std.json.Valu
     json.set(mut tool, "locations", json.arr(locations))
 }
 
-pub fn tool_result(sid: str, data: std.json.Value, cwd: str = "") -> std.json.Value {
+pub fn tool_chunk(sid: str, id: str, delta: str) -> std.json.Value {
+    let item = json.obj([("type", json.s("content")), ("content", text_block(delta))])
+    update(sid, "tool_call_content_chunk", json.obj([("toolCallId", json.s(id)), ("content", item)]))
+}
+
+pub fn tool_result(sid: str, data: std.json.Value, cwd: str = "", sessions: bool = false) -> std.json.Value {
     let status = match json.str(data, "status") {
         "success" => "completed"
         "aborted" | "cancelled" | "interrupted" => "cancelled"
@@ -165,12 +177,19 @@ pub fn tool_result(sid: str, data: std.json.Value, cwd: str = "") -> std.json.Va
         if !block.is_null() { blocks.push(json.obj([("type", json.s("content")), ("content", block)])) }
     }
     let tool = json.obj([("toolCallId", json.get(data, "call_id")), ("status", json.s(status))])
+    let extra = json.get(data, "ui_extra")
+    if sessions && json.str(data, "tool_name") == "Agent" && json.str(extra, "session_id") != "" {
+        blocks.push(json.obj([("type", json.s("session")), ("sessionId", json.get(extra, "session_id"))]))
+    }
+    let execution = json.get(data, "execution")
+    if execution.is_object() { json.set(mut tool, "rawOutput", execution) }
     tool_diff(json.get(data, "ui_extra"), cwd, mut blocks, mut tool)
     json.set(mut tool, "content", json.arr(blocks))
     update(sid, "tool_call_update", tool)
 }
 
 pub fn plan(sid: str, todos: Vec<std.json.Value>) -> std.json.Value {
+    if todos.is_empty() { return update(sid, "plan_removed", json.obj([("planId", json.s("todos"))])) }
     let entries: Vec<std.json.Value> = []
     for item in todos {
         entries.push(json.obj([("content", json.get(item, "content")), ("priority", json.s("medium")), ("status", json.get(item, "status"))]))
@@ -286,9 +305,17 @@ priv fn acp_incoming(sid: str, id: str, data: std.json.Value, inbox: Inbox) -> V
         let title = if source == "peer_message" { "Peer message" } else { "Subagent result" }
         return [notice(sid, title, .Info, body)]
     }
+    [session_message(.{ recipient: sid.clone(), sender }, id, body)]
+}
+
+pub struct Route { pub recipient: str, pub sender: str }
+
+pub fn session_message(route: Route, id: str, body: str) -> std.json.Value {
+    let sid = route.recipient
+    let sender = route.sender
     let message = json.obj([("messageId", json.s(id)), ("recipientSessionId", json.s(sid)), ("content", json.arr([text_block(body)]))])
     if sender != "" && sender != sid { json.set(mut message, "senderSessionId", json.s(sender)) }
-    [update(sid, "session_message", message)]
+    update(sid, "session_message", message)
 }
 
 priv fn acp_local(sid: str, id: str, text: str) -> Vec<std.json.Value> {
@@ -308,10 +335,10 @@ priv fn acp_local(sid: str, id: str, text: str) -> Vec<std.json.Value> {
     [message(sid, id, "user_message", [text_block("!$command")]), update(sid, "tool_call_update", call)]
 }
 
-pub fn entry(sid: str, entry: std.json.Value, index: u64, inbox: Inbox = .SessionMessage, cwd: str = "") -> Vec<std.json.Value> {
+pub fn entry(sid: str, entry: std.json.Value, index: u64, inbox: Inbox = .SessionMessage, cwd: str = "", children: bool = false) -> Vec<std.json.Value> {
     let data = json.get(entry, "data")
     let kind = json.str(entry, "type")
-    if kind == "ToolResultMessage" { return [tool_result(sid, data, cwd)] }
+    if kind == "ToolResultMessage" { return [tool_result(sid, data, cwd, children)] }
     if kind != "UserMessage" && kind != "AssistantMessage" { return [] }
     let id = json.get(data, "id").as_str() ?? "$sid-$index"
     if kind == "UserMessage" {

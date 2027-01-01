@@ -44,7 +44,8 @@ async function ready(c, sid, summary) {
     if (status.precompaction === "ready") break;
     assert.equal(status.precompaction, "running");
   }
-  assert.deepEqual(summaries(c, sid), []);
+  assert.deepEqual(summaries(c, sid).map(e => e.type), ["LLMRequestEntry"]);
+  assert.equal(summaries(c, sid)[0].data.usage.input_tokens, 120);
 }
 
 function closed({ response }) {
@@ -71,6 +72,8 @@ test("Astra reports the same 244.8k budget that triggers compaction after a tool
   main.usage = { prompt_tokens: 214250, completion_tokens: 30549, total_tokens: 244799 };
   main.tools({ id: "update", name: "TodoWrite", args: { todos: [] } });
   const next = await c.model();
+  const choice = c.ledger(sid).find(e => e.type === "PrecompactionEntry").data;
+  assert.equal(choice.reason, "adopted", JSON.stringify(choice));
   assert.match(JSON.stringify(next.body.messages), /background summary/);
   assert.equal(next.body.messages.at(-1).role, "tool");
   assert.deepEqual(usage().at(-3), [244799, 244800]);
@@ -91,6 +94,10 @@ test("early compaction runs alongside the agent and commits once on crossing the
   await ready(c, sid, summary);
   crossThreshold(main);
   const next = await c.model();
+  const decision = c.ledger(sid).find(e => e.type === "PrecompactionEntry").data;
+  assert.equal(decision.reason, "adopted", JSON.stringify(decision));
+  assert.equal(decision.input_tokens, 120);
+  assert.ok(decision.growth_tokens > 0 && decision.estimated_context_after > 0);
   assert.equal(fork(next), false);
   assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
   const body = JSON.stringify(next.body.messages);
@@ -103,6 +110,12 @@ test("early compaction runs alongside the agent and commits once on crossing the
   const log = summaries(c, sid);
   assert.deepEqual(log.map((e) => e.type), ["LLMRequestEntry", "CompactionEntry"]);
   assert.equal(log[0].data.request_id, log[1].data.request_id);
+  assert.equal(log[1].data.context_after, decision.estimated_context_after);
+  assert.ok(log[1].data.checkpoint.user_constraints.some(text => text.startsWith("earlier ")));
+  assert.equal(log[1].data.checkpoint.user_constraints.some(text => text.startsWith("current ")), false);
+  const stats = (await c.cli("brief", sid)).precompaction_stats;
+  assert.equal(stats.adoption_rate, 1);
+  assert.equal(stats.discarded_known_tokens, 0);
   assert.equal(log[0].data.model, "offline-main");
   assert.equal(log[0].data.label, "fork");
   assert.doesNotMatch(JSON.stringify(log[0]), /fake-acp-only|C{100}|E{100}/);
@@ -129,6 +142,8 @@ test("an eligible old Bash result cannot displace a ready summary at the thresho
   last.usage = { prompt_tokens: 44923, completion_tokens: 4, total_tokens: 44927 };
   last.tools({ id: "last", name: "TodoWrite", args: { todos: [] } });
   const next = await c.model();
+  const decision = c.ledger(sid).find(e => e.type === "PrecompactionEntry").data;
+  assert.equal(decision.reason, "adopted", JSON.stringify(decision));
   assert.match(JSON.stringify(next.body.messages), /background summary/);
   next.finish("done");
   await c.idle(sid, "end_turn", start);
@@ -152,23 +167,29 @@ test("unfinished precompaction is discarded at the threshold, never delaying the
   assert.equal(summaries(c, sid).length, 2);
 });
 
-test("a finished turn discards its unused speculative log and summary", async (t) => {
+test("a finished turn keeps only metering for the unused speculative summary", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
   await ready(c, sid, summary);
   main.finish("all done");
   await c.idle(sid, "end_turn", start);
   assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
-  assert.deepEqual(summaries(c, sid), []);
+  assert.deepEqual(summaries(c, sid).map(e => e.type), ["LLMRequestEntry"]);
+  assert.equal(summaries(c, sid)[0].data.usage.input_tokens, 120);
 });
 
-test("cancelling after precompaction is ready discards the summary and its log", async (t) => {
+test("cancelling after precompaction is ready discards the summary and keeps metering", async (t) => {
   const { c, sid, start, main, summary } = await parallel(t);
   await ready(c, sid, summary);
   c.send({ method: "session/cancel", params: { sessionId: sid } });
   await c.idle(sid, "cancelled", start);
   await closed(main);
+  const stats = (await c.cli("brief", sid)).precompaction_stats;
+  assert.equal(stats.adoption_rate, 0);
+  assert.equal(stats.last.reason, "cancelled");
+  assert.equal(stats.discarded_known_tokens, 144);
   assert.equal((await c.cli("brief", sid)).status.precompaction, undefined);
-  assert.deepEqual(summaries(c, sid), []);
+  assert.deepEqual(summaries(c, sid).map(e => e.type), ["LLMRequestEntry"]);
+  assert.equal(summaries(c, sid)[0].data.usage.input_tokens, 120);
 });
 
 test("cancelling the foreground while a speculative summary reads closes both streams", async (t) => {
@@ -305,3 +326,37 @@ for (const code of [400, 429]) {
     await c.idle(sid, "cancelled", start);
   });
 }
+
+test("a large suffix forces a new summary and keeps the metered discard reason", async t => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  await ready(c, sid, summary);
+  main.usage = { prompt_tokens: 40250, completion_tokens: 15500, total_tokens: 55750 };
+  main.chunk({ content: "x".repeat(61000) });
+  main.tools({ id: "pending", name: "TodoWrite", args: { todos: [{ status: "pending", content: "verify inputs" }] } });
+  const replacement = await c.model();
+  assert.equal(fork(replacement), true);
+  const decision = c.ledger(sid).find(e => e.type === "PrecompactionEntry").data;
+  assert.equal(decision.reason, "excess_growth");
+  assert.ok(decision.growth_tokens > 11232 && decision.input_tokens === 120);
+  replacement.finish("## Updated\nreplacement");
+  const next = await c.model();
+  const entry = c.ledger(sid).find(e => e.type === "CompactionEntry").data;
+  assert.deepEqual(entry.checkpoint.active_plan, [{ status: "pending", content: "verify inputs" }]);
+  assert.match(JSON.stringify(next.body.messages), /Runtime checkpoint/);
+  next.finish("done");
+  await c.idle(sid, "end_turn", start);
+});
+
+test("a streaming speculative summary gets one bounded grace period", async t => {
+  const { c, sid, start, main, summary } = await parallel(t);
+  summary.chunk({ content: "## Partial\n" });
+  crossThreshold(main);
+  const replacement = await c.model();
+  assert.equal(fork(replacement), true);
+  const decision = c.ledger(sid).find(e => e.type === "PrecompactionEntry").data;
+  assert.equal(decision.reason, "unfinished");
+  assert.ok(decision.wait_ms >= 180 && decision.wait_ms < 3000);
+  replacement.finish("## Final\nsummary");
+  (await c.model()).finish("done");
+  await c.idle(sid, "end_turn", start);
+});

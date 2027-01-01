@@ -85,6 +85,7 @@ test-blood: blood
 	scripts/blood-bootstrap --offline -- test --engine native
 	node --test tests/blood/auth/*.test.mjs tests/blood/acp/*.test.mjs tests/blood/runtime/*.mjs
 	tests/blood/context/smoke.sh
+	node --test tests/blood/context/*.test.mjs
 	node tests/blood/mcp/check.mjs --interop
 	node tests/blood/web/check.mjs build/klaude
 	node tests/blood/upgrade/check.mjs build/klaude
@@ -120,4 +121,4 @@ install-python: web
 
 check-context: blood
 	scripts/blood-bootstrap --offline -- test --engine native prompts context
-	node --test tests/blood/acp/context.test.mjs
+	node --test tests/blood/acp/context.test.mjs tests/blood/context/*.test.mjs

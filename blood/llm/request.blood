@@ -96,7 +96,7 @@ priv fn llm_headers(model: std.json.Value, protocol: Protocol) -> std.json.Value
         }
     }
     if protocol == .ChatGPT {
-        let affinity = llm_affinity(model, true)
+        let affinity = if json.bool(model, "independent_agent") { json.str(model, "session_id") } else { llm_affinity(model, true) }
         llm_string(mut headers, "session_id", affinity)
         llm_string(mut headers, "x-client-request-id", affinity)
     } else {

@@ -95,18 +95,23 @@ priv fn ctx_file_sections(plan: Plan) -> str {
     out
 }
 
+pub fn operator_text(msg: std.json.Value) -> str {
+    if !ctx_operator(msg) || !sessions.operator_input(msg) { return "" }
+    let text = ctx_strip_reminders(ctx_omit_images(kc.session_text(msg)))
+    if text.starts_with("<summary>") || text.starts_with("The conversation history before this point was compacted")
+        || text.starts_with("The previous response reached its output token limit. Continue from where it stopped")
+        || text.starts_with("The messages above are kept verbatim from before a rewind.") { return "" }
+    text
+}
+
 priv fn ctx_preserve(messages: Vec<std.json.Value>) -> str {
     let kept: Vec<str> = []
     let used: u64 = 0
     let i = messages.len()
     while i > 0 {
         i -= 1
-        let msg = messages[i]
-        if !ctx_operator(msg) || !sessions.operator_input(msg) { continue }
-        let text = ctx_strip_reminders(ctx_omit_images(kc.session_text(msg)))
-        if text.is_empty() || text.starts_with("<summary>") || text.starts_with("The conversation history before this point was compacted")
-            || text.starts_with("The previous response reached its output token limit. Continue from where it stopped")
-            || text.starts_with("The messages above are kept verbatim from before a rewind.") { continue }
+        let text = operator_text(messages[i])
+        if text.is_empty() { continue }
         let tokens = text_tokens(text) + 4
         if !kept.is_empty() && used + tokens > 4000 { break }
         if tokens > 4000 {

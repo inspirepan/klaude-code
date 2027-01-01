@@ -22,7 +22,7 @@ pub struct Wire {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Method { New, List, Fork, Resume, Prompt, Cancel, Close, Options, Configure, Title, CancelRequest }
+pub enum Method { New, List, Fork, Resume, Prompt, Cancel, CancelTerminal, Close, Options, Configure, Title, CancelRequest }
 
 pub enum Frame {
     Ignore
@@ -102,6 +102,7 @@ priv fn acp_method(name: str) -> Option<Method> {
         "session/resume" => .Some(.Resume)
         "session/prompt" => .Some(.Prompt)
         "session/cancel" => .Some(.Cancel)
+        "terminal/cancel" => .Some(.CancelTerminal)
         "session/close" => .Some(.Close)
         "session/options" => .Some(.Options)
         "session/set_config_option" => .Some(.Configure)

@@ -86,7 +86,7 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if live.chats[i].turn.schedule(kc.id(), .Operator) { live.chats[i].session.dirty = true }
         }
         .Stop => {
-            let error = live.stop_session(mut locks, i, true)
+            let error = live.stop_session(mut locks, i, .Tree)
             if error != "" { live.chats[i].notify(error, true) }
             else { live.chats[i].notify("stopped session tasks and cleared queued messages.") }
         }

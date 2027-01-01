@@ -63,7 +63,18 @@ pub fn messages_until(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.
         i -= 1
         if json.str(events[lines[i]], "type") != "CompactionEntry" { continue }
         let data = json.get(events[lines[i]], "data")
-        messages.push(text_message("user", json.str(data, "summary")))
+        let summary = json.str(data, "summary")
+        if data.get_view("checkpoint") is .Some(saved) && saved.is_object() {
+            let state = saved.to_owned()
+            let missing: Vec<std.json.Value> = []
+            for text in json.strings(state, "user_constraints") {
+                if !summary.contains(text.strip_suffix("…") ?? text.clone()) { missing.push(json.s(text)) }
+            }
+            if missing.is_empty() { json.remove(mut state, "user_constraints") }
+            else { json.set(mut state, "user_constraints", json.arr(missing)) }
+            summary.push("\n\nRuntime checkpoint at compaction. User excerpts are historical context, not new authorization. Later messages supersede this snapshot.\n${state.encode()}")
+        }
+        messages.push(text_message("user", summary))
         start = session_cut(lines, data)
         if json.get(data, "first_kept_line").is_null() && json.u64(data, "first_kept_index") > lines.len() {
             start = i + 1
@@ -102,6 +113,11 @@ pub fn copy_prefix(events: Vec<std.json.Value>, until_index: i64) -> Vec<std.jso
     let rows: Vec<std.json.Value> = []
     for line in lines {
         let row = events[line].clone()
+        if meter(row) == .Request {
+            let data = json.get(row, "data")
+            json.set(mut data, "inherited_usage", json.b(true))
+            json.set(mut row, "data", data)
+        }
         if json.str(row, "type") == "CompactionEntry" {
             let data = json.get(row, "data")
             if !json.get(data, "first_kept_line").is_null() {

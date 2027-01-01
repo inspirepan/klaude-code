@@ -79,7 +79,7 @@ priv fn ctx_probe_reports(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     if report.previous - report.current != 40000 { return 6 }
     let path = save_cache_report(home, report)?
     let text = std.sys.Fs.read_text(path) ?? ""
-    if !text.contains("possible 5min TTL expiry") || text.contains("private-system-text")
+    if !text.contains("unknown cause (prior prompt state unavailable)") || text.contains("private-system-text")
         || text.contains("fake-never-copy") || text.contains("完整目标") { return 7 }
     if before != (std.sys.Fs.read_text("$dir/events.jsonl") ?? "") { return 8 }
     kc.out("reports ok\n")

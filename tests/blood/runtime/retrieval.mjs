@@ -123,3 +123,23 @@ test("cancelling WebSearch closes the partial response and allows a fresh retry 
   assert.equal(result(c, sid, next, "cached", "success").output_text, text);
   assert.deepEqual(requests.map(r => r.query), ["same query", "same query"]);
 });
+
+test("two independently approved searches can finish in reverse order", async t => {
+  const open = [];
+  const { c, sid, model } = await retrieval(t, res => open.push(res));
+  model.tools(...["first", "second"].map(id => ({ id, name: "WebSearch", args: { query: id } })));
+  (await c.permission(sid, "first")).allow();
+  await c.wait("first search", () => open[0]);
+  (await c.permission(sid, "second")).allow();
+  await c.wait("overlapping search", () => open[1]);
+  const send = i => open[i].end(JSON.stringify({ results: [{ title: "result" + i, url: "https://example.invalid/" + i }] }));
+  send(1);
+  await c.wait("second finishes first", () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === "second" && u.status === "completed"));
+  send(0);
+  const next = await c.model();
+  assert.match(result(c, sid, next, "first", "success").output_text, /result0/);
+  assert.match(result(c, sid, next, "second", "success").output_text, /result1/);
+  assert.deepEqual(next.body.messages.filter(m => m.role === "tool").map(m => m.tool_call_id), ["first", "second"]);
+  next.finish("done");
+  await c.idle(sid);
+});

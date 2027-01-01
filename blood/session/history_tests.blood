@@ -122,3 +122,14 @@ test "decoding keeps compatible tool data and rejects malformed message parts" {
     assert json.u64(json.get(rows[5], "data"), "prev_step_input_tokens") == 2
     assert json.str(rows[6], "type") == "InterruptEntry"
 }
+
+test "checkpoint restores missing user constraints once and preserves the saved snapshot" {
+    let data = json.parse(r#"{"summary":"Only local tests","first_kept_index":0,"checkpoint":{"user_constraints":["Only local tests","No deployment"],"active_plan":[{"content":"verify changes"}]}}"#)
+    let events: Vec<std.json.Value> = [session_test_event("CompactionEntry", data)]
+    let projected = messages(events)
+    assert projected.len() == 1
+    let text = kc.session_text(projected[0])
+    assert text.split("Only local tests").len() == 2
+    assert text.contains("No deployment") && text.contains("verify changes")
+    assert json.array(json.get(json.get(events[0], "data"), "checkpoint"), "user_constraints").len() == 2
+}

@@ -15,12 +15,13 @@ priv fn Chat.fallback(mut c: Chat, reason: str) -> bool needs { net.KcIO, std.sy
     c.model.index += 1
     let next = c.model.candidates[c.model.index].clone()
     c.record("FallbackModelConfigWarnEntry", fallback_record(old, next, reason))
-    c.aux.summary.clear()
+    c.discard_summary("model_changed")
     c.run.compacted = false
     c.run.cache.reset()
     c.run.prompt.system = ""
     c.run.recovery = llm.Recovery.new()
     let label = notice_label(c, "Switching to")
+    if c.acp_child() { c.acp.frames.push(child_options(c.session.id, next)) }
     c.notify("$label ${json.str(next, "selector")}: $reason")
     c.turn.accept(.NextStep)
 }
@@ -34,6 +35,9 @@ priv fn Chat.usage(mut c: Chat, usage: std.json.Value) needs { std.sys.Fs, std.s
     let snapshot = std.mem.replace(mut c.step.cache_snapshot, .None)
     if !usage.is_object() { return }
     json.set(mut c.session.meta, "last_request_usage", usage)
+    if snapshot is .Some(current) {
+        json.set(mut c.session.meta, "last_cache_prefix", current.checkpoint(usage))
+    } else { json.remove(mut c.session.meta, "last_cache_prefix") }
     let change = c.run.cache.observe(move snapshot, usage, kc.now())
     if change.hit is .Some(hit) {
         c.record("CacheHitRateEntry", json.obj([
@@ -46,17 +50,17 @@ priv fn Chat.usage(mut c: Chat, usage: std.json.Value) needs { std.sys.Fs, std.s
         if (try ctx.save_cache_report(c.session.home, report)) is .Ok(path) { message.push("\nReport: $path") }
         c.notify(message, true)
     }
-    if c.surface != .Acp || json.u64(usage, "context_limit") == 0 { return }
+    if !c.acp_visible() || json.u64(usage, "context_limit") == 0 { return }
     let used = json.get(usage, "context_size").as_u64() ?? json.u64(usage, "total_tokens")
-    c.acp_context(used, c.step.compact_threshold, usage)
+    c.acp_context(used, c.step.compact_threshold)
 }
 
-pub fn Chat.acp_context(mut c: Chat, used: u64, size: u64, usage: std.json.Value = .Null) {
+pub fn Chat.acp_context(mut c: Chat, used: u64, size: u64) {
     if size == 0 { return }
     let val = json.obj([("used", json.u(used)), ("size", json.u(size))])
-    if json.get(usage, "total_cost").is_number() {
-        json.set(mut val, "cost", json.obj([("amount", json.get(usage, "total_cost")), ("currency", json.get(usage, "currency"))]))
-    }
+    let cost = c.session.projection.charges.cost()
+    if cost.is_object() || c.acp.cost.is_object() { json.set(mut val, "cost", cost) }
+    c.acp.cost = move cost
     c.acp.frames.push(acp.update(c.session.id, "usage_update", val))
 }
 
@@ -68,6 +72,7 @@ priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
             json.set(mut assistant, "response_effort_key", json.s(c.step.effort_key))
             json.set(mut assistant, "response_effort", json.s(c.step.effort))
         }
+        json.set(mut assistant, "usage_id", json.s(c.step.request_id))
         json.set(mut assistant, "id", json.s(c.step.id))
         json.set(mut assistant, "created_at", json.s(kc.iso()))
         c.record("AssistantMessage", assistant)

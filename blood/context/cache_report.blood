@@ -21,7 +21,7 @@ priv fn ctx_report_diff(prev: CacheSnapshot, curr: CacheSnapshot) -> str {
         let removed = ctx_tool_difference(old.tool_names, new.tool_names)
         if !added.is_empty() { lines.push("Tools added: ${std.text.join(added, ", ")}") }
         if !removed.is_empty() { lines.push("Tools removed: ${std.text.join(removed, ", ")}") }
-        if added.is_empty() && removed.is_empty() { lines.push("Tool set unchanged but schema/description changed") }
+        if added.is_empty() && removed.is_empty() { lines.push(ctx_tool_changes(old, new)) }
     } else { lines.push("Tools unchanged") }
     let change = ctx_prefix_change(old, new)
     if !change.is_empty() { lines.push(move change) }

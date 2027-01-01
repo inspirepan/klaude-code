@@ -185,8 +185,8 @@ priv fn file_render_page(page: FilePage) -> FileReply {
 }
 
 priv fn file_read_text(path: str, st: std.sys.Stat, offset: u64, limit: Option<u64>, budget: u64,
-                       mut tracker: std.json.Value) -> FileReply
-    needs { std.sys.Fs, std.sys.Env } fails { FileError, std.sys.IoError } {
+                       mut tracker: std.json.Value, cap: u64 = 2000) -> FileReply
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
     let whole = offset == 1 && limit is .None
     if whole {
         let prev = json.get(tracker, path)
@@ -194,7 +194,7 @@ priv fn file_read_text(path: str, st: std.sys.Stat, offset: u64, limit: Option<u
             return FileReply { output: FILE_UNCHANGED }
         }
     }
-    let page = FilePage { offset, limit, budget, cap: file_env_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000) }
+    let page = FilePage { offset, limit, budget, cap }
     let stamp = file_scan(path, mut page)?
     let complete = whole && !page.truncated && page.total == page.lines.len()
     file_record(mut tracker, path, stamp.stat, stamp.digest, complete)

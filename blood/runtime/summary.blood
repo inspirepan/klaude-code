@@ -1,5 +1,8 @@
 namespace runtime
 
+@derive(Copy, Eq)
+priv enum CompactEvent { Started, Completed, Cancelled, Failed }
+
 priv enum SummaryPhase {
     Idle
     Reading(ctx.Plan)
@@ -8,7 +11,19 @@ priv enum SummaryPhase {
     Failed(ctx.Mode, str)
 }
 
+priv struct Speculation {
+    line: u64
+    wait_started: Option<u64> = .None
+    expected: Option<u64> = .None
+    input: u64 = 0
+    output: u64 = 0
+    requests: u64 = 0
+    metered: u64 = 0
+}
+
 pub struct SummaryJob {
+    priv speculation: Option<Speculation> = .None
+    priv prepared: Option<std.json.Value> = .None
     pub log: Vec<std.json.Value> = []
     priv client: AuxClient = AuxClient {}
     priv record: Option<AuxRecord> = .None
@@ -32,12 +47,10 @@ priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, 
         job.phase = .Failed(plan.mode, "model_not_available: ${json.str(model, "selector")}: $disabled (see /manage-providers)")
         return
     }
-    if plan.mode != .Handoff {
-        let kind = if plan.mode is .Rewind(_) { "fork" } else { "compaction" }
-        let record = aux_record(llm.call_model(model, plan.request.input), kind, plan.request.label(), std.sys.Clock.wall())
-        diagnostics.request(record.id, model, .Compact, job.candidate, plan.request.attempt)
-        job.record = .Some(move record)
-    }
+    let kind = if plan.mode is .Rewind(_) { "fork" } else if plan.mode == .Handoff { "handoff" } else { "compaction" }
+    let record = aux_record(llm.call_model(model, plan.request.input), kind, plan.request.label(), std.sys.Clock.wall())
+    diagnostics.request(record.id, model, .Compact, job.candidate, plan.request.attempt)
+    job.record = .Some(move record)
     job.client.start(home, model, plan.request.input)
     job.phase = match move original {
         .None => .Reading(move plan)
@@ -57,6 +70,15 @@ priv fn SummaryJob.result(mut job: SummaryJob, reply: std.json.Value) -> Option<
     let answer = ctx.answer(reply)
     let .Some(record) = std.mem.replace(mut job.record, .None) else { return move answer }
     let error = if answer.is_some() || json.has(reply, "error") { "" } else { "Invalid summary (stop_reason=${json.str(reply, "stop_reason")})" }
+    if job.speculation is .Some(previous) {
+        let stats = previous.clone()
+        let usage = json.get(reply, "usage")
+        stats.requests += 1
+        if usage.is_object() { stats.metered += 1 }
+        stats.input += tokens.inclusive_input(usage)
+        stats.output += json.u64(usage, "output_tokens")
+        job.speculation = .Some(move stats)
+    }
     job.log.push(record.entry(reply, if answer.is_some() { "completed" } else { "error" }, error))
     let .Some(valid) = move answer else { return .None }
     valid.request_id = .Some(record.id.clone())
@@ -114,12 +136,28 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
                          error: str = "") -> bool needs { Engine } {
     let background = mode is .Precompact(_)
     if background && !(c.aux.summary.phase is .Idle) { return false }
-    let adopt = false
-    if mode is .Auto(_) && c.aux.summary.phase is .Ready(result) {
-        adopt = result.current(c.session.history, c.model.current)
+    let reason = "superseded"
+    if mode is .Auto(_) {
+        reason = "unfinished"
+        if c.aux.summary.phase is .Ready(result) {
+            reason = "history_changed"
+            if result.current(c.session.history, c.model.current) {
+                let entry = result.entry.clone()
+                let data = c.candidate(entry)
+                let expected = json.u64(data, "context_after")
+                if c.aux.summary.speculation is .Some(previous) {
+                    let stats = previous.clone()
+                    stats.expected = .Some(expected)
+                    c.aux.summary.speculation = .Some(move stats)
+                }
+                let threshold = tokens.context_window(c.model.current).threshold
+                reason = summary_policy(c.summary_growth(), expected, threshold)
+                if reason == "adopted" { c.aux.summary.prepared = .Some(move data) }
+            }
+        }
     }
-    if !adopt {
-        c.aux.summary.clear()
+    if reason != "adopted" {
+        c.discard_summary(reason)
         c.aux.summary.source = ctx.SummarySource {
             model: c.model.current.clone(), prompt: c.run.prompt.clone(),
             tracker: json.get(c.session.meta, "file_tracker"), child: c.surface == .Child,
@@ -130,13 +168,16 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
         c.aux.summary.candidates = move choices
         if !c.aux.summary.begin(c.session.history, c.session.home, config, mode, note) { c.aux.summary.clear(); return false }
     }
-    if background { return true }
+    if background {
+        c.aux.summary.speculation = .Some(Speculation { line: c.session.history.len() })
+        return true
+    }
     c.aux.warmer.cancel("conversation context changed")
     if mode is .Auto(input) { c.context_estimate(input) }
-    if c.surface == .Acp {
-        if mode == .Manual { c.acp.frames.push(c.acp_state(.Running)) }
-        c.acp.compaction = kc.id()
-        c.compaction_update("in_progress")
+    if c.acp_visible() {
+        if mode == .Manual { c.publish_state(.Running) }
+        c.acp.compaction = .Active(kc.id())
+        c.compaction_update(.Started)
     }
     c.run.purpose = .Compact
     let status = if mode is .Rewind(_) { "Summarizing history…" } else { "Compacting context…" }
@@ -144,16 +185,29 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
     true
 }
 
-priv fn Chat.compaction_update(mut c: Chat, status: str, error: str = "") {
-    if c.acp.compaction == "" { return }
-    let body = json.obj([("compactionId", json.s(c.acp.compaction)), ("status", json.s(status))])
+priv fn Chat.compaction_update(mut c: Chat, event: CompactEvent, error: str = "", summary: str = "") {
+    let .Active(id) = c.acp.compaction else { return }
+    let status = match event {
+        .Started => "in_progress"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+    }
+    let body = json.obj([("compactionId", json.s(id)), ("status", json.s(status))])
     if error != "" { json.set(mut body, "error", json.s(error)) }
+    if summary != "" {
+        let block = acp.text_block(summary)
+        c.acp.frames.push(acp.update(c.session.id, "compaction_summary_chunk",
+            json.obj([("compactionId", json.s(id)), ("content", block.clone())])))
+        json.set(mut body, "summary", json.arr([block]))
+    }
     c.acp.frames.push(acp.update(c.session.id, "compaction_update", body))
-    if status != "in_progress" { c.acp.compaction = "" }
+    if event != .Started { c.acp.compaction = .Idle }
 }
 
 pub fn Chat.close_summary(mut c: Chat, adopting: bool = false) needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
-    if !adopting { c.compaction_update("cancelled") }
+    if !adopting { c.compaction_update(.Cancelled) }
+    if !adopting { c.summary_decision(if c.turn.interrupted() { "cancelled" } else { "turn_ended" }) }
     if c.run.purpose == .Compact {
         if c.aux.summary.record is .Some(record) { c.aux.summary.log.push(record.entry(.Null, "interrupted")) }
         for entry in move std.mem.take(mut c.aux.summary.log) { c.session.remember(entry) }
@@ -162,7 +216,7 @@ pub fn Chat.close_summary(mut c: Chat, adopting: bool = false) needs { net.KcIO,
 }
 
 priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { Engine } {
-    c.compaction_update("failed", message)
+    c.compaction_update(.Failed, message)
     if mode is .Auto(_) {
         c.close_summary()
         c.run.skip_threshold = true
@@ -184,7 +238,8 @@ priv fn Chat.context_estimate(mut c: Chat, used: u64) {
     let model = c.model.current
     let window = tokens.context_window(model)
     if window.threshold == 0 { return }
-    if c.surface == .Acp { c.acp_context(used, window.threshold); return }
+    c.session.projection.window = .Estimated(used)
+    if c.acp_visible() { c.acp_context(used, window.threshold); return }
     if c.surface != .Terminal { return }
     let usage = json.obj([("model_name", json.get(model, "model_id")), ("context_size", json.u(used)),
         ("context_limit", json.u(window.limit)), ("max_tokens", json.u(window.output))])
@@ -194,14 +249,15 @@ priv fn Chat.context_estimate(mut c: Chat, used: u64) {
 priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) needs { Engine } {
     if mode is .Rewind(pivot) { c.rewind_success(pivot, entry); return }
     let cause = std.mem.take(mut c.aux.summary.original_error)
+    let data = std.mem.replace(mut c.aux.summary.prepared, .None) ?? c.candidate(entry)
+    let used = json.u64(data, "context_after")
+    c.summary_decision("adopted")
     c.close_summary(true)
-    if c.session.fault == "" { c.record("CompactionEntry", json.get(entry, "data")) }
-    if c.session.fault != "" { c.compaction_update("failed", c.session.fault); return }
-    c.compaction_update("completed")
-    if c.surface == .Acp || c.surface == .Terminal {
-        let used = ctx.input_tokens(ctx.project(c.session.history, -1), c.model.current, c.run.prompt)
-        c.context_estimate(used)
-    }
+    if c.acp.compaction is .Active(id) { json.set(mut data, "compaction_id", json.s(id)) }
+    if c.session.fault == "" { c.record("CompactionEntry", data) }
+    if c.session.fault != "" { c.compaction_update(.Failed, c.session.fault); return }
+    c.compaction_update(.Completed, "", json.str(data, "public_summary"))
+    c.context_estimate(used)
     let tracker = json.get(c.session.meta, "file_tracker")
     prompts.reset_attachments(mut tracker)
     json.set(mut c.session.meta, "file_tracker", tracker)
@@ -226,10 +282,15 @@ priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) n
 pub fn Chat.poll_summary(mut c: Chat, config: std.json.Value) needs { Engine } {
     if c.aux.summary.phase is .Idle { return }
     if c.aux.summary.client.active() {
-        if c.aux.summary.client.poll() is .Some(reply) { c.aux.summary.advance(c.session.history, c.session.home, config, reply) }
+        if c.aux.summary.client.poll() is .Some(reply) {
+            c.aux.summary.advance(c.session.history, c.session.home, config, reply)
+            if c.run.purpose != .Compact {
+                for row in move std.mem.take(mut c.aux.summary.log) { c.session.remember(row) }
+            }
+        }
     }
     if c.run.purpose != .Compact {
-        if c.aux.summary.phase is .Failed(_, _) { c.aux.summary.clear() }
+        if c.aux.summary.phase is .Failed(_, _) { c.discard_summary("failed") }
         return
     }
     if c.turn.phase != .Streaming { return }
@@ -238,4 +299,62 @@ pub fn Chat.poll_summary(mut c: Chat, config: std.json.Value) needs { Engine } {
         .Failed(mode, reason) => c.summary_failed(mode, reason)
         pending => c.aux.summary.phase = move pending
     }
+}
+
+priv fn summary_policy(growth: u64, expected: u64, threshold: u64) -> str {
+    if growth > threshold / 4 || growth > 24000 { return "excess_growth" }
+    if expected > threshold - threshold / 12 { return "insufficient_space" }
+    "adopted"
+}
+
+priv fn Chat.summary_growth(c: Chat) -> u64 {
+    let .Some(stats) = c.aux.summary.speculation else { return 0 }
+    if stats.line >= c.session.history.len() { return 0 }
+    ctx.estimate(sessions.messages(c.session.history.slice(stats.line, c.session.history.len())))
+}
+
+priv const SUMMARY_GRACE_NS: u64 = 180_000_000
+
+pub fn Chat.summary_grace_active(c: Chat) -> bool needs { std.sys.Clock } {
+    if !c.aux.summary.client.active() { return false }
+    let .Some(stats) = c.aux.summary.speculation else { return false }
+    let .Some(start) = stats.wait_started else { return false }
+    std.sys.Clock.now().saturating_sub(start) < SUMMARY_GRACE_NS
+}
+
+pub fn Chat.wait_summary(mut c: Chat) -> bool needs { std.sys.Clock } {
+    if !c.aux.summary.client.active() || c.aux.summary.client.text == "" { return false }
+    let .Some(stats) = c.aux.summary.speculation else { return false }
+    let now = std.sys.Clock.now()
+    if stats.wait_started.is_some() { return false }
+    if summary_policy(c.summary_growth(), 0, tokens.context_window(c.model.current).threshold) != "adopted" { return false }
+    stats.wait_started = .Some(now)
+    c.aux.summary.speculation = .Some(move stats)
+    true
+}
+
+priv fn Chat.summary_decision(mut c: Chat, reason: str) needs { std.sys.Fs, std.sys.Clock } {
+    if c.aux.summary.speculation.is_none() { return }
+    let growth = c.summary_growth()
+    let .Some(stats) = move std.mem.replace(mut c.aux.summary.speculation, .None) else { return }
+    let requests = stats.requests + if c.aux.summary.record.is_some() { 1u64 } else { 0u64 }
+    let waited = if stats.wait_started is .Some(start) { std.sys.Clock.now().saturating_sub(start) / 1000000 } else { 0u64 }
+    let data = json.obj([("reason", json.s(reason)), ("growth_tokens", json.u(growth)),
+        ("input_tokens", json.u(stats.input)), ("output_tokens", json.u(stats.output)),
+        ("requests", json.u(requests)), ("metered_requests", json.u(stats.metered)),
+        ("wait_ms", json.u(waited)), ("created_at", json.s(kc.iso()))])
+    if stats.expected is .Some(size) { json.set(mut data, "estimated_context_after", json.u(size)) }
+    c.session.remember(envelope("PrecompactionEntry", data))
+}
+
+pub fn Chat.discard_summary(mut c: Chat, reason: str) needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
+    c.summary_decision(reason)
+    c.aux.summary.clear()
+}
+
+test "speculative summary needs bounded growth and room for the next step" {
+    assert summary_policy(12001, 12000, 48000) == "excess_growth"
+    assert summary_policy(24001, 12000, 244800) == "excess_growth"
+    assert summary_policy(100, 44001, 48000) == "insufficient_space"
+    assert summary_policy(12000, 44000, 48000) == "adopted"
 }

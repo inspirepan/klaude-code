@@ -126,7 +126,17 @@ priv fn prompt_read_limit(key: str, fallback: i64) -> str needs { std.sys.Env } 
     if n < 0 { "0" } else { "$n" }
 }
 
-priv fn prompt_schemas(names: Vec<str>, config: std.json.Value)
+pub fn tool_templates() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let catalog = json.parse(PROMPT_SCHEMAS)
+    let templates = std.json.object()
+    for name in json.keys(catalog) {
+        let path = json.str(json.get(catalog, name), "resource")
+        if path != "" { templates.push(name, json.s(kc.asset(path))) }
+    }
+    templates.finish()
+}
+
+priv fn prompt_schemas(names: Vec<str>, config: std.json.Value, templates: std.json.Value = .Null)
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
     let catalog = json.parse(PROMPT_SCHEMAS)
     let result: Vec<std.json.Value> = []
@@ -134,7 +144,7 @@ priv fn prompt_schemas(names: Vec<str>, config: std.json.Value)
         let schema = json.get(catalog, name)
         let path = json.str(schema, "resource")
         if path != "" {
-            let text = kc.asset(path)
+            let text = if templates.is_object() { json.str(templates, name) } else { kc.asset(path) }
             if name == "Read" {
                 text = text.replace(r#"${line_cap}"#, prompt_read_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000))
                 text = text.replace(r#"${char_limit_per_line}"#, "2000")
@@ -151,9 +161,9 @@ priv fn prompt_schemas(names: Vec<str>, config: std.json.Value)
     result
 }
 
-pub fn configured_tools(model: std.json.Value, agent: str, vanilla: bool, config: std.json.Value)
+pub fn configured_tools(model: std.json.Value, agent: str, vanilla: bool, config: std.json.Value, templates: std.json.Value = .Null)
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
-    prompt_schemas(tool_names(model, agent, vanilla), config)
+    prompt_schemas(tool_names(model, agent, vanilla), config, templates)
 }
 
 priv fn prompt_tools(model: std.json.Value, agent: str, vanilla: bool) -> Vec<std.json.Value>

@@ -96,3 +96,29 @@ pub fn snapshot_decode(raw: std.json.Value) -> Option<Snapshot> {
         reason: reason.as_str(), pid: pid.as_i64(), output_expired: json.bool(raw, "output_expired"),
     })
 }
+
+@derive(Copy, Eq)
+pub enum Verification { Running, Passed, Failed, Stale, TimedOut, Cancelled, Unknown }
+
+pub fn Snapshot.verification(s: Snapshot, edited: f64) -> Verification {
+    match s.status {
+        .Running | .Stopping => .Running
+        .Completed => if edited > s.started_at { .Stale } else { .Passed }
+        .Failed => .Failed
+        .TimedOut => .TimedOut
+        .Stopped => .Cancelled
+        .Lost => .Unknown
+    }
+}
+
+pub fn Verification.label(v: Verification) -> str {
+    match v {
+        .Running => "running"
+        .Passed => "passed"
+        .Failed => "failed"
+        .Stale => "stale"
+        .TimedOut => "timed_out"
+        .Cancelled => "cancelled"
+        .Unknown => "unknown"
+    }
+}

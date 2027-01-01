@@ -11,7 +11,28 @@ priv fn ctx_tool_difference(before: Vec<str>, after: Vec<str>) -> Vec<str> {
     names
 }
 
+priv fn ctx_tool_changes(old: PromptPrefix, new: PromptPrefix) -> str {
+    let fields: Vec<str> = []
+    let descriptions: Vec<str> = []
+    let count = old.tool_names.len()
+    if old.tool_names != new.tool_names { return "tool order changed" }
+    if old.tool_hashes.len() != count || new.tool_hashes.len() != count ||
+        old.descriptions.len() != count || new.descriptions.len() != count { return "tool definitions changed" }
+    for i in 0..count {
+        if old.tool_hashes[i] != new.tool_hashes[i] { fields.push(old.tool_names[i].clone()) }
+        if old.descriptions[i] != new.descriptions[i] { descriptions.push(old.tool_names[i].clone()) }
+    }
+    let changes: Vec<str> = []
+    if !fields.is_empty() { changes.push("tool schema changed (${std.text.join(fields, ", ")})") }
+    if !descriptions.is_empty() { changes.push("tool descriptions changed (${std.text.join(descriptions, ", ")})") }
+    std.text.join(changes, ", ")
+}
+
 priv fn ctx_prefix_change(prev: PromptPrefix, curr: PromptPrefix) -> str {
+    if prev.saved_digest != "" && (prev.saved_count > curr.messages.len()
+        || prev.saved_digest != ctx_history_digest(curr, prev.saved_count)) {
+        return "message prefix changed (previous ${prev.saved_count} messages)"
+    }
     for i in 0..prev.messages.len() {
         if i < curr.messages.len() && prev.messages[i] == curr.messages[i] { continue }
         return "message prefix changed (first difference at message ${i+1}, ${prev.messages.len()} -> ${curr.messages.len()} messages)"
@@ -28,6 +49,7 @@ priv fn ctx_cache_reason(prev: CacheSnapshot, curr: CacheSnapshot, gap: Option<f
     let changes: Vec<str> = []
     if !prev.model.is_empty() && prev.model != curr.model { changes.push("model changed (${prev.model} -> ${curr.model})") }
     if prev.prefix is .Some(old) && curr.prefix is .Some(new) {
+        if old.route != new.route { changes.push("provider or prompt cache key changed") }
         if old.system_hash != new.system_hash {
             let delta = new.system_chars.to_i64() - old.system_chars.to_i64()
             let sign = if delta < 0 { "" } else { "+" }
@@ -37,17 +59,18 @@ priv fn ctx_cache_reason(prev: CacheSnapshot, curr: CacheSnapshot, gap: Option<f
             let added = ctx_tool_difference(new.tool_names, old.tool_names).len()
             let removed = ctx_tool_difference(old.tool_names, new.tool_names).len()
             if added + removed > 0 { changes.push("tools changed (+$added/-$removed)") }
-            else { changes.push("tool schema changed (same tool set)") }
+            else { changes.push(ctx_tool_changes(old, new)) }
         }
         let prefix = ctx_prefix_change(old, new)
         if !prefix.is_empty() { changes.push(move prefix) }
     }
     if !changes.is_empty() { return std.text.join(changes, ", ") }
+    if prev.prefix.is_none() || curr.prefix.is_none() { return "unknown cause (prior prompt state unavailable)" }
     let .Some(elapsed) = gap else { return "unknown cause" }
-    let state = if prev.prefix.is_some() { "prompt unchanged" } else { "prior prompt state unavailable" }
+    let state = "prompt unchanged"
     if elapsed > 3600.0 { return "possible 1h TTL expiry ($state)" }
     if elapsed > 300.0 { return "possible 5min TTL expiry ($state)" }
-    "likely server-side ($state, <5min gap)"
+    "unknown cause (no tracked prefix change, <5min gap)"
 }
 
 priv struct CacheBaseline {
@@ -92,10 +115,10 @@ pub fn PromptCache.average(state: PromptCache) -> Option<f64> {
     if state.samples == 0 { .None } else { .Some(state.total / state.samples.to_f64()) }
 }
 
-pub fn cache_restore(usage: std.json.Value, at: f64) -> PromptCache {
+pub fn cache_restore(usage: std.json.Value, at: f64, saved: std.json.Value = .Null) -> PromptCache {
     let prompt = tokens.normalized(usage)
     if prompt == 0 { return PromptCache {} }
-    let snapshot = CacheSnapshot { model: json.str(usage, "model_name") }
+    let snapshot = CacheSnapshot { model: json.str(usage, "model_name"), prefix: ctx_saved_prefix(saved, usage) }
     let baseline = CacheBaseline { snapshot, cached: json.u64(usage, "cached_tokens"), at: if at >= 0.0 { .Some(at) } else { .None } }
     PromptCache { prompt, baseline: .Some(move baseline) }
 }

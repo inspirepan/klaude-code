@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -111,6 +111,10 @@ class Client extends EventEmitter {
           if (update.sessionUpdate === "terminal_output_chunk") {
             assert.ok(update.terminalId && update.data);
             assert.equal(Buffer.from(update.data, "base64").toString("base64"), update.data);
+          } else if (update.sessionUpdate === "compaction_summary_chunk") {
+            assert.ok(update.compactionId && update.content.type === "text");
+          } else if (update.sessionUpdate === "tool_call_content_chunk") {
+            assert.ok(update.toolCallId && update.content.type === "content" && update.content.content.type === "text");
           } else if (update.sessionUpdate.endsWith("_chunk")) {
             assert.ok(update.messageId && !Array.isArray(update.content) && update.content.type);
           }
@@ -253,7 +257,7 @@ class Client extends EventEmitter {
   }
 }
 
-export async function fixture(t, { initialize = true, protocol = "openai", environment = {}, upgrade } = {}) {
+export async function fixture(t, { initialize = true, protocol = "openai", environment = {}, isolatedAssets = false, upgrade } = {}) {
   const root = mkdtempSync(join(stage, "run-"));
   const cwd = join(root, "work");
   const home = join(root, "home");
@@ -262,8 +266,13 @@ export async function fixture(t, { initialize = true, protocol = "openai", envir
   const env = {
     ...environment,
     HOME: home, TMPDIR: root, LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-    KLAUDE_ASSETS: join(repo, "assets"),
+    KLAUDE_ASSETS: isolatedAssets ? join(root, "assets") : join(repo, "assets"),
   };
+  if (isolatedAssets) {
+    for (const dir of ["config", "tool", "prompts"]) {
+      cpSync(join(repo, "assets", dir), join(env.KLAUDE_ASSETS, dir), { recursive: true });
+    }
+  }
   let client;
   const server = createServer(async (req, res) => {
     try {
@@ -291,10 +300,10 @@ export async function fixture(t, { initialize = true, protocol = "openai", envir
     finally { server.close(); server.closeAllConnections(); }
   });
   writeFileSync(join(home, ".klaude/klaude-config.yaml"), config(server.address().port, protocol));
-  async function start(negotiate) {
+  async function start(negotiate, info) {
     client = new Client(cwd, env);
-    client.restart = async () => { await client.stop(); return start(true); };
-    if (negotiate) await client.initialize();
+    client.restart = async (info) => { await client.stop(); return start(true, info); };
+    if (negotiate) await client.initialize(info);
     return client;
   }
   return start(initialize);

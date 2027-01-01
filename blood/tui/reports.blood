@@ -266,10 +266,9 @@ pub fn turn_changes(report: flow.TurnChanges, cwd: str, width: u64) -> str {
     if report.checks.is_empty() { rows.push("  no recorded checks") }
     for check in report.checks {
         let state = match check.1 {
-            .Completed => "passed",
+            .Stale => "stale (edited since check)",
             .TimedOut => "timed out",
-            .Lost => "unknown",
-            _ => shell.status(check.1),
+            _ => check.1.label(),
         }
         rows.push("  $state  ${check.0}")
     }

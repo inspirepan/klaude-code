@@ -5,12 +5,16 @@ pub const COUNT_KEYS: [str; 6] = [
     "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens",
 ]
 
-pub fn merge(mut total: std.json.Value, usage: std.json.Value) {
+pub fn merge_counts(mut total: std.json.Value, usage: std.json.Value) {
     for key in COUNT_KEYS {
         let next = if key == "input_tokens" { inclusive_input(usage) } else { json.u64(usage, key) }
         let count = json.u64(total, key).saturating_add(next)
         json.set(mut total, key, json.u(count))
     }
+}
+
+pub fn merge(mut total: std.json.Value, usage: std.json.Value) {
+    merge_counts(mut total, usage)
     for key in CTX_COST_KEYS {
         if json.get(usage, key).as_f64() is .Some(value) {
             let amount = json.f64(total, key) + value
@@ -187,4 +191,9 @@ pub fn bill(mut usage: std.json.Value, prices: std.json.Value) {
     let total = total_cost(usage)
     json.set(mut usage, "total_cost", total)
     json.set(mut usage, "currency", json.s(currency(cost)))
+}
+
+pub fn charged(usage: std.json.Value) -> Option<f64> {
+    if total_cost(usage).as_f64() is .Some(value) { return .Some(value) }
+    json.get(usage, "total_cost").as_f64()
 }

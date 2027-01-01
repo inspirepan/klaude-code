@@ -6,11 +6,13 @@ pub fn Live.do_tool(mut live: Live, mut locks: sessions.Locks, i: u64) needs { E
     let cursor = live.chats[i].plan.cursor
     for index in cursor..live.chats[i].plan.batch.end() {
         let at = index - first
+        if live.chats[i].plan.batch.slots[at].work is .Approval(_, _) { continue }
+        if live.chats[i].plan.batch.slots[at].work is .Ready(_) { live.chats[i].publish_ready(index); continue }
         if live.chats[i].plan.batch.slots[at].after && index != cursor { continue }
-        if live.chats[i].plan.batch.slots[at].work is .Ready(_) { continue }
         let work = std.mem.replace(mut live.chats[i].plan.batch.slots[at].work, .Released)
         let next = live.advance_tool(mut locks, i, index, move work)
         live.chats[i].plan.batch.slots[at].work = move next
+        live.chats[i].publish_ready(index)
     }
     live.chats[i].commit_tools()
 }
@@ -34,6 +36,7 @@ priv fn Chat.flush(mut c: Chat) needs { Engine } {
         if c.surface == .Headless { kc.err("${c.session.fault}\n") }
         c.shutdown()
     }
+    c.sync_projection()
     c.drain_wire()
 }
 

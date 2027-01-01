@@ -440,3 +440,16 @@ test "Responses preserves optional function arguments without changing Chat or c
     let chat = json.items(llm_openai_tools([spec], true, false))
     assert !json.has(json.get(chat[0], "function"), "strict")
 }
+
+test "independent ChatGPT siblings can route a shared prompt without sharing session headers" {
+    let model = llm_test_model("chatgpt_oauth", "gpt-6.3-astra")
+    json.set(mut model, "independent_agent", json.b(true))
+    json.set(mut model, "prompt_cache_key", json.s("group"))
+    for sid in ["child-a", "child-b"] {
+        json.set(mut model, "session_id", json.s(sid))
+        let request = llm_test_request(model, "system", [], [])
+        assert json.str(json.get(request, "body"), "prompt_cache_key") == "group"
+        assert json.str(json.get(request, "headers"), "session_id") == sid
+        assert json.str(json.get(request, "headers"), "x-client-request-id") == sid
+    }
+}

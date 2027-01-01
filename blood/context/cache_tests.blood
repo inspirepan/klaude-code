@@ -35,13 +35,13 @@ test "context cache applies both drop thresholds, ages restored requests and for
     assert ctx_test_drop(50000, 200.0, 47500).is_none()
     assert ctx_test_drop(6000, 200.0, 4001).is_none()
     let .Some(report) = ctx_test_drop(50000, 102.0, 10000) else { assert false; return }
-    assert report.summary().starts_with("Prompt cache break detected: likely server-side (prompt unchanged, <5min gap)\n")
+    assert report.summary().starts_with("Prompt cache break detected: unknown cause (no tracked prefix change, <5min gap)\n")
     assert report.summary().ends_with("Cached tokens: 50,000 -> 10,000 (drop: 40,000)")
     assert report.step == 2
     let restored = cache_restore(ctx_test_counts(60000, 50000), 99.0)
     let snap = cache_snapshot(ctx_test_model(), [], .Null, ctx_test_prefix(ctx_test_model()))
     let .Some(later) = restored.observe(.Some(move snap), ctx_test_counts(60000, 10000), 400.0).report else { assert false; return }
-    assert later.reason == "possible 5min TTL expiry (prior prompt state unavailable)"
+    assert later.reason == "unknown cause (prior prompt state unavailable)"
     let .Some(expired) = ctx_test_drop(50000, 3701.0, 10000) else { assert false; return }
     assert expired.reason == "possible 1h TTL expiry (prompt unchanged)"
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -88,7 +88,7 @@ test "context cache distinguishes model, system, tool names and schema changes" 
     let before = cache_snapshot(model, [], .Null, ctx_test_prefix(model))
     json.set(mut model, "tools", json.parse(r#"[{"description":"other","name":"Read","parameters":{}}]"#))
     let schema = cache_snapshot(model, [], .Null, ctx_test_prefix(model))
-    assert ctx_cache_reason(before, schema, .Some(1.0)) == "tool schema changed (same tool set)"
+    assert ctx_cache_reason(before, schema, .Some(1.0)) == "tool descriptions changed (Read)"
     json.set(mut model, "tools", json.parse(r#"[{"name":"Write"},{"name":"Bash"}]"#))
     json.set(mut model, "model_id", json.s("new"))
     json.set(mut model, "system", json.s("same parent system!"))
@@ -133,4 +133,34 @@ test "context cache waste uses the normalized prompt and raw paid tokens for old
     ])
     assert waste.missed_tokens == 2000
     assert (waste.missed_cost - 0.0089).abs() < 0.000000000001
+}
+
+test "cache checkpoints compare wire models and redacted prefixes across turns" {
+    let model = ctx_test_model()
+    let usage = ctx_test_counts(12000, 10000)
+    json.set(mut usage, "created_at", json.s("2027-01-01T08:56:05"))
+    json.set(mut model, "model_name", json.s("test:high"))
+    let messages: Vec<std.json.Value> = [sessions.text_message("user", "private request")]
+    let snap = cache_snapshot(model, messages, .Null, ctx_test_prefix(model))
+    let saved = snap.checkpoint(usage)
+    assert !saved.encode().contains("private request") && !saved.encode().contains("same parent system")
+    assert !saved.encode().contains("cache-key") && !saved.encode().contains("fake-only-never-copy")
+    let restored = cache_restore(usage, 100.0, saved)
+    let .Some(prior) = restored.baseline else { assert false; return }
+    assert prior.snapshot.model == "test" && prior.snapshot.prefix.is_some()
+    messages.push(sessions.text_message("user", "additional question"))
+    let next = cache_snapshot(model, messages, .Null, ctx_test_prefix(model))
+    assert ctx_cache_reason(prior.snapshot, next, .Some(2.0)) == "unknown cause (no tracked prefix change, <5min gap)"
+    json.set(mut model, "tools", json.parse(r#"[{"name":"Read","description":"new","parameters":{}}]"#))
+    let changed = cache_snapshot(model, messages, .Null, ctx_test_prefix(model))
+    assert ctx_cache_reason(prior.snapshot, changed, .Some(2.0)) == "tool descriptions changed (Read)"
+    assert ctx_report_diff(prior.snapshot, changed).contains("tool descriptions changed (Read)")
+    json.set(mut model, "tools", json.parse(r#"[{"name":"Read","description":"read","parameters":{"type":"object"}}]"#))
+    let schema = cache_snapshot(model, messages, .Null, ctx_test_prefix(model))
+    assert ctx_cache_reason(prior.snapshot, schema, .Some(2.0)) == "tool schema changed (Read)"
+    messages[0] = sessions.text_message("user", "changed request")
+    let edited = cache_snapshot(model, messages, .Null, ctx_test_prefix(model))
+    assert ctx_cache_reason(prior.snapshot, edited, .Some(2.0)).contains("message prefix changed")
+    json.set(mut usage, "created_at", json.s("different"))
+    assert ctx_saved_prefix(saved, usage).is_none()
 }

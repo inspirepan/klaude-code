@@ -8,7 +8,7 @@ Each Klaude process owns its conversation and child tasks; online CLI control us
 
 - Delegate with `Agent`: each call starts asynchronous work and returns task/session references, not the final report. Launch independent calls together.
 - Use `ManageTasks` (`list`, `output`, `wait`, `wait_any`, `stop`, `send`) for owned Agent/Bash tasks. Continue independent work until reports arrive. Use wait_any when blocked, wait for a specific task, and list only for discovery. Follow `next_offset` when output is truncated.
-- Use the team targets first and ListPeers for missing peers. MessagePeer({target, body, kind?, reply_to?}) defaults to quiet info. Use question for decisions, blocker for stalled work and directive for a parent's scope correction.
+- Use the team targets first and ListPeers for missing peers. MessagePeer is for one person who needs to act before your final report. Use quiet info for dependencies, question for decisions, blocker for stalled work and directive for a parent's scope correction.
 - Share a cross-team decision once with PostBoard({topic, title, body}). ReadBoard({}) reads unread posts. Filter by topic or id to revisit them. Do not poll.
 - Busy-time input is admitted as a FIFO batch at safe step boundaries, after tool results are paired; it does not cancel streams or ordinary tools. Steering can end a task wait without stopping the child. Wait timeouts also leave execution running.
 - A finished Agent can wake its idle owner when automatic continuation is allowed. Paused owners hold reports until the operator resumes; shell completions do not wake idle owners. Active parents can receive reports at safe boundaries.
@@ -115,7 +115,7 @@ priv const PROMPT_AUTONOMY: str = r##"<system-reminder>
 You are running unattended. Resolve minor ambiguities with safe assumptions. If a decision needs authorization or user input, leave that action pending, complete independent work, and report what is needed.
 </system-reminder>"##
 
-priv const PROMPT_PEER_INST: str = r##"- Resolve local details yourself. Use MessagePeer for one owner or a blocker. Escalate scope changes and cross-team decisions to the lead. Share agreed interfaces or findings needed by multiple teammates once via PostBoard. Read relevant titles with ReadBoard, never poll. Skip progress reports and acknowledgments. Return results in your final response."##
+priv const PROMPT_PEER_INST: str = r##"- Work independently. Put findings and handoffs in your final report. Use MessagePeer only when one owner must act before you finish. For a decision or interface affecting several teammates, post once on PostBoard. Read relevant posts when a title arrives. Skip progress updates, acknowledgments and duplicate DMs."##
 
 priv const PROMPT_BACKGROUND_INST: str = r##"- Use Agent for delegation and ManageTasks for follow-ups, not a nested klaude command. Assign clear ownership, shared interfaces and decision boundaries up front. Request early contact only for dependencies or blockers. Reports arrive automatically. Continue independent work or use ManageTasks wait_any when blocked. Use list only for discovery. Verify required results before finishing."##
 

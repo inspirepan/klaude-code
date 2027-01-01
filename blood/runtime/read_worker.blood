@@ -1,0 +1,56 @@
+namespace runtime
+
+priv struct ReadJob {
+    request: files.ReadRequest
+    tracker: std.json.Value
+}
+
+priv struct ReadResult {
+    data: std.json.Value
+    tracker: std.json.Value
+}
+
+priv struct ReadWorker { thread: std.sys.Thread<ReadResult> }
+
+priv fn read_worker(move job: ReadJob) -> ReadResult needs { std.sys.Fs } {
+    let data = job.request.run(mut job.tracker)
+    ReadResult { data, tracker: move job.tracker }
+}
+
+pub fn Chat.read_async(c: Chat, args: std.json.Value) -> Option<u64> needs { Engine } {
+    let request = files.prepare_read(args, c.session.cwd) ?? return .None
+    if request.image() { return .None }
+    let path = request.path.clone()
+    let tracker = json.obj([])
+    let current = json.get(json.get(c.session.meta, "file_tracker"), path)
+    if !current.is_null() { json.set(mut tracker, path, current) }
+    let job = ReadJob { request, tracker }
+    let .Ok(thread) = move std.sys.Thread.spawn(move job, read_worker) else { return .None }
+    match move std.hot.try_box_new_shared(ReadWorker { thread }) {
+        .Ok(id) => .Some(id)
+        .Err(worker) => {
+            let ReadWorker { thread: owned } = move worker
+            let _ = std.sys.Thread.join(move owned)
+            .None
+        }
+    }
+}
+
+priv fn read_ready(id: u64) -> bool {
+    std.hot.try_with_box<ReadWorker, bool>(id, { worker => worker.thread.is_finished() }) ?? true
+}
+
+priv fn read_join(id: u64) -> Option<ReadResult> {
+    let .Some(worker) = move std.hot.try_box_into_inner<ReadWorker>(id) else { return .None }
+    let ReadWorker { thread } = move worker
+    .Some(std.sys.Thread.join(move thread))
+}
+
+pub fn Chat.poll_read(mut c: Chat, id: u64) -> ToolWork {
+    if !read_ready(id) { return .Read(id) }
+    let .Some(result) = move read_join(id) else { return .Ready(tool_error("Read worker unavailable")) }
+    let tracker = json.get(c.session.meta, "file_tracker")
+    for path in json.keys(result.tracker) { json.set(mut tracker, path, json.get(result.tracker, path)) }
+    json.set(mut c.session.meta, "file_tracker", tracker)
+    .Ready(move result.data)
+}

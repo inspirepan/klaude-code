@@ -4,11 +4,15 @@ pub fn Chat.reap(mut c: Chat) needs { std.sys.Clock } {
     let i = c.jobs.retired.len()
     while i > 0 {
         i -= 1
-        if retrieval.poll(mut c.jobs.retired[i]) { let _ = c.jobs.retired.swap_remove(i) ?? return }
+        let job = c.jobs.retired.swap_remove(i) ?? return
+        match move job {
+            .Search(task) => if !retrieval.poll(mut task) { c.jobs.retired.push(.Search(move task)) }
+            .Read(id) => if read_ready(id) { let _ = read_join(id) } else { c.jobs.retired.push(.Read(id)) }
+        }
     }
 }
 
-pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
+priv fn Chat.prepare_result(mut c: Chat, index: u64, raw: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, retrieval.Cache } {
     let name = c.plan.calls[index].name.clone()
     let call_id = c.plan.calls[index].id.clone()
@@ -27,13 +31,37 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
         && raw_text.as_str_view() is .Some(output) {
         let path = if name == "WebFetch" || name == "WebSearch" { retrieval.output_path(data) } else { "" }
         let log = files.Log { cwd: c.session.cwd.clone(), session_id: c.session.id.clone(), existing: path }
-        if move files.offload(output, name, log) is .Some(excerpt) {
+        let limits = if name.starts_with("mcp__") || name == "WebFetch" || name == "WebSearch" {
+            outputs.Limits { max_chars: 16000, head_chars: 6000, tail_chars: 3000 }
+        } else { outputs.Limits {} }
+        if move files.offload(output, name, log, limits) is .Some(excerpt) && excerpt.path != "" {
             if log.existing == "" { retrieval.prune(retrieval.directory()) }
             json.set(mut data, "output_text", .Str(move excerpt.text))
         }
     }
     if name == "ManageShell" { tasks.shell_output_receipt(mut data, json.u64(c.plan.calls[index].arguments(), "offset")) }
-    c.record("ToolResultMessage", data)
+    c.annotate_result(mut data)
+    data
+}
+
+pub fn Chat.publish_ready(mut c: Chat, index: u64) needs { Engine } {
+    if c.acp.sid == "" || index == c.plan.cursor { return }
+    let at = index - c.plan.batch.start
+    if c.plan.batch.slots[at].published || !(c.plan.batch.slots[at].work is .Ready(_)) { return }
+    let .Ready(raw) = move std.mem.replace(mut c.plan.batch.slots[at].work, .Released) else { return }
+    let data = c.prepare_result(index, raw)
+    c.acp.frames.push(acp.tool_result(c.acp_output_id(), data, c.session.cwd))
+    c.plan.batch.slots[at].published = true
+    c.plan.batch.slots[at].work = .Ready(move data)
+}
+
+pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, retrieval.Cache } {
+    let name = c.plan.calls[index].name.clone()
+    let sent = index >= c.plan.batch.start && index < c.plan.batch.end() && c.plan.batch.slots[index - c.plan.batch.start].published
+    let data = if sent { raw.clone() } else { c.prepare_result(index, raw) }
+    if sent { c.session.remember(envelope("ToolResultMessage", data)) }
+    else { c.record("ToolResultMessage", data) }
     if c.jobs.child is .Some(_) && index >= c.plan.batch.end() {
         c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
     }
@@ -61,7 +89,11 @@ priv fn Chat.local_file(mut c: Chat, name: str, args: std.json.Value) -> std.jso
     let tracker = json.get(c.session.meta, "file_tracker")
     let summary = json.get(c.session.meta, "file_change_summary")
     if !json.has(summary, "created_files") { summary = files.empty_summary() }
+    let before = if name == "Read" { std.json.Value.Null } else { summary.clone() }
     let result = files.call_session(name, args, c.session.cwd, c.session.id, mut tracker, mut summary)
+    if name != "Read" && (json.str(result, "status") == "success" || summary != before) {
+        json.set(mut c.session.meta, "last_edit_at", json.f(kc.now()))
+    }
     json.set(mut c.session.meta, "file_tracker", tracker)
     json.set(mut c.session.meta, "file_change_summary", summary)
     result
@@ -100,7 +132,7 @@ priv fn Chat.has_tool(c: Chat, name: str) -> bool {
     c.run.prompt.tools.any({ t => json.str(t, "name") == name })
 }
 
-priv fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall) {
+pub fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall) {
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_start(call)) }
     if c.surface == .Terminal || c.acp.sid != "" { c.show(.Tool(call.clone())) }
 }
@@ -114,24 +146,45 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
         return false
     }
     if !c.has_tool(name) { c.finish_call(tool_error("Tool $name not exists")); return false }
-    if c.acp.sid != "" && c.plan.approved != .Some(c.plan.cursor) && name != "AskUserQuestion" && name != "TodoWrite"
+    let policy = tool_policy(name)
+    let parallel = c.acp.sid != "" && policy == .Parallel && c.plan.cursor + 1 < c.plan.calls.len()
+        && tool_policy(c.plan.calls[c.plan.cursor + 1].name) == .Parallel
+    if !parallel && c.acp.sid != "" && c.plan.approved != .Some(c.plan.cursor) && name != "AskUserQuestion" && name != "TodoWrite"
         && c.plan.calls[c.plan.cursor].arguments().is_object() {
         if !c.suspend_for(.Permission) { c.finish_call(tool_error("Could not request permission")) }
         return false
     }
-    let policy = tool_policy(name)
     c.plan.batch = ToolBatch { start: c.plan.cursor, since: std.sys.Clock.now() }
     for index in c.plan.cursor..c.plan.calls.len() {
         let call = c.plan.calls[index].clone()
         if index > c.plan.cursor {
             let next = call.name.clone()
-            if c.run.failures.blocks(call) || policy == .Serial || c.acp.sid != "" || tool_policy(next) != policy || !c.has_tool(next) { break }
+            if c.run.failures.blocks(call) || policy == .Serial || (c.acp.sid != "" && !parallel)
+                || (policy == .Parallel && index - c.plan.cursor >= 4) || tool_policy(next) != policy || !c.has_tool(next) { break }
         }
         let args = call.arguments()
         let probe = read_probe(call, args)
         let after = index > c.plan.cursor && !(probe is .Other) && c.plan.batch.slots[index - c.plan.cursor - 1].probe == probe
-        c.announce_tool(call)
-        c.plan.batch.slots.push(ToolSlot { probe, after, work: .Start(args) })
+        if policy == .Parallel {
+            for earlier in c.plan.cursor..index {
+                let prior = c.plan.calls[earlier]
+                if prior.name != call.name { continue }
+                if prior.arguments() == args || (call.name == "Read" && json.str(prior.arguments(), "file_path") == json.str(args, "file_path")) {
+                    after = true
+                    break
+                }
+            }
+        }
+        if parallel && args.is_object() {
+            let id = kc.id()
+            let first = !c.plan.batch.awaiting()
+            c.plan.batch.slots.push(ToolSlot { probe, after, work: .Approval(id.clone(), args) })
+            if first { c.publish_state(.RequiresAction) }
+            c.acp.frames.push(acp.permission(c.acp_output_id(), id, call, c.session.cwd))
+        } else {
+            c.announce_tool(call)
+            c.plan.batch.slots.push(ToolSlot { probe, after, work: .Start(args) })
+        }
     }
     true
 }

@@ -428,7 +428,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
   "MessagePeer": {
     "name": "MessagePeer",
     "type": "function",
-    "description": "Send one concise coordination message to a team target, parent, session ID or unique name. Use info (default) for facts read at the next normal step without waking or interrupting waits. Use question for a needed decision, blocker for stalled work, directive only from a parent redirecting its child. These three can wake a peer or end a wait. Reply only when needed with reply_to. A receipt confirms queueing only. Silence is not agreement. Never grant approval or route blocked actions through peers.",
+    "description": "Contact one owner who needs to act before your final report. Use PostBoard once for shared decisions. Default info delivers a dependency at the next step without waking or interrupting waits. Use question for a needed decision, blocker for stalled work, directive only from a parent redirecting its child. These three can wake a peer or end a wait. Reply only when needed with reply_to. A receipt confirms queueing only. Silence is not agreement. Never grant approval or route blocked actions through peers.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {

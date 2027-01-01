@@ -1,0 +1,169 @@
+namespace sessions
+
+@derive(Copy, Eq)
+pub enum Meter { Request, Aggregate, Inherited, Unmetered }
+
+pub fn meter(row: std.json.Value) -> Meter {
+    let kind = entry_kind(row)
+    if kind == "TaskMetadataItem" { return .Aggregate }
+    if kind != "LLMRequestEntry" && kind != "AssistantMessage" { return .Unmetered }
+    let .Some(data) = row.get_view("data") else { return .Unmetered }
+    if json.bool(data, "inherited_usage") { return .Inherited }
+    if kind == "AssistantMessage" && json.str(data, "usage_id") == "" { return .Unmetered }
+    if !json.get(data, "usage").is_object() { return .Unmetered }
+    .Request
+}
+
+pub struct Charges {
+    priv seen: Set<str> = Set<str>.new()
+    pub rows: Vec<std.json.Value> = []
+    pub totals: std.json.Value = .Null
+    pub sources: std.json.Value = .Null
+    pub costs: std.json.Value = .Null
+}
+
+pub fn Charges.new() -> Charges { Charges {} }
+
+priv fn Charges.add(mut book: Charges, move row: std.json.Value, child: bool) {
+    let .Some(usage) = row.get_view("usage") else { return }
+    if !usage.is_object() { return }
+    let key = json.str(row, "request_id")
+    if key != "" && !book.seen.insert(key) { return }
+    let source = if child { "subagent" } else { json.str(row, "kind") }
+    if book.totals.is_null() {
+        book.totals = json.obj([])
+        book.sources = json.obj([])
+        book.costs = json.obj([])
+    }
+    tokens.merge_counts(mut book.totals, usage)
+    let group = book.sources.get(source) ?? json.obj([])
+    tokens.merge_counts(mut group, usage)
+    let currency = tokens.currency(usage)
+    if tokens.charged(usage) is .Some(amount) {
+        let costs = group.get("costs") ?? json.obj([])
+        let sum = json.f64(costs, currency) + amount
+        json.set(mut costs, currency, json.f(sum))
+        json.set(mut group, "costs", costs)
+        json.set(mut book.costs, currency, json.f(json.f64(book.costs, currency) + amount))
+    }
+    json.set(mut book.sources, source, group)
+    book.rows.push(move row)
+}
+
+priv fn Charges.aggregate(mut book: Charges, meta: std.json.Value, data: std.json.Value, child: bool) {
+    if json.get(meta, "request_usage").is_array() {
+        for row in move json.array(meta, "request_usage") { book.add(move row, child) }
+        return
+    }
+    if json.bool(meta, "request_metered") || !json.get(meta, "usage").is_object() { return }
+    let row = json.obj([("kind", json.s("reply")), ("model", json.get(meta, "model_name")),
+        ("provider", json.get(meta, "provider")), ("usage", json.get(meta, "usage"))])
+    if json.has(data, "created_at") { json.set(mut row, "created_at", json.get(data, "created_at")) }
+    book.add(move row, child)
+}
+
+pub fn Charges.observe(mut book: Charges, row: std.json.Value) {
+    let mode = meter(row)
+    if mode is .Unmetered | .Inherited { return }
+    let .Some(data) = row.get_view("data") else { return }
+    if mode == .Aggregate {
+        let id = json.str(data, "background_task_id")
+        if id != "" && !book.seen.insert("task:$id") { return }
+        book.aggregate(json.get(data, "main_agent"), data, false)
+        for child in json.array(data, "sub_agent_task_metadata") { book.aggregate(child, data, true) }
+        return
+    }
+    let main = entry_kind(row) == "AssistantMessage"
+    let id = json.str(data, if main { "usage_id" } else { "request_id" })
+    let kind = if main { "reply" } else { json.str(data, "kind") }
+    let request = json.obj([("request_id", json.s(id)), ("kind", json.s(kind)),
+        ("model", json.get(data, "model")), ("provider", json.get(data, "provider")), ("usage", json.get(data, "usage"))])
+    if json.has(data, "created_at") { json.set(mut request, "created_at", json.get(data, "created_at")) }
+    book.add(move request, false)
+}
+
+pub fn Charges.cost(book: Charges) -> std.json.Value {
+    let keys = json.keys(book.costs)
+    if keys.len() != 1 { return .Null }
+    json.obj([("currency", json.s(keys[0])), ("amount", json.get(book.costs, keys[0]))])
+}
+
+pub fn Charges.summary(book: Charges) -> std.json.Value {
+    let counts = json.obj([])
+    for key in tokens.COUNT_KEYS { json.set(mut counts, key, json.u(json.u64(book.totals, key))) }
+    json.obj([("tokens", counts), ("costs", book.costs.clone()), ("sources", book.sources.clone())])
+}
+
+pub enum PlanState { Unset, Removed, Items(Vec<std.json.Value>) }
+pub enum Window { Unknown, Estimated(u64), Measured(std.json.Value) }
+
+pub struct OpenTool { pub id: str, pub name: str }
+
+pub struct Projection {
+    pub plan: PlanState = .Unset
+    pub window: Window = .Unknown
+    pub charges: Charges = Charges {}
+    pub tools: Vec<OpenTool> = []
+    pub changes: Option<u64> = .None
+    priv lines: u64 = 0
+}
+
+pub fn Projection.new() -> Projection { Projection {} }
+
+pub fn Projection.observe(mut view: Projection, row: std.json.Value) {
+    view.charges.observe(row)
+    view.reduce(row, view.lines)
+}
+
+priv fn Projection.reduce(mut view: Projection, row: std.json.Value, line: u64) {
+    view.lines = line + 1
+    let .Some(data) = row.get_view("data") else { return }
+    match entry_kind(row) {
+        "AssistantMessage" => {
+            let usage = json.get(data, "usage")
+            let reason = json.str(data, "stop_reason")
+            view.window = if reason == "error" || reason == "aborted" || tokens.normalized(usage) == 0 { .Unknown }
+                else { .Measured(move usage) }
+            for part in json.array(data, "parts") {
+                if json.str(part, "type") == "tool_call" { view.tools.push(OpenTool { id: json.str(part, "call_id"), name: json.str(part, "tool_name") }) }
+            }
+        }
+        "ToolResultMessage" => {
+            let id = json.str(data, "call_id")
+            view.tools = view.tools.filter { call => call.id != id }
+            let extra = json.get(data, "ui_extra")
+            if json.str(extra, "type") == "todo_list" {
+                let items = json.array(json.get(extra, "todo_list"), "todos")
+                view.plan = if items.is_empty() { .Removed } else { .Items(move items) }
+            }
+        }
+        "TaskFileChangeSummaryEntry" => view.changes = .Some(line)
+        "CompactionEntry" => {
+            view.window = if json.get(data, "context_after").as_u64() is .Some(used) { .Estimated(used) } else { .Unknown }
+            view.tools.clear()
+        }
+        "RetractEntry" | "RewindEntry" => { view.window = .Unknown; view.tools.clear() }
+        _ => ()
+    }
+}
+
+pub fn project_session(meta: std.json.Value, events: Vec<std.json.Value>) -> Projection {
+    let view = Projection {}
+    let todos = json.array(meta, "todos")
+    if !todos.is_empty() { view.plan = .Items(move todos) }
+    let state = scan(events)
+    for i in 0..events.len() {
+        view.charges.observe(events[i])
+        if !(state.lines[i].status is .Rewound | .Retracted) { view.reduce(events[i], i) }
+    }
+    view.lines = events.len()
+    view
+}
+
+pub fn Projection.usage(view: Projection) -> std.json.Value {
+    match view.window {
+        .Measured(usage) => usage.clone()
+        .Estimated(used) => json.obj([("context_size", json.u(used))])
+        .Unknown => .Null
+    }
+}

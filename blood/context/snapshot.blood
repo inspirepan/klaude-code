@@ -128,6 +128,11 @@ priv struct PromptPrefix {
     system_chars: u64
     tools_hash: str
     tool_names: Vec<str>
+    tool_hashes: Vec<str> = []
+    descriptions: Vec<str> = []
+    route: str = ""
+    saved_count: u64 = 0
+    saved_digest: str = ""
     messages: Vec<str>
     images: Option<Vec<str>>
 }
@@ -148,10 +153,51 @@ pub fn cache_snapshot(model: std.json.Value, messages: Vec<std.json.Value>, imag
         for value in json.items(image_hashes) { digests.push(ctx_digest(value)) }
         images = .Some(move digests)
     }
+    let key = json.str(model, "prompt_cache_key")
+    let provider = json.str(model, "provider_name")
     let prefix = PromptPrefix {
+        route: ctx_digest(json.arr([json.s(provider), json.s(key)])),
+        tool_hashes: prompt.tools.map { tool =>
+            let shape = tool.clone()
+            json.remove(mut shape, "description")
+            ctx_digest(shape)
+        },
+        descriptions: prompt.tools.map { tool => ctx_digest(json.get(tool, "description")) },
         system_hash: ctx_digest(json.s(prompt.system)), system_chars: std.text.char_count(prompt.system),
         tools_hash: ctx_digest(json.arr(prompt.tools)), tool_names: names,
         messages: ctx_message_hashes(messages), images,
     }
-    CacheSnapshot { model: ctx_or(json.str(model, "model_name"), json.str(model, "model_id")), prefix: .Some(move prefix) }
+    CacheSnapshot { model: ctx_or(json.str(model, "model_id"), json.str(model, "model_name")), prefix: .Some(move prefix) }
+}
+
+priv fn ctx_history_digest(prefix: PromptPrefix, count: u64) -> str {
+    ctx_digest(json.s(std.text.join(prefix.messages.slice(0, count), "")))
+}
+
+pub fn CacheSnapshot.checkpoint(snapshot: CacheSnapshot, usage: std.json.Value) -> std.json.Value {
+    let .Some(p) = snapshot.prefix else { return .Null }
+    let count = p.messages.len()
+    json.obj([
+        ("created_at", json.get(usage, "created_at")), ("model", json.s(snapshot.model)),
+        ("system_hash", json.s(p.system_hash)), ("system_chars", json.u(p.system_chars)),
+        ("tools_hash", json.s(p.tools_hash)), ("tool_names", json.arr(p.tool_names.map { name => json.s(name) })),
+        ("tool_hashes", json.arr(p.tool_hashes.map { hash => json.s(hash) })), ("route", json.s(p.route)),
+        ("descriptions", json.arr(p.descriptions.map { hash => json.s(hash) })),
+        ("count", json.u(count)), ("digest", json.s(ctx_history_digest(p, count))),
+        ("images", if p.images is .Some(images) { json.arr(images.map { hash => json.s(hash) }) } else { .Null }),
+    ])
+}
+
+priv fn ctx_saved_prefix(saved: std.json.Value, usage: std.json.Value) -> Option<PromptPrefix> {
+    let at = json.str(usage, "created_at")
+    if at == "" || at != json.str(saved, "created_at") || json.str(saved, "model") != json.str(usage, "model_name")
+        || json.str(saved, "digest") == "" { return .None }
+    .Some(PromptPrefix {
+        system_hash: json.str(saved, "system_hash"), system_chars: json.u64(saved, "system_chars"),
+        tools_hash: json.str(saved, "tools_hash"), tool_names: json.strings(saved, "tool_names"),
+        tool_hashes: json.strings(saved, "tool_hashes"), route: json.str(saved, "route"),
+        descriptions: json.strings(saved, "descriptions"),
+        saved_count: json.u64(saved, "count"), saved_digest: json.str(saved, "digest"), messages: [],
+        images: if json.get(saved, "images").is_array() { .Some(json.strings(saved, "images")) } else { .None },
+    })
 }

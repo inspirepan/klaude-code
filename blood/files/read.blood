@@ -150,27 +150,56 @@ priv fn file_read_document(path: str, st: std.sys.Stat, kind: str, budget: u64, 
     FileReply { output }
 }
 
-priv fn file_read(args: std.json.Value, root: str, session_id: str, mut tracker: std.json.Value) -> FileReply
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+pub struct ReadRequest {
+    pub path: str
+    priv st: std.sys.Stat
+    priv offset: u64
+    priv limit: Option<u64>
+    priv budget: u64
+    priv cap: u64
+}
+
+pub fn prepare_read(args: std.json.Value, root: str) -> ReadRequest
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, FileError } {
     file_validate(args, ["file_path", "offset", "limit"])?
-    let offset = std.num.max(1u64, file_read_arg(args, "offset") ?? 1)
-    let limit = file_read_arg(args, "limit")
     let path = read_path(json.str(args, "file_path"), root)?
     file_check_device(path)?
     let .Some(st) = file_stat(path)? else { fail file_missing(path) }
     if st.kind == .Dir { fail file_problem("Illegal operation on a directory: read") }
     file_check_device(path, st.kind == .File)?
-    let budget = file_env_limit("KLAUDE_READ_MAX_CHARS", 50000)
-    let ext = (std.path.extension(path) ?? "").lower()
+    ReadRequest { path, st, offset: std.num.max(1u64, file_read_arg(args, "offset") ?? 1),
+        limit: file_read_arg(args, "limit"), budget: file_env_limit("KLAUDE_READ_MAX_CHARS", 50000),
+        cap: file_env_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000) }
+}
+
+pub fn ReadRequest.image(r: ReadRequest) -> bool { file_is_image(r.path) }
+
+priv fn file_read_page(r: ReadRequest, mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
+    let ext = (std.path.extension(r.path) ?? "").lower()
     if ext == "pdf" || ext == "ipynb" {
         let kind = if ext == "pdf" { "PDF" } else { "Notebook" }
-        return file_read_document(path, st, kind, budget, mut tracker)?
+        return file_read_document(r.path, r.st, kind, r.budget, mut tracker)?
     }
-    if file_is_image(path) {
-        return file_read_image(path, st, root, session_id, mut tracker) catch {
+    file_read_text(r.path, r.st, r.offset, r.limit, r.budget, mut tracker, r.cap)?
+}
+
+pub fn ReadRequest.run(r: ReadRequest, mut tracker: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let reply = file_read_page(r, mut tracker) catch {
+        FileError { message } => file_failure(message),
+        std.sys.IoError { kind, path } => file_failure(file_problem(file_io_message(kind, path)).message),
+    }
+    file_result("Read", move reply)
+}
+
+priv fn file_read(args: std.json.Value, root: str, session_id: str, mut tracker: std.json.Value) -> FileReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, FileError } {
+    let request = prepare_read(args, root)?
+    if request.image() {
+        return file_read_image(request.path, request.st, root, session_id, mut tracker) catch {
             std.sys.IoError { kind, path: p } => fail file_problem("Failed to read image file: ${file_io_message(kind, p)}"),
             _ => ?,
         }
     }
-    file_read_text(path, st, offset, limit, budget, mut tracker)?
+    file_read_page(request, mut tracker)?
 }

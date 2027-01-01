@@ -45,7 +45,7 @@ priv fn session_sidecar(kind: str) -> bool {
         "StreamErrorItem" | "InterruptEntry" | "TaskFileChangeSummaryEntry" | "TaskMetadataItem"
         | "ContextEditEntry" | "CacheHitRateEntry" | "FallbackModelConfigWarnEntry"
         | "SpawnSubAgentEntry" | "AwaySummaryEntry" | "PromptSuggestionEntry"
-        | "SideQuestionEntry" | "LLMRequestEntry" => true,
+        | "SideQuestionEntry" | "PrecompactionEntry" | "LLMRequestEntry" => true,
         _ => false,
     }
 }

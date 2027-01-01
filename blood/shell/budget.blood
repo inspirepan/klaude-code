@@ -1,0 +1,74 @@
+namespace shell
+
+pub fn check_label(command: str) -> str {
+    for op in ["|", "&", ";", "\n", "`", "$("] {
+        if command.contains(op) { return "" }
+    }
+    let words = command.split_whitespace()
+    let program = std.path.file_name(words.get(0) ?? "") ?? ""
+    let arg = words.get(1) ?? ""
+    let third = words.get(2) ?? ""
+    match program {
+        "pytest" | "vitest" | "jest" | "ruff" | "mypy" | "eslint" | "tsc" => program,
+        "node" if arg == "--test" => "node --test",
+        "uv" if arg == "run" && third == "pytest" => "uv run pytest",
+        "python" | "python3" if arg == "-m" && third == "pytest" => "$program -m pytest",
+        "make" | "go" | "cargo" | "blood" | "npm" | "pnpm" | "yarn" | "bun" | "deno" => {
+            let target = if arg == "run" { third } else { arg }
+            if target.starts_with("test:") && target.len > 5 && target.len < 49 && target.is_ascii() {
+                for c in target[5..target.len()].chars() {
+                    if !std.text.is_alphanumeric(c) && c != 45 && c != 95 { return "" }
+                }
+                return "$program $target"
+            }
+            if strings.one_of(target, ["test", "check", "lint", "typecheck", "check-context", "test-blood", "test-web", "pre-push", "vet", "clippy"]) {
+                "$program $target"
+            } else { "" }
+        },
+        _ => "",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OutputPolicy { General, Inspect, Search, Diff, Passed, Failed }
+
+priv fn output_policy(command: str, status: Status) -> OutputPolicy {
+    if check_label(command) != "" { return if status == .Completed { .Passed } else { .Failed } }
+    for op in ["|", "&", ";", "\n", "`", "$("] {
+        if command.contains(op) { return .General }
+    }
+    let words = command.split_whitespace()
+    let program = std.path.file_name(words.get(0) ?? "") ?? ""
+    match program {
+        "rg" | "grep" | "find" | "fd" => .Search
+        "cat" | "head" | "tail" | "ls" | "tree" | "sed" => .Inspect
+        "diff" => .Diff
+        "git" => if strings.one_of(words.get(1) ?? "", ["diff", "show"]) { .Diff } else { .General }
+        _ => .General
+    }
+}
+
+priv fn shell_limits(policy: OutputPolicy) -> outputs.Limits {
+    match policy {
+        .Passed => outputs.Limits { max_chars: 4000, head_chars: 500, tail_chars: 2000, max_lines: 100, head_lines: 10, tail_lines: 60 }
+        .Failed => outputs.Limits { max_chars: 12000, head_chars: 4000, tail_chars: 6000 }
+        .Search => outputs.Limits { max_chars: 6000, head_chars: 3500, tail_chars: 1500, max_lines: 200, head_lines: 120, tail_lines: 40 }
+        .Inspect => outputs.Limits { max_chars: 6000, head_chars: 3000, tail_chars: 2000, max_lines: 400, head_lines: 200, tail_lines: 100 }
+        .Diff => outputs.Limits { max_chars: 10000, head_chars: 4500, tail_chars: 3500 }
+        .General => outputs.Limits { max_chars: 16000, head_chars: 4000, tail_chars: 4000 }
+    }
+}
+
+test "shell previews follow command and outcome with a conservative compound command fallback" {
+    assert output_policy("uv run pytest -q", .Completed) == .Passed
+    assert output_policy("go test ./...", .Failed) == .Failed
+    assert output_policy("npm run check && cat report", .Completed) == .General
+    assert output_policy("/bin/cat file", .Completed) == .Inspect
+    assert output_policy("rg word", .Completed) == .Search
+    assert output_policy("git diff HEAD", .Completed) == .Diff
+    let body = "界".repeat(14000)
+    let text = "Command exited with code 1\n${body}FAIL"
+    let .Some(error) = outputs.clip(text, text.char_count(), shell_limits(.Failed)) else { assert false; return }
+    assert error.body.starts_with("Command exited with code 1") && error.body.ends_with("FAIL")
+    assert error.head + error.tail == 10000 && error.hidden > 4000
+}

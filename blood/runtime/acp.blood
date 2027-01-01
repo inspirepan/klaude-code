@@ -1,11 +1,20 @@
 namespace runtime
 
+pub enum CompactProgress { Idle, Active(str) }
+
+@derive(Copy, Eq)
+pub enum Publication { Unsent, Announced, Sent(Foreground) }
+
 pub struct AcpChannel {
     pub client: acp.Client = acp.Client {}
+    pub cost: std.json.Value = .Null
+    pub published: Publication = .Unsent
+    pub background: Vec<std.json.Value> = []
     pub commands: std.json.Value = .Null
     pub sid: str = ""
     pub streams: Vec<AcpStream> = []
-    pub compaction: str = ""
+    pub child_cards: Set<str> = Set<str>.new()
+    pub compaction: CompactProgress = .Idle
     pub held: Vec<HeldPrompt> = []
     pub frames: Vec<std.json.Value> = []
     pub mcp: mcp.Mcp = mcp.Mcp.new()
@@ -127,21 +136,51 @@ pub fn Chat.refresh_commands(mut c: Chat, force: bool = false) needs { std.sys.F
     acp.write(acp.update(c.session.id, "available_commands_update", json.obj([("availableCommands", c.acp.commands.clone())])))
 }
 
-pub fn Chat.acp_state(c: Chat, state: acp.State, usage: std.json.Value = .Null) -> std.json.Value {
-    let terminals: Vec<str> = []
-    if c.acp.client.t3 {
-        for task in c.jobs.shells {
-            if task.snapshot.background && task.active() { terminals.push(task.snapshot.task_id.clone()) }
-        }
-    }
-    acp.state(c.session.id, state, usage, terminals)
+pub fn Chat.acp_child(c: Chat) -> bool {
+    c.surface == .Child && c.acp.sid != "" && c.acp.client.t3
 }
 
-priv fn acp_snapshot(c: Chat, replay: bool) needs { std.sys.Stdio } {
-    if replay {
-        for line in sessions.scan(c.session.history).active {
-            for msg in acp.entry(c.session.id, c.session.history[line], line, .SessionMessage, c.session.cwd) { acp.write(msg) }
+pub fn Chat.acp_visible(c: Chat) -> bool { c.surface == .Acp || c.acp_child() }
+
+pub fn Chat.background(c: Chat) -> Vec<std.json.Value> {
+    let active: Vec<std.json.Value> = []
+    for job in c.jobs.shells {
+        if job.snapshot.background && job.active() {
+            active.push(json.obj([("type", json.s("terminal")), ("terminalId", json.s(job.snapshot.task_id))]))
         }
+    }
+    for job in c.jobs.tasks {
+        if job.reference.kind != .Agent || !job.active() || c.agent_attachment(job.reference.task_id) == .Foreground { continue }
+        if job.reference.session_id is .Some(id) {
+            active.push(json.obj([("type", json.s("subagent")), ("sessionId", json.s(id))]))
+        }
+    }
+    active
+}
+
+pub fn Chat.acp_state(c: Chat, state: acp.State, usage: std.json.Value = .Null) -> std.json.Value {
+    let background = if c.acp.client.t3 { c.background() } else { [] }
+    acp.state(c.session.id, state, usage, background, !c.acp.background.is_empty())
+}
+
+pub fn Chat.publish_state(mut c: Chat, state: acp.State, usage: std.json.Value = .Null) {
+    if !c.acp_visible() { return }
+    let background = if c.acp.client.t3 { c.background() } else { [] }
+    let clear = !c.acp.background.is_empty()
+    if c.acp_child() && c.jobs.child is .Some(run) && !(c.acp.published is .Announced && state is .Running) {
+        c.acp.frames.push(acp.subagent(run.owner, c.session.id, state, "", "", "", usage, background, clear))
+    }
+    c.acp.frames.push(acp.state(c.session.id, state, usage, background, clear))
+    c.acp.published = .Sent(c.foreground())
+    c.acp.background = move background
+}
+
+priv fn acp_snapshot(live: Live, index: u64, replay: bool) needs { std.sys.Stdio, std.sys.Fs } {
+    let c = live.chats[index]
+    let restored: Vec<std.json.Value> = []
+    if replay {
+        replay_history(c.session.id, c.session.dir, c.session.cwd, c.session.history, c.acp.client.inbox)
+        if c.acp.client.t3 { replay_children(live, c.session.id, c.session.history, mut restored) }
         if c.turn.phase == .Streaming && c.run.purpose == .Reply {
             if c.step.sent_thought {
                 let thought = c.step.stream.thought_text()
@@ -152,8 +191,29 @@ priv fn acp_snapshot(c: Chat, replay: bool) needs { std.sys.Stdio } {
         acp.write(acp.update(c.session.id, "replay_complete"))
     }
     acp.write(acp.update(c.session.id, "session_info_update", acp_session_info(c.session.meta)))
-    let state: acp.State = if c.turn.pending.is_some() { .RequiresAction } else if c.busy() { .Running } else { .Idle }
-    acp.write(c.acp_state(state))
+    for frame in restored { acp.write(frame) }
+    snapshot_tools(c, replay)
+    snapshot_plan(c.session.id, c.session.projection)
+    snapshot_usage(c.session.id, c.session.projection, c.model.current)
+    if c.acp.compaction is .Active(id) {
+        acp.write(acp.update(c.session.id, "compaction_update", json.obj([("compactionId", json.s(id)), ("status", json.s("in_progress"))])))
+    }
+    if c.acp.client.t3 {
+        for j in index + 1..live.chats.len() {
+            let child = live.chats[j]
+            if !live.belongs(index, j) || !child.acp_child() { continue }
+            let owner = json.str(child.session.meta, "parent_session_id")
+            let state = child.foreground().state()
+            let outcome = if child.busy() { child.foreground().state() } else { child_outcome(child.turn) }
+            acp.write(acp.subagent(owner, child.session.id, outcome, child.session.agent, "", child.session.cwd, .Null, child.background()))
+            snapshot_tools(child, replay)
+            snapshot_plan(child.session.id, child.session.projection)
+            snapshot_usage(child.session.id, child.session.projection, child.model.current)
+            acp.write(child_options(child.session.id, child.model.current))
+            acp.write(child.acp_state(state))
+        }
+    }
+    acp.write(c.acp_state(c.foreground().state()))
 }
 
 priv fn acp_preview(live: Live, cwd: str, id: std.json.Value, p: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
@@ -243,7 +303,16 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
     live.chats[index].refresh_commands(true)
     let result = acp_session_options(live.chats[index].acp.commands, live.settings.config, live.chats[index].chosen(live.settings.config))
     if op is .New | .Fork { json.set(mut result, "sessionId", json.s(sid)) }
-    else { acp_snapshot(live.chats[index], !replay.is_null()) }
+    else {
+        acp_snapshot(live, index, !replay.is_null())
+        let chat = live.chats[index]
+        let phase = chat.foreground()
+        let background = if chat.acp.client.t3 { chat.background() } else { [] }
+        let cost = chat.session.projection.charges.cost()
+        live.chats[index].acp.published = .Sent(phase)
+        live.chats[index].acp.background = move background
+        live.chats[index].acp.cost = move cost
+    }
     acp.ok(id, result)
 }
 
@@ -341,6 +410,20 @@ priv fn acp_dispatch(mut live: Live, mut locks: sessions.Locks, op: acp.Method, 
         if id.is_null() { return .Null }
         return acp_not_found(id, sid)
     }
+    let child = live.chats[i].acp_child()
+    if op == .CancelTerminal && (child || live.chats[i].surface == .Acp) {
+        let target = json.str(p, "terminalId")
+        for job in mut live.chats[i].jobs.shells {
+            if job.snapshot.task_id != target || job.snapshot.status != .Running { continue }
+            if job.snapshot.background { job.stop() } else { job.cancel() }
+            return acp.ok(id, json.obj([]))
+        }
+        return acp.invalid(id, "Terminal is not running")
+    }
+    if op == .Cancel && child {
+        if live.chats[i].busy() { live.cancel_branch(i) }
+        return .Null
+    }
     if live.chats[i].surface != .Acp {
         if id.is_null() { return .Null }
         return acp_not_found(id, sid)
@@ -382,6 +465,7 @@ pub fn Live.receive(mut live: Live, mut locks: sessions.Locks, line: str) needs 
             let .Some(id) = json.get(msg, "id").as_str() else { return }
             for c in mut live.chats {
                 if c.acp.sid == "" { continue }
+                if c.resolve_slot(id, msg) { return }
                 let .Some(pending) = c.turn.pending else { continue }
                 if pending.id != id { continue }
                 let answer: flow.Answer = match pending.prompt {

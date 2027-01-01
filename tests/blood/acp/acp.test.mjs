@@ -661,10 +661,23 @@ test("T3 receives child lifecycle and tool progress on the child session", async
   const [start] = c.updates(sid, "subagent_update");
   assert.notEqual(start.sessionId, sid);
   assert.equal(start.description, "offline task");
+  const link = c.updates(sid, "tool_call_update").find(u => u.toolCallId === "delegate" && u.status === "completed");
+  assert.deepEqual(link.content.at(-1), { type: "session", sessionId: start.sessionId });
+  const delegated = c.updates(start.sessionId, "session_message");
+  assert.equal(delegated.length, 1);
+  const [message] = delegated;
+  assert.ok(message.messageId);
+  assert.equal(message.senderSessionId, sid);
+  assert.equal(message.recipientSessionId, start.sessionId);
+  assert.deepEqual(message.content, [{ type: "text", text: "child-input" }]);
+  const frames = c.frames.map(f => f.params?.update);
+  assert.ok(frames.indexOf(start) < frames.indexOf(message));
+  assert.equal(c.updates(start.sessionId)[0], message);
+  assert.equal(c.ledger(start.sessionId).filter(e => e.type === "UserMessage").length, 1);
   assert.equal(start.state.state, "running");
   parent.finish("launched");
   child.tools(write("child-write", "child.txt"));
-  (await c.permission(sid, "child-write")).allow();
+  (await c.permission(start.sessionId, "child-write")).allow();
   (await c.model()).finish("reported");
   const report = await c.model();
   assert.deepEqual(statuses(c, start.sessionId, "child-write"), ["pending", "in_progress", "completed"]);
@@ -672,9 +685,40 @@ test("T3 receives child lifecycle and tool progress on the child session", async
   assert.equal(answer(c, start.sessionId), "reported");
   const last = c.updates(sid, "subagent_update").at(-1);
   assert.equal(last.sessionId, start.sessionId);
-  assert.deepEqual(last.state, { state: "idle", stopReason: "end_turn" });
+  assert.equal(last.state.state, "idle");
+  assert.equal(last.state.stopReason, "end_turn");
+  assert.equal(last.state.usage.totalTokens, 288);
+  const states = c.updates(start.sessionId, "state_update");
+  assert.deepEqual(states.map(s => s.state), ["running", "requires_action", "running", "idle"]);
+  assert.deepEqual(states.at(-1).usage, last.state.usage);
+  assert.equal(c.updates(start.sessionId, "usage_update").length, 2);
+  assert.equal(start.cwd, c.cwd);
+  assert.deepEqual(start.capabilities.cancel, {});
+  assert.ok(c.updates(start.sessionId, "config_option_update")[0].configOptions.every(o => o.options.length === 1));
   report.finish("complete");
   await c.wait("final parent answer", () => answer(c, sid).includes("complete") || undefined);
+  await c.call("session/list", {});
+  const next = await c.restart(t3Client);
+  const usage = () => JSON.parse(readFileSync(next.sessionPath(sid, "meta.json"), "utf8")).usage_summary;
+  assert.equal(usage().sources.subagent.input_tokens, 240);
+  assert.equal(usage().sources.reply.input_tokens, 360);
+  assert.equal(usage().tokens.input_tokens, 600);
+  assert.doesNotMatch(JSON.stringify(report.body.messages), /request_usage|request_metered/);
+  await next.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  const restored = next.updates(sid, "subagent_update");
+  assert.equal(restored[0].sessionId, start.sessionId);
+  assert.deepEqual(next.updates(sid, "tool_call_update").find(u => u.toolCallId === "delegate" && u.status === "completed"), link);
+  assert.equal(restored[0].state, undefined);
+  assert.equal(restored.at(-1).state.state, "idle");
+  assert.equal(restored.at(-1).state.stopReason, "end_turn");
+  assert.deepEqual(next.updates(start.sessionId, "session_message"), delegated);
+  assert.deepEqual(next.updates(sid, "session_message"), []);
+  assert.equal(next.updates(sid, "notice").some(n => n.title.startsWith("Subagent result")), false);
+  assert.equal(next.updates(start.sessionId, "usage_update").at(-1).used, 144);
+  assert.deepEqual(next.updates(start.sessionId, "state_update").map(u => u.state), ["idle"]);
+  assert.deepEqual(statuses(next, start.sessionId, "child-write"), ["in_progress", "completed"]);
+  assert.equal(usage().tokens.input_tokens, 600);
+  assert.equal(next.requests.length, 0);
 });
 
 test("child tools require separate approvals through the parent ACP session", async (t) => {
@@ -755,3 +799,192 @@ for (const method of ["session/cancel", "session/close"]) {
     assert.equal(existsSync(join(c.cwd, "blocked.txt")), false);
   });
 }
+
+const t3Client = { name: "t3-code", version: "0.0.0" };
+
+test("foreground cancellation preserves a listed terminal until terminal/cancel and clears the background set", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize(t3Client);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "build"));
+  (await c.model()).tools({ id: "build", name: "Bash", args: { command: "sleep 30", wait_ms: 10, timeout_ms: 40000 } });
+  (await c.permission(sid, "build")).allow();
+  const pending = await c.model();
+  assert.match(toolOutput(pending, "build"), /running in background/);
+  const terminal = c.updates(sid, "terminal_update")[0];
+  assert.deepEqual(terminal.capabilities.cancel, {});
+  const params = { sessionId: sid, terminalId: terminal.terminalId };
+  const listed = [{ type: "terminal", terminalId: terminal.terminalId }];
+  await c.wait("background terminal", () => c.updates(sid, "state_update").find(u => u.background?.length));
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled");
+  assert.deepEqual(c.updates(sid, "state_update").at(-1).background, listed);
+  assert.equal(c.updates(sid, "terminal_update").length, 1);
+  await c.call("terminal/cancel", { ...params, terminalId: "missing" }, -32602);
+  assert.deepEqual(await c.call("terminal/cancel", params), {});
+  await c.wait("exit", () => c.updates(sid, "terminal_update").find(u => u.exitStatus));
+  await c.wait("detached", () => c.updates(sid, "state_update").find(u => u.background?.length === 0));
+  assert.equal(c.updates(sid, "terminal_update").at(-1).capabilities, null);
+  await c.call("terminal/cancel", params, -32602);
+});
+
+test("a child survives parent cancellation and can be interrupted by session id", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize(t3Client);
+  const sid = await c.session();
+  const { child } = await launchChild(c, sid);
+  const id = c.updates(sid, "subagent_update")[0].sessionId;
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled");
+  assert.deepEqual(c.updates(sid, "state_update").at(-1).background, [{ type: "subagent", sessionId: id }]);
+  child.tools(write("still-active", "child.txt"));
+  const gate = await c.permission(id, "still-active");
+  c.send({ method: "session/cancel", params: { sessionId: id } });
+  const revoke = await c.take("child revocation", m => m.method === "$/cancel_request" && m.params.requestId === gate.id);
+  assert.ok(revoke);
+  await c.idle(id, "cancelled");
+  assert.equal(c.updates(sid, "subagent_update").at(-1).state.stopReason, "cancelled");
+  assert.equal(existsSync(join(c.cwd, "child.txt")), false);
+  const next = await c.restart(t3Client);
+  await next.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  assert.equal(next.updates(sid, "subagent_update").at(-1).state.stopReason, "cancelled");
+  assert.equal(next.requests.length, 0);
+});
+
+test("tool budget bounds model input, retains Unicode in the full log and restores terminal, usage and plan", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  const body = "HEAD" + "界".repeat(4100) + "middle-only" + "尾".repeat(4100) + "TAIL";
+  writeFileSync(join(c.cwd, "long.txt"), body);
+  await c.reply(c.prompt(sid, "inspect"));
+  (await c.model()).tools({ id: "plan", name: "TodoWrite", args: { todos: [{ content: "Read file", status: "in_progress" }] } });
+  (await c.model()).tools({ id: "long", name: "Bash", args: { command: "cat long.txt" } });
+  (await c.permission(sid, "long")).allow();
+  const done = await c.model();
+  const excerpt = toolOutput(done, "long");
+  assert.match(excerpt, /HEAD界.*\n\n<.*chars omitted.*>\n\n尾.*TAIL/s);
+  assert.doesNotMatch(excerpt, /middle-only|�/);
+  assert.equal(excerpt.match(/界/g).length, 2996);
+  assert.equal(excerpt.match(/尾/g).length, 1996);
+  const log = excerpt.match(/Full output saved to: (.*?) <\/system-reminder>/)[1];
+  assert.equal(readFileSync(log, "utf8"), body);
+  assert.equal(Buffer.concat(c.updates(sid, "terminal_output_chunk").map(u => Buffer.from(u.data, "base64"))).toString(), body);
+  done.finish("checked");
+  await c.idle(sid);
+  const terminalId = c.updates(sid, "terminal_update")[0].terminalId;
+  const next = await c.restart();
+  await next.call("session/resume", { sessionId: sid, cwd: c.cwd, replayFrom: { type: "start" } });
+  assert.deepEqual(next.updates(sid, "plan_update").at(-1), c.updates(sid, "plan_update").at(-1));
+  assert.deepEqual(next.updates(sid, "usage_update").at(-1), c.updates(sid, "usage_update").at(-1));
+  assert.equal(next.updates(sid, "terminal_update").at(-1).terminalId, terminalId);
+  assert.equal(next.updates(sid, "terminal_update").at(-1).exitStatus.exitCode, 0);
+  assert.equal(next.requests.length, 0);
+});
+
+test("an explicit wait attaches only the awaited child to cancellation", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize(t3Client);
+  const sid = await c.session();
+  const { parent } = await launchChild(c, sid);
+  const childId = c.updates(sid, "subagent_update")[0].sessionId;
+  const task_id = toolOutput(parent, "delegate").match(/task_id=([^;]+)/)[1];
+  parent.tools({ id: "hold", name: "ManageTasks", args: { action: "wait", task_id, wait_ms: 20000 } });
+  (await c.permission(sid, "hold")).allow();
+  await c.wait("attached", () => c.updates(sid, "state_update").find(u => u.background?.length === 0));
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled");
+  await c.idle(childId, "cancelled");
+  assert.equal(c.updates(sid, "subagent_update").at(-1).state.stopReason, "cancelled");
+});
+
+test("read slots authorize independently, publish on completion and commit in call order", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  const calls = Array.from({ length: 5 }, (_, i) => {
+    const file_path = "slot-" + i;
+    writeFileSync(join(c.cwd, file_path), "value-" + i);
+    return { id: "read" + i, name: "Read", args: { file_path } };
+  });
+  await c.reply(c.prompt(sid, "read independently"));
+  (await c.model()).tools(...calls);
+  const approvals = [];
+  for (const call of calls.slice(0, 4)) approvals.push(await c.permission(sid, call.id));
+  assert.equal(c.pending.some(m => m.method === "session/request_permission"), false);
+  approvals[2].allow();
+  await c.wait("third read before first approval", () => statuses(c, sid, "read2").includes("completed") || undefined);
+  assert.equal(c.ledger(sid).filter(e => e.type === "ToolResultMessage").length, 0);
+  assert.deepEqual(statuses(c, sid, "read0"), ["pending"]);
+  approvals[1].deny();
+  approvals[3].allow();
+  approvals[0].allow();
+  (await c.permission(sid, "read4")).allow();
+  const next = await c.model();
+  const rows = c.ledger(sid).filter(e => e.type === "ToolResultMessage").map(e => e.data);
+  assert.deepEqual(rows.map(r => r.call_id), calls.map(c => c.id));
+  assert.equal(rows[1].execution.tool, "denied");
+  assert.deepEqual(next.body.messages.filter(m => m.role === "tool").map(m => m.tool_call_id), calls.map(c => c.id));
+  assert.match(toolOutput(next, "read2"), /value-2/);
+  assert.doesNotMatch(JSON.stringify(next.body), /value-1/);
+  assert.deepEqual(statuses(c, sid, "read2"), ["pending", "in_progress", "completed"]);
+  next.finish("ok");
+  await c.idle(sid);
+});
+
+test("cancelling a batch revokes outstanding approvals and preserves published work once", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  writeFileSync(join(c.cwd, "done.txt"), "visible");
+  await c.reply(c.prompt(sid, "cancel concurrent reads"));
+  (await c.model()).tools(...["one", "two", "done"].map(id => ({ id, name: "Read", args: { file_path: id + ".txt" } })));
+  const pending = [await c.permission(sid, "one"), await c.permission(sid, "two")];
+  (await c.permission(sid, "done")).allow();
+  await c.wait("done", () => statuses(c, sid, "done").includes("completed") || undefined);
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  for (const item of pending) {
+    await c.take("revoke", m => m.method === "$/cancel_request" && m.params.requestId === item.id);
+    item.allow();
+  }
+  await c.idle(sid, "cancelled");
+  assert.deepEqual(statuses(c, sid, "done"), ["pending", "in_progress", "completed"]);
+  assert.deepEqual(c.ledger(sid).filter(e => e.type === "ToolResultMessage").map(e => e.data.status), ["aborted", "aborted", "success"]);
+});
+
+test("a passing check becomes stale after an edit, while grep misses remain distinct", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  writeFileSync(join(c.cwd, "Makefile"), "test:\n\t@true\n");
+  await c.reply(c.prompt(sid, "verify"));
+  (await c.model()).tools({ id: "check", name: "Bash", args: { command: "make test" } },
+    { id: "miss", name: "Bash", args: { command: "grep absent Makefile" } }, write("edit", "new.txt"));
+  for (const id of ["check", "miss", "edit"]) (await c.permission(sid, id)).allow();
+  const next = await c.model();
+  const receipts = c.ledger(sid).filter(e => e.type === "ToolResultMessage").map(e => e.data.execution);
+  assert.equal(receipts[0].verification, "passed");
+  assert.equal(receipts[1].command, "no_match");
+  assert.deepEqual(receipts[2].checks, [{ check: "make test", state: "stale" }]);
+  assert.match(JSON.stringify(next.body.messages), /Stale means/);
+  next.finish("unverified");
+  await c.idle(sid);
+});
+
+test("LookAt emits only new tool content before the final snapshot", async t => {
+  const c = await fixture(t);
+  const sid = await c.session({ configOptions: [modelOption("tiny@fixture")] });
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII=";
+  writeFileSync(join(c.cwd, "sample.png"), Buffer.from(png, "base64"));
+  await c.reply(c.prompt(sid, "describe image"));
+  (await c.model()).tools({ id: "vision", name: "LookAt", args: { file_path: "sample.png", question: "color?" } });
+  (await c.permission(sid, "vision")).allow();
+  const vision = await c.model();
+  vision.chunk({ content: "单色" });
+  const chunks = () => c.updates(sid, "tool_call_content_chunk").filter(u => u.toolCallId === "vision").map(u => u.content.content.text);
+  await c.wait("streamed tool content", () => chunks().length || undefined);
+  assert.deepEqual(chunks(), ["单色"]);
+  assert.deepEqual(statuses(c, sid, "vision"), ["pending", "in_progress"]);
+  vision.finish("像素");
+  const next = await c.model();
+  assert.equal(chunks().join(""), "单色像素");
+  assert.match(toolOutput(next, "vision"), /单色像素$/);
+  next.finish("done");
+  await c.idle(sid);
+});

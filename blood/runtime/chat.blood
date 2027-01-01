@@ -13,6 +13,7 @@ pub bundle Engine = {
 }
 
 pub struct Chat {
+    priv tool_templates: std.json.Value = .Null
     pub session: SessionLog
     pub surface: flow.Surface
     pub turn: flow.Turn = flow.Turn.new()
@@ -35,6 +36,7 @@ pub fn Chat.poll_skills(mut c: Chat, force: bool = false) -> std.json.Value need
 }
 
 pub struct Live {
+    pub tool_templates: std.json.Value = .Null
     pub home: str
     pub settings: cfg.Watch
     pub check_config_at: u64 = 0
@@ -96,7 +98,7 @@ pub fn Chat.record_row(mut c: Chat, move row: std.json.Value) needs { std.sys.Fs
     if c.session.fault != "" { return }
     let kind = json.str(row, "type")
     if c.acp.sid != "" && kind == "ToolResultMessage" {
-        c.acp.frames.push(acp.tool_result(c.acp_output_id(), json.get(row, "data"), c.session.cwd))
+        c.acp.frames.push(acp.tool_result(c.acp_output_id(), json.get(row, "data"), c.session.cwd, c.acp.client.t3))
     }
     if c.surface == .Acp && kind == "UserMessage" {
         c.acp.frames.append_move(acp.entry(c.session.id, row, c.session.history.len() - 1, c.acp.client.inbox))
@@ -132,7 +134,8 @@ pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config:
         session: .{ home: home.clone(), id, cwd, agent, vanilla, dir: dir.clone(), meta: record, history: sessions.events(dir) },
         step: .{ stream: llm.new_stream(.Null) }
     }
-    let usage = sessions.last_usage(chat.session.history)
+    chat.session.projection = sessions.project_session(chat.session.meta, chat.session.history)
+    let usage = chat.session.projection.usage()
     if usage.is_null() { json.remove(mut chat.session.meta, "last_request_usage") }
     else { json.set(mut chat.session.meta, "last_request_usage", usage) }
     let selector = json.str(meta, "model_config_name")

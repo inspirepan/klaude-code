@@ -1,0 +1,201 @@
+namespace runtime
+
+@derive(Copy, Eq)
+pub enum Foreground { Idle, Running, RequiresAction, Closed }
+
+pub fn Chat.foreground(c: Chat) -> Foreground {
+    match c.turn.phase {
+        .Idle => .Idle
+        .Closed => .Closed
+        .Tools | .Waiting(.Auxiliary) if c.plan.batch.awaiting() => .RequiresAction
+        .Waiting(.Permission) | .Waiting(.Question) => .RequiresAction
+        _ => .Running
+    }
+}
+
+pub fn Foreground.state(f: Foreground) -> acp.State {
+    match f {
+        .Idle | .Closed => .Idle
+        .Running => .Running
+        .RequiresAction => .RequiresAction
+    }
+}
+
+pub fn Chat.sync_projection(mut c: Chat) {
+    if !c.acp_visible() || c.closing { return }
+    let cost = c.session.projection.charges.cost()
+    if cost != c.acp.cost {
+        let used = c.session.projection.usage()
+        let size = tokens.context_window(c.model.current).threshold
+        if size > 0 && used.is_object() {
+            c.acp_context(json.get(used, "context_size").as_u64() ?? json.u64(used, "total_tokens"), size)
+        }
+    }
+    if !c.acp.client.t3 { return }
+    let .Sent(last) = c.acp.published else { return }
+    if last != c.foreground() || c.acp.background != c.background() {
+        c.publish_state(c.foreground().state())
+    }
+}
+
+priv fn snapshot_usage(sid: str, view: sessions.Projection, model: std.json.Value) needs { std.sys.Stdio } {
+    let usage = view.usage()
+    let limit = if json.u64(usage, "context_limit") > 0 { tokens.context_window(usage, json.str(usage, "model_name")).threshold }
+        else { tokens.context_window(model).threshold }
+    if !usage.is_object() || limit == 0 { return }
+    let used = json.get(usage, "context_size").as_u64() ?? json.u64(usage, "total_tokens")
+    let val = json.obj([("used", json.u(used)), ("size", json.u(limit))])
+    let cost = view.charges.cost()
+    if cost.is_object() { json.set(mut val, "cost", cost) }
+    acp.write(acp.update(sid, "usage_update", val))
+}
+
+priv fn snapshot_plan(sid: str, view: sessions.Projection) needs { std.sys.Stdio } {
+    match view.plan {
+        .Unset => ()
+        .Removed => acp.write(acp.plan(sid, []))
+        .Items(items) => acp.write(acp.plan(sid, items))
+    }
+}
+
+priv fn replay_terminal(sid: str, data: std.json.Value, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if json.str(data, "tool_name") != "Bash" { return }
+    let call = json.str(data, "call_id")
+    let id = json.str(data, "terminal_id")
+    let code = json.get(json.get(data, "ui_extra"), "exit_code").as_i64()
+    if id == "" && code.is_none() { return }
+    let target = if id == "" { "bash-$call" } else { id.clone() }
+    let link = json.obj([("type", json.s("terminal")), ("terminalId", json.s(target))])
+    acp.write(acp.update(sid, "tool_call_update", json.obj([("toolCallId", json.s(call)), ("content", json.arr([link]))])))
+    let terminal = json.obj([("terminalId", json.s(target))])
+    if code.is_none() && id != "" && !id.contains("/") && !id.contains("\0") {
+        let record = json.parse(std.sys.Fs.read_text("$dir/shell_tasks/$id.json") ?? "")
+        if shell.snapshot_decode(record) is .Some(s) && s.task_id == id {
+            code = s.exit_code
+            if !(s.status is .Running | .Stopping) { json.set(mut terminal, "exitStatus", json.obj([])) }
+        }
+    }
+    if code is .Some(rc) && rc >= 0 { json.set(mut terminal, "exitStatus", json.obj([("exitCode", json.i(rc))])) }
+    acp.write(acp.update(sid, "terminal_update", terminal))
+}
+
+priv fn replay_history(sid: str, dir: str, cwd: str, history: Vec<std.json.Value>, inbox: acp.Inbox, owner: str = "", first: str = "")
+    needs { std.sys.Stdio, std.sys.Fs } {
+    let started = owner == ""
+    let children = Set<str>.new()
+    if inbox == .Notice {
+        for row in history {
+            if sessions.entry_kind(row) == "SpawnSubAgentEntry" {
+                let _ = children.insert(json.str(json.get(row, "data"), "session_id"))
+            }
+        }
+    }
+    for line in sessions.scan(history).active {
+        let row = history[line]
+        let kind = sessions.entry_kind(row)
+        if kind == "UserMessage" && owner != "" {
+            let data = json.get(row, "data")
+            let id = json.str(data, "id")
+            if id != "" && (json.str(data, "delegated_by") == owner || first == id) {
+                started = true
+                acp.write(acp.session_message(.{ recipient: sid.clone(), sender: owner.clone() }, id, kc.session_text(data)))
+                continue
+            }
+            if json.str(data, "source") == "" { continue }
+        }
+        if !started { continue }
+        if kind == "UserMessage" && !children.is_empty() {
+            let data = json.get(row, "data")
+            if json.str(data, "source") == "task_completion" {
+                let tasks = json.array(json.get(data, "task_response"), "tasks")
+                if tasks.len() == 1 && children.contains(json.str(json.get(tasks[0], "ref"), "session_id")) { continue }
+            }
+        }
+        if kind == "ToolResultMessage" { replay_terminal(sid, json.get(row, "data"), dir) }
+        if kind == "CompactionEntry" {
+            let id = json.get(json.get(row, "data"), "compaction_id").as_str() ?? "compact-$line"
+            let report = json.obj([("compactionId", json.s(id)), ("status", json.s("completed"))])
+            let summary = json.str(json.get(row, "data"), "public_summary")
+            if summary != "" { json.set(mut report, "summary", json.arr([acp.text_block(summary)])) }
+            acp.write(acp.update(sid, "compaction_update", report))
+        }
+        for msg in acp.entry(sid, row, line, .SessionMessage, cwd, !children.is_empty()) { acp.write(msg) }
+    }
+}
+
+priv fn child_outcome(turn: flow.Turn) -> acp.State {
+    let .Some(last) = turn.last else { return .Unknown }
+    match last.result {
+        .Interrupted => if last.reason == "process_restart" { .Unknown } else { .Finished(.Interrupted(last.reason.clone())) }
+        .Failed => .Finished(.Failed(if turn.error is .Some(error) { error.message.clone() } else { "Agent failed" }))
+        .Succeeded => if last.reason == "refusal" { .Finished(.Refused) } else { .Finished(.Completed) }
+    }
+}
+
+priv fn replay_children(live: Live, owner: str, history: Vec<std.json.Value>, mut restored: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Stdio } {
+    for row in history {
+        if sessions.entry_kind(row) != "SpawnSubAgentEntry" { continue }
+        let spawn = json.get(row, "data")
+        let id = json.str(spawn, "session_id")
+        let cwd = json.str(spawn, "work_dir")
+        let dir = sessions.dir(live.home, cwd, id)
+        if dir == "" || id == owner { continue }
+        let meta = sessions.read_meta(dir)
+        if json.str(meta, "id") != id || json.str(meta, "parent_session_id") != owner || !json.get(meta, "deleted_at").is_null() { continue }
+        let title = json.str(spawn, "sub_agent_type")
+        let description = json.str(spawn, "sub_agent_desc")
+        let events = sessions.events(dir)
+        let view = sessions.project_session(meta, events)
+        let first = json.str(spawn, "operation_id")
+        if first == "" && live.index(owner) is .Some(index) {
+            let earliest = 1.0e30
+            for task in live.chats[index].jobs.tasks {
+                if task.reference.session_id != .Some(id.clone()) || task.started_at >= earliest { continue }
+                earliest = task.started_at
+                first = task.reference.operation_id.clone() ?? ""
+            }
+        }
+        let announcement = json.obj([("sessionId", json.s(id)), ("title", json.s(title)), ("description", json.s(description)), ("cwd", json.s(cwd))])
+        acp.write(acp.update(owner, "subagent_update", announcement))
+        replay_history(id, dir, cwd, events, live.acp.client.inbox, owner, first)
+        replay_children(live, id, events, mut restored)
+        acp.write(acp.update(id, "replay_complete"))
+        if live.index(id).is_none() {
+            snapshot_plan(id, view)
+            snapshot_usage(id, view, .Null)
+            for call in view.tools { acp.write(orphaned_tool(id, call.id)) }
+            let outcome = child_outcome(flow.turn_restore(sessions.runtime(meta)))
+            restored.push(acp.subagent(owner, id, outcome, title, description, cwd))
+            restored.push(acp.state(id, .Idle))
+        }
+    }
+}
+
+priv fn orphaned_tool(id: str, call: str) -> std.json.Value {
+    acp.update(id, "tool_call_update", json.obj([("toolCallId", json.s(call)), ("status", json.s("cancelled"))]))
+}
+
+priv fn snapshot_tools(c: Chat, replay: bool) needs { std.sys.Stdio } {
+    let sid = c.session.id
+    if replay {
+        for slot in c.plan.batch.slots {
+            if slot.published && slot.work is .Ready(data) { acp.write(acp.tool_result(sid, data, c.session.cwd)) }
+        }
+        for call in c.session.projection.tools {
+            if !c.plan.calls.any({ item => item.id == call.id }) { acp.write(orphaned_tool(sid, call.id)) }
+        }
+    }
+    for stream in c.acp.streams {
+        for task in c.jobs.shells {
+            if !task.active() || task.snapshot.task_id != stream.id { continue }
+            let link = json.obj([("type", json.s("terminal")), ("terminalId", json.s(stream.id))])
+            acp.write(acp.update(sid, "tool_call_update", json.obj([
+                ("toolCallId", json.s(stream.call)), ("content", json.arr([link]))
+            ])))
+            acp.write(acp.update(sid, "terminal_update", json.obj([
+                ("terminalId", json.s(stream.id)), ("command", json.s(task.snapshot.command)), ("cwd", json.s(c.session.cwd)),
+                ("capabilities", acp.cancel_capability())
+            ])))
+        }
+    }
+}

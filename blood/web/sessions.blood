@@ -104,6 +104,7 @@ priv fn web_public_summary(raw: std.json.Value, fallback: str, now: f64) -> std.
     for key in ["name", "group", "agent_type", "spawn_kind", "model_config_name", "parent_session_id"] {
         out.push(key, web_str(summary, key))
     }
+    out.push("usage_summary", json.get(raw, "usage_summary"))
     out.finish()
 }
 

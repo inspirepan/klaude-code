@@ -76,7 +76,7 @@ pub struct SessionStats {
 
 pub struct TurnChanges {
     pub files: Vec<std.json.Value> = []
-    pub checks: Vec<(str, shell.Status)> = []
+    pub checks: Vec<(str, shell.Verification)> = []
 }
 
 pub fn change_counts(files: Vec<std.json.Value>) -> (u64, u64) {

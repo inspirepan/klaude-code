@@ -60,8 +60,9 @@ pub fn valid_entry(kind: str, data: std.json.Value) -> bool {
         "RetractEntry" => session_requires_text(data, ["retracted_text"]),
         "StreamErrorItem" => session_requires_text(data, ["error"]),
         "SpawnSubAgentEntry" => session_requires_text(data, ["session_id", "sub_agent_type", "sub_agent_desc"]),
+        "PrecompactionEntry" => json.get(data, "reason").is_str(),
         "LLMRequestEntry" => match json.str(data, "kind") {
-            "cache_warm" | "compaction" | "side_question" | "fork" | "memory" => true,
+            "cache_warm" | "compaction" | "side_question" | "fork" | "memory" | "suggestion" | "title" | "recap" | "vision" | "handoff" => true,
             _ => false,
         },
         "SideQuestionEntry" => session_requires_text(data, ["question", "answer"]),

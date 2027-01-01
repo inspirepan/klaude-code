@@ -1,0 +1,58 @@
+namespace runtime
+
+priv fn checkpoint(c: Chat, kept: u64) -> std.json.Value {
+    let plan: Vec<std.json.Value> = []
+    for item in json.array(c.session.meta, "todos") {
+        if json.str(item, "status") == "completed" { continue }
+        plan.push(json.obj([("status", json.get(item, "status")), ("content", json.s(strings.truncate(json.str(item, "content"), 180, "…")))]))
+        if plan.len() == 24 { break }
+    }
+    let pending: Vec<std.json.Value> = []
+    let terminals: Vec<std.json.Value> = []
+    for task in c.jobs.tasks {
+        if !task.active() && (task.notification_delivered || task.result_read) { continue }
+        if task.reference.kind == .Shell && task.active() { terminals.push(json.s(tasks.id(task))); continue }
+        if pending.len() >= 32 { continue }
+        pending.push(json.obj([("id", json.s(tasks.id(task))), ("status", json.s(tasks.status(task.status))),
+            ("description", json.s(strings.truncate(task.description, 120, "…")))]))
+    }
+    let files = c.changes().files
+    if files.is_empty() && c.session.projection.changes is .Some(at) {
+        files = json.array(json.get(c.session.history[at], "data"), "files")
+    }
+    let changed: Vec<std.json.Value> = []
+    for i in files.len().saturating_sub(24)..files.len() {
+        changed.push(json.s(strings.truncate(json.str(files[i], "path"), 180, "…")))
+    }
+    let requests: Vec<std.json.Value> = []
+    let active = sessions.scan(c.session.history).active
+    let i = active.len()
+    while i > 0 && requests.len() < 3 {
+        i -= 1
+        if active[i] >= kept { continue }
+        let row = c.session.history[active[i]]
+        if sessions.entry_kind(row) != "UserMessage" { continue }
+        let data = json.get(row, "data")
+        let text = ctx.operator_text(data)
+        if text != "" { requests.push(json.s(strings.truncate(text, 480, "…"))) }
+    }
+    requests.reverse()
+    json.obj([("active_plan", json.arr(plan)), ("pending_tasks", json.arr(pending)),
+        ("running_terminals", json.arr(terminals)), ("recent_files", json.arr(changed)),
+        ("verification", json.arr(c.verification(0.0))), ("user_constraints", json.arr(requests))])
+}
+
+pub fn Chat.candidate(mut c: Chat, entry: std.json.Value) -> std.json.Value {
+    let data = json.get(entry, "data")
+    let state = checkpoint(c, json.u64(data, "first_kept_line"))
+    json.set(mut data, "checkpoint", state)
+    let before = c.session.history.len()
+    c.session.history.push(envelope("CompactionEntry", data))
+    let used = ctx.input_tokens(ctx.project(c.session.history, -1), c.model.current, c.run.prompt)
+    c.session.history.truncate(before)
+    json.set(mut data, "context_after", json.u(used))
+    let planned = json.array(state, "active_plan").len()
+    let jobs = json.array(state, "pending_tasks").len() + json.array(state, "running_terminals").len()
+    json.set(mut data, "public_summary", json.s("Context compacted to ~$used tokens. Open plan items: $planned. Pending tasks and terminals: $jobs."))
+    data
+}
