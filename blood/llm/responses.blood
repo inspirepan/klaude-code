@@ -106,7 +106,6 @@ priv fn llm_image_detail(id: str) -> str {
     if gpt5(id) { "high" } else { "auto" }
 }
 
-// Codex keeps the local mode name and normalizes it at the Responses boundary.
 priv fn llm_wire_effort(level: str) -> str {
     if level == "persistent" { "disabled" } else { level.clone() }
 }
@@ -248,7 +247,6 @@ priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>
     if prompt != "" { json.set(mut body, "instructions", json.s(prompt)) }
     else if !chatgpt { json.set(mut body, "instructions", .Null) }
     if !chatgpt || tools.len() > 0 { json.set(mut body, "tools", llm_openai_tools(tools, false, freeform)) }
-    // Subscription sharing rejects configuration_update, including replays from older sessions.
     let items = llm_responses_history(history, id, volces, freeform, if chatgpt { "" } else { key }, mut body)
     json.set(mut body, "input", items)
     body

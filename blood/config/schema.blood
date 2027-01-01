@@ -50,7 +50,6 @@ priv fn cfg_preference(value: std.json.Value, path: str) -> std.json.Value fails
     }
     let names = cfg_strings(value)
     if names.is_empty() { return .Null }
-    // Read only the first non-empty selector from legacy lists.
     json.s(names[0])
 }
 

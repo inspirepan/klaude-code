@@ -85,7 +85,6 @@ priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
     let footer = size.rows >= 5
     let extra = !wide && size.rows >= 8
     let occupied = 3 + (if rule { 2u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 }) + (if extra { 1u64 } else { 0u64 })
-    // Size the panel for the whole catalog, independent of focus and filtering.
     let needed = tui_max(roles.len(), picker.items.len())
     for option in picker.items {
         if needed >= 8 { break }

@@ -8,7 +8,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CFNetwork/CFNetwork.h>
 
-// Link the macOS frameworks only in Apple builds.
 __asm__(".linker_option \"-framework\", \"CoreFoundation\"\n.linker_option \"-framework\", \"CFNetwork\"");
 
 static int configured(const char *key) {
