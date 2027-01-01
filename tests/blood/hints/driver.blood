@@ -74,7 +74,7 @@ priv fn hint_probe_network(port: u64, mode: str) -> std.json.Value needs { Engin
     c.hints_finish(mode != "failed")
     let _ = c.turn.finish(.Completed)
     c.poll_hints(config)
-    let started = c.aux.hints.suggestion.active()
+    let started = c.aux.hints.prediction.active()
     if mode == "cancel" {
         net.KcIO.poll()
         c.run.first_line = c.session.history.len()
@@ -85,12 +85,12 @@ priv fn hint_probe_network(port: u64, mode: str) -> std.json.Value needs { Engin
         c.poll_hints(config)
     }
     let timer = std.time.Timer.start()
-    while (c.aux.hints.title.active() || c.aux.hints.suggestion.active()) && timer.elapsed_ns() < 5_000_000_000 {
+    while (c.aux.hints.title.active() || c.aux.hints.prediction.active()) && timer.elapsed_ns() < 5_000_000_000 {
         net.KcIO.poll()
         c.poll_hints(config)
         std.sys.Clock.sleep(std.time.millis(2))
     }
-    let active = c.aux.hints.title.active() || c.aux.hints.suggestion.active()
+    let active = c.aux.hints.title.active() || c.aux.hints.prediction.active()
     c.aux.hints.close()
     let visible: Vec<std.json.Value> = []
     for event in c.terminal.events {
@@ -124,9 +124,9 @@ priv fn hint_probe_stdio() needs { Engine } fails { std.sys.IoError, std.Malform
         let raw = json.str(row, "raw")
         let result = if json.has(row, "port") { hint_probe_network(json.u64(row, "port"), json.str(row, "mode")) }
         else { json.obj([
-            ("title", json.s(hint_title(raw))), ("suggestion", json.s(hint_suggestion(raw))),
+            ("title", json.s(hint_title(raw))), ("suggestion", json.s(clean_prediction(raw))),
             ("request", trace_title(row)),
-            ("allowed", json.b(hint_can_suggest(json.array(row, "history"), json.get(row, "model")))),
+            ("allowed", json.b(can_predict(json.array(row, "history")))),
         ]) }
         std.sys.Stdio.write_out(result.encode())?
         std.sys.Stdio.write_out("\n")?

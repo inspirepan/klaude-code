@@ -581,7 +581,7 @@ diff --git a/tests/blood/process/compare.py b/tests/blood/process/compare.py
 diff --git a/src/klaude_code/prompts/prompt_suggestion.py b/src/klaude_code/prompts/prompt_suggestion.py
 --- a/src/klaude_code/prompts/prompt_suggestion.py
 +++ b/src/klaude_code/prompts/prompt_suggestion.py
-@@ -1,15 +1,14 @@
+@@ -1,15 +1,16 @@
 -PROMPT_SUGGESTION_PROMPT = """[SUGGESTION MODE: Predict the next message this user is likely to send in this chat.]
 -
 -Use the conversation to understand the user's current goal, what has just been completed, and what remains unresolved. Pay particular attention to the user's recent messages, wording, preferences, and constraints.
@@ -597,7 +597,9 @@ diff --git a/src/klaude_code/prompts/prompt_suggestion.py b/src/klaude_code/prom
 -If several substantially different replies are equally plausible, the user needs to assess the result, or there is not enough evidence for a useful prediction, return exactly [DONE]. Also return [DONE] when an error or misunderstanding leaves the next step unclear.
 -
 -Output only the predicted user message or [DONE]. No quotes, explanation, or leading label."""
-+PROMPT_SUGGESTION_PROMPT = """[SUGGESTION MODE: Predict the next message this human user would naturally type next in this chat.]
++PROMPT_SUGGESTION_PROMPT = """[PREDICT MODE]
++
++Predict what the user will type next.
 +
 +Step into the user's shoes right after reading the assistant's last reply. Write the single message they would most likely fire off next—like a real person chatting, not a spec or a polite template.
 +
@@ -617,3 +619,27 @@ diff --git a/tests/blood/hints/compare.py b/tests/blood/hints/compare.py
 @@ -283 +283 @@
 -            assert req["model"] == "main" and req["session"] == "session" and req["max_tokens"] == 4096
 +            assert req["model"] == "main" and req["session"] == "session" and req["max_tokens"] == 12000
+diff --git a/tests/blood/background/compare.py b/tests/blood/background/compare.py
+--- a/tests/blood/background/compare.py
++++ b/tests/blood/background/compare.py
+@@ -224 +224 @@
+-                if req.get("tools") and "[SUGGESTION MODE:" not in str(req["messages"][-1]):
++                if req.get("tools") and "[PREDICT MODE]" not in str(req["messages"][-1]):
+diff --git a/tests/blood/llm/process.py b/tests/blood/llm/process.py
+--- a/tests/blood/llm/process.py
++++ b/tests/blood/llm/process.py
+@@ -586 +586 @@
+-                helper = (side and body.get("model") == "helper") or "[SUGGESTION MODE:" in str(body)
++                helper = (side and body.get("model") == "helper") or "[PREDICT MODE]" in str(body)
+diff --git a/tests/blood/process/fixture.py b/tests/blood/process/fixture.py
+--- a/tests/blood/process/fixture.py
++++ b/tests/blood/process/fixture.py
+@@ -105 +105 @@
+-        suggestion = "[SUGGESTION MODE:" in str(body["messages"][-1])
++        suggestion = "[PREDICT MODE]" in str(body["messages"][-1])
+diff --git a/tests/blood/tasks/test_child_questions.py b/tests/blood/tasks/test_child_questions.py
+--- a/tests/blood/tasks/test_child_questions.py
++++ b/tests/blood/tasks/test_child_questions.py
+@@ -26 +26 @@
+-            if body.get("tools") and "[SUGGESTION MODE:" not in str(body["messages"][-1]):
++            if body.get("tools") and "[PREDICT MODE]" not in str(body["messages"][-1]):

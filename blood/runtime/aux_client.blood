@@ -1,0 +1,167 @@
+namespace runtime
+
+priv struct Replay {
+    wire: std.json.Value
+    retry: bool
+    bedrock_attempts: u64 = 0
+}
+
+priv enum AuxPhase {
+    Idle,
+    Authorizing { home: str, request: flow.ModelInput, wait: auth.Wait, retry: bool },
+    Reading { stream: llm.Stream, replay: Option<Replay> },
+    Backoff { until: u64, stream: Option<llm.Stream>, replay: Replay },
+    Rejected(std.json.Value),
+}
+
+pub struct AuxClient {
+    pub text: str = ""
+    priv meter: Option<AuxRecord> = .None
+    priv phase: AuxPhase = .Idle
+    priv http: net.Http = net.Http {}
+    priv model: std.json.Value = .Null
+}
+
+pub fn aux_text(reply: std.json.Value) -> str { kc.session_text(reply) }
+
+pub fn AuxClient.active(client: AuxClient) -> bool { !(client.phase is .Idle) }
+
+pub fn AuxClient.close(mut client: AuxClient) needs { net.KcIO } {
+    client.http.close()
+    client = AuxClient {}
+}
+
+priv fn AuxClient.send(mut client: AuxClient, move stream: llm.Stream, move replay: Replay) needs { net.KcIO } {
+    let body = llm.http_body(replay.wire)
+    client.http = net.http_post(replay.wire, client.model, body.data, body.zstd)
+    let keep: Option<Replay> = if replay.retry || client.http.bedrock.is_some() { .Some(move replay) } else { .None }
+    client.phase = .Reading { stream: move stream, replay: move keep }
+}
+
+pub fn AuxClient.start(mut client: AuxClient, home: str, model: std.json.Value, request: flow.ModelInput, retry: bool = true, kind: str = "")
+    needs { Engine } {
+    client.close()
+    client.model = llm.call_model(model, request)
+    if kind != "" { client.meter = .Some(aux_record(client.model, kind, "", std.sys.Clock.wall())) }
+    let wait = auth.Wait.new()
+    let progress = auth.poll(home, mut client.model, mut wait) catch {
+        e => { client.phase = .Rejected(rpc.failure(e.message)); return }
+    }
+    if progress == .Pending {
+        client.phase = .Authorizing { home: home.clone(), request: request.clone(), wait, retry }
+    } else { client.dispatch(request, retry) }
+}
+
+priv fn AuxClient.dispatch(mut client: AuxClient, request: flow.ModelInput, retry: bool)
+    needs { net.KcIO, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let stream = llm.new_stream(client.model)
+    let wire = llm.request(client.model, request.prompt.system, request.messages, request.prompt.tools)
+    if json.has(wire, "error") {
+        client.phase = .Rejected(move wire)
+        return
+    }
+    client.send(move stream, Replay { wire: move wire, retry })
+}
+
+priv fn AuxClient.read(mut client: AuxClient, mut stream: llm.Stream) -> Option<std.json.Value> needs { std.sys.Clock } {
+    if client.http.status >= 200 && client.http.status < 300 {
+        let lines = if json.str(client.model, "protocol") == "bedrock" {
+            llm.bedrock_frames(mut client.http.pending)
+        } else { net.wire_lines(mut client.http.pending, client.http.done) }
+        for line in lines {
+            for delta in llm.feed(mut stream, line) {
+                if delta.change is .Text { text, .. } { client.text.push(text) }
+            }
+        }
+        if llm.failed(mut stream) { return .Some(llm.finish(mut stream)) }
+    }
+    if !client.http.done { return .None }
+    if client.http.error != "" { return .Some(llm.response_error(0, client.http.error, "")) }
+    if client.http.status < 200 || client.http.status >= 300 {
+        let after = if client.http.retry_after > 0 { "${client.http.retry_after}" } else { "" }
+        return .Some(llm.http_error(client.model, client.http.status, std.text.from_utf8_lossy(client.http.pending), after))
+    }
+    .Some(llm.finish(mut stream))
+}
+
+pub fn AuxClient.metered(mut client: AuxClient, mut session: SessionLog) -> Option<std.json.Value> needs { Engine } {
+    let .Some(reply) = client.poll() else { return .None }
+    let usage = json.get(reply, "usage")
+    if move client.meter.take() is .Some(record) && ((record.kind == "suggestion" && json.has(reply, "error"))
+        || tokens.normalized(usage) > 0 || json.u64(usage, "output_tokens") > 0
+        || json.u64(usage, "reasoning_tokens") > 0 || tokens.charged(usage).is_some()) {
+        session.remember(record.entry(reply, if json.has(reply, "error") { "error" } else { "completed" }))
+    }
+    .Some(move reply)
+}
+
+pub fn AuxClient.poll(mut client: AuxClient) -> Option<std.json.Value> needs { Engine } {
+    let phase = std.mem.replace(mut client.phase, .Idle)
+    match move phase {
+        .Idle => .None,
+        .Authorizing { home, request, wait, retry } => {
+            let progress = auth.poll(home, mut client.model, mut wait) catch {
+                e => { client.model = .Null; return .Some(rpc.failure(e.message)) }
+            }
+            if progress == .Pending {
+                client.phase = .Authorizing { home, request, wait, retry }
+            } else { client.dispatch(request, retry) }
+            .None
+        },
+        .Rejected(problem) => { client.model = .Null; .Some(move problem) },
+        .Backoff { until, stream, replay } => {
+            if std.sys.Clock.now() >= until {
+                let current = stream ?? llm.new_stream(client.model)
+                if replay.bedrock_attempts != 0 { current.restart_timeout() }
+                client.send(move current, move replay)
+            } else { client.phase = .Backoff { until, stream: move stream, replay: move replay } }
+            .None
+        },
+        .Reading { stream, replay } => {
+            let result: Option<std.json.Value> = if llm.failed(mut stream) {
+                .Some(llm.finish(mut stream))
+            } else if client.http.receive() {
+                if client.http.bedrock is .Some(h) && replay is .Some(r) && !llm.received_output(stream) {
+                    let delay = llm.bedrock_delay(r.bedrock_attempts, client.http.status, h.directive, h.after_ms, h.after)
+                    if delay != 0 && move replay.take() is .Some(next) {
+                        client.http.close()
+                        next.bedrock_attempts += 1
+                        let until = std.sys.Clock.now().saturating_add(delay)
+                        client.phase = .Backoff { until, stream: .Some(move stream), replay: move next }
+                        return .None
+                    }
+                }
+                if client.http.status >= 200 && client.http.status < 300 && replay is .Some(r) && !r.retry {
+                    replay = .None
+                }
+                client.read(mut stream)
+            } else { .None }
+            let .Some(reply) = move result else {
+                client.phase = .Reading { stream: move stream, replay: move replay }
+                return .None
+            }
+            client.http.close()
+            if json.has(reply, "error") {
+                if llm.has_reasoning(stream) { json.set(mut reply, "had_reasoning", json.b(true)) }
+                if move replay is .Some(next) && next.retry {
+                    let delay = llm.aux_retry(reply, llm.received_output(stream), 0)
+                    if delay > 0 {
+                        next.retry = false
+                        next.bedrock_attempts = 0
+                        let until = std.sys.Clock.now().saturating_add(delay)
+                        client.phase = .Backoff { until, stream: .None, replay: move next }
+                        return .None
+                    }
+                }
+            } else { client.text = aux_text(reply) }
+            client.http = net.Http {}
+            client.model = .Null
+            .Some(move reply)
+        }
+    }
+}
+
+pub fn hint_fast_model(config: std.json.Value, parent: std.json.Value) -> std.json.Value {
+    if json.get(config, "fast_model").is_null() && json.str(config, "model_profile") != "inherit" { return .Null }
+    cfg.role_model(config, "fast", parent)
+}

@@ -26,7 +26,7 @@ async function scenario(t, responses) {
     const body = JSON.parse(data);
     const tail = JSON.stringify(body.messages.at(-1));
     const title = !body.tools?.length && tail.includes("Return the session title");
-    const suggestion = tail.includes("[SUGGESTION MODE:");
+    const suggestion = tail.includes("[PREDICT MODE]");
     if (!title && !suggestion) seen.push(body);
     const response = title || suggestion ? { text: "fixture" }
       : responses[seen.length - 1] ?? { http: 400, error: "unexpected request" };

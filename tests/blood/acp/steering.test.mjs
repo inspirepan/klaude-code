@@ -110,11 +110,11 @@ for (const [mode, native, levels, effort] of [
     assert.deepEqual(hint.body.input.slice(0, main.input.length), main.input);
     assert.deepEqual(changes(hint.body), []);
     assert.equal(hint.body.input.at(-2).role, "assistant");
-    assert.match(hint.body.input.at(-1).content[0].text, /SUGGESTION MODE/);
+    assert.match(hint.body.input.at(-1).content[0].text, /^\[PREDICT MODE\]/);
     finish(hint, "hint", "Run tests");
     await c.wait("suggestion", () => c.updates(sid, "prompt_suggestions_update").at(-1)?.suggestions[0]);
     const next = await turn("third");
-    assert.doesNotMatch(JSON.stringify(next.input), /SUGGESTION MODE/);
+    assert.doesNotMatch(JSON.stringify(next.input), /PREDICT MODE/);
     finish(await c.model(), "end", "[DONE]");
   });
 }

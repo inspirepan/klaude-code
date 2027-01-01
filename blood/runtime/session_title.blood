@@ -1,0 +1,115 @@
+namespace runtime
+
+priv const HINT_SESSION_TITLE_SYSTEM_PROMPT: str = r#"You maintain a very short, specific title for a conversation between a user and a coding agent. The title names the main task of the whole conversation, not the latest message. Use the same language as the user's messages and do not translate. Reply with only the title, no quotes, no markdown, no explanation."#
+
+priv const HINT_SESSION_TITLE_USER_PROMPT: str = r#"Return the session title for the conversation below.
+
+Rules:
+- the title names the main task of the whole conversation; the latest message is only one step of it
+- a follow-up step to earlier messages never becomes the title and never changes an existing one: commit, push, run tests, fix lint or types, format, retry, 'continue', a confirmation, a small tweak to the same work
+- if a previous title exists, return it unchanged; replace it only when the recent messages ask for work the previous title does not cover at all, such as a different feature or bug
+- when the main task did change, name the new task; if the conversation holds several unrelated tasks, name the one the user spent the most messages on
+- be specific: name the concrete thing being done, not the broad area (BAD: 'TUI 开发', GOOD: '修复终端标题截断问题')
+- reflect user intent, not tool usage or internal operations
+- use the same language as the user's messages; do not translate
+- prefer 4-10 Chinese characters or 2-5 English words; never exceed 40 characters
+- omit repository names, implementation details, and words already implied by context
+- single line, imperative or noun phrase, no filler words or redundant qualifiers
+
+{previous_title_block}<user_messages>
+{user_messages}
+</user_messages>"#
+
+priv fn hint_title(raw: str) -> str {
+    let folded = ""
+    let pending = false
+    for ch in raw.chars() {
+        if std.text.is_whitespace(ch) || (ch >= 28 && ch <= 31) { pending = folded != ""; continue }
+        if pending { folded.push(" "); pending = false }
+        folded.push_char(ch)
+    }
+    let title = std.text.trim_matches(folded, HINT_QUOTES)
+    if (try std.text.split_once(title, "|")) is .Ok(p) { title = "${p.before.trim_end()} — ${p.after.trim_start()}" }
+    let result = ""
+    let count = 0u64
+    for ch in title.chars() {
+        if count == 120 { break }
+        result.push_char(ch)
+        count += 1
+    }
+    result
+}
+
+priv fn hint_title_request(users: Vec<str>, previous: str) -> Option<flow.ModelInput> {
+    if users.is_empty() { return .None }
+    let messages: Vec<str> = []
+    for user in users {
+        let text = user.trim()
+        if text != "" { messages.push(move text) }
+    }
+    if messages.is_empty() { messages.push("") }
+    let lines: Vec<str> = []
+    for i in 0..messages.len() {
+        let marker = if i + 1 == messages.len() { " (latest)" } else { "" }
+        lines.push("[${i + 1}]$marker ${messages[i]}")
+    }
+    let prior = if users.len() > 1 && previous.trim() != "" {
+        "<previous_title>\n${previous.trim()}\n</previous_title>\n\n"
+    } else { "" }
+    let template = std.text.split_once(HINT_SESSION_TITLE_USER_PROMPT, "{previous_title_block}") ?? return .None
+    let body = template.before.clone()
+    body.push(prior)
+    body.push(template.after.replace("{user_messages}", std.text.join(lines, "\n\n")))
+    .Some(.{ prompt: .{ system: HINT_SESSION_TITLE_SYSTEM_PROMPT.clone() }, messages: [sessions.text_message("user", body)], max_tokens: 4096 })
+}
+
+priv fn AssistantHints.ask_title(mut hints: AssistantHints, home: str)
+    needs { Engine } {
+    if hints.model.is_null() { return }
+    let .Some(request) = hint_title_request(hints.users, hints.before) else { return }
+    let model = hints.model.clone()
+    for key in ["session_id", "prompt_cache_key", "image_watermark"] { json.remove(mut model, key) }
+    hints.tries += 1
+    hints.title.start(home, model, request, false, "title")
+}
+
+priv fn AssistantHints.title_result(mut hints: AssistantHints, mut session: SessionLog) -> str
+    needs { Engine } {
+    if !hints.title.active() { return "" }
+    let .Some(reply) = hints.title.metered(mut session) else { return "" }
+    let meta = session.meta
+    hints.title.close()
+    let result = ""
+    if json.strings(meta, "user_messages") == hints.users && json.str(meta, "title") == hints.before {
+        if !json.has(reply, "error") { result = hint_title(aux_text(reply)).trim() }
+        if result == "" && hints.tries < 3 && (json.get(reply, "retryable").as_bool() ?? true) {
+            hints.ask_title(session.home)
+            return ""
+        }
+    }
+    hints.users.clear()
+    hints.model = .Null
+    result
+}
+
+pub fn Chat.begin_title(mut c: Chat, model: std.json.Value) needs { Engine } {
+    c.aux.hints.model = model.clone()
+    c.aux.hints.users = json.strings(c.session.meta, "user_messages")
+    c.aux.hints.before = json.str(c.session.meta, "title")
+    c.aux.hints.ask_title(c.session.home)
+}
+
+pub fn Chat.poll_title(mut c: Chat) needs { Engine } {
+    let title = c.aux.hints.title_result(mut c.session)
+    if title != "" && title != json.str(c.session.meta, "title") {
+        json.set(mut c.session.meta, "title", json.s(title))
+        if !c.session.dirty && c.session.fault == "" {
+            let error = c.session.write_meta()
+            if error != "" {
+                c.notify(error, true)
+                if c.surface == .Headless { kc.err("$error\n") }
+            }
+        }
+        c.show(.Title(title.clone()))
+    }
+}

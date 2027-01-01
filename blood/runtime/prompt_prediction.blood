@@ -1,0 +1,100 @@
+namespace runtime
+
+priv const PREDICTION_PROMPT: str = r#"[PREDICT MODE]
+
+Predict what the user will type next.
+
+Step into the user's shoes right after reading the assistant's last reply. Write the single message they would most likely fire off next—like a real person chatting, not a spec or a polite template.
+
+Make it feel alive and human:
+- Match the user's language, tone, and rhythm (casual, direct, curious, or lightly playful/witty when the vibe fits—never stiff, corporate, or try-hard).
+- Pick up naturally from the conversation: preserve concrete file names, commands, or terminology when relevant, and lean into the real next move—run tests, tweak a detail, dig into a hunch, commit, or push the idea one step further.
+- Keep it crisp and ready to hit send: one short plain-text line (typically 4-20 words, or one punchy sentence in CJK), with no line breaks, lists, or markdown.
+
+Do not speak as the assistant, do not call tools, do not repeat a completed request, and do not give hollow praise like "thanks" or "looks good".
+
+Reply [DONE] only if there is genuinely no natural follow-up (for example, an unresolved error that the user needs to inspect first). Do not give up just because more than one reply is possible—pick the single most natural, engaging one.
+
+Output ONLY the predicted user message or [DONE]. No quotes, labels, or explanations."#
+
+priv const HINT_LABEL: str = r#"(?i)^(?:suggestion|prediction|next|user|me|建议|预测)\s*[:：]\s*"#
+priv const HINT_DONE: str = r#"(?i)^(?:\[\s*done\s*\]|none|no\s+suggestions?|nothing(?:\s+to\s+suggest)?|n/a)[.!。！…]*$"#
+priv const HINT_MARKDOWN_PREFIX: str = r#"^[-#>|]\s"#
+priv const HINT_EVALUATIVE: str = r#"(?i)\b(thanks?|thank you|looks good|sounds good|that works|that worked|nice|great|perfect|awesome|excellent)\b"#
+priv const HINT_ASSISTANT: str = r#"(?i)^(let me\b|i'?ll\b|i'?ve\b|i'?m\b|i can\b|i would\b|i think\b|i notice\b|here'?s\b|here is\b|here are\b|that'?s\b|this is\b|this will\b|you can\b|you should\b|you could\b|sure,|of course|certainly|我来|让我|我可以|你可以|您可以|好的，我|没问题，我)"#
+
+priv fn hint_match(pattern: str, text: str) -> bool {
+    let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return false }
+    regex.is_match(matcher, text)
+}
+
+priv fn clean_prediction(raw: str) -> str {
+    let unlabeled = strings.substitute(HINT_LABEL, raw.trim(), "")
+    let text = std.text.trim_matches(unlabeled.trim(), HINT_QUOTES).trim()
+    if text == "" || hint_match(HINT_DONE, text) { return "" }
+    if text.contains("\n") || text.contains("*") || hint_match(HINT_MARKDOWN_PREFIX, text)
+        || hint_match(HINT_EVALUATIVE, text) || hint_match(HINT_ASSISTANT, text) { return "" }
+    text
+}
+
+priv fn hint_repeats_last_user(meta: std.json.Value, text: str) -> bool {
+    let users = json.strings(meta, "user_messages")
+    if users.is_empty() { return false }
+    users[users.len() - 1].trim().lower() == text.trim().lower()
+}
+
+priv fn can_predict(history: Vec<std.json.Value>) -> bool {
+    let scan = sessions.scan(history)
+    let count = 0u64
+    let index = 0u64
+    for line in scan.active {
+        if sessions.entry_kind(history[line]) == "AssistantMessage" { count += 1; index = line }
+    }
+    if count < 2 { return false }
+    let last = json.get(history[index], "data")
+    let reason = json.str(last, "stop_reason")
+    if reason == "error" || reason == "aborted" { return false }
+    let usage = ctx.display_usage(json.get(last, "usage"))
+    let uncached = json.u64(usage, "normalized_input_tokens").saturating_sub(json.u64(usage, "cached_tokens"))
+    uncached.saturating_add(json.u64(usage, "output_tokens")) <= 10_000
+}
+
+priv fn Chat.prediction_request(c: Chat) -> flow.ModelInput {
+    let messages = ctx.project(c.session.history, -1)
+    messages.push(sessions.text_message("user", PREDICTION_PROMPT))
+    flow.ModelInput { messages, prompt: c.run.prompt.clone() }
+}
+
+pub fn Chat.show_suggestion(mut c: Chat, text: str) {
+    if c.surface != .Child { c.show(.Suggestion(text.clone())) }
+}
+
+priv fn Chat.prediction_available(c: Chat) -> bool {
+    if c.inbox.next_active().is_some() || !c.inbox.follow.is_empty() || c.jobs.reports.pending() || c.busy() { return false }
+    let work = c.work()
+    work.agents == 0 && work.shells == 0
+}
+
+pub fn Chat.restore_prediction(mut c: Chat) {
+    if c.surface != .Terminal || c.session.history.is_empty() { return }
+    let row = c.session.history[c.session.history.len() - 1]
+    if sessions.entry_kind(row) == "PromptSuggestionEntry" { c.show_suggestion(json.str(json.get(row, "data"), "text")) }
+}
+
+pub fn Chat.begin_prediction(mut c: Chat) needs { Engine } {
+    if !c.prediction_available() || !can_predict(c.session.history) { return }
+    let request = c.prediction_request()
+    c.aux.hints.prediction.start(c.session.home, c.model.current, request, false, "suggestion")
+}
+
+pub fn Chat.poll_prediction(mut c: Chat) needs { Engine } {
+    if !c.aux.hints.prediction.active() { return }
+    if !c.prediction_available() { c.aux.hints.prediction.close(); return }
+    let .Some(reply) = c.aux.hints.prediction.metered(mut c.session) else { return }
+    c.aux.hints.prediction.close()
+    if json.has(reply, "error") { return }
+    let text = clean_prediction(aux_text(reply))
+    if text == "" || hint_repeats_last_user(c.session.meta, text) { return }
+    c.session.remember(envelope("PromptSuggestionEntry", json.obj([("text", json.s(text)), ("created_at", json.s(kc.iso()))])))
+    if c.session.fault == "" { c.show_suggestion(text) }
+}
