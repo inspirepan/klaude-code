@@ -221,11 +221,24 @@ test "a retracted turn refills only its current idle prompt without overwriting 
     assert ui.editor.text == "" && ui.prefill.is_none()
 }
 
-test "while working, only background commands, exit and read-only inspectors are dispatched" {
+test "while working, allow queued compaction, side requests, exit and read-only inspectors" {
     let allowed: Vec<str> = []
     for command in tui_commands() {
         if tui_command_during_turn(command.0) { allowed.push(command.0.clone()) }
     }
-    assert allowed == ["status", "changes", "context", "btw", "tasks", "stop", "exit"]
+    assert allowed == ["compact", "status", "changes", "context", "recap", "btw", "tasks", "stop", "exit"]
     assert !tui_command_during_turn("model") && !tui_command_during_turn("config")
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "main")
+        let job = editor_idle()
+        ui.busy = true
+        for note in ["", "保留文件位置", "--cancel"] {
+            tui_set_input(mut ui.editor, "/compact $note")
+            let action = tui_prompt_key(mut ui, mut job, .Enter, 1)
+            if action is .Command(.Compact(text)) { assert text == note } else { assert false }
+        }
+        tui_set_input(mut ui.editor, "/recap")
+        assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .Command(.Recap)
+        editor_close(mut ui, move job)
+    }
 }

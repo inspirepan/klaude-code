@@ -175,7 +175,7 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
     c.aux.warmer.cancel("conversation context changed")
     if mode is .Auto(input) { c.context_estimate(input) }
     if c.acp_visible() {
-        if mode == .Manual { c.publish_state(.Running) }
+        if mode == .Manual && !(c.acp.published is .Sent(.Running)) { c.publish_state(.Running) }
         c.acp.compaction = .Active(kc.id())
         c.compaction_update(.Started)
     }

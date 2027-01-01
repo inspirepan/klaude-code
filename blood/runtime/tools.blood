@@ -64,7 +64,9 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
         c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
     }
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_end(data)) }
-    if name == "ManageTasks" || name == "ManageShell" { c.reconcile_tasks() }
+    if name == "ManageTasks" || name == "ManageShell" || json.has(data, "task_delivery_id") || json.has(data, "task_result_page") {
+        c.reconcile_tasks()
+    }
 }
 
 pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value, skipped: bool = false) needs { Engine } {
@@ -83,7 +85,7 @@ pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value, skipped: bool = false)
     if !more { c.end_turn(.Interrupted("input_cancelled")) }
 }
 
-priv fn Chat.local_file(mut c: Chat, name: str, args: std.json.Value) -> std.json.Value needs { Engine } {
+pub fn Chat.local_file(mut c: Chat, name: str, args: std.json.Value) -> std.json.Value needs { Engine } {
     let tracker = json.get(c.session.meta, "file_tracker")
     let summary = json.get(c.session.meta, "file_change_summary")
     if !json.has(summary, "created_files") { summary = files.empty_summary() }

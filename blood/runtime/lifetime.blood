@@ -47,6 +47,7 @@ pub fn Chat.has_visible_output(c: Chat) -> bool {
 
 pub fn Chat.interrupt(mut c: Chat, cause: flow.StopCause)
     needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    c.inbox.compact = .None
     if cause != .Terminal || c.jobs.local.id != "" {
         json.remove(mut c.session.meta, "headless_queued_turn")
         c.inbox.steer.clear()

@@ -1,5 +1,20 @@
 # 上下文审计
 
+## 编辑歧义给出位置，运行中可预约压缩
+
+1. `blood/files/matching.blood` 为 Edit 多处命中和 apply_patch 模糊匹配歧义返回最多 5 处行列号、上文和片段。保留原匹配规则。
+2. `blood/runtime/branch.blood` 与 `input.blood` 让终端和 ACP 共用一个会话内的待压缩请求。正常完成本轮后执行，重复提交取最后一次要求，`/compact --cancel` 仅撤销排队。中断或失败时清除。
+3. `blood/runtime/side.blood` 允许终端运行中单独生成手动 `/recap`。主任务仍在运行或历史已变化时只在终端显示。
+4. 已通过 `make blood-check`、642 项原生测试、162 项集成及轨迹测试、12 项契约与注释测试、上下文冒烟和模拟模型伪终端验证。未在真实 T3 客户端验证。
+
+## 压缩前的历史可通过 CLI 检索并用 Read 读回
+
+1. `blood/cli/search.blood` 提供 `klaude search "关键词"`。默认当前目录，支持 `--session`、`--all`、`--limit`、`--json` 和 `--rebuild`。Agent 复用 Bash。
+2. `blood/session/search.blood` 和 `index.c` 从 JSONL 按会话更新本地 `search.db`。SQLite FTS5 trigram 处理三字符及以上的查询，短词在选定正文中匹配。过滤撤回、回退的消息和隐藏推理。
+3. `blood/runtime/resources.blood` 支持 `session://ID/turn/N`、`session://ID/event/N`、`skill://NAME`、`task://ID/output`、`agent://ID`。轮次沿用会话账本，事件取 JSONL 行号，均从 1 开始。任务和子 Agent 仅限当前会话拥有的任务，按字节分页，复用送达记录。
+4. 已通过 `make blood-check`、643 项原生测试、166 项集成及轨迹测试、12 项契约与注释测试、上下文冒烟和 C 语法检查。一次后台 Shell 取消测试超时，单独重跑和四路并发全套重跑均通过。
+5. 2,000 轮合成会话中，中文长短词、英文标点和 emoji 均命中第 1,609 轮、第 3,218 行。下一步在真实 T3 会话验证通过 Bash 检索并用 Read 读回。
+
 ## 主会话和子会话共用任务入口
 
 1. 已移除 `--vanilla`。恢复旧会话时按角色加载工具、规则和技能，忽略旧标记。

@@ -1,0 +1,104 @@
+namespace sessions
+
+pub struct HistoryError { pub message: str }
+
+priv fn history_text(kind: str, data: std.json.Value) -> str {
+    match kind {
+        "UserMessage" => kc.session_text(data, "\n")
+        "AssistantMessage" => {
+            let text = kc.session_text(data, "\n")
+            let .Some(parts) = data.get_view("parts") else { return text }
+            for i in 0..parts.len() {
+                let .Some(part) = parts.at_view(i) else { continue }
+                if json.str(part, "type") != "tool_call" { continue }
+                if text != "" { text.push("\n") }
+                text.push("[${json.str(part, "tool_name")}] ${json.str(part, "arguments_json")}")
+            }
+            text
+        }
+        "ToolResultMessage" => json.str(data, "output_text")
+        "CompactionEntry" | "ForkSummaryEntry" => json.str(data, "summary")
+        "SideQuestionEntry" => "${json.str(data, "question")}\n${json.str(data, "answer")}"
+        "AwaySummaryEntry" => json.str(data, "text")
+        _ => ""
+    }
+}
+
+priv fn history_documents(events: Vec<std.json.Value>, unit: str = "", number: u64 = 0) -> Vec<std.json.Value> {
+    let state = scan(events)
+    let docs: Vec<std.json.Value> = []
+    let cursor = OrdinalCursor {}
+    for i in 0..events.len() {
+        let event = i + 1
+        if unit == "event" && event > number { break }
+        let turn = cursor.next(events[i]).turn_index
+        let kind = entry_kind(events[i])
+        let .Some(data) = events[i].get_view("data") else { continue }
+        if unit == "turn" && turn > number { break }
+        if unit == "turn" && turn != number || unit == "event" && event != number { continue }
+        if state.lines[i].status is .Retracted | .Rewound | .Unknown { continue }
+        let text = history_text(kind, data)
+        if text.is_empty() { continue }
+        docs.push(json.obj([("event", json.u(event)), ("turn", json.u(turn)), ("kind", json.s(kind)), ("text", json.s(text))]))
+    }
+    docs
+}
+
+pub fn history_resource(events: Vec<std.json.Value>, unit: str, number: u64) -> str fails { HistoryError } {
+    let blocks: Vec<str> = []
+    for doc in history_documents(events, unit, number) {
+        blocks.push("[${json.str(doc, "kind")} · event ${json.u64(doc, "event")}]\n${json.str(doc, "text")}")
+    }
+    if blocks.is_empty() { fail HistoryError { message: "No readable history at $unit $number." } }
+    std.text.join(blocks, "\n\n")
+}
+
+pub fn saved_resource(home: str, target: str, unit: str, number: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, KcIndex } fails { HistoryError } {
+    let row = resolve(list(home), target)
+    if json.has(row, "error") { fail HistoryError { message: json.str(row, "error") } }
+    history_resource(events(dir(home, json.str(row, "work_dir"), json.str(row, "id"))), unit, number)?
+}
+
+pub fn search(home: str, cwd: str, target: str, term: str, limit: u64, rebuild: bool) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, KcIndex } fails { HistoryError } {
+    let rows = list(home)
+    let selected = ""
+    if target != "" {
+        let row = resolve(rows, target)
+        if json.has(row, "error") { fail HistoryError { message: json.str(row, "error") } }
+        selected = json.str(row, "id")
+    }
+    let path = "$home/.klaude/search.db"
+    if rows.is_empty() && !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let db = Index { handle: KcIndex.open(path, 2), buffer: Vec.zeroed_u8(4096) }
+    if !db.available() { fail HistoryError { message: "Cannot open search.db. Check permissions and SQLite FTS5 trigram support." } }
+    defer db.close()
+    for row in rows {
+        let id = json.str(row, "id")
+        let work = json.str(row, "work_dir")
+        let include = if selected != "" { id == selected } else { cwd == "" || std.path.normalize(work) == cwd }
+        if !include { let _ = db.get(id, ""); continue }
+        let directory = dir(home, work, id)
+        if directory == "" { continue }
+        let path = "$directory/events.jsonl"
+        let .Ok(info) = try std.sys.Fs.stat(path) else { continue }
+        let stamp = "2:${index_stamp(info)}"
+        if (db.get(id, stamp).as_bool() ?? false) && !rebuild { continue }
+        let bytes = std.sys.Fs.read(path) ?? fail HistoryError { message: "Cannot read $path" }
+        db.put(id, stamp, json.arr(history_documents(decode_lines(bytes.view_of()))))
+    }
+    let buffer = Vec.zeroed_u8(1024 * 1024)
+    let size = KcIndex.search(db.handle, term, "$limit", mut buffer.view_of_mut())
+    if size <= 0 { fail HistoryError { message: "Full-text search failed. Check search.db and available disk space." } }
+    let results = std.json.Value.parse_bytes(buffer[0..size.to_u64()]) ?? fail HistoryError { message: "Invalid search response" }
+    let hits: Vec<std.json.Value> = []
+    for i in 0..results.len() {
+        let hit = results.at(i) ?? continue
+        let prefix = "session://${json.str(hit, "session")}"
+        json.set(mut hit, "uri", json.s("$prefix/event/${json.u64(hit, "event")}"))
+        if json.u64(hit, "turn") > 0 { json.set(mut hit, "turn_uri", json.s("$prefix/turn/${json.u64(hit, "turn")}")) }
+        hits.push(move hit)
+    }
+    hits
+}

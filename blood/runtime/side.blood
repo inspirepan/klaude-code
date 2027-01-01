@@ -57,8 +57,9 @@ priv fn Chat.finish_question(mut c: Chat, q: SideQuestion, reply: std.json.Value
 
 pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs { Engine } {
     c.aux.recap.after = 0
-    if c.busy() || c.work().agents > 0 {
-        if manual { c.notify("wait until the current task finishes.", true) }
+    if !manual && (c.busy() || c.work().agents > 0) { return }
+    if c.aux.recap.client.active() && c.aux.recap.manual {
+        if manual { c.notify("Recap already in progress.") }
         return
     }
     let .Some(plan) = ctx.recap_request(c.session.history) else {
@@ -91,15 +92,19 @@ pub fn Chat.poll_side(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     if c.busy() {
         c.aux.recap.after = 0
-        if c.aux.recap.client.active() { c.aux.recap.client.close() }
-        return
+        if !c.aux.recap.client.active() { return }
+        if !c.aux.recap.manual { c.aux.recap.client.close(); return }
     }
     if c.aux.recap.after != 0 && std.sys.Clock.now() >= c.aux.recap.after { c.recap_start(config, false) }
     if !c.aux.recap.client.active() { return }
     let current = c.aux.recap.lines == c.session.history.len()
     let .Some(reply) = c.aux.recap.client.metered(mut c.session) else { return }
-    if !current { return }
+    if !current && !c.aux.recap.manual { return }
     let entry = ctx.recap_entry(reply, c.aux.recap.manual)
-    if !entry.is_null() { c.record("AwaySummaryEntry", json.get(entry, "data")) }
-    else if c.aux.recap.manual { c.notify("could not generate a recap.", true) }
+    if entry.is_null() {
+        if c.aux.recap.manual { c.notify("could not generate a recap.", true) }
+        return
+    }
+    if !current || c.busy() { c.show(.Protocol(move entry)) }
+    else { c.record("AwaySummaryEntry", json.get(entry, "data")) }
 }

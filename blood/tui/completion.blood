@@ -28,7 +28,7 @@ priv struct TuiFiles {
 priv fn tui_commands() -> Vec<(str, str, str)> {
     [
         ("copy", "N | code [N]", "select a code block or response to copy (/copy N, /copy code [N])"),
-        ("compact", "instructions", "clear conversation history but keep a summary in context"),
+        ("compact", "instructions | --cancel", "compact after the current turn, or cancel a queued request"),
         ("config", "", "edit configuration"),
         ("fork-session", "", "fork current session from a selected point"),
         ("rewind", "", "rewind to an earlier point (the discarded tail is summarized into a new session)"),

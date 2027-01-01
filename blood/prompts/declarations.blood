@@ -228,17 +228,17 @@ priv const PROMPT_SCHEMAS: str = r##"{
       "properties": {
         "file_path": {
           "type": "string",
-          "description": "The absolute path to the file to read"
+          "description": "Local file path or resource address"
         },
         "offset": {
           "type": "integer",
           "minimum": 1,
-          "description": "First line, one-based. Use for large files."
+          "description": "First line, one-based. Task and agent output use bytes."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "description": "Line count for large files."
+          "description": "Line count, or bytes for task and agent output."
         }
       },
       "required": [

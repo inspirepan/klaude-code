@@ -70,18 +70,18 @@ priv fn file_find_context(lines: Vec<view str>, context: Vec<str>, start: u64) -
         let wanted: Vec<str> = []
         for line in context { wanted.push(file_patch_key(line, level)) }
         let matches: u64 = 0
-        let index: u64 = 0
+        let hits: Vec<(u64, u64)> = []
         for i in start..(lines.len() - context.len() + 1) {
             if file_context_at(lines, wanted, i, level) {
                 if level == 0 { return .Some(i) }
-                index = i
+                if matches < FILE_CANDIDATE_LIMIT { hits.push((i, 0)) }
                 matches += 1
             }
         }
-        if matches == 1 { return .Some(index) }
+        if matches == 1 { return .Some(hits[0].0) }
         if matches > 1 {
-            let body = std.text.join(context, "\n")
-            fail FileError { message: "Ambiguous context ($matches matches at ${names[level]} level); provide more surrounding lines:\n$body" }
+            let hint = file_candidates(lines, hits, matches)
+            fail FileError { message: "Ambiguous context ($matches matches at ${names[level]} level), starting at line:column:$hint\nInclude more surrounding lines." }
         }
     }
     .None

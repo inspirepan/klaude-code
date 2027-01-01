@@ -28,6 +28,7 @@ klaude ps $id                              # state + current activity
 klaude brief $id                           # compact bounded status report
 klaude wait $id --timeout 600              # block until it settles
 klaude output $id                          # last assistant message
+klaude search "phrase" --session "$id"     # saved history, including compacted turns
 klaude send $id "follow-up..."             # queued peer data; receipt only
 klaude tasks list $id                      # owned Agent/Bash tasks
 klaude tasks output $id TASK_ID            # bounded output page

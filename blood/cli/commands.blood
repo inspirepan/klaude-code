@@ -67,7 +67,7 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if action is .Line(line) && line.trim() == "" { tui.open_tasks(mut ui) }
             else { queue_task_command(mut live.chats[i], action) }
         }
-        .Compact(args) => live.chats[i].summarize(live.settings.config, .Manual, args)
+        .Compact(args) => { let _ = live.chats[i].request_compact(live.settings.config, args) }
         .Grill { text, images } => {
             let input = runtime.chat_text(prompts.grill(text))
             input.images = images.map { path => json.s(path) }

@@ -111,7 +111,7 @@ priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.V
 }
 
 priv fn acp_commands(skills: Vec<std.json.Value>) -> std.json.Value {
-    let commands: Vec<std.json.Value> = [json.obj([("name", json.s("compact")), ("description", json.s("Summarize the conversation, optionally with a focus"))])]
+    let commands: Vec<std.json.Value> = [json.obj([("name", json.s("compact")), ("description", json.s("Summarize with an optional focus after the current turn. Use --cancel to remove a queued request."))])]
     for skill in skills {
         let name = json.str(skill, "name")
         if name == "" { continue }
@@ -351,9 +351,7 @@ priv fn acp_submit(mut c: Chat, config: std.json.Value, id: std.json.Value, p: s
     let mid = kc.id()
     let words = input.text.split_whitespace()
     if !words.is_empty() && words[0] == "/compact" && input.parts.len() == 1 && json.str(json.array(p, "prompt")[0], "type") == "text" {
-        if c.busy() { return acp.invalid(id, "Cannot compact an active turn") }
-        c.summarize(config, .Manual, input.text.trim()[8..].trim())
-        if !c.busy() { return acp.invalid(id, "Cannot compact this session") }
+        if !c.request_compact(config, input.text.trim()[8..].trim()) { return acp.invalid(id, "Cannot compact this session") }
         if key != "" { c.record("CommandReceiptEntry", json.obj([("acp_key", json.s(key)), ("id", json.s(mid))])) }
         return acp.ok(id, json.obj([("messageId", json.s(mid))]))
     }

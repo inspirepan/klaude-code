@@ -58,7 +58,8 @@ priv fn file_edit_content(path: str, before: str, edit: Replacement) -> str fail
         fail file_problem("String to replace not found in file.\nString: $old$hint")
     }
     if !all && spans.len() > 1 {
-        fail file_problem("Found ${spans.len()} matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\nString: $old")
+        let hint = file_edit_candidates(before, spans)
+        fail file_problem("Found ${spans.len()} matches in $path (line:column):$hint\nInclude surrounding text for one match, or use replace_all for all matches.")
     }
     let out = std.text.with_capacity(before.len)
     let cursor: u64 = 0

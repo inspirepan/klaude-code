@@ -226,7 +226,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
 
 priv fn tui_command_during_turn(name: str) -> bool {
     match name {
-        "btw" | "tasks" | "stop" | "exit" | "status" | "context" | "changes" => true
+        "compact" | "recap" | "btw" | "tasks" | "stop" | "exit" | "status" | "context" | "changes" => true
         _ => false
     }
 }

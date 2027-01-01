@@ -70,6 +70,47 @@ priv fn file_matches(before: str, old: str) -> Vec<diff.MatchSpan> {
     file_whitespace_matches(before, old, true)
 }
 
+priv const FILE_CANDIDATE_LIMIT: u64 = 5
+
+priv fn file_candidates(lines: Vec<view str>, hits: Vec<(u64, u64)>, total: u64) -> str {
+    let text = ""
+    let shown = 0u64
+    for (row, byte) in hits {
+        if row > shown && !lines[row - 1].is_empty() {
+            let previous = lines[row - 1]
+            let end = strings.offset(previous, 64)
+            let suffix = if end < previous.len { "…" } else { "" }
+            text.push("\n    $row | ${previous[0..end]}$suffix")
+        }
+        let line = lines[row]
+        let column = line[0..byte].char_count() + 1
+        let start = line.floor_char_boundary(byte.saturating_sub(40))
+        let prefix = if start == 0 { "" } else { "…" }
+        let end = start + strings.offset(line[start..line.len], 118)
+        let suffix = if end < line.len { "…" } else { "" }
+        text.push("\n  ${row + 1}:$column | $prefix${line[start..end]}$suffix")
+        shown = row + 1
+    }
+    if total > hits.len() { text.push("\n  … and ${total - hits.len()} more") }
+    text
+}
+
+priv fn file_edit_candidates(before: str, spans: Vec<diff.MatchSpan>) -> str {
+    let lines = before.split_views("\n")
+    let row = 0u64
+    let base = 0u64
+    let hits: Vec<(u64, u64)> = []
+    for span in spans {
+        while base + lines[row].len < span.start {
+            base += lines[row].len + 1
+            row += 1
+        }
+        hits.push((row, span.start - base))
+        if hits.len() == FILE_CANDIDATE_LIMIT { break }
+    }
+    file_candidates(lines, hits, spans.len())
+}
+
 priv fn file_hint_tokens(text: str) -> Set<str> {
     let result = Set.new<str>()
     let i: u64 = 0

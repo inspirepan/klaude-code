@@ -147,6 +147,80 @@ test("shell output streams before exit and keeps the tool result", async t => {
   await c.idle(sid);
 });
 
+test("queued compaction waits through tool calls, uses the latest focus once and preserves usage", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await turn(c, sid, "previous " + "E".repeat(44000), "previous answer");
+  const start = c.frames.length;
+  await c.reply(c.prompt(sid, "recent " + "C".repeat(44000)));
+  const work = await c.model();
+  const queue = () => c.reply(c.prompt(sid, "/compact old-focus", "first"));
+  const receipt = await queue();
+  await c.reply(c.prompt(sid, "/compact 保留文件位置", "second"));
+  assert.deepEqual(await queue(), receipt);
+  assert.ok(c.updates(sid, "notice", start).some(u => u.title.includes("/compact --cancel")));
+  work.tools({ id: "run", name: "Bash", args: { command: "printf still-working" } });
+  (await c.permission(sid, "run")).allow();
+  const next = await c.model();
+  assert.match(JSON.stringify(next.body.messages), /still-working/);
+  assert.doesNotMatch(JSON.stringify(next.body.messages), /old-focus|保留文件位置/);
+  assert.equal(c.updates(sid, "compaction_update", start).length, 0);
+  next.finish("recent answer");
+  const summary = await c.model();
+  assert.match(JSON.stringify(summary.body.messages), /保留文件位置/);
+  assert.doesNotMatch(JSON.stringify(summary.body.messages), /old-focus/);
+  assert.ok(!c.updates(sid, "state_update", start).some(u => u.state === "idle"));
+  summary.finish("## Summary\nRemember the files");
+  const idle = await c.idle(sid, "end_turn", start);
+  assert.equal(idle.usage.totalTokens, 288);
+  assert.deepEqual(c.updates(sid, "compaction_update", start).map(u => u.status), ["in_progress", "completed"]);
+  assert.equal(c.ledger(sid).filter(e => e.type === "CompactionEntry").length, 1);
+  assert.equal(c.ledger(sid).filter(e => e.type === "UserMessage").length, 2);
+});
+
+test("cancelling queued compaction leaves the running reply alone, including on retry", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "keep working"));
+  const work = await c.model();
+  const queue = () => c.reply(c.prompt(sid, "/compact", "queue"));
+  const receipt = await queue();
+  await c.reply(c.prompt(sid, "/compact --cancel"));
+  assert.deepEqual(await queue(), receipt);
+  work.finish("uninterrupted");
+  await c.idle(sid);
+  assert.ok(c.updates(sid, "notice").some(u => u.title.includes("Queued compaction cancelled")));
+  assert.ok(!c.updates(sid, "notice").some(u => u.title.includes("nothing to compact")));
+  assert.equal(c.updates(sid, "compaction_update").length, 0);
+  assert.equal(c.ledger(sid).filter(e => e.type === "UserMessage").length, 1);
+});
+
+test("session cancellation drops a pending compaction before the next turn", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "first"));
+  await c.model();
+  await c.reply(c.prompt(sid, "/compact"));
+  c.send({ method: "session/cancel", params: { sessionId: sid } });
+  await c.idle(sid, "cancelled");
+  await turn(c, sid, "next", "done");
+  assert.equal(c.updates(sid, "compaction_update").length, 0);
+  assert.ok(!c.updates(sid, "notice").some(u => u.title.includes("nothing to compact")));
+});
+
+test("a queued compaction without enough history still finishes the turn", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "short"));
+  const work = await c.model();
+  await c.reply(c.prompt(sid, "/compact"));
+  work.finish("done");
+  const idle = await c.idle(sid);
+  assert.equal(idle.usage.totalTokens, 144);
+  assert.ok(c.updates(sid, "notice").some(u => u.title.includes("nothing to compact")));
+  assert.equal(c.updates(sid, "compaction_update").length, 0);
+});
+
 test("manual compaction uses the summary request and a single receipt", async t => {
   const c = await fixture(t);
   const sid = await c.session();

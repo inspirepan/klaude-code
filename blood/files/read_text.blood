@@ -184,6 +184,26 @@ priv fn file_render_page(page: FilePage) -> FileReply {
     FileReply { output: std.text.join(lines, "\n"), extra }
 }
 
+pub fn resource_budget() -> u64 needs { std.sys.Env } {
+    std.num.min(50000u64, file_env_limit("KLAUDE_READ_MAX_CHARS", 50000))
+}
+
+pub fn resource_page(text: str, offset: u64, limit: Option<u64>) -> std.json.Value needs { std.sys.Env } {
+    let page = FilePage { offset, limit, budget: resource_budget(),
+        cap: file_env_limit("KLAUDE_READ_GLOBAL_LINE_CAP", 2000) }
+    for line in text.lines_views() {
+        let start = 0u64
+        while start < line.len {
+            let end = start + strings.offset(line[start..line.len], 2000)
+            file_feed(mut page, line[start..end])
+            start = end
+            if start < line.len { file_finish_line(mut page) }
+        }
+        file_finish_line(mut page)
+    }
+    file_result("Read", file_render_page(page))
+}
+
 priv fn file_read_text(path: str, st: std.sys.Stat, offset: u64, limit: Option<u64>, budget: u64,
                        mut tracker: std.json.Value, cap: u64 = 2000) -> FileReply
     needs { std.sys.Fs } fails { FileError, std.sys.IoError } {

@@ -30,6 +30,20 @@ async function start(t, command, background = true, before = "") {
   return { c, sid, stream, task_id, release };
 }
 
+test("Read pages a background shell via its task address and rejects it as an Agent", async t => {
+  const { c, sid, stream, task_id, release } = await start(t, "printf abcdefgh");
+  await release();
+  const file_path = "task://" + task_id + "/output";
+  const first = await invoke(c, sid, stream, "first", "Read", { file_path, limit: 4 });
+  assert.match(reply(first, "first"), /abcd[\s\S]*next_offset=5/);
+  const second = await invoke(c, sid, first, "second", "Read", { file_path, offset: 5 });
+  assert.match(reply(second, "second"), /efgh/);
+  const end = await invoke(c, sid, second, "wrong", "Read", { file_path: "agent://" + task_id });
+  assert.match(reply(end, "wrong"), /No matching Agent/);
+  end.finish("done");
+  await c.idle(sid);
+});
+
 test("foreground Bash preserves the original log and the exit diagnostic beyond 16k", async t => {
   const { c, sid, stream } = await start(t, "awk 'BEGIN {printf \"HEAD%18000sTAIL\", \"x\"}'; printf diagnostic >&2; exit 7", false);
   const text = reply(stream, "launch");

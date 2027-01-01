@@ -23,6 +23,7 @@ Sessions:
   ps           List online sessions; --history includes exited sessions
   brief        Show a compact summary of one session
   output       Read saved or live session output
+  search       Search saved conversations, including compacted history
   wait         Wait until sessions finish or need attention
   send         Send a message to an online session
 
@@ -103,6 +104,7 @@ priv fn cli() -> u8 needs { App } {
     let cwd = std.sys.Fs.resolve(".") ?? return cli_error("Cannot determine the working directory")
     if command != "" { net.KcIO.scrub() }
     if command == "doctor" { return doctor(args, home) }
+    if command == "search" { return search_cli(args, home, cwd) }
     if command == "acp" && !args.is_empty() {
         if args.contains("--help") || args.contains("-h") {
             kc.out("Usage: klaude acp\n\nRun the Agent Client Protocol v2 provider over stdin/stdout.\n")

@@ -3,6 +3,7 @@ namespace runtime
 pub struct InputQueue {
     pub steer: Vec<flow.QueuedInput> = []
     pub follow: Vec<flow.QueuedInput> = []
+    pub compact: Option<str> = .None
     pub recent: Vec<PeerStamp> = []
 }
 
@@ -39,7 +40,7 @@ pub fn Chat.queue_ready(c: Chat) -> bool {
 }
 
 pub fn Chat.schedule(mut c: Chat, direct_id: str = "") needs { std.sys.Clock } {
-    if c.busy() || c.closing || c.session.fault != "" { return }
+    if c.busy() || c.closing || c.session.fault != "" || c.inbox.compact.is_some() { return }
     if !c.queue_ready() {
         if c.jobs.reports.schedule(mut c.turn, std.sys.Clock.now()) {
             c.session.dirty = true
@@ -66,6 +67,7 @@ pub fn Chat.commit_input(mut c: Chat, move edit: InputEdit) -> str needs { std.s
     let runtime = json.get(c.session.meta, "runtime")
     let queued = json.get(c.session.meta, "headless_queued_turn")
     let resume = edit is .Resume
+    let cancel = edit is .Cancel
     let metadata_only = edit is .Dismiss | .Dequeue
     let replace = edit is .Cancel | .Dequeue
     let retained: Vec<flow.QueuedInput> = []
@@ -98,6 +100,7 @@ pub fn Chat.commit_input(mut c: Chat, move edit: InputEdit) -> str needs { std.s
         return error
     }
     c.session.dirty = c.session.refresh
+    if cancel { c.inbox.compact = .None }
     if replace { c.inbox.steer = move retained; c.inbox.follow.clear() }
     if resume {
         c.jobs.reports.resume()
@@ -222,6 +225,7 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     needs { net.KcIO, std.sys.Fs, std.sys.Clock } {
     let stopping = c.turn.phase is .Stopping(_)
     if !c.turn.finish(end) { return }
+    if !(end is .Completed) { c.inbox.compact = .None }
     let event = end.event()
     let reason = end.reason()
     if event is .Interrupt && resume { c.turn.resume() }
@@ -239,13 +243,13 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     if c.surface == .Terminal && event is .Succeed {
         c.aux.recap.after = std.sys.Clock.now().saturating_add(120_000_000_000)
     }
-    if c.acp_visible() { c.jobs.metadata = .Null }
+    if c.acp_visible() && c.run.started > 0.0 { c.jobs.metadata = .Null }
     c.turn_metadata(end)
     c.task_activity(.Phase(.Finished))
     if c.acp_visible() {
         if event is .Fail { c.reject_held(-32603, reason) }
         if event is .Interrupt && !stopping { c.reject_held(-32800, "Request cancelled") }
-        if !(event is .Succeed) || (!c.queue_ready() && !c.jobs.reports.pending()) {
+        if !(event is .Succeed) || (!c.queue_ready() && !c.jobs.reports.pending() && c.inbox.compact.is_none()) {
             c.publish_state(.Finished(end.clone()), json.get(c.jobs.metadata, "usage"))
         }
     } else if event is .Fail { c.notify(reason, true) }

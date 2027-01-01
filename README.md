@@ -126,7 +126,8 @@ Type `/` to browse commands and installed skills. These commands cover common ta
 | `/tasks` | Browse background tasks and their output |
 | `/stop` | Stop session tasks and clear queued messages |
 | `/context` | Inspect context usage |
-| `/compact` | Summarize older context |
+| `/compact [focus]` | Summarize older context after the current turn. Use `/compact --cancel` to remove a queued request |
+| `/recap` | Get a short recap while the current task continues |
 | `/status` | Show session usage and cost |
 | `/changes` | Show file-tool edits and recognized checks for the current or most recent turn, even while it runs |
 | `/btw QUESTION` | Ask about the current context without changing the main task. Tab toggles this mode while busy |
@@ -195,11 +196,20 @@ For command options, run `klaude --help` or `klaude COMMAND --help`. `klaude --s
 ## Inspect history and costs
 
 ```bash
+klaude search "cache miss"                  # Current working directory
+klaude search "缓存" --all --limit 5        # All working directories
+klaude search "timeout" --session ID --json # One saved session
 klaude web             # Open the read-only viewer of saved history
 klaude cost            # Usage from the last 7 days
 klaude cost --days 30  # Usage from the last 30 days
 klaude cost --all      # All recorded usage
 ```
+
+`klaude search` finds literal text in saved conversations, including turns before compaction. Each hit links to an event and, when available, its turn. Pass `session://ID/event/N` or `session://ID/turn/N` to the agent's Read tool. Numbers start at 1. Use `current` for the active session.
+
+Search builds a local SQLite FTS5 trigram index in `~/.klaude/search.db` on demand. It stores searchable text, including tool inputs and outputs. Queries shorter than three characters scan the selected text. Use `--rebuild` with a query to refresh the selected sessions from their JSONL logs.
+
+Read also accepts `skill://NAME` for discovered skills, `task://ID/output` for owned background tasks and `agent://ID` for child results by task or child session ID. Task and agent pages use one-based byte offsets. Continue with the returned `next_offset`.
 
 ## Develop Klaude
 

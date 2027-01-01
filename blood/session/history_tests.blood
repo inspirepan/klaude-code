@@ -22,6 +22,10 @@ test "physical lines, retraction, compaction and cache warming use distinct proj
 {"type":"UserMessage""#)
     let scan = scan(rows)
     assert rows.len() == 11
+    assert history_resource(rows, "event", 1)?.contains("旧问题")
+    assert history_resource(rows, "event", 8)?.contains("保留")
+    assert history_resource(rows, "turn", 3)?.contains("概括")
+    for n in [2u64, 3, 4, 7, 11] { assert (try history_resource(rows, "event", n)) is .Err(_) }
     assert rows[10].is_null()
     assert scan.active == [0u64, 4, 5, 7, 8, 9]
     assert scan.first_kept == .Some(3)

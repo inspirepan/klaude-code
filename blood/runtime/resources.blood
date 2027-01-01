@@ -1,0 +1,78 @@
+namespace runtime
+
+priv fn resource_path(path: str) -> bool {
+    path.starts_with("session://") || path.starts_with("skill://") || path.starts_with("task://") || path.starts_with("agent://")
+}
+
+priv fn Chat.read_skill(mut c: Chat, name: str, args: std.json.Value) -> std.json.Value needs { Engine } {
+    let cwd = c.session.cwd.clone()
+    let nested = prompts.skills_near(json.keys(json.get(c.session.meta, "file_tracker")), cwd)
+    let skill = prompts.resolve_skill(name, prompts.skills(c.session.home, cwd), nested)
+    let path = json.str(skill, "skill_path")
+    if path == "" { return tool_error("No discovered skill named '$name'.") }
+    let request = args.clone()
+    json.set(mut request, "file_path", json.s(path))
+    let result = c.local_file("Read", request)
+    if json.str(result, "status") == "success" {
+        json.set(mut result, "output_text", json.s("$path\n${json.str(result, "output_text")}"))
+    }
+    result
+}
+
+priv fn Chat.agent_task(c: Chat, target: str) -> Option<str> {
+    let i = c.jobs.tasks.len()
+    while i > 0 {
+        i -= 1
+        let reference = c.jobs.tasks[i].reference
+        if reference.kind != .Agent || reference.owner_session_id != c.session.id { continue }
+        if reference.task_id == target || (reference.session_id ?? "") == target { return .Some(reference.task_id.clone()) }
+    }
+    .None
+}
+
+pub fn Live.read_resource(mut live: Live, mut locks: sessions.Locks, i: u64, path: str, args: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    let .Ok(pair) = try path.split_once("://") else { return tool_error("Invalid resource address.") }
+    let scheme = pair.before
+    let parts = pair.after.split("/")
+    let target = parts[0].clone()
+    if target == "" || target == "." || target == ".." { return tool_error("Missing or invalid resource identifier.") }
+    let offset = if json.get(args, "offset").is_null() { 1u64 } else { json.u64(args, "offset") }
+    let limit: Option<u64> = if json.get(args, "limit").is_null() { .None } else { .Some(json.u64(args, "limit")) }
+    if offset == 0 || limit == .Some(0) { return tool_error("Use positive integers for offset and limit.") }
+    if scheme == "skill" {
+        if parts.len() != 1 { return tool_error("Expected skill://NAME.") }
+        return live.chats[i].read_skill(target, args)
+    }
+    if scheme == "session" {
+        if parts.len() != 3 || (parts[1] != "event" && parts[1] != "turn") {
+            return tool_error("Expected session://ID/turn/N or session://ID/event/N.")
+        }
+        let number = parts[2].parse_u64() ?? 0
+        if number == 0 { return tool_error("Turn and event numbers start at 1.") }
+        let session = live.chats[i].session
+        let text: str = try {
+            if target == session.id || target == "current" { sessions.history_resource(session.history, parts[1], number)? }
+            else { sessions.saved_resource(session.home, target, parts[1], number)? }
+        } catch { sessions.HistoryError { message } => return tool_error(message) }
+        return files.resource_page(text, offset, limit)
+    }
+    let id = if scheme == "agent" {
+        if parts.len() != 1 { return tool_error("Expected agent://ID.") }
+        live.chats[i].agent_task(target) ?? return tool_error("No matching Agent task in this session.")
+    } else {
+        if parts.len() != 2 || parts[1] != "output" { return tool_error("Expected task://ID/output.") }
+        target.clone()
+    }
+    let bytes = std.num.min(limit ?? 8192, files.resource_budget())
+    if bytes == 0 { return tool_error("Read output is disabled by KLAUDE_READ_MAX_CHARS.") }
+    let command = tasks.Command { action: .Output, task_id: id.clone(), offset: offset - 1, limit: .Some(bytes) }
+    let action = live.manage(mut locks, i, command, std.sys.Clock.now(), false)
+    if action is .Error(error) { return tool_error(error) }
+    let .Reply(page) = action else { return tool_error("Task output unavailable.") }
+    let status = tasks.status(page.tasks[0].status)
+    let more = if page.truncated { "\n[Read $path again, next_offset=${page.next_offset + 1}]" } else { "" }
+    let result = tool_reply("[$id · $status]\n${page.output}$more")
+    tasks.write_receipt(mut result, page)
+    result
+}

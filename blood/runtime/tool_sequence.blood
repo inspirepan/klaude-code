@@ -23,6 +23,7 @@ pub struct ReadRepeatState {
 priv fn read_probe(call: flow.ToolCall, args: std.json.Value) -> ReadProbe {
     let name = call.name.clone()
     if name != "Read" && name != "LookAt" { return .Other }
+    if name == "Read" && resource_path(json.str(args, "file_path")) { return .Other }
     let raw = call.raw.trim()
     if raw == "" || (args.is_null() && raw != "null") { return .Other }
     .Reading(ReadIdentity { name, arguments: json.canonical(args).encode() })

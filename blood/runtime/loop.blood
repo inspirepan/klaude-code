@@ -81,6 +81,7 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
                 .Stopping(_) | .Closed => ()
             }
         }
+        if live.chats[i].inbox.compact.is_some() { live.chats[i].drain_compact(live.settings.config) }
         if live.chats[i].surface == .Terminal { live.chats[i].poll_side(live.settings.config) }
         live.chats[i].poll_memory(live.settings.config)
         live.chats[i].poll_cache_warm(live.settings.config)

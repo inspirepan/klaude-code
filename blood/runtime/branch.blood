@@ -37,6 +37,42 @@ pub fn Chat.rewind_success(mut c: Chat, index: i64, entry: std.json.Value) needs
     c.end_turn(.Completed)
 }
 
+pub fn Chat.request_compact(mut c: Chat, config: std.json.Value, note: str) -> bool needs { Engine } {
+    if note == "--cancel" {
+        if c.inbox.compact.is_none() { c.notify("No compaction queued."); return true }
+        c.inbox.compact = .None
+        c.notify("Queued compaction cancelled.")
+        return true
+    }
+    if c.closing || c.session.fault != "" || c.turn.phase is .Closed | .Stopping(_) {
+        c.notify("Cannot compact a stopped session.", true)
+        return false
+    }
+    if !c.busy() {
+        if c.acp_visible() { c.jobs.metadata = .Null }
+        c.summarize(config, .Manual, note)
+        return c.busy()
+    }
+    if c.run.purpose == .Compact {
+        c.notify("Already compacting context.")
+        return false
+    }
+    let status = if c.inbox.compact.is_some() { "Queued compaction updated" } else { "Compaction queued" }
+    c.inbox.compact = .Some(note.clone())
+    c.notify("$status for the end of this turn. Use /compact --cancel to remove it.")
+    true
+}
+
+pub fn Chat.drain_compact(mut c: Chat, config: std.json.Value) needs { Engine } {
+    if c.turn.phase != .Idle || c.closing || c.session.fault != "" { return }
+    let .Some(note) = std.mem.replace(mut c.inbox.compact, .None) else { return }
+    c.summarize(config, .Manual, note)
+    if !c.busy() {
+        c.schedule()
+        if !c.busy() { c.publish_state(.Finished(.Completed), json.get(c.jobs.metadata, "usage")) }
+    }
+}
+
 pub fn Chat.summarize(mut c: Chat, config: std.json.Value, mode: ctx.Mode, note: str) needs { Engine } {
     if c.busy() { c.notify("wait until the current turn finishes.", true); return }
     c.model.index = 0

@@ -1,5 +1,22 @@
 namespace files
 
+test "duplicate Edit candidates show bounded Unicode excerpts and one-based positions" {
+    let text = "前缀 x x\nx\nx\nx\nx\nx"
+    let .Err(error) = try file_edit_content("src/a", text, .{ search: "x", replacement: "y" }) else { assert false; return }
+    assert error.message.contains("Found 7 matches in src/a")
+    assert error.message.contains("1:4 | 前缀 x x") && error.message.contains("1:6 | 前缀 x x")
+    assert error.message.contains("4:1 | x") && !error.message.contains("5:1 | x")
+    assert error.message.contains("2 more")
+    let functions = "fn first() {\n  return 0\n}\nfn second() {\n  return 0\n}"
+    let .Err(ambiguous) = try file_edit_content("a", functions, .{ search: "return 0", replacement: "return 1" }) else { assert false; return }
+    assert ambiguous.message.contains("1 | fn first() {\n  2:3 |   return 0")
+    assert ambiguous.message.contains("4 | fn second() {\n  5:3 |   return 0")
+    let line = "首".repeat(300)
+    let .Err(long) = try file_edit_content("a", "$line!$line\n$line!", .{ search: "!", replacement: "?" }) else { assert false; return }
+    assert long.message.contains("1:301 | …") && long.message.contains("!首")
+    assert long.message.char_count() < 500
+}
+
 test "file Edit favors exact occurrences, refuses empty matches and preserves source context" {
     let old = "def greet():\n    return \"hello - world\""
     let before = "def greet():   \n    return “hello — world”\n"

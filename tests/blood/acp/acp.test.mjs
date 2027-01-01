@@ -653,6 +653,27 @@ async function launchChild(c, sessionId) {
   return { parent, child };
 }
 
+test("Read retrieves a child result by Agent session or task id", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.initialize({ name: "t3-code", version: "0.0.0" });
+  const sid = await c.session();
+  const { parent, child } = await launchChild(c, sid);
+  const task = toolOutput(parent, "delegate").match(/task_id=([^;]+)/)[1];
+  const childId = c.updates(sid, "subagent_update")[0].sessionId;
+  child.finish("child evidence");
+  await c.wait("child complete", () => c.updates(sid, "subagent_update").find(u => u.state.stopReason));
+  parent.tools(...[childId, task].map((target, index) => ({
+    id: "read" + index, name: "Read", args: { file_path: "agent://" + target },
+  })));
+  for (const id of ["read0", "read1"]) (await c.permission(sid, id)).allow();
+  const end = await c.model();
+  for (const id of ["read0", "read1"]) {
+    assert.equal(toolOutput(end, id).split("\n<system-reminder>")[0], "[" + task + " · completed]\nchild evidence");
+  }
+  end.finish("done");
+  await c.idle(sid);
+});
+
 test("T3 receives child lifecycle and tool progress on the child session", async t => {
   const c = await fixture(t, { initialize: false });
   await c.initialize({ name: "t3-code", version: "0.0.0" });

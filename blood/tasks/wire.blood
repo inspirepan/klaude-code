@@ -51,12 +51,12 @@ pub fn tool_result(action: Action, compact: bool = false) -> std.json.Value need
     ])
     if action is .Reply(response) {
         json.set(mut data, "ui_extra", json.obj([("type", json.s("control")), ("data", tasks_response_wire(response))]))
-        tasks_write_receipt(mut data, response)
+        write_receipt(mut data, response)
     }
     data
 }
 
-priv fn tasks_write_receipt(mut data: std.json.Value, response: Response) {
+pub fn write_receipt(mut data: std.json.Value, response: Response) {
     if response.delivery_id is .Some(id) { json.set(mut data, "task_delivery_id", json.s(id)) }
     if response.result_page is .Some(page) {
         json.set(mut data, "task_result_page", json.obj([

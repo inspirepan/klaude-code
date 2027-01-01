@@ -16,8 +16,15 @@ test "file patch uses exact anchors, EOF search, and rejects ambiguous fuzzy con
     for text in ["a—b\na–b", "a-b  \na-b ", " a-b\n  a-b"] {
         let failed = try file_patch_update(text, ["-a-b", "+new"], 0)
         assert failed is .Err(_)
-        if failed is .Err(e) { assert e.message.contains("Ambiguous context (2 matches") }
+        if failed is .Err(e) {
+            assert e.message.contains("Ambiguous context (2 matches")
+            assert e.message.contains("1:1 | ") && e.message.contains("2:1 | ")
+        }
     }
+    let many = "skip\nanchor\n  a-b\n  a-b\n  a-b\n  a-b\n  a-b\n  a-b"
+    let .Err(error) = try file_patch_update(many, ["@@ anchor", "-a-b", "+new"], 0) else { assert false; return }
+    assert error.message.contains("3:1 |   a-b") && error.message.contains("7:1 |   a-b")
+    assert !error.message.contains("8:1 |") && error.message.contains("1 more")
     assert file_patch_update("a-b\na-b", ["-a-b", "+new"], 0)? == "new\na-b"
 }
 

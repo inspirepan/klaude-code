@@ -167,7 +167,7 @@ pub fn Chat.complete(mut c: Chat, config: std.json.Value, reply: std.json.Value)
             let before = c.session.history.len()
             c.inject_tasks()
             let injected = c.inbox.next_active().is_some() || c.session.history.len() != before
-            if injected || !c.inbox.follow.is_empty() {
+            if injected || (!c.inbox.follow.is_empty() && c.inbox.compact.is_none()) {
                 c.insert(!injected)
                 let _ = c.turn.accept(.NextStep)
                 return

@@ -1,5 +1,15 @@
 namespace files
 
+test "history resource pagination wraps long Unicode lines without losing their tail" {
+    provide { std.sys.Env.Empty } {
+        let text = "首\n${"字".repeat(2000)}尾部\n末行"
+        let first = resource_page(text, 1, .Some(2))
+        assert json.str(first, "output_text").contains("next_offset=3")
+        let last = resource_page(text, 3, .None)
+        assert json.str(last, "output_text") == "     3→尾部\n     4→末行"
+    }
+}
+
 test "file Read counts Unicode scalars, guarantees first-line progress, and reports a precise page" {
     let page = FilePage { budget: 4 }
     file_feed(mut page, "树🌺鸟木\nβ\n")

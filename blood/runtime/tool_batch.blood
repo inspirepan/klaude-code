@@ -148,8 +148,10 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
         return .Ready(tool_error("Invalid arguments:\n- arguments: Invalid JSON: EOF while parsing a value at line 1 column 0\nPlease fix the arguments and retry."))
     }
     if !args.is_object() { return .Ready(tool_error("Invalid arguments for $name: expected a JSON object")) }
-    if name == "Read" && live.chats[i].plan.batch.slots.len() > 1 && live.chats[i].read_async(args) is .Some(id) {
-        return .Read(id)
+    if name == "Read" {
+        let path = json.str(args, "file_path")
+        if resource_path(path) { return .Ready(live.read_resource(mut locks, i, path, args)) }
+        if live.chats[i].plan.batch.slots.len() > 1 && live.chats[i].read_async(args) is .Some(id) { return .Read(id) }
     }
     let result = match name {
         "Agent" => live.agent_tool(mut locks, i, args, index),

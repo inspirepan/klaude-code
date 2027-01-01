@@ -8,13 +8,13 @@
 
 typedef struct sqlite3 Db;
 typedef struct sqlite3_stmt Stmt;
-enum { ROW = 100, DONE = 101 };
+enum { SEARCH = 2, ROW = 100, DONE = 101 };
 
 typedef struct {
     void *lib;
     Db *db;
     Stmt *lookup, *mark, *put;
-    int usage, failed;
+    int mode, failed;
     int (*open)(const char *, Db **);
     int (*close)(Db *);
     int (*exec)(Db *, const char *, int (*)(void *,int,char **,char **), void *, char **);
@@ -50,6 +50,27 @@ static const char schema[] =
     "CREATE TEMP TABLE seen(path TEXT PRIMARY KEY);"
     "CREATE TEMP TABLE pending(path TEXT PRIMARY KEY,stamp TEXT,body TEXT);";
 
+static const char search_schema[] =
+    "PRAGMA busy_timeout=3000;"
+    "CREATE TABLE IF NOT EXISTS sources(sid TEXT PRIMARY KEY,stamp TEXT);"
+    "CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY,sid TEXT,event INTEGER,turn INTEGER,kind TEXT,body TEXT);"
+    "CREATE INDEX IF NOT EXISTS by_session ON docs(sid);"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS history USING fts5(body,content='docs',content_rowid='id',tokenize='trigram');"
+    "CREATE TRIGGER IF NOT EXISTS remove_doc AFTER DELETE ON docs BEGIN "
+        "INSERT INTO history(history,rowid,body) VALUES('delete',old.id,old.body); END;"
+    "CREATE TRIGGER IF NOT EXISTS add_doc AFTER INSERT ON docs BEGIN "
+        "INSERT INTO history(rowid,body) VALUES(new.id,new.body); END;"
+    "CREATE TEMP TABLE seen(sid TEXT PRIMARY KEY,selected INTEGER);"
+    "CREATE TEMP TABLE pending(sid TEXT PRIMARY KEY,stamp TEXT,body TEXT);";
+
+static const char search_sync[] =
+    "DELETE FROM docs WHERE sid IN (SELECT sid FROM sources WHERE sid NOT IN (SELECT sid FROM seen) UNION ALL SELECT sid FROM pending);"
+    "DELETE FROM sources WHERE sid NOT IN (SELECT sid FROM seen);"
+    "REPLACE INTO sources SELECT sid,stamp FROM pending;"
+    "INSERT INTO docs(sid,event,turn,kind,body) SELECT p.sid,"
+        "json_extract(j.value,'$.event'),json_extract(j.value,'$.turn'),json_extract(j.value,'$.kind'),"
+        "json_extract(j.value,'$.text') FROM pending p,json_each(p.body) j;";
+
 static void dispose(Index *s) {
     if (s->db) {
         s->finalize(s->lookup);
@@ -61,7 +82,7 @@ static void dispose(Index *s) {
     free(s);
 }
 
-int64_t kc_index_open(const uint8_t *path, size_t n, int32_t usage) {
+int64_t kc_index_open(const uint8_t *path, size_t n, int32_t mode) {
     if (!n || n >= PATH_MAX || memchr(path, 0, n)) return 0;
     char file[PATH_MAX];
     memcpy(file, path, n);
@@ -81,14 +102,17 @@ int64_t kc_index_open(const uint8_t *path, size_t n, int32_t usage) {
     int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) goto fail;
     close(fd);
-    s->usage = usage;
-    const char *query = usage ? "SELECT body FROM usage WHERE path=? AND stamp=?"
+    s->mode = mode;
+    const char *query = mode == SEARCH ? "SELECT 'true' FROM sources WHERE sid=? AND stamp=?"
+                      : mode ? "SELECT body FROM usage WHERE path=? AND stamp=?"
                               : "SELECT body FROM sessions WHERE path=? AND stamp=?";
-    if (s->open(file, &s->db) || s->exec(s->db, schema, NULL, NULL, NULL) ||
+    const char *mark = mode == SEARCH ? "INSERT INTO seen VALUES(?,length(?)>0)" : "INSERT OR IGNORE INTO seen VALUES(?)";
+    if (s->open(file, &s->db) || s->exec(s->db, mode == SEARCH ? search_schema : schema, NULL, NULL, NULL) ||
         s->prepare_v2(s->db, query, -1, &s->lookup, NULL) ||
-        s->prepare_v2(s->db, "INSERT OR IGNORE INTO seen VALUES(?)", -1, &s->mark, NULL) ||
+        s->prepare_v2(s->db, mark, -1, &s->mark, NULL) ||
         s->prepare_v2(s->db, "REPLACE INTO pending VALUES(?,?,?)", -1, &s->put, NULL)) goto fail;
-    if (!usage && s->exec(s->db, "BEGIN", NULL, NULL, NULL)) goto fail;
+    if (mode == SEARCH && s->exec(s->db, "BEGIN IMMEDIATE", NULL, NULL, NULL)) goto fail;
+    if (!mode && s->exec(s->db, "BEGIN", NULL, NULL, NULL)) goto fail;
     return (intptr_t)s;
 fail:
     dispose(s);
@@ -105,9 +129,13 @@ int64_t kc_index_get(int64_t handle, const uint8_t *key, size_t kn, const uint8_
     Stmt *q = s->lookup;
     int64_t size = 0;
     if (bind_value(s, q, 1, key, kn) || bind_value(s, q, 2, stamp, sn)) s->failed = 1;
-    if (!s->failed && s->step(q) == ROW) {
-        if (bind_value(s, s->mark, 1, key, kn) || s->step(s->mark) != DONE) s->failed = 1;
+    int hit = !s->failed && s->step(q) == ROW;
+    if (hit || s->mode == SEARCH) {
+        if (bind_value(s, s->mark, 1, key, kn) ||
+            (s->mode == SEARCH && bind_value(s, s->mark, 2, stamp, sn)) || s->step(s->mark) != DONE) s->failed = 1;
         s->reset(s->mark);
+    }
+    if (hit) {
         const unsigned char *data = s->column_text(q, 0);
         size = data ? s->column_bytes(q, 0) : 0;
         if (size && (size_t)size <= cap) memcpy(buf, data, size);
@@ -125,9 +153,39 @@ void kc_index_put(int64_t handle, const uint8_t *key, size_t kn, const uint8_t *
     s->reset(q);
 }
 
+int64_t kc_index_search(int64_t handle, const uint8_t *term, size_t n, const uint8_t *limit, size_t ln,
+                        uint8_t *buf, size_t cap) {
+    Index *s = (Index *)(intptr_t)handle;
+    if (s->failed || s->mode != SEARCH || s->exec(s->db, search_sync, NULL, NULL, NULL)) return -1;
+    const char *sql =
+        "SELECT json_group_array(json_object('session',sid,'event',event,'turn',turn,'kind',kind,'snippet',excerpt)) FROM ("
+        "SELECT d.sid,event,turn,kind,snippet(history,0,'','','…',56) AS excerpt,rank AS score "
+        "FROM history JOIN docs d ON d.id=history.rowid JOIN seen USING(sid) "
+        "WHERE selected AND length(?1)>=3 AND history MATCH ('\"'||replace(?1,'\"','\"\"')||'\"') "
+        "UNION ALL "
+        "SELECT d.sid,event,turn,kind,substr(body,max(1,instr(lower(body),lower(?1))-24),56),0 "
+        "FROM seen JOIN docs d USING(sid) WHERE selected AND length(?1)<3 AND instr(lower(body),lower(?1))>0 "
+        "ORDER BY score,sid,event DESC LIMIT ?2)";
+    Stmt *q = NULL;
+    int64_t size = -1;
+    if (!s->prepare_v2(s->db, sql, -1, &q, NULL) && !bind_value(s, q, 1, term, n) &&
+        !bind_value(s, q, 2, limit, ln) && s->step(q) == ROW) {
+        const unsigned char *data = s->column_text(q, 0);
+        int bytes = s->column_bytes(q, 0);
+        if (data && bytes > 0 && (size_t)bytes <= cap) {
+            memcpy(buf, data, bytes);
+            size = bytes;
+        }
+    }
+    s->finalize(q);
+    if (size > 0 && s->exec(s->db, "COMMIT", NULL, NULL, NULL)) return -1;
+    return size;
+}
+
 void kc_index_close(int64_t handle) {
     Index *s = (Index *)(intptr_t)handle;
-    const char *sync = s->usage ?
+    if (s->mode == SEARCH) { dispose(s); return; }
+    const char *sync = s->mode ?
         "BEGIN IMMEDIATE; DELETE FROM usage WHERE path NOT IN seen;"
         "REPLACE INTO usage SELECT * FROM pending; COMMIT;" :
         "COMMIT; BEGIN IMMEDIATE; DELETE FROM sessions WHERE path NOT IN seen;"
