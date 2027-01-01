@@ -196,7 +196,8 @@ For command options, run `klaude --help` or `klaude COMMAND --help`. `klaude --s
 ## Inspect history and costs
 
 ```bash
-klaude search "cache miss"                  # Current working directory
+klaude search cache miss                    # Both terms in one event, in any order
+klaude search --literal "cache miss"        # Contiguous phrase
 klaude search "缓存" --all --limit 5        # All working directories
 klaude search "timeout" --session ID --json # One saved session
 klaude web             # Open the read-only viewer of saved history
@@ -205,9 +206,9 @@ klaude cost --days 30  # Usage from the last 30 days
 klaude cost --all      # All recorded usage
 ```
 
-`klaude search` finds literal text in saved conversations, including turns before compaction. Each hit links to an event and, when available, its turn. Pass `session://ID/event/N` or `session://ID/turn/N` to the agent's Read tool. Numbers start at 1. Use `current` for the active session.
+`klaude search` searches saved conversations in the current working directory, including turns before compaction. It splits on whitespace even inside a quoted argument. Original user messages rank first, with contiguous phrases preferred within each group. Each hit links to an event and, when available, its turn. Pass `session://ID/event/N` or `session://ID/turn/N` to the agent's Read tool. Numbers start at 1. Use `current` for the active session.
 
-Search builds a local SQLite FTS5 trigram index in `~/.klaude/search.db` on demand. It stores searchable text, including tool inputs and outputs. Queries shorter than three characters scan the selected text. Use `--rebuild` with a query to refresh the selected sessions from their JSONL logs.
+Search builds a local SQLite FTS5 index in `~/.klaude/search.db` on demand. It stores searchable text, including tool inputs and outputs. It indexes individual Han characters and adjacent pairs alongside trigrams. Other one- and two-character terms scan the selected candidates. Use `--rebuild` with a query to refresh the selected sessions from their JSONL logs.
 
 Read also accepts `skill://NAME` for discovered skills, `task://ID/output` for owned background tasks and `agent://ID` for child results by task or child session ID. Task and agent pages use one-based byte offsets. Continue with the returned `next_offset`.
 

@@ -9,11 +9,16 @@
 
 ## 压缩前的历史可通过 CLI 检索并用 Read 读回
 
-1. `blood/cli/search.blood` 提供 `klaude search "关键词"`。默认当前目录，支持 `--session`、`--all`、`--limit`、`--json` 和 `--rebuild`。Agent 复用 Bash。
-2. `blood/session/search.blood` 和 `index.c` 从 JSONL 按会话更新本地 `search.db`。SQLite FTS5 trigram 处理三字符及以上的查询，短词在选定正文中匹配。过滤撤回、回退的消息和隐藏推理。
+1. `blood/cli/search.blood` 提供 `klaude search 过期时间 改成一年`。按空白拆词，同一事件包含全部词即可，`--literal` 匹配连续短语。默认当前目录，支持 `--session`、`--all`、`--limit`、`--json` 和 `--rebuild`。Agent 复用 Bash。
+2. `blood/session/search.blood` 和 `index.c` 从 JSONL 按会话更新本地 `search.db`。旧索引按搜索范围自动升级。三字符及以上走 FTS5 trigram，单个汉字和相邻汉字对走独立索引，其他短词在候选正文中匹配。
+   - 主会话用户原话优先，其次考虑连续短语和相关性。任务回调、同伴消息和子会话仍可检索。过滤撤回、回退的消息和隐藏推理。
+   - 摘要从原文截取各命中词所在的片段，合并相邻片段，保留大小写。
 3. `blood/runtime/resources.blood` 支持 `session://ID/turn/N`、`session://ID/event/N`、`skill://NAME`、`task://ID/output`、`agent://ID`。轮次沿用会话账本，事件取 JSONL 行号，均从 1 开始。任务和子 Agent 仅限当前会话拥有的任务，按字节分页，复用送达记录。
-4. 已通过 `make blood-check`、643 项原生测试、166 项集成及轨迹测试、12 项契约与注释测试、上下文冒烟和 C 语法检查。一次后台 Shell 取消测试超时，单独重跑和四路并发全套重跑均通过。
-5. 2,000 轮合成会话中，中文长短词、英文标点和 emoji 均命中第 1,609 轮、第 3,218 行。下一步在真实 T3 会话验证通过 Bash 检索并用 Read 读回。
+4. 已通过 `make blood-check`、643 项原生测试、169 项集成及轨迹测试、12 项契约与注释测试、上下文冒烟和 C 语法检查。
+5. 在隔离目录用 3,038 个真实会话建索引。旧库按会话升级后，双字和组合查询均找回第 62 轮、第 1,101 行。
+   - 同一长会话取 23 条压缩前原话。双字查询进前十由 9 条升至 21 条，已建索引时 CLI 中位耗时由 628 ms 降至 75 ms。六字查询全部排第一。
+   - 26 组查询按原短语规则复测，164 条摘要中缺少完整短语的由 13 条降至 0 条。默认拆词返回 166 条，均展示全部词。
+   - 全量索引从 1.68 GiB 增至 2.03 GiB。下一步在真实 T3 客户端验证 Bash 搜索后用 Read 读回。
 
 ## 主会话和子会话共用任务入口
 

@@ -1,14 +1,16 @@
 namespace klaude
 
-priv const SEARCH_HELP: str = r#"Usage: klaude search [OPTIONS] QUERY
+priv const SEARCH_HELP: str = r#"Usage: klaude search [OPTIONS] QUERY...
 
-Find literal text in saved conversations, including pre-compaction history.
+Find all whitespace-separated terms in one saved event, in any order.
+Includes pre-compaction history. Original user messages rank first.
 Searches this working directory by default. Read the returned session://
 addresses with Read. Event numbers and user turns start at 1.
 
   --all             Search all working directories
   --session TARGET  Only search a session id, unique prefix or name
   --limit N         Return 1 to 100 hits (default 10)
+  --literal         Match the full query as one contiguous phrase
   --json            Output a JSON array
   --rebuild         Reindex selected sessions from events.jsonl
   -h, --help        Show this message
@@ -19,6 +21,7 @@ priv struct SearchArgs {
     opts: kc.Options,
     all: bool,
     session: Option<str>,
+    literal: bool,
     @cli.Command(default: "10") limit: str,
     json: bool,
     rebuild: bool,
@@ -26,8 +29,8 @@ priv struct SearchArgs {
 
 priv fn search_cli(args: Vec<str>, home: str, cwd: str) -> u8 needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let options = cli.parse<SearchArgs>(args) catch { usage => return kc.cli_error("search", move usage) }
-    if kc.cli_info("search", options.opts, SEARCH_HELP, 1) is .Some(code) { return code }
-    let query = (options.opts.extra.get(0) ?? "").trim()
+    if options.opts.help { kc.out(SEARCH_HELP); return 0 }
+    let query = std.text.join(options.opts.extra, " ").trim()
     if query.is_empty() { return kc.cli_usage("search", "Provide a non-empty search query.") }
     if options.all && options.session.is_some() { return kc.cli_usage("search", "Choose either --all or --session.") }
     let target = options.session ?? ""
@@ -35,7 +38,8 @@ priv fn search_cli(args: Vec<str>, home: str, cwd: str) -> u8 needs { sessions.K
     let limit = options.limit.parse_u64() ?? 0
     if limit == 0 || limit > 100 { return kc.cli_usage("search", "--limit must be between 1 and 100.") }
     let scope = if options.all { "" } else { cwd.clone() }
-    let hits = sessions.search(home, scope, target, query, limit, options.rebuild) catch { err => return cli_error(err.message) }
+    let terms: Vec<str> = if options.literal { [query.clone()] } else { query.split_whitespace() }
+    let hits = sessions.search(home, scope, target, terms, limit, options.rebuild) catch { err => return cli_error(err.message) }
     if options.json { kc.out("${json.arr(hits).encode()}\n"); return 0 }
     if hits.is_empty() { kc.out("No matches.\n") }
     for hit in hits {

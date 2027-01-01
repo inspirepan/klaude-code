@@ -2,6 +2,68 @@ namespace sessions
 
 pub struct HistoryError { pub message: str }
 
+priv fn history_han(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x323af)
+}
+
+priv fn history_grams(text: str) -> str {
+    if std.text.is_ascii(text) { return "" }
+    let grams = ""
+    let previous = text.len
+    for (start, c) in text.char_indices() {
+        if !history_han(c) { previous = text.len; continue }
+        let end = start + std.text.scalar_len(text.byte(start))
+        if previous < start {
+            grams.push(text[previous..end])
+            grams.push(" ")
+        }
+        grams.push(text[start..end])
+        grams.push(" ")
+        previous = start
+    }
+    grams
+}
+
+priv fn history_fts(terms: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for term in terms { quoted.push("\"${term.replace("\"", "\"\"")}\"") }
+    std.text.join(quoted, " AND ")
+}
+
+priv fn history_fold(text: str) -> str {
+    let folded = ""
+    for c in text.chars() { folded.push_char(std.text.fold_char(c)) }
+    folded
+}
+
+priv fn history_position(text: str, term: str) -> Option<u64> {
+    if (try std.text.find_fold_from(text, term, 0)) is .Ok(at) { return .Some(at) }
+    let folded = history_fold(text)
+    let at = folded.find(history_fold(term)) ?? return .None
+    .Some(strings.offset(text, folded[0..at].char_count()))
+}
+
+priv fn history_snippet(text: str, terms: Vec<str>) -> str {
+    let ranges: Vec<(u64, u64)> = []
+    for term in terms {
+        let start = history_position(text, term) ?? continue
+        let end = start + strings.offset(text[start..text.len], term.char_count())
+        ranges.push((text.floor_char_boundary(start.saturating_sub(48)), end + strings.offset(text[end..text.len], 32)))
+    }
+    ranges.sort_by_key { r => r.0 }
+    let result = ""
+    let cursor = 0u64
+    for (start, end) in ranges {
+        if cursor >= end { continue }
+        if start > cursor { result.push("…") }
+        result.push(text[std.num.max(start, cursor)..end])
+        cursor = end
+    }
+    if cursor < text.len { result.push("…") }
+    result
+}
+
 priv fn history_text(kind: str, data: std.json.Value) -> str {
     match kind {
         "UserMessage" => kc.session_text(data, "\n")
@@ -24,7 +86,7 @@ priv fn history_text(kind: str, data: std.json.Value) -> str {
     }
 }
 
-priv fn history_documents(events: Vec<std.json.Value>, unit: str = "", number: u64 = 0) -> Vec<std.json.Value> {
+priv fn history_documents(events: Vec<std.json.Value>, unit: str = "", number: u64 = 0, root: bool = false) -> Vec<std.json.Value> {
     let state = scan(events)
     let docs: Vec<std.json.Value> = []
     let cursor = OrdinalCursor {}
@@ -39,7 +101,14 @@ priv fn history_documents(events: Vec<std.json.Value>, unit: str = "", number: u
         if state.lines[i].status is .Retracted | .Rewound | .Unknown { continue }
         let text = history_text(kind, data)
         if text.is_empty() { continue }
-        docs.push(json.obj([("event", json.u(event)), ("turn", json.u(turn)), ("kind", json.s(kind)), ("text", json.s(text))]))
+        let doc = json.obj([("event", json.u(event)), ("turn", json.u(turn)), ("kind", json.s(kind)), ("text", json.s(text))])
+        if unit == "" {
+            let human = root && kind == "UserMessage" && operator_input(data) && !json.has(data, "delegated_by")
+                && !text.starts_with("[T3 Code:") && !text.starts_with("Delegated task finished. Read the result with task_status")
+            json.set(mut doc, "human", json.b(human))
+            json.set(mut doc, "grams", json.s(history_grams(text)))
+        }
+        docs.push(move doc)
     }
     docs
 }
@@ -60,7 +129,7 @@ pub fn saved_resource(home: str, target: str, unit: str, number: u64) -> str
     history_resource(events(dir(home, json.str(row, "work_dir"), json.str(row, "id"))), unit, number)?
 }
 
-pub fn search(home: str, cwd: str, target: str, term: str, limit: u64, rebuild: bool) -> Vec<std.json.Value>
+pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, rebuild: bool) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Clock, KcIndex } fails { HistoryError } {
     let rows = list(home)
     let selected = ""
@@ -83,18 +152,35 @@ pub fn search(home: str, cwd: str, target: str, term: str, limit: u64, rebuild: 
         if directory == "" { continue }
         let path = "$directory/events.jsonl"
         let .Ok(info) = try std.sys.Fs.stat(path) else { continue }
-        let stamp = "2:${index_stamp(info)}"
+        let root = is_root(row)
+        let stamp = "3:$root:${index_stamp(info)}"
         if (db.get(id, stamp).as_bool() ?? false) && !rebuild { continue }
         let bytes = std.sys.Fs.read(path) ?? fail HistoryError { message: "Cannot read $path" }
-        db.put(id, stamp, json.arr(history_documents(decode_lines(bytes.view_of()))))
+        db.put(id, stamp, json.arr(history_documents(decode_lines(bytes.view_of()), "", 0, root)))
     }
-    let buffer = Vec.zeroed_u8(1024 * 1024)
-    let size = KcIndex.search(db.handle, term, "$limit", mut buffer.view_of_mut())
-    if size <= 0 { fail HistoryError { message: "Full-text search failed. Check search.db and available disk space." } }
-    let results = std.json.Value.parse_bytes(buffer[0..size.to_u64()]) ?? fail HistoryError { message: "Invalid search response" }
+    let words: Vec<str> = []
+    let han: Vec<str> = []
+    let shorts: Vec<std.json.Value> = []
+    for term in terms {
+        if term.char_count() >= 3 { words.push(term.clone()); continue }
+        let chinese = true
+        for ch in term.chars() { if !history_han(ch) { chinese = false } }
+        if chinese { han.push(term.clone()) } else { shorts.push(json.s(term)) }
+    }
+    let phrase = if terms.len() > 1 { std.text.join(terms, " ") } else { "" }
+    if KcIndex.search(db.handle, history_fts(words), history_fts(han), json.arr(shorts).encode(), phrase, "$limit") != 0 {
+        fail HistoryError { message: "Full-text search failed. Check search.db and available disk space." }
+    }
     let hits: Vec<std.json.Value> = []
-    for i in 0..results.len() {
-        let hit = results.at(i) ?? continue
+    loop {
+        let size = KcIndex.next(db.handle, mut db.buffer.view_of_mut())
+        if size == 0 { break }
+        if size < 0 { fail HistoryError { message: "Full-text search failed while reading results." } }
+        if size.to_u64() > db.buffer.len() { db.buffer = Vec.zeroed_u8(size.to_u64()); continue }
+        let hit = std.json.Value.parse_bytes(db.buffer[0..size.to_u64()]) ?? fail HistoryError { message: "Invalid search response" }
+        let snippet = history_snippet(json.str(hit, "body"), terms)
+        json.remove(mut hit, "body")
+        json.set(mut hit, "snippet", json.s(snippet))
         let prefix = "session://${json.str(hit, "session")}"
         json.set(mut hit, "uri", json.s("$prefix/event/${json.u64(hit, "event")}"))
         if json.u64(hit, "turn") > 0 { json.set(mut hit, "turn_uri", json.s("$prefix/turn/${json.u64(hit, "turn")}")) }

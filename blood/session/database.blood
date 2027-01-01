@@ -2,7 +2,8 @@ namespace sessions
 
 pub shareable extern service KcIndex {
     fn open(path: [u8], mode: i32) -> i64 = "kc_index_open"
-    fn search(handle: i64, term: [u8], limit: [u8], mut buffer: [u8]) -> i64 = "kc_index_search"
+    fn search(handle: i64, words: [u8], han: [u8], shorts: [u8], phrase: [u8], limit: [u8]) -> i32 = "kc_index_search"
+    fn next(handle: i64, mut buffer: [u8]) -> i64 = "kc_index_next"
     fn get(handle: i64, key: [u8], stamp: [u8], mut buffer: [u8]) -> i64 = "kc_index_get"
     fn put(handle: i64, key: [u8], stamp: [u8], body: [u8]) = "kc_index_put"
     fn close(handle: i64) = "kc_index_close"

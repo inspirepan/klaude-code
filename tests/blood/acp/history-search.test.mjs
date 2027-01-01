@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fixture, text } from "./harness.mjs";
 
@@ -53,11 +54,68 @@ test("search scopes saved history, supports short Chinese and literal punctuatio
   assert.equal((await search("新增唯一片段"))[0].event, 7);
   writeFileSync(path, jsonl(message("UserMessage", "替换整份记录")));
   assert.deepEqual(await search("缓存失效"), []);
+  assert.deepEqual(await search("缓存"), []);
   assert.equal((await search("替换整份", "--rebuild")).length, 1);
   renameSync(other, other + ".old");
   assert.deepEqual(await search("缓存失效", "--all"), []);
   renameSync(db, db + ".old");
   assert.equal((await search("替换整份"))[0].event, 1);
+});
+
+test("search upgrades the old index and ranks operator input above callbacks and delegated messages", async t => {
+  const c = await fixture(t);
+  const path = seed(c, "root");
+  const child = seed(c, "child");
+  writeFileSync(join(child, "..", "meta.json"), JSON.stringify({ id: "child", parent_session_id: "root", work_dir: c.cwd }));
+  const db = new DatabaseSync(join(c.configPath, "..", "search.db"));
+  db.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY,sid TEXT,event INTEGER,turn INTEGER,kind TEXT,body TEXT)");
+  db.close();
+  const callback = source => ({ type: "UserMessage", data: { source, parts: [text("缓存失效")] } });
+  appendFileSync(path, jsonl(callback("task_completion"), callback("peer_message"), message("UserMessage", "[T3 Code: 缓存失效]"),
+    message("AssistantMessage", "缓存失效"), { type: "UserMessage", data: { delegated_by: "parent", parts: [text("缓存失效")] } }));
+  for (const q of ["缓", "缓存", "缓存失效"]) {
+    const rows = await c.cli("search", q);
+    assert.equal(rows.length, 7);
+    assert.equal(rows[0].uri, "session://root/event/1");
+    assert.equal("body" in rows[0], false);
+    assert.deepEqual(await c.cli("search", q, "--limit", "1"), rows.slice(0, 1));
+  }
+});
+
+test("search intersects terms within an event and preserves literal phrases on request", async t => {
+  const c = await fixture(t);
+  const path = seed(c, "terms");
+  appendFileSync(path, jsonl(message("UserMessage", "过期时间都改成一年吧"),
+    message("UserMessage", "过期时间 改成一年"), message("UserMessage", "改成一年"),
+    message("UserMessage", "WebP 过期\n预览 v2"), message("UserMessage", "过。期 预览"),
+    message("UserMessage", "改成一年过期时间")));
+  const events = async (...args) => (await c.cli("search", ...args)).map(h => h.event).sort((a, b) => a - b);
+  assert.deepEqual(await events("过期时间 改成一年"), [7, 8, 12]);
+  assert.equal((await c.cli("search", "过期时间 改成一年"))[0].event, 8);
+  assert.deepEqual(await events("改成一年", "过期时间"), [7, 8, 12]);
+  assert.deepEqual(await events("--literal", "过期时间 改成一年"), [8]);
+  assert.deepEqual(await events("过期", "预览"), [10]);
+  assert.deepEqual(await events("过期", "webp", "V2"), [10]);
+  assert.deepEqual(await events("期", "WebP", "v3"), []);
+  assert.deepEqual(await events("v2"), [10]);
+  assert.deepEqual(await events("缓存", "后续问题"), []);
+});
+
+test("search shows all matched text in distant Unicode windows and keeps large results readable", async t => {
+  const c = await fixture(t);
+  const path = seed(c, "windows");
+  const long = "longPhrase".repeat(15);
+  const pad = "🧩段落".repeat(700);
+  appendFileSync(path, jsonl(message("AssistantMessage", pad + "useCloudAgentClient缓存" + pad + long + pad + "🚀"),
+    message("UserMessage", pad + "ΚΟΣΜΟΣ")));
+  assert.ok((await c.cli("search", "κοσμος"))[0].snippet.endsWith("ΚΟΣΜΟΣ"));
+  const [hit] = await c.cli("search", long, "缓存", "usecloudagentclient", "🚀");
+  assert.equal(hit.event, 7);
+  assert.match(hit.snippet, /useCloudAgentClient缓存/);
+  assert.ok(hit.snippet.includes(long));
+  assert.ok(hit.snippet.endsWith("🚀"));
+  assert.ok(hit.snippet.length < 500);
+  assert.doesNotMatch(hit.snippet, /�/);
 });
 
 test("Read resolves search hits, active turns and discovered skills in a mixed parallel batch", async t => {
