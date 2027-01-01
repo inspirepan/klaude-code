@@ -48,6 +48,22 @@ test "model panel keeps a stable frame across columns, capabilities and filters"
     }
 }
 
+test "Current shows the saved effort while the effort column previews changes" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
+        let _ = tui_picker_key(mut ui, .Right, 0)
+        let _ = tui_picker_key(mut ui, .Up, 0)
+        let lines = tui_roles_view(ui, TuiSize { cols: 108, rows: 24 })
+        let view = tui_session_plain(tui_plain(std.text.join(lines, "\n")))
+        assert view.contains("finder Sol high") && view.contains("› medium")
+        let row = json.parse(r#"{"role":"main","label":"GPT 6.3 Astra","effort":"medium"}"#)
+        for width in [31u64, 36u64, 42u64] {
+            let cell = tui_role_cell(.Plain, row, width, true, true)
+            assert tui_width(cell) == width && cell.contains("6.3 Astra") && cell.contains("medium")
+        }
+    }
+}
+
 test "role labels reflect active assignments until an updated binding arrives" {
     provide { std.sys.Host } {
         let ui = panel_fixture()

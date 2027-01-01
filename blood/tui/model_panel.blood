@@ -17,12 +17,16 @@ priv fn tui_model_heading(theme: TuiTheme, label: str, focused: bool, width: u64
 priv fn tui_role_cell(theme: TuiTheme, entry: std.json.Value, width: u64, focus: bool, chosen: bool) -> str {
     let role = role_label(json.str(entry, "role"))
     let name = tui_single(strings.or_else(json.first(entry, ["label", "base_selector", "selector"]), "—"))
-    let room = width.saturating_sub(15)
+    let effort = tui_single(json.str(entry, "effort"))
+    let available = width.saturating_sub(15)
+    let show_effort = effort != "" && available >= tui_width(effort) + 6
+    let room = if show_effort { available.saturating_sub(tui_max(6, tui_width(effort)) + 1) } else { available }
     if tui_width(name) > room {
         let parts = name.splitn(" ", 2)
         if parts.len() == 2 && tui_width(parts[1]) <= room { name = parts[1].clone() }
     }
-    let text = "${tui_pad(role, 13)}${tui_paint(theme, .Context, name)}"
+    let text = "${tui_pad(role, 13)}${tui_paint(theme, .Context, tui_pad(name, room))}"
+    if show_effort { text.push(" ${tui_paint(theme, .Grey, effort)}") }
     tui_model_cell(theme, text, width, focus, chosen)
 }
 
@@ -59,8 +63,8 @@ priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
     let column = picker.column
     let width = size.cols.saturating_sub(4)
     let wide = width >= 64
-    let role_width = if wide { tui_min(35, tui_max(25, width - 42)) } else { width }
-    let effort_width = if wide { 13u64 } else { width }
+    let role_width = if wide { tui_min(42, tui_max(31, width - 40)) } else { width }
+    let effort_width = if wide { if width < 76 { 10u64 } else { 13u64 } } else { width }
     let model_width = if wide { width - role_width - effort_width - 6 } else { width }
     let item = tui_chosen(picker)
     let levels: Vec<str> = []
