@@ -73,7 +73,7 @@ priv fn auth_token_failure(action: str, status: u64, data: std.json.Value) -> Au
     let code = json.str(json.get(data, "error"), "code")
     if code == "" { code = json.str(data, "error") }
     let message = "$action failed (HTTP $status)"
-    if !auth_terminal(code) && code != "invalid_client" { code = "" }
+    if !auth_terminal(code) && code != "invalid_client" && code != "unsupported_country_region_territory" { code = "" }
     if code != "" { message.push(": $code") }
     if action == "Token refresh" && auth_terminal(code) && status < 500 {
         message.push("\nChatGPT session is no longer valid. Log in again with 'klaude login chatgpt'.")
@@ -82,27 +82,27 @@ priv fn auth_token_failure(action: str, status: u64, data: std.json.Value) -> Au
 }
 
 priv fn auth_token_env() -> Vec<str> needs { std.sys.Env } {
-    auth_child_env([
-        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
-        "SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
-    ])
+    let env = auth_child_env(["SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE"])
+    env.append_move(kc.proxy_env())
+    env
 }
 
 priv fn auth_request(url: str, body: str, action: str) -> std.json.Value
-    needs { std.sys.Process, std.sys.Env } fails { AuthError } {
+    needs { kc.SystemProxy, std.sys.Process, std.sys.Env } fails { AuthError } {
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
     auth_exchange(url, body, action, auth_token_env(), stop)?
 }
 
 priv fn auth_exchange(url: str, body: str, action: str, env: Vec<str>, stop: std.tasks.CancelSource)
-    -> std.json.Value needs { std.sys.Process } fails { AuthError } {
+    -> std.json.Value needs { kc.SystemProxy, std.sys.Process } fails { AuthError } {
+    let request_env = kc.curl_env(url, env)
     let revoke = action == "Token revocation" || action == "OpenID discovery"
     let attempts: Vec<u64> = if revoke { [3u64] } else { [5u64, 5u64, 30u64] }
     for timeout in attempts {
         if stop.is_cancelled() { fail auth_error("$action interrupted.") }
         let cmd = std.sys.command("/usr/bin/curl")
-        cmd.env = .Some(env.clone())
+        cmd.env = .Some(request_env.clone())
         let limit = if revoke { 6u64 } else { timeout + 30 }
         cmd.args = [
             "-q", "--silent", "--proto", "=https", "--connect-timeout", "$timeout",

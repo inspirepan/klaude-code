@@ -31,7 +31,7 @@ test "auth selector matches the original key catalog, aliases, and logout source
 test "auth CLI confirms edits, rejects blank keys and cleans both legacy fields" {
     provide {
         std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture,
-        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess
+        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, kc.SystemProxy
     } {
         let home = "/fixture"
         std.sys.Fs.make_dir_all(home)?
@@ -60,7 +60,7 @@ test "auth CLI confirms edits, rejects blank keys and cleans both legacy fields"
 }
 
 test "auth Bedrock resolves only the configured profile, uses explicit keys first and fails closed" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess, kc.SystemProxy } {
         let home = "/fixture"
         std.sys.Fs.make_dir_all("$home/.aws")?
         let model = json.parse(r#"{"protocol":"bedrock","aws_profile":"work","aws_region":"eu-west-1"}"#)
@@ -90,7 +90,7 @@ test "auth Bedrock resolves only the configured profile, uses explicit keys firs
 test "auth imports only known environment keys and preserves saved providers and OAuth" {
     provide {
         std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture,
-        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess
+        std.sys.Tty.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, kc.SystemProxy
     } {
         let home = "/fixture"
         std.sys.Fs.make_dir_all(home)?

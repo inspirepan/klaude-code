@@ -150,7 +150,7 @@ priv fn auth_callback(browser: AuthBrowser, registration: AuthRegistration, star
 }
 
 priv fn auth_signin(home: str, browser: AuthBrowser, selected: std.json.Value) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env }
+    needs { std.sys.Stdio, std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env }
     fails { AuthError } {
     let host = auth_device_id(home)?
     let client = if selected.is_null() { AUTH_DYNAMIC } else { json.str(selected, "client_id") }

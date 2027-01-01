@@ -9,6 +9,7 @@ priv struct RetrievalJob {
     name: str
     args: std.json.Value
     config: std.json.Value
+    proxy: Vec<str>
     directory: str
     cancel: std.tasks.CancelSource
     cache: std.sync.Shared<std.sync.Mutex<RetrievalStore>>
@@ -20,12 +21,12 @@ priv struct RetrievalLive {
 }
 
 priv fn retrieval_worker(move job: RetrievalJob) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns } {
-    let RetrievalJob { name, args, config, directory, cancel, cache } = move job
+    needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns } {
+    let RetrievalJob { name, args, config, directory, proxy, cancel, cache } = move job
     defer std.tasks.CancelSource.close(move cancel)
     defer retrieval_release_cache(move cache)
     provide { Cache.Worker(cache, cancel) } {
-        retrieval_execute(name, args, config, directory)
+        retrieval_execute(name, args, config, directory, proxy)
     }
 }
 
@@ -47,7 +48,7 @@ pub fn Task.result(task: Task) -> std.json.Value {
 
 pub fn start(name: str, args: std.json.Value, config: std.json.Value, home: str)
     -> Task needs {
-        std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Dns, Cache,
+        std.sys.Threads, std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Dns, Cache,
     } {
     let _ = home
     let search: std.json.Value = if name != "WebSearch" { .Null } else if json.has(config, "error") {
@@ -55,7 +56,7 @@ pub fn start(name: str, args: std.json.Value, config: std.json.Value, home: str)
     } else { json.obj([("web_search", json.get(config, "web_search"))]) }
     let cancel = std.tasks.CancelSource.new()
     let job = RetrievalJob {
-        name: name.clone(), args: args.clone(), config: search, directory: directory(),
+        name: name.clone(), args: args.clone(), config: search, proxy: if name == "WebSearch" { kc.proxy_env() } else { [] }, directory: directory(),
         cancel: cancel.share(), cache: Cache.share(),
     }
     let spawned = std.sys.Thread.spawn(move job, retrieval_worker)

@@ -5,7 +5,7 @@ Package {
     toolchain: "0.0.26"
     ffi: Ffi {
         symbols: ["kc_tui_*", "kc_shell_*", "kc_peer_*", "kc_http_*", "kc_io_*", "kc_mcp_*", "kc_ws_*", "kc_index_*"]
-        common: Link { c_sources: ["net/transport.c", "llm/ws.c", "tui/terminal.c", "shell/posix.c", "peer/posix.c", "mcp/posix.c", "session/index.c"], libs: ["curl"] }
+        common: Link { c_sources: ["common/proxy.c", "net/transport.c", "llm/ws.c", "tui/terminal.c", "shell/posix.c", "peer/posix.c", "mcp/posix.c", "session/index.c"], libs: ["curl"] }
     }
     test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "vt", source: .Blood }]
     grants: [

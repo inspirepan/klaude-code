@@ -97,7 +97,7 @@ test "retrieval PDF is stored as bytes and cache-free, while text survives a sav
 
 test "retrieval public dispatch validates input and stops before any HTTP request" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed,
-        std.sys.Process.Test, Cache.Memory } {
+        kc.SystemProxy, std.sys.Process.Test, Cache.Memory } {
         let missing = retrieval_call("WebFetch", json.obj([]), json.obj([]), "/home")
         assert json.str(missing, "output_text") == "Invalid arguments:\n- url: Field required\nPlease fix the arguments and retry."
         let bad = retrieval_call("WebFetch", json.obj([("url", json.s("example.com"))]), json.obj([]), "/home")

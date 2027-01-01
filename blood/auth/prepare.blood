@@ -88,7 +88,7 @@ priv fn auth_profile(model: std.json.Value, token: str) -> std.json.Value {
 }
 
 priv fn auth_prepared(home: str, model: std.json.Value, token_url: str) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env } fails { AuthError } {
     match json.str(model, "protocol") {
         "bedrock" => {
             auth_bedrock(home, model)? ?? fail auth_error("AWS profile credentials require asynchronous resolution.")
@@ -99,6 +99,6 @@ priv fn auth_prepared(home: str, model: std.json.Value, token_url: str) -> std.j
 }
 
 pub fn prepare(home: str, model: std.json.Value) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env } fails { AuthError } {
     auth_prepared(home, model, AUTH_TOKEN_URL)?
 }

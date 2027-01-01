@@ -98,7 +98,7 @@ priv struct AuthAwsSlot {
 }
 
 priv fn AuthAwsSlot.poll(mut slot: AuthAwsSlot, mut wait: Wait) -> Option<std.json.Value>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
     let now = auth_now()
     if slot.worker is .Some(active) && active.thread.is_finished() {
         if move slot.worker.take() is .Some(done) {
@@ -128,7 +128,7 @@ priv fn AuthAwsSlot.poll(mut slot: AuthAwsSlot, mut wait: Wait) -> Option<std.js
 }
 
 priv fn auth_aws_poll(home: str, model: std.json.Value, mut wait: Wait) -> Option<std.json.Value>
-    needs { Refresh, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    needs { Refresh, std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
     if wait.generation == 0 {
         let local = auth_bedrock(home, model)?
         if local.is_some() { return local }

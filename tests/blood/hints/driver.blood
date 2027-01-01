@@ -110,7 +110,7 @@ priv fn trace_title(row: std.json.Value) -> std.json.Value {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live } {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, tui.KcTui, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
         defer net.KcIO.shutdown()
         hint_probe_stdio() catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 2 }
         0

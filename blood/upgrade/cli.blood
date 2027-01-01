@@ -24,7 +24,7 @@ priv fn upgrade_layout(root: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn upgrade_execute(check: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
     fails { UpgradeError, std.sys.IoError } {
     let exe = std.sys.Process.self_path()?
     let dir = std.path.parent(exe) ?? fail upgrade_error("Cannot resolve the executable directory.")
@@ -68,7 +68,7 @@ priv struct UpgradeArgs {
 }
 
 pub fn cli(args: Vec<str>, command: str = "upgrade") -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     let parsed = cli.parse<UpgradeArgs>(args) catch { usage => return kc.cli_error(command, move usage) }
     let page = UPGRADE_HELP.replace("klaude upgrade", "klaude $command")
     if kc.cli_info(command, parsed.opts, page) is .Some(code) { return code }

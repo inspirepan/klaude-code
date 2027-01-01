@@ -18,7 +18,7 @@ priv fn auth_probe_send(model: std.json.Value, port: u16) -> u8
 }
 
 priv fn probe_prepare(home: str, model: std.json.Value, token_url: str) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads, Refresh } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Threads, Refresh } fails { AuthError } {
     if json.str(model, "protocol") != "bedrock" { return auth_prepared(home, model, token_url)? }
     let wait = Wait {}
     let profile = model.clone()
@@ -28,8 +28,8 @@ priv fn probe_prepare(home: str, model: std.json.Value, token_url: str) -> std.j
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock,
-    std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process } {
+priv fn probe_main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, net.KcIO, std.sys.Threads, Refresh,
+    std.sys.Random, std.sys.Net, std.sys.Poll, kc.SystemProxy, std.sys.Process } {
     let home = kc.home()
     let port = std.num.parse_u16(std.sys.Env.var("TEST_AUTH_PORT") ?? "") ?? 0
     let callback = std.num.parse_u16(std.sys.Env.var("TEST_CALLBACK_PORT") ?? "") ?? 0
@@ -49,7 +49,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
         let request = std.json.Value.parse_bytes(bytes) ?? .Null
         let model = cfg.resolve_model(config, json.str(request, "selector"), "main")
         if model.is_null() { kc.err("No configured model."); return 1 }
-        let ready = provide { std.sys.Threads.Live, Refresh.Live } {
+        let ready = {
             probe_prepare(home, model, browser.token_url) catch {
                 err => { kc.err(err.message); return 1 },
             }
@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
         }
         if cmd == "send" {
             let model_port = std.num.parse_u16(std.sys.Env.var("TEST_MODEL_PORT") ?? "") ?? 0
-            return provide { net.KcIO } {
+            return {
                 defer net.KcIO.shutdown()
                 auth_probe_send(ready, model_port)
             }
@@ -76,4 +76,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs,
         }
     }
     cli(cmd, args, home, config)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, kc.SystemProxy, net.KcIO, std.sys.Threads.Live, Refresh.Live } { probe_main() }
 }

@@ -1,7 +1,7 @@
 namespace upgrade
 
 priv fn upgrade_pypi(prefix: str, check: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio }
+    needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Stdio }
     fails { UpgradeError, std.sys.IoError } {
     let data = upgrade_get("https://pypi.org/pypi/klaude-code/json", "Checking PyPI for klaude-code", 4_194_304)?
     let info = json.get(json.parse(data), "info")

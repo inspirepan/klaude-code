@@ -8,7 +8,7 @@ pub struct TerminalFeed {
 }
 
 pub bundle Engine = {
-    sessions.KcIndex,
+    sessions.KcIndex, kc.SystemProxy,
     std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio,
     std.sys.Threads, std.sys.Dns, peer.KcHost, net.KcIO, shell.KcShell, mcp.KcMcp, llm.KcWs, retrieval.Cache, auth.Refresh
 }

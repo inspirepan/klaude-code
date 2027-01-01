@@ -11,7 +11,7 @@ priv fn retrieval_test_join(mut task: Task) needs { std.sys.Clock, std.test.Asse
 }
 
 test "retrieval workers share a cache across fetch and search while exposing opaque handles" {
-    provide { std.sys.Host, std.sys.Threads.Live, Cache.Memory } {
+    provide { kc.SystemProxy, std.sys.Host, std.sys.Threads.Live, Cache.Memory } {
         let config = retrieval_test_config(["exa"])
         let jobs: Vec<Task> = []
         let url = "http://127.0.0.1/test"
@@ -39,7 +39,7 @@ test "retrieval workers share a cache across fetch and search while exposing opa
 }
 
 test "retrieval worker thread failures and blocked addresses are complete tool results" {
-    provide { std.sys.Host, Cache.Memory } {
+    provide { kc.SystemProxy, std.sys.Host, Cache.Memory } {
         let args = json.obj([("url", json.s("http://127.0.0.1/"))])
         let denied = provide { std.sys.Threads.Denied } { start("WebFetch", args, .Null, "/fixture") }
         assert poll(mut denied) && json.str(denied.result(), "status") == "error"

@@ -8,13 +8,15 @@ priv struct UpgradeRelease { version: str, name: str, url: str, newer: bool }
 
 priv fn upgrade_error(message: str) -> UpgradeError { UpgradeError { message: message.clone() } }
 
-priv fn upgrade_run(program: str, args: Vec<str>, action: str, seconds: u64 = 15) -> str
+priv fn upgrade_run(program: str, args: Vec<str>, action: str, seconds: u64 = 15, proxy: Vec<str> = []) -> str
     needs { std.sys.Process, std.sys.Env } fails { UpgradeError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.timeout_ns = seconds * 1_000_000_000
     let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
-    cmd.env = .Some(["PATH=$path", "HOME=${kc.home()}", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"])
+    let env: Vec<str> = ["PATH=$path", "HOME=${kc.home()}", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"]
+    env.append_move(proxy.clone())
+    cmd.env = .Some(move env)
     let out = std.sys.Process.run_status(cmd) catch {
         e => fail upgrade_error("$action: cannot run $program (${e.kind.message()})."),
     }
@@ -27,14 +29,14 @@ priv fn upgrade_run(program: str, args: Vec<str>, action: str, seconds: u64 = 15
 }
 
 priv fn upgrade_get(url: str, action: str, limit: u64, dest: str = "") -> str
-    needs { std.sys.Process, std.sys.Env } fails { UpgradeError } {
+    needs { kc.SystemProxy, std.sys.Process, std.sys.Env } fails { UpgradeError } {
     let seconds = if dest == "" { 15u64 } else { 180u64 }
     let args: Vec<str> = ["--disable", "--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https",
                           "--write-out", "%{stderr}%{http_code}", "--connect-timeout", "10",
                           "--max-time", "$seconds", "--max-filesize", "$limit"]
     if dest != "" { args.push("--output"); args.push(dest.clone()) }
     args.push(url.clone())
-    upgrade_run("curl", args, action, seconds + 2)?
+    upgrade_run("curl", args, action, seconds + 2, kc.curl_env(url, kc.proxy_env()))?
 }
 
 priv fn upgrade_platform(os: std.os.Os, arch: std.os.CpuArch) -> str fails { UpgradeError } {
@@ -79,7 +81,7 @@ priv fn upgrade_release(data: std.json.Value, platform: str, installed: str) -> 
     UpgradeRelease { version, name: name.clone(), url: "$base/$name", newer }
 }
 
-priv fn upgrade_git_check(root: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { UpgradeError } {
+priv fn upgrade_git_check(root: str) needs { kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { UpgradeError } {
     let history = upgrade_run("git", ["-C", root.clone(), "rev-list", "HEAD"], "Reading the local Git history")?
     let head = (history.split_once("\n") ?? fail upgrade_error("Cannot resolve local Git HEAD.")).before
     let remote = upgrade_get("$UPGRADE_API/$UPGRADE_REPO/git/ref/heads/main", "Checking origin/main", 1_048_576)?

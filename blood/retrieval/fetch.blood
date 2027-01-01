@@ -50,22 +50,22 @@ priv fn retrieval_fetch(args: std.json.Value, dir: str, send: RetrievalRequest -
 
 priv fn retrieval_call(name: str, args: std.json.Value, config: std.json.Value, home: str)
     -> std.json.Value needs {
-        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, Cache,
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, kc.SystemProxy, std.sys.Process, std.sys.Dns, Cache,
     } {
     let _ = home
-    retrieval_execute(name, args, config, directory())
+    retrieval_execute(name, args, config, directory(), kc.proxy_env())
 }
 
 pub fn directory() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows { std.sys.Env.var_non_empty("TEMP") ?? "/tmp" } else { "/tmp" }
 }
 
-priv fn retrieval_execute(name: str, args: std.json.Value, config: std.json.Value, dir: str)
-    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Dns, Cache } {
+priv fn retrieval_execute(name: str, args: std.json.Value, config: std.json.Value, dir: str, proxy: Vec<str>)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kc.SystemProxy, std.sys.Process, std.sys.Dns, Cache } {
     if Cache.cancelled() { return retrieval_cancelled() }
     match name {
-        "WebSearch" => retrieval_search(args, config) { request => retrieval_curl(request) },
-        "WebFetch" => retrieval_fetch(args, dir) { request => retrieval_curl(request) },
+        "WebSearch" => retrieval_search(args, config) { request => retrieval_curl(request, proxy) },
+        "WebFetch" => retrieval_fetch(args, dir) { request => retrieval_curl(request, proxy) },
         _ => retrieval_error("Unknown tool: $name"),
     }
 }

@@ -1,7 +1,7 @@
 namespace auth
 
 test "runtime auth releases the file lock on spawn failure and on timeout" {
-    provide { std.sys.Host, std.sys.Threads.Denied, Refresh.Live } {
+    provide { kc.SystemProxy, std.sys.Host, std.sys.Threads.Denied, Refresh.Live } {
         let root = std.r#test.TempDir.new_in("/tmp", "klaude-auth")?
         defer std.r#test.TempDir.close_quiet(move root)
         let home = root.path()

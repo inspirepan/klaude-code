@@ -64,7 +64,7 @@ test "upgrade rejects paths outside the managed package" {
 }
 
 test "upgrade locally validates arguments before any upgrade operation" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, kc.SystemProxy, std.sys.Process.Test, std.sys.Stdio.Capture } {
         assert cli(["--help"]) == 0
         assert cli(["-h"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("--check")
@@ -106,7 +106,7 @@ test "upgrade refuses a second installer before staging any files" {
         defer std.sys.Fs.close_quiet(move lock)
         std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
         let release = UpgradeRelease { version: "3.0.0", name: "fixture.tar.gz", url: "https://example.invalid", newer: true }
-        provide { std.sys.Process.Test } {
+        provide { kc.SystemProxy, std.sys.Process.Test } {
             let message = try { upgrade_install(root, release)?; "" } catch {
                 UpgradeError { message } => message,
                 _ => ?,

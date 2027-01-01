@@ -137,9 +137,16 @@ test "retrieval validates arguments before dispatch" {
 }
 
 test "retrieval keeps credentials out of command lines and redacts response echoes before caching" {
-    let command = retrieval_curl_command(30)
-    assert command.args == ["-q", "--config", "-"]
-    assert command.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    provide { kc.SystemProxy } {
+        let proxy: Vec<str> = ["https_proxy=http://localhost:8080"]
+        let request = RetrievalRequest { url: "https://localhost/test", headers: [] }
+        let search = retrieval_curl_command(request, proxy)
+        assert search.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "https_proxy=http://localhost:8080"])
+        request.fetch = true
+        let command = retrieval_curl_command(request, proxy)
+        assert command.args == ["-q", "--config", "-"]
+        assert command.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    }
     provide { std.sys.Clock.Fixed, Cache.Memory } {
         let requests = 0u64
         for _ in 0..2 {

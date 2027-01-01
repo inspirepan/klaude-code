@@ -44,7 +44,7 @@ priv fn auth_clear_session(mut store: std.json.Value, account: std.json.Value) {
 }
 
 priv fn auth_revoke(discovery: str, account: std.json.Value) -> bool
-    needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    needs { kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let origin = discovery.strip_suffix("/.well-known/openid-configuration") ?? return false
     let body = auth_form([("token", json.str(account, "refresh_token")), ("token_type_hint", "refresh_token"),
         ("client_id", json.str(account, "client_id"))])
@@ -67,7 +67,7 @@ priv fn auth_revoke(discovery: str, account: std.json.Value) -> bool
 }
 
 priv fn auth_signout(home: str, client: str, discovery: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env } fails { AuthError } {
     let lock = auth_lock(home)?
     defer std.sys.Fs.close_quiet(move lock)
     let store = auth_read(home)?

@@ -1,0 +1,25 @@
+namespace kc
+
+pub shareable extern service SystemProxy {
+    fn lookup(url: [u8], mut buf: [u8]) -> u64 = "kc_io_system_proxy"
+}
+
+pub fn proxy_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { env.push("$name=$value") }
+    }
+    env
+}
+
+pub fn curl_env(url: str, env: Vec<str>) -> Vec<str> needs { SystemProxy } {
+    let result = env.clone()
+    if !std.os.macos() { return result }
+    let buf = Vec.filled(1100, 0u8)
+    let n = SystemProxy.lookup(url, mut buf)
+    if n > 0 {
+        let key = if url.starts_with("https://") { "https_proxy" } else { "http_proxy" }
+        result.push("$key=${std.text.from_utf8_lossy(buf[..n])}")
+    }
+    result
+}

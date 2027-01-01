@@ -72,11 +72,15 @@ test "auth retries only preflight connection failures and redacts token errors" 
     let message = auth_token_failure("Token refresh", 401, rejected).message
     assert message.contains("refresh_token_invalidated") && message.contains("klaude login chatgpt")
     assert !message.contains("never-print-me")
+    let blocked = json.parse(r#"{"error":{"code":"unsupported_country_region_territory","message":"never-print-me"}}"#)
+    let denied = auth_token_failure("Token refresh", 403, blocked)
+    assert denied.message == "Token refresh failed (HTTP 403): unsupported_country_region_territory"
+    assert !auth_terminal(denied.code)
     assert !auth_token_failure("Token exchange", 503, json.obj([("error", json.s("never-print-me"))])).message.contains("never-print-me")
 }
 
 test "auth prepare pins the OAuth origin, respects logout and never leaks stored tokens on errors" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.SystemProcess, kc.SystemProxy } {
         let home = "/fixture"
         std.sys.Fs.make_dir_all(home)?
         let model = json.obj([("protocol", json.s("chatgpt_oauth")), ("base_url", json.s("http://invalid")), ("api_key", json.s("ignore"))])

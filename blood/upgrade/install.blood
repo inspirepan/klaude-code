@@ -85,7 +85,7 @@ priv fn upgrade_replace(root: str, temp: str, version: str)
 }
 
 priv fn upgrade_install(root: str, release: UpgradeRelease)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { UpgradeError, std.sys.IoError } {
+    needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { UpgradeError, std.sys.IoError } {
     let lock = std.sys.Fs.open(root, .Read)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {

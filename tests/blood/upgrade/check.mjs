@@ -32,7 +32,8 @@ const buildEnv = {
   BLOOD_CACHE_DIR: join(stage, 'cache'), ...frozenPackages, COPYFILE_DISABLE: '1',
   BLOOD_TOOLCHAIN: 'local', BLOOD_TOOLCHAIN_AUTO: '0',
 }
-const env = { HOME: home, PATH: tools, KLAUDE_ASSETS: join(prefix, 'share/klaude-code'), TAR_OPTIONS: '--help' }
+const proxy = { HTTPS_PROXY: 'http://localhost:9123', NO_PROXY: 'localhost' }
+const env = { HOME: home, PATH: tools, ...proxy, KLAUDE_ASSETS: join(prefix, 'share/klaude-code'), TAR_OPTIONS: '--help' }
 const run = (cmd, args, environment, expected = 0, cwd = stage) => {
   const p = spawnSync(cmd, args, { encoding: 'utf8', env: environment, cwd, timeout: 120_000 })
   if (p.error) throw p.error
@@ -63,12 +64,14 @@ try {
     cpSync(join(root, 'blood', part), join(source, part), { recursive: true })
   }
   put(join(source, 'package.blood'), read(join(root, 'blood/package.blood')).replace(
-    /^        common: Link .*$/m, '        common: Link { c_sources: [], libs: [] }'))
+    /^        common: Link .*$/m, '        common: Link { c_sources: ["common/proxy.c"], libs: [] }'))
   cpSync(join(here, 'driver.blood'), join(source, 'driver.blood'))
 
   put(join(tools, 'curl'), `#!/bin/sh
 set -eu
 [ "$1" = "--disable" ]
+[ "$HTTPS_PROXY" = "http://localhost:9123" ]
+[ "$NO_PROXY" = "localhost" ]
 out=
 while [ "$#" -gt 1 ]; do
     if [ "$1" = "--output" ]; then shift; out=$1; fi
@@ -139,7 +142,7 @@ exec /bin/cat "$HOME/history"
   const managedExe = join(managed, 'bin/klaude')
   const pypi = 'https://pypi.org/pypi/klaude-code/json'
   cpSync(prefix, managed, { recursive: true })
-  const wheelRun = (args, code = 0) => run(managedExe, args, { HOME: home, PATH: tools }, code)
+  const wheelRun = (args, code = 0) => run(managedExe, args, { HOME: home, PATH: tools, ...proxy }, code)
   const index = (version, name = 'klaude-code') => put(join(home, 'json'), JSON.stringify({ info: { name, version } }))
   const log = join(home, 'uv-log')
   put(log, '')

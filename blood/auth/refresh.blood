@@ -26,7 +26,7 @@ priv struct AuthWorker {
     stop: std.tasks.CancelSource
 }
 
-priv fn auth_worker(move job: AuthJob) -> RefreshResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn auth_worker(move job: AuthJob) -> RefreshResult needs { std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Clock } {
     let AuthJob { task, stop } = move job
     defer std.tasks.CancelSource.close(move stop)
     match move task {
@@ -40,7 +40,7 @@ priv fn auth_worker(move job: AuthJob) -> RefreshResult needs { std.sys.Fs, std.
 }
 
 priv fn auth_spawn(move task: AuthTask) -> AuthWorker from {}
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Threads } fails { AuthError } {
     let stop = std.tasks.CancelSource.new()
     let job = AuthJob { task, stop: stop.share() }
     match move std.sys.Thread.spawn(move job, auth_worker) {
@@ -77,7 +77,7 @@ priv fn auth_shutdown(move worker: Option<AuthWorker>) {
 }
 
 priv fn AuthPool.poll(mut pool: AuthPool, home: str, mut wait: Wait) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    needs { std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
     if pool.worker is .Some(job) && job.thread.is_finished() {
         if move pool.worker.take() is .Some(done) {
             pool.error = match move auth_join(move done) {
@@ -142,7 +142,7 @@ pub layer Refresh.Live: Refresh {
 pub enum Progress { Pending, Ready }
 
 pub fn poll(home: str, mut model: std.json.Value, mut wait: Wait) -> Progress
-    needs { Refresh, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
+    needs { Refresh, std.sys.Fs, std.sys.Clock, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Threads } fails { AuthError } {
     let protocol = json.str(model, "protocol")
     if protocol == "bedrock" {
         let .Some(resolved) = auth_aws_poll(home, model, mut wait)? else { return .Pending }

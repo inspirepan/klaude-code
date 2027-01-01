@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include <curl/curl.h>
+#include "../common/proxy.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -131,7 +131,8 @@ uint64_t kc_http_open(const unsigned char *url, size_t n, uint64_t timeout_s) {
     long timeout = timeout_s == 1200 ? 1200L : 300L;
     const char *cert_file = getenv("SSL_CERT_FILE");
     const char *cert_dir = getenv("SSL_CERT_DIR");
-    bool failed = (cert_file && *cert_file && curl_easy_setopt(e, CURLOPT_CAINFO, cert_file)) ||
+    bool failed = kc_curl_proxy(e, str) ||
+                  (cert_file && *cert_file && curl_easy_setopt(e, CURLOPT_CAINFO, cert_file)) ||
                   (cert_dir && *cert_dir && curl_easy_setopt(e, CURLOPT_CAPATH, cert_dir)) ||
                   curl_easy_setopt(e, CURLOPT_URL, str) ||
 #if LIBCURL_VERSION_NUM >= 0x075500

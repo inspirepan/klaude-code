@@ -1,4 +1,4 @@
-#include <curl/curl.h>
+#include "../common/proxy.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +53,8 @@ uint64_t kc_ws_open(const unsigned char *url, size_t n) {
     CURL *e = s->easy;
     const char *cafile = getenv("SSL_CERT_FILE");
     const char *capath = getenv("SSL_CERT_DIR");
-    int failed = curl_easy_setopt(e, CURLOPT_URL, target) ||
+    int failed = kc_curl_proxy(e, target) ||
+                 curl_easy_setopt(e, CURLOPT_URL, target) ||
                  (cafile && *cafile && curl_easy_setopt(e, CURLOPT_CAINFO, cafile)) ||
                  (capath && *capath && curl_easy_setopt(e, CURLOPT_CAPATH, capath)) ||
 #if LIBCURL_VERSION_NUM >= 0x075500

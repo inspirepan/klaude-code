@@ -109,19 +109,21 @@ priv fn retrieval_read_curl(mut child: std.sys.IoChild, fetch: bool, timeout: u6
     false
 }
 
-priv fn retrieval_curl_command(timeout: u64) -> std.sys.Command {
+priv fn retrieval_curl_command(req: RetrievalRequest, proxy: Vec<str>) -> std.sys.Command needs { kc.SystemProxy } {
     let command = std.sys.command(if std.os.target() is .Windows { "curl.exe" } else { "/usr/bin/curl" })
     command.args = ["-q", "--config", "-"]
-    command.timeout_ns = (timeout + 1) * 1_000_000_000
-    command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    command.timeout_ns = (req.timeout + 1) * 1_000_000_000
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+    if !req.fetch { env.append_move(kc.curl_env(req.url, proxy)) }
+    command.env = .Some(move env)
     command
 }
 
-priv fn retrieval_curl(req: RetrievalRequest) -> RetrievalResponse needs { std.sys.Process, std.sys.Clock, Cache } {
+priv fn retrieval_curl(req: RetrievalRequest, proxy: Vec<str>) -> RetrievalResponse needs { kc.SystemProxy, std.sys.Process, std.sys.Clock, Cache } {
     let .Some(input) = retrieval_curl_config(req) else {
         return RetrievalResponse { error: "Invalid HTTP request" }
     }
-    let command = retrieval_curl_command(req.timeout)
+    let command = retrieval_curl_command(req, proxy)
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     let child = std.sys.spawn_io(command, options) ?? return RetrievalResponse { error: "Could not start curl" }
