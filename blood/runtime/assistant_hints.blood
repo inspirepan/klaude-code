@@ -181,25 +181,27 @@ Rules:
 {user_messages}
 </user_messages>"#
 
-priv const HINT_PROMPT_SUGGESTION_PROMPT: str = r#"[SUGGESTION MODE: Predict the next message this user is likely to send in this chat.]
+priv const HINT_PROMPT_SUGGESTION_PROMPT: str = r#"[SUGGESTION MODE: Predict the next message this human user would naturally type next in this chat.]
 
-Use the conversation to understand the user's current goal, what has just been completed, and what remains unresolved. Pay particular attention to the user's recent messages, wording, preferences, and constraints.
+Step into the user's shoes right after reading the assistant's last reply. Write the single message they would most likely fire off next—like a real person chatting, not a spec or a polite template.
 
-Write one complete message in the user's language and voice, ready to send. Preserve their terminology, file names, and other concrete references. Include scope restrictions when they are supported by the conversation and make the message more useful.
+Make it feel alive and human:
+- Match the user's language, tone, and rhythm (casual, direct, curious, or lightly playful/witty when the vibe fits—never stiff, corporate, or try-hard).
+- Pick up naturally from the conversation: preserve concrete file names, commands, or terminology when relevant, and lean into the real next move—run tests, tweak a detail, dig into a hunch, commit, or push the idea one step further.
+- Keep it crisp and ready to hit send: one short plain-text line (typically 4-20 words, or one punchy sentence in CJK), with no line breaks, lists, or markdown.
 
-Use the length needed to express the likely intent naturally. Prefer concise wording, but do not omit useful details just to make the message shorter. Multiple sentences are fine when needed; write one plain-text paragraph without line breaks, lists, or formatting.
+Do not speak as the assistant, do not call tools, do not repeat a completed request, and do not give hollow praise like "thanks" or "looks good".
 
-Predict what this user would say, rather than recommending what they should do. A natural next message may continue a discussion, ask a specific question, request an implementation, or finish the current task. Do not assume the user agrees with a proposal merely because it was presented.
+Reply [DONE] only if there is genuinely no natural follow-up (for example, an unresolved error that the user needs to inspect first). Do not give up just because more than one reply is possible—pick the single most natural, engaging one.
 
-Do not introduce new goals, invent preferences or decisions, repeat a completed request, or speak as the assistant. Avoid generic praise, thanks, and vague suggestions that do not identify a concrete next step.
-
-If several substantially different replies are equally plausible, the user needs to assess the result, or there is not enough evidence for a useful prediction, return exactly [DONE]. Also return [DONE] when an error or misunderstanding leaves the next step unclear.
-
-Output only the predicted user message or [DONE]. No quotes, explanation, or leading label."#
+Output ONLY the predicted user message or [DONE]. No quotes, labels, or explanations."#
 
 priv const HINT_QUOTES: str = "\"'\u{60}“”‘’"
+priv const HINT_LABEL: str = r#"(?i)^(?:suggestion|prediction|next|user|me|建议|预测)\s*[:：]\s*"#
+priv const HINT_DONE: str = r#"(?i)^(?:\[\s*done\s*\]|none|no\s+suggestions?|nothing(?:\s+to\s+suggest)?|n/a)[.!。！…]*$"#
+priv const HINT_MARKDOWN_PREFIX: str = r#"^[-#>|]\s"#
 priv const HINT_EVALUATIVE: str = r#"(?i)\b(thanks?|thank you|looks good|sounds good|that works|that worked|nice|great|perfect|awesome|excellent)\b"#
-priv const HINT_ASSISTANT: str = r#"(?i)^(let me\b|i'?ll\b|i'?ve\b|i'?m\b|i can\b|i would\b|i think\b|i notice\b|here'?s\b|here is\b|here are\b|that'?s\b|this is\b|this will\b|you can\b|you should\b|you could\b|sure,|of course|certainly)"#
+priv const HINT_ASSISTANT: str = r#"(?i)^(let me\b|i'?ll\b|i'?ve\b|i'?m\b|i can\b|i would\b|i think\b|i notice\b|here'?s\b|here is\b|here are\b|that'?s\b|this is\b|this will\b|you can\b|you should\b|you could\b|sure,|of course|certainly|我来|让我|我可以|你可以|您可以|好的，我|没问题，我)"#
 
 priv fn hint_match(pattern: str, text: str) -> bool {
     let matcher = regex.Matcher.compile(pattern, .{}) catch { regex.Refused { .. } => return false }
@@ -207,10 +209,18 @@ priv fn hint_match(pattern: str, text: str) -> bool {
 }
 
 priv fn hint_suggestion(raw: str) -> str {
-    let text = std.text.trim_matches(raw.trim(), HINT_QUOTES)
-    if text == "" || hint_match(r#"(?i)^\s*\[\s*done\s*\]\s*$"#, text) { return "" }
-    if text.contains("\n") || text.contains("*") || hint_match(HINT_EVALUATIVE, text) || hint_match(HINT_ASSISTANT, text) { return "" }
+    let unlabeled = strings.substitute(HINT_LABEL, raw.trim(), "")
+    let text = std.text.trim_matches(unlabeled.trim(), HINT_QUOTES).trim()
+    if text == "" || hint_match(HINT_DONE, text) { return "" }
+    if text.contains("\n") || text.contains("*") || hint_match(HINT_MARKDOWN_PREFIX, text)
+        || hint_match(HINT_EVALUATIVE, text) || hint_match(HINT_ASSISTANT, text) { return "" }
     text
+}
+
+priv fn hint_repeats_last_user(meta: std.json.Value, text: str) -> bool {
+    let users = json.strings(meta, "user_messages")
+    if users.is_empty() { return false }
+    users[users.len() - 1].trim().lower() == text.trim().lower()
 }
 
 priv fn hint_title(raw: str) -> str {
@@ -261,11 +271,7 @@ pub fn hint_fast_model(config: std.json.Value, parent: std.json.Value) -> std.js
     cfg.role_model(config, "fast", parent)
 }
 
-priv fn hint_can_suggest(history: Vec<std.json.Value>, model: std.json.Value) -> bool {
-    let protocol = json.str(model, "protocol")
-    let thinking = json.get(model, "thinking")
-    if (protocol == "anthropic" || protocol == "bedrock") && json.str(thinking, "type") == "enabled"
-        && json.u64(thinking, "budget_tokens") >= 4096 { return false }
+priv fn hint_can_suggest(history: Vec<std.json.Value>, _model: std.json.Value) -> bool {
     let scan = sessions.scan(history)
     let count = 0u64
     let index = 0u64
@@ -284,7 +290,7 @@ priv fn hint_can_suggest(history: Vec<std.json.Value>, model: std.json.Value) ->
 priv fn Chat.suggestion_request(c: Chat) -> flow.ModelInput {
     let messages = ctx.project(c.session.history, -1)
     messages.push(sessions.text_message("user", HINT_PROMPT_SUGGESTION_PROMPT))
-    flow.ModelInput { messages, prompt: c.run.prompt.clone(), max_tokens: 4096 }
+    flow.ModelInput { messages, prompt: c.run.prompt.clone() }
 }
 
 @derive(Copy, Eq)
@@ -428,7 +434,7 @@ pub fn Chat.poll_hints(mut c: Chat, config: std.json.Value) needs { Engine } {
     c.aux.hints.suggestion.close()
     if json.has(reply, "error") { return }
     let text = hint_suggestion(aux_text(reply))
-    if text == "" { return }
+    if text == "" || hint_repeats_last_user(c.session.meta, text) { return }
     c.session.remember(envelope("PromptSuggestionEntry", json.obj([("text", json.s(text)), ("created_at", json.s(kc.iso()))])))
     if c.session.fault == "" { c.show_suggestion(text) }
 }

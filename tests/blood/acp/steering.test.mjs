@@ -104,7 +104,7 @@ for (const [mode, native, levels, effort] of [
     await turn("first");
     const main = await turn("second");
     const hint = await c.model();
-    for (const key of ["model", "prompt_cache_key", "instructions", "tools", "reasoning"]) {
+    for (const key of ["model", "prompt_cache_key", "instructions", "tools", "reasoning", "max_output_tokens"]) {
       assert.deepEqual(hint.body[key], main[key]);
     }
     assert.deepEqual(hint.body.input.slice(0, main.input.length), main.input);
