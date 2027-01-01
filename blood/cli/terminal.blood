@@ -3,7 +3,6 @@ namespace klaude
 priv struct Startup {
     alt: bool = true
     debug: bool = false
-    vanilla: bool = false
     row: std.json.Value = .Null
     model: str = ""
 }
@@ -100,11 +99,10 @@ priv fn startup(home: str, cwd: str, args: StartupArgs, mut settings: cfg.Watch)
     if args.latest { row = sessions.recent(sessions.list(home), cwd) }
     if json.has(settings.config, "error") { fail StartupExit { message: json.str(settings.config, "error") } }
     if model == "" { model = startup_model(mut settings, row)? }
-    Startup { alt: args.alt, debug: args.debug, vanilla: args.vanilla, row, model }
+    Startup { alt: args.alt, debug: args.debug, row, model }
 }
 
 priv fn begin_ui(mut live: runtime.Live, mut locks: sessions.Locks, opts: Startup, cwd: str) -> u8 needs { App } {
-    live.vanilla = opts.vanilla
     live.default_model = opts.model.clone()
     let row = opts.row
     let meta = if row.is_null() { sessions.new(kc.id(), cwd, kc.now()) } else { row.clone() }
@@ -145,7 +143,6 @@ priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
         side: c.aux.questions.map { item => item.question.clone() }, recapping: c.aux.recap.client.active(),
         title: json.str(c.session.meta, "title"), name: json.str(c.session.meta, "name"),
         usage: c.session.projection.usage(), has_messages: !c.session.history.is_empty(),
-        vanilla: c.session.vanilla
     }
     for row in c.inbox.steer {
         if row.input.from_user() && row.input.text != "" { state.steer.push(row.input.text.clone()) }

@@ -89,7 +89,6 @@ priv fn tui_resume_target(ui: Tui) -> str {
     if json.has(ui.status, "alt_screen") && !json.bool(ui.status, "alt_screen") {
         argv.push(std.enc.base64_str("--no-alt-screen", .Standard))
     }
-    if ui.live.vanilla { argv.push(std.enc.base64_str("--vanilla", .Standard)) }
     if json.bool(ui.status, "debug") { argv.push(std.enc.base64_str("--debug", .Standard)) }
     "argv=${std.text.join(argv, ",")}:cwd=${std.enc.base64_str(ui.work_dir, .Standard)}"
 }

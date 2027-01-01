@@ -14,7 +14,7 @@ pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value
     let provider = if surface == .Child && live.index(json.str(fresh, "parent_session_id")) is .Some(parent) {
         json.str(live.chats[parent].model.current, "provider_name")
     } else { "" }
-    let chat = chat_load(live.home, fresh, surface, live.settings.config, live.vanilla, provider)
+    let chat = chat_load(live.home, fresh, surface, live.settings.config, provider)
     if surface == .Acp { chat.acp.sid = id.clone() }
     chat.jobs.tasks = tasks.load(chat.session.dir, id, true) catch {
         std.sys.IoError { kind, path } => {

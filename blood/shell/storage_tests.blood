@@ -34,12 +34,12 @@ test "A foreground shell round-trips through a disk snapshot with identical tool
         let args = json.obj([("command", json.s("printf 'A🦋B'; exit 9")), ("description", .Null), ("timeout_ms", .Null)])
         let task = start(args, tmp.path(), session)
         shell_test_join(mut task)
-        let wire = snapshot(task)
+        let wire = snapshot_wire(task.snapshot)
         let path = "$session/shell_tasks/${task.snapshot.task_id}.json"
         std.sys.write_text(path, wire.encode())?
         let saved = json.parse(std.sys.Fs.read_text(path)?)
         let .Some(restored) = restore(saved, session) else { assert false; return }
-        assert snapshot(restored) == wire && restored.snapshot == task.snapshot
+        assert snapshot_wire(restored.snapshot) == wire && restored.snapshot == task.snapshot
         assert restored.snapshot.status == .Failed && restored.snapshot.description == ""
         assert tool_result(restored) == tool_result(task)
         let result = tool_result(restored) ?? .Null
@@ -63,7 +63,7 @@ test "A serialized live task carries no process authority or runtime bookkeeping
         let task = start(args, tmp.path(), session)
         shell_test_ready(task)
         task.agent_task = "private-agent"
-        let raw = snapshot(task)
+        let raw = snapshot_wire(task.snapshot)
         assert json.keys(raw).len() == 14 && !raw.encode().contains("private-agent")
         assert json.get(raw, "exit_code").is_null() && json.get(raw, "reason").is_null() && json.get(raw, "ended_at").is_null()
         let .Some(handle) = task.worker else { assert false; return }
@@ -89,14 +89,14 @@ test "Restored shell tasks ignore untrusted PIDs and paths and never follow syml
         let actual = task.snapshot.output_path
         let foreign = tmp.join("foreign.log")?
         std.sys.write_text(foreign, "external-output")?
-        let record = snapshot(task)
+        let record = snapshot_wire(task.snapshot)
         json.set(mut record, "output_path", json.s(foreign))
         json.set(mut record, "pid", json.u(std.sys.Process.pid().to_u64()))
         json.set(mut record, "status", json.s("running"))
         json.set(mut record, "_shell", json.u(999))
         json.set(mut record, "api_key", json.s("fake-secret"))
         let .Some(restored) = restore(json.parse(record.encode()), session) else { assert false; return }
-        assert !snapshot(restored).encode().contains("fake-secret")
+        assert !snapshot_wire(restored.snapshot).encode().contains("fake-secret")
         assert restored.worker is .None && restored.recorded && restored.recovered_active
         assert restored.snapshot.status == .Lost
         assert restored.snapshot.exit_code is .None
@@ -117,14 +117,7 @@ test "Restored shell tasks ignore untrusted PIDs and paths and never follow syml
         let failed = restored.output(0, 100)
         assert failed is .Error(_)
         assert json.keys(shell_output_wire(restored.snapshot, failed)) == ["error"]
-        let tasks: Vec<Task> = [restored]
-        let request = shell_test_request("output", tasks[0])
-        let response = shell_manage(request, mut tasks)
-        assert json.str(response, "status") == "error"
-        assert !response.encode().contains("external-output")
-        let list = shell_manage(json.obj([("action", json.s("list"))]), mut tasks)
-        assert json.str(list, "output_text").contains("not a successful completion")
-        assert !json.str(list, "output_text").contains("session_id")
+        assert !shell_output_wire(restored.snapshot, failed).encode().contains("external-output")
     }
 }
 

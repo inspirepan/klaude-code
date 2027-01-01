@@ -154,17 +154,15 @@ test "legacy signed ranges are preserved until a valid page fills the remaining 
     }
 }
 
-test "terminal shell pages from both managers acknowledge only gap-free coverage" {
+test "terminal shell pages through both tool names acknowledge only gap-free coverage" {
     provide { std.sys.Clock.Fixed } {
         let snapshot = shell.Snapshot { task_id: "s", session_id: "owner", command: "cmd", work_dir: "/repo",
             background: true, status: .Completed, output_path: "/log", exit_code: .Some(0) }
         let list: Vec<Record> = []
         assert record_shell(mut list, snapshot) == .Some(0)
-        let data = json.obj([("ui_extra", json.obj([
-            ("tasks", json.arr([shell.snapshot_wire(snapshot)])), ("action", json.s("output")),
-            ("next_offset", json.u(6)), ("truncated", json.b(false)),
-        ]))])
-        shell_output_receipt(mut data, 3)
+        let legacy = parse_tool(json.parse(r#"{"action":"output","task_id":"s","offset":3}"#), true)?
+        let last = shell.OutputPage { output: "乙", next_offset: 6, truncated: false }
+        let data = tool_result(manage(mut list, "owner", legacy, 0, false, .Some(.Page(last))))
         let rows: Vec<std.json.Value> = [tasks_event("ToolResultMessage", data)]
         assert reconcile(mut list, rows) == [0u64] && !list[0].result_read
         assert pending_indices(list) == [0u64]

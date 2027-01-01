@@ -106,8 +106,6 @@ priv const PROMPT_COMMANDS: str = r##"{
   "jj": "jujutsu - Git-compatible version control system"
 }"##
 
-priv const PROMPT_VANILLA_SYSTEM: str = r##"You are Klaude, an agent running in the user's terminal."##
-
 priv const PROMPT_FALLBACK_DECISION_TREE: str = r##"- Omit `model` for specialized agents; their configured defaults are chosen for their roles. Pick a model only for `general-purpose` and `general-purpose-fork-context`.
 - If the user asks for a specific model or provider, pass that selector exactly."##
 
@@ -115,23 +113,11 @@ priv const PROMPT_AUTONOMY: str = r##"<system-reminder>
 You are running unattended. Resolve minor ambiguities with safe assumptions. If a decision needs authorization or user input, leave that action pending, complete independent work, and report what is needed.
 </system-reminder>"##
 
-priv const PROMPT_PEER_INST: str = r##"- Work independently. Put findings and handoffs in your final report. Use MessagePeer only when one owner must act before you finish. For a decision or interface affecting several teammates, post once on PostBoard. Read relevant posts when a title arrives. Skip progress updates, acknowledgments and duplicate DMs."##
+priv const PROMPT_PEER_INST: str = r##"- Keep routine progress and findings for the final report. Use MessagePeer for immediate dependencies and PostBoard for shared decisions."##
 
-priv const PROMPT_BACKGROUND_INST: str = r##"- Use Agent for delegation and ManageTasks for follow-ups, not a nested klaude command. Assign clear ownership, shared interfaces and decision boundaries up front. Request early contact only for dependencies or blockers. Reports arrive automatically. Continue independent work or use ManageTasks wait_any when blocked. Use list only for discovery. Verify required results before finishing."##
+priv const PROMPT_BACKGROUND_INST: str = r##"- Delegate through Agent. Assign distinct scopes and agree on shared interfaces. Check required results before finishing."##
 
-priv const PROMPT_PARALLEL_TOOL_CALLS_INST: str = r##"- Group independent tool calls when useful."##
-
-priv const PROMPT_PREFER_TOOL_OVER_SPECULATION_INST: str = r##"- Inspect the relevant code before making claims about it."##
-
-priv const PROMPT_BASH_SPECIALIZED_TOOL_INST: str = r##"- Prefer dedicated file tools for operations they support."##
-
-priv const PROMPT_AGENT_FINDER_INST: str = r##"- Handle focused lookups directly. Use type="finder" for broad searches that benefit from isolated context, or independent investigations that can run in parallel. Give each a distinct scope."##
-
-priv const PROMPT_EDIT_VALIDATION_LOOP_INST: str = r##"- Verify the change with relevant tests or a direct check of the affected behavior. Report any material verification gap."##
-
-priv const PROMPT_AGENT_REVIEW_INST: str = r##"- Follow explicit review requirements. When independent review would reduce material risk, use type="code-reviewer" for behavior or type="code-maintenance-reviewer" for maintainability. Run both in parallel if both perspectives matter. Skip routine delegation for small, low-risk edits."##
-
-priv const PROMPT_EXTERNAL_REFS_INST: str = r##"- When local evidence cannot settle an external dependency or API question, check primary sources."##
+priv const PROMPT_EDIT_VALIDATION_LOOP_INST: str = r##"- Verify changes with relevant tests or a direct check. Report material gaps."##
 
 priv const PROMPT_SUB_AGENT_RESULT_PROMPT: str = r##"Return your findings in the final assistant response. It is delivered automatically to the parent as the task result."##
 

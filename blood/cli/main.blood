@@ -11,7 +11,6 @@ Options:
   -r, --resume [ID]    Select saved history, or resume by id/name
   -m, --model [MODEL]  Choose a model (see `klaude models`)
       --skill          Print the CLI guide for coding agents
-      --vanilla        Basic tools only, without system prompts
       --no-alt-screen  Keep the transcript in shell scrollback on exit
       --alt-screen     Restore the original shell screen on exit (default)
   -d, --debug          Enable debug logging

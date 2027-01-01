@@ -13,12 +13,12 @@ async function invoke(c, sid, stream, id, name, args) {
   return c.model();
 }
 
-async function start(t, command, background = true) {
+async function start(t, command, background = true, before = "") {
   const c = await fixture(t);
   const sid = await c.session();
   await c.reply(c.prompt(sid, "run"));
   const stream = await invoke(c, sid, await c.model(), "launch", "Bash", {
-    command: background ? "while [ ! -f release ]; do sleep 0.02; done; " + command : command,
+    command: background ? before + "while [ ! -f release ]; do sleep 0.02; done; " + command : command,
     description: "audit job", run_in_background: background, timeout_ms: 30000, wait_ms: 10000,
   });
   const task_id = reply(stream, "launch").match(/Shell task (\S+) is running/)?.[1];
@@ -61,10 +61,10 @@ test("a failed idle shell reports the tail once, keeps pages readable and surviv
   assert.equal(report.task_response.delivery_id, null);
   const text = report.parts[0].text;
   assert.ok(text.includes(task_id) && text.length < 900);
-  assert.match(text, /Status: failed[\s\S]*Exit code: 7[\s\S]*最后一行[\s\S]*ManageShell/);
+  assert.match(text, /Status: failed[\s\S]*Exit code: 7[\s\S]*最后一行[\s\S]*ManageTasks/);
   assert.match(JSON.stringify(next.body.messages), /最后一行/);
-  const page = await invoke(c, sid, next, "page", "ManageShell", { action: "output", task_id });
-  assert.match(reply(page, "page"), /next_offset=8192; truncated=true[\s\S]*start/);
+  const page = await invoke(c, sid, next, "page", "ManageTasks", { action: "output", task_id });
+  assert.match(reply(page, "page"), /start[\s\S]*next_offset=8192; truncated=true/);
   const last = await invoke(c, sid, page, "last", "ManageTasks", {
     action: "output", task_id, message: null, view: "result", status: null, offset: 8192, limit: 5000, wait_ms: 1000,
   });
@@ -79,14 +79,17 @@ test("a failed idle shell reports the tail once, keeps pages readable and surviv
   assert.equal(reports(resumed, sid).length, 1);
 });
 
-for (const [action, limit, count] of [["output", 4000, 0], ["output", 3, 1], ["wait", 2000, 1]]) {
-  test(`ManageShell ${action} limit=${limit} receives ${count} shell callbacks`, async t => {
+for (const [name, action, limit, count] of [
+  ["ManageTasks", "output", 4000, 0], ["ManageTasks", "output", 3, 1], ["ManageTasks", "wait", 2000, 0],
+  ["ManageShell", "output", 4000, 0], ["ManageShell", "wait", 2000, 1],
+]) {
+  test(`${name} ${action} limit=${limit} receives ${count} shell callbacks`, async t => {
     const { c, sid, stream, task_id, release } = await start(t, "printf finished");
     await release();
-    const next = await invoke(c, sid, stream, "inspect", "ManageShell", {
+    const next = await invoke(c, sid, stream, "inspect", name, {
       action, task_id, offset: 0, limit, wait_ms: 10000,
     });
-    assert.match(reply(next, "inspect"), /completed, exit 0/);
+    assert.match(reply(next, "inspect"), /Status: completed[\s\S]*Exit code: 0/);
     assert.equal(reports(c, sid).length, count);
     if (count) assert.match(reports(c, sid)[0].data.parts[0].text, /finished[\s\S]*Complete report/);
     else assert.match(reply(next, "inspect"), /finished/);
@@ -105,7 +108,7 @@ test("identical failures skip execution and approval, retain pairing and reset o
   const sid = await c.session();
   await c.reply(c.prompt(sid, "bad input"));
   const args = { action: "wait", task_id: "", offset: 0, limit: 2000, wait_ms: 10000 };
-  const name = "ManageShell";
+  const name = "ManageTasks";
   let r = await c.model();
   for (const id of ["first", "second"]) {
     r = await invoke(c, sid, r, id, name, args);
@@ -113,7 +116,7 @@ test("identical failures skip execution and approval, retain pairing and reset o
   }
   r.tools({ id: "skip", name, args });
   r = await c.model();
-  assert.match(reply(r, "skip"), /Skipped ManageShell/);
+  assert.match(reply(r, "skip"), /Skipped ManageTasks/);
   r.tools({ id: "halt", name, args });
   await c.idle(sid, "error");
   assert.deepEqual(c.ledger(sid).filter(e => e.type === "ToolResultMessage").map(e => e.data.call_id),
@@ -128,7 +131,7 @@ test("identical failures skip execution and approval, retain pairing and reset o
 
 test("a live read preserves completion and new shell evidence resets repeated failures", async t => {
   const { c, sid, stream, task_id, release } = await start(t, "printf evidence");
-  let r = await invoke(c, sid, stream, "live", "ManageShell", {
+  let r = await invoke(c, sid, stream, "live", "ManageTasks", {
     action: "output", task_id, offset: 0, limit: 5000, wait_ms: 1000,
   });
   assert.match(reply(r, "live"), /running/);
@@ -200,3 +203,16 @@ for (const name of ["ManageTasks", "ManageShell"]) {
     await c.idle(sid, "end_turn", from);
   });
 }
+
+test("ManageTasks stops background Bash, keeps its log and suppresses the callback", async t => {
+  const { c, sid, stream, task_id } = await start(t, "printf unreachable", true, "printf ready; ");
+  await c.wait("first log entry", () => c.updates(sid, "terminal_output_chunk").some(u => u.terminalId === task_id));
+  const stopped = await invoke(c, sid, stream, "stop", "ManageTasks", { action: "stop", task_id });
+  assert.match(reply(stopped, "stop"), /Status: stopped/);
+  const page = await invoke(c, sid, stopped, "log", "ManageTasks", { action: "output", task_id });
+  assert.match(reply(page, "log"), /Status: stopped/);
+  assert.match(reply(page, "log"), /Output:\nready\nnext_offset=5; truncated=false/);
+  page.finish("done");
+  await c.idle(sid);
+  assert.equal(reports(c, sid).length, 0);
+});

@@ -8,6 +8,7 @@ pub enum View { Status, Result }
 
 pub struct Command {
     pub action: Operation
+    pub shell_only: bool = false
     pub task_id: str = ""
     pub message: str = ""
     pub status: Option<Status> = .None
@@ -73,8 +74,19 @@ priv fn tasks_parse(args: std.json.Value, tool: bool) -> Command fails { ParseEr
     command
 }
 
-pub fn parse_tool(args: std.json.Value) -> Command fails { ParseError } {
-    let cmd = tasks_parse(args, true)?
+pub fn parse_tool(args: std.json.Value, legacy_shell: bool = false) -> Command fails { ParseError } {
+    let cmd = if legacy_shell {
+        let input = args.clone()
+        match json.str(args, "action") {
+            "wait" => json.set(mut input, "view", json.s("status")),
+            "output" => json.set(mut input, "view", json.s("result")),
+            "list" | "stop" => (),
+            _ => fail ParseError { message: "Use ManageTasks for Agent and Bash tasks" },
+        }
+        let legacy = tasks_parse(input, true)?
+        legacy.shell_only = true
+        legacy
+    } else { tasks_parse(args, true)? }
     if cmd.action == .List { cmd.limit = .Some(std.num.min(cmd.limit ?? 20, 20)) }
     else if cmd.action is .Output | .Wait && cmd.limit.is_none() { cmd.limit = .Some(8192) }
     cmd

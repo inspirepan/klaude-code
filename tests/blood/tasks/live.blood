@@ -46,7 +46,7 @@ priv fn test_follow_up(mut live: Live, mut locks: sessions.Locks, replies: Vec<s
         live.collect(mut locks)
     }
     let shells: Vec<std.json.Value> = []
-    for job in live.chats[j].jobs.shells { shells.push(shell.snapshot(job)) }
+    for job in live.chats[j].jobs.shells { shells.push(shell.snapshot_wire(job.snapshot)) }
     json.obj([("response", tasks.wire(response)), ("busy", tasks.wire(busy)), ("kept", json.b(kept)), ("shells", json.arr(shells))])
 }
 
@@ -77,7 +77,6 @@ priv fn test_branch(mut live: Live, mut locks: sessions.Locks, mode: str) -> std
 priv fn test_owner(mut live: Live, mut locks: sessions.Locks, input: std.json.Value) -> std.json.Value needs { Engine } {
     let meta = sessions.new(json.str(input, "owner"), json.str(input, "work_dir"), kc.now())
     json.set(mut meta, "unattended", json.b(true))
-    json.set(mut meta, "vanilla", json.b(true))
     json.set(mut meta, "prompt_cache_key", json.s("lineage"))
     let error = live.open(mut locks, meta, .Headless)
     if error != "" { return rpc.failure(error) }
@@ -146,7 +145,7 @@ pub fn main() -> u8 {
         let home = kc.home()
         let locks = sessions.new_locks()
         defer sessions.unlock_all(move locks)
-        let live = Live { home: home.clone(), settings: cfg.watch(home), peer: peer.start(home), vanilla: true }
+        let live = Live { home: home.clone(), settings: cfg.watch(home), peer: peer.start(home) }
         cfg.saved(mut live.settings, json.get(input, "config"))
         live.default_model = json.str(input, "default_model")
         let result = test_owner(mut live, mut locks, input)

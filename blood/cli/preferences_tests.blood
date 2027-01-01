@@ -45,7 +45,7 @@ priv fn tui_preference_fixture() -> runtime.Live
     let home = "/fixture"
     let live = runtime.Live { home: home.clone(), settings: cfg.watch(home), peer: peer.Server.new(home) }
     let meta = sessions.new("s", "/work", kc.now())
-    live.chats.push(runtime.chat_load("/fixture", meta, .Terminal, config, false))
+    live.chats.push(runtime.chat_load("/fixture", meta, .Terminal, config))
     live
 }
 

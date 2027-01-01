@@ -25,11 +25,8 @@ priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64
 
 priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64) needs { App } {
     let model = c.prepared(config) catch { err => { c.notify(err.message, true); return } }
-    let pending: Vec<std.json.Value> = []
-    if !c.session.vanilla {
-        let meta = c.session.meta.clone()
-        pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [], json.u64(model, "context_limit"))
-    }
+    let meta = c.session.meta.clone()
+    let pending = prompts.attachments(mut meta, c.session.home, sessions.messages(c.session.history), [], json.u64(model, "context_limit"))
     let usage = ctx.analyze(c.session.history, model, c.run.prompt, pending, c.input_options())
     c.notify(tui.context_usage(usage, width))
 }

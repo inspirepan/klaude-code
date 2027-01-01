@@ -33,7 +33,6 @@ priv enum ToolWork {
     Mcp
     Question
     Manage(tasks.Command)
-    Shell(shell.Command)
     Vision(VisionRequest)
     Read(u64)
     Search(retrieval.Task)
@@ -135,12 +134,6 @@ priv fn Live.manage_tool(mut live: Live, mut locks: sessions.Locks, i: u64, move
     .Ready(tasks.tool_result(action, cmd.view == .Status && cmd.action != .List))
 }
 
-priv fn Chat.manage_shell(mut c: Chat, move cmd: shell.Command) -> ToolWork needs { std.sys.Clock, std.sys.Fs } {
-    let interrupt = c.pending_activity()
-    if cmd.advance(mut c.jobs.shells, interrupt) is .Some(reply) { .Ready(reply) }
-    else { .Shell(move cmd) }
-}
-
 priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index: u64, args: std.json.Value) -> ToolWork
     needs { Engine } {
     let name = live.chats[i].plan.calls[index].name.clone()
@@ -160,13 +153,9 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
     }
     let result = match name {
         "Agent" => live.agent_tool(mut locks, i, args, index),
-        "ManageTasks" => {
-            let cmd = tasks.parse_tool(args) catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
+        "ManageTasks" | "ManageShell" => {
+            let cmd = tasks.parse_tool(args, name == "ManageShell") catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
             return live.manage_tool(mut locks, i, move cmd)
-        }
-        "ManageShell" => {
-            let cmd = shell.command(args) catch { err => return .Ready(err.reply()) }
-            return live.chats[i].manage_shell(move cmd)
         }
         "ReadBoard" | "PostBoard" => live.board_tool(i, name, args),
         "ListPeers" | "MessagePeer" => {
@@ -184,7 +173,6 @@ pub fn Live.advance_tool(mut live: Live, mut locks: sessions.Locks, i: u64, inde
     needs { Engine } {
     match move work {
         .Manage(cmd) => live.manage_tool(mut locks, i, move cmd),
-        .Shell(cmd) => live.chats[i].manage_shell(move cmd),
         .Read(id) => live.chats[i].poll_read(id),
         .Search(task) => if retrieval.poll(mut task) { .Ready(task.result()) } else { .Search(move task) },
         .Vision(vision) => {
@@ -241,7 +229,7 @@ pub fn Chat.commit_tools(mut c: Chat) needs { Engine } {
     if c.turn.phase != .Tools || c.plan.batch.slots.is_empty() { return }
     c.warn_slow_tools(std.sys.Clock.now())
     let wait: flow.WaitFor = match c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].work {
-        .Bash(_) | .Shell(_) => .Shell,
+        .Bash(_) => .Shell,
         .Manage(_) => .TaskOutput,
         .Approval(_, _) | .Mcp | .Read(_) | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
         .Question | .Ready(_) | .Released => return,

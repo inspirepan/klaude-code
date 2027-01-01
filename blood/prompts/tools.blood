@@ -5,7 +5,7 @@ priv fn prompt_model_rows(config: std.json.Value) -> Vec<std.json.Value> {
 }
 
 priv fn prompt_capabilities(agent: str) -> str {
-    let names = tool_names(.Null, agent, false)
+    let names = tool_names(.Null, agent)
     let capabilities: Vec<str> = []
     if names.contains("Bash") { capabilities.push("shell") }
     if names.contains("Read") { capabilities.push("file reading") }
@@ -161,14 +161,14 @@ priv fn prompt_schemas(names: Vec<str>, config: std.json.Value, templates: std.j
     result
 }
 
-pub fn configured_tools(model: std.json.Value, agent: str, vanilla: bool, config: std.json.Value, templates: std.json.Value = .Null)
+pub fn configured_tools(model: std.json.Value, agent: str, config: std.json.Value, templates: std.json.Value = .Null)
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
-    prompt_schemas(tool_names(model, agent, vanilla), config, templates)
+    prompt_schemas(tool_names(model, agent), config, templates)
 }
 
-priv fn prompt_tools(model: std.json.Value, agent: str, vanilla: bool) -> Vec<std.json.Value>
+priv fn prompt_tools(model: std.json.Value, agent: str) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Env } {
-    let names = tool_names(model, agent, vanilla)
+    let names = tool_names(model, agent)
     let config = if names.contains("Agent") { cfg.load(kc.home()) } else { std.json.Value.Null }
     prompt_schemas(names, config)
 }

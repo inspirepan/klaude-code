@@ -16,9 +16,9 @@ Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and
 
 ## Background Bash tools
 
-- Use the returned task ID. `ManageShell wait` reports status. `ManageTasks wait` also reads results unless `view=status`.
+- Use the returned task ID. `ManageTasks wait` also reads results unless `view=status`.
 - A finished shell reports at the next model step. It does not wake an idle agent. Explicit stops and fully read terminal logs suppress this report. Reading live output or just one partial page keeps the report pending.
-- Use short reports directly. Long reports show the log tail. Read the log with `ManageShell output` from offset 0. Both managers default to 8,192 bytes per output page and at most 20 tasks per list page. Use `next_offset` for the next byte or list row.
+- Use short reports directly. Long reports show the log tail. Read the log with `ManageTasks output` from offset 0. ManageTasks defaults to 8,192 bytes per output page and at most 20 tasks per list page. Use `next_offset` for the next byte or list row.
 
 ## Targets and status
 

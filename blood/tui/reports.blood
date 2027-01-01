@@ -8,7 +8,7 @@ priv fn tui_report_data(entry: TuiEntry) -> std.json.Value {
         return json.get(entry.data, "task_response")
     }
     let extra = json.get(entry.data, "ui_extra")
-    if entry.name == "ManageShell" { return extra }
+    if entry.name == "ManageShell" && !json.has(extra, "data") { return extra }
     json.get(extra, "data")
 }
 
@@ -206,7 +206,7 @@ priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>
     let tasks = json.array(response, "tasks")
     let rows: Vec<str> = []
     let action = json.str(entry.args, "action")
-    let hidden = entry.repeat_wait || (action == "wait" && entry.name == "ManageShell")
+    let hidden = entry.repeat_wait || (action == "wait" && (entry.name == "ManageShell" || (!tasks.is_empty() && tui_task_kind(tasks[0]) == "shell")))
     if entry.kind == .Tool && (style.expanded || !hidden) {
         let (mark, name) = tui_mark(entry.name)
         let subject = tui_subject(entry, style)

@@ -4,7 +4,6 @@ namespace klaude
 priv struct StartupArgs {
     @cli.Command(long: "alt-screen", negatable: true, default: "true") alt: bool,
     @cli.Command(short: "d") debug: bool,
-    vanilla: bool,
     @cli.Command(short: "c", long: "continue") latest: bool,
     @cli.Command(short: "r") resume: bool,
     @cli.Command(long: "resume-by-id", hidden: true, last_wins: true, allow_hyphen_values: true) target: Option<str>,

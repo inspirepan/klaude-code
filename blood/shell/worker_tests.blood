@@ -177,7 +177,7 @@ test "Bash inherits exports and startup hooks but keeps the terminal resume toke
             let next = start(json.obj([("command", json.s(probe)), ("run_in_background", json.b(true))]), work, tmp.join("owner")?)
             shell_test_join(mut next)
             assert shell_test_page(next, 0, 1024).output == "ok\n$work/a=b|"
-            assert !snapshot(task).encode().contains("fake-sensitive-value")
+            assert !snapshot_wire(task.snapshot).encode().contains("fake-sensitive-value")
             assert !std.sys.Fs.read_text(task.snapshot.output_path)?.contains("fake-sensitive-value")
         }
     }
@@ -209,7 +209,7 @@ test "Only terminal commands can use interactive login and merged stderr" {
             let base = shell_log_base(local)?
             assert std.sys.Fs.read_text("$base.stdout")?.contains("interactive|parent|parent|diagnostic")
             assert std.sys.Fs.read_text("$base.stderr")? == ""
-            assert !snapshot(local).encode().contains("fake-sensitive-value")
+            assert !snapshot_wire(local.snapshot).encode().contains("fake-sensitive-value")
             let args = json.obj([("command", json.s(command)), ("local", json.b(true)), ("mode", json.s("local"))])
             let tool = start(args, tmp.path(), session)
             shell_test_join(mut tool)

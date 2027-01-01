@@ -66,18 +66,6 @@ priv fn tasks_write_receipt(mut data: std.json.Value, response: Response) {
     }
 }
 
-pub fn shell_output_receipt(mut data: std.json.Value, offset: u64) {
-    let extra = json.get(data, "ui_extra")
-    if json.str(extra, "action") != "output" { return }
-    let rows = json.array(extra, "tasks")
-    if rows.len() != 1 { return }
-    let .Some(snapshot) = shell.snapshot_decode(rows[0]) else { return }
-    let .Some(task) = shell(snapshot) else { return }
-    if task.active() || task.output_unavailable { return }
-    let page = shell.OutputPage { next_offset: json.u64(extra, "next_offset"), truncated: json.bool(extra, "truncated") }
-    tasks_write_receipt(mut data, tasks_output(task, offset, 0, .Some(page)))
-}
-
 pub enum Report { Skip, Shell(Page), Message(std.json.Value) }
 
 priv fn tasks_receipt(task: Record, shell_page: Option<shell.OutputPage>) -> Response {

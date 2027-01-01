@@ -108,6 +108,7 @@ pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: 
         let skipped = 0u64
         for task in tasks {
             if task.reference.owner_session_id != owner { continue }
+            if command.shell_only && task.reference.kind != .Shell { continue }
             if command.status is .Some(status) && task.status != status { continue }
             if skipped < command.offset { skipped += 1; continue }
             if command.limit is .Some(limit) && records.len() >= limit {
@@ -120,6 +121,7 @@ pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: 
     if tasks_blank(command.task_id) { return .Error("task_id is required for wait, output, stop and send") }
     for i in 0..tasks.len() {
         if tasks[i].reference.task_id != command.task_id || tasks[i].reference.owner_session_id != owner { continue }
+        if command.shell_only && tasks[i].reference.kind != .Shell { continue }
         if command.action == .Send { return tasks_send(tasks[i], command.message) }
         let active = tasks[i].active()
         if command.action == .Stop && active {

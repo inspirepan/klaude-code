@@ -192,7 +192,7 @@ pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.
         c.acknowledge(id)
         inputs.push(msg)
     }
-    if !c.session.vanilla && !inputs.is_empty() {
+    if !inputs.is_empty() {
         let limit = c.attachment_limit()
         for note in prompts.attachments(mut c.session.meta, c.session.home, previous, inputs, limit) { c.record("DeveloperMessage", note) }
     }

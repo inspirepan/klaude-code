@@ -61,7 +61,7 @@ pub fn attachments(mut meta: std.json.Value, home: str, history: Vec<std.json.Va
     inputs: Vec<std.json.Value>, model_limit: u64 = 0) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let work = json.str(meta, "work_dir")
-    if json.bool(meta, "vanilla") || work == "" { return [] }
+    if work == "" { return [] }
     let role = json.str(meta, "agent_type")
     let finder = role == "finder"
     let budget = SkillBudget { window: model_limit }

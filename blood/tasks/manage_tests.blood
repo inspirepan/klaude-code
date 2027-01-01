@@ -190,3 +190,22 @@ test "wait_any observes owned tasks without consuming their completion reports" 
         assert manage(mut rows, "owner", cmd) is .Reply(empty) && empty.wake == .Some(.Idle)
     }
 }
+
+test "legacy shell calls only target owned shell tasks and leave wait results unread" {
+    provide { std.sys.Clock.Fixed } {
+        let list: Vec<Record> = [tasks_test_agent("a")]
+        let snapshot = shell.Snapshot { task_id: "s", session_id: "owner", command: "cmd", work_dir: "/repo",
+            background: true, status: .Completed, output_path: "/log", exit_code: .Some(0) }
+        assert record_shell(mut list, snapshot) == .Some(1)
+        let filter = parse_tool(json.parse(r#"{"action":"list","limit":1}"#), true)?
+        let .Reply(found) = manage(mut list, "owner", filter) else { assert false; return }
+        assert found.tasks.len() == 1 && id(found.tasks[0]) == "s" && !found.truncated
+        let wait = parse_tool(json.parse(r#"{"action":"wait","task_id":"s","limit":0}"#), true)?
+        let .Reply(result) = manage(mut list, "owner", wait) else { assert false; return }
+        assert result.delivery_id.is_none() && result.output == ""
+        assert manage(mut list, "other", wait) is .Error(_)
+        let stop = parse_tool(json.parse(r#"{"action":"stop","task_id":"a"}"#), true)?
+        assert manage(mut list, "owner", stop) is .Error(_) && list[0].status == .Running
+        assert (try parse_tool(json.parse(r#"{"action":"send","task_id":"a"}"#), true)) is .Err(_)
+    }
+}

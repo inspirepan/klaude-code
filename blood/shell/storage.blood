@@ -2,8 +2,6 @@ namespace shell
 
 priv const SHELL_PAGE_MAX: u64 = 1024 * 1024
 
-pub fn snapshot(task: Task) -> std.json.Value { snapshot_wire(task.snapshot) }
-
 priv fn shell_id_valid(id: str) -> bool {
     if id.len != 32 { return false }
     for i in 0..id.len {

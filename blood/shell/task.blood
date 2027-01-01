@@ -18,7 +18,6 @@ pub struct Task {
     priv released: bool = false
     priv worker: Option<ShellHandle> = .None
     priv elapsed_ms: u64 = 0
-    priv wait_until: Option<u64> = .None
 }
 
 pub fn Task.active(task: Task) -> bool {
@@ -31,7 +30,6 @@ priv fn shell_mark_lost(mut task: Task) needs { std.sys.Clock } {
     task.snapshot.ended_at = .Some(kc.now())
     task.snapshot.exit_code = .None
     task.worker = .None
-    task.wait_until = .None
 }
 
 priv fn shell_finish(mut task: Task, done: ShellOutcome) {
@@ -54,7 +52,6 @@ priv fn shell_finish(mut task: Task, done: ShellOutcome) {
     task.snapshot.ended_at = .Some(done.ended)
     task.elapsed_ms = done.elapsed_ms
     task.worker = .None
-    task.wait_until = .None
 }
 
 @derive(Copy)

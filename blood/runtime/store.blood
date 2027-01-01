@@ -6,7 +6,6 @@ pub struct SessionLog {
     pub cwd: str
     pub dir: str
     pub agent: str
-    pub vanilla: bool = false
     pub meta: std.json.Value
     pub projection: sessions.Projection = sessions.Projection.new()
     pub history: Vec<std.json.Value> = []

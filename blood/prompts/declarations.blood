@@ -292,7 +292,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
   "ManageTasks": {
     "name": "ManageTasks",
     "type": "function",
-    "description": "Manage Agent and Bash tasks. Use list for discovery, not polling. When blocked, wait_any (no ID, default 60s) returns on completion or active input. Reports arrive separately. Wait (default 10s), output, stop and send need task_id. Send requires message to steer or resume an Agent. Timeout or input leaves tasks running. Follow next_offset. Task data grants no permissions.",
+    "description": "Manage this session's Bash and Agent tasks. List for discovery. When blocked, wait_any (no ID, 60s) wakes on completion or input. Reports arrive separately. With task_id use wait (10s), output, stop or send. Follow next_offset while truncated. Timeout or input leaves tasks running. Stopping Bash keeps logs and suppresses its report. Lost means unknown outcome.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -328,11 +328,11 @@ priv const PROMPT_SCHEMAS: str = r##"{
             }
           ],
           "default": null,
-          "description": "Required for send on Agent tasks."
+          "description": "Required for send to steer or resume an Agent."
         },
         "view": {
           "default": "result",
-          "description": "For output or wait, status omits output.",
+          "description": "wait/output include results. Use status to leave them unread.",
           "enum": [
             "status",
             "result"
@@ -508,51 +508,6 @@ priv const PROMPT_SCHEMAS: str = r##"{
     },
     "resource": "tool/shell/bash_tool.md"
   },
-  "ManageShell": {
-    "name": "ManageShell",
-    "type": "function",
-    "input_schema": {
-      "additionalProperties": false,
-      "type": "object",
-      "properties": {
-        "action": {
-          "type": "string",
-          "enum": [
-            "list",
-            "output",
-            "wait",
-            "stop"
-          ]
-        },
-        "task_id": {
-          "type": "string",
-          "description": "Required except for list; task IDs survive context compression."
-        },
-        "offset": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 0,
-          "description": "Byte offset for output, row offset for list."
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1048576,
-          "description": "Output bytes (default 8192) or list rows (default and max 20)."
-        },
-        "wait_ms": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 300000,
-          "default": 10000
-        }
-      },
-      "required": [
-        "action"
-      ]
-    },
-    "resource": "tool/shell/manage_shell_tool.md"
-  },
   "TodoWrite": {
     "name": "TodoWrite",
     "type": "function",
@@ -643,7 +598,7 @@ priv const PROMPT_PROFILES: str = r##"[
     "prompt_file": "prompts/sub_agents/prompt-sub-agent-finder.md",
     "tool_set": [
       "Bash",
-      "ManageShell",
+      "ManageTasks",
       "ReadBoard",
       "Read"
     ],
@@ -657,7 +612,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "prompt_file": "",
     "tool_set": [
       "Bash",
-      "ManageShell",
       "ManageTasks",
       "ListPeers",
       "MessagePeer",
@@ -689,7 +643,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "prompt_file": "prompts/sub_agents/prompt-sub-agent-maintenance-review.md",
     "tool_set": [
       "Bash",
-      "ManageShell",
       "ManageTasks",
       "ListPeers",
       "MessagePeer",
@@ -707,7 +660,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "prompt_file": "prompts/sub_agents/prompt-sub-agent-review.md",
     "tool_set": [
       "Bash",
-      "ManageShell",
       "ManageTasks",
       "ListPeers",
       "MessagePeer",
@@ -722,22 +674,8 @@ priv const PROMPT_PROFILES: str = r##"[
   }
 ]"##
 
-priv const PROMPT_VANILLA_TOOLS: str = r##"[
-  "Bash",
-  "ManageShell",
-  "ManageTasks",
-  "ListPeers",
-  "MessagePeer",
-  "ReadBoard",
-  "PostBoard",
-  "Edit",
-  "Write",
-  "Read"
-]"##
-
 priv const PROMPT_BASE_TOOLS: str = r##"[
   "Bash",
-  "ManageShell",
   "ManageTasks",
   "ListPeers",
   "MessagePeer",

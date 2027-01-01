@@ -141,7 +141,7 @@ priv fn background_probe(row: std.json.Value) -> std.json.Value needs { Engine }
         for key in ["session_id", "prompt_cache_key", "tools", "system"] { json.remove(mut model, key) }
     }
     let c = Chat {
-        session: .{ home: home.clone(), cwd, dir: "$home/session", id: "root_now", agent: "main", vanilla: json.bool(row, "vanilla"), meta: json.obj([]) },
+        session: .{ home: home.clone(), cwd, dir: "$home/session", id: "root_now", agent: "main", meta: json.obj([]) },
         surface: if json.bool(row, "child") { .Child } else { .Headless },
         model: .{ current: model.clone(), candidates: [model.clone()] }, step: .{ stream: llm.new_stream(model) }
     }

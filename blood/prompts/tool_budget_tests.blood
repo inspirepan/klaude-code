@@ -32,7 +32,7 @@ test "configured tools fit the serialized main-agent budget for both editing mod
         let config = prompt_budget_config()
         for id in ["gpt-5.4", "sonnet"] {
             let model = json.obj([("model_id", json.s(id)), ("supports_vision", json.b(false))])
-            let tools = configured_tools(model, "main", false, config)
+            let tools = configured_tools(model, "main", config)
             let names: Vec<str> = []
             for tool in tools {
                 let name = json.str(tool, "name")
@@ -48,10 +48,11 @@ test "configured tools fit the serialized main-agent budget for both editing mod
                 prompt_check_bytes("$name description", description.len, if name == "Agent" { 2100 } else { 700 })
                 prompt_check_bytes(name, tool.encode().len, if name == "Agent" { 3300 } else { 1900 })
             }
+            assert names.contains("ManageTasks") && !names.contains("ManageShell")
             assert names.contains("Agent") && names.contains("LookAt") && names.contains("AskUserQuestion")
             assert names.contains("apply_patch") == (id == "gpt-5.4")
             assert names.contains("Edit") == (id == "sonnet") && names.contains("Write") == (id == "sonnet")
-            prompt_check_bytes("$id tools", json.arr(tools).encode().len, 15500)
+            prompt_check_bytes("$id tools", json.arr(tools).encode().len, 14300)
         }
     }
 }
@@ -59,7 +60,7 @@ test "configured tools fit the serialized main-agent budget for both editing mod
 test "Agent role selectors, model overrides and task controls survive assembly" {
     provide { std.sys.Host } {
         let config = prompt_budget_config()
-        let tools = configured_tools(.Null, "main", false, config)
+        let tools = configured_tools(.Null, "main", config)
         let catalog = json.obj([])
         for tool in tools { json.set(mut catalog, json.str(tool, "name"), tool) }
         let agent = json.get(catalog, "Agent")
@@ -79,6 +80,8 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         assert json.strings(json.get(props, "isolation"), "enum").contains("worktree")
         assert json.str(json.get(props, "workdir"), "description").contains("fork-context")
         assert json.str(json.get(props, "model"), "description").contains("@provider")
+        let description = json.str(json.get(catalog, "Bash"), "description")
+        assert description.contains("full log") && description.contains("ManageTasks")
         let bash = json.get(json.get(json.get(catalog, "Bash"), "input_schema"), "properties")
         assert json.u64(json.get(bash, "wait_ms"), "default") == 10000
         assert json.u64(json.get(bash, "timeout_ms"), "default") == 1800000
@@ -104,7 +107,7 @@ test "every builtin declares a closed object with explicit required arguments" {
         let required = json.parse(r#"{
             "Agent":["description","prompt"],"AskUserQuestion":["questions"],"apply_patch":["patch"],
             "Edit":["file_path","old_string","new_string"],"LookAt":["file_path","question"],"Read":["file_path"],
-            "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],"ManageShell":["action"],
+            "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],
             "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
             "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"]
         }"#)

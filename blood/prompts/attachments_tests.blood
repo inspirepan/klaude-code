@@ -66,9 +66,7 @@ test "prompts collect references before discoveries and do not replay old activa
         assert compacted.len() == 5
         assert prompt_join_parts(compacted[1]) == PROMPT_AUTONOMY
         json.set(mut meta, "vanilla", json.b(true))
-        let before = meta.clone()
-        assert attachments(mut meta, home, [], [input]).is_empty()
-        assert before == meta
+        assert !attachments(mut meta, home, [], [input]).is_empty()
     }
 }
 

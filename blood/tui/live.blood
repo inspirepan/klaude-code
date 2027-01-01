@@ -34,7 +34,6 @@ pub struct Live {
     pub title: str = ""
     pub name: str = ""
     pub has_messages: bool = false
-    pub vanilla: bool = false
     pub usage: std.json.Value = .Null
 }
 
@@ -116,7 +115,6 @@ priv fn tui_live_patch(mut state: Live, key: str, value: std.json.Value) -> bool
         "title" => state.title = tui_string(value)
         "name" => state.name = tui_string(value)
         "has_user_messages" => state.has_messages = value.as_bool() ?? false
-        "vanilla" => state.vanilla = value.as_bool() ?? false
         "model" => state.model.selector = tui_string(value)
         "model_name" => state.model.name = tui_string(value)
         "model_label" => state.model.label = tui_string(value)

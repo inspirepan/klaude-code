@@ -569,7 +569,7 @@ pub fn Chat.poll_memory(mut c: Chat, config: std.json.Value) needs { Engine } {
     if c.aux.memory.phase is .Idle { return }
     if c.aux.memory.phase is .Initial {
         c.aux.memory.phase = .Idle
-        if c.surface == .Child || !json.get(c.session.meta, "parent_session_id").is_null() || c.session.vanilla || json.bool(c.session.meta, "vanilla")
+        if c.surface == .Child || !json.get(c.session.meta, "parent_session_id").is_null()
             || std.sys.Env.var("KLAUDE_BACKGROUND_MEMORY") == .Some("0") { return }
         let fast = hint_fast_models(config)
         if !fast.is_empty() { c.aux.memory.model = fast[0].clone() }

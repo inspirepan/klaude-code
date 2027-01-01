@@ -27,6 +27,8 @@ for (const type of ["finder", "general-purpose", "code-reviewer", "code-maintena
     assert.equal([...catalog.matchAll(/<skill name="example-\d+"[^>]*>Search [^<]*code<\/skill>/g)].length, 42);
     assert.doesNotMatch(userText(first.body), /private-body/);
     assert.ok(first.body.tools.some(t => t.function.name === "Agent"));
+    assert.ok(first.body.tools.some(t => t.function.name === "ManageTasks"));
+    assert.doesNotMatch(JSON.stringify(first.body.tools), /ManageShell/);
     first.tools({ id: "delegate", name: "Agent", args: { type, description: "inspect project", prompt: "child-request" } });
     (await c.permission(sid, "delegate")).allow();
     const requests = [await c.model(), await c.model()];
@@ -39,6 +41,7 @@ for (const type of ["finder", "general-purpose", "code-reviewer", "code-maintena
     assert.doesNotMatch(userText(child.body), /private-body/);
     const names = child.body.tools.map(t => t.function.name);
     assert.ok(!names.includes("Agent"));
+    assert.ok(names.includes("ManageTasks") && !names.includes("ManageShell"));
     const system = child.body.messages[0].content;
     assert.doesNotMatch(system, /type="finder"|type="code-reviewer"|share brief progress/);
     if (type !== "general-purpose") {
@@ -50,7 +53,7 @@ for (const type of ["finder", "general-purpose", "code-reviewer", "code-maintena
       assert.doesNotMatch(system, /Confidence:/);
     }
     if (type === "finder") {
-      assert.deepEqual(names.toSorted(), ["Bash", "ManageShell", "Read", "ReadBoard"]);
+      assert.deepEqual(names.toSorted(), ["Bash", "ManageTasks", "Read", "ReadBoard"]);
       assert.doesNotMatch(system, /MessagePeer|ManageTasks/);
       assert.match(system, /grep/);
     }

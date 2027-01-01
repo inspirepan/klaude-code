@@ -22,7 +22,13 @@ test "background shell reports are claimed once in either wait and callback orde
     let extra = json.get(result, "ui_extra")
     json.set(mut extra, "tasks", json.arr([snapshot]))
     json.set(mut result, "ui_extra", extra)
-    for events in [[call.clone(), result.clone(), event.clone()], [event, call, result]] {
+    let current = call.clone()
+    json.set(mut current, "name", json.s("ManageTasks"))
+    let unified = result.clone()
+    json.set(mut unified, "name", json.s("ManageTasks"))
+    json.set(mut unified, "ui_extra", json.obj([("type", json.s("control")), ("data", json.get(json.get(event, "data"), "task_response"))]))
+    for events in [[call.clone(), result.clone(), event.clone()], [event.clone(), call, result],
+                   [current.clone(), unified.clone(), event.clone()], [event, current, unified]] {
         let compact = tui_test_transcript(events.to_vec())
         assert compact == "  › shell   run tests  completed · exit 0"
         let full = tui_test_transcript(events.to_vec(), true)

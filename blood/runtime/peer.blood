@@ -28,7 +28,7 @@ pub fn Live.update_team(mut live: Live, i: u64) needs { std.sys.Fs } {
         team.push("$short $label")
     }
     if team == c.jobs.team { return }
-    if !prompts.tool_names(c.model.current, c.session.agent, c.session.vanilla).contains("MessagePeer") { return }
+    if !prompts.tool_names(c.model.current, c.session.agent).contains("MessagePeer") { return }
     let lines: Vec<str> = []
     for old in c.jobs.team {
         if !team.contains(old) { lines.push("- ${old.split_whitespace()[0]}") }

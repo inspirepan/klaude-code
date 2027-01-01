@@ -107,7 +107,7 @@ priv fn tasks_render(response: Response, now: f64, completion: bool, compact: bo
     } else if response.truncated && !response.tasks.is_empty() {
         let id = id(response.tasks[0])
         if completion && response.tasks[0].reference.kind == .Shell {
-            lines.push("Full log: ManageShell action=output task_id=$id offset=0.")
+            lines.push("Full log: ManageTasks action=output task_id=$id offset=0.")
         } else if compact && completion {
             lines.push("Read the full result with ManageTasks action=\"output\" task_id=\"$id\" view=\"result\".")
         } else {

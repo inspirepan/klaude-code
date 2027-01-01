@@ -7,18 +7,17 @@ priv fn prompt_probe(query: std.json.Value) -> std.json.Value
     let work = json.str(query, "work_dir")
     let model = json.get(query, "model")
     let agent = json.str(query, "agent")
-    let vanilla = json.bool(query, "vanilla")
     match json.str(query, "action") {
         "sync" => {
             sync(home)
             json.b(true)
         },
         "profile" => {
-            let system = system_prompt(model, agent, home, work, vanilla)
+            let system = system_prompt(model, agent, home, work)
             json.obj([
                 ("system", json.s(system)), ("stripped", json.s(kc.llm_system(system))),
-                ("tools", json.arr(if config.is_null() { prompt_tools(model, agent, vanilla) }
-                    else { configured_tools(model, agent, vanilla, config) })),
+                ("tools", json.arr(if config.is_null() { prompt_tools(model, agent) }
+                    else { configured_tools(model, agent, config) })),
             ])
         },
         "guide" => json.obj([

@@ -50,9 +50,9 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     json.set(mut model, "allow_user_interaction", json.b(c.acp.sid == "" || c.acp.client.forms))
     if c.run.prompt.system == "" {
         json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
-        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd, c.session.vanilla)
+        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd)
     }
-    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.session.vanilla, config, c.tool_templates)
+    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, config, c.tool_templates)
     if c.surface == .Acp { c.run.prompt.tools.append_cloned(mcp.tools(c.acp.mcp)) }
     model
 }

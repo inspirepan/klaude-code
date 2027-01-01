@@ -37,12 +37,11 @@ priv fn web_rebuild(session: WebSession, home: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
 {
     let meta = session.meta
-    let vanilla = json.bool(meta, "vanilla")
     let agent = json.str(meta, "agent_type")
     let name = json.str(meta, "model_name")
     if name == "" { name = json.str(meta, "model_config_name") }
     let profile = json.obj([("model_id", json.s(name)), ("unattended", json.b(sessions.unattended(meta)))])
-    let system = prompts.system_prompt(profile, agent, home, session.work, vanilla)
+    let system = prompts.system_prompt(profile, agent, home, session.work)
     if system.is_empty() {
         return json.obj([
             ("available", json.b(false)), ("source", .Null), ("system_prompt", .Null),
@@ -51,8 +50,8 @@ priv fn web_rebuild(session: WebSession, home: str) -> std.json.Value
         ])
     }
     let tools: Vec<std.json.Value> = []
-    let config: std.json.Value = if !vanilla && prompts.tool_names(profile, agent, false).contains("Agent") { cfg.load(home) } else { .Null }
-    for tool in prompts.configured_tools(profile, agent, vanilla, config) {
+    let config: std.json.Value = if prompts.tool_names(profile, agent).contains("Agent") { cfg.load(home) } else { .Null }
+    for tool in prompts.configured_tools(profile, agent, config) {
         tools.push(json.obj([
             ("name", json.get(tool, "name")), ("description", json.get(tool, "description")), ("parameters", kc.tool_parameters(tool)),
         ]))

@@ -24,8 +24,7 @@ priv fn Chat.prepare_result(mut c: Chat, index: u64, raw: std.json.Value) -> std
     json.set(mut data, "created_at", json.s(kc.iso()))
     if !json.has(data, "parts") { json.set(mut data, "parts", json.arr([])) }
     if name == "ManageTasks" || name == "ManageShell" {
-        let can_wait_any = c.has_tool("ManageTasks")
-        c.run.lists.observe(name, c.plan.calls[index].arguments(), mut data, can_wait_any)
+        c.run.lists.observe(name, c.plan.calls[index].arguments(), mut data)
     }
     if name != "Bash" && name != "Read" && data.get_view("output_text") is .Some(raw_text)
         && raw_text.as_str_view() is .Some(output) {
@@ -39,7 +38,6 @@ priv fn Chat.prepare_result(mut c: Chat, index: u64, raw: std.json.Value) -> std
             json.set(mut data, "output_text", .Str(move excerpt.text))
         }
     }
-    if name == "ManageShell" { tasks.shell_output_receipt(mut data, json.u64(c.plan.calls[index].arguments(), "offset")) }
     c.annotate_result(mut data)
     data
 }
@@ -66,7 +64,7 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
         c.jobs.activity.push(tasks.tool_start(c.plan.calls[index]))
     }
     if c.jobs.child.is_some() { c.jobs.activity.push(tasks.tool_end(data)) }
-    if name == "ManageTasks" || json.has(data, "task_delivery_id") || json.has(data, "task_result_page") { c.reconcile_tasks() }
+    if name == "ManageTasks" || name == "ManageShell" { c.reconcile_tasks() }
 }
 
 pub fn Chat.finish_call(mut c: Chat, raw: std.json.Value, skipped: bool = false) needs { Engine } {
@@ -114,7 +112,7 @@ priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
     }
     c.plan = ToolPlan {}
     if !c.inbox.steer.is_empty() { c.insert(false) }
-    else if !c.session.vanilla {
+    else {
         let limit = c.attachment_limit()
         for note in prompts.attachments(mut c.session.meta, c.session.home, sessions.messages(c.session.history), [], limit) {
             c.record("DeveloperMessage", note)
@@ -129,7 +127,8 @@ priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
 }
 
 priv fn Chat.has_tool(c: Chat, name: str) -> bool {
-    c.run.prompt.tools.any({ t => json.str(t, "name") == name })
+    let current = if name == "ManageShell" { "ManageTasks" } else { name.clone() }
+    c.run.prompt.tools.any({ t => json.str(t, "name") == current })
 }
 
 pub fn Chat.announce_tool(mut c: Chat, call: flow.ToolCall) {

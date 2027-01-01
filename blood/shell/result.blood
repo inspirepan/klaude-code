@@ -25,7 +25,7 @@ priv fn shell_receipt(task: Task) -> std.json.Value needs { std.sys.Fs } {
     let summary = shell_oneline(task.snapshot.command)
     let cmd = if summary.char_count() > 120 { "${summary[0..strings.offset(summary, 119)]}…" } else { summary }
     let id = task.snapshot.task_id
-    let text = "Shell task $id is ${status(task.snapshot.status)} in background.\nCommand: $cmd\nLog: ${task.snapshot.output_path}\nContinue independent work. Completion reports at the next step without waking an idle session. Use ManageShell wait if blocked, output for logs or stop to cancel."
+    let text = "Shell task $id is ${status(task.snapshot.status)} in background.\nCommand: $cmd\nLog: ${task.snapshot.output_path}\nContinue independent work. Completion reports at the next step without waking an idle session. Use ManageTasks wait if blocked, output for logs or stop to cancel."
     let tail = shell_preview(task)
     if tail != "" { text.push("\nOutput tail:\n$tail") }
     shell_message("Bash", "success", text, .Null)

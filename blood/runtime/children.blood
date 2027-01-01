@@ -139,7 +139,6 @@ priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: st
         meta = sessions.fork(c.session.home, c.session.meta, c.session.history, id, child_fork_end(c.session.history), kc.now()) catch {
             std.sys.IoError { kind: failure, path } => fail LaunchError { message: "Cannot fork $path: ${failure.message()}" }
         }
-        json.set(mut meta, "vanilla", json.b(c.session.vanilla))
     }
     json.set(mut meta, "sub_agent_state", state.wire())
     if state.name != "" { json.set(mut meta, "name", json.s(state.name)) }
@@ -249,7 +248,6 @@ pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: Chi
         if error != "" { fail live.chats[i].launch_failed(index, error, checkout) }
         let acp = live.chats[i].acp.sid.clone()
         live.chats[j].acp.sid = acp
-        live.chats[j].session.vanilla = json.bool(meta, "vanilla")
     }
     if resume == "" {
         if state.context is .Fork {

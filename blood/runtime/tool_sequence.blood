@@ -89,31 +89,29 @@ pub fn FailureState.observe(mut state: FailureState, call: flow.ToolCall, result
     state.last = .Some(ToolFailure { key, error, repeated })
 }
 
+@derive(Copy)
 pub struct ListChecks {
     priv tasks: Option<[u8; 32]> = .None
-    priv shells: Option<[u8; 32]> = .None
 }
 
-pub fn ListChecks.observe(mut checks: ListChecks, name: str, args: std.json.Value, mut data: std.json.Value, can_wait_any: bool) {
+pub fn ListChecks.observe(mut checks: ListChecks, name: str, args: std.json.Value, mut data: std.json.Value) {
     if json.str(args, "action") != "list" || json.str(data, "status") != "success" { return }
-    let filter = if name == "ManageTasks" { json.str(args, "status") } else { "" }
+    let filter = json.str(args, "status")
     let offset = json.u64(args, "offset")
     let limit = std.num.min(json.get(args, "limit").as_u64() ?? 20, 20u64)
     let text = json.str(data, "output_text")
-    let stamp = std.crypto.sha256("$filter\0$offset\0$limit\0$text")
-    let prior = if name == "ManageTasks" { std.mem.replace(mut checks.tasks, .Some(stamp)) }
-        else { std.mem.replace(mut checks.shells, .Some(stamp)) }
+    let stamp = std.crypto.sha256("$name\0$filter\0$offset\0$limit\0$text")
+    let prior = std.mem.replace(mut checks.tasks, .Some(stamp))
     if prior != .Some(stamp) { return }
-    let advice = if can_wait_any { "ManageTasks wait_any" } else { "ManageShell wait with task_id" }
     let message = "No changes to the previous list."
     let extra = json.get(data, "ui_extra")
-    let page = if name == "ManageTasks" { json.get(extra, "data") } else { extra }
+    let page = json.get(extra, "data")
     let active = json.array(page, "tasks").any { task =>
         let status = json.str(task, "status")
         status == "queued" || status == "running" || status == "stopping"
     }
     if active {
-        message.push(" Continue independent work or use $advice if blocked.")
+        message.push(" Continue independent work or use ManageTasks wait_any if blocked.")
     }
     if json.bool(page, "truncated") { message.push(" next_offset=${json.u64(page, "next_offset")}") }
     json.set(mut data, "output_text", json.s(message))

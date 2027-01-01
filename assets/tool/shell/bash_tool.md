@@ -1,3 +1,5 @@
-Run a non-interactive command in a fresh shell at the session working directory. Returns stdout/stderr or a background task ID after wait_ms. Reports arrive at the next model step without waking an idle session. Continue independent work. Direct calls without a task manager wait to finish and reject explicit background mode. The hard timeout still applies in the background.
+Run a non-interactive command in a fresh shell in the session directory. Keep independent commands separate. Run tests and lint directly. Bash reports nonzero exits, clips long output and links the full log.
 
-Keep independent commands separate. Prefer rg for searches and stream progress from long scripts. For rm and trash use relative paths resolving inside the workspace without ~, wildcards or trailing slashes. Recursive rm requires an existing non-symlink target.
+After wait_ms use the returned task ID with ManageTasks. Completion arrives at the next model step without waking an idle session.
+
+For rm and trash use relative workspace paths without ~, wildcards or trailing slashes. Recursive rm requires an existing non-symlink target.

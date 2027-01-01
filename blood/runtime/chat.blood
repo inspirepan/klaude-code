@@ -49,7 +49,6 @@ pub struct Live {
     pub created_sessions: Vec<std.json.Value> = []
     pub exit_dir: str = ""
     pub default_model: str = ""
-    pub vanilla: bool = false
     pub stopping: bool = false
     pub requests: Vec<PeerQuery> = []
 }
@@ -120,8 +119,7 @@ pub fn Chat.record_row(mut c: Chat, move row: std.json.Value) needs { std.sys.Fs
     c.terminal.events.push(.Protocol(move row))
 }
 
-pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config: std.json.Value,
-    vanilla: bool, parent_provider: str = "") -> Chat
+pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config: std.json.Value, parent_provider: str = "") -> Chat
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let id = json.str(meta, "id")
     let cwd = json.str(meta, "work_dir")
@@ -132,7 +130,7 @@ pub fn chat_load(home: str, meta: std.json.Value, surface: flow.Surface, config:
     let chat = Chat {
         surface, turn: flow.turn_restore(sessions.runtime(record)),
         inbox: .{ steer: sessions.inputs(record, "follow_up_queue"), follow: sessions.inputs(record, "pending_follow_ups") },
-        session: .{ home: home.clone(), id, cwd, agent, vanilla, dir: dir.clone(), meta: record, history: sessions.events(dir) },
+        session: .{ home: home.clone(), id, cwd, agent, dir: dir.clone(), meta: record, history: sessions.events(dir) },
         step: .{ stream: llm.new_stream(.Null) }
     }
     chat.session.projection = sessions.project_session(chat.session.meta, chat.session.history)
