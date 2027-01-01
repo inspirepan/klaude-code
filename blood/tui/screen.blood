@@ -276,8 +276,8 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
         if i == layout.row && suggestion != "" && ui.editor.text != "" {
             text.push(tui_paint(theme, .Grey, tui_clip(suggestion, width.saturating_sub(layout.col))))
         } else if i == 0 && suggestion != "" && ui.editor.text == "" {
-            let hint = "[enter/tab to edit]"
-            let amount = width.saturating_sub(hint.len())
+            let hint = "[space/→ to edit]"
+            let amount = width.saturating_sub(tui_width(hint))
             if amount > 5 { text = "${tui_paint(theme, .Grey, tui_pad(suggestion, amount))}${tui_paint(theme, .Dim, hint)}" }
             else { text = tui_paint(theme, .Grey, tui_clip(suggestion, width)) }
         }

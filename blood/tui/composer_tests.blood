@@ -30,6 +30,28 @@ test "inline suggestions preserve typed text, cursor cells and explicit send key
     }
 }
 
+test "inline suggestions accept space on empty input and right at the end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "main")
+        let job = editor_idle()
+        apply_event(mut ui, .Suggestion("Run tests"))
+        for key in [TuiKey.Text(" "), .Right] {
+            tui_set_input(mut ui.editor, "")
+            assert tui_prompt_key(mut ui, mut job, key, 1) is .None
+            assert ui.editor.text == "Run tests"
+        }
+        tui_set_input(mut ui.editor, "Run")
+        assert tui_prompt_key(mut ui, mut job, .Text(" "), 2) is .None
+        assert ui.editor.text == "Run "
+        ui.editor.cursor = 3
+        assert tui_prompt_key(mut ui, mut job, .Right, 3) is .None
+        assert ui.editor.cursor == 4 && ui.editor.text == "Run "
+        assert tui_prompt_key(mut ui, mut job, .Right, 4) is .None
+        assert ui.editor.text == "Run tests"
+        editor_close(mut ui, move job)
+    }
+}
+
 test "inline suggestions defer to edits, busy prompts, menus and commands" {
     let ui = new("/home", "/work", "main")
     tui_set_input(mut ui.editor, "Run")
