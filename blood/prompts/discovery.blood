@@ -178,6 +178,12 @@ priv fn prompt_scan_skills(mut catalog: PromptCatalog, root: str, location: str)
         for entry in entries {
             if entry.name.starts_with(".") { continue }
             let child = std.path.join(path, entry.name)
+            if entry.name == "klaude-config" && location == "user" && path == root && root.ends_with("/.klaude/skills") {
+                catalog.observe("$child/SKILL.md")
+                let manifest = prompt_manifest("$root/$PROMPT_MANIFEST") ?? .Null
+                let prior = json.str(manifest, entry.name)
+                if prior != "" && (prompt_directory_hash(child) ?? "") == prior { continue }
+            }
             if entry.kind is .Dir || (entry.kind is .Symlink && kc.is_dir(child)) {
                 nested.push(move child)
             } else if entry.name == "SKILL.md" { prompt_collect_skill(mut catalog, child, location) }

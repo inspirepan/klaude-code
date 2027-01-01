@@ -1,8 +1,3 @@
----
-name: memory-files
-description: CLAUDE.md, AGENTS.md, and auto memory file locations, discovery rules, and limits
----
-
 # Memory Files Reference
 
 Memory files provide persistent instructions attached to conversation context as developer-message reminders.

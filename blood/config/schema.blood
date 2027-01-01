@@ -67,7 +67,7 @@ priv fn cfg_preference(value: std.json.Value, path: str) -> std.json.Value fails
 
 priv fn cfg_fields(group: str) -> Vec<str> {
     match group {
-        "config" => ["main_model", "model_efforts", "fast_model", "compact_model", "sub_agent_models",
+        "config" => ["model_profile", "preferred_provider", "main_model", "model_efforts", "fast_model", "compact_model", "sub_agent_models",
             "sub_agent_model_decision_tree", "theme", "cache_warming", "web_search", "provider_list"],
         "provider" => ["provider_name", "provider_label", "protocol", "disabled", "base_url", "api_key",
             "aws_access_key", "aws_secret_key", "aws_region", "aws_session_token", "aws_profile", "model_list"],
@@ -215,6 +215,10 @@ priv fn cfg_field(key: str, value: std.json.Value, path: str) -> std.json.Value 
         return .Null
     }
     match key {
+        "model_profile" => {
+            if !cfg_in(cfg_text(value), ["auto", "inherit", "custom"]) { fail Invalid { detail: "$path: expected auto, inherit or custom" } }
+            value.clone()
+        },
         "main_model" | "fast_model" | "compact_model" => cfg_preference(value, path)?,
         "model_efforts" | "sub_agent_models" | "speeds" => cfg_map_field(key, value, path)?,
         "provider_list" | "model_list" | "providers" | "model_alias" | "supported_efforts" | "windows" |

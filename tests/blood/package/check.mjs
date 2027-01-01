@@ -101,13 +101,13 @@ function checkArchive() {
     const bytes = readFileSync(join(unpacked, path))
     assert.deepEqual(bytes, readFileSync(join(prefix, path)), path)
     if (path === 'bin/klaude') continue
-    assert.match(path, /^share\/klaude-code\/(config|licenses|prompts|server|skill|tool)\//)
+    assert.match(path, /^share\/klaude-code\/(config|help|licenses|prompts|server|skill|tool)\//)
     assert.doesNotMatch(path, /(?:\.py[co]?|\.map|\.blood|\/AGENTS\.md|\/\.[^/]+)$/i)
     if (!path.startsWith('share/klaude-code/licenses/')) {
       assert.deepEqual(bytes, readFileSync(join(assets, relative(share, join(unpacked, path)))), path)
     }
   }
-  for (const path of ['skill/builtin_skills', 'server/web', 'prompts', 'tool']) {
+  for (const path of ['help', 'skill/builtin_skills', 'server/web', 'prompts', 'tool']) {
     assert.deepEqual(files(join(share, path)), files(join(assets, path)))
   }
   const declarations = readFileSync(join(root, 'blood/prompts/declarations.blood'), 'utf8')
@@ -139,7 +139,8 @@ function checkRuntime() {
   for (const path of files(join(share, 'skill/builtin_skills'))) {
     assert.deepEqual(readFileSync(join(skills, path)), readFileSync(join(share, 'skill/builtin_skills', path)))
   }
-  const edited = join(skills, 'klaude-config/SKILL.md')
+  assert(!existsSync(join(skills, 'klaude-config')))
+  const edited = join(skills, 'klaude-visuals/SKILL.md')
   const deleted = join(skills, 'klaude-session-logs')
   writeFileSync(edited, 'local change')
   renameSync(deleted, join(tmp, 'removed skill'))

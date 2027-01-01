@@ -107,9 +107,6 @@ priv const PROMPT_COMMANDS: str = r##"{
   "jj": "jujutsu - Git-compatible version control system"
 }"##
 
-priv const PROMPT_FALLBACK_DECISION_TREE: str = r##"- Omit `model` for specialized agents; their configured defaults are chosen for their roles. Pick a model only for `general-purpose` and `general-purpose-fork-context`.
-- If the user asks for a specific model or provider, pass that selector exactly."##
-
 priv const PROMPT_AUTONOMY: str = r##"<system-reminder>
 You are running unattended. Resolve minor ambiguities with safe assumptions. If a decision needs authorization or user input, leave that action pending, complete independent work, and report what is needed.
 </system-reminder>"##

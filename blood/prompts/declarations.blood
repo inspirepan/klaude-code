@@ -703,7 +703,6 @@ priv const PROMPT_COMMON_TOOLS: str = r##"[
 ]"##
 
 priv const PROMPT_BUNDLES: str = r##"[
-  "klaude-config",
   "klaude-session-logs",
   "klaude-visuals"
 ]"##

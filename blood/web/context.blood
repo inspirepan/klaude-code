@@ -50,8 +50,7 @@ priv fn web_rebuild(session: WebSession, home: str) -> std.json.Value
         ])
     }
     let tools: Vec<std.json.Value> = []
-    let config: std.json.Value = if prompts.tool_names(profile, agent).contains("Agent") { cfg.load(home) } else { .Null }
-    for tool in prompts.configured_tools(profile, agent, config) {
+    for tool in prompts.configured_tools(profile, agent) {
         tools.push(json.obj([
             ("name", json.get(tool, "name")), ("description", json.get(tool, "description")), ("parameters", kc.tool_parameters(tool)),
         ]))

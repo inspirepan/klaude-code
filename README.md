@@ -95,7 +95,7 @@ klaude -m sonnet              # Choose by name
 klaude -m sonnet@anthropic    # Choose a specific provider
 ```
 
-If a model query has several matches, Klaude opens a filtered picker. Inside a session, use `/model` to switch models or `/sub-agent-model` to configure sub-agents.
+If a model query has several matches, Klaude opens a filtered picker. Use `Ctrl-L` for a quick switch or `/model` to see the active model, effort and source for every role. `/sub-agent-model` opens the same panel at Finder.
 
 The model catalog comes from your installed version and configuration. Use `klaude models` to check availability.
 
@@ -120,7 +120,7 @@ Type `/` to browse commands and installed skills. These commands cover common ta
 | Command | Action |
 | --- | --- |
 | `/init` | Create project instructions |
-| `/model` | Switch the main model |
+| `/model` | Select models, role defaults and providers |
 | `/sub-agent-model` | Configure sub-agent models |
 | `/manage-providers` | Manage model and WebSearch providers |
 | `/tasks` | Browse background tasks and their output |
@@ -160,7 +160,7 @@ Klaude reads `AGENTS.md`, `CLAUDE.md`, and `AGENT.md` for project instructions. 
 
 Project memory uses `~/.klaude/projects/<project-key>/memory/MEMORY.md`. Klaude also reads compatible Claude Code project memory. The index enters context automatically; the agent can read additional memory files as needed.
 
-The bundled skills `klaude-config`, `klaude-session-logs` and `klaude-visuals` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed separately with `npx skills`.
+The bundled skills `klaude-session-logs` and `klaude-visuals` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed separately with `npx skills`.
 
 Shared user skills can live in `~/.agents/skills/`. Project skills can live in `.agents/skills/` or `.claude/skills/`. Same-name project skills override user skills; later user directories override earlier ones, so `~/.agents/skills/` takes precedence over `~/.klaude/skills/`. See the full order in the [configuration reference](docs/configuration.md#skill-directories).
 
@@ -171,6 +171,8 @@ Set `metadata.klaude-command` to `"true"` in a skill’s YAML frontmatter to acc
 ## Configure providers and models
 
 Run `klaude config` to edit `~/.klaude/klaude-config.yaml`. You can add providers, override built-in models, and set model fallback lists.
+
+Run `klaude config show` to inspect effective role bindings and `klaude config validate` to check your settings. The agent can read `klaude://help` for the installed version's configuration reference and `klaude://models` for available models.
 
 The [configuration reference](docs/configuration.md) covers credentials, model selection, sub-agent defaults, custom providers, and WebSearch.
 

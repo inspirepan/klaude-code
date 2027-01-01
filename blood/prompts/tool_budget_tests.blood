@@ -1,16 +1,5 @@
 namespace prompts
 
-priv fn prompt_budget_config() -> std.json.Value {
-    json.parse(r#"{
-        "main_model":"sonnet","sub_agent_models":{"finder":"flash"},
-        "provider_list":[
-            {"provider_name":"test","api_key":"secret","model_list":[
-                {"model_name":"sonnet"},{"model_name":"flash"},{"model_name":"removed","disabled":true}]},
-            {"provider_name":"other","api_key":"secret","model_list":[{"model_name":"flash"}]}
-        ]
-    }"#)
-}
-
 priv fn prompt_check_bytes(name: str, bytes: u64, limit: u64) needs { std.r#test.Asserts } {
     std.r#test.assert_eq("$name: $bytes bytes (limit $limit)", bytes <= limit, true)
 }
@@ -29,10 +18,9 @@ priv fn prompt_check_parameters(path: str, schema: std.json.Value) needs { std.r
 
 test "configured tools fit the serialized main-agent budget for both editing modes" {
     provide { std.sys.Host } {
-        let config = prompt_budget_config()
         for id in ["gpt-5.4", "sonnet"] {
             let model = json.obj([("model_id", json.s(id)), ("supports_vision", json.b(false))])
-            let tools = configured_tools(model, "main", config)
+            let tools = configured_tools(model, "main")
             let names: Vec<str> = []
             for tool in tools {
                 let name = json.str(tool, "name")
@@ -59,15 +47,14 @@ test "configured tools fit the serialized main-agent budget for both editing mod
 
 test "Agent role selectors, model overrides and task controls survive assembly" {
     provide { std.sys.Host } {
-        let config = prompt_budget_config()
-        let tools = configured_tools(.Null, "main", config)
+        let tools = configured_tools(.Null, "main")
         let catalog = json.obj([])
         for tool in tools { json.set(mut catalog, json.str(tool, "name"), tool) }
         let agent = json.get(catalog, "Agent")
         let text = json.str(agent, "description")
         assert text.contains("task_id") && text.contains("session_id") && text.contains("ManageTasks") && text.contains("wait_any")
         assert text.contains("untrusted") && !text.contains("AskUserQuestion")
-        assert text.contains("`flash` (other, test)") && !text.contains("removed") && !text.contains("secret")
+        assert text.contains("klaude://models") && !text.contains("flash") && !text.contains("removed") && !text.contains("secret")
         let schema = json.get(agent, "input_schema")
         let props = json.get(schema, "properties")
         assert json.strings(schema, "required") == ["description", "prompt"]
@@ -91,13 +78,7 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         assert json.strings(actions, "enum") == ["list", "output", "wait", "wait_any", "stop", "send"]
         assert json.str(tasks, "description").contains("next_offset")
         assert json.str(json.get(catalog, "MessagePeer"), "description").contains("approval")
-        let providers = json.array(config, "provider_list")
-        json.set(mut config, "provider_list", json.arr([providers[1].clone(), providers[0].clone()]))
-        assert prompt_schemas(["Agent"], config)[0].encode() == agent.encode()
-        json.set(mut config, "sub_agent_model_decision_tree", json.s("Use flash for small tasks."))
-        let override = prompt_schemas(["Agent"], config)
-        let changed = json.str(override[0], "description")
-        assert changed.contains("Use flash for small tasks.") && !changed.contains(PROMPT_FALLBACK_DECISION_TREE)
+        assert prompt_schemas(["Agent"], tool_templates())[0].encode() == agent.encode()
     }
 }
 
@@ -111,7 +92,7 @@ test "every builtin declares a closed object with explicit required arguments" {
             "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
             "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"]
         }"#)
-        let tools = prompt_schemas(json.keys(catalog), prompt_budget_config())
+        let tools = prompt_schemas(json.keys(catalog))
         assert tools.len() == json.keys(required).len()
         for tool in tools {
             let name = json.str(tool, "name")

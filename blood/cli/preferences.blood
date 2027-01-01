@@ -13,34 +13,15 @@ priv fn ui_model_rows(config: std.json.Value, current: std.json.Value) -> Vec<st
     rows
 }
 
-priv fn ui_role_rows(config: std.json.Value, current: std.json.Value) -> Vec<std.json.Value> {
-    let rows: Vec<std.json.Value> = []
-    let main = json.first(current, ["model_label", "model_name", "selector"])
-    let targets: Vec<str> = ["__compact__", "__fast__"]
-    targets.append_cloned(cfg.model_roles())
-    for id in targets {
-        let pref = cfg.role_preference(config, id)
-        let configured = cfg.preference_candidates(config, pref)
-        let name = id.trim_matches("_")
-        let fallback = if id.starts_with("__") { "inherit from main agent: $main" } else { "use default behavior: $main" }
-        let description = cfg.format_preference(pref)
-        let selector = "__default__"
-        if description == "" { description = "($fallback)" }
-        else if configured.len() == 0 { description.push(" (unavailable, inherits $main)") }
-        else { selector = runtime.model_key(configured[0]) }
-        rows.push(json.obj([("id", json.s(id)), ("label", json.s(name)), ("description", json.s(description)),
-            ("selector", json.s(selector)), ("default_description", json.s(fallback))]))
-    }
-    rows
-}
-
 pub fn ui_preferences(home: str, config: std.json.Value, current: std.json.Value) -> std.json.Value
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let result = cfg.provider_rows(home, config)
     let auth = auth.menu_rows(home)
     for key in ["login_providers", "logout_providers"] { json.set(mut result, key, json.get(auth, key)) }
     json.set(mut result, "models", json.arr(ui_model_rows(config, current)))
-    json.set(mut result, "subagents", json.arr(ui_role_rows(config, current)))
+    json.set(mut result, "subagents", json.arr(cfg.role_rows(config, current)))
+    json.set(mut result, "model_profile", json.get(config, "model_profile"))
+    json.set(mut result, "preferred_provider", json.get(config, "preferred_provider"))
     json.set(mut result, "model", json.s(runtime.model_key(current)))
     json.set(mut result, "model_name", json.s(json.first(current, ["base_model_name", "model_name"])))
     for key in ["model_label", "provider_name", "provider_label"] {
@@ -51,14 +32,17 @@ pub fn ui_preferences(home: str, config: std.json.Value, current: std.json.Value
     result
 }
 
-priv fn preference_update(mut live: runtime.Live, i: u64, config: std.json.Value, message: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn preference_update(mut live: runtime.Live, i: u64, config: std.json.Value, message: str, reload: bool = true) needs { std.sys.Fs, std.sys.Clock } {
     if json.has(config, "error") {
         live.chats[i].notify(json.str(config, "error"), true)
         return
     }
     cfg.saved(mut live.settings, config)
-    live.chats[i].model.reload()
-    live.apply_preferences(i)
+    live.chats[i].terminal.menu_dirty = true
+    if reload {
+        live.chats[i].model.reload()
+        live.apply_preferences(i)
+    }
     if message != "" { live.chats[i].notify(message) }
 }
 
@@ -169,13 +153,25 @@ priv fn ui_foreground(mut ui: tui.Tui, mut editor: tui.EditorJob, home: str, act
 }
 
 priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if role != "__fast__" && role != "__compact__" && !cfg.model_roles().contains(role) {
+    if role == "model_profile" || role == "preferred_provider" || role == "main_model" {
+        let config = cfg.change_setting(live.home, role, if selector == "__default__" { .None } else { .Some(selector.clone()) })
+        preference_update(mut live, i, config, "$role updated", false)
+        if role == "main_model" && !json.has(config, "error") {
+            let defaults = cfg.candidates(config, "", "main")
+            if !defaults.is_empty() {
+                live.chats[i].model.pending = .Select(json.str(defaults[0], "selector"))
+                live.apply_preferences(i)
+            }
+        }
+        return
+    }
+    if !strings.one_of(role, ["fast", "compact", "__fast__", "__compact__"]) && !cfg.model_roles().contains(role) {
         live.chats[i].notify("unknown sub-agent: $role", true)
         return
     }
     let config = cfg.set_model(live.home, role, selector)
     let label = if selector == "__default__" { "(use default behavior)" } else { selector.clone() }
-    preference_update(mut live, i, config, "${role.trim_matches("_")} model: $label (saved in ~/.klaude/klaude-config.yaml)")
+    preference_update(mut live, i, config, "${role.trim_matches("_")} model: $label (saved in ~/.klaude/klaude-config.yaml)", false)
 }
 
 priv fn ui_run_program(mut live: runtime.Live, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, action: tui.Foreground)

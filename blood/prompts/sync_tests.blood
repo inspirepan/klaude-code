@@ -1,5 +1,25 @@
 namespace prompts
 
+test "retired config bundle hides only unmodified copies and preserves local skills" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join(".klaude/skills")?
+        let target = "$root/klaude-config"
+        std.sys.Fs.make_dir_all(target)?
+        let source = "---\nname: klaude-config\ndescription: original\n---\ncontent"
+        std.sys.write_text("$target/SKILL.md", source)?
+        let manifest = json.obj([("klaude-config", json.s(prompt_directory_hash(target)?))])
+        prompt_save_manifest("$root/$PROMPT_MANIFEST", manifest)?
+        let catalog = prompt_catalog_new()
+        prompt_scan_skills(mut catalog, root, "user")
+        assert catalog.selected.len() == 0
+        std.sys.write_text("$target/SKILL.md", "$source local edits")?
+        prompt_scan_skills(mut catalog, root, "user")
+        assert catalog.selected.len() == 1
+    }
+}
+
 test "prompts hash sorted directory entries exactly as Python" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -22,7 +42,7 @@ test "prompts sync upgrades untouched bundles, restores interruptions and respec
         defer dir.close_quiet()
         let src = dir.join("source")?
         let dest = dir.join("dest")?
-        let config = "klaude-config"
+        let config = "klaude-visuals"
         let logs = "klaude-session-logs"
         for name in [config.clone(), logs.clone()] {
             std.sys.Fs.make_dir_all("$src/$name")?
@@ -60,14 +80,14 @@ test "prompts protect unowned targets, invalid manifests and symlinks" {
         let src = dir.join("source")?
         let dest = dir.join("dest")?
         let file = "$dest/$PROMPT_MANIFEST"
-        std.sys.Fs.make_dir_all("$src/klaude-config")?
-        std.sys.write_text("$src/klaude-config/SKILL.md", "bundle")?
-        std.sys.Fs.make_dir_all("$dest/klaude-config")?
-        std.sys.write_text("$dest/klaude-config/SKILL.md", "mine")?
+        std.sys.Fs.make_dir_all("$src/klaude-visuals")?
+        std.sys.write_text("$src/klaude-visuals/SKILL.md", "bundle")?
+        std.sys.Fs.make_dir_all("$dest/klaude-visuals")?
+        std.sys.write_text("$dest/klaude-visuals/SKILL.md", "mine")?
         prompt_sync_from(src, dest)?
-        assert std.sys.Fs.read_text("$dest/klaude-config/SKILL.md")? == "mine"
-        std.sys.Fs.rename("$dest/klaude-config", "$dest/external")?
-        std.sys.Fs.symlink("external", "$dest/klaude-config")?
+        assert std.sys.Fs.read_text("$dest/klaude-visuals/SKILL.md")? == "mine"
+        std.sys.Fs.rename("$dest/klaude-visuals", "$dest/external")?
+        std.sys.Fs.symlink("external", "$dest/klaude-visuals")?
         prompt_sync_from(src, dest)?
         assert std.sys.Fs.read_text("$dest/external/SKILL.md")? == "mine"
         assert !std.sys.Fs.exists(file)?

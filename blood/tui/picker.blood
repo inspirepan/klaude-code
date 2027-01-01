@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiMenu {
-    Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Subagents, Operation, Logout, Login
+    Roles, Policy, Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Operation, Logout, Login
 }
 
 priv struct ModelOption {
@@ -30,7 +30,6 @@ priv enum PickerData {
     Model(ModelOption)
     Session(SessionLabel)
     Pivot(str)
-    Subagent { models: Option<Vec<std.json.Value>>, current: str, description: str }
 }
 
 priv struct TuiItem {
@@ -58,6 +57,8 @@ priv struct TuiPicker {
     allow_save: bool = true
     efforts: Map<str, str> = Map<str, str>.new()
     target: str = ""
+    parent_role: str = ""
+    draft: Option<TuiItem> = .None
     split: u64 = 0
 }
 
@@ -151,7 +152,7 @@ priv fn tui_models(rows: Vec<std.json.Value>, query: str, current: str) -> TuiPi
         let label = strings.or_else(json.first(row, ["model_label", "label", "model_name", "model_id"]), id)
         let group = json.first(row, ["provider_label", "provider_name", "provider"])
         let provider = json.first(row, ["provider_name", "provider"])
-        let is_current = json.bool(row, "current") || id == current
+        let is_current = if current == "" { json.bool(row, "current") } else { id == current }
         if is_current { picker.speed = json.str(row, "speed") }
         let name = strings.or_else(json.str(row, "model_name"), id.splitn("@", 2)[0])
         let model_id = json.str(row, "model_id")

@@ -1,7 +1,55 @@
 namespace runtime
 
 priv fn resource_path(path: str) -> bool {
-    path.starts_with("session://") || path.starts_with("skill://") || path.starts_with("task://") || path.starts_with("agent://")
+    path.starts_with("klaude://") || path.starts_with("session://") || path.starts_with("skill://") || path.starts_with("task://") || path.starts_with("agent://")
+}
+
+priv fn Chat.klaude_resource(c: Chat, config: std.json.Value, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match key {
+        "help" => kc.asset("help/help.md")
+        "config/schema" => kc.asset("help/config-file.md")
+        "help/providers" => kc.asset("help/builtin-providers.md")
+        "help/agents" => kc.asset("help/background-agents.md")
+        "help/skills" => kc.asset("help/skill-system.md")
+        "help/memory" => kc.asset("help/memory-files.md")
+        "config" => json.pretty(cfg.model_settings(config, c.model.current))
+        "models" => {
+            let rows: Vec<str> = ["Available selectors (model:effort@provider)"]
+            for model in cfg.picker_rows(config) {
+                let levels = std.text.join(json.strings(model, "supported_efforts"), ", ")
+                let aliases = std.text.join(json.strings(model, "model_alias"), ", ")
+                let detail = json.str(model, "selector")
+                if aliases != "" { detail.push(" (aliases: $aliases)") }
+                if levels != "" { detail.push(" [efforts: $levels]") }
+                let effort = json.str(model, "default_effort")
+                if effort != "" { detail.push(" default: $effort") }
+                rows.push(move detail)
+            }
+            rows.push("Roles")
+            for role in cfg.role_rows(config, c.model.current) {
+                rows.push("${json.str(role, "role")}: ${json.str(role, "selector")} (${json.str(role, "source")})")
+            }
+            let guide = json.str(config, "sub_agent_model_decision_tree").trim()
+            if guide != "" { rows.push("User model selection guidance\n$guide") }
+            std.text.join(rows, "\n")
+        }
+        "providers" => {
+            let rows: Vec<std.json.Value> = []
+            for provider in json.array(config, "provider_list") {
+                rows.push(json.obj([("provider", json.get(provider, "provider_name")),
+                    ("disabled", json.b(json.bool(provider, "disabled"))), ("available", json.b(cfg.provider_available(provider)))]))
+            }
+            json.pretty(json.arr(rows))
+        }
+        "skills" => {
+            let rows: Vec<str> = []
+            let skills = prompts.skills(c.session.home, c.session.cwd)
+            skills.append_move(prompts.skills_near(json.keys(json.get(c.session.meta, "file_tracker")), c.session.cwd))
+            for skill in skills { rows.push("${json.str(skill, "name")}  ${json.str(skill, "skill_path")}") }
+            if rows.is_empty() { "No skills discovered." } else { std.text.join(rows, "\n") }
+        }
+        _ => ""
+    }
 }
 
 priv fn Chat.read_skill(mut c: Chat, name: str, args: std.json.Value) -> std.json.Value needs { Engine } {
@@ -40,6 +88,11 @@ pub fn Live.read_resource(mut live: Live, mut locks: sessions.Locks, i: u64, pat
     let offset = if json.get(args, "offset").is_null() { 1u64 } else { json.u64(args, "offset") }
     let limit: Option<u64> = if json.get(args, "limit").is_null() { .None } else { .Some(json.u64(args, "limit")) }
     if offset == 0 || limit == .Some(0) { return tool_error("Use positive integers for offset and limit.") }
+    if scheme == "klaude" {
+        let text = live.chats[i].klaude_resource(live.settings.config, pair.after)
+        if text == "" { return tool_error("Unknown Klaude resource. Read klaude://help.") }
+        return files.resource_page(text, offset, limit)
+    }
     if scheme == "skill" {
         if parts.len() != 1 { return tool_error("Expected skill://NAME.") }
         return live.chats[i].read_skill(target, args)

@@ -12,18 +12,12 @@ priv fn cfg_example() -> str {
     # Built-in providers (anthropic, openai, openrouter, deepseek) are available automatically.
     # Just set the corresponding API key environment variable to use them.
 
-    main_model: opus
-    model_efforts: {}
-    fast_model:
-    - haiku
-    - gemini-flash
-    - gpt-5-nano
-    compact_model:
-    - gemini-flash
-    - haiku
-    sub_agent_models:
-      general-purpose: sonnet
-      finder: haiku
+    model_profile: auto
+    preferred_provider: chatgpt
+    # Optional pins override automatic choices.
+    # main_model: gpt-6.2-sol@chatgpt
+    # sub_agent_models:
+    #   finder: gpt-6-luna@chatgpt
     cache_warming: streaming
     provider_list:
     - provider_name: my-provider

@@ -61,9 +61,7 @@ test "prompts expose only available selectors and explain role fallback" {
     assert text.contains("model: sonnet; configured 'gone:max > opus' is unavailable")
     assert text.contains("- `sonnet@test`") && !text.contains("removed@test")
     assert !text.contains("hidden@offline") && !text.contains("secret")
-    let selection = prompt_model_guide(config)
-    assert selection.contains("Available models: `flash`, `sonnet`")
-    assert selection.contains("`flash` (other, test)")
+    assert text.contains("flash@other")
 }
 
 test "prompts load Markdown resources and substitute all placeholders" {

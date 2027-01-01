@@ -206,7 +206,7 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
             "suggestion" => { ui.hint.current = json.str(status, key); changed = true; continue }
             "prompt_suggestion" => { ui.hint.legacy = json.str(status, key); changed = true; continue }
             "alt_screen" | "theme" | "login_providers" | "logout_providers" | "search_providers" |
-            "models" | "sessions" | "providers" | "subagents" | "version" |
+            "model_profile" | "preferred_provider" | "models" | "sessions" | "providers" | "subagents" | "version" |
             "status" | "repo_display" | "branch" | "can_interrupt" => ()
             "skills" => {
                 tui_refresh_skills(mut ui, json.items(value))

@@ -1,0 +1,31 @@
+namespace cfg
+
+test "profiles resolve enabled providers, preserve user pins and inherit the live parent" {
+    provide { std.sys.Env.Empty } {
+        let builtin = json.parse(r#"{"model_profile":"auto","provider_list":[
+            {"provider_name":"other","protocol":"openai","api_key":"fake","model_list":[{"model_name":"other-main","model_id":"other-main"}]},
+            {"provider_name":"chatgpt","protocol":"responses","api_key":"fake","model_list":[
+                {"model_name":"gpt-6.3-astra","model_id":"astra"},
+                {"model_name":"gpt-6.2-sol","model_id":"sol","supported_efforts":["medium","high"],"thinking":{"reasoning_effort":"medium"}},
+                {"model_name":"gpt-6-luna","model_id":"luna","thinking":{"reasoning_effort":"low"}}]}]}"#)
+        let auto = cfg_merge(builtin, json.obj([]), .Null, "test")
+        assert json.str(auto, "main_model") == "gpt-6.2-sol@chatgpt"
+        assert json.str(auto, "fast_model") == "gpt-6-luna@chatgpt"
+        let parent = candidates(auto, "other-main", "main")[0]
+        let rows = role_rows(auto, parent)
+        assert json.str(rows[2], "selector") == "other-main@other"
+        assert json.str(rows[3], "selector") == "gpt-6-luna@chatgpt"
+        assert json.str(rows[4], "selector") == "other-main@other" && json.bool(rows[5], "locked")
+        assert json.str(rows[7], "effort") == "high"
+        let manual = cfg_merge(builtin, json.parse(r#"{"main_model":"other-main","sub_agent_models":{"finder":"gpt-6.2-sol:high@chatgpt"}}"#), .Null, "test")
+        let finder = role_rows(manual, parent)[3]
+        assert json.str(finder, "source") == "pinned" && json.str(finder, "effort") == "high"
+        assert json.str(finder, "default_selector") == "gpt-6-luna@chatgpt"
+        let inherit = cfg_merge(builtin, json.parse(r#"{"model_profile":"inherit"}"#), .Null, "test")
+        for row in role_rows(inherit, parent) { assert json.str(row, "selector") == "other-main@other" }
+        let prefer = cfg_merge(builtin, json.parse(r#"{"preferred_provider":"other"}"#), .Null, "test")
+        assert json.str(prefer, "main_model") == "other-main@other"
+        let disabled = cfg_merge(builtin, json.parse(r#"{"provider_list":[{"provider_name":"chatgpt","disabled":true}]}"#), .Null, "test")
+        assert json.str(disabled, "main_model") == "other-main@other"
+    }
+}

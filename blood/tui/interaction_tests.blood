@@ -144,14 +144,6 @@ test "provider management is transactional and preserves enabled search order" {
     assert Providers {}.search_provider_names.is_none()
 }
 
-test "subagent target picker includes inherited defaults and respects per-agent choices" {
-    let menu = tui_subagent_menu(json.items(json.parse(r#"[{"id":"__fast__","label":"fast","models":[{"selector":"fast"}]}]"#)))
-    let models = tui_subagent_model(menu.items[0], [json.s("global")])
-    assert models.target == "__fast__" && models.items.len() == 2
-    assert models.items[0].id == "__default__" && models.items[1].id == "fast"
-    assert tui_pick_key(mut models, .Ctrl(19)) == .Changed
-    assert tui_command_line("/subagent") == ("sub-agent-model", "")
-}
 
 test "notifications skip replay, cancelled tasks and child results; questions notify only once" {
     let ui = new("", "/tmp/demo", "main")

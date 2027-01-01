@@ -72,7 +72,7 @@ priv fn Chat.vision_request(c: Chat, args: std.json.Value, config: std.json.Valu
     let image = files.prepare_look_at(args, c.session.cwd, c.session.id)
     if json.str(image, "status") != "success" { return .Ready(image) }
     let model = std.json.Value.Null
-    for candidate in cfg.preference_candidates(config, json.get(config, "fast_model")) {
+    for candidate in cfg.role_choices(config, "fast", c.model.current) {
         if json.bool(candidate, "supports_vision") { model = candidate.clone(); break }
     }
     if model.is_null() {

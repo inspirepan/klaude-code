@@ -179,7 +179,10 @@ priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
             if ui.picker.kind == .Providers {
                 ui.picker.selected = if button == 65 { tui_min(ui.picker.items.len(), ui.picker.selected + 1) }
                     else { ui.picker.selected.saturating_sub(1) }
-            } else { tui_focus(mut ui.picker, button == 65, false) }
+            } else {
+                ui.picker.draft = .None
+                tui_focus(mut ui.picker, button == 65, false)
+            }
         }
         return true
     }

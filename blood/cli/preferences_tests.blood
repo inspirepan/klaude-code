@@ -69,6 +69,22 @@ test "TUI model notices keep selectors intact and leave ACP titles unchanged" {
     }
 }
 
+test "role edits preserve the live prompt and resetting main selects the default" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let live = tui_preference_fixture()?
+        ui_subagent(mut live, 0, "main_model", "beta@Example")
+        assert runtime.model_key(live.chats[0].model.current) == "beta@Example"
+        live.chats[0].run.prompt.system = "stable"
+        live.chats[0].terminal.menu_dirty = false
+        ui_subagent(mut live, 0, "finder", "alpha@Example")
+        assert live.chats[0].terminal.menu_dirty
+        assert live.chats[0].run.prompt.system == "stable"
+        assert runtime.model_key(live.chats[0].model.current) == "beta@Example"
+        ui_subagent(mut live, 0, "main_model", "__default__")
+        assert runtime.model_key(live.chats[0].model.current) == "alpha@Example"
+    }
+}
+
 test "TUI preferences redact secrets and preserve overrides across atomic provider changes" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let live = tui_preference_fixture()?

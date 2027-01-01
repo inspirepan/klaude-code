@@ -35,6 +35,24 @@ Bedrock also accepts the standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, 
 
 ## Model preferences
 
+Use `/model` to inspect role bindings. Select a role with ↑/↓, preview a model with ←/→ and adjust effort with [ or ]. Press Enter to apply a preview or open the searchable picker. Esc discards a preview or returns to the previous panel. Use `r` to reset a role, `a` to choose a profile, `f` to prefer a provider and `p` to manage providers.
+
+- `auto` (default) uses an available `preferred_provider`, then ChatGPT, then the first available provider. With the built-in ChatGPT catalog, the default is Sol for the main role, Luna for fast tasks and Finder, and Sol at high effort for both reviewers.
+- `inherit` uses the main model for unassigned roles.
+- `custom` uses your configured preferences and the built-in fallback lists. Set `main_model` to skip the initial model picker.
+
+Explicit role settings override profile defaults. A model supplied to an individual Agent call applies only to that call. Forks otherwise follow the active parent. Changing a profile leaves the current session model in place.
+
+```sh
+klaude config show
+klaude config set preferred_provider chatgpt
+klaude config set sub_agent_models.finder gpt-6.2-sol:high@chatgpt
+klaude config reset sub_agent_models.finder
+klaude config validate
+```
+
+The agent can use Read with `klaude://help`, `klaude://config/schema`, `klaude://config`, `klaude://models`, `klaude://providers` and `klaude://skills`. The installed CLI supplies the help pages. The live configuration view includes session overrides and excludes credentials.
+
 The model settings accept a selector or an ordered list of selectors:
 
 ```yaml
@@ -48,7 +66,7 @@ compact_model: gemini-flash
 
 Use `model_name@provider` to select a provider, such as `sonnet@anthropic`. An unqualified selector expands into available providers in `provider_list` order. Klaude tries those candidates before the next selector in the list.
 
-Runtime fallback handles non-retryable failures such as quota, billing, permission, and unavailable-model errors. Switching models with `/model` moves the selected model to the front of `main_model`, preserving the remaining fallback order.
+Runtime fallback handles non-retryable failures such as quota, billing, permission, and unavailable-model errors. Enter switches the main model for this session. Ctrl-S also saves the selection at the front of `main_model`, preserving the remaining fallback order.
 
 The helper settings have these roles:
 
@@ -91,7 +109,7 @@ The registered types are:
 | `code-reviewer` | Correctness review |
 | `code-maintenance-reviewer` | Maintainability review |
 
-Missing entries use the built-in role defaults. If a role preference is unavailable, Klaude tries its built-in default before inheriting the parent model. `/sub-agent-model` changes these preferences interactively. `klaude models` shows role bindings.
+Missing entries follow the selected profile. Unavailable sub-agent preferences fall back to the parent model. `/sub-agent-model` changes these preferences interactively. `klaude config show` shows each role's source and reset target.
 
 ## Custom providers and models
 
@@ -171,7 +189,7 @@ DeepSeek uses its standalone Search API. OpenAI search uses a model.
 
 ## Skill directories
 
-The bundled skills `klaude-config`, `klaude-session-logs` and `klaude-visuals` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed independently. User directories are searched in this order, with later entries overriding earlier entries of the same name:
+The bundled skills `klaude-session-logs` and `klaude-visuals` sync to `~/.klaude/skills/`. A manifest protects local edits and user-deleted skills from being overwritten or restored. Other skills can be installed independently. User directories are searched in this order, with later entries overriding earlier entries of the same name:
 
 1. `~/.claude/skills/`
 2. `~/.klaude/skills/`

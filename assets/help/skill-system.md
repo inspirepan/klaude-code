@@ -1,8 +1,3 @@
----
-name: skill-system
-description: Skill directories, priority, installation, SKILL.md format, and dynamic discovery
----
-
 # Skill System Reference
 
 Skills are `SKILL.md` files with YAML frontmatter. The available-skills reminder contains metadata, not the full instructions. The agent reads a relevant file on demand; `/skill:name` or `//skill:name` explicitly activates and inlines it in a developer-message reminder (up to 500 lines, with a pointer to the rest).
@@ -25,7 +20,7 @@ At every ancestor from filesystem root to the working directory; nearest directo
 
 ## Installing a Skill
 
-Install shared skills with `npx skills add inspirepan/agent-skills --global --agent codex claude-code --skill klaude-config`. klaude reads `~/.agents/skills/` directly. Discovery recursively scans skill directories, skips hidden child directories, and follows directory symlinks.
+Klaude reads `~/.agents/skills/` directly. Discovery recursively scans skill directories, skips hidden child directories, and follows directory symlinks.
 
 Alternatively, place a directory containing `SKILL.md` into any user or project skill directory:
 

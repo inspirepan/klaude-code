@@ -571,7 +571,7 @@ pub fn Chat.poll_memory(mut c: Chat, config: std.json.Value) needs { Engine } {
         c.aux.memory.phase = .Idle
         if c.surface == .Child || !json.get(c.session.meta, "parent_session_id").is_null()
             || std.sys.Env.var("KLAUDE_BACKGROUND_MEMORY") == .Some("0") { return }
-        let fast = hint_fast_models(config)
+        let fast = hint_fast_models(config, c.model.current)
         if !fast.is_empty() { c.aux.memory.model = fast[0].clone() }
         else if c.model.index < c.model.candidates.len() { c.aux.memory.model = c.model.candidates[c.model.index].clone() }
         else { return }

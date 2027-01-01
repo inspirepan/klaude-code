@@ -1,8 +1,3 @@
----
-name: background-agents
-description: CLI commands for background agents and cross-session communication
----
-
 # Background Agents & Cross-Session Communication
 
 Each klaude process owns its conversation and child tasks. CLI control connects to the online process; `run` starts an independent background process and returns its session ID. Headless processes exit after their owned tasks and executable reports settle. Saved history remains readable after exit, but `send` cannot deliver to an offline session or restart it. Resume saved history explicitly with `klaude -r ID`.

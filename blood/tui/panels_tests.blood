@@ -1,0 +1,70 @@
+namespace tui
+
+priv fn panel_fixture() -> Tui {
+    let ui = new("", "/work", "main")
+    ui.status = json.parse(r#"{
+        "model_profile":"auto","providers":[{"name":"p"}],
+        "subagents":[
+          {"role":"main","selector":"d@p","base_selector":"d@p","label":"DeepSeek","source":"pinned","pinned":true},
+          {"role":"finder","selector":"sol:high@p","base_selector":"sol@p","label":"Sol","effort":"high","pinned":true,"default_selector":"luna@p","source":"pinned"},
+          {"role":"general-purpose-fork-context","locked":true,"source":"inherit","label":"DeepSeek","selector":"d@p"}
+        ],
+        "models":[
+          {"selector":"sol@p","model_name":"sol","effort":"low","default_effort":"medium","supported_efforts":["low","medium","high"]},
+          {"selector":"d@p","model_name":"d","current":true},
+          {"selector":"luna@p","model_name":"luna"}
+        ]
+    }"#)
+    tui_roles(mut ui, "finder")
+    ui
+}
+
+test "model panel keeps one role current, applies effort to the role and restores parent focus" {
+    provide { std.sys.Host } {
+        let ui = panel_fixture()
+        assert tui_command_line("/subagent") == ("sub-agent-model", "")
+        let _ = tui_picker_key(mut ui, .Enter, 0)
+        assert ui.picker.target == "finder" && ui.picker.selected == 1
+        assert ui.picker.items[0].label.contains("luna@p") && !ui.picker.items[2].current
+        assert ui.picker.items[1].current && tui_model_selector(ui.picker.items[1], "") == "sol:high@p"
+        let _ = tui_picker_key(mut ui, .Esc, 0)
+        assert ui.picker.kind == .Roles && ui.picker.selected == 1
+        let _ = tui_picker_key(mut ui, .Text("["), 0)
+        let _ = tui_picker_key(mut ui, .Text("["), 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "sol:low@p" })
+        let _ = tui_picker_key(mut ui, .Right, 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "finder", selector: "d@p" })
+        assert tui_picker_key(mut ui, .Text("r"), 0) is .Command(.Subagent { target: "finder", selector: "__default__" })
+        let _ = tui_picker_key(mut ui, .Text("p"), 0)
+        assert ui.picker.kind == .Providers
+        let _ = tui_picker_key(mut ui, .Esc, 0)
+        let _ = tui_picker_key(mut ui, .Text("a"), 0)
+        let _ = tui_picker_key(mut ui, .Down, 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "model_profile", selector: "inherit" })
+        let _ = tui_picker_key(mut ui, .Down, 0)
+        let _ = tui_picker_key(mut ui, .Enter, 0)
+        assert ui.picker.kind == .Roles && ui.picker.selected == 2
+    }
+}
+
+test "model panel fits narrow and wide terminals and preserves the draft editor" {
+    let ui = panel_fixture()
+    tui_set_input(mut ui.editor, "unsent")
+    ui.viewport.active = true
+    for size in [TuiSize { cols: 36, rows: 9 }, TuiSize { cols: 110, rows: 24 }] {
+        ui.screen.size = size
+        let panel = tui_prompt(mut ui)
+        assert panel.lines.len() <= size.rows
+        for line in panel.lines { assert tui_width(line) <= size.cols }
+        let view = std.text.join(panel.lines, "\n")
+        assert view.contains("finder") && !view.contains("unsent")
+        if size.cols > 100 { assert view.contains("luna@p") && view.contains("pinned") }
+        let providers = tui_provider_rows(tui_provider_menu(ui.status), ui.style.theme, size)
+        assert providers.len() <= size.rows
+        for line in providers { assert tui_width(line) <= size.cols }
+        let options = std.text.join(providers, "\n")
+        assert options.contains("esc cancel") && options.contains("0 models")
+    }
+    tui_dismiss(mut ui)
+    assert ui.editor.text == "unsent"
+}

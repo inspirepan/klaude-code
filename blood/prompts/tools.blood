@@ -78,48 +78,6 @@ priv fn prompt_types_section() -> str {
     std.text.join(lines, "\n")
 }
 
-priv fn prompt_model_guide(config: std.json.Value) -> str {
-    let providers = json.obj([])
-    for row in prompt_model_rows(config) {
-        let name = json.str(row, "model_name")
-        let provider = json.str(row, "provider")
-        if name == "" { continue }
-        let served = prompt_strings(json.get(providers, name))
-        if !served.contains(provider) { served.push(move provider) }
-        json.set(mut providers, name, prompt_string_array(served))
-    }
-    let names = json.keys(providers)
-    names.sort()
-    let rendered: Vec<str> = []
-    let groups = json.obj([])
-    for name in names {
-        rendered.push("`$name`")
-        let served = prompt_strings(json.get(providers, name))
-        if served.len() < 2 { continue }
-        served.sort()
-        let key = std.text.join(served, ", ")
-        let group = json.array(groups, key)
-        group.push(json.s("`$name`"))
-        json.set(mut groups, key, json.arr(group))
-    }
-    if rendered.is_empty() { rendered.push("(none configured and available)") }
-    let tree = json.str(config, "sub_agent_model_decision_tree").trim()
-    if tree == "" { tree = PROMPT_FALLBACK_DECISION_TREE.clone() }
-    let lines: Vec<str> = [
-        "Defaults to the role model, falling back to the parent. Forks default to the parent model.",
-        tree,
-        "Available models: ${std.text.join(rendered, ", ")}",
-    ]
-    let keys = json.keys(groups)
-    if !keys.is_empty() {
-        keys.sort()
-        let labels: Vec<str> = []
-        for key in keys { labels.push("${std.text.join(prompt_strings(json.get(groups, key)), ", ")} ($key)") }
-        lines.push("Multiple providers: ${std.text.join(labels, "; ")}")
-    }
-    std.text.join(lines, "\n")
-}
-
 priv fn prompt_read_limit(key: str, fallback: i64) -> str needs { std.sys.Env } {
     let text = std.sys.Env.var_non_empty(key) ?? ""
     let n = std.num.parse_i64(text.trim()) ?? fallback
@@ -136,7 +94,7 @@ pub fn tool_templates() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     templates.finish()
 }
 
-priv fn prompt_schemas(names: Vec<str>, config: std.json.Value, templates: std.json.Value = .Null)
+priv fn prompt_schemas(names: Vec<str>, templates: std.json.Value = .Null)
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
     let catalog = json.parse(PROMPT_SCHEMAS)
     let result: Vec<std.json.Value> = []
@@ -151,7 +109,6 @@ priv fn prompt_schemas(names: Vec<str>, config: std.json.Value, templates: std.j
                 text = text.replace(r#"${max_chars}"#, prompt_read_limit("KLAUDE_READ_MAX_CHARS", 50000))
             } else if name == "Agent" {
                 text = text.replace(r#"${types_section}"#, prompt_types_section())
-                text = text.replace(r#"${model_selection_guide}"#, prompt_model_guide(config))
             }
             json.remove(mut schema, "resource")
             json.set(mut schema, "description", json.s(text))
@@ -161,14 +118,13 @@ priv fn prompt_schemas(names: Vec<str>, config: std.json.Value, templates: std.j
     result
 }
 
-pub fn configured_tools(model: std.json.Value, agent: str, config: std.json.Value, templates: std.json.Value = .Null)
+pub fn configured_tools(model: std.json.Value, agent: str, templates: std.json.Value = .Null)
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
-    prompt_schemas(tool_names(model, agent), config, templates)
+    prompt_schemas(tool_names(model, agent), templates)
 }
 
 priv fn prompt_tools(model: std.json.Value, agent: str) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Env } {
     let names = tool_names(model, agent)
-    let config = if names.contains("Agent") { cfg.load(kc.home()) } else { std.json.Value.Null }
-    prompt_schemas(names, config)
+    prompt_schemas(names)
 }

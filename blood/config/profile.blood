@@ -1,0 +1,105 @@
+namespace cfg
+
+priv fn cfg_family(provider: std.json.Value, role: str) -> str {
+    let names: Vec<str> = []
+    for m in json.array(provider, "model_list") {
+        if !json.bool(m, "disabled") { names.push(json.str(m, "model_name")) }
+    }
+    if names.is_empty() { return "" }
+    let choices: Vec<str> = match role {
+        "fast" => ["gpt-6-luna", "gemini-flash-lite", "haiku", "deepseek-flash"]
+        "review" => ["gpt-6.2-sol", "opus", "gemini-4-neon", "gpt-6.3-astra"]
+        _ => ["gpt-6.2-sol", "sonnet", "gemini-4-neon", "deepseek-flash", "gpt-6.3-astra"]
+    }
+    for name in choices {
+        if !names.contains(name) { continue }
+        if role == "review" && name == "gpt-6.2-sol" { return "$name:high" }
+        return name.clone()
+    }
+    if role == "main" { names[0].clone() } else { "" }
+}
+
+priv fn cfg_profile(builtin: std.json.Value, user: std.json.Value, providers: Vec<std.json.Value>) -> std.json.Value {
+    let mode = cfg_or(json.str(user, "model_profile"), json.str(builtin, "model_profile"))
+    if mode == "" || mode == "custom" { return builtin.clone() }
+    let defaults = builtin.clone()
+    let roles = json.obj([])
+    json.remove(mut defaults, "fast_model")
+    json.remove(mut defaults, "compact_model")
+    let preferred = json.str(user, "preferred_provider").lower()
+    let available: Vec<std.json.Value> = []
+    for p in providers { if provider_available(p) { available.push(p.clone()) } }
+    available.sort_by_key { p =>
+        let id = json.str(p, "provider_name").lower()
+        if id == preferred { 0u64 } else if id == "chatgpt" { 1u64 } else { 2u64 }
+    }
+    for p in available {
+        let provider = json.str(p, "provider_name")
+        let main = cfg_family(p, "main")
+        if main == "" { continue }
+        json.set(mut defaults, "main_model", json.s("$main@$provider"))
+        if mode == "auto" {
+            let fast = cfg_family(p, "fast")
+            if fast != "" {
+                json.set(mut defaults, "fast_model", json.s("$fast@$provider"))
+                json.set(mut roles, "finder", json.s("$fast@$provider"))
+            }
+            let review = cfg_family(p, "review")
+            if review != "" {
+                for role in ["code-reviewer", "code-maintenance-reviewer"] {
+                    json.set(mut roles, role, json.s("$review@$provider"))
+                }
+            }
+        }
+        break
+    }
+    json.set(mut defaults, "sub_agent_models", roles)
+    defaults
+}
+
+pub fn role_choices(config: std.json.Value, agent: str, parent: std.json.Value, reset: bool = false) -> Vec<std.json.Value> {
+    let role = cfg_role(agent)
+    if !reset { return candidates(config, "", role, parent) }
+    let defaults = json.get(config, "_builtin")
+    let pref = role_preference(defaults, role)
+    let choices = preference_candidates(config, pref)
+    if role == "main_model" || !choices.is_empty() { return choices }
+    if parent.is_object() { return [parent.clone()] }
+    candidates(config, "", "main")
+}
+
+pub fn role_rows(config: std.json.Value, parent: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let targets: Vec<str> = ["main", "fast", "compact"]
+    targets.append_cloned(model_roles())
+    for role in targets {
+        let choices = role_choices(config, role, parent)
+        let first = choices.get(0) ?? .Null
+        let active = if role == "main" && parent.is_object() { parent } else { first }
+        let reset = role_choices(config, role, parent, true)
+        let base = reset.get(0) ?? .Null
+        let pin = role_preference(json.get(config, "_pins"), role)
+        let fixed = role == "general-purpose-fork-context"
+        let origin = if role == "main" && parent.is_object() && json.str(active, "selector") != json.str(first, "selector") { "session" }
+            else if fixed { "inherit" }
+            else if !pin.is_null() {
+                if preference_candidates(config, pin).is_empty() { "fallback" } else { "pinned" }
+            } else if role_preference(config, role).is_null() { "inherit" }
+            else if json.str(config, "model_profile") == "auto" { "auto" } else { "builtin" }
+        let label = json.first(active, ["model_label", "base_model_name", "model_name"])
+        rows.push(json.obj([
+            ("role", json.s(role)), ("source", json.s(origin)), ("selector", json.get(active, "selector")),
+            ("base_selector", json.s(if active.is_object() { cfg_row_selector(active) } else { "" })),
+            ("label", json.s(label)), ("provider", json.get(active, "provider_name")),
+            ("effort", json.s(effective_effort(active))), ("speed", json.s(effective_speed(active))),
+            ("default_selector", json.get(base, "selector")), ("default_effort", json.s(effective_effort(base))),
+            ("pinned", json.b(!pin.is_null())), ("locked", json.b(fixed))
+        ]))
+    }
+    rows
+}
+
+pub fn model_settings(config: std.json.Value, parent: std.json.Value) -> std.json.Value {
+    json.obj([("model_profile", json.get(config, "model_profile")), ("preferred_provider", json.get(config, "preferred_provider")),
+        ("roles", json.arr(role_rows(config, parent))), ("theme", json.get(config, "theme")), ("cache_warming", json.get(config, "cache_warming"))])
+}

@@ -268,9 +268,12 @@ priv fn cfg_has_removed(preference: std.json.Value) -> bool {
     false
 }
 
-pub fn candidates(config: std.json.Value, selector: str, agent: str) -> Vec<std.json.Value> {
+pub fn candidates(config: std.json.Value, selector: str, agent: str, parent: std.json.Value = .Null) -> Vec<std.json.Value> {
     let role = cfg_role(agent)
-    if role == "general-purpose-fork-context" && selector.trim() == "" { return candidates(config, "", "main") }
+    if role == "general-purpose-fork-context" && selector.trim() == "" {
+        if parent.is_object() { return [parent.clone()] }
+        return candidates(config, "", "main")
+    }
     let pref = role_preference(config, role)
     if selector.trim() != "" {
         let direct = preference_candidates(config, json.s(selector))
@@ -288,7 +291,8 @@ pub fn candidates(config: std.json.Value, selector: str, agent: str) -> Vec<std.
     let configured = preference_candidates(config, pref)
     if !configured.is_empty() {
         if model_roles().contains(role) && pref.is_array() {
-            for tail in preference_candidates(config, json.get(config, "main_model")) {
+            let tail_models: Vec<std.json.Value> = if parent.is_object() { [parent.clone()] } else { preference_candidates(config, json.get(config, "main_model")) }
+            for tail in tail_models {
                 let name = json.str(tail, "selector")
                 if !(configured.any { row => json.str(row, "selector") == name }) { configured.push(tail.clone()) }
             }
@@ -304,5 +308,6 @@ pub fn candidates(config: std.json.Value, selector: str, agent: str) -> Vec<std.
         }
     }
     if role == "main_model" { return cfg_first_model(config) }
+    if parent.is_object() { return [parent.clone()] }
     candidates(config, "", "main")
 }

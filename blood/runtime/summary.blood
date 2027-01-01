@@ -163,7 +163,7 @@ pub fn Chat.context_plan(mut c: Chat, config: std.json.Value, mode: ctx.Mode, no
             tracker: json.get(c.session.meta, "file_tracker"), child: c.surface == .Child,
         }
         c.aux.summary.original_error = error.clone()
-        let choices = cfg.candidates(config, "", "compact")
+        let choices = cfg.role_choices(config, "compact", c.model.current)
         if choices.is_empty() { choices.push(c.model.current.clone()) }
         c.aux.summary.candidates = move choices
         if !c.aux.summary.begin(c.session.history, c.session.home, config, mode, note) { c.aux.summary.clear(); return false }

@@ -1,0 +1,82 @@
+namespace cfg
+
+priv const CONFIG_USAGE: str = r#"Usage: klaude config [set KEY VALUE | reset KEY | validate | show]
+
+Without arguments, open the configuration file in your editor.
+show prints effective model settings without credentials.
+set and reset change one setting in ~/.klaude/klaude-config.yaml.
+Keys: model_profile (auto, inherit, custom), preferred_provider,
+main_model, fast_model, compact_model, sub_agent_models.ROLE, theme,
+cache_warming (off, streaming, always). Use klaude models for selectors.
+Example: klaude config set sub_agent_models.finder gpt-6-luna@chatgpt
+"#
+
+pub fn change_setting(home: str, key: str, value: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let text = (value ?? "").trim()
+    if value.is_some() && text == "" { return cfg_error("Provide a non-empty value. Use reset to remove a setting.") }
+    if key.starts_with("sub_agent_models.") || cfg_in(key, ["main_model", "fast_model", "compact_model"]) {
+        if key.starts_with("sub_agent_models.") && !model_roles().contains(key.strip_prefix("sub_agent_models.") ?? "") {
+            return cfg_error("Unknown sub-agent role: $key")
+        }
+        if text == "__default__" { return cfg_error("Use reset to remove a setting.") }
+        return set_model(home, key, text)
+    }
+    if !cfg_in(key, ["model_profile", "preferred_provider", "theme", "cache_warming"]) {
+        return cfg_error("Unknown setting: $key. Run klaude config --help.")
+    }
+    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
+    let setting = if value.is_some() { json.s(text) } else { std.json.Value.Null }
+    if key == "preferred_provider" && value.is_some() {
+        let provider = cfg_unique_provider(cfg_combined(files), text) ?? return cfg_error("Unknown provider: $text")
+        setting = json.s(provider)
+    }
+    if key == "cache_warming" && value.is_some() && !cfg_in(text, ["off", "streaming", "always"]) {
+        return cfg_error("Expected off, streaming or always.")
+    }
+    cfg_apply(files, json.obj([(key.clone(), setting)]))
+}
+
+priv fn cfg_check_keys(home: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path(home)) ?? return ""
+    let data = read_yaml(raw) ?? return ""
+    let fields = cfg_fields("config")
+    for key in json.keys(data) {
+        if !fields.contains(key) { return "Unknown configuration field: $key" }
+    }
+    let roles = json.get(data, "sub_agent_models")
+    if !roles.is_null() && !roles.is_object() { return "Expected a mapping for sub_agent_models." }
+    for key in json.keys(roles) {
+        if !model_roles().contains(key.trim().lower()) { return "Unknown sub-agent role: $key" }
+    }
+    ""
+}
+
+pub fn command(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if args.is_empty() { return edit(args, home) }
+    let verb = args[0]
+    if verb == "-h" || verb == "--help" { kc.out(CONFIG_USAGE); return 0 }
+    if cfg_in(verb, ["set", "reset", "validate"]) {
+        let error = cfg_check_keys(home)
+        if error != "" { kc.err("Error: $error\n"); return 1 }
+    }
+    let result = match verb {
+        "set" if args.len() == 3 => change_setting(home, args[1], .Some(args[2].clone()))
+        "reset" if args.len() == 2 => change_setting(home, args[1], .None)
+        "show" | "validate" if args.len() == 1 => load(home)
+        _ => { kc.err(CONFIG_USAGE); return 2 }
+    }
+    if json.has(result, "error") { kc.err("Error: ${json.str(result, "error")}\n"); return 1 }
+    if verb == "show" { kc.out("${json.pretty(model_settings(result, .Null))}\n"); return 0 }
+    if verb == "validate" {
+        let issues = cfg_strings(json.get(result, "warnings"))
+        let provider = json.str(result, "preferred_provider")
+        if provider != "" && cfg_unique_provider(result, provider).is_none() { issues.push("Unknown preferred_provider: $provider") }
+        for row in role_rows(result, .Null) {
+            if json.str(row, "source") == "fallback" { issues.push("${json.str(row, "role")}: configured model is unavailable") }
+            if json.bool(row, "locked") && json.bool(row, "pinned") { issues.push("Forks inherit the parent. Reset sub_agent_models.general-purpose-fork-context.") }
+        }
+        if !issues.is_empty() { kc.err("${std.text.join(issues, "\n")}\n"); return 1 }
+        kc.out("Configuration valid.\n")
+    } else { kc.out("Updated ${args[1]}.\n") }
+    0
+}

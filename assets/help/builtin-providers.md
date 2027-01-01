@@ -1,8 +1,3 @@
----
-name: builtin-providers
-description: Builtin provider credentials, protocols, and model discovery
----
-
 # Builtin Providers
 
 Run `klaude models` to see locally available models and role bindings. `klaude models --all` includes disabled models and unavailable providers; `--json` emits machine-readable output. Availability reflects local configuration and credentials, not a live request. For the current builtin catalog, provider order, model IDs, variants, prices, and default preferences, inspect `assets/config/assets/builtin_config.yaml` in the klaude-code source. User configuration can override these defaults.
@@ -38,4 +33,4 @@ Bedrock also supports an `aws_profile` plus `aws_region` in provider configurati
 - Use `klaude login chatgpt` for subscription OAuth. `klaude logout <provider>` removes a login.
 - Provider config can reference `${ENV_VAR}` or `${FIRST_VAR|SECOND_VAR}`. For each name, the environment takes precedence over stored credentials.
 
-See [config-file.md](config-file.md) for configuration, model selection, and merge rules.
+See `klaude://config/schema` for configuration, model selection, and merge rules.

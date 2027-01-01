@@ -27,6 +27,45 @@ function setup(t) {
   return { home, dir, config, auth, run };
 }
 
+test("structured config edits preserve credentials and role pins, reset to live defaults and reject invalid values", t => {
+  const { config, auth, run } = setup(t);
+  const store = JSON.stringify({ env: { OPENAI_API_KEY: secret, OPENCODE_API_KEY: secret } });
+  writeFileSync(auth, store);
+  writeFileSync(config, "theme: dark\n");
+  const command = (...args) => run(0, {}, ["config", ...args]);
+  const role = key => JSON.parse(command("show")).roles.find(r => r.role === key);
+  command("set", "preferred_provider", "OpenAI");
+  assert.equal(role("main").selector, "gpt-6.2-sol@openai");
+  assert.equal(role("finder").selector, "gpt-6-luna@openai");
+  command("set", "sub_agent_models.finder", "gpt-6.2-sol:high@openai");
+  command("set", "model_profile", "inherit");
+  assert.equal(role("finder").source, "pinned");
+  assert.equal(role("finder").effort, "high");
+  command("reset", "sub_agent_models.finder");
+  assert.equal(role("finder").source, "inherit");
+  command("reset", "model_profile");
+  assert.equal(role("finder").selector, "gpt-6-luna@openai");
+  assert.equal(role("code-reviewer").effort, "high");
+  command("validate");
+  const before = readFileSync(config, "utf8");
+  assert.match(before, /theme: dark/);
+  assert.doesNotMatch(before, /api_key|sub_agent_models|gpt-6/);
+  for (const [key, value] of [["model_profile", "bogus"], ["preferred_provider", "missing"], ["main_model", "unknown"],
+    ["sub_agent_models.missing", "gpt-6-luna"], ["sub_agent_models.general-purpose-fork-context", "gpt-6-luna"], ["api_key", "key"]]) {
+    run(1, {}, ["config", "set", key, value]);
+  }
+  assert.equal(readFileSync(config, "utf8"), before);
+  assert.equal(readFileSync(auth, "utf8"), store);
+  writeFileSync(config, "sub_agent_models: {finder: unknown}\n");
+  assert.match(run(1, {}, ["config", "validate"]), /unavailable/);
+  for (const yaml of ["sub_agent_models: {findre: unknown}", "main_modle: unknown"]) {
+    writeFileSync(config, yaml);
+    assert.match(run(1, {}, ["config", "validate"]), /Unknown/);
+    run(1, {}, ["config", "set", "model_profile", "inherit"]);
+    assert.equal(readFileSync(config, "utf8"), yaml);
+  }
+});
+
 test("doctor uses separate ACP command and argument, respects symlinks and leaves credentials untouched", t => {
   const { home, dir, config, auth, run } = setup(t);
   symlinkSync(binary, join(home, "klaude"));
@@ -59,7 +98,9 @@ test("doctor detects PATH shadowing and missing resources, and supports offline 
   symlinkSync("/bin/sh", join(home, "klaude"));
   const text = run(0, { OPENCODE_API_KEY: secret });
   assert.match(text, /PATH selects another klaude/);
-  assert.match(text, /main_model unset/);
+  assert.match(text, /model deepseek-flash@opencode-go/);
+  writeFileSync(join(home, ".klaude/klaude-config.yaml"), "model_profile: custom\n");
+  assert.match(run(0, { OPENCODE_API_KEY: secret }), /main_model unset/);
   assert.match(run(1, { KLAUDE_ASSETS: home }), /assets missing/);
   assert.match(run(0, { KLAUDE_ASSETS: home }, ["doctor", "--help"]), /Usage: klaude doctor/);
   assert.match(run(0, {}, ["--help"]), /doctor +Check local/);
@@ -74,4 +115,18 @@ test("doctor only inspects a saved OAuth login, even when it is due for refresh"
   assert.match(run(0), /saved login/);
   assert.equal(readFileSync(auth, "utf8"), creds);
   assert.deepEqual(readdirSync(dir).sort(), ["klaude-auth.json", "klaude-config.yaml"]);
+});
+
+test("ChatGPT login selects the GPT family without persisting derived settings", t => {
+  const { auth, run, dir } = setup(t);
+  const creds = JSON.stringify({ chatgpt: { client_id: "local", access_token: secret, refresh_token: secret, expires_at: 1, scopes: ["chatgpt.tokens.use.direct"] } });
+  writeFileSync(auth, creds);
+  const result = JSON.parse(run(0, { OPENCODE_API_KEY: secret }, ["config", "show"]));
+  const roles = Object.fromEntries(result.roles.map(row => [row.role, row]));
+  assert.equal(roles.main.selector, "gpt-6.2-sol@chatgpt");
+  assert.equal(roles.finder.selector, "gpt-6-luna@chatgpt");
+  assert.equal(roles["code-reviewer"].selector, "gpt-6.2-sol:high@chatgpt");
+  assert.equal(roles.compact.selector, roles.main.selector);
+  assert.deepEqual(readdirSync(dir), ["klaude-auth.json"]);
+  assert.equal(readFileSync(auth, "utf8"), creds);
 });

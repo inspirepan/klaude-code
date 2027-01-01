@@ -104,7 +104,7 @@ priv fn child_request(c: Chat, call_index: u64, args: std.json.Value, config: st
     if name == "parent" || name.char_count() > 32 || name.split_whitespace().len() > 1 {
         fail LaunchError { message: "Use a single team name of at most 32 characters other than parent." }
     }
-    if model != "" && cfg.candidates(config, model, kind).is_empty() { fail LaunchError { message: "Unknown model: $model" } }
+    if model != "" && cfg.candidates(config, model, kind).is_empty() { fail LaunchError { message: "Unknown model: $model. Read klaude://models for available selectors." } }
     ChildRequest {
         kind, name, description: json.str(args, "description"), prompt: json.str(args, "prompt"), model, context,
         batch: child_batch(c, call_index)
@@ -122,12 +122,10 @@ priv fn child_fork_end(history: Vec<std.json.Value>) -> i64 {
 }
 
 pub fn child_role_model(config: std.json.Value, kind: str) -> str {
-    let preference = cfg.role_preference(config, kind)
-    if preference.as_str() is .Some(selector) { return selector }
-    for item in json.items(preference) {
-        if !cfg.preference_candidates(config, item).is_empty() { return item.as_str() ?? "" }
-    }
-    ""
+    if kind == "general-purpose-fork-context" { return "" }
+    let choices = cfg.preference_candidates(config, cfg.role_preference(config, kind))
+    if choices.is_empty() { return "" }
+    json.str(choices[0], "selector")
 }
 
 priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: str, id: str) -> std.json.Value
@@ -151,7 +149,12 @@ priv fn child_meta(c: Chat, config: std.json.Value, state: ChildRequest, cwd: st
         model = child_role_model(config, kind)
         if model != "" { json.set(mut meta, "model_from_role", json.b(true)) }
     }
+    if model == "" { model = json.str(c.model.current, "selector") }
     if model == "" { model = json.str(c.session.meta, "model_config_name") }
+    if fork && state.model != "" {
+        json.remove(mut meta, "model_effort")
+        json.remove(mut meta, "model_speed")
+    }
     if model != "" { json.set(mut meta, "model_config_name", json.s(model)) }
     if !fork {
         let group = std.enc.hex_32(std.crypto.sha256("${c.session.id}\0$kind\0$cwd\0$model"))

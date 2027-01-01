@@ -5,4 +5,4 @@ ${types_section}
 
 Only fork-context sees prior conversation. Provide the goal, scope, constraints and checks. Include skill paths and base directories. For review, specify intended behavior, the relevant diff and any prior findings.
 
-${model_selection_guide}
+Omit model to use role defaults. Forks inherit the parent. For an explicit request use model:effort@provider. Read klaude://models for available selectors and reasoning levels.

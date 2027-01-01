@@ -1,5 +1,13 @@
 # 上下文审计
 
+## 模型配置与帮助按需读取
+
+1. `blood/config/profile.blood` 提供 auto、inherit 和 custom。固定角色优先，单次 Agent 调用可覆盖。默认优先可用的 ChatGPT，压缩和上下文分叉跟随当前主模型。
+2. `blood/tui/panels.blood` 统一模型、角色与 Provider 面板。子角色变更只刷新菜单，主会话保留提示词。`blood/config/commands.blood` 支持 show、set、reset、validate。
+3. `blood/runtime/resources.blood` 与 `assets/help/` 提供 `klaude://` 资源。模型列表和自定义选型建议移出 Agent 工具定义。停止分发配置技能，旧版仅隐藏与同步记录一致的副本。
+4. 已通过 `make blood-check`、647 项原生测试、174 项集成与上下文测试、15 项契约与模型目录测试。模拟 ACP 验证模型热更新前后 Agent 定义相同，以及 Finder 固定值与单次覆盖。宽窄伪终端、发行包、Wheel 和临时副本安装测试通过。
+5. 未覆盖用户安装或修改个人配置。后续可在新版 T3 会话中检查角色选择和实际 Prompt Cache 命中情况，尚未调用真实模型。
+
 ## 编辑歧义给出位置，运行中可预约压缩
 
 1. `blood/files/matching.blood` 为 Edit 多处命中和 apply_patch 模糊匹配歧义返回最多 5 处行列号、上文和片段。保留原匹配规则。

@@ -41,7 +41,7 @@ test "config YAML parses the full builtin model asset" {
     assert json.str(models[2], "model_name") == "opus"
     assert json.str(models[2], "model_id").starts_with("global.anthropic")
     assert json.get(models[2], "speeds").len() == 0
-    assert json.str(doc, "sub_agent_model_decision_tree").contains("specialized agents")
+    assert json.str(doc, "model_profile") == "auto"
 }
 
 test "config YAML preserves YAML 1.1 numbers, quoted scalars, booleans and tagged strings" {

@@ -1,11 +1,16 @@
----
-name: config-file
-description: klaude-config.yaml structure, model selection, credentials, and merging rules
----
-
 # Configuration File Reference
 
-Path: `~/.klaude/klaude-config.yaml` (open with `klaude config`). An example is generated at `~/.klaude/klaude-config.example.yaml` if absent; it may not reflect later upgrades. For current builtins, see `assets/config/assets/builtin_config.yaml` in the klaude-code source.
+Path: `~/.klaude/klaude-config.yaml` (open with `klaude config`). An example is generated at `~/.klaude/klaude-config.example.yaml` if absent; it may not reflect later upgrades. Read klaude://models for current selectors and klaude://providers for provider status.
+
+## Model settings
+
+Use klaude config show to inspect defaults. Live sessions can override the main model. Choose model_profile auto (default, preferred_provider then ChatGPT then another available provider), inherit (follow the main model), or custom (builtin role lists). Explicit role settings take precedence. Forks inherit the live parent unless the individual Agent call specifies a model.
+
+    klaude config set model_profile auto
+    klaude config set preferred_provider chatgpt
+    klaude config set sub_agent_models.finder gpt-6-luna@chatgpt
+    klaude config reset sub_agent_models.finder
+    klaude config validate
 
 ## Example
 
@@ -82,7 +87,7 @@ provider_list:
 
 Use `klaude models` for configured available models and role bindings, or `klaude models --all` to include disabled models and unavailable providers. `klaude models --json --all` provides machine-readable output. These inspect local configuration; availability is not a live API check.
 
-`/model` moves the selected model to the front of the saved `main_model` preference, preserving the remaining fallback order. `/sub-agent-model` changes sub-agent preferences. Missing user entries use built-in role defaults. A native sub-agent inherits the parent model when its role preference is unavailable; a headless agent fails to start if every model in its role preference list is unavailable.
+Use /model for role assignments and /sub-agent-model as a shortcut. Explicit assignments survive changes of profile. Reset a role to return to the profile.
 
 ## Credentials
 
@@ -90,7 +95,7 @@ Use `klaude models` for configured available models and role bindings, or `klaud
 
 Login recognizes the installed version's builtin credential names. For a custom credential, use an environment variable. With permission, `klaude login <provider> --from-env` copies a recognized key from the shell into the local auth store. The native CLI writes this plaintext JSON file with owner-only permissions. Keep keys out of command arguments, logs and chat.
 
-A value such as `${MY_API_KEY}` resolves from the environment first, then the stored credential. `${FIRST_VAR|SECOND_VAR}` tries each name in order, checking environment and stored credentials for each name. See [builtin-providers.md](builtin-providers.md) for provider-specific credentials.
+A value such as `${MY_API_KEY}` resolves from the environment first, then the stored credential. `${FIRST_VAR|SECOND_VAR}` tries each name in order, checking environment and stored credentials for each name. See `klaude://help/providers` for provider-specific credentials.
 
 ## Supported Protocols
 
@@ -110,7 +115,7 @@ User config merges over builtins at startup:
 
 - `provider_list` entries match by `provider_name`; user-listed providers come first in the merged order. Matching models merge by `model_name`; new models append. Unspecified fields retain builtin values.
 - A new provider needs `protocol`; an unknown provider without it is skipped.
-- `main_model`, `fast_model`, `compact_model`, `theme`, and `sub_agent_model_decision_tree` use the user value when set. `sub_agent_models` merges per key.
+- `main_model`, `fast_model`, `compact_model`, `theme`, and `model_profile` use the user value when set. `sub_agent_models` merges per key.
 - `web_search.providers` replaces the builtin list and order; omitted fields on matching entries inherit builtin values. An empty list disables the chain.
 - Saving writes user overrides rather than the entire merged builtin configuration.
 - Klaude's save rereads the user file and applies changes relative to its loaded baseline; an unreadable or invalid file falls back to a snapshot overwrite. Provider entries are maintained in the user configuration rather than synced from edits to the merged provider list.

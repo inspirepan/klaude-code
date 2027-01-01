@@ -180,21 +180,27 @@ priv fn cfg_merge(builtin: std.json.Value, user: std.json.Value, store: std.json
         if !names.contains(json.str(base, "provider_name")) { providers.push(cfg_merge_provider(.Null, base, path, mut warnings)) }
     }
     for p in mut providers { cfg_resolve_credentials(mut p, store) }
-    let roles = json.get(builtin, "sub_agent_models")
+    let defaults_config = cfg_profile(builtin, user, providers)
+    let roles = json.get(defaults_config, "sub_agent_models")
     if roles.is_null() { roles = json.obj([]) }
     cfg_extend(mut roles, json.get(user, "sub_agent_models"), true)
     let search = cfg_merge_search(json.get(builtin, "web_search"), json.get(user, "web_search"), store)
     let result = json.obj([("provider_list", json.arr(providers)), ("sub_agent_models", roles), ("web_search", search),
         ("warnings", cfg_list(warnings)), ("model_efforts", json.get(user, "model_efforts"))])
     if !json.has(user, "model_efforts") { json.set(mut result, "model_efforts", json.obj([])) }
-    let fallback = json.obj([("sub_agent_models", json.get(builtin, "sub_agent_models"))])
-    for key in ["main_model", "fast_model", "compact_model", "sub_agent_model_decision_tree", "theme", "cache_warming"] {
+    let fallback = json.obj([("sub_agent_models", json.get(defaults_config, "sub_agent_models"))])
+    let pins = json.obj([("sub_agent_models", json.get(user, "sub_agent_models"))])
+    for key in ["model_profile", "preferred_provider", "main_model", "fast_model", "compact_model", "sub_agent_model_decision_tree", "theme", "cache_warming"] {
         let value = json.get(user, key)
-        if value.is_null() || value.as_str() == .Some("") { value = json.get(builtin, key) }
+        if value.is_null() || value.as_str() == .Some("") { value = json.get(defaults_config, key) }
         if value.is_null() && key == "cache_warming" { value = json.s("streaming") }
         json.set(mut result, key, value)
-        if key.ends_with("_model") { json.set(mut fallback, key, json.get(builtin, key)) }
+        if key.ends_with("_model") {
+            json.set(mut fallback, key, json.get(defaults_config, key))
+            if json.has(user, key) { json.set(mut pins, key, json.get(user, key)) }
+        }
     }
+    json.set(mut result, "_pins", pins)
     json.set(mut result, "_builtin", fallback)
     result
 }

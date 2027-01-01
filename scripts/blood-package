@@ -73,11 +73,11 @@ sed -nE 's/^[[:space:]]*"(resource|prompt_file)": "((tool|prompts)\/[a-zA-Z0-9_/
     "$root/blood/prompts/declarations.blood" > "$work/prompts"
 [ -s "$work/prompts" ] || fail "missing tool and subagent resource declarations"
 while IFS= read -r path; do asset "$path"; done < "$work/prompts"
-for name in klaude-config klaude-session-logs klaude-visuals; do
+for name in klaude-session-logs klaude-visuals; do
     asset "skill/builtin_skills/$name/SKILL.md"
 done
-for name in background-agents builtin-providers config-file memory-files skill-system; do
-    asset "skill/builtin_skills/klaude-config/references/$name.md"
+for name in help background-agents builtin-providers config-file memory-files skill-system; do
+    asset "help/$name.md"
 done
 if [ "$cli_only" = 0 ]; then
     install -m 644 "$root/web/LICENSE.deepseek-harness" "$root/web/src/theme/fonts/OFL-PaperMono.txt" "$share/licenses/"

@@ -66,7 +66,7 @@ pub fn Chat.recap_start(mut c: Chat, config: std.json.Value, manual: bool) needs
         if manual { c.notify("nothing new to recap.") }
         return
     }
-    let models = hint_fast_models(config)
+    let models = hint_fast_models(config, c.model.current)
     let model = models.get(0) ?? c.model.current.clone()
     if model.is_null() {
         if manual { c.notify("no model is available for a recap.", true) }

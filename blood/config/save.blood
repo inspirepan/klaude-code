@@ -2,13 +2,14 @@ namespace cfg
 
 priv fn cfg_compact_user(mut user: std.json.Value, builtin: std.json.Value) {
     for key in ["main_model", "fast_model", "compact_model", "theme", "sub_agent_model_decision_tree", "cache_warming", "web_search"] {
+        if key.ends_with("_model") && json.has(builtin, "model_profile") { continue }
         let default_value = json.get(builtin, key)
         if key == "cache_warming" && default_value.is_null() { default_value = json.s("streaming") }
         if json.get(user, key) == default_value { json.remove(mut user, key) }
     }
     let roles = json.get(user, "sub_agent_models")
     for role in json.keys(roles) {
-        if json.get(roles, role) == json.get(json.get(builtin, "sub_agent_models"), role) {
+        if !json.has(builtin, "model_profile") && json.get(roles, role) == json.get(json.get(builtin, "sub_agent_models"), role) {
             json.remove(mut roles, role)
         }
     }
@@ -82,7 +83,7 @@ pub fn save_preferences(home: str, default_model: str, efforts: Map<str, str>) -
     let patch = json.obj([])
     let name = default_model.trim()
     if name != "" {
-        let previous = json.get(config, "main_model")
+        let previous = json.get(files.user, "main_model")
         let chosen = prioritize(previous, name)
         let detail = resolution_error(config, json.s(name))
         if detail != "" { return cfg_error(detail) }
@@ -97,6 +98,7 @@ pub fn set_model(home: str, agent: str, selector: str) -> std.json.Value needs {
     let role = cfg_role(agent)
     let name = selector.trim()
     let clear = name == "" || name == "__default__"
+    if !clear && role == "general-purpose-fork-context" { return cfg_error("Forks inherit the parent. Specify a model on the individual Agent call.") }
     if !clear && role == "main_model" { return save_preferences(home, name, Map<str, str>.new()) }
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
     let value: std.json.Value = .Null
