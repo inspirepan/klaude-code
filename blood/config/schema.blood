@@ -4,7 +4,7 @@ pub fn model_roles() -> Vec<str> {
     ["finder", "general-purpose", "general-purpose-fork-context", "code-maintenance-reviewer", "code-reviewer"]
 }
 
-priv fn cfg_efforts() -> Vec<str> { ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+priv fn cfg_efforts() -> Vec<str> { ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"] }
 
 priv fn cfg_removed(provider: str) -> bool {
     cfg_in(provider.lower(), ["github-copilot", "copilot"])
@@ -87,7 +87,7 @@ priv fn cfg_choices(key: str) -> Vec<str> {
         "cache_retention" => ["none", "short", "long"],
         "currency" => ["USD", "CNY"],
         "weekdays" => ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
-        "reasoning_effort" => ["high", "medium", "low", "minimal", "none", "xhigh", "max"],
+        "reasoning_effort" => ["high", "medium", "low", "minimal", "none", "xhigh", "max", "persistent"],
         "reasoning_mode" => ["standard", "pro"],
         "reasoning_context" => ["auto", "current_turn", "all_turns"],
         "reasoning_summary" => ["auto", "concise", "detailed"],

@@ -1,19 +1,19 @@
 namespace tui
 
 @derive(Copy, Eq)
-priv enum TuiTaskPage { Browse, Actions, Output, Message, ConfirmSend, ConfirmStop }
+priv enum TuiTaskPage { Browse, Output, Message, ConfirmSend, ConfirmStop }
 
 priv struct TuiBrowser {
-    kind: TaskKind = .Agent
+    filtering: bool = false
     tab: u64 = 0
     query: TuiEditor = TuiEditor {}
     task: str = ""
     phase: TuiTaskPage = .Browse
     scroll: u64 = 0
-    action: u64 = 0
     message: TuiEditor = TuiEditor {}
     offsets: Vec<u64> = [0]
     page: Option<TaskOutput> = .None
+    now: f64 = 0.0
     next_at: u64 = 0
     notice: str = ""
 }
@@ -22,7 +22,6 @@ pub fn open_tasks(mut ui: Tui) {
     ui.surface = .Task
     ui.completion = TuiCompletion {}
     ui.browser = TuiBrowser {}
-    if !ui.tasks.is_empty() && !ui.tasks.any({ task => task.kind == .Agent }) { ui.browser.kind = .Shell }
     ui.screen.dirty = true
 }
 
@@ -37,7 +36,6 @@ priv fn tui_task_list(ui: Tui) -> TuiPicker {
     let ranks: Vec<u64> = Vec.filled(ui.tasks.len(), 0)
     for i in 0..ui.tasks.len() {
         let task = ui.tasks[i]
-        if task.kind != board.kind { continue }
         let attention = tui_agent_attention(task, snapshot)
         let alert = attention != "" || task.alert()
         if (board.tab == 1 && !task.active()) || (board.tab == 2 && !alert) ||
@@ -45,9 +43,9 @@ priv fn tui_task_list(ui: Tui) -> TuiPicker {
         ranks[i] = if attention != "" || task.needs_attention { 0 } else if alert { 1 } else if task.active() { 2 } else { 3 }
         let label = task.label()
         let id = task.task_id.clone()
-        let kind = if board.kind == .Agent { "Agent" } else { "Bash" }
+        let kind = if task.kind == .Agent { strings.or_else(task.agent_type, "agent") } else { "bash" }
         let detail = "$kind · ${tui_single(strings.or_else(attention, task.status))}"
-        items.items.push(TuiItem { search: "$label $id $detail", id, label, detail, task_index: i })
+        items.items.push(TuiItem { search: "$label $id $detail ${task.model_label} ${if task.kind == .Agent { "agent" } else { "shell" }}", id, label, detail, task_index: i })
     }
     items.items.sort_by { a, b =>
         let left = ranks[a.task_index]
@@ -65,32 +63,14 @@ priv fn tui_task_list(ui: Tui) -> TuiPicker {
     items
 }
 
-@derive(Copy, Eq)
-priv enum TuiTaskOption { Output, Refresh, Stop, Message, Back }
-
-priv fn TuiTaskOption.label(option: TuiTaskOption) -> str {
-    match option {
-        .Output => "view output"
-        .Refresh => "refresh task"
-        .Stop => "stop this task"
-        .Message => "message agent"
-        .Back => "back to tasks"
-    }
-}
-
-priv fn tui_task_actions(task: Task) -> Vec<TuiTaskOption> {
-    let entries: Vec<TuiTaskOption> = [.Output, .Refresh]
-    if task.active() { entries.push(.Stop) }
-    if task.kind == .Agent && task.session_id != "" && task.status == "running" {
-        entries.push(.Message)
-    }
-    entries.push(.Back)
-    entries
+priv fn tui_can_message(task: Task) -> bool {
+    task.kind == .Agent && task.session_id != "" && task.status == "running"
 }
 
 priv fn tui_task_select(mut board: TuiBrowser, id: str) {
     if board.task == id { return }
     board.task = id.clone()
+    board.message = TuiEditor {}
     board.page = .None
     board.scroll = 0
     board.next_at = 0
@@ -144,21 +124,19 @@ priv fn tui_task_key(mut ui: Tui, key: TuiKey) -> Action {
         ui.browser.notice = ""
         ui.browser.next_at = 0
         match phase {
-            .Browse if ui.browser.query.text != "" => ui.browser.query = TuiEditor {}
+            .Browse if ui.browser.filtering || ui.browser.query.text != "" => {
+                ui.browser.filtering = false
+                ui.browser.query = TuiEditor {}
+            }
             .Browse => tui_dismiss(mut ui)
-            .Actions => ui.browser.phase = .Browse
             .ConfirmSend => ui.browser.phase = .Message
-            _ => ui.browser.phase = .Actions
+            _ => ui.browser.phase = .Browse
         }
         return .None
     }
     if phase == .Browse {
-        if key is .Left | .Right {
-            ui.browser.kind = if ui.browser.kind == .Agent { .Shell } else { .Agent }
-            tui_task_select(mut ui.browser, "")
-            ui.browser.next_at = 0
-            return .None
-        }
+        if !ui.browser.filtering && key == .Text("/") { ui.browser.filtering = true; return .None }
+        if ui.browser.filtering && key is .Enter { ui.browser.filtering = false; return .None }
         if key is .Tab | .Backtab {
             ui.browser.tab = (ui.browser.tab + (if key is .Tab { 1 } else { 3 })) % 4
             ui.browser.scroll = 0
@@ -176,15 +154,31 @@ priv fn tui_task_key(mut ui: Tui, key: TuiKey) -> Action {
     }
     let items = tui_task_list(ui)
     if phase == .Browse {
-        let result = tui_pick_key(mut items, key)
+        if !ui.browser.filtering {
+            if key == .Text("r") { return .Command(.Tasks(.Refresh)) }
+            if key == .Text("m") || key == .Text("x") {
+                let .Some(item) = tui_chosen(items) else { return .None }
+                let task = ui.tasks[item.task_index]
+                tui_task_select(mut ui.browser, item.id)
+                if key == .Text("m") && tui_can_message(task) {
+                    ui.browser.message = TuiEditor {}
+                    ui.browser.phase = .Message
+                }
+                if key == .Text("x") && task.active() { ui.browser.phase = .ConfirmStop }
+                return .None
+            }
+        }
+        let input = if key is .Text(text) && !ui.browser.filtering && text.starts_with("/") { TuiKey.Text(text[1..].clone()) } else { key.clone() }
+        if input is .Text(_) | .Paste(_) { ui.browser.filtering = true }
+        let result = tui_pick_key(mut items, input)
         ui.browser.query = items.query.clone()
         ui.browser.scroll = 0
         if tui_chosen(items) is .Some(item) {
             tui_task_select(mut ui.browser, item.id)
             if result == .Accept {
-                ui.browser.action = 0
-                ui.browser.phase = .Actions
+                ui.browser.offsets = [0]
                 ui.browser.notice = ""
+                return tui_task_page(mut ui)
             }
         } else { tui_task_select(mut ui.browser, "") }
         return .None
@@ -197,26 +191,7 @@ priv fn tui_task_key(mut ui: Tui, key: TuiKey) -> Action {
         return .None
     }
     match phase {
-        .Actions => {
-            let available = tui_task_actions(ui.tasks[item.task_index])
-            let n = available.len()
-            let i = tui_min(ui.browser.action, n - 1)
-            if key is .Down | .Up { ui.browser.action = (i + (if key is .Down { 1 } else { n - 1 })) % n }
-            if key is .Enter {
-                match available[i] {
-                    .Output => {
-                        ui.browser.offsets = [0]
-                        return tui_task_page(mut ui)
-                    }
-                    .Refresh => return .Command(.Tasks(.Refresh))
-                    .Message => ui.browser.phase = .Message
-                    .Stop => ui.browser.phase = .ConfirmStop
-                    .Back => ui.browser.phase = .Browse
-                }
-            }
-        }
         .Output => {
-            if key is .Enter { ui.browser.phase = .Actions }
             if key is .Text("r") { return tui_task_page(mut ui) }
             if key is .Up { ui.browser.scroll = ui.browser.scroll.saturating_sub(1) }
             if key is .Down { ui.browser.scroll += 1 }
@@ -234,12 +209,14 @@ priv fn tui_task_key(mut ui: Tui, key: TuiKey) -> Action {
             else { tui_edit(mut ui.browser.message, key) }
         }
         .ConfirmStop if key is .Enter => {
-            ui.browser.phase = .Actions
+            ui.browser.phase = .Browse
+            ui.browser.next_at = 0
             if ui.tasks[item.task_index].active() { return .Command(.Tasks(.Stop(item.id))) }
         }
         .ConfirmSend if key is .Enter => {
             let text = ui.browser.message.text.clone()
-            ui.browser.phase = .Actions
+            ui.browser.phase = .Browse
+            if !tui_can_message(ui.tasks[item.task_index]) { return .None }
             ui.browser.message = TuiEditor {}
             return .Command(.Tasks(.Message { task_id: item.id, text }))
         }
@@ -251,66 +228,78 @@ priv fn tui_task_key(mut ui: Tui, key: TuiKey) -> Action {
 priv fn tui_task_browse(ui: Tui, size: TuiSize, list: TuiPicker) -> Vec<str> {
     let board = ui.browser
     let theme = ui.style.theme
-    let agent = board.kind == .Agent
-    let snapshot = ui.live.work
-    let agents = 0u64
-    let shells = 0u64
-    let counts = [0u64; 4]
+    if ui.tasks.is_empty() && !board.filtering && board.query.text == "" {
+        return tui_panel(theme, size, "Tasks", ["  no background tasks"], 0, [], ["esc back"])
+    }
+    let width = size.cols.saturating_sub(4)
+    let left = tui_list_width(size, true)
+    let right = if left == width { width } else { width - left - 3 }
+    let active = 0u64
+    let alerts = 0u64
     for task in ui.tasks {
-        if task.kind == .Agent { agents += 1 } else { shells += 1 }
-        if task.kind != board.kind { continue }
-        counts[0] += 1
-        if task.active() { counts[1] += 1 } else { counts[3] += 1 }
-        if task.alert() || tui_agent_attention(task, snapshot) != "" { counts[2] += 1 }
+        if task.active() { active += 1 }
+        if task.alert() || tui_agent_attention(task, ui.live.work) != "" { alerts += 1 }
     }
-    let kinds = tui_paint(theme, if agent { .Selected } else { .Dim }, " subagent $agents ")
-    kinds.push(tui_paint(theme, if agent { .Dim } else { .Selected }, " bash $shells "))
-    let tabs = ["all", "active", "needs attention", "finished"]
-    let filters = ""
-    for i in 0..tabs.len() {
-        filters.push(tui_paint(theme, if i == board.tab { .Selected } else { .Dim }, " ${tabs[i]} ${counts[i]} "))
-    }
-    let rows: Vec<str> = [kinds, filters, " / ${tui_single(strings.or_else(board.query.text, "type to filter"))}"]
-    let height = tui_max(1, tui_min(14, size.rows.saturating_sub(5)))
-    let left = size.cols * 2 / 5
-    let right = size.cols.saturating_sub(left + 1)
-    let start = list.selected.saturating_sub(height / 4)
-    let listing: Vec<str> = []
-    if list.visible.is_empty() {
-        listing.push(if agents + shells == 0 { "no background tasks" } else { "no matching tasks" })
-    }
-    for i in start..tui_min(list.visible.len(), start + (height + 1) / 2) {
-        let row = list.items[list.visible[i]]
-        let pointer = if list.selected == i { "> " } else { "  " }
-        listing.push(tui_paint(theme, if list.selected == i { .Selected } else { .Normal }, "$pointer${row.label}"))
-        let task = ui.tasks[row.task_index]
-        let tone: TuiTone = if task.alert() || tui_agent_attention(task, snapshot) != "" { .Yellow }
-            else if task.active() { .Green } else { .Dim }
-        listing.push(tui_paint(theme, tone, "  ${row.detail}"))
-    }
-    let detail = "select a task to see output"
-    if tui_chosen(list) is .Some(item) {
+    let title = ["Tasks", "Active", "Needs attention", "Finished"][board.tab].clone()
+    let status = "$active active"
+    if alerts > 0 { status.push(" · $alerts need attention") }
+    let rows: Vec<str> = []
+    let detail: Vec<str> = []
+    let hint = ""
+    let first = list.selected.saturating_sub(size.rows)
+    for i in first..tui_min(list.visible.len(), list.selected + size.rows) {
+        let item = list.items[list.visible[i]]
         let task = ui.tasks[item.task_index]
+        let attention = tui_agent_attention(task, ui.live.work)
+        let mark = if task.alert() || attention != "" { tui_paint(theme, .Yellow, "!") }
+            else if task.active() { tui_paint(theme, .Green, "●") }
+            else if task.status == "completed" { tui_paint(theme, .Context, "✓") } else { tui_paint(theme, .Grey, "–") }
+        let kind = if task.kind == .Agent { role_label(strings.or_else(task.agent_type, "agent")) } else { "bash" }
+        let name = tui_pad(tui_single(kind), if left >= 39 { 11u64 } else { 7u64 })
+        rows.push(tui_panel_row(theme, left, i == list.selected, "$mark $name ${item.label}"))
+        if i != list.selected { continue }
+        hint = "↵ output"
+        if tui_can_message(task) { hint.push("  m message") }
+        if task.active() { hint.push("  x stop") }
+        let info = tui_single(item.detail)
+        if task.model_label != "" { info.push(" · ${tui_single(task.model_label)}") }
+        if task.active() && task.started_at > 0.0 && board.now > task.started_at {
+            info.push(" · ${tui_duration((board.now - task.started_at).to_u64())}")
+        }
+        let count = if task.kind == .Agent && ui.tape.child_calls.get_view(task.session_id) is .Some(calls) { tui_max(calls.len(), task.tool_count) } else { task.tool_count }
+        if count > 0 { info.push(" · $count tools") }
+        detail.push(tui_paint(theme, .BoldBlue, info))
         let preview = tui_task_preview(task.preview, task.output_unavailable)
-        let truncated = task.truncated
         if item.id == board.task && board.page is .Some(page) && page.preview {
             if page.output != "" || page.output_unavailable { preview = tui_task_preview(page.output, page.output_unavailable) }
-            truncated = page.truncated
         }
-        let header = "${item.label} · ${tui_single(task.status)}"
-        detail = "$header\n${tui_single(item.id)}\n\n$preview"
-        if truncated { detail.push("\n\nmore output available: enter → view output") }
+        let lines: Vec<str> = []
+        if task.kind == .Agent {
+            let style = ui.style.clone()
+            style.width = right
+            style.expanded = false
+            lines = tui_recent_tools(ui.tape, task, style)
+        }
+        tui_append(mut lines, tui_hanging(preview, tui_max(1, right), "", ""))
+        lines.push(tui_paint(theme, .Grey, tui_single(item.id)))
+        let offset = tui_min(board.scroll, lines.len().saturating_sub(1))
+        for j in offset..tui_min(lines.len(), offset + size.rows) { detail.push(lines[j].clone()) }
     }
-    let lines = tui_hanging(detail, right, "", "")
-    let offset = tui_min(board.scroll, lines.len().saturating_sub(height))
-    let divider = tui_paint(theme, .Rule, "│")
-    for i in 0..height {
-        let item = tui_pad(listing.get(i) ?? "", left)
-        rows.push("$item$divider${lines.get(i + offset) ?? ""}")
+    if rows.is_empty() {
+        rows.push("  no matching tasks")
+        detail.push("")
     }
-    rows.push(strings.or_else(board.notice, "↑/↓ to select · ←/→ to switch type · enter to manage"))
-    rows.push(tui_paint(theme, .Grey, "tab to filter · ctrl-u/d to scroll · esc to clear/quit"))
-    rows
+    let lead = if board.filtering { tui_filter_line(board.query, theme, width) }
+        else if board.notice != "" { board.notice.clone() }
+        else if board.query.text != "" { "/ ${tui_single(board.query.text)}" }
+        else { "" }
+    let filters = "/ filter  tab status  esc back"
+    let hints: Vec<str> = if board.filtering { ["↵ apply  esc clear"] }
+        else if width < 64 { [hint.clone(), filters.clone()] }
+        else { ["$hint  $filters".trim()] }
+    let reserve = 12u64.saturating_sub(hints.len() - 1).saturating_sub(if lead == "" { 0 } else { 1 })
+    tui_panel(theme, size, title, rows, list.selected - first, detail, hints, status,
+        if lead == "" { [] } else { [lead] }, reserve, true)
 }
 
 priv fn tui_task_rows(ui: Tui, size: TuiSize) -> Vec<str> {
@@ -325,19 +314,6 @@ priv fn tui_task_rows(ui: Tui, size: TuiSize) -> Vec<str> {
     if board.notice != "" { rows.push(board.notice.clone()) }
     let hint = "enter confirm · esc back"
     match board.phase {
-        .Actions => {
-            let task = ui.tasks[item.task_index]
-            let actions = tui_task_actions(task)
-            for i in 0..actions.len() {
-                let pointer = if i == tui_min(board.action, actions.len() - 1) { "→ " } else { "  " }
-                rows.push("$pointer${actions[i].label()}")
-            }
-            rows.push(tui_paint(theme, .Dim, "  task id: ${tui_single(item.id)}"))
-            let owner = task.owner_session_id
-            if owner != "" { rows.push("  owner: ${tui_single(owner)}") }
-            let session = task.session_id
-            if session != "" { rows.push("  child session: ${tui_single(session)}") }
-        }
         .Output => {
             let offset = board.offsets[board.offsets.len() - 1]
             title = "${item.label} · output offset $offset"
@@ -350,7 +326,7 @@ priv fn tui_task_rows(ui: Tui, size: TuiSize) -> Vec<str> {
             let from = tui_min(board.scroll, lines.len().saturating_sub(limit))
             for i in from..tui_min(lines.len(), from + limit) { rows.push(lines[i].clone()) }
         }
-        .Message => rows.push("❯ ${tui_single(board.message.text)}")
+        .Message => rows.push(tui_filter_line(board.message, theme, size.cols.saturating_sub(4), "❯ ", "Message agent"))
         .ConfirmSend => rows.push("send: ${tui_single(board.message.text)}?")
         .ConfirmStop => rows.push("stop this task?")
         .Browse => ()

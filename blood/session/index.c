@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -178,27 +179,34 @@ void kc_index_put(int64_t handle, const uint8_t *key, size_t kn, const uint8_t *
 
 int32_t kc_index_search(int64_t handle, const uint8_t *words, size_t wn, const uint8_t *han, size_t hn,
                         const uint8_t *shorts, size_t sn, const uint8_t *phrase, size_t pn,
-                        const uint8_t *limit, size_t ln) {
+                        const uint8_t *limit, size_t ln, int32_t by_session) {
     Index *s = (Index *)(intptr_t)handle;
     if (s->failed || s->mode != SEARCH || s->exec(s->db, search_sync, NULL, NULL, NULL)) return -1;
-    const char *sql =
+    const char *matches =
         "WITH candidates(id,score) AS ("
         "SELECT rowid,rank FROM history WHERE ?1<>'' AND history MATCH ?1 "
         "AND (?2='' OR rowid IN (SELECT rowid FROM han WHERE han MATCH ?2)) "
         "UNION ALL SELECT rowid,0 FROM han WHERE ?1='' AND ?2<>'' AND han MATCH ?2 "
         "UNION ALL SELECT d.id,0 FROM seen CROSS JOIN docs d ON d.sid=seen.sid "
         "WHERE ?1='' AND ?2='' AND selected),"
-        "hits AS (SELECT d.id,human,score,CASE WHEN ?4<>'' THEN instr(lower(body),lower(?4))>0 ELSE 0 END exact "
+        "matches AS (SELECT d.id,d.sid,event,human,score,CASE WHEN ?4<>'' THEN instr(lower(body),lower(?4))>0 ELSE 0 END exact "
         "FROM candidates c CROSS JOIN docs d ON d.id=c.id JOIN seen USING(sid) "
         "WHERE selected AND (?3='[]' OR NOT EXISTS (SELECT 1 FROM json_each(?3) WHERE instr(lower(body),lower(value))=0)) "
-        "ORDER BY human DESC,exact DESC,score,d.sid,event DESC LIMIT ?5) "
+        ") ";
+    const char *pick = by_session
+        ? ", ranked AS (SELECT *, row_number() OVER (PARTITION BY sid ORDER BY human DESC,exact DESC,score,event DESC) AS n FROM matches) "
+          ", hits AS (SELECT id,human,score,exact FROM ranked WHERE n=1) "
+        : ", hits AS (SELECT id,human,score,exact FROM matches ORDER BY human DESC,exact DESC,score,sid,event DESC LIMIT ?5) ";
+    const char *result =
         "SELECT json_object('session',sid,'event',event,'turn',turn,'kind',kind,'body',body) "
         "FROM hits JOIN docs USING(id) ORDER BY hits.human DESC,exact DESC,score,sid,event DESC";
     Stmt *q = NULL;
-    if (s->prepare_v2(s->db, sql, -1, &q, NULL)) return -1;
+    char sql[2048];
+    int size = snprintf(sql, sizeof sql, "%s%s%s", matches, pick, result);
+    if (size < 0 || (size_t)size >= sizeof sql || s->prepare_v2(s->db, sql, -1, &q, NULL)) return -1;
     s->results = q;
     if (bind_value(s, q, 1, words, wn) || bind_value(s, q, 2, han, hn) ||
-        bind_value(s, q, 3, shorts, sn) || bind_value(s, q, 4, phrase, pn) || bind_value(s, q, 5, limit, ln)) return -1;
+        bind_value(s, q, 3, shorts, sn) || bind_value(s, q, 4, phrase, pn) || (!by_session && bind_value(s, q, 5, limit, ln))) return -1;
     return s->exec(s->db, "COMMIT", NULL, NULL, NULL);
 }
 

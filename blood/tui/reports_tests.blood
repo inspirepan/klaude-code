@@ -89,8 +89,8 @@ test "live background shell completion is shown once and never replaces agent sn
     let style = TuiStyle { theme: .Plain }
     assert tui_report_rows(ui.tape.entries[0], style) == ["  › shell   echo ok  completed · exit 0"]
     assert tui_task_status(ui) == "1 agent running"
-    assert tui_task_actions(ui.tasks[0]).len() == 5
-    assert tui_task_actions(task_from_protocol(json.parse(r#"{"ref":{"kind":"agent"},"status":"running"}"#))).len() == 4
+    assert tui_can_message(ui.tasks[0])
+    assert !tui_can_message(task_from_protocol(json.parse(r#"{"ref":{"kind":"agent"},"status":"running"}"#)))
 }
 
 test "agent receipts contain the Markdown head, inclusive usage and per-file totals" {

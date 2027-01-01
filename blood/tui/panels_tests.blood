@@ -22,7 +22,7 @@ priv fn panel_fixture() -> Tui {
 test "model command and quick switch open the main model list and navigate three columns" {
     provide { std.sys.Host } {
         let ui = panel_fixture()
-        assert tui_command_line("/subagent") == ("sub-agent-model", "")
+        assert tui_command_line("/subagent") == ("", "")
         for quick in [false, true] {
             let _ = if quick { tui_model_command(mut ui, "") } else { tui_dispatch(mut ui, "model", "", 0) }
             assert ui.picker.parent_role == "main" && ui.picker.column == .Model
@@ -84,18 +84,12 @@ test "role navigation keeps the live model and isolates speed, search and settin
 test "light keeps the fast model setting separate from the speed toggle" {
     provide { std.sys.Host } {
         let ui = panel_fixture()
-        for name in ["light", "fast"] {
-            let _ = tui_dispatch(mut ui, "sub-agent-model", name, 0)
-            assert ui.picker.parent_role == "fast" && ui.picker.selected == 2
-            let _ = tui_picker_key(mut ui, .Up, 0)
-            assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "fast", selector: "d@p" })
-            assert tui_picker_key(mut ui, .Ctrl(18), 0) is .Command(.Subagent { target: "fast", selector: "__default__" })
-            tui_dismiss(mut ui)
-        }
-        for name in ["compact", "fork", "general-purpose-fork-context"] {
-            let _ = tui_dispatch(mut ui, "sub-agent-model", name, 0)
-            assert ui.surface == .Prompt
-        }
+        let _ = tui_model_command(mut ui, "")
+        for key in [TuiKey.Left, .Up, .Right] { let _ = tui_picker_key(mut ui, key, 0) }
+        assert ui.picker.parent_role == "fast" && ui.picker.selected == 2
+        let _ = tui_picker_key(mut ui, .Up, 0)
+        assert tui_picker_key(mut ui, .Enter, 0) is .Command(.Subagent { target: "fast", selector: "d@p" })
+        assert tui_picker_key(mut ui, .Ctrl(18), 0) is .Command(.Subagent { target: "fast", selector: "__default__" })
     }
 }
 

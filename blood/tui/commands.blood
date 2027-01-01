@@ -203,14 +203,6 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
             if picker.items.len() > 0 { tui_menu(mut ui, picker) }
             else { tui_message(mut ui, "no configured providers to manage.", false) }
         }
-        "sub-agent-model" => {
-            let roles = json.array(ui.status, "subagents")
-            let focus = if args == "" { "finder" } else { args }
-            if roles.is_empty() { tui_message(mut ui, "no roles available.", true) }
-            else if roles.find({ row => json.str(row, "role") == focus || role_label(json.str(row, "role")) == focus }) is .Some(row) {
-                tui_roles(mut ui, json.str(row, "role"))
-            } else { tui_message(mut ui, "No editable role named '$focus'.", true) }
-        }
         "tasks" if args == "" => open_tasks(mut ui)
         "tasks" => return .Command(.Tasks(.Line(args.clone())))
         "rewind" | "fork-session" => {

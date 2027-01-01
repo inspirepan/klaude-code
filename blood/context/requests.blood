@@ -117,7 +117,7 @@ priv fn ctx_summary_limit(target: u64, actual: std.json.Value) -> u64 {
 
 priv fn ctx_lower_effort(effort: std.json.Value) -> std.json.Value {
     match effort.as_str() ?? "" {
-        "high" | "xhigh" | "max" => json.s("low"),
+        "high" | "xhigh" | "max" | "persistent" => json.s("low"),
         _ => effort.clone(),
     }
 }

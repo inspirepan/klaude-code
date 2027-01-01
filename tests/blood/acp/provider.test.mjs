@@ -134,6 +134,27 @@ test("suggestions are negotiated and idle reports turn usage separately from con
   (await c.model()).finish("[DONE]");
 });
 
+test("a rejected suggestion records its error without usage and the next turn can suggest again", async t => {
+  const c = await fixture(t, { initialize: false });
+  await c.call("initialize", {
+    protocolVersion: 2, info: { name: "t3-code", version: "0.0.0" }, capabilities: { session: { promptSuggestions: {} } },
+  });
+  const sid = await c.session();
+  await turn(c, sid, "one", "first answer");
+  await turn(c, sid, "two", "second answer");
+  const hint = await c.model();
+  hint.response.writeHead(400, { "Content-Type": "application/json" });
+  hint.response.end(JSON.stringify({ error: { code: "subscription_sharing_unsupported_capability", message: "unsupported input" } }));
+  await t.waitFor(() => {
+    const failed = c.ledger(sid).find(e => e.type === "LLMRequestEntry" && e.data.kind === "suggestion");
+    assert.equal(failed?.data.status, "error");
+    assert.match(JSON.stringify(failed.data.error), /unsupported input/);
+  });
+  await turn(c, sid, "three", "third answer");
+  (await c.model()).finish("Run the tests");
+  await c.wait("next suggestion", () => c.updates(sid, "prompt_suggestions_update").at(-1)?.suggestions[0]);
+});
+
 test("successful edits expose the same structured diff live and after replay", async t => {
   const c = await fixture(t);
   const sid = await c.session();

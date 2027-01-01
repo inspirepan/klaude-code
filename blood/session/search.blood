@@ -129,7 +129,10 @@ pub fn saved_resource(home: str, target: str, unit: str, number: u64) -> str
     history_resource(events(dir(home, json.str(row, "work_dir"), json.str(row, "id"))), unit, number)?
 }
 
-pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, rebuild: bool) -> Vec<std.json.Value>
+@derive(Copy, Eq)
+pub enum SearchMode { Events, Sessions }
+
+pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, rebuild: bool, mode: SearchMode = .Events) -> Vec<std.json.Value>
     needs { std.sys.Fs, std.sys.Clock, KcIndex } fails { HistoryError } {
     let rows = list(home)
     let selected = ""
@@ -147,7 +150,7 @@ pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, reb
         let id = json.str(row, "id")
         let work = json.str(row, "work_dir")
         let include = if selected != "" { id == selected } else { cwd == "" || std.path.normalize(work) == cwd }
-        if !include { let _ = db.get(id, ""); continue }
+        if !include || mode == .Sessions && (!is_root(row) || json.bool(row, "archived")) { let _ = db.get(id, ""); continue }
         let directory = dir(home, work, id)
         if directory == "" { continue }
         let path = "$directory/events.jsonl"
@@ -168,7 +171,7 @@ pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, reb
         if chinese { han.push(term.clone()) } else { shorts.push(json.s(term)) }
     }
     let phrase = if terms.len() > 1 { std.text.join(terms, " ") } else { "" }
-    if KcIndex.search(db.handle, history_fts(words), history_fts(han), json.arr(shorts).encode(), phrase, "$limit") != 0 {
+    if KcIndex.search(db.handle, history_fts(words), history_fts(han), json.arr(shorts).encode(), phrase, "$limit", if mode == .Sessions { 1 } else { 0 }) != 0 {
         fail HistoryError { message: "Full-text search failed. Check search.db and available disk space." }
     }
     let hits: Vec<std.json.Value> = []

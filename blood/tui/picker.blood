@@ -25,6 +25,7 @@ priv struct SessionLabel {
     directory: str
     time: str
     row: u64
+    turns: u64
     fallback: str
     include_bash: bool
 }
@@ -64,6 +65,10 @@ priv struct TuiPicker {
     column: ModelColumn = .Model
     split: u64 = 0
     enabled: Vec<str> = []
+    matched_query: str = ""
+    snippets: Map<str, str> = Map<str, str>.new()
+    search_pending: bool = false
+    search_failed: bool = false
 }
 
 priv fn tui_search_key(text: str) -> str {
@@ -109,6 +114,12 @@ priv fn tui_matches(kind: TuiMenu, item: TuiItem, tokens: Vec<str>, fallback: bo
 priv fn tui_filter(mut picker: TuiPicker) {
     let kind = if picker.kind == .Roles { TuiMenu.Model } else { picker.kind }
     let tokens = std.text.lower(picker.query.text).split_whitespace()
+    if kind == .Session && picker.matched_query != picker.query.text {
+        picker.snippets = Map<str, str>.new()
+        picker.matched_query = picker.query.text.clone()
+        picker.search_pending = !tokens.is_empty()
+        picker.search_failed = false
+    }
     picker.visible = []
     picker.top = 0
     let selected = picker.items.len()
@@ -116,7 +127,7 @@ priv fn tui_filter(mut picker: TuiPicker) {
         if fallback && (kind != .Model || !picker.visible.is_empty()) { break }
         for i in 0..picker.items.len() {
             let item = picker.items[i]
-            if !tui_matches(kind, item, tokens, fallback) { continue }
+            if !(kind == .Session && picker.snippets.contains(item.id)) && !tui_matches(kind, item, tokens, fallback) { continue }
             if !item.disabled && (selected == picker.items.len() || (tokens.is_empty() && item.current)) {
                 selected = picker.visible.len()
             }
@@ -331,7 +342,7 @@ priv fn tui_picker_guide(picker: TuiPicker, theme: TuiTheme, options: Vec<(str, 
 
 priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
     if picker.kind == .Providers { return tui_provider_rows(picker, theme, size) }
-    if picker.kind == .Session { return tui_session_rows(picker, theme, size) }
+    if picker.kind == .Session { return tui_choice_view(picker, theme, size) }
     let hint = if picker.kind == .Model { "type to filter models" } else { "type to filter" }
     let rows: Vec<str> = [tui_picker_query(picker, theme, hint)]
     let width = size.cols.saturating_sub(4)
@@ -430,10 +441,10 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
 
 priv fn blocking_pick(mut picker: TuiPicker, preference: str = "") -> str
     needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
-    tui_pick_loop(mut picker, preference) { _ => false }?
+    tui_pick_loop(mut picker, preference) { _, _ => false }?
 }
 
-priv fn tui_pick_loop(mut picker: TuiPicker, preference: str, refresh: (mut TuiPicker) -> bool) -> str
+priv fn tui_pick_loop(mut picker: TuiPicker, preference: str, refresh: (mut TuiPicker, bool) -> bool) -> str
     needs { KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
     if picker.items.len() == 0 { return "" }
     let theme = tui_theme(preference)
@@ -450,9 +461,10 @@ priv fn tui_pick_loop(mut picker: TuiPicker, preference: str, refresh: (mut TuiP
     let refresh_at = 0u64
     let dirty = true
     loop {
-        if picker.kind == .Session && KcTui.millis() >= refresh_at {
-            if refresh(mut picker) { dirty = true }
-            refresh_at = KcTui.millis() + 1000
+        if picker.kind == .Session {
+            let due = KcTui.millis() >= refresh_at
+            if refresh(mut picker, due) { dirty = true }
+            if due { refresh_at = KcTui.millis() + 1000 }
         }
         let size = tui_size()
         let next = size.cols * 65536 + size.rows
@@ -482,7 +494,7 @@ priv fn tui_pick_loop(mut picker: TuiPicker, preference: str, refresh: (mut TuiP
             }
             if picker.kind == .Session && (key is .Enter | .Tab) {
                 let before = picker.visible.get(picker.selected) ?? picker.items.len()
-                if refresh(mut picker) {
+                if refresh(mut picker, true) {
                     dirty = true
                     if before != (picker.visible.get(picker.selected) ?? picker.items.len()) { continue }
                 }

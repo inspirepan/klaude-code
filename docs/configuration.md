@@ -42,7 +42,7 @@ Open `/model` or press Ctrl-L. Focus starts on the main conversation’s model. 
 - The left column keeps showing each role’s active model while you preview alternatives. Press `r` there to reset one role or Ctrl-R from the model list.
 - Open `/manage-providers` separately. Space toggles an entry, `j` and `k` reorder search providers, `s` saves changes and Esc discards them.
 
-The `light` role uses `fast_model` for session titles, recaps and background memory. LookAt also checks this list for a vision-capable model. Open it with `/sub-agent-model light` or the existing `/sub-agent-model fast`. Tab changes the selected model’s speed independently.
+The `light` role uses `fast_model` for session titles, recaps and background memory. LookAt also checks this list for a vision-capable model. Press ← in `/model` and select `light`. Tab changes the selected model’s speed independently.
 
 The picker omits context compaction and context forks. Compaction follows the current model by default and still supports `compact_model` in YAML. Forked agents inherit the parent model.
 
@@ -89,7 +89,9 @@ Helpers without an available role model inherit the main model at selection time
 
 ## In-flight changes
 
-Changing only reasoning effort takes effect on the next model request in the current turn. A model or speed change waits until the turn ends. For GPT-6 on the official OpenAI Responses endpoint, Klaude keeps the initial effort in the request and records later changes as `configuration_update` items.
+Changing only reasoning effort takes effect on the next model request in the current turn. A model or speed change waits until the turn ends. For GPT-6 with an API key on the official OpenAI Responses endpoint, Klaude keeps the initial effort in the request and records later changes as `configuration_update` items. ChatGPT subscriptions use top-level effort on each request because subscription sharing rejects those items. Switching effort may affect cache reuse.
+
+GPT-6.3 Astra supports `persistent` in the OpenAI and ChatGPT presets. Klaude sends the Responses wire value `disabled` with a developer message for sustained work. This mode has no fixed time budget.
 
 During generation, Klaude sends plain-text follow-ups over the active GPT-6 WebSocket. An automatic continuation inherits the original settings. Commands, attachments and references wait for the next input boundary. If steering fails, Klaude keeps the message for regular submission.
 
@@ -116,7 +118,7 @@ The registered types are:
 | `code-reviewer` | Correctness review |
 | `code-maintenance-reviewer` | Maintainability review |
 
-Missing entries follow the selected profile. Unavailable sub-agent preferences fall back to the parent model. `/sub-agent-model` changes these preferences interactively. `klaude config show` shows each role's source and reset target.
+Missing entries follow the selected profile. Unavailable sub-agent preferences fall back to the parent model. Press ← in `/model` to edit role preferences. `klaude config show` shows each role's source and reset target.
 
 ## Custom providers and models
 

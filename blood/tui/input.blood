@@ -83,6 +83,10 @@ priv fn tui_submit(mut ui: Tui, follow: bool, now: u64) -> Action
     if !tui_save(mut ui) { tui_toast(mut ui, "could not clear input draft", now) }
     ui.completion = TuiCompletion {}
     ui.hint = DraftHint {}
+    if strings.one_of(text.trim().split_whitespace().get(0) ?? "", ["/sub-agent-model", "/subagent"]) {
+        tui_message(mut ui, "Use /model and press ← to choose a role.", false)
+        return .None
+    }
     let (name, args) = tui_command_line(text)
     if name != "" { return tui_dispatch(mut ui, name, args, now) }
     let images = tui_images(text, ui.home, ui.work_dir)
@@ -281,7 +285,10 @@ pub fn poll(mut ui: Tui, mut job: EditorJob) -> Action
     if ui.store.save_at > 0 && now >= ui.store.save_at && !tui_save(mut ui) {
         tui_toast(mut ui, "could not save input draft", now)
     }
-    if result is .None { result = tui_task_refresh(mut ui, now) }
+    if result is .None && ui.surface == .Task {
+        ui.browser.now = kc.now()
+        result = tui_task_refresh(mut ui, now)
+    }
     if ui.terminal.active { tui_draw(mut ui, now) }
     result
 }

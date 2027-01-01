@@ -83,8 +83,8 @@ test "task pages carry the right identity and wait for confirmation before stopp
     status(mut ui, json.parse(r#"{"tasks":[{"ref":{"kind":"agent","task_id":"a"},"status":"running","description":"A"},
         {"ref":{"kind":"shell","task_id":"s"},"status":"running","description":"S"}]}"#))
     assert tui_task_status(ui) == "1 agent running · 1 background shell running"
-    assert tui_task_key(mut ui, .Right) is .None
-    assert tui_task_key(mut ui, .Enter) is .None
+    open_tasks(mut ui)
+    assert tui_task_key(mut ui, .Down) is .None
     let page = tui_task_key(mut ui, .Enter)
     assert page is .Command(.Tasks(.Output { task_id: "s", offset: 0, limit: 4096, preview: false }))
     ui.surface = .Task
@@ -97,7 +97,7 @@ test "task pages carry the right identity and wait for confirmation before stopp
     task_output(mut ui, TaskOutput { task_id: "s", offset: 12, output: "second" })
     assert ui.browser.page is .Some(page) && page.output == "second"
     assert tui_task_key(mut ui, .Left) is .Command(.Tasks(.Output { task_id: "s", offset: 0, limit: 4096, preview: false }))
-    for key in [TuiKey.Esc, .Down, .Down, .Enter] { assert tui_task_key(mut ui, key) is .None }
+    for key in [TuiKey.Esc, .Text("x")] { assert tui_task_key(mut ui, key) is .None }
     assert ui.browser.phase == .ConfirmStop
     assert tui_task_key(mut ui, .Enter) is .Command(.Tasks(.Stop("s")))
 }
@@ -218,7 +218,7 @@ test "while working, allow queued compaction, side requests, exit and read-only 
     for command in tui_commands() {
         if tui_command_during_turn(command.0) { allowed.push(command.0.clone()) }
     }
-    assert allowed == ["compact", "status", "changes", "context", "recap", "btw", "tasks", "stop", "exit"]
+    assert allowed == ["tasks", "status", "context", "changes", "btw", "recap", "compact", "stop", "exit"]
     assert !tui_command_during_turn("model") && !tui_command_during_turn("config")
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
         let ui = new("/home", "/work", "main")
@@ -232,5 +232,45 @@ test "while working, allow queued compaction, side requests, exit and read-only 
         tui_set_input(mut ui.editor, "/recap")
         assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .Command(.Recap)
         editor_close(mut ui, move job)
+    }
+}
+
+test "task browser unifies agents and shells and separates filtering from actions" {
+    let ui = new("", "/work", "main")
+    tasks(mut ui, [
+        Task { task_id: "a", session_id: "child", status: "running", agent_type: "finder", description: "test mx message" },
+        Task { task_id: "b", kind: .Shell, status: "failed", description: "failed build" },
+        Task { task_id: "c", kind: .Shell, status: "completed" }
+    ])
+    open_tasks(mut ui)
+    assert tui_task_list(ui).items.map({ item => item.id.clone() }) == ["b", "a", "c"]
+    let size = TuiSize { cols: 88, rows: 18 }
+    let view = tui_plain(std.text.join(tui_task_rows(ui, size), "\n"))
+    assert view.contains("failed build") && view.contains("finder") && !view.contains("m message")
+    let _ = tui_task_key(mut ui, .Down)
+    assert tui_plain(std.text.join(tui_task_rows(ui, size), "\n")).contains("m message")
+    for key in [TuiKey.Text("/"), .Text("m"), .Text("x"), .Enter] { let _ = tui_task_key(mut ui, key) }
+    assert ui.browser.phase == .Browse && tui_task_list(ui).visible.len() == 1
+    for key in [TuiKey.Text("m"), .Text("hello"), .Enter] { let _ = tui_task_key(mut ui, key) }
+    assert ui.browser.phase == .ConfirmSend
+    assert tui_task_key(mut ui, .Enter) is .Command(.Tasks(.Message { task_id: "a", text: "hello" }))
+    let _ = tui_task_key(mut ui, .Esc)
+    let _ = tui_task_key(mut ui, .Text("x"))
+    tasks(mut ui, [Task { task_id: "other", status: "running" }])
+    assert tui_task_key(mut ui, .Enter) is .None
+}
+
+test "task selection stays visible in long mixed lists on tall and narrow screens" {
+    let ui = new("", "/work", "main")
+    for i in 0..30 {
+        ui.tasks.push(Task { task_id: "task-$i", status: "running", description: "worker $i", started_at: i.to_f64() })
+    }
+    open_tasks(mut ui)
+    let _ = tui_task_key(mut ui, .Up)
+    for size in [TuiSize { cols: 108, rows: 42 }, TuiSize { cols: 41, rows: 10 }] {
+        let rows = tui_task_rows(ui, size)
+        assert tui_plain(std.text.join(rows, "\n")).contains("worker 0")
+        assert rows.len() <= size.rows
+        for row in rows { assert tui_width(row) <= size.cols }
     }
 }

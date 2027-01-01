@@ -35,9 +35,10 @@ test "resume cards preserve local dates, CJK cell widths and full preview search
             let lines = tui_picker_rows(mut picker, .Dark, TuiSize { cols: columns })
             for line in lines { assert tui_width(line) <= columns }
             let frame = tui_plain(std.text.join(lines, "\n"))
-            assert frame.contains("today") && frame.contains("…") && !frame.contains("needle")
+            assert !frame.contains("needle")
             if columns >= 24 { assert frame.contains("yesterday") && frame.contains("open") }
-            assert frame.contains("12345678") == (columns >= 74)
+            assert frame.contains("12345678") == (columns >= 68)
+            if columns >= 68 { assert frame.contains("│") && frame.contains("earlier input") }
         }
         assert tui_pick_key(mut picker, .Text("NEEDLE")) == .Changed && picker.visible == [0]
         assert tui_pick_key(mut picker, .Enter) == .Changed
@@ -226,4 +227,27 @@ test "resume preserves focus when a preview changes and skips a newly occupied r
         SessionUpdate { active: false, preview: if i == 2 { .Some("") } else { .None } }
     }
     assert picker.selected == 2 && !picker.items[1].disabled && picker.items[1].detail == "fallback"
+}
+
+test "resume merges history snippets with local matches and drops them when the query changes" {
+    let rows = json.items(json.parse(r#"[{"id":"one","title":"One"},{"id":"two","title":"缓存"},{"id":"three","active":true}]"#))
+    let picker = provide { std.sys.Clock.Fixed } { tui_sessions(rows) }
+    let height = tui_picker_rows(mut picker, .Plain, TuiSize {}).len()
+    let _ = tui_pick_key(mut picker, .Text("缓存"))
+    assert picker.visible == [1] && picker.search_pending
+    let results = json.parse(r#"[{"session":"one","snippet":"压缩前的缓存命中"},{"session":"three","snippet":"缓存"}]"#)
+    tui_session_hits(mut picker, results)
+    assert picker.visible == [0, 1, 2] && picker.selected == 1 && !picker.search_pending
+    assert tui_picker_rows(mut picker, .Plain, TuiSize {}).len() == height
+    let _ = tui_pick_key(mut picker, .Up)
+    for cols in [40u64, 80u64] {
+        let view = tui_picker_rows(mut picker, .Plain, TuiSize { cols, rows: 18 })
+        assert std.text.join(view, "\n").contains("压缩前的缓存命中")
+    }
+    let _ = tui_pick_key(mut picker, .Text("foo"))
+    assert picker.visible.is_empty() && picker.snippets.is_empty()
+    tui_session_hits(mut picker, .Null)
+    assert picker.search_failed
+    let _ = tui_pick_key(mut picker, .Esc)
+    assert picker.visible.len() == 3 && !picker.search_failed
 }

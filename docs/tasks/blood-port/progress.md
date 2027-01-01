@@ -9,6 +9,7 @@
 - [模型客户端](../../../blood/llm/request.blood)直接组装 Chat Completions 和 Responses 请求。[流式事件](../../../blood/llm/responses_stream.blood)由 Blood 归并，HTTP 连接由 libcurl 处理。覆盖推理所需接口，未实现完整 OpenAI SDK。
 - 保留 T3 的 ACP v2 和按会话注入的 stdio MCP 工具。默认备用屏幕，`--no-alt-screen` 切回。Bash 继承环境，保留登录脚本。补丁同路径移动不再删掉原文件。
 - [备用屏幕](../../../blood/tui/viewport.blood)在首轮对话收起欢迎区。思考中显示最后三行，结束保留一行。`Ctrl-O` 展开全文、来源与用量。底栏保留模型和会话累计。
+- `/model` 统一角色配置，`/` 按用途分组。[任务面板](../../../blood/tui/tasks.blood)合并 Agent 和 Bash。[会话恢复](../../../blood/cli/history.blood)先过滤本地数据，再异步补充每个会话的最佳全文命中。终端已验证宽窄屏预览、中文检索与压缩前片段。
 - [输入建议](../../../blood/tui/screen.blood)在前缀匹配时显示灰字，Tab 接受，已输入文字时回车只发送原文。无模型建议时可匹配本会话最近 32 条记录中的简单短句。忙时 Tab 和 Alt-Enter 的提示各使用三次后隐藏，次数存入 `~/.klaude/shortcuts.json`。
 - [探索](../../../blood/tui/explore.blood)连续三次成功的只读操作合为一行，Ctrl-O 还原。[助手正文](../../../blood/tui/inline.blood)每条最多突出两处短粗体，纯文本不受影响。
 - [旁问](../../../blood/session/terminal_history.blood)按请求编号原位回填，长答预览三行，Ctrl-O 展开。新记录保存提问位置，旧记录按日志顺序回放。普通屏幕等回答完成后追加。

@@ -231,12 +231,13 @@ test("initial options ignore stale selections but explicit changes reject them",
 });
 
 test("model choices advertise individual effort levels and keep speed model-specific", async (t) => {
-  const c = await fixture(t, { environment: { GEMINI_API_KEY: "fake", OPENCODE_API_KEY: "fake" } });
+  const c = await fixture(t, { environment: { GEMINI_API_KEY: "fake", OPENCODE_API_KEY: "fake", OPENAI_API_KEY: "fake" } });
   const option = (result, key) => result.configOptions.find(o => o.configId === key);
   const meta = (result, value) => option(result, "model").options.find(o => o.value === value)._meta;
   const preview = await c.call("session/options", { cwd: c.cwd });
   const go = "deepseek-flash@opencode-go";
   const gemini = "gemini-4-neon@google";
+  assert.equal(meta(preview, "gpt-6.3-astra@openai").reasoningEfforts.at(-1).value, "persistent");
   assert.equal(meta(preview, go).reasoningEffort, "low");
   assert.deepEqual(meta(preview, go).reasoningEfforts.map(o => o.value), ["low", "high", "max"]);
   assert.deepEqual(meta(preview, gemini).reasoningEfforts.map(o => o.value), ["low", "medium", "high", "xhigh"]);

@@ -258,7 +258,7 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
     let size = ui.screen.size
     let width = size.cols.saturating_sub(2)
     let theme = ui.style.theme
-    if ui.viewport.active && ui.surface == .Picker { return tui_dialog(mut ui, size) }
+    if ui.viewport.active && (ui.surface == .Picker || ui.surface == .Task) { return tui_dialog(mut ui, size) }
     let layout = tui_layout(ui.editor, width, theme)
     let question = ui.editor.text.starts_with("/btw ")
     let rule = if question { TuiTone.Magenta } else { TuiTone.Rule }

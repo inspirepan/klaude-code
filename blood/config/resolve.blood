@@ -61,6 +61,7 @@ pub fn effective_speed(model: std.json.Value) -> str {
 }
 
 pub fn clamp_effort(levels: Vec<str>, requested: str) -> str {
+    if requested == "persistent" && !levels.contains(requested) { return "" }
     let order = cfg_efforts()
     let start = order.index_of(requested) catch {
         std.NotFound {} => {
@@ -86,6 +87,7 @@ pub fn next_effort(levels: Vec<str>, current: str) -> str {
 }
 
 priv fn cfg_accepts_effort(model: std.json.Value, level: str) -> bool {
+    if level == "persistent" { return cfg_strings(json.get(model, "supported_efforts")).contains(level) }
     cfg_efforts().contains(level) && (json.get(model, "supported_efforts").len() > 0 || effective_effort(model) == level)
 }
 

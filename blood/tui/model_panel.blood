@@ -64,7 +64,7 @@ priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
     let width = size.cols.saturating_sub(4)
     let wide = width >= 64
     let role_width = if wide { tui_min(42, tui_max(31, width - 40)) } else { width }
-    let effort_width = if wide { if width < 76 { 10u64 } else { 13u64 } } else { width }
+    let effort_width = if wide { if width < 76 { 12u64 } else { 13u64 } } else { width }
     let model_width = if wide { width - role_width - effort_width - 6 } else { width }
     let item = tui_chosen(picker)
     let levels: Vec<str> = []

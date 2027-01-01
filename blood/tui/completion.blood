@@ -8,6 +8,7 @@ priv struct TuiCandidate {
     badge: TuiTone = .Grey
     rank: u64 = 0
     letters: u64 = 0
+    section: str = ""
     submit: bool = false
 }
 
@@ -25,31 +26,29 @@ priv struct TuiFiles {
     paths: Vec<str> = []
 }
 
-priv fn tui_commands() -> Vec<(str, str, str)> {
+priv fn tui_commands() -> Vec<(str, str, str, str)> {
     [
-        ("copy", "N | code [N]", "select a code block or response to copy (/copy N, /copy code [N])"),
-        ("compact", "instructions | --cancel", "compact after the current turn, or cancel a queued request"),
-        ("config", "", "edit configuration"),
-        ("fork-session", "", "fork current session from a selected point"),
-        ("rewind", "", "rewind to an earlier point (the discarded tail is summarized into a new session)"),
-        ("refresh-terminal", "", "refresh terminal display"),
-        ("new", "", "start a new session"),
-        ("model", "model name", "switch model & effort"),
-        ("manage-providers", "", "enable or disable providers"),
-        ("sub-agent-model", "", "configure default sub-agent models"),
-        ("status", "", "show session status"),
-        ("changes", "", "show this turn's file changes and checks"),
-        ("context", "", "show context window usage"),
-        ("login", "provider", "login to provider or configure api key"),
-        ("logout", "provider", "logout from provider"),
-        ("continue", "", "continue current session without a new user message"),
-        ("recap", "", "generate a 'while you were away' recap for the current session"),
-        ("grill-me", "plan, decision, or idea", "stress-test a plan, decision, or idea through relentless questions"),
-        ("btw", "question", "ask a side question about the current context, without disturbing the task"),
-        ("tasks", "list | output TASK_ID [OFFSET [LIMIT]] | wait TASK_ID [OFFSET [LIMIT [WAIT_MS]]] | stop TASK_ID",
-            "browse tasks with live output; list, read, wait for, or stop Agent and Bash tasks"),
-        ("stop", "", "stop session tasks (including agents) and clear queued messages"),
-        ("exit", "", "exit Klaude, stopping owned tasks after confirmation")
+        ("model", "model", "Models and role settings", "Quick"),
+        ("tasks", "action", "Agents and background shells", "Quick"),
+        ("copy", "N", "Copy a reply or code block", "Quick"),
+        ("new", "", "Start a conversation", "Quick"),
+        ("status", "", "Usage and cost", "Inspect"),
+        ("context", "", "Context window usage", "Inspect"),
+        ("changes", "", "Files and checks this turn", "Inspect"),
+        ("btw", "question", "Ask a side question", "Chat"),
+        ("recap", "", "Catch up on this session", "Chat"),
+        ("compact", "focus", "Summarize older messages", "Chat"),
+        ("continue", "", "Continue without a prompt", "Chat"),
+        ("grill-me", "idea", "Stress-test an idea", "Chat"),
+        ("fork-session", "", "Branch from a message", "Chat"),
+        ("rewind", "", "Branch and summarize later turns", "Chat"),
+        ("manage-providers", "", "Model and search providers", "Setup"),
+        ("login", "provider", "Sign in or add an API key", "Setup"),
+        ("logout", "provider", "Sign out", "Setup"),
+        ("config", "", "Edit configuration", "Setup"),
+        ("refresh-terminal", "", "Redraw the screen", "System"),
+        ("stop", "", "Stop tasks and clear the queue", "System"),
+        ("exit", "", "Exit Klaude", "System")
     ]
 }
 
@@ -61,7 +60,6 @@ priv fn tui_command_line(line: str) -> (str, str) {
     let token = clean.split_whitespace()[0].clone()
     let prefix = token[1..].clone()
     let args = clean[token.len()..].trim_start()
-    if prefix == "subagent" { return ("sub-agent-model", args) }
     let name = ""
     for command in tui_commands() {
         if command.0 == prefix { return (command.0.clone(), args) }
@@ -125,10 +123,11 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
             let any = q.char_count() > 4
             let rank = if prefix { 0u64 } else if any && cmd.0.contains(q) { 1 }
                 else if any && std.text.lower(cmd.2).contains(q) { 2 } else { continue }
-            let hint = if cmd.1 == "" { "" } else { " [${cmd.1}]" }
+            let hint = if frag == "" || cmd.1 == "" { "" } else { " [${cmd.1}]" }
             result.entries.push(TuiCandidate {
-                text: "/${cmd.0} ", display: "• ${cmd.0}$hint", detail: cmd.2.clone(), rank,
-                submit: cmd.1 == "" || (cmd.0 == "tasks" && frag == cmd.0)
+                text: "/${cmd.0} ", display: "/${cmd.0}$hint", detail: cmd.2.clone(), rank,
+                section: if frag == "" { cmd.3.clone() } else { "" },
+                submit: cmd.1 == "" || strings.one_of(cmd.0, ["tasks", "model", "copy"])
             })
         }
     }
@@ -149,7 +148,8 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
         }
         let submit = leading && !double && frag == name && kc.skill_command(row)
         let text = if submit { "/$name " } else { "${prefix}skill:$name " }
-        result.entries.push(TuiCandidate { text, display, detail: desc, rank, letters, badge, submit })
+        result.entries.push(TuiCandidate { text, display, detail: desc, rank, letters, badge, submit,
+            section: if leading && !double && frag == "" { "Skills" } else { "" } })
     }
     result.entries.sort_by { a, b => if a.rank == b.rank { a.letters.cmp(b.letters) } else { a.rank.cmp(b.rank) } }
     result
@@ -418,7 +418,7 @@ priv fn tui_accept_completion(mut editor: TuiEditor, menu: TuiCompletion) -> boo
 priv fn tui_completion_label(item: TuiCandidate, theme: TuiTheme) -> str {
     let label = tui_single(item.display)
     let space = label.find(" ") ?? return label
-    let end = label.find(if label.starts_with("•") { " [" } else { " · " }) ?? label.len()
+    let end = label.find(if label.starts_with("/") { " [" } else { " · " }) ?? label.len()
     let badge = tui_paint(theme, item.badge, label[..space].clone())
     let hint = tui_paint(theme, .Grey, label[end..].clone())
     "$badge${label[space..end]}$hint"
@@ -429,6 +429,7 @@ priv fn tui_completion_rows(menu: TuiCompletion, theme: TuiTheme, size: TuiSize)
     let n = tui_min(tui_min(menu.entries.len(), 10), size.rows.saturating_sub(5))
     let start = tui_min(menu.selected.saturating_sub(n / 2), menu.entries.len() - n)
     let width = 0u64
+    let grouped = n > 0 && size.cols >= 36 && menu.entries[start].section != ""
     for i in start..start + n {
         width = tui_max(width, tui_width(menu.entries[i].display))
     }
@@ -443,6 +444,10 @@ priv fn tui_completion_rows(menu: TuiCompletion, theme: TuiTheme, size: TuiSize)
         let label = if selected { tui_single(item.display) } else { tui_completion_label(item, theme) }
         let cell = if item.detail == "" { label.clone() } else { tui_pad(label, width) }
         let entry = if selected { tui_paint(theme, .Green, "→ $cell") } else { "  $cell" }
+        if grouped {
+            let group = if i == start || item.section != menu.entries[i - 1].section { item.section.clone() } else { "" }
+            entry = "${tui_paint(theme, .BoldBlue, tui_pad(group, 8))}$entry"
+        }
         let detail = tui_paint(theme, if selected { .Green } else { .Grey }, tui_single(item.detail))
         rows.push(tui_clip("$entry  $detail", size.cols))
     }

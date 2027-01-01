@@ -209,6 +209,9 @@ test "config load merges actual builtin model overrides, web chain and stored cr
         assert json.str(m[0], "model_label") == "" && json.str(m[0], "model_id") == "custom"
         assert json.get(m[0], "speeds").len() == 2 && json.u64(m[0], "max_tokens") == 128000
         assert provider_available(cfg_by_name(p, "provider_name", "chatgpt"))
+        let astra = resolve_model(cfg, "gpt-6.3-astra:persistent@chatgpt", "")
+        assert effective_effort(astra) == "persistent"
+        assert resolve_model(cfg, "gpt-6.2-sol:persistent@chatgpt", "").is_null()
         assert !cfg.encode().contains("private")
         assert json.str(cfg_by_name(p, "provider_name", "opencode-go"), "api_key") == "test-go"
         assert json.array(cfg, "warnings").len() == 2

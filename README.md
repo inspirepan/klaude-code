@@ -95,7 +95,7 @@ klaude -m sonnet              # Choose by name
 klaude -m sonnet@anthropic    # Choose a specific provider
 ```
 
-If a model query has several matches, Klaude opens a filtered picker. Press `Ctrl-L` or run `/model` to choose the main model. Use ↑/↓ to browse models, ← to choose another role, → to adjust reasoning effort, and Tab to switch speed. `/sub-agent-model` opens at Finder.
+If a model query has several matches, Klaude opens a filtered picker. Press `Ctrl-L` or run `/model` to choose the main model. Use ↑/↓ to browse models, ← to choose another role, → to adjust reasoning effort, and Tab to switch speed.
 
 The model catalog comes from your installed version and configuration. Use `klaude models` to check availability.
 
@@ -109,21 +109,22 @@ klaude -r              # Browse saved sessions
 klaude -r SESSION_ID   # Resume by ID, unique prefix, or name
 ```
 
+In `klaude -r`, type to search this directory’s sessions. Titles and recent previews filter immediately. Full-text matches from saved history, including earlier compacted messages, appear in the preview as the index catches up. Press Enter to resume.
+
 Each terminal runs its own conversation and background tasks. Exiting saves history and stops that process's owned work. Klaude asks for confirmation when tasks are still running. A session open in another process cannot be resumed at the same time.
 
 Use `/fork-session` to branch a conversation. `/rewind` creates a branch from an earlier message and carries a summary of the discarded tail into the new session. Stop owned tasks before starting a new session or switching branches.
 
 ### Use interactive commands
 
-Type `/` to browse commands and installed skills. These commands cover common tasks:
+Type `/` to browse grouped commands and installed skills. Type `//` to show only skills. These commands cover common tasks:
 
 | Command | Action |
 | --- | --- |
 | `/init` | Create project instructions |
-| `/model` | Select models, role defaults and providers |
-| `/sub-agent-model` | Configure sub-agent models |
+| `/model` | Select the main model or configure a role |
 | `/manage-providers` | Manage model and WebSearch providers |
-| `/tasks` | Browse background tasks and their output |
+| `/tasks` | Browse agents and shells together. Enter opens output, `m` messages a running agent, `x` asks to stop, `/` filters, Tab cycles status |
 | `/stop` | Stop session tasks and clear queued messages |
 | `/context` | Inspect context usage |
 | `/compact [focus]` | Summarize older context after the current turn. Use `/compact --cancel` to remove a queued request |

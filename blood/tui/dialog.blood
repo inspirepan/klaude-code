@@ -1,7 +1,8 @@
 namespace tui
 
-priv fn tui_list_width(size: TuiSize) -> u64 {
+priv fn tui_list_width(size: TuiSize, browse: bool = false) -> u64 {
     let width = size.cols.saturating_sub(4)
+    if browse { return if width >= 64 { width * 9 / 20 } else { width } }
     if width >= 94 { width * 3 / 5 } else { width }
 }
 
@@ -21,21 +22,23 @@ priv fn tui_panel_hint(theme: TuiTheme, hint: str) -> str {
 }
 
 priv fn tui_panel(theme: TuiTheme, size: TuiSize, title: str, items: Vec<str>, focus: u64,
-                  detail: Vec<str>, hints: Vec<str>, status: str = "", lead: Vec<str> = [], reserve: u64 = 0) -> Vec<str> {
+                  detail: Vec<str>, hints: Vec<str>, status: str = "", lead: Vec<str> = [], reserve: u64 = 0, browse: bool = false) -> Vec<str> {
     if size.rows < 4 || size.cols < 8 { return [tui_clip(items.get(focus) ?? title.clone(), size.cols)] }
     let width = size.cols - 4
-    let split = width >= 94 && !detail.is_empty()
-    let left = if split { tui_list_width(size) } else { width }
+    let left = if detail.is_empty() { width } else { tui_list_width(size, browse) }
+    let split = left < width
     let heading = tui_sides(tui_paint(theme, .Bold, title), tui_paint(theme, .Context, tui_single(status)), width)
     let body: Vec<str> = [heading]
     let room = size.rows - 4
     let footer = tui_min(hints.len(), room.saturating_sub(1))
     let top = tui_min(lead.len(), room.saturating_sub(footer + 1))
-    let extra = if split { 0u64 } else { tui_min(detail.len(), room.saturating_sub(footer + top + 2)) }
+    let extra = if split { 0u64 } else if browse { tui_min(4, room.saturating_sub(footer + top) / 2) }
+        else { tui_min(detail.len(), room.saturating_sub(footer + top + 2)) }
     let gap = if size.rows >= 13 && footer > 0 { 1u64 } else { 0u64 }
     let capacity = tui_max(1, size.rows.saturating_sub(3 + footer + extra + top + gap))
-    let start = tui_min(focus.saturating_sub(capacity / 2), items.len().saturating_sub(capacity))
-    let count = tui_min(capacity, tui_max(reserve, tui_max(items.len(), if split { detail.len() } else { 0u64 })))
+    let count = if browse { tui_min(capacity, reserve) }
+        else { tui_min(capacity, tui_max(reserve, tui_max(items.len(), if split { detail.len() } else { 0u64 }))) }
+    let start = tui_min(focus.saturating_sub(count / 2), items.len().saturating_sub(count))
     for i in 0..top { body.push(lead[i].clone()) }
     for i in 0..count {
         let row = items.get(start + i) ?? ""
@@ -44,7 +47,7 @@ priv fn tui_panel(theme: TuiTheme, size: TuiSize, title: str, items: Vec<str>, f
             body.push("${tui_pad(row, left)}$sep${detail.get(i) ?? ""}")
         } else { body.push(move row) }
     }
-    for i in 0..extra { body.push(detail[i].clone()) }
+    for i in 0..extra { body.push(detail.get(i) ?? "") }
     if gap > 0 { body.push(tui_paint(theme, .Rule, "─".repeat(width))) }
     for i in 0..footer { body.push(tui_panel_hint(theme, hints[i])) }
     tui_border(theme, size.cols, "", body)
@@ -54,6 +57,7 @@ priv fn tui_dialog(mut ui: Tui, size: TuiSize) -> TuiFrame {
     let theme = ui.style.theme
     let area = TuiSize { cols: tui_min(108, size.cols), rows: tui_min(19, size.rows) }
     let lines = match ui.picker.kind {
+        _ if ui.surface == .Task => tui_task_rows(ui, area)
         .Roles => tui_roles_view(ui, area)
         .Providers => tui_provider_rows(ui.picker, theme, area)
         .Operation | .Tasks => tui_picker_rows(mut ui.picker, theme, size)

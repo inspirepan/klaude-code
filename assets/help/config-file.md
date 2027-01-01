@@ -88,7 +88,7 @@ Set one selector per role. Legacy lists use the first non-empty selector and bec
 
 Use `klaude models` for configured available models and role bindings, or `klaude models --all` to include disabled models and unavailable providers. `klaude models --json --all` provides machine-readable output. These inspect local configuration; availability is not a live API check.
 
-Use /model for role assignments and /sub-agent-model as a shortcut. Explicit assignments survive changes of profile. Reset a role to return to the profile.
+Open /model and press ← to select a role. Explicit assignments survive changes of profile. Reset a role to return to the profile.
 
 ## Credentials
 

@@ -106,6 +106,19 @@ priv fn llm_image_detail(id: str) -> str {
     if gpt5(id) { "high" } else { "auto" }
 }
 
+// Codex keeps the local mode name and normalizes it at the Responses boundary.
+priv fn llm_wire_effort(level: str) -> str {
+    if level == "persistent" { "disabled" } else { level.clone() }
+}
+
+priv fn llm_persistent_mode(enabled: bool) -> std.json.Value {
+    let text = if enabled {
+        "Persistent mode is on. Keep working on the requested task through implementation and verification. Try alternatives when blocked. Respect scope and approval requirements. Stop when complete or when user input is needed."
+    } else { "Persistent mode is off. Resume normal operation." }
+    json.obj([("type", json.s("message")), ("role", json.s("developer")),
+        ("content", json.arr([llm_responses_text("input_text", text)]))])
+}
+
 priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, freeform: bool,
                              key: str, mut body: std.json.Value) -> std.json.Value {
     let input = LlmResponsesInput { volces, freeform, detail: llm_image_detail(id) }
@@ -124,9 +137,12 @@ priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, fre
                 level = history[i].effort.clone()
             }
         }
-        json.set(mut reasoning, "effort", json.s(level))
+    }
+    if level != "" {
+        json.set(mut reasoning, "effort", json.s(llm_wire_effort(level)))
         json.set(mut body, "reasoning", reasoning)
     }
+    if level == "persistent" { input.items.push(llm_persistent_mode(true)) }
     for i in 0..history.len() {
         let msg = history[i]
         match msg.role {
@@ -149,7 +165,9 @@ priv fn llm_responses_history(history: Vec<LlmInput>, id: str, volces: bool, fre
         }
         if (try changes.get(i)) is .Ok(next) {
             input.items.push(json.obj([("type", json.s("configuration_update")),
-                ("reasoning", json.obj([("effort", json.s(next))]))]))
+                ("reasoning", json.obj([("effort", json.s(llm_wire_effort(next)))]))]))
+            if level == "persistent" || next == "persistent" { input.items.push(llm_persistent_mode(next == "persistent")) }
+            level = next.clone()
         }
     }
     json.arr(input.items)
@@ -230,7 +248,8 @@ priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>
     if prompt != "" { json.set(mut body, "instructions", json.s(prompt)) }
     else if !chatgpt { json.set(mut body, "instructions", .Null) }
     if !chatgpt || tools.len() > 0 { json.set(mut body, "tools", llm_openai_tools(tools, false, freeform)) }
-    let items = llm_responses_history(history, id, volces, freeform, key, mut body)
+    // Subscription sharing rejects configuration_update, including replays from older sessions.
+    let items = llm_responses_history(history, id, volces, freeform, if chatgpt { "" } else { key }, mut body)
     json.set(mut body, "input", items)
     body
 }

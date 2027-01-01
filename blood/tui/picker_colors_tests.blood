@@ -15,9 +15,8 @@ test "model and session pickers preserve metadata and selection colors" {
         assert frame.contains(tui_paint(theme, .BoldYellow, "low  "))
         assert tui_plain(frame) == std.text.join(tui_picker_rows(mut models, .Plain, size), "\n")
         let history = std.text.join(tui_picker_rows(mut sessions, theme, size), "\n")
-        let bg = if theme == .Dark { "\x1b[48;2;56;58;60m" } else { "\x1b[48;2;240;240;240m" }
-        assert history.contains("$bg${tui_paint(theme, .Bold, "历史")}")
-        assert history.contains("$bg${tui_paint(theme, .Grey, "Last reply")}")
+        assert history.contains(tui_sgr(theme, .PanelFocus)) && history.contains("历史")
+        assert history.contains("Last reply")
         assert tui_plain(history) == std.text.join(tui_picker_rows(mut sessions, .Plain, size), "\n")
     }
 }

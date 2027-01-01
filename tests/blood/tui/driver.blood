@@ -106,7 +106,7 @@ priv fn trace_request(command: Command) -> std.json.Value {
             result
         }
         .Subagent { target, selector } => {
-            let result = trace_command("sub-agent-model", selector)
+            let result = trace_command("model", selector)
             if target != "" {
                 json.set(mut result, "target", json.s(target))
                 json.set(mut result, "save_default", json.b(true))

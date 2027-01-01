@@ -46,8 +46,17 @@ priv fn history_refresh(home: str, id: str, mut file: HistoryFile, include_bash:
     update
 }
 
+priv struct HistoryQuery { home: str, cwd: str, query: str }
+
+priv fn history_search(move job: HistoryQuery) -> std.json.Value needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock } {
+    let hits = sessions.search(job.home, job.cwd, "", job.query.split_whitespace(), 0, false, .Sessions) catch {
+        err => return json.obj([("error", json.s(err.message))])
+    }
+    json.arr(hits)
+}
+
 priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
-    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals } fails { StartupExit } {
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Threads } fails { StartupExit } {
     let rows = sessions.browse(home, "").filter { row => startup_history(home, cwd, row) }
     for row in mut rows {
         let dir = sessions.dir(home, json.str(row, "work_dir"), json.str(row, "id"))
@@ -55,9 +64,29 @@ priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
         if users.is_array() { json.set(mut row, "user_messages", users) }
     }
     let files = rows.map { row => HistoryFile { path: "${sessions.dir(home, cwd, json.str(row, "id"))}/events.jsonl" } }
-    let id = tui.pick_session(rows, theme) { i, include_bash =>
+    let worker = std.Vec.new_linear<std.sys.Thread<std.json.Value>>()
+    let running = ""
+    let id = tui.pick_session(rows, theme, { query =>
+        let result: Option<std.json.Value> = .None
+        if worker.len() > 0 && worker[0].is_finished() {
+            if move worker.try_pop() is .Some(done) {
+                let hits = std.sys.Thread.join(move done)
+                if running == query { result = .Some(move hits) }
+            }
+        }
+        if worker.is_empty() && result.is_none() {
+            let job = HistoryQuery { home: home.clone(), cwd: cwd.clone(), query: query.clone() }
+            running = query.clone()
+            match move std.sys.Thread.spawn(move job, history_search) {
+                .Ok(thread) => worker.push(move thread)
+                .Err(_) => result = .Some(.Null)
+            }
+        }
+        result
+    }) { i, include_bash =>
         history_refresh(home, json.str(rows[i], "id"), mut files[i], include_bash)
     }
+    for thread in move worker { let _ = std.sys.Thread.join(move thread) }
     if id == "" { fail StartupExit { code: 0 } }
     history_require_idle(home, id)?
     let selected = sessions.resolve(rows, id)
