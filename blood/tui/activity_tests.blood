@@ -38,7 +38,7 @@ test "attention comes first in the child groups and each task stays in the foote
     let lines = tui_activity_rows(ui, 3000, 30, true)
     assert lines.len() == 9 && lines[0] == "" && lines[1].contains("esc to interrupt") && lines[2].contains("What next?")
     assert lines[3] == "▌ CodeReview Inspect · Local low · 3 tools · needs input"
-    assert lines[4] == "▌   $ Bash  ls" && lines[5] == "▌   → Read  notes.md …"
+    assert lines[4] == "▌   $ Shell  ls" && lines[5] == "▌   → Read  notes.md …"
     assert lines[6] == "▌ GeneralPurpose Update files · running…" && lines[7] == "▌ Finder Identify · running…"
     assert lines[8] == "◈ needs input · 3 agents running  /tasks"
     let narrow = tui_activity_rows(ui, 3000, 5, true)
@@ -55,9 +55,9 @@ test "agent progress fills missing events from a snapshot without duplicating st
     }"#))
     let tape = TuiTape {}
     let style = TuiStyle { theme: .Plain }
-    assert tui_recent_tools(tape, task, style) == ["    → Read  A.md", "    $ Bash  pwd …"]
+    assert tui_recent_tools(tape, task, style) == ["    → Read  A.md", "    $ Shell  pwd …"]
     tui_record(mut tape, json.parse(r#"{"type":"tool_result","session_id":"child","name":"Read","args":{"file_path":"B.md"},"status":"success"}"#), "main")
-    let expected = ["    → Read  B.md", "    $ Bash  pwd …"]
+    let expected = ["    → Read  B.md", "    $ Shell  pwd …"]
     assert tui_recent_tools(tape, task, style) == expected
     tui_record(mut tape, json.parse(r#"{"type":"tool","session_id":"child","name":"Bash","args":{"command":"pwd"}}"#), "main")
     assert tui_recent_tools(tape, task, style) == expected

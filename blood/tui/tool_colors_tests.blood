@@ -3,9 +3,26 @@ namespace tui
 test "task actions use lowercase while tool names and task ids keep their case" {
     let style = TuiStyle { theme: .Plain }
     let task = TuiEntry { kind: .Tool, name: "ManageTasks", args: json.parse(r#"{"action":"wait","task_id":"Job-A1"}"#) }
-    assert tui_tool_rows(task, style, true) == ["  ◈ tasks   wait Job-A1 …"]
+    assert tui_tool_rows(task, style, true) == ["  ◈ ManageTasks wait Job-A1 …"]
     let tool = TuiEntry { kind: .Tool, name: "Wait", args: json.parse(r#"{"description":"Check API"}"#) }
     assert tui_tool_rows(tool, style, true)[0].contains("Wait    Check API …")
+}
+
+test "tool rows display PascalCase labels for raw protocol names" {
+    let style = TuiStyle { theme: .Plain }
+    for (name, label, args) in [
+        ("ManageShell", "Shell   list", r#"{"action":"list"}"#),
+        ("apply_patch", "ApplyPatch ", "{}"),
+        ("Task", "Agent   Inspect", r#"{"description":"Inspect"}"#),
+        ("Read", "Skill   skills/foo/SKILL.md", r#"{"file_path":"skills/foo/SKILL.md"}"#),
+        ("AskUserQuestion", "AskUserQuestion Direction", r#"{"questions":[{"header":"Direction"}]}"#)
+    ] {
+        let entry = TuiEntry { kind: .Tool, name: name.clone(), args: json.parse(args) }
+        assert tui_tool_rows(entry, style, true)[0].contains(label)
+    }
+    let todo = TuiEntry { kind: .Tool, name: "TodoWrite",
+        args: json.parse(r#"{"todos":[{"content":"Inspect","status":"completed"}]}"#) }
+    assert tui_tool_rows(todo, style, false)[0] == "  ◈ TodoWrite  1/1"
 }
 
 test "compact tools separate neutral labels, arguments and status without moving the suffix" {
@@ -16,7 +33,7 @@ test "compact tools separate neutral labels, arguments and status without moving
     let style = TuiStyle { theme: .Light, width: 88 }
     let success = tui_tool_rows(entry, style, false)[0]
     assert success.contains(tui_paint(.Light, .Dim, "$$"))
-    assert success.contains(tui_paint(.Light, .BoldGrey, "Bash"))
+    assert success.contains(tui_paint(.Light, .BoldGrey, "Shell"))
     assert success.contains("${tui_sgr(.Light, .Grey)}查看改动")
     assert success.contains("\x1b[38;2;0;115;79mgit\x1b[0m")
     assert success.ends_with("\x1b[38;2;150;160;150m✓\x1b[0m")
@@ -38,7 +55,7 @@ test "compact shell rows always separate description, command and result" {
         args: json.parse(r#"{"description":"Print sample","command":"printf ok"}"#),
         data: json.parse(r#"{"status":"success"}"#) }
     let style = TuiStyle { theme: .Plain, width: 36 }
-    assert tui_tool_rows(entry, style, false) == ["  $$ Bash    Print sample · printf ✓"]
+    assert tui_tool_rows(entry, style, false) == ["  $$ Shell   Print sample · printf ✓"]
     entry.args = json.parse(r#"{"description":"检查本地工作区改动","command":"git status"}"#)
     assert tui_tool_rows(entry, style, false)[0].ends_with("… · git ✓")
     entry.data = json.parse(r#"{"status":"error","exit_code":2}"#)

@@ -72,7 +72,7 @@ test "running waits stay hidden for shell tasks and failed waits remain inspecta
         {"type":"tool_result","call_id":"t","status":"error","text":"not found"}
     ]"#))
     let compact = tui_test_transcript(events)
-    assert compact.count("shell") == 1 && compact.contains("not found")
+    assert compact.count("Shell") == 1 && compact.contains("Shell   wait job") && compact.contains("not found")
     assert !compact.contains("child-only") && !compact.contains("secret")
 }
 

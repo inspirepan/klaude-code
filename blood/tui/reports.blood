@@ -217,7 +217,7 @@ priv fn tui_report_rows(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry>
             }
             subject = "$verb ${tui_report_title(tasks[0])}"
         }
-        rows.push("  $mark ${tui_pad(name, 8)}${tui_single(subject)}")
+        rows.push("${tui_tool_prefix(.Plain, mark, name)}${tui_single(subject)}")
     }
     if style.expanded || action == "list" {
         for task in tasks {

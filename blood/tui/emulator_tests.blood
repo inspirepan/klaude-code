@@ -166,9 +166,9 @@ test "running agent keeps its latest tool rows together and separates thoughts f
         term.feed_str(tui_alt_frame(mut ui, 7))
         assert term.row_text(3).trim_end().ends_with("… 3 more tools") && term.row_text(4).trim_end() == "▌   → Read  4.md ✘"
         assert term.row_text(5).trim_end() == "▌   → Read  5.md"
-        assert term.row_text(6).trim_end() == "▌   $ Bash  查看目录 …" && !tui_grid_contains(term, "pwd")
+        assert term.row_text(6).trim_end() == "▌   $ Shell  查看目录 …" && !tui_grid_contains(term, "pwd")
         assert term.row_text(7).trim() == "" && term.row_text(8).starts_with("∵ 等子任务")
-        assert term.row_text(9).trim() == "" && term.row_text(10).contains("tasks   wait one")
+        assert term.row_text(9).trim() == "" && term.row_text(10).contains("ManageTasks wait one")
         assert !tui_grid_contains(term, "private") && !tui_grid_contains(term, "elsewhere")
         for event in json.items(json.parse(r#"[
             {"type":"tool_result","session_id":"a","call_id":"b","status":"success","text":"/work"},
@@ -184,7 +184,7 @@ test "running agent keeps its latest tool rows together and separates thoughts f
         set_busy(mut ui, false)
         term.feed_str(tui_alt_frame(mut ui, 8))
         assert !tui_grid_contains(term, "more tools") && !tui_grid_contains(term, "查看目录")
-        assert term.row_text(6).contains("tasks   waiting for 定位入口") && term.row_text(7).contains("GeneralPurpose 定位入口 ✓")
+        assert term.row_text(6).contains("ManageTasks waiting for 定位入口") && term.row_text(7).contains("GeneralPurpose 定位入口 ✓")
         assert term.row_text(8).contains("找到入口") && term.row_text(9).trim() == ""
         assert term.row_text(10).starts_with("∵ 整理结果") && term.row_text(11).trim() == ""
         assert term.row_text(12).starts_with("● 检查完成")

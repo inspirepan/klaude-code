@@ -1,26 +1,25 @@
 namespace tui
 
 priv fn tui_mark(name: str) -> (str, str) {
-    match name {
-        "Bash" => ("$$", "Bash")
-        "ManageShell" => ("$$", "shell")
-        "ManageTasks" => ("◈", "tasks")
-        "TodoWrite" => ("◈", "update to-dos")
-        "Agent" | "Task" => ("◈", "Agent")
-        "ListPeers" => ("◈", "peers")
-        "MessagePeer" => ("›", "message peer")
-        "PostBoard" => ("◈", "post to board")
-        "ReadBoard" => ("→", "read board")
-        "Read" => ("→", "Read")
-        "LookAt" => ("◎", "look")
-        "Edit" => ("±", "Edit")
-        "Write" => ("+", "Write")
-        "ApplyPatch" | "apply_patch" => ("±", "patch")
-        "WebFetch" => ("→", "fetch")
-        "WebSearch" => ("✱", "search")
-        "AskUserQuestion" => ("◉", "agent has a question for you")
-        _ => ("⚒", tui_single(name))
+    let label = match name {
+        "Bash" | "ManageShell" => "Shell"
+        "Task" => "Agent"
+        "apply_patch" => "ApplyPatch"
+        _ => tui_single(name)
     }
+    let mark = match label {
+        "Shell" => "$$"
+        "ManageTasks" | "TodoWrite" | "Agent" | "ListPeers" | "PostBoard" => "◈"
+        "MessagePeer" => "›"
+        "ReadBoard" | "Read" | "WebFetch" => "→"
+        "LookAt" => "◎"
+        "Edit" | "ApplyPatch" => "±"
+        "Write" => "+"
+        "WebSearch" => "✱"
+        "AskUserQuestion" => "◉"
+        _ => "⚒"
+    }
+    (mark, label)
 }
 
 priv fn tui_subject(entry: TuiEntry, style: TuiStyle) -> str {
@@ -86,7 +85,7 @@ priv fn tui_todo(data: std.json.Value, style: TuiStyle) -> Vec<str> {
     for item in todos {
         if json.str(item, "status") == "completed" { completed += 1 }
     }
-    rows.push(tui_paint(style.theme, .Purple, "  ◈ update to-dos  $completed/${todos.len()}"))
+    rows.push(tui_paint(style.theme, .Purple, "  ◈ TodoWrite  $completed/${todos.len()}"))
     for item in todos {
         let status = json.str(item, "status")
         let mark = if status == "completed" { "✓" } else if status == "in_progress" { "●" } else { "○" }
@@ -236,7 +235,7 @@ priv fn tui_tool_rows(entry: TuiEntry, style: TuiStyle, active: bool, history: V
     }
     let rows: Vec<str> = []
     let (mark, label) = tui_mark(entry.name)
-    if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "skill" }
+    if entry.name == "Read" && json.str(entry.args, "file_path").ends_with("SKILL.md") { label = "Skill" }
     let status = json.str(entry.data, "status")
     let exit_code = tui_tool_exit(entry.data, extra) ?? 0
     let failed = status == "error" || status == "aborted" || exit_code != 0

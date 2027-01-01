@@ -99,7 +99,7 @@ test "final assistant supersedes deltas and compact tools stay contiguous" {
     let text = std.text.join(rows, "\n")
     assert text.count("answer") == 1
     assert !text.contains("thinking") && !text.contains("between")
-    assert text.contains("pwd ✓\n  → Read    README.md ✓\n✘ Retrying\n  › peer · received")
+    assert text.contains("  $$ Shell   List output · pwd ✓\n  → Read    README.md ✓\n✘ Retrying\n  › peer · received")
     assert text.contains("ready")
     assert text.ends_with("\n\n● all done")
     assert ui.tape.users == 1 && ui.tape.calls.len() == 0
