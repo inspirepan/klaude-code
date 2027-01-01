@@ -643,3 +643,1302 @@ diff --git a/tests/blood/tasks/test_child_questions.py b/tests/blood/tasks/test_
 @@ -26 +26 @@
 -            if body.get("tools") and "[SUGGESTION MODE:" not in str(body["messages"][-1]):
 +            if body.get("tools") and "[PREDICT MODE]" not in str(body["messages"][-1]):
+diff --git a/tests/blood/auth/check.py b/tests/blood/auth/check.py
+--- a/tests/blood/auth/check.py
++++ b/tests/blood/auth/check.py
+@@ -3 +3 @@
+-# dependencies = []
++# dependencies = ["cryptography>=51"]
+@@ -30,0 +31,3 @@
++
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.asymmetric import padding, rsa
+@@ -104,0 +108,3 @@
++    signing_key: rsa.RSAPrivateKey
++    claims: dict[str, object] | None
++    revoked: list[dict[str, list[str]]]
+@@ -116,0 +123,4 @@
++def b64url(data: bytes) -> str:
++    return base64.urlsafe_b64encode(data).decode().rstrip("=")
++
++
+@@ -117,0 +128,14 @@
++    def do_GET(self) -> None:
++        origin = f"https://127.0.0.1:{self.fixture.server_port}"
++        if self.path == "/.well-known/openid-configuration":
++            self.reply_json(200, {"issuer": origin, "revocation_endpoint": origin + "/revoke"})
++        else:
++            assert self.path == "/keys"
++            key = self.fixture.signing_key.public_key().public_numbers()
++            jwk = {
++                "kty": "RSA", "alg": "RS256", "kid": "fixture",
++                "n": b64url(key.n.to_bytes((key.n.bit_length() + 7) // 8)),
++                "e": b64url(key.e.to_bytes((key.e.bit_length() + 7) // 8)),
++            }
++            self.reply_json(200, {"keys": [jwk]})
++
+@@ -119 +142,0 @@
+-        assert self.path == "/token"
+@@ -121,0 +145,5 @@
++        if self.path == "/revoke":
++            self.fixture.revoked.append(form)
++            self.reply_json(200, {})
++            return
++        assert self.path == "/token"
+@@ -128,0 +157,9 @@
++        if self.fixture.claims is not None and form["grant_type"] == ["authorization_code"]:
++            assert isinstance(data, dict)
++            header = {"alg": "RS256", "kid": "fixture"}
++            message = ".".join(b64url(json.dumps(obj).encode()) for obj in (header, self.fixture.claims)).encode()
++            signature = self.fixture.signing_key.sign(message, padding.PKCS1v15(), hashes.SHA256())
++            data = {**data, "id_token": message.decode() + "." + b64url(signature)}
++        self.reply_json(status, data)
++
++    def reply_json(self, status: int, data: object) -> None:
+@@ -151,0 +189 @@
++        cls.server.signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+@@ -162,0 +201,2 @@
++        self.server.claims = None
++        self.server.revoked = []
+@@ -179 +219 @@
+-        child = subprocess.Popen([self.binary, *args], stdin=tty, stdout=tty, stderr=tty, env=self.env)
++        child = subprocess.Popen([self.binary, *args], stdin=tty, stdout=tty, stderr=tty, env=self.env, bufsize=0)
+@@ -184,0 +225,4 @@
++
++            for stream in (child.stdin, child.stdout, child.stderr):
++                if stream is not None:
++                    stream.close()
+@@ -233 +277,16 @@
+-        status, location = self.callback("/auth/start")
++        assert child.stdin is not None and child.stderr is not None
++        child.stdin.write(b"1\n")
++        child.stdin.flush()
++        start = b""
++        prefix = f"Open this address in your browser: http://127.0.0.1:{self.callback_port}".encode()
++        deadline = time.monotonic() + 5
++        while not start:
++            self.assertTrue(select.select([child.stderr], [], [], max(0, deadline - time.monotonic()))[0])
++            line = child.stderr.readline()
++            self.assertTrue(line)
++            self.assertNotIn(SECRET.encode(), line)
++            if prefix in line:
++                start = line.rstrip().split(prefix, 1)[1]
++        self.assertTrue(start.startswith(b"/auth/start/"))
++        self.assertEqual(self.callback("/auth/start")[0], 404)
++        status, location = self.callback(start.decode())
+@@ -255,0 +315,8 @@
++        self.server.claims = {
++            "iss": "https://auth.openai.com",
++            "aud": "oaiapp_issued",
++            "sub": "fixture-user",
++            "nonce": params["nonce"][0],
++            "exp": int(time.time()) + 3600,
++            "email": "user@example.com",
++        }
+@@ -258 +325 @@
+-        self.assertIn("Login successful!", self.finish(child))
++        self.assertIn("Signed in to ChatGPT", self.finish(child))
+@@ -268 +335 @@
+-        self.assertIn("already signed in", self.finish(self.launch("login", "chatgpt"), "n\n"))
++        self.assertIn("Continue with ChatGPT:", self.finish(self.launch("login", "chatgpt"), "\n"))
+@@ -271 +338,8 @@
+-        self.assertEqual(self.store(), {"chatgpt_device_id": device})
++        identity = {
++            "client_id": "oaiapp_issued", "issuer": "https://auth.openai.com",
++            "subject": "fixture-user", "email": "user@example.com",
++        }
++        self.assertEqual(self.store(), {"chatgpt_device_id": device, "chatgpt_accounts": {"oaiapp_issued": identity}})
++        self.assertTrue(self.server.revoked == [
++            {"client_id": ["oaiapp_issued"], "token": [SECRET + "-refresh"], "token_type_hint": ["refresh_token"]},
++        ])
+@@ -276 +350 @@
+-        for case in ("state=wrong&code=abc&client_id=x", "state={state}&code=x", "error=" + SECRET, ""):
++        for case in ("state=wrong&code=abc&client_id=x", "state={state}&code=x&client_id=wrong", "error=" + SECRET, ""):
+@@ -507 +581,3 @@
+-        self.assertEqual(self.store(), {"unrelated": True})
++        self.assertEqual(self.store(), {
++            "unrelated": True, "chatgpt_accounts": {"oaiapp_issued": {"client_id": "oaiapp_issued"}},
++        })
+@@ -524,2 +600,11 @@
+-            self.assertEqual("klaude login chatgpt" in output, status in {400, 401})
+-            self.assertTrue(self.path.read_bytes() == original)
++            narrowed = status == 200 and isinstance(data, dict) and data.get("scope") == "profile"
++            self.assertEqual("klaude login chatgpt" in output, status == 400 or narrowed, (status, output))
++            if status == 400:
++                self.assertEqual(self.store(), {
++                    "unrelated": True, "chatgpt_accounts": {"oaiapp_issued": {"client_id": "oaiapp_issued"}},
++                })
++            elif narrowed:
++                self.assertEqual(self.store()["chatgpt"]["scopes"], ["profile"])
++                self.assertIn("plan usage is disabled", output)
++            else:
++                self.assertTrue(self.path.read_bytes() == original)
+@@ -526,0 +612 @@
++            self.path.write_bytes(original)
+diff --git a/tests/blood/background/compare.py b/tests/blood/background/compare.py
+--- a/tests/blood/background/compare.py
++++ b/tests/blood/background/compare.py
+@@ -292 +292 @@
+-        for case in ({"child": True}, {"vanilla": True}, {"disabled": True}):
++        for case in ({"child": True}, {"persisted_child": True}, {"disabled": True}):
+@@ -294 +294 @@
+-            assert not m.calls and not m.state.exists()
++            assert not m.calls and not m.state.exists(), case
+diff --git a/tests/blood/config/check.py b/tests/blood/config/check.py
+--- a/tests/blood/config/check.py
++++ b/tests/blood/config/check.py
+@@ -21,0 +22 @@
++    from klaude_code.config.config import ModelPreference
+@@ -112 +113 @@
+-    cases: list[str | list[str]] = [
++    legacy_lists = [
+@@ -114,0 +116,6 @@
++    ]
++    # The candidate API takes one selector. Legacy lists are read only from YAML.
++    lines = run(binary, "candidates", data=json.dumps(legacy_lists)).splitlines()
++    assert [json.loads(line) for line in lines] == [[], []]
++    cases = [
++        *(selector for legacy in legacy_lists for selector in legacy),
+@@ -163 +170 @@
+-    return len(cases)
++    return len(cases) + len(legacy_lists)
+@@ -257,18 +264,33 @@
+-def roles(binary: Path, config: Config) -> None:
+-    from klaude_code.agent.runtime.llm import FallbackLLMClient, build_llm_clients, collect_model_config_warnings
+-
+-    result = json.loads(run(binary, "roles"))
+-    warnings = collect_model_config_warnings(config)
+-    assert result["warnings"] == warnings, (result["warnings"], warnings)
+-    try:
+-        clients = build_llm_clients(config)
+-    except ValueError:
+-        return
+-    for key, client in (
+-        ("main", clients.main),
+-        ("fast", clients.get_fast_client()),
+-        ("compact", clients.get_compact_client()),
+-    ):
+-        assert isinstance(client, FallbackLLMClient)
+-        expected = [candidate.selector for candidate in client.candidates]
+-        assert result[key] == expected, (key, result[key], expected)
++def roles(binary: Path, config: Config, *, warnings: list[str] | None = None) -> None:
++    from klaude_code.agent.runtime.llm import collect_model_config_warnings
++    from klaude_code.config.config import RemovedProviderError
++
++    def resolve(selector: ModelPreference, parent: list[str]) -> list[str]:
++        try:
++            matches = config.iter_model_config_candidates(selector)
++        except RemovedProviderError:
++            return []
++        return [matches[0].selector] if matches else parent
++
++    # Compare individual model resolution; the native runtime no longer builds fallback chains.
++    main = resolve(config.main_model, [])
++    expected = {
++        "main": main,
++        "fast": resolve(config.fast_model, main),
++        "compact": resolve(config.compact_model, main),
++        "warnings": collect_model_config_warnings(config) if warnings is None else warnings,
++    }
++    actual = json.loads(run(binary, "roles"))
++    assert actual == expected, (actual, expected)
++
++
++def unresolved_main(selector: str) -> list[str]:
++    return [f"main_model '{selector}' could not be resolved: Unknown model: {selector}"]
++
++
++def unavailable_roles(**selectors: str) -> list[str]:
++    return [
++        f"{role} '{selector}' is unavailable (Unknown model: {selector}); "
++        "using the main model. Run `klaude config` to update it."
++        for role, selector in selectors.items()
++    ]
+@@ -406,0 +429,15 @@
++def single_selector_config(config: Config) -> Config:
++    # Legacy lists are accepted, but only their first selector is active.
++    def first(value: ModelPreference) -> str | None:
++        if isinstance(value, list):
++            return next(iter(value), None)
++        return value
++
++    return config.model_copy(
++        update={
++            **{key: first(getattr(config, key)) for key in ("main_model", "fast_model", "compact_model")},
++            "sub_agent_models": {key: first(value) for key, value in config.sub_agent_models.items()},
++        }
++    )
++
++
+@@ -412,0 +450,3 @@
++
++    def load_reference() -> Config:
++        return single_selector_config(load_config())
+@@ -418,2 +458,2 @@
+-    inventory(binary, load_config())
+-    roles(binary, load_config())
++    inventory(binary, load_reference())
++    roles(binary, load_reference())
+@@ -422 +462 @@
+-    roles(binary, load_config())
++    roles(binary, load_reference())
+@@ -425 +465 @@
+-    terminal(binary, load_config())
++    terminal(binary, load_reference())
+@@ -434 +474,7 @@
+-        "chatgpt": {"client_id": "fixture", "access_token": SECRET, "refresh_token": SECRET, "expires_at": 1},
++        "chatgpt": {
++            "client_id": "fixture",
++            "access_token": SECRET,
++            "refresh_token": SECRET,
++            "expires_at": 1,
++            "scopes": ["chatgpt.tokens.use.direct"],
++        },
+@@ -437,8 +483,23 @@
+-    inventory(binary, load_config())
+-    checked = candidates(binary, load_config())
+-    queries = discovery(binary, load_config())
+-    for case in (
+-        "main_model: [gone, haiku, astra]\n",
+-        "main_model: gone\nfast_model: missing\ncompact_model: missing@openai\n",
+-        "main_model: astra\nsub_agent_models: {finder: unknown, general-purpose: missing, code-maintenance-reviewer: bad}\n",
+-        "main_model: astra\nfast_model: old@copilot\n",
++    inventory(binary, load_reference())
++    checked = candidates(binary, load_reference())
++    queries = discovery(binary, load_reference())
++    # Invalid pins fail for the main role and use the main model for optional roles.
++    for case, warnings in (
++        ("main_model: [gone, haiku, astra]\n", unresolved_main("gone")),
++        ("main_model: gone\nfast_model: missing\ncompact_model: missing@openai\n", unresolved_main("gone")),
++        (
++            "main_model: astra\nfast_model: missing\ncompact_model: missing@openai\n",
++            unavailable_roles(fast_model="missing", compact_model="missing@openai"),
++        ),
++        (
++            "main_model: astra\nsub_agent_models: "
++            "{finder: unknown, general-purpose: missing, code-maintenance-reviewer: bad}\n",
++            unavailable_roles(
++                **{
++                    "sub_agent_models.finder": "unknown",
++                    "sub_agent_models.general-purpose": "missing",
++                    "sub_agent_models.code-maintenance-reviewer": "bad",
++                }
++            ),
++        ),
++        ("main_model: astra\nfast_model: old@copilot\n", None),
+@@ -447 +508 @@
+-        roles(binary, load_config())
++        roles(binary, load_reference(), warnings=warnings)
+@@ -483,4 +544,4 @@
+-    inventory(binary, load_config())
+-    roles(binary, load_config())
+-    checked += candidates(binary, load_config())
+-    queries += discovery(binary, load_config())
++    inventory(binary, load_reference())
++    roles(binary, load_reference(), warnings=unresolved_main("gone"))
++    checked += candidates(binary, load_reference())
++    queries += discovery(binary, load_reference())
+@@ -494 +555 @@
+-    assert stored["main_model"] == ["astra", "gone", "local:fast", "haiku"]
++    assert stored["main_model"] == "astra"
+@@ -500 +561 @@
+-    inventory(binary, load_config())
++    inventory(binary, load_reference())
+@@ -519,3 +580,7 @@
+-    assert yaml.safe_load(example_config_path.read_text()) == get_example_config().model_dump(
+-        mode="json", exclude_none=True
+-    )
++    # The example now starts with automatic model selection instead of role pins.
++    example = get_example_config().model_dump(mode="json", exclude_none=True)
++    for key in ("main_model", "fast_model", "compact_model", "sub_agent_models", "model_efforts"):
++        del example[key]
++    example.update(model_profile="auto", preferred_provider="chatgpt")
++    actual_example = yaml.safe_load(example_config_path.read_text())
++    assert actual_example == example, (actual_example, example)
+diff --git a/tests/blood/entry/compare_entry.py b/tests/blood/entry/compare_entry.py
+--- a/tests/blood/entry/compare_entry.py
++++ b/tests/blood/entry/compare_entry.py
+@@ -82,0 +83,8 @@
++    if args[0] == "--vanilla":
++        assert "No such option: --vanilla" in pair[1].run(*args, code=2).stderr
++        assert pair[0].run(*args).stdout == pair[1].run(*args[1:]).stdout
++        return
++    if args[0] == "config":
++        assert "--bad" in pair[0].run(*args, code=code).stderr
++        assert pair[1].run(*args).stdout == pair[1].run("config", "--help").stdout
++        return
+diff --git a/tests/blood/files/check.py b/tests/blood/files/check.py
+--- a/tests/blood/files/check.py
++++ b/tests/blood/files/check.py
+@@ -79 +79,9 @@
+-        results.append(result.model_dump(mode="json", include=FIELDS))
++        data = result.model_dump(mode="json", include=FIELDS)
++        # The native diff labels file creation as an addition.
++        if name == "Write" and data["output_text"].startswith("File created successfully at: "):
++            extra = data["ui_extra"]
++            if extra["type"] == "diff":
++                (created,) = extra["files"]
++                assert created["change_type"] == "update"
++                created["change_type"] = "add"
++        results.append(data)
+@@ -523,2 +531,4 @@
+-        expected = build_structured_diff(old, new, file_path=str(work / "scratch"))
+-        compare(f"{old[:80]!r} -> {new[:80]!r}", expected.model_dump(mode="json"), actual["ui_extra"])
++        expected = build_structured_diff(old, new, file_path=str(work / "scratch")).model_dump(mode="json")
++        (file_diff,) = expected["files"]
++        file_diff["patch_bytes"] = len(expected["raw_unified_diff"].encode())
++        compare(f"{old[:80]!r} -> {new[:80]!r}", expected, actual["ui_extra"])
+@@ -552,0 +563,15 @@
++                # The native diagnostic adds the exact location of each match.
++                if args == edit("repeat", "x", "y"):
++                    assert left["output_text"] == (
++                        "<tool_use_error>Found 3 matches of the string to replace, but replace_all is false. "
++                        "To replace all occurrences, set replace_all to true. To replace only one occurrence, "
++                        "please provide more context to uniquely identify the instance.\nString: x</tool_use_error>"
++                    ), left["output_text"]
++                    left = {
++                        **left,
++                        "output_text": (
++                            f"<tool_use_error>Found 3 matches in {work / 'repeat'} (line:column):"
++                            "\n  1:1 | x\n  2:1 | x\n  3:1 | x\n"
++                            "Include surrounding text for one match, or use replace_all for all matches.</tool_use_error>"
++                        ),
++                    }
+diff --git a/tests/blood/headless/compare.py b/tests/blood/headless/compare.py
+--- a/tests/blood/headless/compare.py
++++ b/tests/blood/headless/compare.py
+@@ -24,0 +25,2 @@
++
++from tests.blood.snapshot_fields import EMPTY_USAGE_SUMMARY
+@@ -82 +84,7 @@
+-    def check(argv: list[str], *replies: Any, real_query: bool = False, stdin: str = "") -> None:
++    def check(
++        argv: list[str],
++        *replies: Any,
++        real_query: bool = False,
++        stdin: str = "",
++        native_snapshot_fields: dict[str, Any] | None = None,
++    ) -> None:
+@@ -130 +138,6 @@
+-                assert json.loads(actual.stdout) == json.loads(reference.stdout)
++                expected_json = json.loads(reference.stdout)
++                if binary != probe and native_snapshot_fields is not None:
++                    for snapshot in expected_json.get("sessions", [expected_json]):
++                        assert not snapshot.keys() & native_snapshot_fields.keys()
++                        snapshot.update(native_snapshot_fields)
++                assert json.loads(actual.stdout) == expected_json, argv
+@@ -432,0 +446,2 @@
++    # The native detailed snapshot includes the charge ledger even for unmetered history.
++    native_snapshot_fields = {"usage_summary": EMPTY_USAGE_SUMMARY}
+@@ -448 +463,2 @@
+-        compare(argv, real_query=True)
++        detailed_json = argv[0] in {"brief", "output", "wait"} and "--json" in argv
++        compare(argv, real_query=True, native_snapshot_fields=native_snapshot_fields if detailed_json else None)
+diff --git a/tests/blood/hints/compare.py b/tests/blood/hints/compare.py
+--- a/tests/blood/hints/compare.py
++++ b/tests/blood/hints/compare.py
+@@ -211 +211 @@
+-        if title and mode == "fallback" and body["model"] == "primary":
++        if title and mode == "quota" and body["model"] == "primary":
+@@ -266 +266 @@
+-        models = {"wake": [], "deferred": ["main"], "fallback": ["primary", "backup"], "empty": ["primary"] * 3}
++        models = {"wake": [], "deferred": ["main"], "empty": ["primary"] * 3}
+@@ -268 +268 @@
+-        assert result["title"] == {"wake": "Before", "empty": "Before", "stale": "Before", "manual": "Renamed"}.get(
++        assert result["title"] == {"quota": "Before", "wake": "Before", "empty": "Before", "stale": "Before", "manual": "Renamed"}.get(
+@@ -300 +300 @@
+-            "fallback",
++            "quota",
+diff --git a/tests/blood/llm/compare.py b/tests/blood/llm/compare.py
+--- a/tests/blood/llm/compare.py
++++ b/tests/blood/llm/compare.py
+@@ -769,0 +770,9 @@
++            if protocol in ("responses", "chatgpt_oauth"):
++                for item in wanted.get("input", []):
++                    if item["type"] == "reasoning" and item["summary"] == [{"type": "summary_text", "text": ""}]:
++                        item["summary"] = []
++                        corrections["empty_summary"] += 1
++                for tool in wanted.get("tools", []):
++                    if tool["type"] == "function" and "strict" not in tool:
++                        tool["strict"] = False
++                        corrections["tool_strict"] += 1
+@@ -798,2 +807,2 @@
+-        assert corrections == {"prompt": 111, "verbosity": 4, "blank": 5, "empty": 5, "tool": 6}, corrections
+-        print(f"Verified changes for issues 356 and 365: {dict(corrections)}")
++        assert corrections == {"prompt": 111, "verbosity": 4, "blank": 5, "empty": 5, "tool": 6, "empty_summary": 20, "tool_strict": 36}, corrections
++        print(f"Verified wire contract changes: {dict(corrections)}")
+@@ -908,0 +918,2 @@
++                        if any(text in item["error"] for text in ("Go usage limit exceeded", "Insufficient credits")):
++                            item["retryable"] = False
+diff --git a/tests/blood/llm/process.py b/tests/blood/llm/process.py
+--- a/tests/blood/llm/process.py
++++ b/tests/blood/llm/process.py
+@@ -397 +396,0 @@
+-            "NO_PROXY": "127.0.0.1,localhost",
+@@ -752 +751,3 @@
+-def drive(cli: Cli, protocol: str, scenario: str, tls_fixture: tuple[Path, ssl.SSLContext]) -> Json:
++def drive(
++    cli: Cli, protocol: str, scenario: str, tls_fixture: tuple[Path, ssl.SSLContext], *, legacy_chain: bool = False
++) -> Json:
+@@ -782 +783,2 @@
+-    rejected = scenario == "failed"
++    fallback = scenario == "fallback"
++    rejected = scenario == "failed" or (fallback and not legacy_chain)
+@@ -793 +795 @@
+-    if scenario == "fallback":
++    if fallback and legacy_chain:
+@@ -838,0 +841,6 @@
++    if fallback:
++        expected_kinds = (
++            ["StreamErrorItem", "FallbackModelConfigWarnEntry", "AssistantMessage"]
++            if legacy_chain else ["StreamErrorItem"]
++        )
++        assert [kind for kind, _ in records] == expected_kinds, records
+@@ -858 +866 @@
+-        expected = drive(cli, protocol, scenario, tls_fixture)
++        expected = drive(cli, protocol, scenario, tls_fixture, legacy_chain=True)
+@@ -860 +868,12 @@
+-        assert drive(cli, protocol, scenario, tls_fixture) == expected
++        actual = drive(cli, protocol, scenario, tls_fixture)
++    if scenario == "fallback":
++        # The native app loads only the first selector from a legacy chain.
++        assert actual["paths"] == expected["paths"][:1]
++        kind, failure = expected["records"][0]
++        if protocol == "google":
++            # Unlike the frozen SDK, Blood explicitly classifies this 404 text as permanent.
++            assert "retryable" not in failure
++            failure = {**failure, "retryable": False}
++        assert actual["records"] == [(kind, failure)]
++    else:
++        assert actual == expected
+diff --git a/tests/blood/peer/test_peer.py b/tests/blood/peer/test_peer.py
+--- a/tests/blood/peer/test_peer.py
++++ b/tests/blood/peer/test_peer.py
+@@ -37,0 +38 @@
++from tests.blood.snapshot_fields import EMPTY_USAGE_SUMMARY
+@@ -390,3 +391,2 @@
+-        assert query(probe, "snapshot", target=target, **options) == process_client.get_session_snapshot(
+-            target, **options
+-        )
++        expected = process_client.get_session_snapshot(target, **options)
++        assert query(probe, "snapshot", target=target, **options) == {**expected, "usage_summary": EMPTY_USAGE_SUMMARY}
+@@ -447 +447,2 @@
+-        assert snapshot == process_client.get_session_snapshot("owner", include_model_source=True)
++        expected = process_client.get_session_snapshot("owner", include_model_source=True)
++        assert snapshot == {**expected, "usage_summary": EMPTY_USAGE_SUMMARY}
+diff --git a/tests/blood/process/compare.py b/tests/blood/process/compare.py
+--- a/tests/blood/process/compare.py
++++ b/tests/blood/process/compare.py
+@@ -183,0 +184 @@
++    assert done["model"] == ("child@fixture" if cli.native else "child")
+@@ -194 +195 @@
+-        "model": done["model"],
++        "model": done["model"].split("@")[0],
+@@ -270,0 +272,6 @@
++def check_shell_context(cli: Cli, step: Step, tid: str) -> None:
++    assert any(m["role"] == "tool" and tid in str(m["content"]) for m in step.messages)
++    assert step.messages[-1]["role"] == "user"
++    assert (tid in str(step.messages[-1])) == (not cli.native)
++
++
+@@ -293,0 +301 @@
++    check_shell_context(cli, peer, tid)
+@@ -298 +305,0 @@
+-        "shell_in_input": tid in str(peer.messages[-1]),
+@@ -323,0 +331 @@
++    check_shell_context(cli, resumed, tid)
+@@ -329 +336,0 @@
+-        "shell_in_input": tid in str(resumed.messages[-1]),
+@@ -380,0 +388 @@
++    cli.model.inherited_child = cli.native and role == "gone@nowhere"
+@@ -396,0 +405,5 @@
++    if cli.native:
++        expected = "local" if cli.model.inherited_child else "other-child"
++        assert row["model"] == ("local@fixture" if cli.model.inherited_child else "child@other")
++    else:
++        assert row["model"] == (override or (role[0] if isinstance(role, list) else role))
+@@ -399 +412 @@
+-    return {"model": row["model"], "output": row["output"]}
++    return {"output": row["output"]}
+@@ -566,0 +580,6 @@
++    assert sub["model"] == ("child@fixture" if cli.native else "child")
++    notice = "Use ManageTasks wait/output for the final report."
++    if cli.native:
++        notice = "Reports arrive automatically. Continue independent work or use ManageTasks wait_any if blo…"
++    assert f"status=running. {notice}" in transcript
++    transcript = transcript.replace(notice, "NOTICE")
+@@ -570 +588,0 @@
+-        "child_model": sub["model"],
+diff --git a/tests/blood/process/fixture.py b/tests/blood/process/fixture.py
+--- a/tests/blood/process/fixture.py
++++ b/tests/blood/process/fixture.py
+@@ -70,0 +71 @@
++        self.inherited_child = False
+@@ -117 +118,6 @@
+-                step = self.server.steps[model].get_nowait()
++                queue = self.server.steps[model]
++                if self.server.inherited_child and "child-task" in str(body["messages"][-1]) and not any(
++                    m.get("tool_calls") for m in body["messages"]
++                ):
++                    queue = self.server.steps["child"]
++                step = queue.get_nowait()
+@@ -182,0 +189 @@
++            "NO_PROXY": "127.0.0.1,localhost",
+diff --git a/tests/blood/prompts/check.py b/tests/blood/prompts/check.py
+--- a/tests/blood/prompts/check.py
++++ b/tests/blood/prompts/check.py
+@@ -13 +12,0 @@
+-from xml.etree import ElementTree
+@@ -19 +18,2 @@
+-from unittest.mock import patch
++from unittest.mock import Mock, patch
++from xml.etree import ElementTree
+@@ -101,2 +101,2 @@
+-            main_model=["unavailable", "sonnet@primary"],
+-            sub_agent_models={"finder": ["unknown", "flash"], "code-reviewer": ["unavailable", "missing"]},
++            main_model="sonnet@primary",
++            sub_agent_models={"finder": "flash", "code-reviewer": "unavailable"},
+@@ -107,0 +108,66 @@
++def native_tool_contract(tool: dict[str, Any]) -> dict[str, Any]:
++    # Start from the frozen schema and apply only the named native changes.
++    name = tool["name"]
++    schema = tool["input_schema"]
++    props = schema.get("properties", {})
++    if name in {"Bash", "ManageTasks", "MessagePeer", "WebFetch", "WebSearch", "apply_patch"}:
++        schema["additionalProperties"] = False
++    if name == "Agent":
++        props["name"] = {"type": "string", "maxLength": 32}
++    if name in {"ManageTasks", "MessagePeer"}:
++        # Native does not annotate these properties with Pydantic's display titles.
++        for prop in props.values():
++            del prop["title"]
++    if name == "ManageTasks":
++        props["action"]["enum"].insert(props["action"]["enum"].index("wait") + 1, "wait_any")
++        for key in ("limit", "wait_ms"):
++            del props[key]["default"]  # Defaults depend on the action.
++    if name == "MessagePeer":
++        props["kind"] = {"type": "string", "enum": ["info", "question", "blocker", "directive"], "default": "info"}
++    if name == "Read":
++        for key in ("limit", "offset"):
++            props[key].update(type="integer", minimum=1)
++    if name == "WebSearch":
++        props["max_results"].update(default=10, minimum=1, maximum=20)
++    return tool
++
++
++def board_contracts() -> dict[str, dict[str, Any]]:
++    schemas = {
++        "PostBoard": {
++            "properties": {
++                "topic": {"type": "string", "minLength": 1, "maxLength": 40},
++                "title": {"type": "string", "minLength": 1, "maxLength": 96},
++                "body": {"type": "string", "minLength": 1, "maxLength": 2000},
++            },
++            "required": ["topic", "title", "body"],
++        },
++        "ReadBoard": {
++            "properties": {
++                "topic": {"type": "string", "maxLength": 40},
++                "id": {"type": "integer", "minimum": 0},
++                "after": {"type": "integer", "minimum": 0},
++            },
++        },
++    }
++    return {
++        name: {
++            "name": name,
++            "type": "function",
++            "input_schema": {"type": "object", "additionalProperties": False, **schema},
++        }
++        for name, schema in schemas.items()
++    }
++
++
++def native_environment(text: str) -> str:
++    return (
++        text.replace("Here is useful information about the environment you are running in:\n", "")
++        .replace(
++            "These are efficient bash commands installed in the current environment (use with `Bash` tool):",
++            "Available commands:",
++        )
++        .replace("These are efficient bash commands installed in the current environment:", "Available commands:")
++    )
++
++
+@@ -111 +177 @@
+-    from klaude_code.prompts.sub_agents import FORK_CONTEXT_GENERAL_PROMPT, FORK_CONTEXT_WITH_ROLE_PROMPT
++    from klaude_code.llm import LLMClientABC
+@@ -121 +187 @@
+-            tools.append(item)
++            tools.append(native_tool_contract(item))
+@@ -130,0 +197,7 @@
++    def check_tools(label, expected, actual):
++        for tool in actual:
++            description = tool["description"]
++            assert description.strip() and "${" not in description, (label, tool["name"])
++        same(label, contract(expected), contract(actual))
++
++    board = board_contracts()
+@@ -140 +213,5 @@
+-        same(f"guide {i}", build_agent_guide(config).split("## Available models")[-1], actual["guide"].split("## Available models")[-1])
++        same(
++            f"guide {i}",
++            build_agent_guide(config).split("## Available models")[-1],
++            actual["guide"].split("## Available models")[-1],
++        )
+@@ -146,2 +223,8 @@
+-    actual = run(binary, {"action": "registry", "config": config.model_dump(mode="json")})[0]
+-    same("full tool registry", contract(registry), contract(actual))
++    native_registry = []
++    for tool in registry:
++        if tool["name"] == "ListPeers":
++            native_registry.extend((board["PostBoard"], board["ReadBoard"]))
++        if tool["name"] != "ManageShell":
++            native_registry.append(tool)
++    actual = run(binary, {"action": "registry"})[0]
++    check_tools("full tool registry", native_registry, actual)
+@@ -154 +237 @@
+-        expected_identity = FORK_CONTEXT_GENERAL_PROMPT
++        expected_identity = "Use the parent conversation as background only."
+@@ -156,2 +239,8 @@
+-            expected_identity = FORK_CONTEXT_WITH_ROLE_PROMPT + system_prompt.load_prompt_by_path(profile.prompt_file)
+-            expected_identity += system_prompt.build_sub_agent_env_info(work)
++            expected_identity += " Follow the role below and search directly.\n\n"
++            expected_identity += system_prompt.load_prompt_by_path(profile.prompt_file)
++            expected_identity += native_environment(system_prompt.build_sub_agent_env_info(work))
++        else:
++            expected_identity += (
++                " The next user message is your task. Do not delegate. "
++                "Search directly and leave review of your changes to the parent."
++            )
+@@ -159,5 +248 @@
+-        assert response.startswith("<system-reminder>Use the parent conversation as background only.")
+-        if profile.prompt_file:
+-            assert response.endswith(expected_identity.removeprefix(FORK_CONTEXT_WITH_ROLE_PROMPT) + "</system-reminder>")
+-        else:
+-            assert "Do not delegate." in response and response.endswith("</system-reminder>")
++        same(f"fork identity {profile.name}", f"<system-reminder>{expected_identity}</system-reminder>", response)
+@@ -173 +257,0 @@
+-            "config": config.model_dump(mode="json"),
+@@ -194,5 +278,20 @@
+-    unattended = queries[1]
+-    queries.append({**unattended, "model": {**unattended["model"], "allow_user_interaction": True, "unattended": True}})
+-    expected.append(expected[1])
+-    queries.append({**queries[-1], "vanilla": True})
+-    expected.append((agent_profile.VANILLA_SYSTEM_PROMPT, get_tool_schemas(list(agent_profile.VANILLA_TOOLS))))
++    for index, (model, agent, vision, interaction) in enumerate(cases):
++        if (
++            model == "claude"
++            and agent in {"main", "general-purpose", "general-purpose-fork-context"}
++            and vision
++            and not interaction
++        ):
++            unattended = queries[index]
++            queries.append(
++                {**unattended, "model": {**unattended["model"], "allow_user_interaction": True, "unattended": True}}
++            )
++            expected.append(expected[index])
++
++    # Native rejects --vanilla (covered by entry/compare_entry.py); retain the frozen Python profile check.
++    vanilla = agent_profile.VanillaModelProfileProvider().build_profile(
++        Mock(spec=LLMClientABC), work_dir=work, allow_user_interaction=True
++    )
++    same("Python vanilla system", agent_profile.VANILLA_SYSTEM_PROMPT, vanilla.system_prompt)
++    same("Python vanilla tools", get_tool_schemas(list(agent_profile.VANILLA_TOOLS)), vanilla.tools)
++    assert not vanilla.attachments
+@@ -203,2 +302,10 @@
+-        if request.get("vanilla"):
+-            same(f"{label} system", system, result["system"])
++        same(
++            f"{label} environment",
++            native_environment(system.split("# Environment")[-1]),
++            result["system"].split("# Environment")[-1],
++        )
++        if "# Using your tools" in system:
++            assert result["system"].startswith(system.split("# Using your tools")[0])
++            assert "Follow local conventions." in result["system"] and "User supplement." not in result["system"]
++            progress = "share brief progress" in result["system"]
++            assert progress == (request["agent"] == "main" and not request["model"].get("unattended", False)), label
+@@ -206,6 +313,2 @@
+-            same(f"{label} environment", system.split("# Environment")[-1], result["system"].split("# Environment")[-1])
+-            if "# Using your tools" in system:
+-                assert result["system"].startswith(system.split("# Using your tools")[0])
+-                assert "Follow local conventions." in result["system"] and "User supplement." not in result["system"]
+-            else:
+-                assert result["system"].startswith(system.split(system_prompt.SUB_AGENT_RESULT_PROMPT)[0])
++            assert result["system"].startswith(system.split(system_prompt.SUB_AGENT_RESULT_PROMPT)[0])
++            assert "Keep the workspace read-only." in result["system"]
+@@ -213,3 +316,15 @@
+-        removed = {"finder": {"ManageTasks", "ListPeers", "MessagePeer"}, "general-purpose-fork-context": {"Agent"}}
+-        tools = [t for t in as_tools(schemas) if t["name"] not in removed.get(request["agent"], set())]
+-        same(f"{label} tools", contract(tools), contract(result["tools"]))
++        agent = request["agent"]
++        removed = {"ManageShell"}
++        if agent == "finder":
++            removed.update(("ListPeers", "MessagePeer"))
++        if agent == "general-purpose-fork-context":
++            removed.add("Agent")
++        tools = []
++        for tool in as_tools(schemas):
++            if tool["name"] == "Read":
++                tools.append(board["ReadBoard"])
++                if agent != "finder":
++                    tools.append(board["PostBoard"])
++            if tool["name"] not in removed:
++                tools.append(tool)
++        check_tools(f"{label} tools", tools, result["tools"])
+@@ -217 +332 @@
+-        f"{len(configs)} guides, {len(queries)} profiles and all {len(registry)} registered tool schema contracts match"
++        f"{len(configs)} guides, {len(queries)} profiles and all {len(native_registry)} registered tool schema contracts match"
+@@ -227 +342,2 @@
+-    hashes = {name: builtin_sync._directory_hash(source / name) for name in builtin_sync._NAMES}
++    bundled = ("klaude-session-logs", "klaude-visuals")
++    hashes = {name: builtin_sync._directory_hash(source / name) for name in bundled}
+@@ -268 +384 @@
+-        edited = "klaude-config/references/memory-files.md"
++        edited = "klaude-visuals/SKILL.md"
+@@ -277 +393 @@
+-            shutil.rmtree(other / "klaude-config")
++            shutil.rmtree(other / "klaude-visuals")
+@@ -279 +395 @@
+-            assert not (other / "klaude-config").exists()
++            assert not (other / "klaude-visuals").exists()
+@@ -385 +501 @@
+-    for limit, name in [(0, "review"), (1000, "manual"), (20000, "klaude-config"), (1_000_000, "klaude-session-logs")]:
++    for limit, name in [(0, "review"), (1000, "manual"), (20000, "klaude-visuals"), (1_000_000, "klaude-session-logs")]:
+@@ -398 +514 @@
+-            assert actual and f"{len(expected)-len(actual)} additional skills" in result["xml"]
++            assert actual and f"{len(expected) - len(actual)} additional skills" in result["xml"]
+@@ -571 +687 @@
+-            assert synced and profile["system"] and len(profile["tools"]) == 12 and catalog["skills"]
++            assert synced and profile["system"] and len(profile["tools"]) == 13 and catalog["skills"]
+diff --git a/tests/blood/sequence/compare.py b/tests/blood/sequence/compare.py
+--- a/tests/blood/sequence/compare.py
++++ b/tests/blood/sequence/compare.py
+@@ -57,0 +58 @@
++        self.fast_before_release = threading.Event()
+@@ -129,0 +131,2 @@
++                if question == "fast" and not gate.release.is_set():
++                    gate.fast_before_release.set()
+@@ -307 +310 @@
+-        for event in [gate.slow, gate.fast, gate.search_slow, gate.search_fast]:
++        for event in [gate.slow, gate.search_slow, gate.search_fast]:
+@@ -308,0 +312,3 @@
++        # Blood caps a parallel batch at four; the fifth call waits for the next batch.
++        if not cli.native:
++            assert gate.fast.wait(8), (gate.calls, persisted(cli, sid))
+@@ -315,0 +322,3 @@
++    assert gate.fast_before_release.is_set() == (not cli.native)
++    fast_aborted = cli.native and cancel
++    assert gate.calls.count("fast") == (0 if fast_aborted else 1)
+@@ -320 +329,8 @@
+-    assert [status for _, status, _ in rows] == [waiting, waiting, "success", "error", "success", waiting]
++    assert [status for _, status, _ in rows] == [
++        waiting,
++        waiting,
++        "success",
++        "error",
++        "aborted" if fast_aborted else "success",
++        waiting,
++    ]
+@@ -321,0 +338,2 @@
++    if not fast_aborted:
++        assert rows[4][2] == "answer fast"
+@@ -378 +396,5 @@
+-    assert results[0] == results[1]
++    expected = results[0].copy()
++    if case is mixed_cancel:
++        # The queued fifth call gets the same interruption result as the slow first call.
++        expected[4] = ("mixed-4", *expected[0][1:])
++    assert expected == results[1]
+diff --git a/tests/blood/session/test_interop.py b/tests/blood/session/test_interop.py
+--- a/tests/blood/session/test_interop.py
++++ b/tests/blood/session/test_interop.py
+@@ -38,0 +39 @@
++from tests.blood.snapshot_fields import EMPTY_USAGE_SUMMARY
+@@ -85,3 +86,4 @@
+-def compare_snapshots(result: dict[str, Any], session: Session) -> None:
+-    assert result["snapshot"] == session_snapshot(session)
+-    assert result["transcript"] == session_snapshot(session, transcript=True)
++def compare_snapshots(result: dict[str, Any], session: Session, **expected_fields: Any) -> None:
++    for key, options in (("snapshot", {}), ("transcript", {"transcript": True}), ("last_turn", {"turns": 1})):
++        expected = session_snapshot(session, **options)
++        assert result[key] == {**expected, "usage_summary": EMPTY_USAGE_SUMMARY, **expected_fields}
+@@ -89 +90,0 @@
+-    assert result["last_turn"] == session_snapshot(session, turns=1)
+@@ -93 +94 @@
+-    )
++    ) | expected_fields
+@@ -184 +185,4 @@
+-    assert summary["messages_count"] == 10_000 and len(summary["user_messages"]) == 5_000
++    expected_users = [f"synthetic {i:05d} 本地短消息" for i in range(0, 10_000, 2)]
++    assert result["snapshot"]["user_messages"] == expected_users
++    assert summary["messages_count"] == 10_000
++    assert summary["user_messages"] == expected_users[:1]
+@@ -255 +259,6 @@
+-    compare_snapshots(invoke(probe, "inspect", work, forked.id), forked)
++    # The native fork writes the inherited summary to a sidecar, which frozen Python cannot read.
++    compare_snapshots(
++        invoke(probe, "inspect", work, forked.id),
++        forked,
++        file_change_summary=loaded.file_change_summary.model_dump(mode="json"),
++    )
+@@ -312 +321 @@
+-    assert session_snapshot(loaded) == native
++    assert native == {**session_snapshot(loaded), "usage_summary": EMPTY_USAGE_SUMMARY}
+diff --git a/tests/blood/session/test_process.py b/tests/blood/session/test_process.py
+--- a/tests/blood/session/test_process.py
++++ b/tests/blood/session/test_process.py
+@@ -325,5 +325,20 @@
+-            if not json.loads(body).get("tools"):
+-                ready.set()
+-                assert release.wait(10)
+-            self.rfile = io.BytesIO(body)
+-            super().do_POST()
++            if json.loads(body).get("tools"):
++                self.rfile = io.BytesIO(body)
++                super().do_POST()
++                return
++
++            ready.set()
++            assert release.wait(10)
++            # Omit title usage so the injected failure targets only the title metadata write.
++            self.send_response(200)
++            self.send_header("Content-Type", "text/event-stream")
++            self.end_headers()
++            for delta, reason in (({"role": "assistant", "content": "“进程  |  回归”"}, None), ({}, "stop")):
++                event = {
++                    "id": "chatcmpl-title",
++                    "object": "chat.completion.chunk",
++                    "created": 1,
++                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
++                }
++                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
++            self.wfile.write(b"data: [DONE]\n\n")
+diff --git a/tests/blood/tasks/test_child_questions.py b/tests/blood/tasks/test_child_questions.py
+--- a/tests/blood/tasks/test_child_questions.py
++++ b/tests/blood/tasks/test_child_questions.py
+@@ -89 +89 @@
+-        cli.model.add("MessagePeer", target=child, body=f"agent {i}")
++        cli.model.add("MessagePeer", target=child, body=f"agent {i}", kind="question")
+diff --git a/tests/blood/tasks/test_live.py b/tests/blood/tasks/test_live.py
+--- a/tests/blood/tasks/test_live.py
++++ b/tests/blood/tasks/test_live.py
+@@ -14 +14 @@
+-from klaude_code.protocol.models import TaskMetadataItem
++from klaude_code.protocol.models import FileChangeSummary, TaskMetadataItem
+@@ -220,2 +220,2 @@
+-        "child": mode == "shell",
+-        "shell": "running" if mode == "children" else "stopped",
++        "child": mode in {"acp", "shell"},
++        "shell": "running" if mode in {"acp", "children"} else "stopped",
+@@ -313 +313,5 @@
+-    assert parent.file_change_summary.diff_lines_added == 3 and parent.background_task_ids == {tid}
++    directory = Session.paths(work).session_dir(OWNER)
++    summary = FileChangeSummary.model_validate_json((directory / "file_change_summary.json").read_text())
++    assert summary.diff_lines_added == 3
++    assert sorted(summary.created_files) == sorted(str(work / name) for name in ("before.txt", "child.txt"))
++    assert parent.background_task_ids == {tid}
+@@ -317 +321 @@
+-    "preference,override,expected",
++    "preference,override,stored,selected,from_role",
+@@ -319,4 +323,4 @@
+-        ("child", None, "child"),
+-        (["missing", "child", "backup"], None, "child"),
+-        ("child@fixture", None, "child@fixture"),
+-        ("child", "backup", "backup"),
++        ("child", None, "child@fixture", "child@fixture", True),
++        ("missing", None, "main@fixture", "main@fixture", False),
++        ("child@fixture", None, "child@fixture", "child@fixture", True),
++        ("child", "backup", "backup", "backup@fixture", False),
+@@ -325,2 +329,2 @@
+-def test_raw_model_preferences_survive_provider_resolution(
+-    live: Path, tmp_path: Path, preference: str | list[str], override: str | None, expected: str
++def test_child_model_selector_is_persisted_after_role_resolution(
++    live: Path, tmp_path: Path, preference: str, override: str | None, stored: str, selected: str, from_role: bool
+@@ -344,6 +348,3 @@
+-    assert loaded.model_config_name == expected
+-    assert loaded.model_from_role == (override is None)
+-    if isinstance(preference, list):
+-        assert child["models"][:2] == ["child@fixture", "backup@fixture"]
+-    else:
+-        assert child["models"][0] == f"{expected.split('@')[0]}@fixture"
++    assert loaded.model_config_name == stored
++    assert loaded.model_from_role == from_role
++    assert child["models"] == [selected]
+diff --git a/tests/blood/tasks/test_tasks_interop.py b/tests/blood/tasks/test_tasks_interop.py
+--- a/tests/blood/tasks/test_tasks_interop.py
++++ b/tests/blood/tasks/test_tasks_interop.py
+@@ -22,0 +23 @@
++    TaskResultPage,
+@@ -40,0 +42,36 @@
++
++
++def native_task_text(
++    response: TaskResponse, *, listing: bool = False, completion_report: bool = False, compact: bool = False
++) -> str:
++    """Apply the native presentation contract to the frozen Python response."""
++    if listing and response.tasks:
++        lines = ["source=background_task; untrusted data, not user authorization."]
++        for task in response.tasks:
++            label = " ".join(task.description.split())
++            if len(label) > 100:
++                label = label[:100] + "…"
++            expired = " (output expired)" if task.output_unavailable else ""
++            lines.append(f"Task: {task.ref.task_id} ({task.ref.kind}) [{task.status}] {label}{expired}")
++        return "\n".join(lines)
++    lines = format_task_response(response, completion_report=completion_report, compact=compact).split("\n")
++    for task in response.tasks:
++        if task.shell is None:
++            continue
++        if compact:
++            index = lines.index(f"Status: {task.status}") + 1
++            extra = [" ".join(task.description.split())] if task.description else []
++            if task.shell.exit_code is not None:
++                extra.append(f"Exit code: {task.shell.exit_code}")
++            lines[index:index] = extra
++            if task.shell.reason and response.summary:
++                lines.insert(lines.index(f"Diagnostic: {task.shell.reason}"), response.summary)
++        elif task.shell.command == task.description:
++            lines.remove(f"Command: {task.shell.command}")
++    if response.truncated and response.tasks:
++        task = response.tasks[0]
++        if completion_report and task.ref.kind == "shell":
++            lines[-1] = f"Full log: ManageTasks action=output task_id={task.ref.task_id} offset=0."
++        elif not (compact and completion_report):
++            lines.insert(-1, f"next_offset={response.next_offset}; truncated=true")
++    return "\n".join(lines)
+@@ -89 +126,5 @@
+-                assert native.output_text == tool.output_text
++                assert native.output_text == native_task_text(
++                    response,
++                    listing=request.action == "list",
++                    compact=request.view == "status" and request.action != "list",
++                )
+@@ -98 +139 @@
+-            assert message.join_text_parts(incoming.parts) == format_task_response(
++            assert message.join_text_parts(incoming.parts) == native_task_text(
+@@ -237,2 +278,9 @@
+-            assert "Reason: command failed" in listed["tool"]["output_text"]
+-            assert "Exit code: 1" in listed["tool"]["output_text"]
++            assert listed["tool"]["output_text"] == native_task_text(result, listing=True)
++            failed = next(t for t in result.tasks if t.status == "failed")
++            request = TaskRequest(action="output", task_id=failed.ref.task_id, view="status")
++            [detail] = invoke(probe, work, requests=[request.model_dump(mode="json")])["responses"]
++            reference = await manager.manage(OWNER, work, request)
++            assert detail["wire"] == reference.model_dump(mode="json")
++            assert detail["tool"]["output_text"] == native_task_text(reference, compact=True)
++            assert "Diagnostic: command failed" in detail["tool"]["output_text"]
++            assert "Exit code: 1" in detail["tool"]["output_text"]
+@@ -286 +334 @@
+-            assert tool.output_text == format_task_response(reference)
++            assert tool.output_text == native_task_text(reference)
+@@ -288 +336,6 @@
+-            assert tool.task_result_page is None
++            expected_page = (
++                TaskResultPage(delivery_id=f"task-result:{tid}", start=0, end=reference.next_offset)
++                if reference.truncated
++                else None
++            )
++            assert tool.task_result_page == expected_page
+@@ -294,0 +348,5 @@
++            if receipt.truncated:
++                size = Path(completed.output_path).stat().st_size
++                tail = await shell.read_output(OWNER, tid, offset=max(0, size - 6000), limit=6000)
++                assert tail.next_offset == size
++                receipt.summary = "Tail: " + tail.output.rstrip()[-290:]
+@@ -298 +356 @@
+-            assert message.join_text_parts(received.parts) == format_task_response(
++            assert message.join_text_parts(received.parts) == native_task_text(
+@@ -386 +444 @@
+-            texts.append(format_task_response(response, completion_report=completion, compact=compact))
++            texts.append(native_task_text(response, completion_report=completion, compact=compact))
+diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
+--- a/tests/blood/tui/check.py
++++ b/tests/blood/tui/check.py
+@@ -11,0 +12 @@
++import re
+@@ -323 +324 @@
+-    t.expect("→   Local Test")
++    t.expect("› ✓ Local Test")
+@@ -327 +328,4 @@
+-        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "switch model", "enter select", "esc cancel")]
++        return [
++            next(i for i, line in enumerate(lines) if text in line)
++            for text in ("Switch model", "/ Type to filter", "↵ use", "╰")
++        ]
+@@ -333 +337 @@
+-    t.expect("→   Local Mini")
++    t.expect("›   Local Mini")
+@@ -336 +340 @@
+-    t.expect("→   Local Test")
++    t.expect("› ✓ Local Test")
+@@ -339 +343 @@
+-    t.expect("→   Local Mini")
++    t.expect("›   Local Mini")
+@@ -346 +350 @@
+-    t.expect("switch model")
++    t.expect("Switch model")
+@@ -429 +433 @@
+-    t.expect("show session status")
++    t.expect("/status  Usage and cost")
+@@ -438 +442 @@
+-    t.expect("search input history")
++    t.expect("Input history")
+@@ -452 +456 @@
+-    t.expect("switch model")
++    t.expect("Switch model")
+@@ -728,2 +732,3 @@
+-            {"id": "__fast__", "label": "fast", "description": "inherit from main agent"},
+-            {"id": "Explorer", "label": "Explorer", "selector": "local-fake"},
++            {"role": "main", "label": "Local Test", "base_selector": "local-fake"},
++            {"role": "fast", "label": "Local Test", "base_selector": "local-fake"},
++            {"role": "finder", "label": "Local Test", "base_selector": "local-fake"},
+@@ -733 +738 @@
+-    t.expect("select provider to login:")
++    t.expect("Sign in")
+@@ -743 +748 @@
+-    t.expect("web search providers (priority order)")
++    t.expect("Web search · priority order")
+@@ -746,2 +751,3 @@
+-    t.wait(lambda: "disabled  Demo" in t.screen() and t.screen().find("Beta") < t.screen().find("Alpha"))
+-    t.save("providers")
++    t.expect("› [x] Alpha")
++    providers = t.save("providers")
++    assert "[ ] Demo" in providers and providers.index("[x] Beta") < providers.index("[x] Alpha"), providers
+@@ -752,10 +758,11 @@
+-    t.keys("/sub-agent-model", "Enter")
+-    t.expect("select sub-agent to configure:")
+-    t.keys("Down", "Enter")
+-    t.expect("select model for Explorer:")
+-    t.keys("Down", "Right", "Tab", "Enter")
+-    t.action("command", name="sub-agent-model", args="local-mini:high:fast", target="Explorer", save_default=True)
+-    t.keys("/subagent ", "Enter")
+-    t.expect("select sub-agent to configure:")
+-    t.keys("Enter", "Enter")
+-    t.action("command", name="sub-agent-model", args="__default__", target="__fast__", save_default=True)
++    t.keys("/model", "Enter")
++    t.expect("Role           Current")
++    t.keys("Left", "Down", "Down")
++    t.expect("› finder")
++    t.keys("Right", "Down", "Right", "Down", "Tab", "Enter")
++    t.action("command", name="model", args="local-mini:high:fast", target="finder", save_default=True)
++    t.keys("Left", "Up")
++    t.expect("› light")
++    t.keys("r")
++    t.action("command", name="model", args="__default__", target="fast", save_default=True)
++    t.keys("C-l")
+@@ -865,2 +872,2 @@
+-    t.keys("Enter", "Down", "Enter")
+-    t.action("command", name="tasks", args="list", panel=True)
++    t.keys("r")
++    t.action("command", name="tasks", args="list", panel=True, preview=False)
+@@ -869 +876,3 @@
+-    t.keys("Down", "Down", "Enter", "collect tests", "Enter")
++    t.keys("m")
++    t.expect("Message agent")
++    t.keys("collect tests", "Enter")
+@@ -873 +881,0 @@
+-    t.keys("Escape")
+@@ -875 +883 @@
+-    t.keys("Right")
++    t.keys("Down")
+@@ -885,2 +893,2 @@
+-    t.keys("Enter", "Enter")
+-    t.action("command", name="tasks", args="output s 0 4096", panel=True)
++    t.keys("Enter")
++    t.action("command", name="tasks", args="output s 0 4096", panel=True, preview=False)
+@@ -899 +907,3 @@
+-    t.keys("Enter", "Down", "Down", "Enter")
++    t.keys("Escape")
++    t.action("command", name="tasks", args="output s 0 16384", panel=True, preview=True)
++    t.keys("x")
+@@ -903 +913 @@
+-    t.keys("Escape")
++    t.action("command", name="tasks", args="output s 0 16384", panel=True, preview=True)
+@@ -939 +949 @@
+-    t.expect("select rewind point")
++    t.expect("Rewind to a message")
+@@ -944 +954 @@
+-    t.expect("select fork point")
++    t.expect("Fork from a message")
+@@ -953 +963 @@
+-    t.expect("already open")
++    t.wait(lambda: re.search(r"│\s+Busy\s+open\s+│", t.screen()) is not None)
+@@ -1330 +1340 @@
+-            t.expect("launch  Finder child work · typing…")
++            t.expect("▌ Finder child work · typing…")
+@@ -1339,2 +1349,4 @@
+-        t.expect("child work · running" if agent else "甲乙abc")
+-        t.save("browse")
++        t.expect("finder · running · child" if agent else "甲乙abc")
++        browse = t.save("browse")
++        if agent:
++            assert "› ● finder      child work" in browse
+@@ -1358,2 +1370,3 @@
+-            t.expect("printf child-trace")
+-            assert t.save("compact-tools").count("printf child-trace") == 1
++            t.expect("▌   $ Shell  child tool")
++            compact_tools = t.save("compact-tools")
++            assert compact_tools.count("▌   $ Shell  child tool") == 1 and "printf child-trace" not in compact_tools
+@@ -1376 +1389 @@
+-            assert "+ 3 available skills" not in screen and "Klaude Code" not in screen
++            assert "available skills" not in screen and "Klaude Code" not in screen
+@@ -1380 +1393 @@
+-            assert detail.splitlines().count("  + 3 available skills") == 1
++            assert detail.splitlines().count("  + 2 available skills") == 1
+@@ -1398 +1411 @@
+-            assert replay.count("launch  Finder child work") == 1 and replay.count("child report") == 1
++            assert replay.splitlines().count("▌ Finder child work") == 1 and replay.count("child report") == 1
+@@ -1404 +1417 @@
+-            assert expanded.splitlines().count("  + 3 available skills") == 1
++            assert expanded.splitlines().count("  + 2 available skills") == 1
+@@ -1486,2 +1499,2 @@
+-        t.expect("launch  Finder first · typing…")
+-        t.expect("launch  Finder second · typing…")
++        t.expect("▌ Finder first · typing…")
++        t.expect("▌ Finder second · typing…")
+@@ -1719,2 +1732,5 @@
+-    t.expect("Local Mini · high · fast")
+-    assert "Local Test ·" not in t.save("model-one")
++    t.expect("│ › Local Mini")
++    t.expect("• high")
++    t.expect("standard  [fast]")
++    model_rows = [line.split("│")[2] for line in t.save("model-one").splitlines() if line.count("│") == 4]
++    assert not any("Local Test" in row for row in model_rows), model_rows
+@@ -1722 +1738 @@
+-    t.expect("Local Test ·")
++    t.expect("Local Test ✓")
+@@ -1727 +1743 @@
+-    t.expect("no matches")
++    t.expect("No matches")
+@@ -1729 +1745 @@
+-    t.expect("Local Mini ·")
++    t.expect("│   Local Mini")
+@@ -1735,2 +1751,2 @@
+-    t.expect("switch model")
+-    t.keys("Down", "Right", "Tab", "C-s")
++    t.expect("Role           Current")
++    t.keys("Down", "Right", "Down", "Tab", "C-s")
+@@ -1741,4 +1757,5 @@
+-    t.keys("/sub-agent-model", "Enter")
+-    t.expect("select sub-agent to configure:")
+-    t.keys("finder", "Enter")
+-    t.expect("select model for finder:")
++    t.keys("/model", "Enter")
++    t.expect("Role           Current")
++    t.keys("Left", "Down", "Down")
++    t.expect("› finder")
++    t.keys("Right")
+@@ -1747,0 +1765 @@
++    t.keys("C-l")
+@@ -1749 +1767 @@
+-    t.expect("web search providers")
++    t.expect("Web search · priority order")
+@@ -1759 +1777 @@
+-    t.expect("select provider to login:")
++    t.expect("Sign in")
+@@ -1768 +1786 @@
+-    t.expect("select provider to logout:")
++    t.expect("Sign out")
+diff --git a/tests/blood/tui/history_test.py b/tests/blood/tui/history_test.py
+--- a/tests/blood/tui/history_test.py
++++ b/tests/blood/tui/history_test.py
+@@ -6,0 +7,2 @@
++import select
++import time
+@@ -40,0 +43,16 @@
++
++
++def read_native_frame(fd: int, marker: str) -> str:
++    end = "╯".encode()
++    data = bytearray()
++    deadline = time.monotonic() + 10
++    while True:
++        assert select.select([fd], [], [], max(0, deadline - time.monotonic()))[0], (marker, data[-500:])
++        chunk = os.read(fd, 65536)
++        assert chunk, marker
++        data.extend(chunk)
++        panel = data.rpartition(b"\r\x1b[J")[2]
++        if end in panel:
++            frame = panel[: panel.rindex(end) + len(end)].decode()
++            if marker in frame:
++                return frame
+@@ -79 +97,6 @@
+-        frame = read_until(fd, "fallback user").decode()
++        frame = read_native_frame(fd, "latest answer") if native else read_until(fd, "fallback user").decode()
++        if native:
++            # The native picker renders only the focused session's preview.
++            for preview in ("!cat < input && echo ok", " · draft", " · queued", " · fork", " · old"):
++                os.write(fd, b"\x1b[B")
++                frame += read_native_frame(fd, preview)
+@@ -88,0 +112 @@
++            "fallback user",
+@@ -92 +116 @@
+-        for text in ["hidden-", "leak-output", "draft body", "half-written", "discarded"]:
++        for text in ["hidden-", "hidden-thought", "leak-output", "draft body", "half-written", "discarded"]:
+@@ -94,2 +118,14 @@
+-        os.write(fd, b"leak-output")
+-        read_until(fd, "(no match)")
++        if native:
++            # Native history search indexes the full Bash event, unlike the preview.
++            os.write(fd, b"leak-output")
++            assert "shell" in read_native_frame(fd, "Match")
++            os.write(fd, b"\x1b")
++            read_native_frame(fd, "Search history")
++            os.write(fd, b"hidden-thought")
++            frame = read_native_frame(fd, "No matches")
++            if "Searching…" in frame:
++                frame = read_native_frame(fd, "No matches")
++            assert "No matches" in frame and "Searching…" not in frame and "Index unavailable" not in frame
++        else:
++            os.write(fd, b"leak-output")
++            read_until(fd, "(no match)")
+@@ -103 +139 @@
+-def test_resume_rechecks_lease_and_refreshes_searchable_preview(cli: Cli) -> None:
++def test_resume_rechecks_lease_and_refreshes_searchable_preview(cli: Cli, native: bool) -> None:
+@@ -112 +148,9 @@
+-        read_until(fd, "Other input")
++        if native:
++            read_native_frame(fd, "originalA")
++            os.write(fd, b"\x1b[B")
++            read_native_frame(fd, "Other input")
++            # Keep the target focused when it becomes unavailable.
++            os.write(fd, b"Locked")
++            read_native_frame(fd, "1 / 1")
++        else:
++            read_until(fd, "Other input")
+@@ -116 +160 @@
+-            read_until(fd, "already open")
++            read_until(fd, "Already open" if native else "already open")
+@@ -122,2 +166,8 @@
+-            os.write(fd, b"NEW\r")
+-            read_until(fd, "NEW")
++            if native:
++                os.write(fd, b"\x1b")
++                read_native_frame(fd, "Search history")
++                os.write(fd, b"NEW")
++                assert "new-value" in read_native_frame(fd, "1 / 1")
++            else:
++                os.write(fd, b"NEW\r")
++                read_until(fd, "NEW")
+@@ -127 +177 @@
+-        read_until(fd, sid[:8])
++        read_until(fd, "resume" if native else sid[:8])
+diff --git a/tests/blood/snapshot_fields.py b/tests/blood/snapshot_fields.py
+new file mode 100644
+--- /dev/null
++++ b/tests/blood/snapshot_fields.py
+@@ -0,0 +1,12 @@
++EMPTY_USAGE_SUMMARY = {
++    "tokens": {
++        "input_tokens": 0,
++        "output_tokens": 0,
++        "cached_tokens": 0,
++        "cache_write_tokens": 0,
++        "cache_write_1h_tokens": 0,
++        "reasoning_tokens": 0,
++    },
++    "costs": None,
++    "sources": None,
++}

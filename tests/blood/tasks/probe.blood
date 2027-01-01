@@ -62,7 +62,7 @@ priv fn tasks_probe(input: std.json.Value) -> std.json.Value needs { std.sys.Ran
         let read = std.json.Value.Null
         if report(tasks[i]) is .Shell(query) {
             read = json.obj([("task_id", json.s(query.task_id)), ("offset", json.u(query.offset)), ("limit", json.u(query.limit))])
-            let page = task.output(query.offset, query.limit)
+            let page = task.report_output(query.limit)
             notice = shell_report(mut tasks[i], page)
         }
         return json.obj([

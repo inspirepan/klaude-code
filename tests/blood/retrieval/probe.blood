@@ -22,7 +22,7 @@ priv fn retrieval_fixture_search(port: u64) -> std.json.Value {
 }
 
 priv fn retrieval_fixture_cancel(port: u64, home: str) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Dns, Cache } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, kc.SystemProxy, std.sys.Process, std.sys.Threads, std.sys.Dns, Cache } {
     let config = retrieval_fixture_search(port)
     let jobs: Vec<Task> = []
     let started = std.sys.Clock.now()
@@ -47,7 +47,7 @@ priv fn retrieval_fixture_cancel(port: u64, home: str) -> std.json.Value
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Dns.Memory, Cache.Memory } {
+    provide { std.sys.Dns.Memory, Cache.Memory, kc.SystemProxy } {
         let input = json.parse(std.sys.Stdio.read_all_bytes(40_000_000)?.to_str()?)
         let op = json.str(input, "op")
         if op == "html" {
@@ -85,7 +85,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, s
                     let local = req.clone()
                     local.url = "http://127.0.0.1:$port/search/${requests.len()}"
                     if json.bool(input, "timeout") { local.timeout = 1 }
-                    retrieval_curl(local)
+                    retrieval_curl(local, kc.proxy_env())
                 },
                 "public" => retrieval_call("WebSearch", args, retrieval_fixture_search(port), home),
                 "async" => {
@@ -106,7 +106,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, s
                     requests.push(json.obj([("url", json.s(req.url)), ("timeout", json.u(req.timeout))]))
                     local.resolve = "$host:$port:127.0.0.1"
                     if json.bool(input, "timeout") { local.timeout = 1 }
-                    retrieval_curl(local)
+                    retrieval_curl(local, [])
                 },
             }
             let path = output_path(result)

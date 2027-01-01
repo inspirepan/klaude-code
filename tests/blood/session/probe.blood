@@ -1,6 +1,6 @@
 namespace sessions
 
-priv fn session_probe(action: str, home: str, work: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn session_probe(action: str, home: str, work: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, KcIndex } fails { std.sys.IoError } {
     let dir = dir(home, work, id)
     if action == "hold" {
         let lease = acquire(home, id)?
@@ -105,12 +105,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.S
         kc.out(json.b(trash_unused(home, json.parse(body.into_str_lossy()))).encode())
         return 0
     }
-    let result = session_probe(action, home, work, id) catch {
-        err => {
-            if err.kind is .WouldBlock { return 3 }
-            kc.err("I/O error: $err\n")
-            return 1
-        },
+    let result = provide { KcIndex } {
+        session_probe(action, home, work, id) catch {
+            err => {
+                if err.kind is .WouldBlock { return 3 }
+                kc.err("I/O error: $err\n")
+                return 1
+            },
+        }
     }
     kc.out(result.encode())
     0

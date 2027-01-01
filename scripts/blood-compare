@@ -19,6 +19,7 @@ cp -R "$root/assets/server/web" src/klaude_code/server/
 case "$mode" in
     compare)
         export KLAUDE_BIN=${KLAUDE_BIN:-"$root/build/klaude"} UV="$uv"
+        mv src/klaude_code/skill/builtin_skills "$work/frozen_skills"
         cp -R "$root/assets/tool" "$root/assets/prompts" "$root/assets/skill" src/klaude_code/
         mkdir -p build
         ln -s "$root/build/toolchain" build/toolchain
