@@ -19,6 +19,10 @@ pub fn Chat.record_call(mut c: Chat, index: u64, raw: std.json.Value)
     json.set(mut data, "tool_name", json.s(name))
     json.set(mut data, "created_at", json.s(kc.iso()))
     if !json.has(data, "parts") { json.set(mut data, "parts", json.arr([])) }
+    if name == "ManageTasks" || name == "ManageShell" {
+        let can_wait_any = c.has_tool("ManageTasks")
+        c.run.lists.observe(name, c.plan.calls[index].arguments(), mut data, can_wait_any)
+    }
     if name != "Bash" && name != "Read" && data.get_view("output_text") is .Some(raw_text)
         && raw_text.as_str_view() is .Some(output) {
         let path = if name == "WebFetch" || name == "WebSearch" { retrieval.output_path(data) } else { "" }

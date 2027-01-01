@@ -217,12 +217,12 @@ test("Google receives inline audio, video and PDF bytes and replay preserves the
   assert.deepEqual(c.updates(sid, "user_message").at(-1).content, prompt);
 });
 
-test("T3 associates output before the terminal starts and follows background commands after idle", async t => {
+for (const code of [0, 7]) test(`T3 links background output and only adds a failure notice after idle (exit ${code})`, async t => {
   const c = await fixture(t, { initialize: false });
   await c.initialize({ name: "t3-code", version: "0.0.0" });
   const sid = await c.session();
   await c.reply(c.prompt(sid, "background"));
-  (await c.model()).tools({ id: "bg", name: "Bash", args: { command: "while [ ! -f finish ]; do sleep 0.05; done; printf ready", run_in_background: true } });
+  (await c.model()).tools({ id: "bg", name: "Bash", args: { command: `while [ ! -f finish ]; do sleep 0.05; done; printf ready; exit ${code}`, run_in_background: true } });
   (await c.permission(sid, "bg")).allow();
   (await c.model()).finish("started");
   const state = await c.idle(sid);
@@ -235,7 +235,11 @@ test("T3 associates output before the terminal starts and follows background com
   writeFileSync(join(c.cwd, "finish"), "");
   const exit = await c.wait("background exit", () => c.updates(sid, "terminal_update").find(u => u.exitStatus));
   assert.equal(exit.terminalId, terminalId);
-  assert.equal(exit.exitStatus.exitCode, 0);
+  assert.equal(exit.exitStatus.exitCode, code);
+  await turn(c, sid, "continue", "done");
+  const notices = c.updates(sid, "notice").filter(u => u.title.startsWith("Background shell"));
+  assert.equal(notices.length, code === 0 ? 0 : 1);
+  assert.equal(c.ledger(sid).filter(e => e.data.source === "task_completion").length, 1);
 });
 
 test("cancelling manual compaction closes its progress without committing the summary", async t => {

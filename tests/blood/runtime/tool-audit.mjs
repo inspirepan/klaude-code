@@ -156,3 +156,47 @@ test("a live read preserves completion and new shell evidence resets repeated fa
   await c.idle(sid);
   assert.equal(reports(c, sid).length, 1);
 });
+
+test("wait_any wakes on shell exit, leaves the report to normal delivery and returns immediately once idle", async t => {
+  const { c, sid, stream, release } = await start(t, "printf job-finished");
+  const wait = invoke(c, sid, stream, "waiting", "ManageTasks", { action: "wait_any" });
+  await c.wait("waiting", () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === "waiting" && u.status === "in_progress"));
+  await release();
+  const received = await wait;
+  assert.match(reply(received, "waiting"), /Task finished/);
+  assert.doesNotMatch(reply(received, "waiting"), /job-finished/);
+  assert.match(reports(c, sid)[0].data.parts[0].text, /job-finished/);
+  const idle = await invoke(c, sid, received, "idle", "ManageTasks", { action: "wait_any" });
+  assert.match(reply(idle, "idle"), /No active/);
+  assert.equal(reports(c, sid).length, 1);
+  idle.finish("done");
+  await c.idle(sid);
+});
+
+for (const name of ["ManageTasks", "ManageShell"]) {
+  test(name + " shortens unchanged lists but preserves UI rows and refreshes on changes", async t => {
+    const { c, sid, stream, task_id, release } = await start(t, "printf done");
+    const args = { action: "list" };
+    const first = await invoke(c, sid, stream, "one", name, args);
+    assert.ok(reply(first, "one").includes(task_id));
+    const other = await invoke(c, sid, first, "other", "ManageTasks", { action: "wait_any", wait_ms: 0 });
+    assert.match(reply(other, "other"), /timed out/);
+    const repeat = await invoke(c, sid, other, "two", name, args);
+    assert.match(reply(repeat, "two"), /No changes.*wait_any/);
+    const data = c.ledger(sid).find(e => e.type === "ToolResultMessage" && e.data.call_id === "two").data;
+    assert.ok(JSON.stringify(data.ui_extra).includes(task_id));
+    const page = await invoke(c, sid, repeat, "page", name, { ...args, limit: 1 });
+    assert.ok(reply(page, "page").includes(task_id));
+    await release();
+    const changed = await invoke(c, sid, page, "three", name, { ...args, limit: 1 });
+    assert.match(reply(changed, "three"), /completed/);
+    changed.finish("done");
+    await c.idle(sid);
+    const from = c.frames.length;
+    await c.reply(c.prompt(sid, "show that list again"));
+    const fresh = await invoke(c, sid, await c.model(), "fresh", name, { ...args, limit: 1 });
+    assert.ok(reply(fresh, "fresh").includes(task_id));
+    fresh.finish("done");
+    await c.idle(sid, "end_turn", from);
+  });
+}

@@ -115,3 +115,8 @@ priv fn Chat.record_usage(mut c: Chat, end: flow.TurnEnd, elapsed: f64, changes:
 pub fn Chat.task_activity(mut c: Chat, move event: tasks.ActivityEvent) {
     if c.jobs.child.is_some() { c.jobs.activity.push(move event) }
 }
+
+pub fn Chat.task_context(mut c: Chat) needs { std.sys.Fs } {
+    let text = c.jobs.roster.update(c.jobs.tasks, c.session.id)
+    if text != "" { c.session.remember(envelope("DeveloperMessage", sessions.text_message("developer", text))) }
+}

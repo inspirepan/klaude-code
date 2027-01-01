@@ -125,8 +125,8 @@ test("closing the session during a cancellation finishes one tool result and rea
   assert.deepEqual(c.updates(sid, "state_update", start).filter(u => u.state === "idle").map(u => u.stopReason), ["cancelled"]);
 });
 
-for (const name of ["ManageShell", "ManageTasks"]) {
-  test("steering ends " + name + " wait without stopping the background shell", async t => {
+for (const [name, action] of [["ManageShell", "wait"], ["ManageTasks", "wait"], ["ManageTasks", "wait_any"]]) {
+  test(`steering ends ${name} ${action} without stopping the background shell`, async t => {
     const c = await fixture(t);
     const sid = await c.session();
     await c.reply(c.prompt(sid, "start in background and wait"));
@@ -136,7 +136,7 @@ for (const name of ["ManageShell", "ManageTasks"]) {
     const receipt = request.body.messages.find(m => m.tool_call_id === "bg").content;
     const task_id = receipt.match(/Shell task (\S+) is running/)?.[1];
     assert.ok(task_id, receipt);
-    request.tools({ id: "wait", name, args: { action: "wait", task_id, wait_ms: 20000 } });
+    request.tools({ id: "wait", name, args: { action, task_id: action === "wait" ? task_id : undefined, wait_ms: 20000 } });
     (await c.permission(sid, "wait")).allow();
     await c.wait("waiting tool", () => c.updates(sid, "tool_call_update")
       .find(u => u.toolCallId === "wait" && u.status === "in_progress"));
@@ -146,7 +146,7 @@ for (const name of ["ManageShell", "ManageTasks"]) {
     assert.match(answer, /interrupted-wait; still-running/);
     assert.match(JSON.stringify(interrupted.body.messages), /give me the current status/);
     const reminders = c.ledger(sid).filter(e => e.type === "DeveloperMessage" &&
-      e.data.parts[0].text.startsWith("Active background shell tasks"));
+      e.data.parts[0].text.startsWith("Active background tasks"));
     assert.equal(reminders.length, 1);
     assert.ok(reminders[0].data.parts[0].text.includes(task_id));
     interrupted.tools({ id: "stop", name, args: { action: "stop", task_id } });

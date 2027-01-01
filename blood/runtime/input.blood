@@ -16,6 +16,7 @@ pub struct ReplyRun {
     pub compacted: bool = false
     pub skip_threshold: bool = false
     pub visible: bool = false
+    pub lists: ListChecks = ListChecks {}
     pub failures: FailureState = FailureState {}
     pub read_repeat: ReadRepeatState = ReadRepeatState {}
     pub handoff: Option<str> = .None
@@ -156,6 +157,7 @@ pub fn Chat.record_steer(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys
     let index = c.inbox.next_active() ?? return
     let row = c.inbox.steer.remove(index) ?? return
     let msg = input_message(c, row)
+    c.run.lists = ListChecks {}
     json.set(mut msg, "response_steered", json.b(true))
     c.record("UserMessage", msg)
     if c.session.fault != "" { return }
@@ -170,6 +172,7 @@ pub fn Chat.insert(mut c: Chat, admit_follow: bool) needs { std.sys.Fs, std.sys.
     }
     if c.inbox.steer.is_empty() { return }
     c.run.failures = FailureState {}
+    c.run.lists = ListChecks {}
     let inputs: Vec<std.json.Value> = []
     let previous = sessions.messages(c.session.history)
     let seen = sessions.input_index(c.session.history)
@@ -244,6 +247,7 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     } else if event is .Fail { c.notify(reason, true) }
     c.run.purpose = .Reply
     c.run.failures = FailureState {}
+    c.run.lists = ListChecks {}
     c.run.read_repeat = ReadRepeatState {}
     c.run.recovery = llm.Recovery.new()
     c.plan = ToolPlan {}

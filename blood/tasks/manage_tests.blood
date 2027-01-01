@@ -156,3 +156,37 @@ test "task actions ignore irrelevant placeholders and keep defaults bounded" {
     assert parse_tool(json.parse(r#"{"action":"output","task_id":"s"}"#))?.limit == .Some(8192)
     assert (try parse(json.parse(r#"{"action":"output","task_id":"s","limit":0}"#))) is .Err(_)
 }
+
+test "wait_any observes owned tasks without consuming their completion reports" {
+    provide { std.sys.Clock.Fixed } {
+        let cmd = parse_tool(json.parse(r#"{"action":"wait_any"}"#))?
+        assert cmd.wait_ms == 60000 && cmd.task_id == ""
+        assert (try parse_tool(json.parse(r#"{"action":"wait_any","wait_ms":-1}"#))) is .Err(_)
+        assert (try parse_tool(json.parse(r#"{"action":"wait_any","wait_ms":300001}"#))) is .Err(_)
+        let immediate = parse_tool(json.parse(r#"{"action":"wait_any","wait_ms":0,"task_id":null}"#))?
+        assert immediate.wait_ms == 0
+        let rows: Vec<Record> = [tasks_test_agent("a")]
+        assert manage(mut rows, "other", cmd) is .Reply(idle) && idle.wake == .Some(.Idle)
+        assert manage(mut rows, "owner", cmd, 59999) is .Wait
+        assert manage(mut rows, "owner", cmd, 60000) is .Reply(timeout) && timeout.wake == .Some(.Timeout)
+        assert manage(mut rows, "owner", cmd, 1, true) is .Reply(input) && input.interrupted_wait
+        let roster = Roster.new()
+        assert roster.update(rows, "owner").contains("agent a: running")
+        assert roster.update(rows, "owner") == ""
+        let shell = shell.Snapshot { task_id: "s", session_id: "owner", background: true, status: .Running }
+        let _ = record_shell(mut rows, shell)
+        assert roster.update(rows, "owner").contains("agents=1, shells=1")
+        finish(mut rows[0], .Failed, Result { text: "failure", error: true })
+        assert roster.update(rows, "owner") == ""
+        assert manage(mut rows, "owner", cmd) is .Reply(done) && done.wake == .Some(.Completion)
+        assert pending_indices(rows) == [0u64]
+        rows[0].notification_delivered = true
+        assert manage(mut rows, "owner", cmd) is .Wait
+        shell.status = .Completed
+        let _ = record_shell(mut rows, shell)
+        assert manage(mut rows, "owner", cmd) is .Reply(exit) && exit.wake == .Some(.Completion)
+        assert pending_indices(rows) == [1u64]
+        rows[1].result_read = true
+        assert manage(mut rows, "owner", cmd) is .Reply(empty) && empty.wake == .Some(.Idle)
+    }
+}

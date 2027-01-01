@@ -1,12 +1,17 @@
 namespace tasks
 
 priv fn tasks_response_wire(response: Response) -> std.json.Value {
-    json.obj([
+    let data = json.obj([
         ("tasks", json.arr(response.tasks.map { task => tasks_encode(task) })), ("output", json.s(response.output)),
         ("summary", tasks_string(response.summary)), ("next_offset", json.u(response.next_offset)),
         ("truncated", json.b(response.truncated)), ("interrupted_wait", json.b(response.interrupted_wait)),
         ("delivery_id", tasks_string(response.delivery_id)), ("output_unavailable", json.b(response.output_unavailable)),
     ])
+    if response.wake is .Some(reason) {
+        let label = match reason { .Completion => "completion", .Input => "input", .Idle => "idle", .Timeout => "timeout" }
+        json.set(mut data, "wake", json.s(label))
+    }
+    data
 }
 
 pub fn wire(action: Action) -> std.json.Value {
@@ -21,7 +26,7 @@ pub fn agent_result(task: Record) -> std.json.Value {
     let id = id(task)
     let child = task.reference.session_id ?? ""
     let status = status(task.status)
-    let text = "Agent task_id=$id; session_id=$child; status=$status. Use ManageTasks wait/output for the final report."
+    let text = "Agent task_id=$id; session_id=$child; status=$status. Reports arrive automatically. Continue independent work or use ManageTasks wait_any if blocked."
     json.obj([
         ("role", json.s("tool")), ("tool_name", json.s("Agent")), ("call_id", json.s("")), ("parts", json.arr([])),
         ("status", json.s("success")), ("output_text", json.s(text)),

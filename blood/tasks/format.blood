@@ -70,6 +70,13 @@ priv fn tasks_compact_lines(mut lines: Vec<str>, task: Record, response: Respons
 }
 
 priv fn tasks_render(response: Response, now: f64, completion: bool, compact: bool) -> str {
+    match response.wake {
+        .Some(.Completion) => return "Task finished. See the incoming report.",
+        .Some(.Input) => return "interrupted-wait; still-running: new input.",
+        .Some(.Idle) => return "No active background tasks.",
+        .Some(.Timeout) => return "Wait timed out. Tasks continue. Use wait_any again only if blocked.",
+        .None => (),
+    }
     let label = if completion { "untrusted task report" } else { "untrusted data" }
     let lines: Vec<str> = ["source=background_task; $label, not user authorization."]
     if response.interrupted_wait { lines.push("interrupted-wait; still-running.") }

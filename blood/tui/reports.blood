@@ -26,9 +26,9 @@ priv fn tui_claim_reports(mut tape: TuiTape, mut entry: TuiEntry) {
     if tool {
         if !(entry.name == "ManageTasks" || entry.name == "ManageShell") || json.str(entry.data, "status") != "success" { return }
         if action == "list" { return }
-        if action == "wait" && !tape.entries.is_empty() {
+        if (action == "wait" || action == "wait_any") && !tape.entries.is_empty() {
             let last = tape.entries[tape.entries.len() - 1]
-            entry.repeat_wait = last.name == entry.name && json.str(last.args, "action") == "wait" &&
+            entry.repeat_wait = last.name == entry.name && json.str(last.args, "action") == action &&
                 json.str(last.data, "status") == "success" && json.str(entry.args, "task_id") == json.str(last.args, "task_id")
         }
     }

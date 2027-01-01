@@ -1,0 +1,36 @@
+namespace tasks
+
+@derive(Eq)
+priv struct TaskState {
+    id: str
+    kind: Kind
+    status: Status
+}
+
+pub struct Roster {
+    priv active: Vec<TaskState> = []
+}
+
+pub fn Roster.new() -> Roster { Roster {} }
+
+pub fn Roster.update(mut roster: Roster, records: Vec<Record>, owner: str) -> str {
+    let next: Vec<TaskState> = []
+    let agents = 0u64
+    let changes = 0u64
+    let lines: Vec<str> = []
+    for task in records {
+        if task.reference.owner_session_id != owner || !task.active() { continue }
+        let item = TaskState { id: id(task), kind: task.reference.kind, status: task.status }
+        if item.kind == .Agent { agents += 1 }
+        if !roster.active.contains(item) {
+            changes += 1
+            if lines.len() < 8 { lines.push("- ${kind(item.kind)} ${item.id}: ${status(item.status)}") }
+        }
+        next.push(move item)
+    }
+    roster.active = move next
+    if lines.is_empty() { return "" }
+    if changes > lines.len() { lines.push("… and ${changes - lines.len()} more changes.") }
+    let shells = roster.active.len() - agents
+    "Active background tasks (agents=$agents, shells=$shells). Changes only. Finished tasks report automatically.\n${std.text.join(lines, "\n")}"
+}

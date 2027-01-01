@@ -19,11 +19,11 @@ priv fn AcpChannel.start_stream(mut a: AcpChannel, sid: str, call: str, cwd: str
     a.streams.push(AcpStream { id: task.task_id.clone() })
 }
 
-priv fn AcpChannel.poll_stream(mut a: AcpChannel, sid: str, task: shell.Task, done: bool) needs { std.sys.Clock, std.sys.Fs } {
+priv fn AcpChannel.poll_stream(mut a: AcpChannel, sid: str, task: shell.Task, done: bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
     for i in 0..a.streams.len() {
         if a.streams[i].id != task.snapshot.task_id { continue }
         let now = std.sys.Clock.now()
-        if !done && now < a.streams[i].next { return }
+        if !done && now < a.streams[i].next { return false }
         a.streams[i].next = now + 50_000_000
         let terminal = json.s(task.snapshot.task_id)
         while a.streams[i].offset < 1_048_576 {
@@ -42,10 +42,11 @@ priv fn AcpChannel.poll_stream(mut a: AcpChannel, sid: str, task: shell.Task, do
             let status = json.obj([])
             if task.snapshot.exit_code is .Some(code) && code >= 0 { json.set(mut status, "exitCode", json.i(code)) }
             a.frames.push(acp.update(sid, "terminal_update", json.obj([("terminalId", terminal), ("exitStatus", status)])))
-            let _ = a.streams.remove(i) ?? return
+            let _ = a.streams.remove(i) ?? return true
         }
-        return
+        return done
     }
+    false
 }
 
 priv fn Chat.store_shell(mut c: Chat, snapshot: shell.Snapshot) needs { std.sys.Fs } {
@@ -81,10 +82,10 @@ pub fn Chat.collect_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
         if c.jobs.shells[i].recorded { continue }
         let bg = c.jobs.shells[i].snapshot.background
         let done = c.jobs.shells[i].poll()
-        if !c.acp.streams.is_empty() {
+        let exit_sent = if !c.acp.streams.is_empty() {
             let sid = c.acp_output_id()
             c.acp.poll_stream(sid, c.jobs.shells[i], done)
-        }
+        } else { false }
         if done || bg != c.jobs.shells[i].snapshot.background { c.shell_snapshot_at(i) }
         if !done { continue }
         c.jobs.shells[i].recorded = true
@@ -95,7 +96,7 @@ pub fn Chat.collect_shells(mut c: Chat) needs { std.sys.Clock, std.sys.Fs } {
             let snapshot = c.jobs.shells[i].snapshot.clone()
             if c.surface == .Terminal {
                 c.show(.BackgroundShell(move snapshot))
-            } else {
+            } else if !c.acp.client.t3 || !exit_sent || !(snapshot.status is .Completed | .Stopped) {
                 let label = strings.truncate(std.text.join(snapshot.description.split_whitespace(), " "), 80, "…")
                 let status = shell.status(snapshot.status)
                 if snapshot.exit_code is .Some(code) { status.push(", exit $code") }
@@ -136,17 +137,4 @@ pub fn Chat.poll_bash(mut c: Chat, move id: str) -> ToolWork needs { std.sys.Fs 
         return .Ready(move result)
     }
     .Ready(tool_error("Shell task not found"))
-}
-
-pub fn Chat.shell_context(mut c: Chat) needs { std.sys.Fs } {
-    let active: Vec<str> = []
-    for task in c.jobs.shells {
-        if !task.active() || !task.snapshot.background { continue }
-        active.push("- ${task.snapshot.task_id}: ${shell.status(task.snapshot.status)}; log: ${task.snapshot.output_path}")
-    }
-    if active == c.jobs.shell_roster { return }
-    c.jobs.shell_roster = move active
-    if c.jobs.shell_roster.is_empty() { return }
-    let note = sessions.text_message("developer", "Active background shell tasks in this session:\n${std.text.join(c.jobs.shell_roster, "\n")}")
-    c.session.remember(envelope("DeveloperMessage", note))
 }

@@ -142,7 +142,7 @@ pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
         if c.pending_effort(config) { c.preferences_changed(config) }
         if !c.inbox.steer.is_empty() && c.inbox.next_active().is_none() { c.insert(false) }
         c.inject_tasks()
-        if c.run.recovery.attempts == 0 { c.shell_context() }
+        if c.run.recovery.attempts == 0 { c.task_context() }
     }
     if c.session.fault != "" { return }
     let plan = match move std.mem.replace(mut c.link.auth, .None) {

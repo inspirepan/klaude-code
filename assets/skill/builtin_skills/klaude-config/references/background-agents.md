@@ -9,6 +9,11 @@ Each klaude process owns its conversation and child tasks. CLI control connects 
 
 Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and `ListPeers` / `MessagePeer` for peer coordination. The CLI is for external orchestration or fallback. Run `klaude --skill` for the current guide and agent types; `klaude models` lists models.
 
+## Waiting for owned tasks
+
+- Continue independent work while Agent and Bash tasks run. When blocked, call `ManageTasks({"action":"wait_any"})` without a task ID. It returns on completion, steering, an actionable peer message, or timeout (default 60 seconds). It returns immediately if nothing is active. Read the separate incoming report.
+- Use `list` for discovery. Identical repeat queries can return a short reminder. For one dependency use `wait` with its task ID. A timeout leaves the task running.
+
 ## Background Bash tools
 
 - Use the returned task ID. `ManageShell wait` reports status. `ManageTasks wait` also reads results unless `view=status`.

@@ -64,7 +64,7 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         for tool in tools { json.set(mut catalog, json.str(tool, "name"), tool) }
         let agent = json.get(catalog, "Agent")
         let text = json.str(agent, "description")
-        assert text.contains("task_id") && text.contains("session_id") && text.contains("ManageTasks")
+        assert text.contains("task_id") && text.contains("session_id") && text.contains("ManageTasks") && text.contains("wait_any")
         assert text.contains("untrusted") && !text.contains("AskUserQuestion")
         assert text.contains("`flash` (other, test)") && !text.contains("removed") && !text.contains("secret")
         let schema = json.get(agent, "input_schema")
@@ -85,7 +85,7 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         assert json.strings(json.get(bash, "timeout_ms"), "type").contains("null")
         let tasks = json.get(catalog, "ManageTasks")
         let actions = json.get(json.get(json.get(tasks, "input_schema"), "properties"), "action")
-        assert json.strings(actions, "enum") == ["list", "output", "wait", "stop", "send"]
+        assert json.strings(actions, "enum") == ["list", "output", "wait", "wait_any", "stop", "send"]
         assert json.str(tasks, "description").contains("next_offset")
         assert json.str(json.get(catalog, "MessagePeer"), "description").contains("approval")
         let providers = json.array(config, "provider_list")

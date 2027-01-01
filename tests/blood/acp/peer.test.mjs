@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fixture } from "./harness.mjs";
 
@@ -129,7 +131,7 @@ test("a team learns sibling targets once and T3 groups reports delivered togethe
   reports.finish("done");
 });
 
-test("info leaves a task wait intact until a question arrives", async t => {
+for (const action of ["wait", "wait_any"]) test(`info leaves ${action} intact until a question arrives`, async t => {
   const c = await t3(t);
   const sid = await c.session();
   await c.reply(c.prompt(sid, "start and wait"));
@@ -138,7 +140,7 @@ test("info leaves a task wait intact until a question arrives", async t => {
   const main = pair.find(r => receipt(r, "storage"));
   const worker = pair.find(r => r !== main);
   const task_id = receipt(main, "storage").match(/task_id=([^;]+)/)[1];
-  await invoke(c, sid, main, { id: "wait", name: "ManageTasks", args: { action: "wait", task_id, wait_ms: 20000 } });
+  await invoke(c, sid, main, { id: "wait", name: "ManageTasks", args: { action, task_id: action === "wait" ? task_id : undefined, wait_ms: 20000 } });
   await c.wait("waiting", () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === "wait" && u.status === "in_progress"));
   await invoke(c, sid, worker, peer("update", "parent", "queued-info", "info"));
   const next = await c.model();
@@ -151,4 +153,42 @@ test("info leaves a task wait intact until a question arrives", async t => {
   assert.match(inputs(awake), /queued-info.*need-decision/);
   assert.equal(c.updates(sid, "notice").filter(n => n.title.startsWith("Peer")).length, 1);
   for (const reply of replies) reply.finish("done");
+});
+
+test("wait_any tracks an Agent and a foreground Bash handed off to the background", async t => {
+  const c = await t3(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "work together"));
+  await invoke(c, sid, await c.model(), agent("review"));
+  const pair = [await c.model(), await c.model()];
+  const main = pair.find(r => receipt(r, "review"));
+  const worker = pair.find(r => r !== main);
+  await invoke(c, sid, main, { id: "build", name: "Bash", args: {
+    command: "while [ ! -f release ]; do sleep 0.02; done; printf build-result", wait_ms: 10, timeout_ms: 30000,
+  } });
+  const both = await c.model();
+  assert.match(receipt(both, "build"), /running in background/);
+  assert.match(messages(both), /agents=1, shells=1/);
+  const wait = async (request, id) => {
+    await invoke(c, sid, request, { id, name: "ManageTasks", args: { action: "wait_any" } });
+    await c.wait(id, () => c.updates(sid, "tool_call_update").find(u => u.toolCallId === id && u.status === "in_progress"));
+  };
+  await wait(both, "first");
+  await invoke(c, sid, worker, { id: "post", name: "PostBoard", args: { topic: "build", title: "Decision", body: "Use v2" } });
+  const posted = await c.model();
+  assert.ok(receipt(posted, "post"));
+  assert.equal(c.ledger(sid).some(e => e.data.call_id === "first"), false);
+  posted.finish("review-result");
+  const reviewed = await c.model();
+  assert.match(receipt(reviewed, "first"), /Task finished/);
+  assert.match(inputs(reviewed), /review-result/);
+  await wait(reviewed, "second");
+  writeFileSync(join(c.cwd, "release"), "");
+  const built = await c.model();
+  assert.match(receipt(built, "second"), /Task finished/);
+  assert.match(inputs(built), /build-result/);
+  assert.equal(c.ledger(sid).filter(e => e.data.source === "task_completion").length, 2);
+  assert.equal(c.updates(sid, "notice").some(n => n.title.startsWith("Background shell")), false);
+  built.finish("done");
+  await c.idle(sid);
 });

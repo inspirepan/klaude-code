@@ -124,7 +124,8 @@ pub fn ToolBatch.cancel(mut batch: ToolBatch, mut retired: Vec<retrieval.Task>) 
 
 priv fn Live.manage_tool(mut live: Live, mut locks: sessions.Locks, i: u64, move cmd: tasks.Command) -> ToolWork needs { Engine } {
     let start = live.chats[i].plan.batch.since
-    let interrupt = live.chats[i].pending_activity()
+    let interrupt = if cmd.action == .WaitAny { live.chats[i].inbox.next_active().is_some() }
+        else { live.chats[i].pending_activity() }
     let action = live.manage(mut locks, i, cmd, start, interrupt)
     if action is .Wait { return .Manage(move cmd) }
     .Ready(tasks.tool_result(action, cmd.view == .Status && cmd.action != .List))

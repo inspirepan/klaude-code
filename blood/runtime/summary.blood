@@ -208,7 +208,8 @@ priv fn Chat.adopt_summary(mut c: Chat, mode: ctx.Mode, entry: std.json.Value) n
     c.run.purpose = .Reply
     c.run.compacted = true
     c.jobs.team.clear()
-    c.jobs.shell_roster.clear()
+    c.jobs.roster = tasks.Roster.new()
+    c.run.lists = ListChecks {}
     c.jobs.board_announced = 0
     c.run.cache.reset()
     json.remove(mut c.session.meta, "last_request_usage")

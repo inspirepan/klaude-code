@@ -13,6 +13,9 @@ pub struct Send {
 
 pub struct ResultPage { pub delivery_id: str, pub start: u64, pub end: u64 }
 
+@derive(Copy, Eq)
+pub enum Wake { Completion, Input, Idle, Timeout }
+
 pub struct Response {
     pub tasks: Vec<Record>
     pub output: str = ""
@@ -20,6 +23,7 @@ pub struct Response {
     pub next_offset: u64 = 0
     pub truncated: bool = false
     pub listing: bool = false
+    pub wake: Option<Wake> = .None
     pub interrupted_wait: bool = false
     pub delivery_id: Option<str> = .None
     pub result_page: Option<ResultPage> = .None
@@ -37,7 +41,7 @@ pub fn sent(task: Record, note: str = "", follow_up: bool = false) -> Action {
     let id = id(task)
     let session = task.reference.session_id ?? ""
     response.output = if !note.is_empty() { note.clone() }
-        else if follow_up { "Started follow-up agent task $id (reusing session $session). Use ManageTasks(action='wait', task_id='$id') to wait for its result." }
+        else if follow_up { "Started follow-up agent task $id (reusing session $session). Reports arrive automatically. Continue independent work or use ManageTasks wait_any if blocked." }
         else { "Steered running agent task $id." }
     .Reply(move response)
 }
@@ -87,6 +91,18 @@ priv fn tasks_send(task: Record, message: str) -> Action {
 
 pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: u64 = 0,
                     interrupted: bool = false, shell_page: Option<shell.Read> = .None) -> Action {
+    if command.action == .WaitAny {
+        let active = false
+        for task in tasks {
+            if task.reference.owner_session_id != owner { continue }
+            if tasks_deliverable(task) { return .Reply(Response { tasks: [], wake: .Some(.Completion) }) }
+            if task.active() { active = true }
+        }
+        if interrupted { return .Reply(Response { tasks: [], wake: .Some(.Input), interrupted_wait: true }) }
+        if !active { return .Reply(Response { tasks: [], wake: .Some(.Idle) }) }
+        if elapsed_ms >= command.wait_ms { return .Reply(Response { tasks: [], wake: .Some(.Timeout) }) }
+        return .Wait
+    }
     if command.action == .List {
         let records: Vec<Record> = []
         let skipped = 0u64
@@ -101,7 +117,7 @@ pub fn manage(mut tasks: Vec<Record>, owner: str, command: Command, elapsed_ms: 
         }
         return .Reply(Response { tasks: records, listing: true })
     }
-    if tasks_blank(command.task_id) { return .Error("task_id is required except for list") }
+    if tasks_blank(command.task_id) { return .Error("task_id is required for wait, output, stop and send") }
     for i in 0..tasks.len() {
         if tasks[i].reference.task_id != command.task_id || tasks[i].reference.owner_session_id != owner { continue }
         if command.action == .Send { return tasks_send(tasks[i], command.message) }

@@ -1,7 +1,7 @@
 namespace tasks
 
 @derive(Copy, Eq)
-pub enum Operation { List, Output, Wait, Stop, Send }
+pub enum Operation { List, Output, Wait, WaitAny, Stop, Send }
 
 @derive(Copy, Eq)
 pub enum View { Status, Result }
@@ -21,7 +21,7 @@ pub struct ParseError { pub message: str }
 
 pub fn operation(op: Operation) -> str {
     match op {
-        .List => "list", .Output => "output", .Wait => "wait", .Stop => "stop", .Send => "send",
+        .List => "list", .Output => "output", .Wait => "wait", .WaitAny => "wait_any", .Stop => "stop", .Send => "send",
     }
 }
 
@@ -38,9 +38,15 @@ priv fn tasks_blank(value: str) -> bool {
 }
 
 pub fn parse(args: std.json.Value) -> Command fails { ParseError } {
+    tasks_parse(args, false)?
+}
+
+priv fn tasks_parse(args: std.json.Value, tool: bool) -> Command fails { ParseError } {
     let action: Operation = match json.str(args, "action") {
         "list" => .List, "output" => .Output, "wait" => .Wait, "stop" => .Stop, "send" => .Send,
-        _ => fail ParseError { message: "action must be list, output, wait, stop, or send" },
+        "wait_any" if tool => return command(.WaitAny, "", 0, .None, tasks_number(args, "wait_ms", 60000))?,
+        _ => fail ParseError { message: if tool { "action must be list, output, wait, wait_any, stop, or send" }
+            else { "action must be list, output, wait, stop, or send" } },
     }
     let output = action is .Output | .Wait
     for key in ["task_id", "message", "view", "status"] {
@@ -68,7 +74,7 @@ pub fn parse(args: std.json.Value) -> Command fails { ParseError } {
 }
 
 pub fn parse_tool(args: std.json.Value) -> Command fails { ParseError } {
-    let cmd = parse(args)?
+    let cmd = tasks_parse(args, true)?
     if cmd.action == .List { cmd.limit = .Some(std.num.min(cmd.limit ?? 20, 20)) }
     else if cmd.action is .Output | .Wait && cmd.limit.is_none() { cmd.limit = .Some(8192) }
     cmd
@@ -79,7 +85,7 @@ pub fn command(action: Operation, id: str, offset: i64 = 0, limit: Option<i64> =
     if offset < 0 { fail ParseError { message: "offset must be non-negative" } }
     if limit is .Some(n) && (n <= 0 || n > 1048576) { fail ParseError { message: "limit must be between 1 and 1048576" } }
     if wait < 0 || wait > 300000 { fail ParseError { message: "wait_ms must be between 0 and 300000" } }
-    if action != .List && tasks_blank(id) { fail ParseError { message: "task_id is required except for list" } }
+    if action != .List && action != .WaitAny && tasks_blank(id) { fail ParseError { message: "task_id is required for wait, output, stop and send" } }
     Command { action, task_id: id.clone(), offset: offset.to_u64(), wait_ms: wait.to_u64(),
         limit: if limit is .Some(n) { .Some(n.to_u64()) } else { .None } }
 }

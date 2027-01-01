@@ -5,6 +5,12 @@
 3. 本期不做 Plan Mode、Goal 或新增审批策略。
 4. `make lint test-blood` 通过，含 612 项原生测试、95 项 ACP 与运行时测试。用本机 T3 Beta 0.1.18 解码了 1,236 条回环测试更新，另核验命令与技能分类、子任务状态、后台终端标识。回归见 `tests/blood/acp/provider.test.mjs`。
 
+## T3 已关联终端的正常退出只更新原工具
+
+1. `blood/runtime/shells.blood` 用 `toolCallId` 关联 `terminalId`，退出时发送 `terminal_update.exitStatus`。T3 会把额外的 `notice` 单独显示为 `system_notice`。
+2. 已发送退出状态时，成功和主动停止省略独立提醒。失败、超时和未关联的任务保留原提醒。其他客户端与模型报告沿用原规则。
+3. `tests/blood/acp/provider.test.mjs` 模拟 T3 检查空闲后退出码 0 和 7。实际界面折叠待验证。
+
 ## ACP v2 档位
 
 1. 只改 Klaude。模型选项的 `_meta` 声明各自可调档位，当前模型继续用 `thought_level`。未配置默认档位时可选 `default` 恢复服务端默认值。速度归入 `model_config`。
