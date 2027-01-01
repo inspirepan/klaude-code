@@ -86,7 +86,9 @@ async function checkClient() {
   assert.equal(context.source, 'rebuilt')
   assert.equal(context.model.thinking.reasoning_effort, 'high')
   assert(context.tools.some(tool => tool.name === 'Read'))
-  assert(context.tools.find(tool => tool.name === 'Agent').description.includes('visible-test-model'))
+  const agentDescription = context.tools.find(tool => tool.name === 'Agent').description
+  assert(agentDescription.includes('klaude://models'))
+  assert(!agentDescription.includes('visible-test-model'))
   assert(!JSON.stringify({ list, info, start, context }).includes(secret))
   assert.equal(start.next_before_line, 1)
   assert.equal(start.rows[0].step_index, 1)
