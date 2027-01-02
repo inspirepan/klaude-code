@@ -19,7 +19,7 @@ priv fn llm_anthropic_system(history: Vec<LlmInput>, system: str, retention: str
     json.arr(blocks)
 }
 
-priv fn llm_anthropic_tools(tools: Vec<std.json.Value>, id: str) -> std.json.Value {
+priv fn llm_anthropic_tools(tools: Vec<std.json.Value>, id: str, retention: str) -> std.json.Value {
     let schemas: Vec<std.json.Value> = []
     let eager = llm_adaptive(id) && !std.text.ascii_lower_str(id).contains("fable-5")
     for tool in tools {
@@ -30,6 +30,8 @@ priv fn llm_anthropic_tools(tools: Vec<std.json.Value>, id: str) -> std.json.Val
         if eager { json.set(mut item, "eager_input_streaming", json.b(true)) }
         schemas.push(move item)
     }
+    let n = schemas.len()
+    if n > 0 { llm_cache(mut schemas[n - 1], retention) }
     json.arr(schemas)
 }
 
@@ -260,7 +262,7 @@ priv fn llm_anthropic(model: std.json.Value, system: str, history: Vec<LlmInput>
         json.set(mut body, "stream", json.b(true))
     }
     json.set(mut body, "system", llm_anthropic_system(history, system, retention))
-    json.set(mut body, "tools", llm_anthropic_tools(tools, id))
+    json.set(mut body, "tools", llm_anthropic_tools(tools, id, retention))
     let turns = llm_anthropic_history(history, model, mut count)
     if bedrock && turns.len() == 0 { return llm_invalid("messages are required.") }
     json.set(mut body, "messages", turns)

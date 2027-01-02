@@ -49,12 +49,22 @@ priv fn Chat.persist_reply(mut c: Chat, outcome: llm.Outcome) needs { Engine } {
         json.set(mut assistant, "usage_id", json.s(c.step.request_id))
         json.set(mut assistant, "id", json.s(c.step.id))
         json.set(mut assistant, "created_at", json.s(kc.iso()))
+        let raw_text = kc.session_text(assistant)
+        if std.text.ascii_lower_str(raw_text).contains("<oai-mem-citation>") {
+            let parts = json.array(assistant, "parts")
+            for part in mut parts {
+                if json.str(part, "type") == "text" {
+                    json.set(mut part, "text", json.s(memory_strip_citations(json.str(part, "text"))))
+                }
+            }
+            json.set(mut assistant, "parts", json.arr(parts))
+        }
         c.record("AssistantMessage", assistant)
         let reason = json.str(assistant, "stop_reason")
         if reason != "error" { c.usage(json.get(assistant, "usage")) }
         if reason != "error" && reason != "aborted" {
             c.task_activity(.Phase(.BetweenSteps))
-            c.aux.memory.cite(kc.session_text(assistant))
+            c.aux.memory.cite(raw_text)
         }
         c.plan = ToolPlan {}
         for part in json.array(assistant, "parts") {

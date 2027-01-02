@@ -150,3 +150,22 @@ test("Read resolves search hits, active turns and discovered skills in a mixed p
   last.finish("done");
   await c.idle(sid);
 });
+
+test("search shares history across linked git worktrees of the same repository", async t => {
+  const c = await fixture(t);
+  const wt = join(c.cwd, "..", "linked-wt");
+  const gitdir = join(c.cwd, ".git", "worktrees", "linked-wt");
+  mkdirSync(gitdir, { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(join(wt, ".git"), `gitdir: ${gitdir}\n`);
+  writeFileSync(join(gitdir, "commondir"), "../..\n");
+  writeFileSync(join(gitdir, "gitdir"), `${join(wt, ".git")}\n`);
+  seed(c, "main01", c.cwd);
+  seed(c, "wt0001", wt);
+  const goneWork = join(c.cwd, "..", "gone-wt");
+  const gonePath = seed(c, "gone01", goneWork);
+  writeFileSync(join(gonePath, "..", "meta.json"), JSON.stringify({ id: "gone01", work_dir: goneWork, repo_root: c.cwd }));
+  seed(c, "other1", join(c.cwd, "..", "unrelated"));
+  const hits = await c.cli("search", "缓存失效");
+  assert.deepEqual(hits.map(h => h.session).sort(), ["gone01", "main01", "wt0001"]);
+});

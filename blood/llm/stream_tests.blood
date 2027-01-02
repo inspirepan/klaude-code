@@ -194,7 +194,7 @@ test "LLM Gemini combines partial arguments, trailing signatures and inclusive o
     let parts = json.array(result, "parts")
     assert parts.len() == 6
     assert json.str(parts[1], "signature") == "QUJD"
-    assert json.str(parts[3], "arguments_json") == r#"{"flag":false,"path":"a.txt"}"#
+    assert json.str(parts[3], "arguments_json") == r#"{"flag":false,"nested":[true],"path":"a.txt"}"#
     assert json.str(parts[4], "signature") == "Y2FsbA==" && json.bool(parts[5], "standalone")
     let usage = json.get(result, "usage")
     assert json.str(usage, "model_name") == "g4" && json.str(usage, "response_id") == "g"

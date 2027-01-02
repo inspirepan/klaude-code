@@ -10,6 +10,10 @@ pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value
     let fresh = if stored.is_null() { meta.clone() } else { stored.clone() }
     json.set(mut fresh, "id", json.s(id))
     json.set(mut fresh, "work_dir", json.get(meta, "work_dir"))
+    if json.str(fresh, "repo_root") == "" {
+        let repo = kc.git_common_root(json.str(fresh, "work_dir"))
+        if repo != "" { json.set(mut fresh, "repo_root", json.s(repo)) }
+    }
     if surface == .Terminal || surface == .Acp { json.set(mut fresh, "unattended", json.b(false)) }
     let provider = if surface == .Child && live.index(json.str(fresh, "parent_session_id")) is .Some(parent) {
         json.str(live.chats[parent].model.current, "provider_name")

@@ -13,6 +13,7 @@ typedef struct KcWsSocket {
 
 static KcWsSocket *ws_sockets;
 static uint64_t ws_id;
+static int ws_curl_ready;
 
 static KcWsSocket *ws_lookup(uint64_t id) {
     for (KcWsSocket *s = ws_sockets; s; s = s->next)
@@ -30,19 +31,20 @@ void kc_ws_close(uint64_t id) {
     curl_easy_cleanup(s->easy);
     curl_multi_cleanup(s->multi);
     free(s);
-    curl_global_cleanup();
 }
 
 uint64_t kc_ws_open(const unsigned char *url, size_t n) {
     if (n == 0 || n == SIZE_MAX || memchr(url, 0, n)) return 0;
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 0;
+    if (!ws_curl_ready) {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 0;
+        ws_curl_ready = 1;
+    }
     char *target = malloc(n + 1);
     KcWsSocket *s = calloc(1, sizeof *s);
     if (!s || !target || !(s->multi = curl_multi_init()) || !(s->easy = curl_easy_init())) {
         if (s && s->multi) curl_multi_cleanup(s->multi);
         free(target);
         free(s);
-        curl_global_cleanup();
         return 0;
     }
     memcpy(target, url, n);

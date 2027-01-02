@@ -55,6 +55,11 @@ priv fn memory_matches(pattern: str, text: str, group: u64) -> Vec<str> {
     out
 }
 
+priv fn memory_strip_citations(text: str) -> str {
+    if !std.text.ascii_lower_str(text).contains("<oai-mem-citation>") { return text.clone() }
+    strings.substitute("(?is)[ \\t]*<oai-mem-citation>.*?</oai-mem-citation>[ \\t]*\\n?", text, "").trim_end()
+}
+
 priv fn memory_citations(text: str) -> Vec<str> {
     let ids: Vec<str> = []
     let seen = std.Set.new<str>()
@@ -104,16 +109,29 @@ priv fn memory_transcript(events: Vec<std.json.Value>) -> str {
     while pos > 0 {
         pos -= 1
         let row = events[active[pos]]
-        let role = match sessions.entry_kind(row) {
-            "UserMessage" => "user",
-            "AssistantMessage" => "assistant",
+        let kind = sessions.entry_kind(row)
+        let .Some(data) = row.get_view("data") else { continue }
+        let chunk = match kind {
+            "UserMessage" => {
+                if strings.one_of(json.str(data, "source"), ["shell_completion", "task_completion", "peer_message", "system_continuation"]) { continue }
+                let text = strings.trim(kc.session_text(data))
+                if text.is_empty() { continue }
+                strings.truncate("[user]: ${memory_redact(text)}", 2000, "…")
+            },
+            "AssistantMessage" => {
+                let text = strings.trim(kc.session_text(data))
+                if text.is_empty() { continue }
+                strings.truncate("[assistant]: ${memory_redact(text)}", 2000, "…")
+            },
+            "ToolResultMessage" => {
+                if json.str(data, "status") != "error" { continue }
+                let text = strings.trim(json.str(data, "output_text"))
+                if text.is_empty() { continue }
+                let tool = strings.or_else(json.str(data, "tool_name"), "tool")
+                strings.truncate("[tool_error:$tool]: ${memory_redact(text)}", 400, "…")
+            },
             _ => continue,
         }
-        let .Some(data) = row.get_view("data") else { continue }
-        if role == "user" && strings.one_of(json.str(data, "source"), ["shell_completion", "task_completion", "peer_message", "system_continuation"]) { continue }
-        let text = strings.trim(kc.session_text(data))
-        if text.is_empty() { continue }
-        let chunk = strings.truncate("[$role]: ${memory_redact(text)}", 2000, "…")
         let size = chunk.char_count() + (if kept.is_empty() { 0u64 } else { 2u64 })
         if size > remaining { break }
         remaining -= size
@@ -127,8 +145,15 @@ priv struct MemoryStore {
     home: str
     cwd: str
     exclude: str
+    scope: str = ""
     dir: str = ""
-    sessions: str = ""
+    session_dirs: Vec<str> = []
+}
+
+priv fn memory_scope(work_dir: str) -> str needs { std.sys.Fs } {
+    let path = kc.resolve(work_dir)
+    let repo = kc.git_common_root(path)
+    if repo != "" { repo } else { path }
 }
 
 priv struct MemorySource {
@@ -189,7 +214,7 @@ priv fn memory_present(value: std.json.Value) -> bool {
     value.len() != 0 || (value.as_bool() ?? false) || (value.as_f64() ?? 0.0) != 0.0
 }
 
-priv fn memory_updated(dir: str, cwd: str) -> Option<f64> needs { std.sys.Fs } {
+priv fn memory_updated(dir: str, scope: str) -> Option<f64> needs { std.sys.Fs } {
     let meta = sessions.read_meta(dir)
     if meta.is_null() || memory_present(json.get(json.get(meta, "runtime"), "active_turn")) { return .None }
     for key in ["parent_session_id", "sub_agent_state", "follow_up_queue", "pending_follow_ups",
@@ -197,7 +222,7 @@ priv fn memory_updated(dir: str, cwd: str) -> Option<f64> needs { std.sys.Fs } {
         if memory_present(json.get(meta, key)) { return .None }
     }
     let path = json.str(meta, "work_dir")
-    if path != "" && path != cwd && kc.resolve(path) != cwd { return .None }
+    if path != "" && path != scope && memory_scope(path) != scope { return .None }
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/events.jsonl")) ?? return .None
     if !(st.kind is .File) { return .None }
     if meta.get_view("updated_at") is .Some(value) { return sessions.time_value(value) }
@@ -206,18 +231,21 @@ priv fn memory_updated(dir: str, cwd: str) -> Option<f64> needs { std.sys.Fs } {
 
 priv fn memory_candidates(store: MemoryStore, state: std.json.Value, probe: bool = false) -> Vec<MemorySource> needs { std.sys.Fs } {
     let result: Vec<MemorySource> = []
-    let entries = std.sys.Fs.list(store.sessions) ?? return []
+    let seen = std.Set.new<str>()
     let records = json.get(state, "sessions")
-    for entry in entries {
-        if entry.name == store.exclude { continue }
-        let dir = "${store.sessions}/${entry.name}"
-        let .Some(updated) = memory_updated(dir, store.cwd) else { continue }
-        if records.get_view(entry.name) is .Some(old) {
-            let legacy = json.u64(old, "schema_version") < 2 && strings.trim(json.str(old, "raw_memory")).is_empty()
-            if !legacy && json.f64(old, "source_updated_at") >= updated { continue }
+    for sessions_dir in store.session_dirs {
+        let entries = std.sys.Fs.list(sessions_dir) ?? continue
+        for entry in entries {
+            if entry.name == store.exclude || !seen.insert(entry.name.clone()) { continue }
+            let dir = "$sessions_dir/${entry.name}"
+            let .Some(updated) = memory_updated(dir, store.scope) else { continue }
+            if records.get_view(entry.name) is .Some(old) {
+                let legacy = json.u64(old, "schema_version") < 2 && strings.trim(json.str(old, "raw_memory")).is_empty()
+                if !legacy && json.f64(old, "source_updated_at") >= updated { continue }
+            }
+            result.push(MemorySource { id: entry.name.clone(), dir, updated })
+            if probe { return result }
         }
-        result.push(MemorySource { id: entry.name.clone(), dir, updated })
-        if probe { return result }
     }
     result.sort_by { a, b =>
         if a.updated > b.updated { .Less } else if a.updated < b.updated { .Greater } else { .Equal }
@@ -240,7 +268,7 @@ priv fn memory_commit(store: MemoryStore, source: MemorySource, parsed: std.json
     let slug = if original == "" { "" } else { strings.truncate(strings.substitute("[^a-zA-Z0-9_-]+", original, "-").trim_matches("-"), 48, "") }
     let fd = memory_lock(store.dir)?
     defer std.sys.Fs.Lock.release(move fd)
-    if memory_updated(source.dir, store.cwd) != .Some(source.updated) { return }
+    if memory_updated(source.dir, store.scope) != .Some(source.updated) { return }
     let state = memory_state(store.dir)
     if state.is_null() { return }
     let records = json.get(state, "sessions")
@@ -252,13 +280,13 @@ priv fn memory_commit(store: MemoryStore, source: MemorySource, parsed: std.json
     }
     let record = json.obj([
         ("session_id", json.s(source.id)), ("source_updated_at", json.f(source.updated)), ("generated_at", json.f(kc.now())),
-        ("schema_version", json.u(2)), ("work_dir", json.s(store.cwd)), ("raw_memory", json.s(raw)),
+        ("schema_version", json.u(2)), ("work_dir", json.s(store.scope)), ("raw_memory", json.s(raw)),
         ("rollout_summary", json.s(summary)), ("rollout_slug", json.s(slug)),
         ("usage_count", json.i(if parsed.is_null() { 0 } else { json.i64(previous, "usage_count") })),
         ("last_usage", json.f(if parsed.is_null() { 0.0 } else { json.f64(previous, "last_usage") })),
     ])
     json.set(mut records, source.id, record)
-    if json.str(state, "work_dir") == "" { json.set(mut state, "work_dir", json.s(store.cwd)) }
+    if json.str(state, "work_dir") == "" { json.set(mut state, "work_dir", json.s(store.scope)) }
     json.set(mut state, "sessions", records)
     memory_save(store.dir, state)?
 }
@@ -347,10 +375,10 @@ priv fn memory_publish(store: MemoryStore, baseline: MemoryBaseline, parsed: std
     let state = memory_state(dir)
     if state.is_null() || memory_index_sha("$dir/MEMORY.md") != baseline.index { return }
     let now = kc.now()
-    if memory_fingerprint(memory_active(state, store.cwd, now)) != baseline.fingerprint { return }
+    if memory_fingerprint(memory_active(state, store.scope, now)) != baseline.fingerprint { return }
     std.sys.Fs.write_atomic("$dir/memory_summary.md", summary)?
     std.sys.Fs.write_atomic("$dir/MEMORY.md", index)?
-    if json.str(state, "work_dir") == "" { json.set(mut state, "work_dir", json.s(store.cwd)) }
+    if json.str(state, "work_dir") == "" { json.set(mut state, "work_dir", json.s(store.scope)) }
     json.set(mut state, "last_phase2_fingerprint", json.s(baseline.fingerprint))
     json.set(mut state, "last_phase2_index_sha", json.s(kc.sha256(index)))
     json.set(mut state, "last_phase2_at", json.f(now))
@@ -388,7 +416,7 @@ priv struct MemorySnapshot {
 priv enum MemoryPlan { Idle, Expire, Publish(MemorySnapshot) }
 
 priv fn memory_plan(store: MemoryStore, state: std.json.Value) -> MemoryPlan needs { std.sys.Fs, std.sys.Clock } {
-    let active = memory_active(state, store.cwd, kc.now())
+    let active = memory_active(state, store.scope, kc.now())
     let path = "${store.dir}/memory_summary.md"
     let saved = json.str(state, "last_phase2_fingerprint")
     if active.is_empty() {
@@ -438,7 +466,7 @@ priv fn memory_consolidate(store: MemoryStore) -> Option<MemoryRequest>
     let body = "<existing_memory_summary>\n${memory_redact(snap.summary)}\n</existing_memory_summary>\n\n"
     body.push("<existing_memory_index>\n${memory_redact(snap.index)}\n</existing_memory_index>\n\n")
     body.push("<extracted_memories>\n${std.text.join(entries, "\n\n")}\n</extracted_memories>")
-    let key = strings.truncate(sessions.project_key(store.cwd), 24, "")
+    let key = strings.truncate(sessions.project_key(store.scope), 24, "")
     .Some(MemoryRequest {
         job: MemoryJob { store: store.clone(), action: .Consolidate(snap.baseline) },
         request: memory_request(MEMORY_CONSOLIDATION_PROMPT, body, "memory-p2-$key", 3500),
@@ -450,12 +478,21 @@ priv fn memory_advance(move job: MemoryJob) -> Option<MemoryRequest>
     let MemoryJob { store, action, remaining, answer } = move job
     if store.dir == "" {
         store.cwd = kc.resolve(store.cwd)
+        store.scope = memory_scope(store.cwd)
         store.dir = std.path.parent(prompts.auto_memory_path(store.home, store.cwd)) ?? return .None
-        store.sessions = std.path.parent(sessions.dir(store.home, store.cwd, store.exclude)) ?? return .None
+        let dirs: Vec<str> = []
+        let seen = std.Set.new<str>()
+        let roots: Vec<str> = [store.cwd.clone(), store.scope.clone()]
+        roots.append_cloned(kc.git_worktrees(store.cwd))
+        for root in roots {
+            let sdir = std.path.parent(sessions.dir(store.home, root, store.exclude)) ?? ""
+            if sdir != "" && kc.is_dir(sdir) && seen.insert(sdir.clone()) { dirs.push(move sdir) }
+        }
+        store.session_dirs = move dirs
     }
     match move action {
         .Scan => {
-            if !kc.is_dir(store.sessions) { return .None }
+            if store.session_dirs.is_empty() { return .None }
             let state = memory_state(store.dir)
             if state.is_null() { return .None }
             if memory_candidates(store, state, true).is_empty() && memory_plan(store, state) is .Idle { return .None }
@@ -478,7 +515,7 @@ priv fn memory_advance(move job: MemoryJob) -> Option<MemoryRequest>
             memory_commit(store, source, .Null)?
             continue
         }
-        if memory_updated(source.dir, store.cwd) != .Some(source.updated) { continue }
+        if memory_updated(source.dir, store.scope) != .Some(source.updated) { continue }
         let body = "<session id=\"${source.id}\">\n$transcript\n</session>"
         let request = memory_request(MEMORY_EXTRACTION_PROMPT, body, "memory-p1-${source.id}", 1500)
         return .Some(MemoryRequest { job: MemoryJob { store, remaining, action: .Extract(source) }, request })

@@ -16,7 +16,7 @@ priv struct WebIndex {
 priv struct WebState {
     home: str, dist: str,
     index: WebIndex = WebIndex {},
-    ledger: WebLedger = WebLedger {},
+    ledgers: Vec<WebLedger> = [],
     contexts: Map<str, WebContext> = Map.new(),
 }
 

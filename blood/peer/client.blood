@@ -57,7 +57,8 @@ priv fn peer_candidates(local: PeerIdentity, origin: std.json.Value, records: Ve
     let peers: Vec<std.json.Value> = []
     for item in json.array(local.record, "sessions") {
         let id = json.str(item, "session_id")
-        if id != sender && (id == parent || (local.parents.get(id) ?? "") == sender
+        let item_parent = local.parents.get(id) ?? ""
+        if id != sender && (id == parent || item_parent == sender || (parent != "" && item_parent == parent)
             || peer_resolved(json.str(item, "work_dir")) == work_dir) {
             peers.push(item.clone())
         }
@@ -98,10 +99,12 @@ pub fn send(mut server: Server, sender: str, target: str, body: str, reply_to: s
     -> std.json.Value needs { PeerRuntime } {
     let origin = peer_find(server.local.record, sender)
     if origin.is_null() { return peer_error("Sender is not owned by this process") }
-    let records = peer_online(mut server)
     let parent = server.local.parents.get(sender) ?? ""
-    let id = if target == "parent" && parent != "" { parent.clone() }
-        else { peer_target(peer_candidates(server.local, origin, records), target) }
+    let records: Vec<std.json.Value> = []
+    let id = if target == "parent" && parent != "" { parent.clone() } else {
+        records = peer_online(mut server)
+        peer_target(peer_candidates(server.local, origin, records), target)
+    }
     if target.is_empty() || id.is_empty() { return peer_error("Peer target is unavailable or ambiguous") }
     let label = json.str(origin, "name")
     if label.is_empty() { label = json.str(origin, "description") }

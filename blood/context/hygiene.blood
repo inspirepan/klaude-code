@@ -62,13 +62,10 @@ priv fn ctx_apply_edits(move messages: Vec<std.json.Value>, edits: CtxEdits) -> 
     let signed = ctx_signed_prefix(messages)
     let projected: Vec<std.json.Value> = []
     for msg in move messages {
-        if projected.len() < signed {
-            projected.push(move msg)
-            continue
-        }
-        if ctx_dead_length(msg) { continue }
+        let before_signed = projected.len() < signed
+        if !before_signed && ctx_dead_length(msg) { continue }
         let role = json.str(msg, "role")
-        if role == "assistant" && !edits.folded_writes.is_null() {
+        if role == "assistant" && !before_signed && !edits.folded_writes.is_null() {
             let parts = json.array(msg, "parts")
             let changed = false
             for part in mut parts {
@@ -138,6 +135,13 @@ priv fn ctx_fold_writes(messages: Vec<std.json.Value>, start: u64, work_dir: str
 }
 
 priv fn ctx_offload_path(output: str) -> str {
+    let saved = "[Full content saved to "
+    if output.starts_with(saved) {
+        let end = std.text.find_from(output, "]\n\n", saved.len()) ?? output.len()
+        if end > saved.len() && end < output.len() && !output[0..end].contains("\n") {
+            return output[saved.len()..end].clone()
+        }
+    }
     let prefix = "<system-reminder>Output truncated due to length. "
     if !output.starts_with(prefix) { return "" }
     let key = "Full output saved to: "
@@ -149,7 +153,7 @@ priv fn ctx_offload_path(output: str) -> str {
     output[start..end].clone()
 }
 
-priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.json.Value, min_tokens: u64)
+priv fn ctx_prune(messages: Vec<std.json.Value>, mut pruned: std.json.Value, min_tokens: u64)
     -> u64 needs { std.sys.Fs } {
     let skills = Set<str>.new()
     let batches: Vec<u64> = []
@@ -163,13 +167,13 @@ priv fn ctx_prune(messages: Vec<std.json.Value>, signed: u64, mut pruned: std.js
                 skills.insert(json.str(part, "call_id"))
             }
         }
-        if called && i >= signed { batches.push(i) }
+        if called { batches.push(i) }
     }
     if batches.len() < 2 { return 0 }
     let pending = json.obj([])
     let saved: u64 = 0
     let reclaimed: u64 = 0
-    for i in signed..batches[batches.len() - 2] {
+    for i in 0..batches[batches.len() - 2] {
         let msg = messages[i]
         if json.str(msg, "role") != "tool" || json.str(msg, "tool_name") == "Read" { continue }
         let id = json.str(msg, "call_id")
@@ -210,7 +214,7 @@ pub fn hygiene(events: Vec<std.json.Value>, work_dir: str, prune: bool, min_toke
     }
     let saved: u64 = 0
     if prune && json.keys(edits.pruned_outputs).is_empty() {
-        saved = ctx_prune(messages, start, mut edits.pruned_outputs, min_tokens)
+        saved = ctx_prune(messages, mut edits.pruned_outputs, min_tokens)
         if saved > 0 {
             let entry = json.obj([("folded_writes", json.obj([])), ("pruned_outputs", edits.pruned_outputs.clone())])
             entries.push(ctx_envelope("ContextEditEntry", entry))

@@ -5,22 +5,6 @@ pub struct UiLocation {
     priv expires: u64 = 0
 }
 
-priv fn ui_git_dir(cwd: str) -> str needs { std.sys.Fs } {
-    let dir = cwd.clone()
-    while dir != "" {
-        let marker = std.path.join(dir, ".git")
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(marker))) is .Ok(info) {
-            if info.kind is .Dir { return marker }
-            if !(info.kind is .File) { return "" }
-            let text = std.sys.Fs.read_text(marker) ?? return ""
-            let target = text.trim().strip_prefix("gitdir: ") ?? return ""
-            return if std.path.is_abs(target) { target } else { std.path.join(dir, target) }
-        }
-        dir = std.path.parent(dir) ?? ""
-    }
-    ""
-}
-
 priv fn ui_remote_name(url: str) -> str {
     let path = url.trim().trim_matches("\"")
     for mark in ["?", "#", ";"] {
@@ -51,14 +35,18 @@ priv fn ui_git_origin(config: str) -> str {
 }
 
 priv fn ui_git_info(cwd: str) -> (str, str) needs { std.sys.Fs } {
-    let git = ui_git_dir(cwd)
+    let git = kc.git_dir(cwd)
     if git == "" { return ("", "") }
     let head = std.sys.Fs.read_text("$git/HEAD") ?? return ("", "")
     let branch = head.trim().strip_prefix("ref: refs/heads/") ?? ""
-    let file = "$git/config"
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(info) && info.kind is .File {
-        let config = std.sys.Fs.read_text(file) ?? return ("", "")
-        return (ui_git_origin(config), branch)
+    let common = kc.git_common_dir(git)
+    for base in [git.clone(), common] {
+        if base == "" { continue }
+        let file = "$base/config"
+        if kc.is_file(file) {
+            let config = std.sys.Fs.read_text(file) ?? return ("", "")
+            return (ui_git_origin(config), branch)
+        }
     }
     ("", branch)
 }

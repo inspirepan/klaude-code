@@ -33,8 +33,11 @@ priv fn Chat.prepare_result(mut c: Chat, index: u64, raw: std.json.Value) -> std
         let limits = if name.starts_with("mcp__") || name == "WebFetch" || name == "WebSearch" {
             outputs.Limits { max_chars: 16000, head_chars: 6000, tail_chars: 3000 }
         } else { outputs.Limits {} }
-        if move files.offload(output, name, log, limits) is .Some(excerpt) && excerpt.path != "" {
-            if log.existing == "" { retrieval.prune(retrieval.directory()) }
+        if move files.offload(output, name, log, limits) is .Some(excerpt) {
+            if log.existing == "" && excerpt.path != "" {
+                let dir = std.path.parent(excerpt.path) ?? retrieval.directory()
+                retrieval.prune(dir)
+            }
             json.set(mut data, "output_text", .Str(move excerpt.text))
         }
     }
@@ -144,6 +147,14 @@ pub fn Chat.begin_call(mut c: Chat, config: std.json.Value) -> bool needs { Engi
     let name = c.plan.calls[c.plan.cursor].name.clone()
     if c.run.failures.blocks(c.plan.calls[c.plan.cursor]) {
         c.finish_call(tool_error("Skipped $name after two identical errors. Fix the arguments or use a different approach. Repeating this call will stop the turn."), true)
+        return false
+    }
+    if c.surface == .Child && name == "Agent" {
+        c.finish_call(tool_error("Sub-agents cannot invoke Agent."))
+        return false
+    }
+    if c.surface == .Child && name.starts_with("mcp__") {
+        c.finish_call(tool_error("Sub-agents cannot invoke MCP tools."))
         return false
     }
     if !c.has_tool(name) { c.finish_call(tool_error("Tool $name not exists")); return false }

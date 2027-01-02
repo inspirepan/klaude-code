@@ -19,6 +19,7 @@ pub struct AcpChannel {
     pub frames: Vec<std.json.Value> = []
     pub mcp: mcp.Mcp = mcp.Mcp.new()
     pub mcp_reported: bool = false
+    pub fork_mcp_tools: Vec<std.json.Value> = []
 }
 
 pub struct HeldPrompt {

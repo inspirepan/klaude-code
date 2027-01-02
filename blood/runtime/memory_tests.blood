@@ -23,6 +23,11 @@ test "background memory parses fenced output and citations without double counti
     assert memory_citations("$text$more") == ["sess_01", "sess_02", "next-03"]
     assert memory_citations("sess_01").is_empty()
     assert memory_citations("<oai-mem-citation>sess_04</oai-mem-citation>") == ["sess_04"]
+    assert memory_strip_citations("Done.\n<oai-mem-citation><rollout_ids>sess_01</rollout_ids></oai-mem-citation>\n") == "Done."
+    assert memory_strip_citations("Keep text") == "Keep text"
+    let err_rows = sessions.decode_lines(r#"{"type":"ToolResultMessage","data":{"tool_name":"Bash","status":"error","output_text":"exit 1: missing flag"}}
+{"type":"ToolResultMessage","data":{"tool_name":"Bash","status":"success","output_text":"ignored"}}"#)
+    assert memory_transcript(err_rows) == "[tool_error:Bash]: exit 1: missing flag"
 }
 
 test "background memory follows retractions and keeps the newest complete transcript chunks" {

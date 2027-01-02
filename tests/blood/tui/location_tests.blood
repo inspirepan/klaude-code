@@ -20,5 +20,13 @@ test "the location patch expires after five seconds and resets immediately on a 
         std.sys.write_text("/repo/.git/HEAD", "deadbeef\n")?
         let detached = ui_location(mut cache, cwd)
         assert detached == json.obj([("repo_display", json.s("org/repo")), ("branch", json.s(""))])
+        let wt = "/worktrees/feat"
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/feat")?
+        std.sys.write_text("$wt/.git", "gitdir: /repo/.git/worktrees/feat\n")?
+        std.sys.write_text("/repo/.git/worktrees/feat/commondir", "../..\n")?
+        std.sys.write_text("/repo/.git/worktrees/feat/HEAD", "ref: refs/heads/feat/wt\n")?
+        let linked = ui_location(mut cache, wt)
+        assert linked == json.obj([("repo_display", json.s("org/repo")), ("branch", json.s("feat/wt"))])
     }
 }

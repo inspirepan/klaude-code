@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -223,4 +224,36 @@ test("T3 receives a fresh delegation for a resumed child and for steering", asyn
   assert.ok(messages.every(m => m.senderSessionId === sid && m.recipientSessionId === child));
   assert.equal(c.updates(sid, "subagent_update").filter(u => u.sessionId === child && u.description && u.state.state === "running").length, 2);
   for (const r of again) r.finish("done");
+});
+
+test("worktree siblings see each other in team roster, exchange messages, and reject duplicate team names", async t => {
+  const c = await t3(t);
+  const git = (...args) => execFileSync("git", args, { cwd: c.cwd, stdio: "ignore" });
+  git("init");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test");
+  writeFileSync(join(c.cwd, "base.txt"), "hello\n");
+  git("add", "base.txt");
+  git("commit", "-m", "init");
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "parallel worktrees"));
+  const root = await c.model();
+  const make = (id, name) => ({ id, name: "Agent", args: { type: "general-purpose", isolation: "worktree", name, description: id, prompt: "task-" + id } });
+  root.tools(make("w1", "alpha"), make("w2", "beta"));
+  for (const id of ["w1", "w2"]) (await c.permission(sid, id)).allow();
+  const requests = [await c.model(), await c.model(), await c.model()];
+  const main = requests.find(r => receipt(r, "w1"));
+  const first = requests.find(r => inputs(r).includes("task-w1"));
+  const second = requests.find(r => inputs(r).includes("task-w2"));
+  const childId = desc => c.updates(sid, "subagent_update").find(u => u.description === desc).sessionId;
+  assert.ok(messages(second).includes("[alpha] w1"));
+  await invoke(c, childId("w2"), second, peer("msg", "alpha", "cross-worktree-ping", "info"));
+  const acked = await c.model();
+  assert.match(receipt(acked, "msg"), /Accepted: true/);
+  await invoke(c, sid, main, make("w3", "alpha"));
+  const dup = await c.model();
+  assert.match(receipt(dup, "w3"), /already in use/);
+  first.finish("one");
+  acked.finish("two");
+  dup.finish("done");
 });

@@ -60,3 +60,66 @@ pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 pub fn sha256(text: str) -> str {
     std.enc.hex_32(std.crypto.sha256(text))
 }
+
+pub fn git_dir(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while dir != "" {
+        let marker = std.path.join(dir, ".git")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(marker))) is .Ok(info) {
+            if info.kind is .Dir { return resolve(marker) }
+            if !(info.kind is .File) { return "" }
+            let text = std.sys.Fs.read_text(marker) ?? return ""
+            let target = text.trim().strip_prefix("gitdir: ") ?? return ""
+            let path = if std.path.is_abs(target) { target } else { std.path.join(dir, target) }
+            return resolve(path)
+        }
+        let next = std.path.parent(dir) ?? ""
+        if next == dir { break }
+        dir = move next
+    }
+    ""
+}
+
+pub fn git_common_dir(git: str) -> str needs { std.sys.Fs } {
+    if git == "" { return "" }
+    let file = std.path.join(git, "commondir")
+    if is_file(file) {
+        let rel = (std.sys.Fs.read_text(file) ?? "").trim()
+        if rel != "" {
+            let path = if std.path.is_abs(rel) { rel } else { std.path.join(git, rel) }
+            return resolve(path)
+        }
+    }
+    resolve(git)
+}
+
+pub fn git_common_root(cwd: str) -> str needs { std.sys.Fs } {
+    let git = git_dir(cwd)
+    if git == "" { return "" }
+    let common = git_common_dir(git)
+    if (std.path.file_name(common) ?? "") == ".git" { return std.path.parent(common) ?? "" }
+    if is_file(std.path.join(common, "HEAD")) && is_file(std.path.join(common, "config")) { return common }
+    ""
+}
+
+pub fn git_worktrees(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let git = git_dir(cwd)
+    if git == "" { return [] }
+    let common = git_common_dir(git)
+    let roots: Vec<str> = []
+    let seen = std.Set.new<str>()
+    if (std.path.file_name(common) ?? "") == ".git" {
+        let main = std.path.parent(common) ?? ""
+        if main != "" && seen.insert(main.clone()) { roots.push(move main) }
+    }
+    let wt_dir = std.path.join(common, "worktrees")
+    for entry in std.sys.Fs.list(wt_dir) ?? [] {
+        let meta_dir = std.path.join(wt_dir, entry.name)
+        let raw = (std.sys.Fs.read_text(std.path.join(meta_dir, "gitdir")) ?? "").trim()
+        if raw == "" { continue }
+        let pointer = if std.path.is_abs(raw) { raw } else { std.path.join(meta_dir, raw) }
+        let root = std.path.parent(resolve(pointer)) ?? ""
+        if root != "" && seen.insert(root.clone()) { roots.push(move root) }
+    }
+    roots
+}

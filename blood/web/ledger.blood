@@ -66,6 +66,26 @@ priv fn web_refresh(mut ledger: WebLedger, dir: str) needs { std.sys.Fs } {
     ledger.stamp = stamp
 }
 
+priv const WEB_LEDGER_CAP: u64 = 12
+
+priv fn web_ledger_index(mut ledgers: Vec<WebLedger>, dir: str) -> u64 needs { std.sys.Fs } {
+    for i in 0..ledgers.len() {
+        if ledgers[i].dir != dir { continue }
+        web_refresh(mut ledgers[i], dir)
+        if i + 1 < ledgers.len() {
+            if (try ledgers.remove(i)) is .Ok(hit) { ledgers.push(move hit) }
+        }
+        return ledgers.len() - 1
+    }
+    if ledgers.len() >= WEB_LEDGER_CAP {
+        match try ledgers.remove(0) { .Ok(_) => (), .Err(_) => () }
+    }
+    let ledger = WebLedger {}
+    web_refresh(mut ledger, dir)
+    ledgers.push(move ledger)
+    ledgers.len() - 1
+}
+
 priv fn web_history(id: str, ledger: WebLedger, before: Option<i64>, after: Option<i64>, limit: u64) -> std.bytes.Bytes {
     let count = ledger.events.len()
     let start = 0u64

@@ -224,9 +224,12 @@ priv fn llm_responses(model: std.json.Value, system: str, history: Vec<LlmInput>
     if tier != "" { json.set(mut body, "service_tier", json.s(tier)) }
     else if json.bool(model, "fast_mode") { json.set(mut body, "service_tier", json.s("priority")) }
     if !volces {
-        let affinity = llm_affinity(model, chatgpt)
-        if !chatgpt || affinity != "" { json.set(mut body, "prompt_cache_key", json.s(affinity)) }
-        if !chatgpt { configure_cache(mut body, id, json.str(model, "cache_retention")) }
+        let retention = json.str(model, "cache_retention")
+        if retention != "none" {
+            let affinity = llm_affinity(model, chatgpt)
+            if !chatgpt || affinity != "" { json.set(mut body, "prompt_cache_key", json.s(affinity)) }
+            if !chatgpt { configure_cache(mut body, id, retention) }
+        }
         json.set(mut body, "include", json.arr([json.s("reasoning.encrypted_content")]))
     }
     if !chatgpt { llm_option(mut body, "temperature", json.get(model, "temperature")) }

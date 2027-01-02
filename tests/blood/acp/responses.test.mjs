@@ -115,3 +115,33 @@ test("independent siblings share the Responses cache key and stable prefix, with
   assert.equal(left.slice(0, left.indexOf("private-job-alpha")), right.slice(0, right.indexOf("private-job-bravo")));
   assert.ok(!right.includes("private-job-alpha"));
 });
+
+test("fork-context child keeps parent tools, instructions and cache key while blocking nested Agent", async t => {
+  const c = await fixture(t, { protocol: "responses" });
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "parent-work"));
+  const root = await c.model();
+  const s = stream(root, "resp_root");
+  const args = { type: "general-purpose-fork-context", description: "forked", prompt: "child-job" };
+  const tool = { type: "function_call", id: "fc_fork", call_id: "fork_1", name: "Agent" };
+  s.send("output_item.added", { item: { ...tool, status: "in_progress", arguments: "" } });
+  s.finish({ ...tool, status: "completed", arguments: JSON.stringify(args) });
+  (await c.permission(sid, "fork_1")).allow();
+  const pair = [await c.model(), await c.model()];
+  const parent = pair.find(r => r.body.input.some(i => i.type === "function_call_output" && i.call_id === "fork_1"));
+  const child = pair.find(r => r !== parent);
+  assert.equal(child.body.prompt_cache_key, root.body.prompt_cache_key);
+  assert.equal(child.body.instructions, root.body.instructions);
+  assert.deepEqual(child.body.tools, root.body.tools);
+  const cs = stream(child, "resp_child");
+  const nested = { type: "function_call", id: "fc_nest", call_id: "nest_1", name: "Agent" };
+  cs.send("output_item.added", { item: { ...nested, status: "in_progress", arguments: "" } });
+  cs.finish({ ...nested, status: "completed", arguments: JSON.stringify({ type: "finder", description: "x", prompt: "y" }) });
+  const blocked = await c.model();
+  const out = blocked.body.input.find(i => i.type === "function_call_output" && i.call_id === "nest_1");
+  assert.match(out.output[0].text, /cannot invoke Agent/i);
+  const endParent = stream(parent, "resp_p2");
+  endParent.finish({ type: "message", id: "m_p", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] });
+  const endChild = stream(blocked, "resp_c2");
+  endChild.finish({ type: "message", id: "m_c", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done", annotations: [] }] });
+});

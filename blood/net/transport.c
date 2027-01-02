@@ -142,10 +142,11 @@ uint64_t kc_http_open(const unsigned char *url, size_t n, uint64_t timeout_s) {
 #endif
                   curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L) ||
                   curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L) ||
-                  curl_easy_setopt(e, CURLOPT_TIMEOUT, timeout) ||
                   curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L) ||
                   curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, timeout - 15) ||
                   curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "") ||
+                  curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, retry_headers) ||
+                  curl_easy_setopt(e, CURLOPT_HEADERDATA, t) ||
                   curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, receive) ||
                   curl_easy_setopt(e, CURLOPT_WRITEDATA, t) ||
                   curl_easy_setopt(e, CURLOPT_PRIVATE, t);
@@ -172,8 +173,6 @@ bool kc_http_sigv4(uint64_t id, const unsigned char *provider, size_t pn,
     if (!t || t->active) return false;
     char *p = copy_arg(provider, pn), *u = copy_arg(user, un), *s = copy_arg(password, sn);
     bool ok = p && u && s && !curl_easy_setopt(t->easy, CURLOPT_AWS_SIGV4, p)
-        && !curl_easy_setopt(t->easy, CURLOPT_HEADERFUNCTION, retry_headers)
-        && !curl_easy_setopt(t->easy, CURLOPT_HEADERDATA, t)
         && !curl_easy_setopt(t->easy, CURLOPT_USERNAME, u)
         && !curl_easy_setopt(t->easy, CURLOPT_PASSWORD, s);
     free(p); free(u); free(s);

@@ -22,6 +22,7 @@ priv fn mcp_publish(mut m: Mcp) {
     for s in m.servers { if s.phase is .Initializing | .Listing { return } }
     let used = std.Set.new<str>()
     for s in mut m.servers {
+        s.tools.sort_by { a, b => a.name.cmp(b.name) }
         let prefix = "mcp__${s.label}__"
         for tool in mut s.tools {
             let stem = "$prefix${mcp_normalize(tool.name, 64 - prefix.len)}"

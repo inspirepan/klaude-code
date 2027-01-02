@@ -29,8 +29,10 @@ test "retrieval cache expiration, updates and FIFO eviction" {
         assert Cache.get("1", 2) == .Some("val 1")
         assert Cache.get("100", 2) == .Some("val 100")
         Cache.set("2", "changed", 3)
-        assert Cache.get("1", 3) is .None
+        assert Cache.get("1", 3) == .Some("val 1")
+        assert Cache.get("2", 3) == .Some("changed")
         Cache.set("101", "val 101", 3)
+        assert Cache.get("1", 3) is .None
         assert Cache.get("2", 3) == .Some("changed")
         Cache.set("102", "val 102", 3)
         assert Cache.get("2", 3) is .None

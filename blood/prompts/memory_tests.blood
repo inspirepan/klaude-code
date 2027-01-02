@@ -125,3 +125,29 @@ test "prompts prefer valid memory summaries, isolate colliding projects and skip
         assert prompt_auto_sources(home, a, index).len() == 2
     }
 }
+
+test "prompts auto memory shares main repository scope across linked worktrees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let repo = tmp.join("repo")?
+        let wt = tmp.join("worktrees/feat")?
+        std.sys.Fs.make_dir_all("$repo/.git/worktrees/feat")?
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text("$wt/.git", "gitdir: $repo/.git/worktrees/feat\n")?
+        std.sys.write_text("$repo/.git/worktrees/feat/commondir", "../..\n")?
+        std.sys.write_text("$repo/.git/worktrees/feat/gitdir", "$wt/.git\n")?
+        let main_mem = auto_memory_path(home, repo)
+        let wt_mem = auto_memory_path(home, wt)
+        assert main_mem == wt_mem
+        let dir = std.path.parent(main_mem)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(main_mem, "shared repo rule\n")?
+        let tracker = json.obj([])
+        let attached = memory(mut tracker, home, wt, [])
+        assert prompt_join_parts(attached).contains("shared repo rule")
+        let roots = kc.git_worktrees(wt)
+        assert roots.contains(kc.resolve(repo)) && roots.contains(kc.resolve(wt))
+    }
+}

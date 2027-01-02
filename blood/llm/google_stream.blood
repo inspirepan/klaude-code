@@ -7,22 +7,81 @@ priv fn llm_generated_id(s: Stream, tag: str) -> str needs { std.sys.Clock } {
     "${std.text.fmt_hex_u64(first, 16)}${std.text.fmt_hex_u64(second, 16)}"
 }
 
+priv enum GooglePathPart { Field(str), Index(u64) }
+
+priv fn llm_google_parse_path(path: str) -> Vec<GooglePathPart> {
+    let parts: Vec<GooglePathPart> = []
+    if !path.starts_with("$$") { return parts }
+    let i: u64 = 1
+    while i < path.len {
+        let ch = path.byte(i)
+        if ch == '.' {
+            i += 1
+            let start = i
+            while i < path.len && path.byte(i) != '.' && path.byte(i) != '[' { i += 1 }
+            if i == start { return [] }
+            parts.push(.Field(path[start..i].clone()))
+        } else if ch == '[' {
+            i += 1
+            let start = i
+            while i < path.len && path.byte(i) != ']' { i += 1 }
+            if i >= path.len || i == start { return [] }
+            let raw = path[start..i]
+            if (raw.starts_with("'") && raw.ends_with("'") && raw.len >= 2)
+                || (raw.starts_with("\"") && raw.ends_with("\"") && raw.len >= 2) {
+                parts.push(.Field(raw[1..raw.len - 1].clone()))
+            } else {
+                let parsed: Option<u64> = try raw.parse_u64()
+                let .Some(idx) = parsed else { return [] }
+                parts.push(.Index(idx))
+            }
+            i += 1
+        } else { return [] }
+    }
+    parts
+}
+
+priv fn llm_google_set(node: std.json.Value, parts: Vec<GooglePathPart>, depth: u64, value: std.json.Value, append: bool) -> std.json.Value {
+    if depth >= parts.len() {
+        if append && value.as_str() is .Some(chunk) {
+            let text = node.as_str() ?? ""
+            text.push(chunk)
+            return json.s(text)
+        }
+        return value.clone()
+    }
+    match parts[depth] {
+        .Field(key) => {
+            let obj = if node.is_object() { node } else { json.obj([]) }
+            let next = llm_google_set(json.get(obj, key), parts, depth + 1, value, append)
+            json.set(mut obj, key, next)
+            obj
+        },
+        .Index(idx) => {
+            let items = if node.is_array() { json.items(node) } else { [] }
+            let need = idx + 1
+            if items.len() < need {
+                items.reserve(need - items.len())
+                while items.len() < need { items.push(.Null) }
+            }
+            items[idx] = llm_google_set(items[idx].clone(), parts, depth + 1, value, append)
+            json.arr(items)
+        },
+    }
+}
+
 priv fn llm_google_partial(mut call: LlmCall, partial: std.json.Value) {
     let path = llm_either(partial, "jsonPath", "json_path").as_str() ?? ""
-    if !path.starts_with("$$.") || path.len < 3 || strings.contains_any(path, ["[", "]"]) { return }
-    let key = path[2..path.len].clone()
+    let parts = llm_google_parse_path(path)
+    if parts.is_empty() { return }
     let value = llm_either(partial, "stringValue", "string_value")
     if value is .Null { value = llm_either(partial, "numberValue", "number_value") }
     if value is .Null { value = llm_either(partial, "boolValue", "bool_value") }
-    if json.bool(call.paths, key) && value.as_str() is .Some(chunk) {
-        let text = json.str(call.params, key)
-        text.push(chunk)
-        value = json.s(text)
-    }
-    json.set(mut call.params, key, value)
+    let append = json.bool(call.paths, path)
+    call.params = llm_google_set(call.params, parts, 0, value, append)
     if llm_either(partial, "willContinue", "will_continue").as_bool() ?? false {
-        json.set(mut call.paths, key, json.b(true))
-    } else { json.remove(mut call.paths, key) }
+        json.set(mut call.paths, path, json.b(true))
+    } else { json.remove(mut call.paths, path) }
 }
 
 priv fn llm_google_commit(mut s: Stream, slot: u64) {
@@ -123,4 +182,19 @@ priv fn llm_google_chunk(mut s: Stream, event: std.json.Value) needs { std.sys.C
         if call.is_object() { llm_google_call(mut s, call, signature) }
     }
     if stop != "" { llm_terminal(mut s, stop) }
+}
+
+test "Gemini streaming partialArgs builds nested objects and arrays with continuation" {
+    let call = LlmCall { index: 0 }
+    for raw in [
+        r#"{"jsonPath":"$.config.host","stringValue":"api.","willContinue":true}"#,
+        r#"{"jsonPath":"$.config.host","stringValue":"example.com","willContinue":false}"#,
+        r#"{"jsonPath":"$.items[0].name","stringValue":"alpha"}"#,
+        r#"{"jsonPath":"$.items[1].count","numberValue":3}"#,
+        r#"{"jsonPath":"$.flags[0]","boolValue":true}"#,
+    ] {
+        llm_google_partial(mut call, json.parse(raw))
+    }
+    assert call.params == json.parse(r#"{"config":{"host":"api.example.com"},"items":[{"name":"alpha"},{"count":3}],"flags":[true]}"#)
+    assert call.paths.len() == 0
 }

@@ -114,30 +114,50 @@ priv fn file_notebook(content: str) -> str fails { FileError } {
     std.text.join(parts, "\n\n")
 }
 
-pub fn file_pdf_text(data: [u8]) -> str fails { pdf.Error } {
+pub fn file_pdf_pages(data: [u8], offset: u64 = 1, limit: Option<u64> = .None) -> str fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages(data, mut doc)?
+    let total = pages.len()
+    let start_page = std.num.max(1u64, offset)
+    if total > 0 && start_page > total {
+        return "PDF has $total pages; requested offset $start_page is past the end."
+    }
+    let from = start_page - 1
+    let to = match limit {
+        .Some(0) => from,
+        .Some(n) => std.num.min(total, from.saturating_add(n)),
+        .None => total,
+    }
+    let selected = pages.slice(from, to)
     let bytes = std.bytes.Bytes.new()
-    pdf.extract_all_text(data, mut doc, pages.view_of(), mut bytes)?
+    if !selected.is_empty() { pdf.extract_all_text(data, mut doc, selected.view_of(), mut bytes)? }
     let text = bytes.into_str_lossy()
     let out = ""
     let start: u64 = 0
-    for n in 0..pages.len() {
+    for n in 0..selected.len() {
         let end = text.find_byte_in(start, text.len, 12)
         if n > 0 { out.push("\n\n") }
-        out.push("--- Page ${n + 1} ---\n")
+        out.push("--- Page ${from + n + 1} ---\n")
         let stop = if end > start && text.byte(end - 1) == 10 { end - 1 } else { end }
         out.push(text[start..stop])
         start = std.num.min(text.len, end + 1)
     }
+    if (offset > 1 || limit.is_some()) && to < total {
+        if out != "" { out.push("\n\n") }
+        out.push("[Showing pages $start_page-$to of $total. Use offset=${to + 1} to read more.]")
+    }
     out
 }
 
-priv fn file_read_document(path: str, st: std.sys.Stat, kind: str, budget: u64, mut tracker: std.json.Value) -> FileReply
+pub fn file_pdf_text(data: [u8]) -> str fails { pdf.Error } {
+    file_pdf_pages(data, 1, .None)?
+}
+
+priv fn file_read_document(path: str, st: std.sys.Stat, kind: str, offset: u64, limit: Option<u64>, budget: u64, mut tracker: std.json.Value) -> FileReply
     needs { std.sys.Fs } fails { FileError, std.sys.IoError } {
     let content = if kind == "PDF" {
         let data = std.sys.Fs.read_regular_bounded(path, pdf.MAX_FILE_SIZE)?
-        file_pdf_text(data.view_of()) ?? fail file_problem("Failed to read PDF: invalid or unsupported PDF document")
+        file_pdf_pages(data.view_of(), offset, limit) ?? fail file_problem("Failed to read PDF: invalid or unsupported PDF document")
     } else {
         let text = std.sys.Fs.read_text(path) ?? fail file_problem("Failed to read notebook: cannot read UTF-8 text")
         file_notebook(text)?
@@ -179,7 +199,7 @@ priv fn file_read_page(r: ReadRequest, mut tracker: std.json.Value) -> FileReply
     let ext = (std.path.extension(r.path) ?? "").lower()
     if ext == "pdf" || ext == "ipynb" {
         let kind = if ext == "pdf" { "PDF" } else { "Notebook" }
-        return file_read_document(r.path, r.st, kind, r.budget, mut tracker)?
+        return file_read_document(r.path, r.st, kind, r.offset, r.limit, r.budget, mut tracker)?
     }
     file_read_text(r.path, r.st, r.offset, r.limit, r.budget, mut tracker, r.cap)?
 }

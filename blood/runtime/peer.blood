@@ -19,7 +19,7 @@ pub fn Live.update_team(mut live: Live, i: u64) needs { std.sys.Fs } {
     for other in live.chats {
         if other.closing || other.session.id == c.session.id { continue }
         let .Some(child) = other.jobs.child else { continue }
-        let sibling = owner != "" && child.owner == owner && other.session.cwd == c.session.cwd
+        let sibling = owner != "" && child.owner == owner
         if !sibling && child.owner != c.session.id { continue }
         let short = strings.truncate(other.session.id, 8, "")
         let label = strings.truncate(std.text.join(child.description.split_whitespace(), " "), 72, "…")

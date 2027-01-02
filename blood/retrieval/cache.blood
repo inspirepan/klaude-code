@@ -52,15 +52,15 @@ priv fn retrieval_cache_get(mut store: RetrievalStore, key: str, now: u64) -> Op
 }
 
 priv fn retrieval_cache_set(mut store: RetrievalStore, key: str, text: str, now: u64) {
-    if store.entries.len() >= RETRIEVAL_CACHE_SIZE {
-        let _ = store.entries.remove(0) ?? return
-    }
     for entry in mut store.entries {
         if entry.key == key {
             entry.text = text.clone()
             entry.saved = now
             return
         }
+    }
+    if store.entries.len() >= RETRIEVAL_CACHE_SIZE {
+        let _ = store.entries.remove(0) ?? return
     }
     store.entries.push(RetrievalEntry { key: key.clone(), text: text.clone(), saved: now })
 }

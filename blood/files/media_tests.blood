@@ -135,6 +135,12 @@ test "file Read PDF keeps page breaks and empty pages, and reports invalid docum
         assert json.str(result, "status") == "success"
         assert json.str(result, "output_text") == "[PDF] book.pdf\n\n--- Page 1 ---\nFirst page\n\n--- Page 2 ---\n\n\n--- Page 3 ---\nLast page"
         assert json.has(tracker, path) && json.get(json.get(tracker, path), "content_sha256").is_null()
+        let paged = file_call("Read", json.obj([("file_path", json.s("book.pdf")), ("offset", json.u(2)), ("limit", json.u(1))]), root, mut tracker)
+        assert json.str(paged, "output_text") == "[PDF] book.pdf\n\n--- Page 2 ---\n\n\n[Showing pages 2-2 of 3. Use offset=3 to read more.]"
+        let tail = file_call("Read", json.obj([("file_path", json.s("book.pdf")), ("offset", json.u(3))]), root, mut tracker)
+        assert json.str(tail, "output_text") == "[PDF] book.pdf\n\n--- Page 3 ---\nLast page"
+        let past = file_call("Read", json.obj([("file_path", json.s("book.pdf")), ("offset", json.u(5))]), root, mut tracker)
+        assert json.str(past, "output_text").contains("has 3 pages")
         std.sys.Env.Test.set("KLAUDE_READ_MAX_CHARS", "14")
         let short = file_call("Read", args, root, mut tracker)
         assert json.str(short, "output_text") == "[PDF] book.pdf\n\n--- Page 1 ---\n\n... (content truncated due to size limit)"

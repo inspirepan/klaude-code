@@ -113,13 +113,13 @@ priv fn web_api(mut state: WebState, endpoint: str, sid: str, raw: str, headers:
     if endpoint == "file" { return web_image(session, state.home, path, headers) }
     if endpoint == "system-context" { return web_context(mut state.contexts, session, state.home) }
 
-    web_refresh(mut state.ledger, session.dir)
+    let slot = web_ledger_index(mut state.ledgers, session.dir)
     let clamped = std.num.clamp(limit, 1, 2000).to_u64()
     match endpoint {
-        "meta" => web_json(web_meta(session, state.ledger.events.len())),
-        "history" => web_history(id, state.ledger, before, after, clamped),
-        "children" => web_json(web_children(id, state.ledger)),
-        "search" => web_search(id, state.ledger, q, clamped),
+        "meta" => web_json(web_meta(session, state.ledgers[slot].events.len())),
+        "history" => web_history(id, state.ledgers[slot], before, after, clamped),
+        "children" => web_json(web_children(id, state.ledgers[slot])),
+        "search" => web_search(id, state.ledgers[slot], q, clamped),
         _ => web_error(404, "Not Found"),
     }
 }

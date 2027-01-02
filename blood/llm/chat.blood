@@ -99,28 +99,32 @@ priv fn llm_chat_message(role: str, content: std.json.Value) -> std.json.Value {
     json.obj([("role", json.s(role)), ("content", content.clone())])
 }
 
-priv fn llm_chat_cache(mut messages: Vec<std.json.Value>, system: bool) {
+priv fn llm_chat_cache(mut messages: Vec<std.json.Value>, system: bool, retention: str) {
+    if retention == "none" { return }
     for offset in 0..messages.len() {
         let i = messages.len() - offset - 1
         let role = json.str(messages[i], "role")
         if (system && role != "system") || (!system && role != "user" && role != "tool") { continue }
         let content = json.array(messages[i], "content")
-        let n = content.len()
-        if n > 0 && json.str(content[n - 1], "type") == "text" {
-            llm_cache(mut content[n - 1], "short")
-            json.set(mut messages[i], "content", json.arr(content))
+        let j = content.len()
+        while j > 0 {
+            j -= 1
+            if json.str(content[j], "type") == "text" {
+                llm_cache(mut content[j], retention)
+                json.set(mut messages[i], "content", json.arr(content))
+                return
+            }
         }
-        return
     }
 }
 
-priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: bool) -> std.json.Value {
+priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: bool, retention: str) -> std.json.Value {
     let claude = router && id.starts_with("anthropic/claude")
     let messages: Vec<std.json.Value> = []
     if claude {
         for section in kc.llm_system_parts(system) {
             let block = llm_text(section)
-            llm_cache(mut block, "short")
+            llm_cache(mut block, retention)
             messages.push(llm_chat_message("system", json.arr([block])))
         }
     } else {
@@ -159,8 +163,8 @@ priv fn llm_chat_history(history: Vec<LlmInput>, system: str, id: str, router: b
         }
     }
     messages.append_move(move pending)
-    if cache_history { llm_chat_cache(mut messages, true) }
-    if claude { llm_chat_cache(mut messages, false) }
+    if cache_history { llm_chat_cache(mut messages, true, retention) }
+    if claude { llm_chat_cache(mut messages, false, retention) }
     json.arr(messages)
 }
 
@@ -271,6 +275,6 @@ priv fn llm_chat(model: std.json.Value, system: str, history: Vec<LlmInput>, too
         }
     }
     json.set(mut body, "tools", llm_openai_tools(tools, true, false))
-    json.set(mut body, "messages", llm_chat_history(history, system, id, router))
+    json.set(mut body, "messages", llm_chat_history(history, system, id, router, json.str(model, "cache_retention")))
     body
 }

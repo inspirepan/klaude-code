@@ -146,11 +146,26 @@ pub fn search(home: str, cwd: str, target: str, terms: Vec<str>, limit: u64, reb
     let db = Index { handle: KcIndex.open(path, 2), buffer: Vec.zeroed_u8(4096) }
     if !db.available() { fail HistoryError { message: "Cannot open search.db. Check permissions and SQLite FTS5 trigram support." } }
     defer db.close()
+    let repo = if selected == "" && cwd != "" { kc.git_common_root(cwd) } else { "" }
+    let work_roots = Map<str, str>.new()
     for row in rows {
         let id = json.str(row, "id")
         let work = json.str(row, "work_dir")
-        let include = if selected != "" { id == selected } else { cwd == "" || std.path.normalize(work) == cwd }
-        if !include || mode == .Sessions && (!is_root(row) || json.bool(row, "archived")) { let _ = db.get(id, ""); continue }
+        let matched = if selected != "" { id == selected }
+            else if cwd == "" || std.path.normalize(work) == cwd { true }
+            else if repo != "" {
+                let stored_repo = json.str(row, "repo_root")
+                if stored_repo != "" { stored_repo == repo }
+                else {
+                    let cached = if (try work_roots.get(work)) is .Ok(v) { v } else {
+                        let resolved = kc.git_common_root(work)
+                        work_roots.insert(work.clone(), resolved.clone())
+                        resolved
+                    }
+                    cached == repo
+                }
+            } else { false }
+        if !matched || mode == .Sessions && (!is_root(row) || json.bool(row, "archived")) { let _ = db.get(id, ""); continue }
         let directory = dir(home, work, id)
         if directory == "" { continue }
         let path = "$directory/events.jsonl"

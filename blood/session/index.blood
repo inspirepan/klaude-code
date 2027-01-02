@@ -62,7 +62,7 @@ pub fn summary(meta: std.json.Value, fallback_id: str, now: f64) -> std.json.Val
     json.set(mut row, "todos", session_todos(meta))
     json.set(mut row, "file_change_summary", session_file_summary(meta))
     json.set(mut row, "runtime", runtime(meta))
-    for key in ["title", "model_name", "model_config_name", "name", "group", "agent_type", "spawn_kind", "parent_session_id"] {
+    for key in ["title", "model_name", "model_config_name", "name", "group", "agent_type", "spawn_kind", "parent_session_id", "repo_root"] {
         if !json.get(row, key).is_str() { json.remove(mut row, key) }
     }
     row
@@ -72,7 +72,7 @@ priv fn session_catalog_row(dir: str, fallback_id: str, now: f64) -> std.json.Va
     let raw = read_header(dir)
     if !raw.is_object() { return .Null }
     let slim = std.json.object()
-    for key in ["id", "work_dir", "created_at", "updated_at", "archived", "deleted_at", "title", "name",
+    for key in ["id", "work_dir", "repo_root", "created_at", "updated_at", "archived", "deleted_at", "title", "name",
                 "model_name", "model_config_name", "group", "agent_type", "parent_session_id", "spawn_kind",
                 "messages_count", "unattended", "todos", "usage_summary"] {
         if raw.get_view(key) is .Some(v) { slim.push(key, v) }

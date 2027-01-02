@@ -483,3 +483,31 @@ test "independent ChatGPT siblings can route a shared prompt without sharing ses
         assert json.str(json.get(request, "headers"), "x-client-request-id") == sid
     }
 }
+
+test "cache_retention controls Anthropic tools, OpenRouter image fallback and Responses key" {
+    let spec = json.parse(r#"{"name":"Read","description":"read","input_schema":{"type":"object","properties":{}}}"#)
+    let claude = llm_test_model("anthropic", "claude-opus-5-5")
+    json.set(mut claude, "cache_retention", json.s("long"))
+    let body = json.get(llm_test_request(claude, "sys", [llm_test_message("user", [llm_text("hi")])], [spec.clone()]), "body")
+    assert json.str(json.get(json.array(body, "tools")[0], "cache_control"), "ttl") == "1h"
+    json.set(mut claude, "cache_retention", json.s("none"))
+    let disabled = json.get(llm_test_request(claude, "sys", [llm_test_message("user", [llm_text("hi")])], [spec.clone()]), "body")
+    assert !json.has(json.array(disabled, "tools")[0], "cache_control")
+    let router = llm_test_model("openrouter", "anthropic/claude-opus-4.7")
+    json.set(mut router, "cache_retention", json.s("long"))
+    let msg = llm_test_message("user", [llm_text("caption"), llm_test_image(llm_png())])
+    let rbody = json.get(llm_test_request(router, "sys", [msg.clone()], []), "body")
+    let rmsgs = json.array(rbody, "messages")
+    assert json.str(json.get(json.array(rmsgs[0], "content")[0], "cache_control"), "ttl") == "1h"
+    assert json.str(json.get(json.array(rmsgs[1], "content")[0], "cache_control"), "ttl") == "1h"
+    json.set(mut router, "cache_retention", json.s("none"))
+    let rnone = json.get(llm_test_request(router, "sys", [msg], []), "body")
+    for item in json.array(rnone, "messages") {
+        for part in json.array(item, "content") { assert !json.has(part, "cache_control") }
+    }
+    let resp = llm_test_model("responses", "gpt-6.3-astra")
+    json.set(mut resp, "prompt_cache_key", json.s("k"))
+    json.set(mut resp, "cache_retention", json.s("none"))
+    let rresp = json.get(llm_test_request(resp, "sys", [llm_test_message("user", [llm_text("hi")])], []), "body")
+    assert !json.has(rresp, "prompt_cache_key")
+}

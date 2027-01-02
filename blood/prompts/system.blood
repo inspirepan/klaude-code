@@ -111,7 +111,11 @@ priv fn prompt_environment(model: std.json.Value, work_dir: str, dedicated: bool
         if date == "" { date = kc.iso()[0..10].clone() }
         let display = work_dir.clone()
         if !kc.is_dir(work_dir) { display.push(" (not found)") }
-        else if (std.sys.Fs.list(work_dir) ?? []).is_empty() { display.push(" (empty)") }
+        else {
+            let empty = if json.has(model, "baseline_empty") { json.bool(model, "baseline_empty") }
+                else { (std.sys.Fs.list(work_dir) ?? []).is_empty() }
+            if empty { display.push(" (empty)") }
+        }
         lines.push("<env>")
         lines.push("Working directory: $display")
         lines.push("Today's Date: $date")

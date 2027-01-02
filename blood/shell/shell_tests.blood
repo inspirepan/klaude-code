@@ -42,11 +42,12 @@ test "shell policy mirrors the deletion checks without executing commands" {
         std.sys.Fs.symlink("a dir", tmp.join("link")?)?
         std.sys.Fs.symlink("..", tmp.join("outside")?)?
         for cmd in ["ls", "rm", "rm file", "rm -Rf 'a dir'", "rm -r a\\ dir", "trash file",
+                    r#"trash file; code=$?; echo $code"#, "rm file && echo ok",
                     "true && rm /a", "RM /a", "/bin/rm /a"] {
             assert rejection(cmd, tmp.path()) == ""
         }
         for cmd in ["", "  ", "rm /abs", "trash ~/file", "rm *", "rm a/", "rm -R link", "rm ../escape",
-                    "trash outside/file", "rm --recursive missing", "rm -- /abs", "rm /abs | cat"] {
+                    "trash outside/file", "rm --recursive missing", "rm -- /abs", "rm /abs | cat", "trash /abs; echo ok"] {
             assert rejection(cmd, tmp.path()) != ""
         }
     }

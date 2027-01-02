@@ -125,3 +125,33 @@ test "context protects a skill result whose call sits on the signed boundary" {
         assert hygiene(rows, "/", true).saved_chars == 0
     }
 }
+
+test "context prunes offloaded tool results even across Anthropic signed turns while keeping writes intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Fs.write_atomic("/out", "saved")?
+        std.sys.Fs.write_atomic("/web", "saved")?
+        let bash_out = "<system-reminder>Output truncated due to length. Full output saved to: /out </system-reminder>\n\n${std.text.repeat("b", 9000)}"
+        let web_out = "[Full content saved to /web]\n\n${std.text.repeat("w", 9000)}"
+        let rows: Vec<std.json.Value> = []
+        ctx_test_batch(mut rows, "a", "Bash", json.obj([]), bash_out, "success")
+        ctx_test_batch(mut rows, "b", "WebFetch", json.obj([]), web_out, "success")
+        for id in ["recent", "latest"] {
+            ctx_test_batch(mut rows, id, "Bash", json.obj([]), "small", "success")
+            let idx = rows.len() - 2
+            let data = json.get(rows[idx], "data")
+            let parts = json.array(data, "parts")
+            parts.push(json.parse(r#"{"type":"thinking_signature","signature":"sig","format":"anthropic"}"#))
+            json.set(mut data, "parts", json.arr(parts))
+            rows[idx] = ctx_test_row("AssistantMessage", data)
+        }
+        let result = hygiene(rows, "/", true)
+        assert result.saved_chars >= 16000
+        assert json.str(result.messages[1], "output_text") == "[Full tool output saved to: /out]"
+        assert json.str(result.messages[3], "output_text") == "[Full tool output saved to: /web]"
+        assert json.str(result.messages[5], "output_text") == "small"
+        rows.append_cloned(result.entries)
+        let replayed = project(rows, -1)
+        assert json.str(replayed[1], "output_text") == "[Full tool output saved to: /out]"
+        assert json.str(replayed[3], "output_text") == "[Full tool output saved to: /web]"
+    }
+}

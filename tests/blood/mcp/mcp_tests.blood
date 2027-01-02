@@ -59,24 +59,24 @@ test "MCP stdio initializes, handles peer requests, pages and uses original name
         assert tools.len() == 4
         assert !json.arr(tools).encode().contains(MCP_TEST_SECRET)
         assert json.keys(tools[0]).len() == 4
-        assert json.str(tools[0], "name") == MCP_TEST_TOOL
-        assert json.str(tools[0], "type") == "function"
-        assert json.str(tools[0], "description") == "测试 t3"
-        assert json.str(json.get(tools[0], "input_schema"), "type") == "object"
-        assert json.str(tools[1], "name") == "${MCP_TEST_TOOL}_2"
-        assert json.str(tools[2], "name").len == 64 && json.str(tools[3], "name").len == 64
-        assert json.str(tools[2], "name") != json.str(tools[3], "name")
+        assert json.str(tools[0], "name").len == 64 && json.str(tools[1], "name").len == 64
+        assert json.str(tools[0], "name") != json.str(tools[1], "name")
+        assert json.str(tools[2], "name") == MCP_TEST_TOOL
+        assert json.str(tools[2], "type") == "function"
+        assert json.str(tools[2], "description") == "测试 t3"
+        assert json.str(json.get(tools[2], "input_schema"), "type") == "object"
+        assert json.str(tools[3], "name") == "${MCP_TEST_TOOL}_2"
         let args = json.parse(r#"{"query":"one\ntwo","command":"/not/an/executable","value":{"n":2}}"#)
         let reply = mcp_test_call(mut m, MCP_TEST_TOOL, args)
         assert json.str(reply, "role") == "tool"
         assert json.str(reply, "status") == "success"
         assert json.str(reply, "tool_name") == MCP_TEST_TOOL
         let out = json.parse(json.str(reply, "output_text"))
-        assert json.str(out, "name") == "read.file"
+        assert json.str(out, "name") == "read-file"
         assert json.get(out, "values") == args
         assert json.u64(out, "calls") == 1
-        let second = mcp_test_call(mut m, json.str(tools[1], "name"), args)
-        assert json.str(json.parse(json.str(second, "output_text")), "name") == "read-file"
+        let second = mcp_test_call(mut m, json.str(tools[3], "name"), args)
+        assert json.str(json.parse(json.str(second, "output_text")), "name") == "read.file"
         assert !std.sys.Fs.exists(tmp.join("SHOULD_NOT_EXIST")?)?
         close(mut m)
         assert std.sys.Fs.read_text(tmp.join("t3.closed")?)? == "eof"

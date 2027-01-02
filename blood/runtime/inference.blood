@@ -42,18 +42,29 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     json.set(mut model, "work_dir", json.s(c.session.cwd))
     json.set(mut model, "session_id", json.s(c.session.id))
     json.set(mut model, "prompt_cache_key", json.get(c.session.meta, "prompt_cache_key"))
-    if c.surface == .Child && !json.bool(json.get(c.session.meta, "sub_agent_state"), "fork_context") {
+    let fork_child = c.surface == .Child && json.bool(json.get(c.session.meta, "sub_agent_state"), "fork_context")
+    if c.surface == .Child && !fork_child {
         json.set(mut model, "independent_agent", json.b(true))
     }
     json.set(mut model, "image_watermark", json.get(c.session.meta, "image_watermark"))
     json.set(mut model, "unattended", json.b(json.bool(c.session.meta, "unattended")))
     json.set(mut model, "allow_user_interaction", json.b(c.acp.sid == "" || c.acp.client.forms))
+    if !json.has(c.session.meta, "baseline_empty") && kc.is_dir(c.session.cwd) {
+        let empty = (std.sys.Fs.list(c.session.cwd) ?? []).is_empty()
+        json.set(mut c.session.meta, "baseline_empty", json.b(empty))
+        c.session.dirty = true
+    }
+    if json.has(c.session.meta, "baseline_empty") {
+        json.set(mut model, "baseline_empty", json.get(c.session.meta, "baseline_empty"))
+    }
+    let prompt_agent = if fork_child { "main" } else { c.session.agent.clone() }
     if c.run.prompt.system == "" {
         json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
-        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd)
+        c.run.prompt.system = prompts.system_prompt(model, prompt_agent, c.session.home, c.session.cwd)
     }
-    c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.tool_templates)
+    c.run.prompt.tools = prompts.configured_tools(model, prompt_agent, c.tool_templates)
     if c.surface == .Acp { c.run.prompt.tools.append_cloned(mcp.tools(c.acp.mcp)) }
+    else if fork_child && !c.acp.fork_mcp_tools.is_empty() { c.run.prompt.tools.append_cloned(c.acp.fork_mcp_tools) }
     model
 }
 

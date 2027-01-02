@@ -251,6 +251,10 @@ pub fn Live.launch(mut live: Live, mut locks: sessions.Locks, i: u64, state: Chi
         if error != "" { fail live.chats[i].launch_failed(index, error, checkout) }
         let acp = live.chats[i].acp.sid.clone()
         live.chats[j].acp.sid = acp
+        if state.context is .Fork {
+            live.chats[j].acp.fork_mcp_tools = if live.chats[i].surface == .Acp { mcp.tools(live.chats[i].acp.mcp) }
+                else { live.chats[i].acp.fork_mcp_tools.clone() }
+        }
     }
     if resume == "" {
         if state.context is .Fork {
@@ -301,6 +305,16 @@ pub fn Live.agent_tool(mut live: Live, mut locks: sessions.Locks, i: u64, args: 
     -> std.json.Value needs { Engine } {
     let state = child_request(live.chats[i], call_index, args, live.settings.config) catch {
         err => return tool_error(err.message)
+    }
+    if state.name != "" {
+        let owner = live.chats[i].session.id
+        for other in live.chats {
+            if other.closing { continue }
+            let .Some(child) = other.jobs.child else { continue }
+            if child.owner == owner && json.str(other.session.meta, "name") == state.name {
+                return tool_error("Team name '${state.name}' is already in use by an active sub-agent.")
+            }
+        }
     }
     let index = live.launch(mut locks, i, state) catch {
         err => return tool_error("Failed to run sub-agent: ${err.message}")

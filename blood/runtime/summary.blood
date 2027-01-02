@@ -302,7 +302,7 @@ priv fn Chat.summary_growth(c: Chat) -> u64 {
     ctx.estimate(sessions.messages(c.session.history.slice(stats.line, c.session.history.len())))
 }
 
-priv const SUMMARY_GRACE_NS: u64 = 180_000_000
+priv const SUMMARY_GRACE_NS: u64 = 1_500_000_000
 
 pub fn Chat.summary_grace_active(c: Chat) -> bool needs { std.sys.Clock } {
     if !c.aux.summary.client.active() { return false }

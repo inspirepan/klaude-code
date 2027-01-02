@@ -40,15 +40,24 @@ priv fn prompt_memory_sources(home: str, work_dir: str) -> Vec<PromptMemory> nee
     sources
 }
 
-pub fn auto_memory_path(home: str, work_dir: str) -> str needs { std.sys.Fs } {
+priv fn prompt_auto_scope(work_dir: str) -> str needs { std.sys.Fs } {
     let path = kc.resolve(work_dir)
-    let key = path.trim_matches("/").replace("/", "-")
+    let repo = kc.git_common_root(path)
+    if repo != "" { repo } else { path }
+}
+
+priv fn prompt_auto_path_for(home: str, scope: str) -> str needs { std.sys.Fs } {
+    let key = scope.trim_matches("/").replace("/", "-")
     let base = std.path.join("$home/.klaude/projects", key)
     let dir = "$base/memory"
     let state = json.parse(std.sys.Fs.read_text("$dir/consolidation_state.json") ?? "")
     let owner = json.str(state, "work_dir")
-    if owner != "" && owner != path { dir.push("/ws_${kc.sha256(path)[0..12]}") }
+    if owner != "" && owner != scope { dir.push("/ws_${kc.sha256(scope)[0..12]}") }
     "$dir/MEMORY.md"
+}
+
+pub fn auto_memory_path(home: str, work_dir: str) -> str needs { std.sys.Fs } {
+    prompt_auto_path_for(home, prompt_auto_scope(work_dir))
 }
 
 priv fn prompt_claude_memory(home: str, work_dir: str) -> str needs { std.sys.Fs } {
@@ -56,15 +65,29 @@ priv fn prompt_claude_memory(home: str, work_dir: str) -> str needs { std.sys.Fs
     "$home/.claude/projects/$key/memory/MEMORY.md"
 }
 
+priv fn prompt_extra_auto_paths(home: str, work_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = kc.resolve(work_dir)
+    let scope = prompt_auto_scope(work_dir)
+    let out: Vec<str> = [prompt_claude_memory(home, scope)]
+    if scope != path {
+        out.push(prompt_auto_path_for(home, path))
+        out.push(prompt_claude_memory(home, path))
+    }
+    out
+}
+
 pub fn memory_paths(home: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
     let user: Vec<str> = []
     let project: Vec<str> = []
+    let seen = std.Set.new<str>()
     for source in move prompt_memory_sources(home, work_dir) {
         if source.instruction == PROMPT_USER_MEMORY_INSTRUCTION { user.push(move source.path) }
         else { project.push(move source.path) }
     }
-    for path in [auto_memory_path(home, work_dir), prompt_claude_memory(home, work_dir)] {
-        if kc.is_file(path) { project.push(path.clone()) }
+    let candidates: Vec<str> = [auto_memory_path(home, work_dir)]
+    candidates.append_cloned(prompt_extra_auto_paths(home, work_dir))
+    for path in candidates {
+        if kc.is_file(path) && seen.insert(kc.resolve(path)) { project.push(path.clone()) }
     }
     if user.is_empty() && project.is_empty() { return json.obj([]) }
     json.obj([("user", prompt_string_array(user)), ("project", prompt_string_array(project))])
@@ -88,7 +111,9 @@ priv fn prompt_auto_sources(home: str, work_dir: str, index: str) -> Vec<PromptM
         let _ = seen.insert(kc.resolve(summary))
         let _ = seen.insert(kc.resolve(index))
     } else if prompt_expired_index(dir, index) { let _ = seen.insert(kc.resolve(index)) }
-    for path in [index.clone(), prompt_claude_memory(home, work_dir)] {
+    let candidates: Vec<str> = [index.clone()]
+    candidates.append_cloned(prompt_extra_auto_paths(home, work_dir))
+    for path in candidates {
         if !kc.is_file(path) || !seen.insert(kc.resolve(path)) { continue }
         sources.push(PromptMemory { path: path.clone(), instruction: PROMPT_AUTO_MEMORY_INSTRUCTION, automatic: true })
     }
