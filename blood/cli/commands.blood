@@ -75,11 +75,7 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if action is .Line(line) && line.trim() == "" { tui.open_tasks(mut ui) }
             else { queue_task_command(mut live.chats[i], action) }
         }
-        .Swarm(action) => match action {
-            .Panel => tui.open_swarm(mut ui)
-            .Inspect(name) => tui.swarm_member_output(mut ui, name, "")
-            _ => tui.swarm_notice(mut ui, "")
-        }
+        .Swarm(action) => ui_swarm(mut live, mut locks, i, mut ui, action)
         .Compact(args) => { let _ = live.chats[i].request_compact(live.settings.config, args) }
         .Grill { text, images } => {
             let input = runtime.chat_text(prompts.grill(text))
@@ -104,6 +100,79 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
         .Providers(settings) => ui_manage_providers(mut live, i, settings)
         .Subagent { target, selector } => ui_subagent(mut live, i, target, selector)
         .Foreground(program) => ui_run_program(mut live, i, mut ui, mut editor, program)
+    }
+}
+
+priv fn ui_swarm(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, action: tui.SwarmCommand) needs { App } {
+    match action {
+        .Start(goal) => {
+            let trimmed = goal.trim()
+            let error = live.swarm_activate(i, trimmed)
+            if error != "" { live.chats[i].notify(error, true); return }
+            display_swarm(mut live, mut ui, i)
+            if trimmed == "" {
+                live.chats[i].notify("swarm mode enabled. run /swarm <goal> to start or /swarm panel to open the board.")
+                return
+            }
+            let input = runtime.chat_text(prompts.swarm_coordinator(trimmed))
+            let send_err = live.chats[i].offer(move input, false, kc.id())
+            if send_err != "" { live.chats[i].notify(send_err, true) }
+        }
+        .Panel => {
+            display_swarm(mut live, mut ui, i)
+            tui.open_swarm(mut ui)
+        }
+        .Refresh => {
+            display_swarm(mut live, mut ui, i)
+            tui.swarm_notice(mut ui, "refreshed")
+        }
+        .Post(body) => {
+            let error = live.swarm_user_post(mut locks, i, body)
+            display_swarm(mut live, mut ui, i)
+            if error != "" {
+                tui.swarm_notice(mut ui, error)
+                live.chats[i].notify(error, true)
+            } else {
+                tui.swarm_notice(mut ui, "posted to swarm board")
+            }
+        }
+        .Kill(name) => {
+            let error = live.swarm_user_kill(mut locks, i, name)
+            display_swarm(mut live, mut ui, i)
+            if error != "" {
+                tui.swarm_notice(mut ui, error)
+                live.chats[i].notify(error, true)
+            } else {
+                tui.swarm_notice(mut ui, "killed $name")
+            }
+        }
+        .Model { name, model } => {
+            let error = live.swarm_user_model(mut locks, i, name, model)
+            display_swarm(mut live, mut ui, i)
+            if error != "" {
+                tui.swarm_notice(mut ui, error)
+                live.chats[i].notify(error, true)
+            } else {
+                tui.swarm_notice(mut ui, "switched $name to $model")
+                live.chats[i].notify("switched $name to $model")
+            }
+        }
+        .Monitor(secs) => {
+            let error = live.swarm_set_monitor(i, secs)
+            display_swarm(mut live, mut ui, i)
+            if error != "" {
+                tui.swarm_notice(mut ui, error)
+                live.chats[i].notify(error, true)
+            } else {
+                let msg = if secs == 0 { "swarm stall monitor disabled" } else { "swarm stall monitor set to ${secs}s" }
+                tui.swarm_notice(mut ui, msg)
+                live.chats[i].notify(msg)
+            }
+        }
+        .Inspect(name) => {
+            let output = live.swarm_member_output(i, name)
+            tui.swarm_member_output(mut ui, name, output)
+        }
     }
 }
 

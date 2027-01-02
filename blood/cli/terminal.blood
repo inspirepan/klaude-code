@@ -152,6 +152,10 @@ priv fn display_state(live: runtime.Live, mut ui: tui.Tui, index: u64) {
     display_tasks(live, mut ui, index)
 }
 
+priv fn display_swarm(mut live: runtime.Live, mut ui: tui.Tui, index: u64) needs { App } {
+    tui.set_swarm(mut ui, tui.swarm_from_json(live.swarm_snapshot(index)))
+}
+
 priv fn ui_history(c: runtime.Chat) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
     let tree = false
     let anchored = false
@@ -174,6 +178,7 @@ priv fn load_ui(mut live: runtime.Live, mut ui: tui.Tui, i: u64) needs { App } {
     tui.status(mut ui, json.obj([("version", json.s(kc.version())), ("memory", prompts.memory_paths(live.home, cwd))]))
     tui.status(mut ui, live.chats[i].poll_skills(true))
     display_state(live, mut ui, i)
+    display_swarm(mut live, mut ui, i)
     tui.history(mut ui, ui_history(live.chats[i]))
 }
 
@@ -286,6 +291,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
         for event in move std.mem.take(mut live.chats[i].terminal.events) { tui.apply_event(mut ui, event) }
         tui.status(mut ui, ui_location(mut location, live.chats[i].session.cwd))
         display_state(live, mut ui, i)
+        display_swarm(mut live, mut ui, i)
         let before = tui.activity(ui)
         let action = tui.poll(mut ui, mut editor)
         if before != tui.activity(ui) { live.chats[i].recap_activity() }
