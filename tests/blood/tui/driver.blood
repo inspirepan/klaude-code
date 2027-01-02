@@ -58,7 +58,7 @@ priv fn trace_model(model: ModelCommand) -> std.json.Value {
         .Search(query) => trace_command("model", query)
         .Select(selection) => {
             let result = trace_command("model", selection.selector)
-            json.set(mut result, "save_default", json.b(selection.save_default))
+            json.set(mut result, "save_default", json.b(true))
             json.set(mut result, "speed", json.s(selection.speed))
             json.set(mut result, "effort", json.s(selection.effort))
             if !selection.model_efforts.is_empty() { json.set(mut result, "model_efforts", json.string_map(selection.model_efforts)) }

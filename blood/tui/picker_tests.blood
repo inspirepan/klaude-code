@@ -53,8 +53,8 @@ test "model effort and speed serialize as a selector while filtering" {
     assert picker.visible.len() == 1
     assert tui_pick_key(mut picker, .Right) == .Changed
     assert tui_pick_key(mut picker, .Tab) == .Changed
-    assert tui_pick_key(mut picker, .Ctrl(19)) == .Accept
-    assert picker.save_default
+    assert tui_pick_key(mut picker, .Ctrl(19)) == .Changed
+    assert tui_pick_key(mut picker, .Enter) == .Accept
     assert tui_model_selector(picker.items[0], picker.speed) == "a:high:fast@work"
     assert tui_pick_key(mut picker, .Left) == .Changed
     assert tui_pick_key(mut picker, .Tab) == .Changed

@@ -299,7 +299,7 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
         .Shortcuts(page) => tui_shortcut_rows(ui, area, page)
         .Picker if ui.picker.kind == .Roles => tui_roles_view(ui, area)
         .Picker => tui_picker_rows(mut ui.picker, theme, area)
-        .Questions if ui.question.kind is .Operation { .. } => tui_picker_rows(mut ui.picker, theme, area)
+        .Questions if ui.question.kind is .Operation => tui_picker_rows(mut ui.picker, theme, area)
         .Questions => tui_question_rows(ui, area)
         .Exit(stop) => tui_border(theme, size.cols, "exit Klaude?", [
             "stop running tasks, save this session, and exit?",

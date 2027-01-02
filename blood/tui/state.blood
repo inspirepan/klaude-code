@@ -12,7 +12,7 @@ priv struct TuiChoice {
 }
 
 @derive(Copy)
-priv enum TuiFormKind { Ask, Approval, Operation { query_effort: bool } }
+priv enum TuiFormKind { Ask, Approval, Operation }
 
 priv struct TuiQuestion {
     id: str = ""
@@ -159,7 +159,7 @@ priv fn tui_set_request(mut ui: Tui, request: std.json.Value) {
     if request is .Null { clear_question(mut ui); return }
     if tui_known_question(ui, tui_request_id(request)) { return }
     let question = tui_question_new(request)
-    if question.kind is .Operation { .. } { ui.picker = tui_operation_picker(request) }
+    if question.kind is .Operation { ui.picker = tui_operation_picker(request) }
     tui_show_question(mut ui, move question, json.str(tui_payload(request), "kind") == "ask_user_question")
 }
 

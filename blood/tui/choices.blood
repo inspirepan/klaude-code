@@ -137,7 +137,7 @@ priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Ve
         .Session => "resume"
         .Copy => "copy"
         .History => "insert"
-        .Model if picker.allow_save => "use"
+        .Model if picker.allow_save => "save"
         _ => "select"
     }
     let hints: Vec<str> = [if tui_chosen(picker).is_some() { "↑↓ move  ↵ $accept  esc $back" } else { "esc $back" }]
@@ -147,10 +147,11 @@ priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Ve
             let parts: Vec<str> = []
             if option.efforts.len() > 1 { parts.push("←→ effort") }
             if !option.speeds.is_empty() { parts.push("tab speed") }
-            if picker.allow_save { parts.push("^S default") }
             keys = std.text.join(parts, "  ")
         }
-        if width >= 70 { hints[0].push("  $keys") } else { hints.push(keys) }
+        if keys != "" {
+            if width >= 70 { hints[0].push("  $keys") } else { hints.push(keys) }
+        }
     }
     if !split {
         let n = if model { 3u64 } else { 2u64 }

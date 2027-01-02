@@ -35,16 +35,19 @@ test "model command and quick switch open the main model list and navigate three
             let _ = tui_picker_key(mut ui, .Down, 0)
             let _ = tui_picker_key(mut ui, .Tab, 0)
             let action = tui_picker_key(mut ui, .Enter, 0)
-            assert action is .Command(.Model(.Select(model))) && model.selector == "sol:high:fast@p" && !model.save_default
+            assert action is .Command(.Model(.Select(model))) && model.selector == "sol:high:fast@p"
             assert ui.surface == .Prompt
         }
         let _ = tui_model_command(mut ui, "")
         assert ui.picker.parent_role == "main" && ui.picker.column == .Model
+        let main_view = tui_plain(std.text.join(tui_roles_view(ui, TuiSize { cols: 108, rows: 24 }), "\n"))
+        assert main_view.contains("↵ save") && !main_view.contains("^S default") && !main_view.contains("↵ use")
         let _ = tui_picker_key(mut ui, .Down, 0)
         let _ = tui_picker_key(mut ui, .Right, 0)
         assert ui.picker.column == .Model
-        let save = tui_picker_key(mut ui, .Ctrl(19), 0)
-        assert save is .Command(.Model(.Select(model))) && model.selector == "luna@p" && model.save_default
+        assert tui_picker_key(mut ui, .Ctrl(19), 0) is .None
+        let save = tui_picker_key(mut ui, .Enter, 0)
+        assert save is .Command(.Model(.Select(model))) && model.selector == "luna@p"
     }
 }
 

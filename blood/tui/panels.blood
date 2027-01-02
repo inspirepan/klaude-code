@@ -82,7 +82,7 @@ priv fn tui_roles_key(mut ui: Tui, key: TuiKey) -> Action {
         tui_model_step(mut ui.picker, .Tab)
     } else if column == .Effort && move_row || key == .Text("[") || key == .Text("]") {
         tui_model_step(mut ui.picker, if down || key == .Text("]") { .Right } else { .Left })
-    } else if key is .Enter | .Ctrl(19) {
+    } else if key is .Enter {
         let item = tui_chosen(ui.picker) ?? return .None
         let speed = ui.picker.speed.clone()
         let selector = tui_model_selector(item, speed)
@@ -91,7 +91,7 @@ priv fn tui_roles_key(mut ui: Tui, key: TuiKey) -> Action {
             return .Command(.Subagent { target: role, selector })
         }
         tui_dismiss(mut ui)
-        return .Command(.Model(.Select(ModelSelection { selector, save_default: key is .Ctrl(19), model_efforts: Map.new(),
+        return .Command(.Model(.Select(ModelSelection { selector, model_efforts: Map.new(),
             speed, effort: if item.data is .Model(m) { tui_model_level(m) } else { "" } })))
     } else if column == .Model {
         if key == .Text("/") && ui.picker.query.text == "" { return .None }

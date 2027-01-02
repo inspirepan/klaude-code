@@ -261,7 +261,6 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
     }
     let .Some(item) = tui_chosen(ui.picker) else { return .None }
     let kind = ui.picker.kind
-    let save = ui.picker.save_default
     let speed = ui.picker.speed.clone()
     let efforts = ui.picker.efforts.clone()
     tui_dismiss(mut ui)
@@ -269,7 +268,7 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
         .Model => {
             let selector = tui_model_selector(item, speed)
             return .Command(.Model(.Select(ModelSelection {
-                selector, save_default: save, model_efforts: efforts, speed, effort: if item.data is .Model(model) { model.effort.clone() } else { "" }
+                selector, model_efforts: efforts, speed, effort: if item.data is .Model(model) { model.effort.clone() } else { "" }
             })))
         }
         .Rewind | .Fork => {

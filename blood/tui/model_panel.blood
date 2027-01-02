@@ -30,9 +30,9 @@ priv fn tui_role_cell(theme: TuiTheme, entry: std.json.Value, width: u64, focus:
     tui_model_cell(theme, text, width, focus, chosen)
 }
 
-priv fn tui_model_hint(column: ModelColumn, main: bool, filtered: bool, adjustable: bool, narrow: bool) -> str {
+priv fn tui_model_hint(column: ModelColumn, filtered: bool, adjustable: bool, narrow: bool) -> str {
     if column == .Role { return "→ models  r reset" }
-    let accept = if main { "↵ use  ^S default" } else { "↵ save" }
+    let accept = "↵ save"
     if column == .Effort { return "← models  $accept" }
     if filtered { return "$accept  esc clear" }
     if narrow { return "←→  $accept" }
@@ -157,7 +157,7 @@ priv fn tui_roles_view(ui: Tui, size: TuiSize) -> Vec<str> {
     }
     if footer {
         let hint = if column == .Model && item.is_none() { "esc clear" }
-            else { tui_model_hint(column, role == "main", picker.query.text != "", levels.len() > 1, !wide) }
+            else { tui_model_hint(column, picker.query.text != "", levels.len() > 1, !wide) }
         if wide && speed != "" && tui_width(hint) + tui_width(speed) + 2 > width {
             speed = "tab · ${strings.or_else(picker.speed, "standard")}"
         }

@@ -134,10 +134,12 @@ test "TUI preferences defer rapid effort changes until queued and save the effec
         assert live.chats[0].model.queued() == "" && cfg.effective_effort(live.chats[0].model.current) == "low"
         let meta = sessions.read_meta(live.chats[0].session.dir)
         assert json.str(meta, "model_effort") == "low"
-        let action = tui.ModelCommand.Select(.{ selector: "alpha:high:fast@Example", save_default: true })
+        assert json.str(cfg.load("/fixture"), "main_model") == "alpha"
+        let action = tui.ModelCommand.Select(.{ selector: "alpha:high:fast@Example" })
         ui_switch_model(mut live, 0, mut ui, action)
         live.apply_preferences(0)
         let updated = cfg.load("/fixture")
+        assert json.str(updated, "main_model") == "alpha:high:fast@Example"
         assert json.str(json.get(updated, "model_efforts"), "alpha@Example") == "high"
         assert cfg.effective_speed(live.chats[0].model.current) == "fast"
         assert json.str(sessions.read_meta(live.chats[0].session.dir), "model_speed") == "fast"

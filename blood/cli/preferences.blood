@@ -75,7 +75,7 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         return
     } else if action is .Select(model) {
         selector = model.selector.clone()
-        save = model.save_default
+        save = true
         efforts = model.model_efforts.clone()
     }
     let chosen = cfg.resolve_model(live.settings.config, selector, live.chats[i].session.agent)
@@ -88,7 +88,6 @@ priv fn ui_switch_model(mut live: runtime.Live, i: u64, mut ui: tui.Tui, action:
         let saved = cfg.save_preferences(live.home, if save { selector.clone() } else { "" }, efforts)
         if json.has(saved, "error") { live.chats[i].notify(json.str(saved, "error"), true); return }
         cfg.saved(mut live.settings, saved)
-        if save { live.chats[i].notify("saved default: ${cfg.display_selector(live.settings.config, selector)}") }
     }
     live.chats[i].model.pending = .Select(selector.clone())
     if live.chats[i].busy() {

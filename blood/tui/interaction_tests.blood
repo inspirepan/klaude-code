@@ -55,7 +55,8 @@ test "operation selectors filter entries and return model effort, speed and save
     for key in [TuiKey.Text("tiny"), .Right, .Tab] {
         assert tui_question_key(mut ui, key, 1) is .None
     }
-    let .Respond(result) = tui_question_key(mut ui, .Ctrl(19), 2) else { assert false; return }
+    assert tui_question_key(mut ui, .Ctrl(19), 2) is .None
+    let .Respond(result) = tui_question_key(mut ui, .Enter, 2) else { assert false; return }
     let .Operation(selection) = result.reply else { assert false; return }
     assert selection.id == "abc:high:fast@lab" && selection.save == .Some(true)
     assert (selection.efforts.get("abc@lab") ?? "") == "high"

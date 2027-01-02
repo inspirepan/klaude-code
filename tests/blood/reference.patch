@@ -1665,7 +1665,7 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 -        return [next(i for i, line in enumerate(lines) if text in line) for text in ("❯", "switch model", "enter select", "esc cancel")]
 +        return [
 +            next(i for i, line in enumerate(lines) if text in line)
-+            for text in ("Switch model", "/ Type to filter", "↵ use", "╰")
++            for text in ("Switch model", "/ Type to filter", "↵ save", "╰")
 +        ]
 @@ -333 +337 @@
 -    t.expect("→   Local Mini")
@@ -1676,6 +1676,9 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 @@ -339 +343 @@
 -    t.expect("→   Local Mini")
 +    t.expect("›   Local Mini")
+@@ -344 +348 @@
+-    t.action("command", name="model", args="local-mini", save_default=False)
++    t.action("command", name="model", args="local-mini", save_default=True)
 @@ -346 +350 @@
 -    t.expect("switch model")
 +    t.expect("Switch model")
@@ -1685,9 +1688,11 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 @@ -438 +442 @@
 -    t.expect("search input history")
 +    t.expect("Input history")
-@@ -452 +456 @@
+@@ -452,2 +456,2 @@
 -    t.expect("switch model")
+-    t.keys("Down", "Right", "Tab", "C-s")
 +    t.expect("Switch model")
++    t.keys("Down", "Right", "Tab", "Enter")
 @@ -728,2 +732,3 @@
 -            {"id": "__fast__", "label": "fast", "description": "inherit from main agent"},
 -            {"id": "Explorer", "label": "Explorer", "selector": "local-fake"},
@@ -1815,12 +1820,13 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 @@ -1729 +1745 @@
 -    t.expect("Local Mini ·")
 +    t.expect("│   Local Mini")
-@@ -1735,2 +1751,2 @@
+@@ -1735,3 +1751,2 @@
 -    t.expect("switch model")
 -    t.keys("Down", "Right", "Tab", "C-s")
+-    t.expect("saved default: Local Mini:high:fast (localhost)")
 +    t.expect("Role           Current")
-+    t.keys("Down", "Right", "Down", "Tab", "C-s")
-@@ -1741,4 +1757,5 @@
++    t.keys("Down", "Right", "Down", "Tab", "Enter")
+@@ -1741,4 +1756,5 @@
 -    t.keys("/sub-agent-model", "Enter")
 -    t.expect("select sub-agent to configure:")
 -    t.keys("finder", "Enter")
@@ -1830,15 +1836,15 @@ diff --git a/tests/blood/tui/check.py b/tests/blood/tui/check.py
 +    t.keys("Left", "Down", "Down")
 +    t.expect("› finder")
 +    t.keys("Right")
-@@ -1747,0 +1765 @@
+@@ -1747,0 +1764 @@
 +    t.keys("C-l")
-@@ -1749 +1767 @@
+@@ -1749 +1766 @@
 -    t.expect("web search providers")
 +    t.expect("Web search · priority order")
-@@ -1759 +1777 @@
+@@ -1759 +1776 @@
 -    t.expect("select provider to login:")
 +    t.expect("Sign in")
-@@ -1768 +1786 @@
+@@ -1768 +1785 @@
 -    t.expect("select provider to logout:")
 +    t.expect("Sign out")
 diff --git a/tests/blood/tui/history_test.py b/tests/blood/tui/history_test.py

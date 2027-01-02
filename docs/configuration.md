@@ -37,7 +37,7 @@ Bedrock also accepts the standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, 
 
 Open `/model` or press Ctrl-L. Focus starts on the main conversation’s model. Use ←/→ to switch columns and ↑/↓ to change the selection in the focused column. Narrow terminals show one column at a time. The pointer `›` marks focus and `✓` marks the active model.
 
-- In Models, type to filter. Esc clears a filter first. Enter applies the main model to this session or saves a sub-agent binding. Ctrl-S saves the main default.
+- In Models, type to filter. Esc clears a filter first. Enter applies the main model and saves it as the default, or saves a sub-agent binding.
 - In Effort, select a reasoning level with ↑/↓. The [ and ] keys also change effort from the model list. Tab cycles through the selected model’s available speeds.
 - The left column keeps showing each role’s active model while you preview alternatives. Press `r` there to reset one role or Ctrl-R from the model list.
 - Open `/manage-providers` separately. Space toggles an entry, `j` and `k` reorder search providers, `s` saves changes and Esc discards them.
@@ -75,7 +75,7 @@ compact_model: gemini-flash
 
 Use `model_name@provider` to pin a provider. An unqualified name uses the first available match in `provider_list` order. Temporary errors retry the same model. Quota and access errors stop the request. Choose a different model with `/model`.
 
-Enter switches the main model for this session. Ctrl-S replaces the saved default. For compatibility, Klaude reads the first non-empty selector from each legacy list. Reading the file leaves it untouched. The next configuration write stores these settings as single selectors.
+Enter switches the main model and replaces the saved default. For compatibility, Klaude reads the first non-empty selector from each legacy list. Reading the file leaves it untouched. The next configuration write stores these settings as single selectors.
 
 The helper settings have these roles:
 

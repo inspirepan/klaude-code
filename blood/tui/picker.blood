@@ -58,7 +58,6 @@ priv struct TuiPicker {
     selected: u64 = 0
     top: u64 = 0
     speed: str = ""
-    save_default: bool = false
     allow_save: bool = true
     efforts: Map<str, str> = Map<str, str>.new()
     parent_role: str = ""
@@ -237,15 +236,11 @@ priv fn tui_pick_key(mut picker: TuiPicker, key: TuiKey) -> TuiPick {
             tui_set_input(mut picker.query, "")
             tui_filter(mut picker)
         }
-        .Ctrl(19) if picker.kind != .Model || !picker.allow_save => ()
         .Tab if picker.kind == .Session || picker.kind == .Rewind || picker.kind == .Fork => {
             if tui_chosen(picker) is .Some(_) { return .Accept }
         }
-        .Enter | .Ctrl(19) => {
-            if tui_chosen(picker) is .Some(_) {
-                picker.save_default = key is .Ctrl(19)
-                return .Accept
-            }
+        .Enter => {
+            if tui_chosen(picker) is .Some(_) { return .Accept }
         }
         .Up | .Down | .Ctrl(14) | .Ctrl(16) => tui_focus(mut picker, key is .Down | .Ctrl(14))
         .PageUp | .PageDown => {
@@ -394,7 +389,6 @@ priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -
             options.push(("tab", "speed", speed != ""))
             extra.push(move speed)
         }
-        if picker.allow_save { options.push(("ctrl-s", "default", true)) }
     }
     let group = ""
     for i in layout.offset..picker.visible.len() {
