@@ -90,7 +90,7 @@ test "every builtin declares a closed object with explicit required arguments" {
             "Edit":["file_path","old_string","new_string"],"LookAt":["file_path","question"],"Read":["file_path"],
             "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],
             "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
-            "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"]
+            "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"],"Swarm":["action"]
         }"#)
         let tools = prompt_schemas(json.keys(catalog))
         assert tools.len() == json.keys(required).len()
@@ -101,6 +101,13 @@ test "every builtin declares a closed object with explicit required arguments" {
             assert json.strings(schema, "required") == json.strings(required, name)
             assert !json.has(schema, "oneOf") && !json.has(schema, "anyOf") && !json.has(schema, "allOf")
             prompt_check_parameters(name, schema)
+            if name == "Swarm" {
+                let description = json.str(tool, "description")
+                assert !description.trim().is_empty()
+                prompt_check_bytes("Swarm input", schema.encode().len, 1400)
+                prompt_check_bytes("Swarm description", description.len, 700)
+                prompt_check_bytes("Swarm", tool.encode().len, 1900)
+            }
         }
     }
 }

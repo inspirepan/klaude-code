@@ -1,0 +1,1246 @@
+namespace runtime
+
+pub struct SwarmRuntime {
+    pub loaded: bool = false
+    pub active: bool = false
+    pub title: str = ""
+    pub goal: str = ""
+    pub coordinator_id: str = ""
+    pub monitor_interval_s: u64 = 0
+    pub members: Vec<std.json.Value> = []
+    pub posts: Vec<std.json.Value> = []
+    pub last_activity_ns: u64 = 0
+    pub last_activity_sig: u64 = 0
+}
+
+priv fn swarm_empty_snapshot() -> std.json.Value {
+    json.obj([
+        ("active", json.b(false)),
+        ("title", json.s("")),
+        ("goal", json.s("")),
+        ("monitor_interval_s", json.u(0)),
+        ("members", json.arr([])),
+        ("posts", json.arr([])),
+    ])
+}
+
+priv fn swarm_state_json(s: SwarmRuntime) -> std.json.Value {
+    json.obj([
+        ("active", json.b(s.active)),
+        ("title", json.s(s.title)),
+        ("goal", json.s(s.goal)),
+        ("coordinator_id", json.s(s.coordinator_id)),
+        ("monitor_interval_s", json.u(s.monitor_interval_s)),
+        ("members", json.arr(s.members)),
+    ])
+}
+
+priv fn swarm_snapshot_json(s: SwarmRuntime) -> std.json.Value {
+    json.obj([
+        ("active", json.b(s.active)),
+        ("title", json.s(s.title)),
+        ("goal", json.s(s.goal)),
+        ("monitor_interval_s", json.u(s.monitor_interval_s)),
+        ("members", json.arr(s.members)),
+        ("posts", json.arr(s.posts)),
+    ])
+}
+
+priv fn swarm_save_state(dir: str, s: SwarmRuntime) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "Invalid session directory" }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => return "Cannot create swarm directory: ${kind.message()}"
+    }
+    std.sys.Fs.write_atomic("$dir/swarm.json", swarm_state_json(s).encode()) catch {
+        std.sys.IoError { kind, .. } => return "Cannot save swarm state: ${kind.message()}"
+    }
+    ""
+}
+
+priv fn swarm_save_board(dir: str, posts: Vec<std.json.Value>) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "Invalid session directory" }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => return "Cannot create swarm directory: ${kind.message()}"
+    }
+    std.sys.Fs.write_atomic("$dir/swarm-board.json", json.arr(posts).encode()) catch {
+        std.sys.IoError { kind, .. } => return "Cannot save swarm board: ${kind.message()}"
+    }
+    ""
+}
+
+pub fn swarm_valid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 24 { return false }
+    if name == "all" || name == "coordinator" || name == "parent" || name.starts_with("coordinator-") { return false }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') && !(first >= '0' && first <= '9') { return false }
+    for i in 0..n {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn swarm_group_member(member_name: str, base: str) -> bool {
+    let .Ok(rest) = try member_name.strip_prefix("$base-") else { return false }
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn swarm_mention_boundary(b: u8) -> bool {
+    !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9')
+        && b != '_' && b != '-' && b != '.' && b != '/'
+}
+
+priv fn swarm_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+pub fn swarm_parse_mentions(body: str) -> Vec<str> {
+    let mentions: Vec<str> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if body.byte(i) != '@' {
+            i += 1
+            continue
+        }
+        if i > 0 && !swarm_mention_boundary(body.byte(i - 1)) {
+            i += 1
+            continue
+        }
+        let start = i + 1
+        let end = start
+        while end < n && swarm_token_byte(body.byte(end)) { end += 1 }
+        if end > start && end - start <= 24 {
+            let token = body[start..end].lower()
+            let first = token.byte(0)
+            if (first >= 'a' && first <= 'z' || first >= '0' && first <= '9') && !mentions.contains(token) {
+                mentions.push(move token)
+            }
+        }
+        i = if end > start { end } else { i + 1 }
+    }
+    mentions
+}
+
+priv fn swarm_member_index(members: Vec<std.json.Value>, name: str) -> Option<u64> {
+    for i in 0..members.len() {
+        if json.str(members[i], "name") == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn swarm_resolve_mention_targets(members: Vec<std.json.Value>, mentions: Vec<str>, sender: str) -> Vec<str> {
+    let targets: Vec<str> = []
+    for token in mentions {
+        if token == "all" {
+            if sender != "coordinator" && !targets.contains("coordinator") { targets.push("coordinator") }
+            for m in members {
+                let name = json.str(m, "name")
+                if name != sender && json.str(m, "state") != "killed" && !targets.contains(name) {
+                    targets.push(move name)
+                }
+            }
+        } else if token == "coordinator" {
+            if sender != "coordinator" && !targets.contains("coordinator") { targets.push("coordinator") }
+        } else if swarm_member_index(members, token).is_some() {
+            if token != sender && !targets.contains(token) { targets.push(token.clone()) }
+        } else {
+            for m in members {
+                let name = json.str(m, "name")
+                if name != sender && swarm_group_member(name, token) && !targets.contains(name) {
+                    targets.push(move name)
+                }
+            }
+        }
+    }
+    targets
+}
+
+priv fn swarm_target_indices(members: Vec<std.json.Value>, target: str, caller: str, include_killed: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if target == "all" {
+        for idx in 0..members.len() {
+            let state = json.str(members[idx], "state")
+            if !include_killed && state == "killed" { continue }
+            if caller != "coordinator" && json.str(members[idx], "owner") != caller { continue }
+            out.push(idx)
+        }
+        return out
+    }
+    if swarm_member_index(members, target) is .Some(idx) {
+        if include_killed || json.str(members[idx], "state") != "killed" { out.push(idx) }
+        return out
+    }
+    for idx in 0..members.len() {
+        let name = json.str(members[idx], "name")
+        if !swarm_group_member(name, target) { continue }
+        if !include_killed && json.str(members[idx], "state") == "killed" { continue }
+        out.push(idx)
+    }
+    out
+}
+
+pub fn Live.swarm_root(live: Live, i: u64) -> Option<u64> {
+    if i >= live.chats.len() { return .None }
+    let root_id = json.str(live.chats[i].session.meta, "swarm_root_id")
+    if root_id != "" { return live.index(root_id) }
+    if json.bool(live.chats[i].session.meta, "swarm_active") { return .Some(i) }
+    live.team_root(i)
+}
+
+priv fn Live.swarm_caller(live: Live, i: u64) -> str {
+    let member = json.str(live.chats[i].session.meta, "swarm_member")
+    if member != "" { member } else { "coordinator" }
+}
+
+priv fn Live.load_swarm(mut live: Live, root: u64) -> str needs { std.sys.Fs } {
+    if root >= live.chats.len() { return "Swarm root is unavailable" }
+    let dir = live.chats[root].session.dir.clone()
+    let root_id = live.chats[root].session.id.clone()
+    if !live.chats[root].jobs.swarm.loaded {
+        let state_raw = std.sys.Fs.read_text("$dir/swarm.json") catch {
+            std.sys.IoError { kind: .NotFound, .. } => "{}",
+            std.sys.IoError { kind, .. } => return "Cannot read swarm state: ${kind.message()}",
+            std.Malformed { .. } => return "Invalid swarm state encoding",
+        }
+        let s = SwarmRuntime { loaded: true, coordinator_id: root_id }
+        let parsed = json.parse(state_raw)
+        if !parsed.is_object() { return "Invalid swarm state" }
+        s.active = json.bool(parsed, "active")
+        s.title = json.str(parsed, "title")
+        s.goal = json.str(parsed, "goal")
+        let cid = json.str(parsed, "coordinator_id")
+        if cid != "" { s.coordinator_id = cid }
+        s.monitor_interval_s = json.u64(parsed, "monitor_interval_s")
+        s.members = json.array(parsed, "members")
+        let board_raw = std.sys.Fs.read_text("$dir/swarm-board.json") catch {
+            std.sys.IoError { kind: .NotFound, .. } => "[]",
+            std.sys.IoError { kind, .. } => return "Cannot read swarm board: ${kind.message()}",
+            std.Malformed { .. } => return "Invalid swarm board encoding",
+        }
+        let board_parsed = json.parse(board_raw)
+        if !board_parsed.is_array() { return "Invalid swarm board" }
+        s.posts = json.items(board_parsed)
+        live.chats[root].jobs.swarm = move s
+        if live.chats[root].jobs.swarm.active && !json.bool(live.chats[root].session.meta, "swarm_active") {
+            json.set(mut live.chats[root].session.meta, "swarm_active", json.b(true))
+            live.chats[root].session.dirty = true
+        }
+    }
+    let changed = false
+    for idx in 0..live.chats[root].jobs.swarm.members.len() {
+        let state = json.str(live.chats[root].jobs.swarm.members[idx], "state")
+        if state != "working" && state != "waiting" { continue }
+        let sid = json.str(live.chats[root].jobs.swarm.members[idx], "session_id")
+        if live.index(sid).is_none() {
+            json.set(mut live.chats[root].jobs.swarm.members[idx], "state", json.s("stopped"))
+            changed = true
+        }
+    }
+    if changed && live.chats[root].jobs.swarm.active {
+        let err = swarm_save_state(dir, live.chats[root].jobs.swarm)
+        if err != "" { return err }
+    }
+    ""
+}
+
+pub fn Live.reconcile_swarm_open(mut live: Live, root: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if root >= live.chats.len() { return }
+    let path = "${live.chats[root].session.dir}/swarm.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let _ = live.load_swarm(root)
+    if live.chats[root].session.dirty { live.chats[root].save() }
+}
+
+pub fn Live.swarm_activate(mut live: Live, i: u64, goal: str = "") -> str needs { Engine } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let root = live.swarm_root(i) ?? i
+    let err = live.load_swarm(root)
+    if err != "" { return err }
+    let trimmed = goal.trim()
+    live.chats[root].jobs.swarm.active = true
+    if live.chats[root].jobs.swarm.coordinator_id == "" {
+        live.chats[root].jobs.swarm.coordinator_id = live.chats[root].session.id.clone()
+    }
+    if trimmed != "" { live.chats[root].jobs.swarm.goal = trimmed }
+    live.chats[root].jobs.swarm.last_activity_ns = std.sys.Clock.now()
+    json.set(mut live.chats[root].session.meta, "swarm_active", json.b(true))
+    live.chats[root].run.prompt.system = ""
+    live.chats[root].session.dirty = true
+    let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+    if save_err != "" { return save_err }
+    live.chats[root].save()
+    live.chats[root].session.fault.clone()
+}
+
+pub fn Live.swarm_snapshot(mut live: Live, i: u64) -> std.json.Value needs { std.sys.Fs } {
+    if i >= live.chats.len() { return swarm_empty_snapshot() }
+    let root = live.swarm_root(i) ?? i
+    if live.load_swarm(root) != "" { return swarm_empty_snapshot() }
+    swarm_snapshot_json(live.chats[root].jobs.swarm)
+}
+
+pub fn Live.swarm_member_output(live: Live, i: u64, name: str) -> str needs { std.sys.Fs } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let root = live.swarm_root(i) ?? i
+    let members = if live.chats[root].jobs.swarm.loaded {
+        live.chats[root].jobs.swarm.members.clone()
+    } else {
+        let raw = std.sys.Fs.read_text("${live.chats[root].session.dir}/swarm.json") ?? ""
+        json.array(json.parse(raw), "members")
+    }
+    let .Some(idx) = swarm_member_index(members, name.trim()) else { return "Unknown swarm member: ${name.trim()}" }
+    let member = members[idx]
+    let sid = json.str(member, "session_id")
+    let cwd = json.str(member, "work_dir")
+    let history = if live.index(sid) is .Some(j) {
+        live.chats[j].session.history.clone()
+    } else {
+        let dir = sessions.dir(live.home, cwd, sid)
+        if !sessions.exists(dir) {
+            dir = sessions.locate(live.home, sid) ?? dir
+        }
+        sessions.events(dir)
+    }
+    let answer = sessions.last_assistant(history, sessions.scan(history).active).trim()
+    if answer == "" { "(no output yet)" } else { answer }
+}
+
+priv fn Live.swarm_revive(mut live: Live, mut locks: sessions.Locks, root: u64, member_idx: u64) -> Result<u64, str>
+    needs { Engine } {
+    let member = live.chats[root].jobs.swarm.members[member_idx].clone()
+    let sid = json.str(member, "session_id")
+    if live.index(sid) is .Some(existing) { return .Ok(existing) }
+    let cwd = json.str(member, "work_dir")
+    let dir = sessions.dir(live.home, cwd, sid)
+    let meta = sessions.read_meta(dir)
+    if json.str(meta, "id") != sid {
+        if sessions.locate(live.home, sid) is .Some(alt) {
+            meta = sessions.read_meta(alt)
+        }
+    }
+    if json.str(meta, "id") != sid { return .Err("Saved session metadata not found for ${json.str(member, "name")}") }
+    if !kc.directory(cwd) { return .Err("Workspace no longer exists for ${json.str(member, "name")}: $cwd") }
+    json.set(mut meta, "work_dir", json.s(cwd))
+    json.set(mut meta, "swarm_active", json.b(true))
+    json.set(mut meta, "swarm_member", json.s(json.str(member, "name")))
+    json.set(mut meta, "swarm_root_id", json.s(live.chats[root].session.id))
+    json.set(mut meta, "swarm_owner", json.s(json.str(member, "owner")))
+    json.set(mut meta, "parent_session_id", json.s(live.chats[root].session.id))
+    let error = live.open(mut locks, meta, .Child)
+    if error != "" { return .Err(error) }
+    let .Some(j) = live.index(sid) else { return .Err("Could not open revived worker ${json.str(member, "name")}") }
+    live.chats[j].acp.sid = live.chats[root].acp.sid.clone()
+    .Ok(j)
+}
+
+priv struct SwarmPostDraft {
+    sender: str
+    sender_sid: str
+    kind: str
+    body: str
+}
+
+priv fn Live.swarm_append_post(mut live: Live, root: u64, draft: SwarmPostDraft, mentions: Vec<str>)
+    -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let id = live.chats[root].jobs.swarm.posts.len() + 1
+    let mention_vals = mentions.map { m => json.s(m) }
+    let post = json.obj([
+        ("id", json.u(id)),
+        ("sender", json.s(draft.sender)),
+        ("sender_session_id", json.s(draft.sender_sid)),
+        ("mentions", json.arr(mention_vals)),
+        ("kind", json.s(draft.kind)),
+        ("body", json.s(draft.body)),
+        ("created_at", json.s(kc.iso())),
+    ])
+    live.chats[root].jobs.swarm.posts.push(move post)
+    let err = swarm_save_board(live.chats[root].session.dir, live.chats[root].jobs.swarm.posts)
+    if err != "" {
+        live.chats[root].jobs.swarm.posts.truncate(id - 1)
+        return .Err(err)
+    }
+    live.chats[root].jobs.swarm.last_activity_ns = std.sys.Clock.now()
+    .Ok(id)
+}
+
+priv fn swarm_delivery_input(text: str) -> flow.Input {
+    flow.Input { text: text.clone(), source: .User }
+}
+
+priv fn Live.swarm_post_internal(mut live: Live, mut locks: sessions.Locks, root: u64, draft: SwarmPostDraft)
+    -> Result<(u64, Vec<str>, Vec<str>), str> needs { Engine } {
+    let mentions = swarm_parse_mentions(draft.body)
+    let id = match live.swarm_append_post(root, draft, mentions) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let targets = swarm_resolve_mention_targets(live.chats[root].jobs.swarm.members, mentions, draft.sender)
+    let delivered: Vec<str> = []
+    let notes: Vec<str> = []
+    let delivery = "[Swarm board #$id from @${draft.sender} (${draft.kind})]\n${draft.body}"
+    let state_dirty = false
+    let root_id = live.chats[root].session.id.clone()
+    for target in targets {
+        if target == "coordinator" {
+            let err = live.chats[root].offer(swarm_delivery_input(delivery), false, kc.id())
+            if err != "" { notes.push("@coordinator delivery failed: $err") }
+            else {
+                let _ = live.chats[root].jobs.swarm_delivered.insert(id)
+                delivered.push("coordinator")
+            }
+            continue
+        }
+        let .Some(m_idx) = swarm_member_index(live.chats[root].jobs.swarm.members, target) else { continue }
+        let state = json.str(live.chats[root].jobs.swarm.members[m_idx], "state")
+        let sid = json.str(live.chats[root].jobs.swarm.members[m_idx], "session_id")
+        if state == "killed" {
+            notes.push("@$target is permanently killed (skipped)")
+            continue
+        }
+        let chat_idx: Option<u64> = live.index(sid)
+        let revived = false
+        if state == "stopped" || chat_idx.is_none() {
+            match live.swarm_revive(mut locks, root, m_idx) {
+                .Ok(opened) => {
+                    chat_idx = .Some(opened)
+                    revived = true
+                },
+                .Err(e) => {
+                    notes.push("@$target revive failed: $e")
+                    continue
+                },
+            }
+        }
+        let .Some(j) = chat_idx else { continue }
+        if state != "working" { live.chats[j].jobs.swarm_posted_turn = false }
+        let err = live.chats[j].offer(swarm_delivery_input(delivery), false, kc.id())
+        if err != "" {
+            notes.push("@$target delivery failed: $err")
+            continue
+        }
+        let _ = live.chats[j].jobs.swarm_delivered.insert(id)
+        if state != "working" {
+            json.set(mut live.chats[root].jobs.swarm.members[m_idx], "state", json.s("working"))
+            json.set(mut live.chats[root].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+            state_dirty = true
+            if live.chats[j].acp_child() {
+                let brief = json.str(live.chats[root].jobs.swarm.members[m_idx], "brief")
+                let cwd = live.chats[j].session.cwd.clone()
+                if revived {
+                    live.chats[j].acp.published = .Announced
+                    live.chats[root].acp.frames.push(acp.subagent(root_id, sid, .Running, "swarm · $target", brief, cwd))
+                    live.chats[j].acp.frames.push(child_options(sid, live.chats[j].model.current))
+                } else {
+                    live.chats[root].acp.frames.push(acp.subagent(root_id, sid, .Running))
+                }
+            }
+        }
+        delivered.push(target.clone())
+    }
+    if state_dirty {
+        let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+        if save_err != "" { notes.push(save_err) }
+    }
+    .Ok((id, delivered, notes))
+}
+
+priv fn swarm_status_text(s: SwarmRuntime) -> str {
+    let working = 0u64
+    let waiting = 0u64
+    let stopped = 0u64
+    let killed = 0u64
+    for m in s.members {
+        match json.str(m, "state") {
+            "working" => working += 1
+            "waiting" => waiting += 1
+            "stopped" => stopped += 1
+            "killed" => killed += 1
+            _ => ()
+        }
+    }
+    let header = if s.title != "" { "Swarm: ${s.title}" } else { "Swarm" }
+    let lines: Vec<str> = [header]
+    if s.goal != "" { lines.push("Goal: ${s.goal}") }
+    let counts = "$working working, $waiting waiting, $stopped stopped, $killed killed"
+    if s.monitor_interval_s > 0 { counts.push(" (monitor: ${s.monitor_interval_s}s)") }
+    lines.push("Status: $counts · ${s.posts.len()} board post(s)")
+    if s.members.is_empty() {
+        lines.push("Members: none")
+    } else {
+        lines.push("Members:")
+        for m in s.members {
+            let name = json.str(m, "name")
+            let state = json.str(m, "state")
+            let model = json.str(m, "model")
+            let ws = json.str(m, "workspace")
+            let owner = json.str(m, "owner")
+            let brief = strings.truncate(std.text.join(json.str(m, "brief").split_whitespace(), " "), 80, "…")
+            lines.push("- @$name [$state] model=$model workspace=$ws owner=$owner — $brief")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn swarm_tool_ok(text: str, extra: std.json.Value = .Null) -> std.json.Value {
+    let res = tool_reply(text)
+    if !extra.is_null() { json.set(mut res, "ui_extra", extra) }
+    res
+}
+
+priv fn Live.swarm_fork_source(live: Live, root: u64, source_name: str)
+    -> Result<(std.json.Value, Vec<std.json.Value>, i64), str> needs { std.sys.Fs } {
+    if source_name == "coordinator" {
+        let meta = live.chats[root].session.meta.clone()
+        let events = live.chats[root].session.history.clone()
+        return .Ok((meta, events, child_fork_end(events)))
+    }
+    let .Some(idx) = swarm_member_index(live.chats[root].jobs.swarm.members, source_name) else {
+        return .Err("Unknown fork source: $source_name")
+    }
+    let m = live.chats[root].jobs.swarm.members[idx]
+    let sid = json.str(m, "session_id")
+    if live.index(sid) is .Some(j) {
+        let meta = live.chats[j].session.meta.clone()
+        let events = live.chats[j].session.history.clone()
+        return .Ok((meta, events, child_fork_end(events)))
+    }
+    let cwd = json.str(m, "work_dir")
+    let dir = sessions.dir(live.home, cwd, sid)
+    let meta = sessions.read_meta(dir)
+    if json.str(meta, "id") != sid {
+        if sessions.locate(live.home, sid) is .Some(alt) {
+            dir = alt
+            meta = sessions.read_meta(dir)
+        }
+    }
+    if json.str(meta, "id") != sid { return .Err("Cannot read fork source session: $source_name") }
+    let events = sessions.events(dir)
+    .Ok((meta, events, -1i64))
+}
+
+priv fn Live.swarm_add(mut live: Live, mut locks: sessions.Locks, i: u64, root: u64, args: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    let base = json.str(args, "name").trim()
+    if !swarm_valid_name(base) {
+        return tool_error("Invalid worker name '$base'. Use 1-24 lowercase [a-z0-9_-] starting with [a-z0-9]; reserved: all, coordinator, coordinator-*, parent.")
+    }
+    let shared_brief = json.str(args, "brief").trim()
+    let tasks_raw = json.get(args, "tasks")
+    let slices: Vec<str> = []
+    if !tasks_raw.is_null() {
+        if !tasks_raw.is_array() { return tool_error("Expected an array of strings for tasks.") }
+        for item in json.items(tasks_raw) {
+            let .Some(text) = item.as_str() else { return tool_error("Each tasks entry must be a string.") }
+            if text.trim() == "" { return tool_error("Each tasks entry must be non-empty.") }
+            slices.push(text.trim())
+        }
+    }
+    let n_val = json.get(args, "n")
+    let count = 1u64
+    let sharded = false
+    if !n_val.is_null() {
+        let .Some(n) = n_val.as_u64() else { return tool_error("Expected a positive integer for n.") }
+        if n == 0 || n > 32 { return tool_error("n must be between 1 and 32.") }
+        if !slices.is_empty() && n > 1 { return tool_error("Cannot specify both n > 1 and tasks.") }
+        count = n
+    }
+    if !slices.is_empty() {
+        if slices.len() > 32 { return tool_error("At most 32 tasks slices are supported.") }
+        count = slices.len()
+        sharded = true
+    }
+    if shared_brief == "" && slices.is_empty() {
+        return tool_error("Provide a non-empty brief for add.")
+    }
+    let ws = json.str(args, "workspace").trim()
+    if ws == "" { ws = "inherit" }
+    if ws != "inherit" && ws != "share" && ws != "branch" {
+        return tool_error("workspace must be \"inherit\", \"share\", or \"branch\".")
+    }
+    let requested_model = json.str(args, "model").trim()
+    let selector = requested_model.clone()
+    let resolved_model = std.json.Value.Null
+    if selector != "" {
+        resolved_model = cfg.resolve_model(live.settings.config, selector, "general-purpose")
+        if resolved_model.is_null() {
+            return tool_error("Unknown or unavailable model: $selector. Call Swarm(action=\"models\") to inspect selectors.")
+        }
+        selector = json.str(resolved_model, "selector")
+    } else {
+        selector = json.str(live.chats[i].model.current, "selector")
+        if selector == "" { selector = json.str(live.chats[i].session.meta, "model_config_name") }
+        if selector != "" {
+            resolved_model = cfg.resolve_model(live.settings.config, selector, "general-purpose")
+            if !resolved_model.is_null() { selector = json.str(resolved_model, "selector") }
+        }
+    }
+    let fork_name = json.str(args, "fork").trim()
+    let fork_data: Option<(std.json.Value, Vec<std.json.Value>, i64)> = .None
+    if fork_name != "" {
+        match live.swarm_fork_source(root, fork_name) {
+            .Ok(source) => fork_data = .Some(move source),
+            .Err(err) => return tool_error(err),
+        }
+    }
+    let names: Vec<str> = []
+    let briefs: Vec<str> = []
+    if count == 1 && !sharded {
+        names.push(base.clone())
+        briefs.push(shared_brief.clone())
+    } else {
+        for k in 0..count {
+            let member_name = "$base-${k + 1}"
+            if !swarm_valid_name(member_name) {
+                return tool_error("Expanded worker name '$member_name' exceeds 24 characters or is invalid.")
+            }
+            names.push(move member_name)
+            let b = if sharded {
+                if shared_brief == "" { slices[k].clone() } else { "$shared_brief\n\nSlice: ${slices[k]}" }
+            } else { shared_brief.clone() }
+            briefs.push(move b)
+        }
+    }
+    for member_name in names {
+        if swarm_member_index(live.chats[root].jobs.swarm.members, member_name).is_some() {
+            return tool_error("Swarm member '$member_name' already exists.")
+        }
+    }
+    let owner = live.swarm_caller(i)
+    let caller_sid = live.chats[i].session.id.clone()
+    let caller_cwd = live.chats[i].session.cwd.clone()
+    let root_id = live.chats[root].session.id.clone()
+    let unattended = json.bool(live.chats[i].session.meta, "unattended")
+    let acp_sid = live.chats[root].acp.sid.clone()
+    let summary_lines: Vec<str> = []
+    for k in 0..names.len() {
+        let member_name = names[k].clone()
+        let worker_brief = briefs[k].clone()
+        let child_id = kc.id()
+        if child_id == "" { return tool_error("Could not allocate worker session id.") }
+        let cwd = caller_cwd.clone()
+        let wt_root = ""
+        let wt_path = ""
+        let wt_base = ""
+        if ws == "share" {
+            let ref = tasks.Ref { kind: .Agent, owner_session_id: root_id.clone(), task_id: child_id.clone(), run_id: child_id.clone() }
+            let tree = tasks.checkout(live.home, caller_cwd, ref) catch {
+                err => return tool_error("Failed to create share worktree for @$member_name: ${err.message}")
+            }
+            cwd = tree.work_dir
+            wt_root = tree.root
+            wt_path = tree.path
+            wt_base = tree.base
+        } else if ws == "branch" {
+            let ref = tasks.Ref { kind: .Agent, owner_session_id: root_id.clone(), task_id: child_id.clone(), run_id: child_id.clone() }
+            let tree = tasks.branch_checkout(live.home, caller_cwd, ref) catch {
+                err => return tool_error("Failed to create branch clone for @$member_name: ${err.message}")
+            }
+            cwd = tree.work_dir
+            wt_root = tree.root
+            wt_path = tree.path
+            wt_base = tree.base
+        }
+        let meta = std.json.Value.Null
+        if fork_data is .Some(source) {
+            let src_meta = source.0.clone()
+            json.set(mut src_meta, "work_dir", json.s(cwd))
+            meta = sessions.fork(live.home, src_meta, source.1, child_id, source.2, kc.now()) catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = tasks.remove_checkout(wt_root, wt_path, ws)
+                    return tool_error("Cannot fork history at $path: ${kind.message()}")
+                }
+            }
+            if requested_model != "" {
+                json.remove(mut meta, "model_effort")
+                json.remove(mut meta, "model_speed")
+            }
+        } else {
+            meta = sessions.new(child_id, cwd, kc.now())
+            let group = std.enc.hex_32(std.crypto.sha256("$root_id\0swarm\0$cwd\0$selector"))
+            json.set(mut meta, "prompt_cache_key", json.s(group))
+        }
+        json.set(mut meta, "name", json.s(member_name))
+        json.set(mut meta, "parent_session_id", json.s(root_id))
+        json.set(mut meta, "agent_type", json.s("general-purpose"))
+        json.set(mut meta, "spawn_kind", json.s("swarm"))
+        json.set(mut meta, "unattended", json.b(unattended))
+        json.set(mut meta, "swarm_active", json.b(true))
+        json.set(mut meta, "swarm_member", json.s(member_name))
+        json.set(mut meta, "swarm_root_id", json.s(root_id))
+        json.set(mut meta, "swarm_owner", json.s(owner))
+        if selector != "" { json.set(mut meta, "model_config_name", json.s(selector)) }
+        if fork_data.is_some() {
+            sessions.save(sessions.dir(live.home, cwd, child_id), meta) catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = tasks.remove_checkout(wt_root, wt_path, ws)
+                    return tool_error("Cannot save forked worker at $path: ${kind.message()}")
+                }
+            }
+        }
+        let open_err = live.open(mut locks, meta, .Child)
+        if open_err != "" {
+            let _ = tasks.remove_checkout(wt_root, wt_path, ws)
+            return tool_error("Failed to open worker @$member_name: $open_err")
+        }
+        let .Some(j) = live.index(child_id) else {
+            let _ = tasks.remove_checkout(wt_root, wt_path, ws)
+            return tool_error("Failed to locate opened worker @$member_name")
+        }
+        live.chats[j].acp.sid = acp_sid.clone()
+        if fork_data.is_some() {
+            let reminder = sessions.text_message("user", prompts.fork_identity("general-purpose-fork-context", cwd))
+            json.set(mut reminder, "created_at", json.s(kc.iso()))
+            live.chats[j].session.remember(envelope("UserMessage", reminder))
+        }
+        let now_iso = kc.iso()
+        let entry = json.obj([
+            ("name", json.s(member_name)),
+            ("session_id", json.s(child_id)),
+            ("owner", json.s(owner)),
+            ("model", json.s(selector)),
+            ("workspace", json.s(ws)),
+            ("work_dir", json.s(cwd)),
+            ("worktree_root", json.s(wt_root)),
+            ("worktree_path", json.s(wt_path)),
+            ("worktree_base", json.s(wt_base)),
+            ("state", json.s("working")),
+            ("brief", json.s(worker_brief)),
+            ("created_at", json.s(now_iso)),
+            ("updated_at", json.s(now_iso)),
+        ])
+        live.chats[root].jobs.swarm.members.push(move entry)
+        let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+        if save_err != "" { return tool_error(save_err) }
+        let post_body = "@$member_name $worker_brief"
+        let brief_draft = SwarmPostDraft { sender: owner.clone(), sender_sid: caller_sid.clone(), kind: "brief", body: post_body }
+        let post_id = match live.swarm_append_post(root, brief_draft, [member_name.clone()]) {
+            .Ok(pid) => pid,
+            .Err(err) => return tool_error(err),
+        }
+        let prompt = "[Swarm] You are @$member_name (owner: @$owner, workspace: $ws at $cwd). Coordinate via Swarm(action=\"post\", body=\"@$owner ...\").\n\n$worker_brief"
+        let offer_err = live.chats[j].offer(chat_text(prompt), false, kc.id())
+        if offer_err != "" {
+            live.chats[j].shutdown()
+            return tool_error("Failed to start worker @$member_name: $offer_err")
+        }
+        live.chats[j].jobs.swarm_announced = post_id
+        let _ = live.chats[j].jobs.swarm_delivered.insert(post_id)
+        live.chats[j].jobs.swarm_posted_turn = false
+        if live.chats[j].acp_child() {
+            live.chats[j].acp.published = .Announced
+            live.chats[root].acp.frames.push(acp.subagent(root_id, child_id, .Running, "swarm · $member_name", worker_brief, cwd))
+            live.chats[j].acp.frames.push(child_options(child_id, live.chats[j].model.current))
+        }
+        summary_lines.push("Added @$member_name (session=$child_id, model=$selector, workspace=$ws, work_dir=$cwd, board=#$post_id)")
+    }
+    let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+    swarm_tool_ok(std.text.join(summary_lines, "\n"), extra)
+}
+
+priv fn Live.swarm_post_action(mut live: Live, mut locks: sessions.Locks, i: u64, root: u64, args: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    let body = json.str(args, "body").trim()
+    if body == "" { return tool_error("Provide a non-empty body for post.") }
+    let sender = live.swarm_caller(i)
+    let sender_sid = live.chats[i].session.id.clone()
+    let post_draft = SwarmPostDraft { sender: sender.clone(), sender_sid, kind: "post", body }
+    let (id, delivered, notes) = match live.swarm_post_internal(mut locks, root, post_draft) {
+        .Ok(val) => val,
+        .Err(err) => return tool_error(err),
+    }
+    if sender != "coordinator" && i < live.chats.len() {
+        live.chats[i].jobs.swarm_posted_turn = true
+    }
+    let text = "Posted #$id"
+    if !delivered.is_empty() {
+        let tags = delivered.map { name => "@$name" }
+        text.push(" -> ${std.text.join(tags, ", ")}")
+    }
+    if !notes.is_empty() { text.push("\n${std.text.join(notes, "\n")}") }
+    let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+    swarm_tool_ok(text, extra)
+}
+
+priv fn Live.swarm_board_action(mut live: Live, i: u64, root: u64, args: std.json.Value) -> std.json.Value {
+    let after_val = json.get(args, "after")
+    let after = 0u64
+    if !after_val.is_null() {
+        let .Some(v) = after_val.as_u64() else { return tool_error("Expected a non-negative integer for after.") }
+        after = v
+    }
+    let limit_val = json.get(args, "limit")
+    let limit = 20u64
+    if !limit_val.is_null() {
+        let .Some(v) = limit_val.as_u64() else { return tool_error("Expected a positive integer for limit.") }
+        if v == 0 { return tool_error("limit must be at least 1.") }
+        limit = std.num.min(v, 100u64)
+    }
+    let rows: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    let max_id = live.chats[i].jobs.swarm_announced
+    for post in live.chats[root].jobs.swarm.posts {
+        let id = json.u64(post, "id")
+        if id <= after { continue }
+        if rows.len() >= limit { break }
+        rows.push(post.clone())
+        if id > max_id { max_id = id }
+        let sender = json.str(post, "sender")
+        let kind = json.str(post, "kind")
+        let body = json.str(post, "body")
+        lines.push("#$id [$kind] @$sender: $body")
+    }
+    live.chats[i].jobs.swarm_announced = max_id
+    let text = if lines.is_empty() { "No board posts." } else { std.text.join(lines, "\n\n") }
+    let extra = json.obj([("type", json.s("swarm_board")), ("data", json.obj([("posts", json.arr(rows))]))])
+    swarm_tool_ok(text, extra)
+}
+
+priv fn Live.swarm_apply_model_chat(mut live: Live, idx: u64, selector: str) needs { std.sys.Fs, std.sys.Clock } {
+    json.remove(mut live.chats[idx].session.meta, "model_effort")
+    json.remove(mut live.chats[idx].session.meta, "model_speed")
+    let _ = live.chats[idx].select(live.settings.config, selector)
+    live.chats[idx].model.effort = ""
+    live.chats[idx].model.speed = ""
+    live.chats[idx].run.prompt.system = ""
+    json.set(mut live.chats[idx].session.meta, "model_name", json.get(live.chats[idx].model.current, "model_id"))
+    live.chats[idx].session.dirty = true
+    live.chats[idx].save()
+}
+
+priv fn Live.swarm_model_switch(mut live: Live, mut locks: sessions.Locks, i: u64, root: u64, name: str, raw_model: str)
+    -> Result<str, str> needs { Engine } {
+    let selector_in = raw_model.trim()
+    if selector_in == "" { return .Err("Provide a non-empty model selector.") }
+    let caller = live.swarm_caller(i)
+    let caller_sid = live.chats[i].session.id.clone()
+    let target = name.trim()
+    let is_self = target == "" || target == caller
+    let role = if is_self && caller == "coordinator" { "main" } else { "general-purpose" }
+    let resolved = cfg.resolve_model(live.settings.config, selector_in, role)
+    if resolved.is_null() {
+        return .Err("Unknown or unavailable model: $selector_in")
+    }
+    let selector = json.str(resolved, "selector")
+    if is_self {
+        live.swarm_apply_model_chat(i, selector)
+        if caller != "coordinator" {
+            if swarm_member_index(live.chats[root].jobs.swarm.members, caller) is .Some(m_idx) {
+                json.set(mut live.chats[root].jobs.swarm.members[m_idx], "model", json.s(selector))
+                json.set(mut live.chats[root].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+                let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+                if save_err != "" { return .Err(save_err) }
+            }
+        }
+        let note = "@$caller switched model to $selector"
+        let _ = live.swarm_append_post(root, SwarmPostDraft { sender: caller.clone(), sender_sid: caller_sid, kind: "system", body: note }, [])
+        if live.chats[i].acp_child() {
+            live.chats[i].acp.frames.push(child_options(live.chats[i].session.id, live.chats[i].model.current))
+        }
+        return .Ok("Switched @$caller to $selector")
+    }
+    if target == "coordinator" {
+        return .Err("Only the coordinator can switch its own model.")
+    }
+    let indices = swarm_target_indices(live.chats[root].jobs.swarm.members, target, caller, true)
+    if indices.is_empty() { return .Err("No matching swarm member for '$target'.") }
+    for m_idx in indices {
+        let m = live.chats[root].jobs.swarm.members[m_idx]
+        let m_name = json.str(m, "name")
+        if caller != "coordinator" && json.str(m, "owner") != caller {
+            return .Err("Not authorized to switch model for @$m_name (owned by ${json.str(m, "owner")}).")
+        }
+        let state = json.str(m, "state")
+        if state == "working" { return .Err("Cannot switch model while @$m_name is working.") }
+        if state == "killed" { return .Err("Cannot switch model for permanently killed member @$m_name.") }
+    }
+    let switched: Vec<str> = []
+    for m_idx in indices {
+        let m = live.chats[root].jobs.swarm.members[m_idx]
+        let m_name = json.str(m, "name")
+        let state = json.str(m, "state")
+        let sid = json.str(m, "session_id")
+        let chat_idx = live.index(sid)
+        if state == "stopped" || chat_idx.is_none() {
+            match live.swarm_revive(mut locks, root, m_idx) {
+                .Ok(opened) => chat_idx = .Some(opened),
+                .Err(e) => return .Err(e),
+            }
+        }
+        let .Some(j) = chat_idx else { return .Err("Could not load member @$m_name") }
+        live.swarm_apply_model_chat(j, selector)
+        let reminder = "<system-reminder>Your model has been switched to $selector. Continue with your existing conversation history.</system-reminder>"
+        live.chats[j].record("DeveloperMessage", sessions.text_message("developer", reminder))
+        live.chats[j].save()
+        json.set(mut live.chats[root].jobs.swarm.members[m_idx], "model", json.s(selector))
+        json.set(mut live.chats[root].jobs.swarm.members[m_idx], "state", json.s("waiting"))
+        json.set(mut live.chats[root].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+        if live.chats[j].acp_child() {
+            live.chats[j].acp.frames.push(child_options(sid, live.chats[j].model.current))
+        }
+        switched.push(m_name)
+    }
+    let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+    if save_err != "" { return .Err(save_err) }
+    let tags = switched.map { n => "@$n" }
+    let body = "${std.text.join(tags, " ")} model switched to $selector"
+    let _ = live.swarm_append_post(root, SwarmPostDraft { sender: caller, sender_sid: caller_sid, kind: "system", body }, switched)
+    .Ok("Switched ${std.text.join(tags, ", ")} to $selector")
+}
+
+priv fn Live.swarm_kill_members(mut live: Live, mut locks: sessions.Locks, i: u64, root: u64, name: str)
+    -> Result<str, str> needs { Engine } {
+    let target = name.trim()
+    if target == "" { return .Err("Provide a member name, group base, or \"all\" to kill.") }
+    let caller = live.swarm_caller(i)
+    let caller_sid = live.chats[i].session.id.clone()
+    if target == "coordinator" || target == caller {
+        return .Err("Cannot kill @$target.")
+    }
+    let indices = swarm_target_indices(live.chats[root].jobs.swarm.members, target, caller, false)
+    if indices.is_empty() { return .Err("No active swarm member matching '$target'.") }
+    for m_idx in indices {
+        let m = live.chats[root].jobs.swarm.members[m_idx]
+        let m_name = json.str(m, "name")
+        if caller != "coordinator" && json.str(m, "owner") != caller {
+            return .Err("Not authorized to kill @$m_name (owned by ${json.str(m, "owner")}).")
+        }
+    }
+    let root_id = live.chats[root].session.id.clone()
+    let killed: Vec<str> = []
+    let warnings: Vec<str> = []
+    for m_idx in indices {
+        let .Some(cur_root) = live.index(root_id) else { return .Err("Swarm root is offline") }
+        let m = live.chats[cur_root].jobs.swarm.members[m_idx]
+        let m_name = json.str(m, "name")
+        let sid = json.str(m, "session_id")
+        let ws = json.str(m, "workspace")
+        let wt_root = json.str(m, "worktree_root")
+        let wt_path = json.str(m, "worktree_path")
+        if live.index(sid) is .Some(j) {
+            let acp_visible = live.chats[j].acp_child()
+            live.chats[j].stop_owned(.Tree)
+            if live.chats[j].busy() { live.chats[j].interrupt(.User) }
+            if acp_visible {
+                if live.index(root_id) is .Some(r_idx) {
+                    live.chats[r_idx].acp.frames.push(acp.subagent(root_id, sid, .Finished(.Interrupted("killed"))))
+                }
+            }
+            live.release(mut locks, j)
+        }
+        let rm_err = tasks.remove_checkout(wt_root, wt_path, ws)
+        if rm_err != "" { warnings.push("@$m_name workspace cleanup: $rm_err") }
+        let .Some(r_after) = live.index(root_id) else { return .Err("Swarm root is offline") }
+        json.set(mut live.chats[r_after].jobs.swarm.members[m_idx], "state", json.s("killed"))
+        json.set(mut live.chats[r_after].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+        killed.push(m_name)
+    }
+    let .Some(r_final) = live.index(root_id) else { return .Err("Swarm root is offline") }
+    let save_err = swarm_save_state(live.chats[r_final].session.dir, live.chats[r_final].jobs.swarm)
+    if save_err != "" { return .Err(save_err) }
+    let tags = killed.map { n => "@$n" }
+    let _ = live.swarm_append_post(r_final, SwarmPostDraft { sender: caller, sender_sid: caller_sid, kind: "system", body: "Killed ${std.text.join(tags, ", ")}" }, [])
+    let text = "Killed ${std.text.join(tags, ", ")}"
+    if !warnings.is_empty() { text.push("\nWarnings:\n${std.text.join(warnings, "\n")}") }
+    .Ok(text)
+}
+
+priv fn Live.swarm_models_action(live: Live, args: std.json.Value) -> std.json.Value {
+    let show_all = json.bool(args, "all")
+    let inv = cfg.inventory(live.settings.config, show_all)
+    let lines: Vec<str> = []
+    for row in json.array(inv, "models") {
+        let sel = json.str(row, "selector")
+        let avail = json.bool(row, "available")
+        let suffix = if avail { "" } else { " (unavailable)" }
+        lines.push("- $sel$suffix")
+    }
+    let text = if lines.is_empty() { "No models available." } else { std.text.join(lines, "\n") }
+    let extra = json.obj([("type", json.s("swarm_models")), ("data", inv)])
+    swarm_tool_ok(text, extra)
+}
+
+pub fn Live.swarm_tool(mut live: Live, mut locks: sessions.Locks, i: u64, args: std.json.Value)
+    -> std.json.Value needs { Engine } {
+    if i >= live.chats.len() { return tool_error("Session is unavailable.") }
+    let root = live.swarm_root(i) ?? return tool_error("Swarm root is unavailable.")
+    let load_err = live.load_swarm(root)
+    if load_err != "" { return tool_error(load_err) }
+    if !live.chats[root].jobs.swarm.active {
+        let act_err = live.swarm_activate(root)
+        if act_err != "" { return tool_error(act_err) }
+    }
+    let action = json.str(args, "action").trim()
+    match action {
+        "add" => live.swarm_add(mut locks, i, root, args)
+        "post" => live.swarm_post_action(mut locks, i, root, args)
+        "board" => live.swarm_board_action(i, root, args)
+        "status" => {
+            let text = swarm_status_text(live.chats[root].jobs.swarm)
+            let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+            swarm_tool_ok(text, extra)
+        }
+        "models" => live.swarm_models_action(args)
+        "model" => {
+            match live.swarm_model_switch(mut locks, i, root, json.str(args, "name"), json.str(args, "model")) {
+                .Ok(text) => {
+                    let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+                    swarm_tool_ok(text, extra)
+                },
+                .Err(err) => tool_error(err),
+            }
+        }
+        "kill" => {
+            let root_id = live.chats[root].session.id.clone()
+            match live.swarm_kill_members(mut locks, i, root, json.str(args, "name")) {
+                .Ok(text) => {
+                    let extra = if live.index(root_id) is .Some(r) {
+                        json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[r].jobs.swarm))])
+                    } else { std.json.Value.Null }
+                    swarm_tool_ok(text, extra)
+                },
+                .Err(err) => tool_error(err),
+            }
+        }
+        "title" => {
+            if live.swarm_caller(i) != "coordinator" {
+                return tool_error("Only the coordinator can set the swarm title or goal.")
+            }
+            let title = json.str(args, "title").trim()
+            let goal = json.str(args, "goal").trim()
+            if title == "" && goal == "" { return tool_error("Provide title and/or goal.") }
+            if title != "" { live.chats[root].jobs.swarm.title = title.clone() }
+            if goal != "" { live.chats[root].jobs.swarm.goal = goal.clone() }
+            live.chats[root].jobs.swarm.last_activity_ns = std.sys.Clock.now()
+            let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+            if save_err != "" { return tool_error(save_err) }
+            let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+            swarm_tool_ok("Updated swarm title=\"${live.chats[root].jobs.swarm.title}\" goal=\"${live.chats[root].jobs.swarm.goal}\"", extra)
+        }
+        "monitor" => {
+            if live.swarm_caller(i) != "coordinator" {
+                return tool_error("Only the coordinator can configure the swarm monitor.")
+            }
+            let val = json.get(args, "interval_s")
+            let .Some(secs) = val.as_u64() else { return tool_error("Expected a non-negative integer for interval_s.") }
+            let msg = live.swarm_set_monitor(root, secs)
+            let extra = json.obj([("type", json.s("swarm")), ("data", swarm_snapshot_json(live.chats[root].jobs.swarm))])
+            swarm_tool_ok(msg, extra)
+        }
+        _ => tool_error("Unknown Swarm action: $action")
+    }
+}
+
+pub fn Live.swarm_user_post(mut live: Live, mut locks: sessions.Locks, i: u64, body: str) -> str needs { Engine } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let trimmed = body.trim()
+    if trimmed == "" { return "Provide a non-empty message to post." }
+    let root = live.swarm_root(i) ?? i
+    let load_err = live.load_swarm(root)
+    if load_err != "" { return load_err }
+    if !live.chats[root].jobs.swarm.active {
+        let act_err = live.swarm_activate(root)
+        if act_err != "" { return act_err }
+    }
+    let root_sid = live.chats[root].session.id.clone()
+    let draft = SwarmPostDraft { sender: "coordinator", sender_sid: root_sid, kind: "post", body: trimmed }
+    match live.swarm_post_internal(mut locks, root, draft) {
+        .Ok(res) => {
+            let text = "Posted #${res.0}"
+            if !res.1.is_empty() {
+                let tags = res.1.map { name => "@$name" }
+                text.push(" -> ${std.text.join(tags, ", ")}")
+            }
+            if !res.2.is_empty() { text.push(" (${std.text.join(res.2, "; ")})") }
+            text
+        },
+        .Err(err) => err,
+    }
+}
+
+pub fn Live.swarm_user_kill(mut live: Live, mut locks: sessions.Locks, i: u64, name: str) -> str needs { Engine } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let root = live.swarm_root(i) ?? i
+    let load_err = live.load_swarm(root)
+    if load_err != "" { return load_err }
+    match live.swarm_kill_members(mut locks, root, root, name) {
+        .Ok(text) => text,
+        .Err(err) => err,
+    }
+}
+
+pub fn Live.swarm_user_model(mut live: Live, mut locks: sessions.Locks, i: u64, name: str, model: str) -> str needs { Engine } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let root = live.swarm_root(i) ?? i
+    let load_err = live.load_swarm(root)
+    if load_err != "" { return load_err }
+    match live.swarm_model_switch(mut locks, root, root, name, model) {
+        .Ok(text) => text,
+        .Err(err) => err,
+    }
+}
+
+pub fn Live.swarm_set_monitor(mut live: Live, i: u64, interval_s: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if i >= live.chats.len() { return "Session is unavailable" }
+    let root = live.swarm_root(i) ?? i
+    let load_err = live.load_swarm(root)
+    if load_err != "" { return load_err }
+    live.chats[root].jobs.swarm.monitor_interval_s = interval_s
+    live.chats[root].jobs.swarm.last_activity_ns = std.sys.Clock.now()
+    let save_err = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+    if save_err != "" { return save_err }
+    if interval_s == 0 { "Swarm monitor disabled." } else { "Swarm monitor set to ${interval_s}s." }
+}
+
+pub fn Live.swarm_reminder(mut live: Live, i: u64) needs { std.sys.Fs } {
+    if i >= live.chats.len() || !json.bool(live.chats[i].session.meta, "swarm_active") { return }
+    let root = live.swarm_root(i) ?? return
+    if live.load_swarm(root) != "" || !live.chats[root].jobs.swarm.active { return }
+    let total = live.chats[root].jobs.swarm.posts.len()
+    let previous = live.chats[i].jobs.swarm_announced
+    if total <= previous { return }
+    let sid = live.chats[i].session.id.clone()
+    let lines: Vec<str> = []
+    let count = 0u64
+    for post in live.chats[root].jobs.swarm.posts {
+        let id = json.u64(post, "id")
+        if id <= previous { continue }
+        if json.str(post, "sender_session_id") == sid { continue }
+        if live.chats[i].jobs.swarm_delivered.contains(id) { continue }
+        count += 1
+        if lines.len() < 8 {
+            let sender = json.str(post, "sender")
+            let kind = json.str(post, "kind")
+            let excerpt = strings.truncate(std.text.join(json.str(post, "body").split_whitespace(), " "), 120, "…")
+            lines.push("#$id [$kind] @$sender: $excerpt")
+        }
+    }
+    live.chats[i].jobs.swarm_announced = total
+    if lines.is_empty() { return }
+    let text = "<system-reminder>Swarm board: $count new post(s). Call Swarm(action=\"board\") for full text.\n${std.text.join(lines, "\n")}\n</system-reminder>"
+    live.chats[i].record("DeveloperMessage", sessions.text_message("developer", text))
+}
+
+priv fn swarm_turn_reply(c: Chat) -> str {
+    let start = c.jobs.swarm_turn_start
+    let cursor = c.session.history.len()
+    while cursor > start {
+        cursor -= 1
+        if json.str(c.session.history[cursor], "type") != "AssistantMessage" { continue }
+        let text = message_text(json.get(c.session.history[cursor], "data")).trim()
+        if text != "" { return text }
+    }
+    ""
+}
+
+priv fn Live.swarm_activity_sig(live: Live, root: u64) -> u64 {
+    let total = live.chats[root].jobs.swarm.posts.len() + live.chats[root].session.history.len()
+    for m in live.chats[root].jobs.swarm.members {
+        let sid = json.str(m, "session_id")
+        if live.index(sid) is .Some(j) { total += live.chats[j].session.history.len() }
+    }
+    total
+}
+
+pub fn Live.poll_swarm(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
+    let roots: Vec<str> = []
+    for c in live.chats {
+        if c.jobs.swarm.active { roots.push(c.session.id.clone()) }
+    }
+    let now = std.sys.Clock.now()
+    for root_id in roots {
+        let .Some(root) = live.index(root_id) else { continue }
+        let state_dirty = false
+        let auto_posts: Vec<SwarmPostDraft> = []
+        let m_len = live.chats[root].jobs.swarm.members.len()
+        for m_idx in 0..m_len {
+            let state = json.str(live.chats[root].jobs.swarm.members[m_idx], "state")
+            if state != "working" { continue }
+            let sid = json.str(live.chats[root].jobs.swarm.members[m_idx], "session_id")
+            let name = json.str(live.chats[root].jobs.swarm.members[m_idx], "name")
+            let owner = json.str(live.chats[root].jobs.swarm.members[m_idx], "owner")
+            if owner == "" { owner = "coordinator" }
+            let .Some(j) = live.index(sid) else {
+                json.set(mut live.chats[root].jobs.swarm.members[m_idx], "state", json.s("stopped"))
+                json.set(mut live.chats[root].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+                state_dirty = true
+                continue
+            }
+            let work = live.chats[j].work()
+            if live.chats[j].busy() || work.agents > 0 || work.shells > 0 || work.automatic() { continue }
+            json.set(mut live.chats[root].jobs.swarm.members[m_idx], "state", json.s("waiting"))
+            json.set(mut live.chats[root].jobs.swarm.members[m_idx], "updated_at", json.s(kc.iso()))
+            state_dirty = true
+            live.chats[root].jobs.swarm.last_activity_ns = now
+            if live.chats[j].acp_child() {
+                live.chats[root].acp.frames.push(acp.subagent(root_id, sid, .Idle))
+            }
+            if !live.chats[j].jobs.swarm_posted_turn {
+                live.chats[j].jobs.swarm_posted_turn = true
+                let reply = swarm_turn_reply(live.chats[j])
+                if reply != "" {
+                    let mentions = swarm_parse_mentions(reply)
+                    let body = if mentions.contains(owner) || mentions.contains("all") { reply } else { "@$owner $reply" }
+                    auto_posts.push(SwarmPostDraft { sender: name, sender_sid: sid, kind: "post", body })
+                }
+            }
+        }
+        if state_dirty {
+            let _ = swarm_save_state(live.chats[root].session.dir, live.chats[root].jobs.swarm)
+        }
+        for draft in move auto_posts {
+            let .Some(r) = live.index(root_id) else { break }
+            let _ = live.swarm_post_internal(mut locks, r, draft)
+        }
+        let .Some(r) = live.index(root_id) else { continue }
+        let interval_s = live.chats[r].jobs.swarm.monitor_interval_s
+        if interval_s == 0 { continue }
+        let sig = live.swarm_activity_sig(r)
+        if sig != live.chats[r].jobs.swarm.last_activity_sig {
+            live.chats[r].jobs.swarm.last_activity_sig = sig
+            live.chats[r].jobs.swarm.last_activity_ns = now
+            continue
+        }
+        let pending_names: Vec<str> = []
+        for m in live.chats[r].jobs.swarm.members {
+            let st = json.str(m, "state")
+            let name = json.str(m, "name")
+            if st == "working" {
+                pending_names.push("@$name (working)")
+            } else if st == "waiting" {
+                let sid = json.str(m, "session_id")
+                if live.index(sid) is .Some(j) {
+                    let w = live.chats[j].work()
+                    if live.chats[j].busy() || live.chats[j].queue_ready() || w.agents > 0 || w.shells > 0 || w.has_report {
+                        pending_names.push("@$name (waiting)")
+                    }
+                }
+            }
+        }
+        if pending_names.is_empty() {
+            live.chats[r].jobs.swarm.last_activity_ns = now
+            continue
+        }
+        let last = live.chats[r].jobs.swarm.last_activity_ns
+        if last == 0 {
+            live.chats[r].jobs.swarm.last_activity_ns = now
+            continue
+        }
+        let interval_ns = interval_s.saturating_mul(1_000_000_000)
+        if now.saturating_sub(last) >= interval_ns {
+            live.chats[r].jobs.swarm.last_activity_ns = now
+            let body = "@coordinator Swarm monitor: no progress for ${interval_s}s (${std.text.join(pending_names, ", ")}). Inspect status or steer stalled workers."
+            let _ = live.swarm_post_internal(mut locks, r, SwarmPostDraft { sender: "monitor", sender_sid: root_id.clone(), kind: "monitor", body })
+            if live.index(root_id) is .Some(r2) {
+                live.chats[r2].jobs.swarm.last_activity_sig = live.swarm_activity_sig(r2)
+                live.chats[r2].jobs.swarm.last_activity_ns = now
+            }
+        }
+    }
+}

@@ -111,11 +111,14 @@ priv fn acp_list(home: str, p: std.json.Value, id: std.json.Value) -> std.json.V
 }
 
 priv fn acp_commands(skills: Vec<std.json.Value>) -> std.json.Value {
-    let commands: Vec<std.json.Value> = [json.obj([("name", json.s("compact")), ("description", json.s("Summarize with an optional focus after the current turn. Use --cancel to remove a queued request."))])]
+    let commands: Vec<std.json.Value> = [
+        json.obj([("name", json.s("compact")), ("description", json.s("Summarize with an optional focus after the current turn. Use --cancel to remove a queued request."))]),
+        json.obj([("name", json.s("swarm")), ("description", json.s("Start or coordinate a swarm of persistent workers on a shared board."))]),
+    ]
     for skill in skills {
         let name = json.str(skill, "name")
         if name == "" { continue }
-        let command = if kc.skill_command(skill) && name != "compact" { name.clone() } else { "$$$name" }
+        let command = if kc.skill_command(skill) && name != "compact" && name != "swarm" { name.clone() } else { "$$$name" }
         let short = json.str(skill, "short_description")
         let description = if short == "" { json.str(skill, "description") } else { short }
         commands.push(json.obj([("name", json.s(command)), ("description", json.s(description))]))
@@ -329,34 +332,83 @@ priv fn prepare_media(mut input: flow.Input, model: std.json.Value) -> str {
     ""
 }
 
-priv fn acp_submit(mut c: Chat, config: std.json.Value, id: std.json.Value, p: std.json.Value) -> std.json.Value
+priv fn acp_swarm_command(mut live: Live, mut locks: sessions.Locks, i: u64, rest: str) -> str needs { Engine } {
+    let words = rest.split_whitespace()
+    if words.is_empty() { return "" }
+    match words[0] {
+        "status" => {
+            let snap = live.swarm_snapshot(i)
+            let count = json.array(snap, "members").len()
+            let posts = json.array(snap, "posts").len()
+            if !json.bool(snap, "active") { "Swarm is not active." }
+            else { "Swarm active: $count member(s), $posts board post(s)." }
+        }
+        "post" => live.swarm_user_post(mut locks, i, rest[4..].trim())
+        "kill" => live.swarm_user_kill(mut locks, i, rest[4..].trim())
+        "model" => {
+            if words.len() < 3 { "Usage: /swarm model <name> <model>" }
+            else { live.swarm_user_model(mut locks, i, words[1], words[2]) }
+        }
+        "monitor" => {
+            if words.len() < 2 { "Usage: /swarm monitor <seconds>" }
+            else {
+                let parsed: Option<u64> = try std.num.parse_u64(words[1])
+                if parsed is .Some(secs) { live.swarm_set_monitor(i, secs) }
+                else { "Invalid monitor interval: ${words[1]}" }
+            }
+        }
+        "output" => {
+            if words.len() < 2 { "Usage: /swarm output <name>" }
+            else { live.swarm_member_output(i, words[1]) }
+        }
+        _ => ""
+    }
+}
+
+priv fn acp_submit(mut live: Live, mut locks: sessions.Locks, i: u64, id: std.json.Value, p: std.json.Value) -> std.json.Value
     needs { Engine } {
+    let config = live.settings.config.clone()
     let .Some(input) = acp.input(p) else { return acp.invalid(id, "Expected a non-empty supported prompt") }
     let key = input.acp_key.clone()
     if key != "" {
-        let prior = acp.prior(c.session.history, key)
+        let prior = acp.prior(live.chats[i].session.history, key)
         if prior != "" { return acp.ok(id, json.obj([("messageId", json.s(prior))])) }
-        for item in c.inbox.steer {
+        for item in live.chats[i].inbox.steer {
             if item.input.acp_key == key {
-                c.acp.held.push(HeldPrompt { input_id: item.id.clone(), request: id.clone() })
+                live.chats[i].acp.held.push(HeldPrompt { input_id: item.id.clone(), request: id.clone() })
                 return .Null
             }
         }
     }
     if input.parts.any({ p => json.str(p, "type") == "media" }) {
-        let error = prepare_media(mut input, c.chosen(config))
+        let error = prepare_media(mut input, live.chats[i].chosen(config))
         if error != "" { return acp.invalid(id, error) }
     }
     let mid = kc.id()
     let words = input.text.split_whitespace()
-    if !words.is_empty() && words[0] == "/compact" && input.parts.len() == 1 && json.str(json.array(p, "prompt")[0], "type") == "text" {
-        if !c.request_compact(config, input.text.trim()[8..].trim()) { return acp.invalid(id, "Cannot compact this session") }
-        if key != "" { c.record("CommandReceiptEntry", json.obj([("acp_key", json.s(key)), ("id", json.s(mid))])) }
+    let single_text = input.parts.len() == 1 && json.str(json.array(p, "prompt")[0], "type") == "text"
+    if !words.is_empty() && words[0] == "/compact" && single_text {
+        if !live.chats[i].request_compact(config, input.text.trim()[8..].trim()) { return acp.invalid(id, "Cannot compact this session") }
+        if key != "" { live.chats[i].record("CommandReceiptEntry", json.obj([("acp_key", json.s(key)), ("id", json.s(mid))])) }
         return acp.ok(id, json.obj([("messageId", json.s(mid))]))
     }
-    let error = c.offer(move input, false, mid)
+    if !words.is_empty() && words[0] == "/swarm" && single_text {
+        let goal = input.text.trim()[6..].trim()
+        let cmd_reply = acp_swarm_command(mut live, mut locks, i, goal)
+        if cmd_reply != "" {
+            live.chats[i].notify(cmd_reply)
+            if key != "" { live.chats[i].record("CommandReceiptEntry", json.obj([("acp_key", json.s(key)), ("id", json.s(mid))])) }
+            return acp.ok(id, json.obj([("messageId", json.s(mid))]))
+        }
+        let act_err = live.swarm_activate(i, goal)
+        if act_err != "" { return acp.acp_error(id, -32603, act_err) }
+        let prompt_text = prompts.swarm_coordinator(goal)
+        input.text = prompt_text.clone()
+        input.parts = [acp.text_block(prompt_text)]
+    }
+    let error = live.chats[i].offer(move input, false, mid)
     if error != "" { return acp.acp_error(id, -32603, error) }
-    c.acp.held.push(HeldPrompt { input_id: mid, request: id.clone() })
+    live.chats[i].acp.held.push(HeldPrompt { input_id: mid, request: id.clone() })
     .Null
 }
 
@@ -432,7 +484,7 @@ priv fn acp_dispatch(mut live: Live, mut locks: sessions.Locks, op: acp.Method, 
     match op {
         .Close => { live.close_branch(mut locks, i); acp.ok(id, json.obj([])) }
         .Cancel => { live.cancel_branch(i); .Null }
-        .Prompt => acp_submit(mut live.chats[i], live.settings.config, id, p)
+        .Prompt => acp_submit(mut live, mut locks, i, id, p)
         .Configure => {
             let error = live.chats[i].configure(live.settings.config, p)
             if error != "" { return acp.invalid(id, error) }

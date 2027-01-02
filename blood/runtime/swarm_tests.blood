@@ -1,0 +1,403 @@
+namespace runtime
+
+priv fn swarm_test_config() -> std.json.Value {
+    json.parse(r#"{
+        "main_model": "alpha@test",
+        "provider_list": [
+            {
+                "provider_name": "test",
+                "protocol": "openai",
+                "api_key": "secret",
+                "model_list": [
+                    {
+                        "model_name": "alpha",
+                        "model_id": "alpha-1",
+                        "supported_efforts": ["low", "medium", "high"],
+                        "speeds": { "fast": { "service_tier": "priority" } }
+                    },
+                    {
+                        "model_name": "beta",
+                        "model_id": "beta-1"
+                    },
+                    {
+                        "model_name": "hidden",
+                        "model_id": "hidden-1",
+                        "disabled": true
+                    }
+                ]
+            },
+            {
+                "provider_name": "offline",
+                "protocol": "openai",
+                "model_list": [
+                    { "model_name": "gamma", "model_id": "gamma-1" }
+                ]
+            }
+        ]
+    }"#)
+}
+
+priv fn swarm_test_live(mut locks: sessions.Locks, home: str, cwd: str, root_id: str, surface: flow.Surface = .Terminal) -> Live
+    needs { Engine } {
+    let settings = cfg.watch(home)
+    settings.config = swarm_test_config()
+    let live = Live { home: home.clone(), settings, peer: peer.Server.new(home), tool_templates: prompts.tool_templates() }
+    let meta = sessions.new(root_id, cwd, kc.now())
+    json.set(mut meta, "model_config_name", json.s("alpha@test"))
+    let err = live.open(mut locks, meta, surface)
+    assert err == ""
+    live
+}
+
+priv fn swarm_git_init(repo: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    std.sys.Fs.make_dir_all(repo) ?? ()
+    std.sys.write_text("$repo/README.md", "hello\n") ?? ()
+    let steps: Vec<Vec<str>> = [
+        ["init"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "."],
+        ["commit", "-m", "init"],
+    ]
+    for args in steps {
+        let cmd = std.sys.command("git")
+        cmd.args = ["-C", repo.clone()]
+        cmd.args.append_cloned(args)
+        let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        cmd.env = .Some(["PATH=$path", "HOME=$home", "GIT_TERMINAL_PROMPT=0"])
+        let out = std.sys.Process.run_status(cmd) ?? continue
+        assert out.status is .Code(0)
+    }
+}
+
+test "swarm validates member names and parses mentions without matching model selectors" {
+    assert swarm_valid_name("a")
+    assert swarm_valid_name("worker-1")
+    assert swarm_valid_name("0_review-2")
+    assert swarm_valid_name("abcdefghijklmnopqrstuvwx")
+    assert !swarm_valid_name("")
+    assert !swarm_valid_name("abcdefghijklmnopqrstuvwxy")
+    assert !swarm_valid_name("Worker-1")
+    assert !swarm_valid_name("-worker")
+    assert !swarm_valid_name("_worker")
+    assert !swarm_valid_name("worker.1")
+    assert !swarm_valid_name("all")
+    assert !swarm_valid_name("coordinator")
+    assert !swarm_valid_name("coordinator-1")
+    assert !swarm_valid_name("parent")
+
+    let parsed = swarm_parse_mentions("@worker-1 check sonnet@anthropic and (@Reviewer_2) plus @ALL and @worker-1 user@example.com\n@coordinator")
+    assert parsed == ["worker-1", "reviewer_2", "all", "coordinator"]
+}
+
+test "swarm gates tool injection, adds single/n/sharded workers, and supports title/models/board/status" {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(work)?
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        let live = swarm_test_live(mut locks, home, work, "root0000000000000000000000000001")
+        defer live.close(mut locks)
+
+        let before_model = live.chats[0].prepared(live.settings.config)?
+        assert !json.bool(before_model, "swarm_active")
+        assert !live.chats[0].run.prompt.tools.any({ t => json.str(t, "name") == "Swarm" })
+
+        assert live.swarm_activate(0, "build feature") == ""
+        let after_model = live.chats[0].prepared(live.settings.config)?
+        assert json.bool(after_model, "swarm_active")
+        assert live.chats[0].run.prompt.tools.any({ t => json.str(t, "name") == "Swarm" })
+        assert live.chats[0].run.prompt.system.contains("Swarm")
+
+        let title_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"title","title":"Core Build","goal":"Ship v1"}"#))
+        assert json.str(title_res, "status") == "success"
+
+        let models_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"models"}"#))
+        assert json.str(models_res, "output_text").contains("alpha@test")
+        assert json.str(models_res, "output_text").contains("beta@test")
+        assert !json.str(models_res, "output_text").contains("gamma@offline")
+        let all_models = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"models","all":true}"#))
+        assert json.str(all_models, "output_text").contains("gamma@offline")
+
+        let add1 = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"solo","brief":"Check API"}"#))
+        assert json.str(add1, "status") == "success"
+        let dup = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"solo","brief":"Again"}"#))
+        assert json.str(dup, "status") == "error"
+        let bad_name = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"coordinator","brief":"No"}"#))
+        assert json.str(bad_name, "status") == "error"
+        let bad_model = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"badm","brief":"No","model":"missing@test"}"#))
+        assert json.str(bad_model, "status") == "error"
+
+        let add_n = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"pair","n":2,"brief":"Scan files","model":"beta@test"}"#))
+        assert json.str(add_n, "status") == "success"
+        let add_tasks = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"shard","brief":"Review","tasks":["part A","part B"]}"#))
+        assert json.str(add_tasks, "status") == "success"
+
+        let snap = live.swarm_snapshot(0)
+        assert json.bool(snap, "active") && json.str(snap, "title") == "Core Build" && json.str(snap, "goal") == "Ship v1"
+        assert json.array(snap, "members").len() == 5
+        assert json.array(snap, "posts").len() == 5
+        assert !live.settled()
+
+        let board = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"board","after":2,"limit":2}"#))
+        assert json.str(board, "status") == "success"
+        assert json.str(board, "output_text").contains("#3") && json.str(board, "output_text").contains("#4")
+        assert !json.str(board, "output_text").contains("#5")
+
+        let status = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"status"}"#))
+        assert json.str(status, "status") == "success" && json.str(status, "output_text").contains("5 working")
+
+        let solo_idx = live.index(json.str(json.array(snap, "members")[0], "session_id")) ?? 0
+        assert solo_idx > 0
+        let denied_title = live.swarm_tool(mut locks, solo_idx, json.parse(r#"{"action":"title","title":"Hijack"}"#))
+        assert json.str(denied_title, "status") == "error"
+    }
+}
+
+test "swarm worker lifecycle transitions to waiting, auto-posts once, wakes on mention/group/all, and revives stopped workers" {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(work)?
+        let root_id = "root0000000000000000000000000002"
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        let live = swarm_test_live(mut locks, home, work, root_id)
+
+        assert live.swarm_activate(0, "lifecycle") == ""
+        let add = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"worker","tasks":["slice one","slice two"]}"#))
+        assert json.str(add, "status") == "success"
+        let snap1 = live.swarm_snapshot(0)
+        let w1_sid = json.str(json.array(snap1, "members")[0], "session_id")
+        let w2_sid = json.str(json.array(snap1, "members")[1], "session_id")
+        let w1 = live.index(w1_sid) ?? 0
+        let w2 = live.index(w2_sid) ?? 0
+        assert w1 > 0 && w2 > 0
+
+        live.chats[w1].start_turn()
+        live.chats[w1].record("AssistantMessage", sessions.text_message("assistant", "Finished slice one."))
+        live.chats[w1].end_turn(.Completed)
+
+        live.chats[w2].start_turn()
+        let explicit_post = live.swarm_tool(mut locks, w2, json.parse(r#"{"action":"post","body":"@coordinator explicit report"}"#))
+        assert json.str(explicit_post, "status") == "success"
+        live.chats[w2].record("AssistantMessage", sessions.text_message("assistant", "Summary after explicit post."))
+        live.chats[w2].end_turn(.Completed)
+
+        live.poll_swarm(mut locks)
+        let snap2 = live.swarm_snapshot(0)
+        assert json.str(json.array(snap2, "members")[0], "state") == "waiting"
+        assert json.str(json.array(snap2, "members")[1], "state") == "waiting"
+        assert json.array(snap2, "posts").len() == 4
+        assert json.str(json.array(snap2, "posts")[3], "body").contains("@coordinator Finished slice one.")
+        assert live.chats[0].busy()
+
+        live.chats[0].start_turn()
+        live.chats[0].end_turn(.Completed)
+        assert live.settled()
+        assert live.swarm_member_output(0, "worker-1").contains("Finished slice one.")
+
+        let group_post = live.swarm_user_post(mut locks, 0, "@worker please double check")
+        assert group_post.contains("@worker-1") && group_post.contains("@worker-2")
+        let snap3 = live.swarm_snapshot(0)
+        assert json.str(json.array(snap3, "members")[0], "state") == "working"
+        assert json.str(json.array(snap3, "members")[1], "state") == "working"
+        assert !live.settled()
+
+        live.close(mut locks)
+
+        let locks2 = sessions.new_locks()
+        defer sessions.unlock_all(move locks2)
+        let settings2 = cfg.watch(home)
+        settings2.config = swarm_test_config()
+        let live2 = Live { home: home.clone(), settings: settings2, peer: peer.Server.new(home), tool_templates: prompts.tool_templates() }
+        defer live2.close(mut locks2)
+        let saved_meta = sessions.read_meta(sessions.dir(home, work, root_id))
+        assert live2.open(mut locks2, saved_meta, .Terminal) == ""
+        let snap_reopen = live2.swarm_snapshot(0)
+        assert json.str(json.array(snap_reopen, "members")[0], "state") == "stopped"
+        assert json.str(json.array(snap_reopen, "members")[1], "state") == "stopped"
+        assert live2.settled()
+        assert live2.swarm_member_output(0, "worker-1").contains("Finished slice one.")
+
+        let wake = live2.swarm_user_post(mut locks2, 0, "@worker-1 wake up")
+        assert wake.contains("@worker-1")
+        assert live2.index(w1_sid).is_some()
+        let snap_revived = live2.swarm_snapshot(0)
+        assert json.str(json.array(snap_revived, "members")[0], "state") == "working"
+        assert json.str(json.array(snap_revived, "members")[1], "state") == "stopped"
+    }
+}
+
+test "swarm supports history fork, live model switching, helper ownership, monitor nudges, and share/branch workspace kill" {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(home)?
+        swarm_git_init(repo)
+        let root_id = "root0000000000000000000000000003"
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        let live = swarm_test_live(mut locks, home, repo, root_id)
+        defer live.close(mut locks)
+
+        live.chats[0].record("UserMessage", sessions.text_message("user", "Shared architectural context"))
+        live.chats[0].record("AssistantMessage", sessions.text_message("assistant", "Understood architecture"))
+        live.chats[0].save()
+
+        assert live.swarm_activate(0, "workspaces") == ""
+        let add_share = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"wt","workspace":"share","brief":"Edit in worktree","fork":"coordinator"}"#))
+        assert json.str(add_share, "status") == "success"
+        let add_branch = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"cl","workspace":"branch","brief":"Edit in clone"}"#))
+        assert json.str(add_branch, "status") == "success"
+
+        let snap = live.swarm_snapshot(0)
+        let wt_m = json.array(snap, "members")[0]
+        let cl_m = json.array(snap, "members")[1]
+        let wt_path = json.str(wt_m, "worktree_path")
+        let cl_path = json.str(cl_m, "worktree_path")
+        assert wt_path != "" && (std.sys.Fs.exists(wt_path) ?? false)
+        assert cl_path != "" && (std.sys.Fs.exists(cl_path) ?? false)
+        assert (try std.sys.Fs.stat("$cl_path/.git")) is .Ok(st) && st.kind is .Dir
+
+        let wt_idx = live.index(json.str(wt_m, "session_id")) ?? 0
+        let cl_idx = live.index(json.str(cl_m, "session_id")) ?? 0
+        assert live.chats[wt_idx].session.history.any({ row => row.encode().contains("Shared architectural context") })
+
+        let add_helper = live.swarm_tool(mut locks, wt_idx, json.parse(r#"{"action":"add","name":"helper","brief":"Assist wt"}"#))
+        assert json.str(add_helper, "status") == "success"
+        let snap_h = live.swarm_snapshot(0)
+        assert json.str(json.array(snap_h, "members")[2], "owner") == "wt"
+
+        let busy_switch = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"model","name":"wt","model":"beta@test"}"#))
+        assert json.str(busy_switch, "status") == "error"
+
+        live.chats[wt_idx].start_turn()
+        live.chats[wt_idx].end_turn(.Completed)
+        live.chats[cl_idx].start_turn()
+        live.chats[cl_idx].end_turn(.Completed)
+        live.poll_swarm(mut locks)
+
+        let unauth_switch = live.swarm_tool(mut locks, wt_idx, json.parse(r#"{"action":"model","name":"cl","model":"beta@test"}"#))
+        assert json.str(unauth_switch, "status") == "error"
+
+        json.set(mut live.chats[wt_idx].session.meta, "model_effort", json.s("high"))
+        json.set(mut live.chats[wt_idx].session.meta, "model_speed", json.s("fast"))
+        let sw_msg = live.swarm_user_model(mut locks, 0, "wt", "beta@test")
+        assert sw_msg.contains("beta@test")
+        assert json.str(live.chats[wt_idx].session.meta, "model_config_name") == "beta@test"
+        assert !json.has(live.chats[wt_idx].session.meta, "model_effort")
+        assert !json.has(live.chats[wt_idx].session.meta, "model_speed")
+        assert json.str(live.chats[wt_idx].model.current, "selector") == "beta@test"
+
+        let mon_msg = live.swarm_set_monitor(0, 10)
+        assert mon_msg.contains("10s")
+        live.poll_swarm(mut locks)
+        live.chats[0].jobs.swarm.last_activity_ns = std.sys.Clock.now().saturating_sub(20_000_000_000)
+        let posts_before = live.chats[0].jobs.swarm.posts.len()
+        live.poll_swarm(mut locks)
+        assert live.chats[0].jobs.swarm.posts.len() == posts_before + 1
+        assert json.str(live.chats[0].jobs.swarm.posts[posts_before], "kind") == "monitor"
+        live.poll_swarm(mut locks)
+        assert live.chats[0].jobs.swarm.posts.len() == posts_before + 1
+
+        let unauth_kill = live.swarm_tool(mut locks, cl_idx, json.parse(r#"{"action":"kill","name":"helper"}"#))
+        assert json.str(unauth_kill, "status") == "error"
+
+        let kill_wt = live.swarm_user_kill(mut locks, 0, "wt")
+        assert kill_wt.contains("@wt")
+        assert !(std.sys.Fs.exists(wt_path) ?? true)
+        let snap_after_wt = live.swarm_snapshot(0)
+        assert json.str(json.array(snap_after_wt, "members")[0], "state") == "killed"
+        assert json.str(json.array(snap_after_wt, "members")[2], "state") == "working"
+
+        let kill_cl = live.swarm_user_kill(mut locks, 0, "cl")
+        assert kill_cl.contains("@cl")
+        assert !(std.sys.Fs.exists(cl_path) ?? true)
+
+        let post_killed = live.swarm_user_post(mut locks, 0, "@wt are you there?")
+        assert post_killed.contains("permanently killed")
+    }
+}
+
+test "swarm handles ACP /swarm activation, unread reminders, @all wakeups, and stopped worker model switching" {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, peer.KcHost, net.KcIO, shell.KcShell, llm.KcWs, mcp.KcMcp, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(work)?
+        let root_id = "root0000000000000000000000000004"
+        let locks = sessions.new_locks()
+        defer sessions.unlock_all(move locks)
+        let live = swarm_test_live(mut locks, home, work, root_id, .Acp)
+        defer live.close(mut locks)
+
+        let prompt_req = json.parse(r#"{"sessionId":"root0000000000000000000000000004","prompt":[{"type":"text","text":"/swarm ship acp"}]}"#)
+        let resp = acp_submit(mut live, mut locks, 0, json.u(1), prompt_req)
+        assert resp.is_null()
+        assert json.bool(live.chats[0].session.meta, "swarm_active")
+        assert live.chats[0].jobs.swarm.goal == "ship acp"
+        assert !live.chats[0].inbox.steer.is_empty()
+        assert live.chats[0].inbox.steer[0].input.text.contains("ship acp")
+
+        let add_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"alpha","brief":"Do alpha"}"#))
+        assert json.str(add_res, "status") == "success"
+        let add_res2 = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"beta","brief":"Do beta"}"#))
+        assert json.str(add_res2, "status") == "success"
+
+        let snap = live.swarm_snapshot(0)
+        let a_sid = json.str(json.array(snap, "members")[0], "session_id")
+        let b_sid = json.str(json.array(snap, "members")[1], "session_id")
+        let a_idx = live.index(a_sid) ?? 0
+        let b_idx = live.index(b_sid) ?? 0
+
+        live.chats[a_idx].start_turn()
+        live.chats[a_idx].record("AssistantMessage", sessions.text_message("assistant", "alpha ready"))
+        live.chats[a_idx].end_turn(.Completed)
+        live.chats[b_idx].start_turn()
+        live.chats[b_idx].record("AssistantMessage", sessions.text_message("assistant", "beta ready"))
+        live.chats[b_idx].end_turn(.Completed)
+        live.poll_swarm(mut locks)
+
+        let unmentioned = live.swarm_tool(mut locks, a_idx, json.parse(r#"{"action":"post","body":"FYI schema v2 landed"}"#))
+        assert json.str(unmentioned, "status") == "success"
+        let before_hist = live.chats[b_idx].session.history.len()
+        live.swarm_reminder(b_idx)
+        assert live.chats[b_idx].session.history.len() == before_hist + 1
+        assert live.chats[b_idx].session.history[before_hist].encode().contains("FYI schema v2 landed")
+        live.swarm_reminder(b_idx)
+        assert live.chats[b_idx].session.history.len() == before_hist + 1
+
+        let all_post = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"post","body":"@all sync up"}"#))
+        assert json.str(all_post, "status") == "success"
+        assert json.str(all_post, "output_text").contains("@alpha") && json.str(all_post, "output_text").contains("@beta")
+
+        live.release(mut locks, b_idx)
+        live.chats[0].jobs.swarm.loaded = false
+        let snap_stopped = live.swarm_snapshot(0)
+        assert json.str(json.array(snap_stopped, "members")[1], "state") == "stopped"
+
+        let sw_stopped = live.swarm_user_model(mut locks, 0, "beta", "beta@test")
+        assert sw_stopped.contains("beta@test")
+        let revived_idx = live.index(b_sid) ?? 0
+        assert revived_idx > 0
+        assert json.str(live.chats[revived_idx].model.current, "selector") == "beta@test"
+        assert live.chats[revived_idx].session.history.any({ row => row.encode().contains("beta ready") })
+
+        let sw_self = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"model","model":"beta@test"}"#))
+        assert json.str(sw_self, "status") == "success"
+        assert json.str(live.chats[0].model.current, "selector") == "beta@test"
+    }
+}

@@ -210,6 +210,8 @@ pub fn Chat.start_turn(mut c: Chat) needs { std.sys.Fs, std.sys.Clock, std.sys.E
         started: kc.now(), first_line: c.session.history.len(), baseline: json.get(c.session.meta, "file_change_summary"),
         cache: ctx.cache_restore(previous, sessions.replay_time(json.get(previous, "created_at"), -1.0), json.get(c.session.meta, "last_cache_prefix"))
     }
+    c.jobs.swarm_posted_turn = false
+    c.jobs.swarm_turn_start = c.session.history.len()
     c.begin_changes(c.run.started)
     c.step.text = ""
     c.publish_state(.Running)

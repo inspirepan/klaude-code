@@ -589,6 +589,85 @@ priv const PROMPT_SCHEMAS: str = r##"{
       ]
     },
     "resource": "tool/web/web_search_tool.md"
+  },
+  "Swarm": {
+    "name": "Swarm",
+    "type": "function",
+    "description": "Manage persistent swarm workers on a shared board. Actions: add (spawn 1 worker, n copies, or sharded tasks; workspace inherit/share/branch; optional fork), post (publish message; @name/@group/@all/@coordinator wakes targets), board (read posts), status (roster), models (list selectors), model (switch waiting/stopped worker or self in place), kill (permanently end worker and remove share/branch workspace), title (coordinator sets title/goal), monitor (stall check interval_s; 0 disables).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["add", "post", "board", "status", "models", "model", "kill", "title", "monitor"],
+          "description": "Swarm action."
+        },
+        "name": {
+          "type": "string",
+          "description": "Worker name, group base, or all."
+        },
+        "brief": {
+          "type": "string",
+          "description": "Assignment brief for add."
+        },
+        "body": {
+          "type": "string",
+          "description": "Board message for post."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model selector for add or model."
+        },
+        "workspace": {
+          "type": "string",
+          "enum": ["inherit", "share", "branch"],
+          "description": "Worker workspace mode."
+        },
+        "fork": {
+          "type": "string",
+          "description": "History source: coordinator or member name."
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Worker copy count for add."
+        },
+        "tasks": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Per-worker task slices for add."
+        },
+        "title": {
+          "type": "string",
+          "description": "Swarm title."
+        },
+        "goal": {
+          "type": "string",
+          "description": "Swarm goal."
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Return posts with id > after."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Max posts to return."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Include unavailable models."
+        },
+        "interval_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Monitor interval in seconds."
+        }
+      },
+      "required": ["action"],
+      "additionalProperties": false
+    }
   }
 }"##
 

@@ -30,3 +30,16 @@ If a *fact* can be found by exploring the environment (filesystem, tools, etc.),
 Do not act on it until I confirm we have reached a shared understanding."##
     if topic.trim() == "" { prompt } else { "$prompt\n\nTopic to grill me about:\n${topic.trim()}" }
 }
+
+pub fn swarm_coordinator(goal: str) -> str {
+    let prompt = r##"You are coordinating a swarm of persistent workers using the Swarm tool.
+
+Workflow:
+- Split the task into independent slices with clear file ownership.
+- Spawn named workers with Swarm(action="add", ...): use workspace "share" for a detached git worktree, "branch" for an isolated local clone, or "inherit" for shared/read-only work; use optional fork, n, or tasks when helpful.
+- Coordinate on the public board with Swarm(action="post", body="@name ...") to steer or wake workers, or "@all" for swarm-wide decisions.
+- Check roster and messages with Swarm(action="status") and Swarm(action="board").
+- Switch a waiting or stopped worker's model in place with Swarm(action="model", ...), and set the swarm title with Swarm(action="title", ...).
+- Workers stay alive in waiting state between turns and wake on @mention. Integrate or land each worker's changes before calling Swarm(action="kill", ...), which permanently deletes share/branch workspaces."##
+    if goal.trim() == "" { prompt } else { "$prompt\n\nSwarm goal:\n${goal.trim()}" }
+}

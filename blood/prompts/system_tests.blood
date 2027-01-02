@@ -39,6 +39,11 @@ test "tool strategy mentions only available capabilities" {
     }
     assert tool_strategy(["Read"]) == ""
     assert tool_strategy(["Agent"]).contains("Agent")
+    assert tool_strategy(["Swarm"]).contains("Swarm")
+    assert !tool_names(.Null, "main").contains("Swarm")
+    assert tool_names(json.obj([("swarm_active", json.b(true))]), "main").contains("Swarm")
+    assert tool_names(json.obj([("swarm_active", json.b(true))]), "general-purpose").contains("Swarm")
+    assert swarm_coordinator("ship feature").contains("ship feature")
     assert !tool_strategy(["Read", "Agent"]).contains(PROMPT_EDIT_VALIDATION_LOOP_INST)
     assert tool_strategy(["apply_patch", "Agent"]).contains(PROMPT_EDIT_VALIDATION_LOOP_INST)
     assert kc.llm_system("static\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\n\ndynamic") == "static\n\ndynamic"
