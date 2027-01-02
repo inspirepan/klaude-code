@@ -209,6 +209,69 @@ async function checkAssets(origin) {
   assert.equal((await raw(origin, '/api/web/sessions', {}, 'POST')).status, 405)
 }
 
+async function checkSwarm(origin) {
+  const empty = await api.fetchSessionSwarm(sid)
+  assert.equal(empty.active, false)
+  assert.deepEqual(empty.members, [])
+  assert.deepEqual(empty.posts, [])
+  const encoded = encodeURIComponent(sid)
+  assert.equal((await raw(origin, '/api/web/sessions/missing/swarm')).status, 404)
+  assert.equal((await raw(origin, '/api/sessions/missing/swarm')).status, 404)
+  assert.equal((await raw(origin, `/api/web/sessions/${encoded}/swarm`, {}, 'POST')).status, 405)
+
+  writeFileSync(join(dir, 'swarm.json'), JSON.stringify({
+    active: true,
+    title: 'Web Swarm E2E',
+    goal: 'Verify web API',
+    coordinator_id: sid,
+    monitor_interval_s: 30,
+    api_key: secret,
+    members: [{
+      name: 'alpha',
+      session_id: 'child',
+      owner: 'coordinator',
+      model: 'visible',
+      workspace: 'share',
+      work_dir: work,
+      worktree_root: work,
+      worktree_path: join(work, '.wt-alpha'),
+      worktree_base: 'abc123',
+      state: 'waiting',
+      brief: 'Verify UI',
+      created_at: '2027-01-02T09:00:00Z',
+      updated_at: '2027-01-02T09:01:00Z',
+      secret_token: secret,
+    }],
+  }))
+  writeFileSync(join(dir, 'swarm-board.json'), JSON.stringify([{
+    id: 1,
+    sender: 'coordinator',
+    sender_session_id: sid,
+    mentions: ['alpha'],
+    kind: 'brief',
+    body: '@alpha Verify UI',
+    created_at: '2027-01-02T09:00:00Z',
+    secret_token: secret,
+  }]))
+
+  const viaWeb = await api.fetchSessionSwarm(sid)
+  const aliasRes = await fetch(`/api/sessions/${encoded}/swarm`)
+  assert.equal(aliasRes.status, 200)
+  const viaAlias = await aliasRes.json()
+  assert.equal(viaWeb.active, true)
+  assert.equal(viaWeb.title, 'Web Swarm E2E')
+  assert.equal(viaWeb.goal, 'Verify web API')
+  assert.equal(viaWeb.monitor_interval_s, 30)
+  assert.equal(viaWeb.members.length, 1)
+  assert.equal(viaWeb.members[0].name, 'alpha')
+  assert.equal(viaWeb.members[0].state, 'waiting')
+  assert.equal(viaWeb.posts.length, 1)
+  assert.equal(viaWeb.posts[0].id, 1)
+  assert.deepEqual(viaWeb.posts[0].mentions, ['alpha'])
+  assert.deepEqual(viaAlias, viaWeb)
+  assert(!JSON.stringify({ viaWeb, viaAlias }).includes(secret))
+}
+
 async function checkFiles(origin) {
   const file = (path, headers) => raw(origin, localImageUrl(sid, path), headers)
   const bytes = Buffer.from([0, 1, 2, 3, 4, 5, 255])
@@ -281,6 +344,7 @@ async function exercise(origin) {
     idle.destroy()
   }
   await checkAssets(origin)
+  await checkSwarm(origin)
   await checkFiles(origin)
   await checkLongHistory()
   assert(!existsSync(opened))

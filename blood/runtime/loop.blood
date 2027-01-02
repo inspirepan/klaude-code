@@ -2,19 +2,23 @@ namespace runtime
 
 pub fn Live.do_tool(mut live: Live, mut locks: sessions.Locks, i: u64) needs { Engine } {
     if !live.chats[i].begin_call(live.settings.config) { return }
+    let sid = live.chats[i].session.id.clone()
     let first = live.chats[i].plan.batch.start
     let cursor = live.chats[i].plan.cursor
-    for index in cursor..live.chats[i].plan.batch.end() {
+    let end = live.chats[i].plan.batch.end()
+    for index in cursor..end {
+        let .Some(cur) = live.index(sid) else { return }
         let at = index - first
-        if live.chats[i].plan.batch.slots[at].work is .Approval(_, _) { continue }
-        if live.chats[i].plan.batch.slots[at].work is .Ready(_) { live.chats[i].publish_ready(index); continue }
-        if live.chats[i].plan.batch.slots[at].after && index != cursor { continue }
-        let work = std.mem.replace(mut live.chats[i].plan.batch.slots[at].work, .Released)
-        let next = live.advance_tool(mut locks, i, index, move work)
-        live.chats[i].plan.batch.slots[at].work = move next
-        live.chats[i].publish_ready(index)
+        if live.chats[cur].plan.batch.slots[at].work is .Approval(_, _) { continue }
+        if live.chats[cur].plan.batch.slots[at].work is .Ready(_) { live.chats[cur].publish_ready(index); continue }
+        if live.chats[cur].plan.batch.slots[at].after && index != cursor { continue }
+        let work = std.mem.replace(mut live.chats[cur].plan.batch.slots[at].work, .Released)
+        let next = live.advance_tool(mut locks, cur, index, move work)
+        let .Some(cur) = live.index(sid) else { return }
+        live.chats[cur].plan.batch.slots[at].work = move next
+        live.chats[cur].publish_ready(index)
     }
-    live.chats[i].commit_tools()
+    if live.index(sid) is .Some(cur) { live.chats[cur].commit_tools() }
 }
 
 priv fn Chat.poll_services(mut c: Chat) needs { Engine } {
@@ -46,7 +50,10 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
     live.inbox(mut locks)
     live.manage_clients(mut locks)
     live.stop_jobs()
-    for i in 0..live.chats.len() {
+    let ids: Vec<str> = []
+    for c in live.chats { ids.push(c.session.id.clone()) }
+    for sid in ids {
+        let .Some(i) = live.index(sid) else { continue }
         live.chats[i].poll_services()
         if live.chats[i].turn.phase is .Idle | .Queued { live.apply_preferences(i) }
         if live.chats[i].session.fault == "" {
@@ -82,6 +89,7 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
                 .Stopping(_) | .Closed => ()
             }
         }
+        let .Some(i) = live.index(sid) else { continue }
         if live.chats[i].inbox.compact.is_some() { live.chats[i].drain_compact(live.settings.config) }
         if live.chats[i].surface == .Terminal { live.chats[i].poll_side(live.settings.config) }
         live.chats[i].poll_memory(live.settings.config)
