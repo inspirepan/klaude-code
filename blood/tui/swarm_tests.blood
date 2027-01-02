@@ -1,0 +1,245 @@
+namespace tui
+
+priv fn swarm_fixture_json() -> std.json.Value {
+    json.parse(r#"{
+        "active": true,
+        "title": "Parser refactor",
+        "goal": "Split lexer and AST cleanly",
+        "monitor_interval_s": 30,
+        "members": [
+            {
+                "name": "worker-1",
+                "session_id": "s1",
+                "owner": "coordinator",
+                "model": "sonnet@anthropic",
+                "workspace": "share",
+                "work_dir": "/work/wt-1",
+                "state": "working",
+                "brief": "Implement lexer changes and run unit tests",
+                "created_at": "2027-01-02T09:00:00Z",
+                "updated_at": "2027-01-02T09:05:00Z"
+            },
+            {
+                "name": "worker-2",
+                "session_id": "s2",
+                "owner": "coordinator",
+                "model": "opus@anthropic",
+                "workspace": "inherit",
+                "work_dir": "/work",
+                "state": "waiting",
+                "brief": "Review parser output",
+                "created_at": "2027-01-02T09:01:00Z",
+                "updated_at": "2027-01-02T09:04:00Z"
+            },
+            {
+                "name": "worker-3",
+                "session_id": "s3",
+                "owner": "worker-1",
+                "model": "haiku@anthropic",
+                "workspace": "branch",
+                "work_dir": "/work/wt-3",
+                "state": "stopped",
+                "brief": "Benchmark suite",
+                "created_at": "2027-01-02T09:02:00Z",
+                "updated_at": "2027-01-02T09:03:00Z"
+            },
+            {
+                "name": "worker-4",
+                "session_id": "s4",
+                "owner": "coordinator",
+                "model": "sonnet@anthropic",
+                "workspace": "share",
+                "work_dir": "/work/wt-4",
+                "state": "killed",
+                "brief": "Old prototype",
+                "created_at": "2027-01-02T08:50:00Z",
+                "updated_at": "2027-01-02T08:59:00Z"
+            }
+        ],
+        "posts": [
+            {
+                "id": 1,
+                "sender": "coordinator",
+                "sender_session_id": "root",
+                "mentions": ["worker-1"],
+                "kind": "brief",
+                "body": "@worker-1 start with the lexer module",
+                "created_at": "2027-01-02T09:00:00Z"
+            },
+            {
+                "id": 2,
+                "sender": "worker-1",
+                "sender_session_id": "s1",
+                "mentions": ["coordinator", "worker-2"],
+                "kind": "message",
+                "body": "@coordinator @worker-2 lexer tests pass",
+                "created_at": "2027-01-02T09:05:00Z"
+            }
+        ]
+    }"#)
+}
+
+test "swarm_from_json parses complete snapshot and handles null safely" {
+    let empty = swarm_from_json(.Null)
+    assert !empty.active && empty.title == "" && empty.members.is_empty() && empty.posts.is_empty()
+    let parsed = swarm_from_json(swarm_fixture_json())
+    assert parsed.active && parsed.title == "Parser refactor"
+    assert parsed.goal == "Split lexer and AST cleanly" && parsed.monitor_interval_s == 30
+    assert parsed.members.len() == 4
+    assert parsed.members[0].name == "worker-1" && parsed.members[0].state == "working"
+    assert parsed.members[0].workspace == "share" && parsed.members[0].owner == "coordinator"
+    assert parsed.members[1].state == "waiting" && parsed.members[2].state == "stopped" && parsed.members[3].state == "killed"
+    assert parsed.posts.len() == 2
+    assert parsed.posts[0].id == 1 && parsed.posts[0].sender == "coordinator" && parsed.posts[0].mentions == ["worker-1"]
+    assert parsed.posts[1].id == 2 && parsed.posts[1].mentions == ["coordinator", "worker-2"] && parsed.posts[1].kind == "message"
+}
+
+test "set_swarm tracks dirty state and session switch resets swarm" {
+    let ui = new("/home", "/work", "main")
+    let state = swarm_from_json(swarm_fixture_json())
+    ui.screen.dirty = false
+    set_swarm(mut ui, state)
+    assert ui.screen.dirty && ui.swarm.active
+    ui.screen.dirty = false
+    set_swarm(mut ui, state)
+    assert !ui.screen.dirty
+    session(mut ui, "other", "/work")
+    assert !ui.swarm.active && ui.swarm.members.is_empty()
+}
+
+test "slash swarm command parses all subcommands and works while busy" {
+    provide { std.sys.Host } {
+        let ui = new("/home", "/work", "main")
+        assert tui_command_line("/swarm") == ("swarm", "")
+        assert tui_command_line("/sw status") == ("swarm", "status")
+        assert tui_slash_completions("/sw", []).entries[0].text == "/swarm "
+        assert tui_slash_completions("/sw", []).entries[0].submit
+        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Start("")))
+        assert ui.surface == .Prompt
+        assert tui_dispatch(mut ui, "swarm", "build the feature", 0) is .Command(.Swarm(.Start("build the feature")))
+        assert tui_dispatch(mut ui, "swarm", "monitor 45", 0) is .Command(.Swarm(.Monitor(45)))
+        assert tui_dispatch(mut ui, "swarm", "monitor 0", 0) is .Command(.Swarm(.Monitor(0)))
+        assert tui_dispatch(mut ui, "swarm", "monitor bad", 0) is .None
+        assert ui.tape.entries[ui.tape.entries.len() - 1].kind == .Error
+        assert tui_dispatch(mut ui, "swarm", "post @worker-1 run lint", 0) is .Command(.Swarm(.Post("@worker-1 run lint")))
+        assert tui_dispatch(mut ui, "swarm", "post   ", 0) is .None
+        assert tui_dispatch(mut ui, "swarm", "kill worker-1", 0) is .Command(.Swarm(.Kill("worker-1")))
+        assert tui_dispatch(mut ui, "swarm", "kill", 0) is .None
+        assert tui_dispatch(mut ui, "swarm", "model worker-1 opus@anthropic", 0) is .Command(.Swarm(.Model { name: "worker-1", model: "opus@anthropic" }))
+        assert tui_dispatch(mut ui, "swarm", "model worker-1", 0) is .None
+        assert tui_dispatch(mut ui, "swarm", "status", 0) is .Command(.Swarm(.Refresh))
+        assert ui.surface == .Swarm
+        tui_dismiss(mut ui)
+        assert tui_dispatch(mut ui, "swarm", "panel", 0) is .Command(.Swarm(.Refresh))
+        assert ui.surface == .Swarm
+        tui_dismiss(mut ui)
+        set_swarm(mut ui, swarm_from_json(swarm_fixture_json()))
+        set_busy(mut ui, true)
+        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Refresh))
+        assert ui.surface == .Swarm
+    }
+}
+
+test "swarm panel renders members and board tabs and handles keyboard actions" {
+    let ui = new("/home", "/work", "main")
+    ui.style.theme = .Plain
+    open_swarm(mut ui)
+    let empty_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 80, rows: 16 }), "\n")
+    assert empty_view.contains("swarm") && empty_view.contains("no active swarm")
+    set_swarm(mut ui, swarm_from_json(swarm_fixture_json()))
+    swarm_notice(mut ui, "synced 4 members")
+    for size in [TuiSize { cols: 44, rows: 12 }, TuiSize { cols: 108, rows: 22 }] {
+        let rows = tui_swarm_rows(ui, size)
+        assert rows.len() <= size.rows
+        for row in rows { assert tui_width(row) <= size.cols }
+    }
+    let members_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 108, rows: 22 }), "\n")
+    assert members_view.contains("Parser refactor") && members_view.contains("Split lexer and AST cleanly")
+    assert members_view.contains("1 working · 1 waiting · 1 stopped · 1 killed · monitor 30s")
+    assert members_view.contains("synced 4 members")
+    assert members_view.contains("● worker-1") && members_view.contains("○ worker-2")
+    assert members_view.contains("◌ worker-3") && members_view.contains("× worker-4")
+    assert members_view.contains("Implement lexer changes")
+    assert tui_swarm_key(mut ui, .Down) is .None
+    assert ui.swarm_view.selected == 1
+    assert tui_swarm_key(mut ui, .Enter) is .Command(.Swarm(.Inspect("worker-2")))
+    assert ui.swarm_view.phase == .Inspect
+    swarm_member_output(mut ui, "worker-1", "stale")
+    assert ui.swarm_view.inspect_output is .None
+    swarm_member_output(mut ui, "worker-2", "all checks green")
+    let inspect_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 90, rows: 18 }), "\n")
+    assert inspect_view.contains("worker-2 · output") && inspect_view.contains("all checks green")
+    assert tui_swarm_key(mut ui, .Esc) is .None
+    assert ui.swarm_view.phase == .Browse && ui.surface == .Swarm
+    assert tui_swarm_key(mut ui, .Text("m")) is .None
+    assert ui.swarm_view.phase == .Compose && ui.swarm_view.composer.text == "@worker-2 "
+    assert tui_swarm_key(mut ui, .Text("please review")) is .None
+    assert tui_swarm_key(mut ui, .Enter) is .Command(.Swarm(.Post("@worker-2 please review")))
+    assert ui.swarm_view.phase == .Browse
+    assert tui_swarm_key(mut ui, .Text("k")) is .None
+    assert ui.swarm_view.phase == .ConfirmKill
+    let confirm_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 90, rows: 16 }), "\n")
+    assert confirm_view.contains("kill worker-2")
+    assert tui_swarm_key(mut ui, .Text("n")) is .None
+    assert ui.swarm_view.phase == .Browse
+    assert tui_swarm_key(mut ui, .Text("k")) is .None
+    assert tui_swarm_key(mut ui, .Text("y")) is .Command(.Swarm(.Kill("worker-2")))
+    assert ui.swarm_view.phase == .Browse
+    ui.swarm_view.selected = 3
+    assert tui_swarm_key(mut ui, .Text("k")) is .None
+    assert ui.swarm_view.phase == .Browse
+    assert tui_swarm_key(mut ui, .Tab) is .None
+    assert ui.swarm_view.tab == 1
+    let board_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 100, rows: 20 }), "\n")
+    assert board_view.contains("members [board]")
+    assert board_view.contains("#1 · coordinator → @worker-1 · brief")
+    assert board_view.contains("#2 · worker-1 → @coordinator @worker-2 · message")
+    assert board_view.contains("lexer tests pass")
+    assert tui_swarm_key(mut ui, .Down) is .None && ui.swarm_view.scroll == 1
+    assert tui_swarm_key(mut ui, .PageDown) is .None && ui.swarm_view.scroll == 6
+    assert tui_swarm_key(mut ui, .PageUp) is .None && ui.swarm_view.scroll == 1
+    assert tui_swarm_key(mut ui, .Up) is .None && ui.swarm_view.scroll == 0
+    assert tui_swarm_key(mut ui, .Text("p")) is .None && ui.swarm_view.phase == .Compose
+    assert tui_swarm_key(mut ui, .Text("@all wrap up")) is .None
+    assert tui_swarm_key(mut ui, .Enter) is .Command(.Swarm(.Post("@all wrap up")))
+    assert tui_swarm_key(mut ui, .Text("r")) is .Command(.Swarm(.Refresh))
+    assert tui_swarm_key(mut ui, .Backtab) is .None && ui.swarm_view.tab == 0
+    assert tui_swarm_key(mut ui, .Esc) is .None && ui.surface == .Prompt
+}
+
+test "swarm panel renders inside alt-screen dialog and footer shows active swarm badge" {
+    let ui = new("/home", "/work/klaude-code", "main")
+    ui.style.theme = .Plain
+    status(mut ui, json.parse(r#"{"model_label":"Sonnet"}"#))
+    assert !tui_footer_status(ui, 80).contains("swarm")
+    status(mut ui, json.obj([("swarm", swarm_fixture_json())]))
+    let wide = tui_footer_status(ui, 100)
+    assert wide.contains("◈ swarm · 1 working · 1 waiting · 1 stopped") && tui_width(wide) <= 100
+    let narrow = tui_footer_status(ui, 40)
+    assert narrow.contains("◈ swarm") && tui_width(narrow) <= 40
+    open_swarm(mut ui)
+    ui.viewport.active = true
+    ui.screen.size = TuiSize { cols: 100, rows: 22 }
+    let frame = tui_prompt(mut ui)
+    assert frame.lines.len() <= 22
+    for line in frame.lines { assert tui_width(line) <= 100 }
+    assert std.text.join(frame.lines, "\n").contains("Parser refactor")
+}
+
+test "Swarm tool rows render glyph and compact action headers" {
+    let style = TuiStyle { theme: .Plain, width: 80 }
+    for (args, expected) in [
+        (r#"{"action":"add","name":"worker-1"}"#, "  ◈ Swarm   add worker-1 ✓"),
+        (r#"{"action":"post","text":"@worker-1 check tests\nsecond line"}"#, "  ◈ Swarm   post @worker-1 check tests ✓"),
+        (r#"{"action":"model","name":"worker-1","model":"sonnet@anthropic"}"#, "  ◈ Swarm   model worker-1 sonnet@anthropic ✓"),
+        (r#"{"action":"kill","name":"worker-1"}"#, "  ◈ Swarm   kill worker-1 ✓"),
+        (r#"{"action":"status"}"#, "  ◈ Swarm   status ✓"),
+        (r#"{"action":"title","title":"Refactor parser"}"#, "  ◈ Swarm   title Refactor parser ✓")
+    ] {
+        let entry = TuiEntry {
+            kind: .Tool, name: "Swarm", args: json.parse(args),
+            data: json.parse(r#"{"status":"success"}"#)
+        }
+        assert tui_tool_rows(entry, style, false) == [expected.clone()]
+    }
+}

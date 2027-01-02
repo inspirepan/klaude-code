@@ -48,6 +48,7 @@ pub enum Command {
     Btw(str)
     Recap
     Tasks(TaskCommand)
+    Swarm(SwarmCommand)
     Compact(str)
     Grill { text: str, images: Vec<str> }
     Continue
@@ -64,6 +65,17 @@ pub enum TaskCommand {
     Output { task_id: str, offset: u64, limit: u64, preview: bool }
     Stop(str)
     Message { task_id: str, text: str }
+}
+
+pub enum SwarmCommand {
+    Start(str)
+    Panel
+    Refresh
+    Post(str)
+    Kill(str)
+    Model { name: str, model: str }
+    Monitor(u64)
+    Inspect(str)
 }
 
 pub enum ModelCommand {

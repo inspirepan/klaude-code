@@ -51,6 +51,8 @@ pub fn session(mut ui: Tui, id: str, cwd: str) {
         ui.session_id = id.clone()
         ui.live = Live {}
         ui.tasks = []
+        ui.swarm = SwarmState {}
+        ui.swarm_view = TuiSwarmView {}
         ui.hint = DraftHint {}
         ui.completion = TuiCompletion {}
         ui.toast = ""

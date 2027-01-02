@@ -219,7 +219,7 @@ test "while working, allow queued compaction, side requests, exit and read-only 
     for command in tui_commands() {
         if tui_command_during_turn(command.0) { allowed.push(command.0.clone()) }
     }
-    assert allowed == ["tasks", "status", "context", "changes", "btw", "recap", "compact", "stop", "exit"]
+    assert allowed == ["tasks", "status", "context", "changes", "btw", "recap", "compact", "swarm", "stop", "exit"]
     assert !tui_command_during_turn("model") && !tui_command_during_turn("config")
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
         let ui = new("/home", "/work", "main")

@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiSurface {
-    Prompt, Shortcuts(u64), Picker, Questions, Exit(bool), Task
+    Prompt, Shortcuts(u64), Picker, Questions, Exit(bool), Task, Swarm
 }
 
 priv struct TuiChoice {
@@ -77,6 +77,8 @@ pub struct Tui {
     priv question: TuiQuestion = TuiQuestion {}
     priv browser: TuiBrowser = TuiBrowser {}
     priv tasks: Vec<Task> = []
+    priv swarm: SwarmState = SwarmState {}
+    priv swarm_view: TuiSwarmView = TuiSwarmView {}
     priv editor: TuiEditor = TuiEditor {}
     priv completion: TuiCompletion = TuiCompletion {}
     priv files: TuiFiles = TuiFiles {}
@@ -112,6 +114,7 @@ priv fn tui_dismiss(mut ui: Tui) {
     ui.surface = .Prompt
     ui.picker = TuiPicker { kind: .History, title: "" }
     ui.browser = TuiBrowser {}
+    ui.swarm_view = TuiSwarmView {}
     ui.screen.dirty = true
 }
 
@@ -189,6 +192,10 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
         let value = json.get(status, key)
         if key == "tasks" {
             tasks(mut ui, json.items(value).map { task => task_from_protocol(task) })
+            continue
+        }
+        if key == "swarm" {
+            set_swarm(mut ui, swarm_from_json(value))
             continue
         }
         if tui_live_patch(mut ui.live, key, value) { changed = true; continue }

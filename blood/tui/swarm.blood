@@ -1,0 +1,460 @@
+namespace tui
+
+@derive(Eq)
+pub struct SwarmMember {
+    pub name: str
+    pub session_id: str = ""
+    pub owner: str = ""
+    pub model: str = ""
+    pub workspace: str = ""
+    pub work_dir: str = ""
+    pub state: str = ""
+    pub brief: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(Eq)
+pub struct SwarmPost {
+    pub id: u64 = 0
+    pub sender: str = ""
+    pub mentions: Vec<str> = []
+    pub kind: str = ""
+    pub body: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq)
+pub struct SwarmState {
+    pub active: bool = false
+    pub title: str = ""
+    pub goal: str = ""
+    pub monitor_interval_s: u64 = 0
+    pub members: Vec<SwarmMember> = []
+    pub posts: Vec<SwarmPost> = []
+}
+
+@derive(Copy, Eq)
+priv enum TuiSwarmPhase { Browse, Inspect, Compose, ConfirmKill }
+
+priv struct TuiSwarmView {
+    tab: u64 = 0
+    selected: u64 = 0
+    scroll: u64 = 0
+    phase: TuiSwarmPhase = .Browse
+    target: str = ""
+    composer: TuiEditor = TuiEditor {}
+    inspect_name: str = ""
+    inspect_output: Option<str> = .None
+    notice: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct SwarmCounts {
+    working: u64 = 0
+    waiting: u64 = 0
+    stopped: u64 = 0
+    killed: u64 = 0
+}
+
+pub fn swarm_from_json(raw: std.json.Value) -> SwarmState {
+    if !raw.is_object() { return SwarmState {} }
+    let members: Vec<SwarmMember> = []
+    for item in json.array(raw, "members") {
+        members.push(SwarmMember {
+            name: json.str(item, "name"),
+            session_id: json.str(item, "session_id"),
+            owner: json.str(item, "owner"),
+            model: json.str(item, "model"),
+            workspace: json.str(item, "workspace"),
+            work_dir: json.str(item, "work_dir"),
+            state: json.str(item, "state"),
+            brief: json.str(item, "brief"),
+            created_at: json.str(item, "created_at"),
+            updated_at: json.str(item, "updated_at")
+        })
+    }
+    let posts: Vec<SwarmPost> = []
+    for item in json.array(raw, "posts") {
+        let mentions: Vec<str> = []
+        for mention in json.array(item, "mentions") {
+            let name = tui_string(mention)
+            if name != "" { mentions.push(name) }
+        }
+        posts.push(SwarmPost {
+            id: json.u64(item, "id"),
+            sender: json.str(item, "sender"),
+            mentions: move mentions,
+            kind: json.str(item, "kind"),
+            body: json.str(item, "body"),
+            created_at: json.str(item, "created_at")
+        })
+    }
+    SwarmState {
+        active: json.bool(raw, "active"),
+        title: json.str(raw, "title"),
+        goal: json.str(raw, "goal"),
+        monitor_interval_s: json.u64(raw, "monitor_interval_s"),
+        members: move members,
+        posts: move posts
+    }
+}
+
+pub fn set_swarm(mut ui: Tui, state: SwarmState) {
+    if ui.swarm == state { return }
+    ui.swarm = state.clone()
+    if !ui.swarm.members.is_empty() {
+        ui.swarm_view.selected = tui_min(ui.swarm_view.selected, ui.swarm.members.len() - 1)
+    } else {
+        ui.swarm_view.selected = 0
+    }
+    ui.screen.dirty = true
+}
+
+pub fn open_swarm(mut ui: Tui) {
+    ui.surface = .Swarm
+    ui.completion = TuiCompletion {}
+    ui.swarm_view = TuiSwarmView {}
+    ui.screen.dirty = true
+}
+
+pub fn swarm_notice(mut ui: Tui, text: str) {
+    if ui.surface != .Swarm { return }
+    ui.swarm_view.notice = tui_single(text)
+    ui.screen.dirty = true
+}
+
+pub fn swarm_member_output(mut ui: Tui, name: str, text: str) {
+    if ui.surface != .Swarm || ui.swarm_view.phase != .Inspect || ui.swarm_view.inspect_name != name { return }
+    ui.swarm_view.inspect_output = .Some(text.clone())
+    ui.swarm_view.notice = ""
+    ui.screen.dirty = true
+}
+
+priv fn tui_swarm_counts(state: SwarmState) -> SwarmCounts {
+    let counts = SwarmCounts {}
+    for member in state.members {
+        match member.state {
+            "working" => counts.working += 1
+            "waiting" => counts.waiting += 1
+            "stopped" => counts.stopped += 1
+            "killed" => counts.killed += 1
+            _ => ()
+        }
+    }
+    counts
+}
+
+priv fn tui_swarm_summary(state: SwarmState) -> str {
+    let counts = tui_swarm_counts(state)
+    let parts: Vec<str> = []
+    if counts.working > 0 { parts.push("${counts.working} working") }
+    if counts.waiting > 0 { parts.push("${counts.waiting} waiting") }
+    if counts.stopped > 0 { parts.push("${counts.stopped} stopped") }
+    if counts.killed > 0 { parts.push("${counts.killed} killed") }
+    if parts.is_empty() { parts.push("0 members") }
+    if state.monitor_interval_s > 0 { parts.push("monitor ${state.monitor_interval_s}s") }
+    std.text.join(parts, " · ")
+}
+
+priv fn tui_swarm_badge(state: SwarmState, width: u64, theme: TuiTheme) -> str {
+    if !state.active || width < 7 { return "" }
+    let counts = tui_swarm_counts(state)
+    let parts: Vec<str> = []
+    if counts.working > 0 { parts.push("${counts.working} working") }
+    if counts.waiting > 0 { parts.push("${counts.waiting} waiting") }
+    if counts.stopped > 0 { parts.push("${counts.stopped} stopped") }
+    let full = if parts.is_empty() { "◈ swarm" } else { "◈ swarm · ${std.text.join(parts, " · ")}" }
+    if tui_width(full) <= width { return tui_paint(theme, .Purple, full) }
+    let short_parts: Vec<str> = []
+    if counts.working > 0 { short_parts.push("${counts.working}w") }
+    if counts.waiting > 0 { short_parts.push("${counts.waiting}idle") }
+    if counts.stopped > 0 { short_parts.push("${counts.stopped}stop") }
+    let compact = if short_parts.is_empty() { "◈ swarm" } else { "◈ swarm: ${std.text.join(short_parts, " ")}" }
+    if tui_width(compact) <= width { return tui_paint(theme, .Purple, compact) }
+    tui_paint(theme, .Purple, tui_clip("◈ swarm", width))
+}
+
+priv fn tui_swarm_glyph(theme: TuiTheme, state: str) -> str {
+    match state {
+        "working" => tui_paint(theme, .Green, "●")
+        "waiting" => tui_paint(theme, .Blue, "○")
+        "stopped" => tui_paint(theme, .Yellow, "◌")
+        "killed" => tui_paint(theme, .Grey, "×")
+        _ => tui_paint(theme, .Grey, "·")
+    }
+}
+
+priv fn tui_swarm_selected(ui: Tui) -> Option<SwarmMember> {
+    if ui.swarm.members.is_empty() { return .None }
+    let idx = tui_min(ui.swarm_view.selected, ui.swarm.members.len() - 1)
+    .Some(ui.swarm.members[idx].clone())
+}
+
+priv fn tui_swarm_key(mut ui: Tui, key: TuiKey) -> Action {
+    let phase = ui.swarm_view.phase
+    if key is .Esc | .Ctrl(3) {
+        ui.swarm_view.notice = ""
+        match phase {
+            .Browse => tui_dismiss(mut ui)
+            .Inspect => {
+                ui.swarm_view.phase = .Browse
+                ui.swarm_view.inspect_name = ""
+                ui.swarm_view.inspect_output = .None
+                ui.swarm_view.scroll = 0
+            }
+            .Compose => {
+                ui.swarm_view.phase = .Browse
+                ui.swarm_view.composer = TuiEditor {}
+            }
+            .ConfirmKill => {
+                ui.swarm_view.phase = .Browse
+                ui.swarm_view.target = ""
+            }
+        }
+        return .None
+    }
+    match phase {
+        .Compose => {
+            if key is .Enter {
+                let text = ui.swarm_view.composer.text.trim()
+                if text != "" {
+                    ui.swarm_view.phase = .Browse
+                    ui.swarm_view.composer = TuiEditor {}
+                    ui.swarm_view.notice = ""
+                    return .Command(.Swarm(.Post(text)))
+                }
+                return .None
+            }
+            tui_edit(mut ui.swarm_view.composer, key)
+            return .None
+        }
+        .ConfirmKill => {
+            if key is .Enter | .Text("y") | .Text("Y") {
+                let name = ui.swarm_view.target.clone()
+                ui.swarm_view.phase = .Browse
+                ui.swarm_view.target = ""
+                if name != "" { return .Command(.Swarm(.Kill(name))) }
+            } else if key is .Text("n") | .Text("N") {
+                ui.swarm_view.phase = .Browse
+                ui.swarm_view.target = ""
+            }
+            return .None
+        }
+        .Inspect => {
+            if key is .Text("r") && ui.swarm_view.inspect_name != "" {
+                ui.swarm_view.inspect_output = .None
+                return .Command(.Swarm(.Inspect(ui.swarm_view.inspect_name.clone())))
+            }
+            if key is .Up | .Ctrl(16) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(1) }
+            if key is .Down | .Ctrl(14) { ui.swarm_view.scroll += 1 }
+            if key is .PageUp | .Ctrl(21) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(5) }
+            if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll += 5 }
+            return .None
+        }
+        .Browse => ()
+    }
+    if key is .Tab | .Backtab {
+        ui.swarm_view.tab = (ui.swarm_view.tab + 1) % 2
+        ui.swarm_view.scroll = 0
+        ui.swarm_view.notice = ""
+        return .None
+    }
+    if key == .Text("r") { return .Command(.Swarm(.Refresh)) }
+    if key == .Text("p") {
+        ui.swarm_view.composer = TuiEditor {}
+        ui.swarm_view.phase = .Compose
+        ui.swarm_view.notice = ""
+        return .None
+    }
+    if ui.swarm_view.tab == 0 {
+        if key is .Up | .Ctrl(16) {
+            if ui.swarm_view.selected > 0 {
+                ui.swarm_view.selected -= 1
+                ui.swarm_view.scroll = 0
+            }
+            return .None
+        }
+        if key is .Down | .Ctrl(14) {
+            if !ui.swarm.members.is_empty() && ui.swarm_view.selected + 1 < ui.swarm.members.len() {
+                ui.swarm_view.selected += 1
+                ui.swarm_view.scroll = 0
+            }
+            return .None
+        }
+        if key is .PageUp | .Ctrl(21) {
+            ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(5)
+            return .None
+        }
+        if key is .PageDown | .Ctrl(4) {
+            ui.swarm_view.scroll += 5
+            return .None
+        }
+        let .Some(member) = tui_swarm_selected(ui) else { return .None }
+        if key is .Enter {
+            ui.swarm_view.phase = .Inspect
+            ui.swarm_view.inspect_name = member.name.clone()
+            ui.swarm_view.inspect_output = .None
+            ui.swarm_view.scroll = 0
+            ui.swarm_view.notice = ""
+            return .Command(.Swarm(.Inspect(member.name)))
+        }
+        if key == .Text("m") {
+            ui.swarm_view.composer = TuiEditor {}
+            tui_set_input(mut ui.swarm_view.composer, "@${member.name} ")
+            ui.swarm_view.phase = .Compose
+            ui.swarm_view.notice = ""
+            return .None
+        }
+        if key == .Text("k") && member.state != "killed" {
+            ui.swarm_view.target = member.name.clone()
+            ui.swarm_view.phase = .ConfirmKill
+            ui.swarm_view.notice = ""
+            return .None
+        }
+        return .None
+    }
+    if key is .Up | .Ctrl(16) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(1) }
+    if key is .Down | .Ctrl(14) { ui.swarm_view.scroll += 1 }
+    if key is .PageUp | .Ctrl(21) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(5) }
+    if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll += 5 }
+    .None
+}
+
+priv fn tui_swarm_lead(ui: Tui, width: u64) -> Vec<str> {
+    let theme = ui.style.theme
+    let lead: Vec<str> = []
+    if ui.swarm.goal != "" {
+        lead.push(tui_paint(theme, .Context, tui_clip("goal: ${tui_single(ui.swarm.goal)}", width)))
+    }
+    if ui.swarm_view.notice != "" {
+        lead.push(tui_paint(theme, .Warning, tui_clip(ui.swarm_view.notice, width)))
+    }
+    lead
+}
+
+priv fn tui_swarm_members_rows(ui: Tui, size: TuiSize) -> Vec<str> {
+    let theme = ui.style.theme
+    let width = size.cols.saturating_sub(4)
+    let name = strings.or_else(tui_single(ui.swarm.title), "swarm")
+    let title = "$name  [members] board"
+    let status = tui_swarm_summary(ui.swarm)
+    let lead = tui_swarm_lead(ui, width)
+    if !ui.swarm.active && ui.swarm.members.is_empty() && ui.swarm.posts.is_empty() {
+        return tui_panel(theme, size, name, ["  no active swarm · run /swarm <goal> to start"], 0, [], ["r refresh  esc back"], status, lead)
+    }
+    if ui.swarm.members.is_empty() {
+        return tui_panel(theme, size, title, ["  no swarm members yet"], 0, [], ["tab board  p post  r refresh  esc back"], status, lead)
+    }
+    let left = tui_list_width(size, true)
+    let right = if left == width { width } else { width - left - 3 }
+    let selected = tui_min(ui.swarm_view.selected, ui.swarm.members.len() - 1)
+    let rows: Vec<str> = []
+    let detail: Vec<str> = []
+    for i in 0..ui.swarm.members.len() {
+        let member = ui.swarm.members[i]
+        let mark = tui_swarm_glyph(theme, member.state)
+        let label = tui_single(member.name)
+        let meta = tui_single(member.model)
+        let line = if meta == "" { "$mark $label" } else { "$mark $label  $meta" }
+        rows.push(tui_panel_row(theme, left, i == selected, line))
+        if i != selected { continue }
+        let header = "${tui_single(member.name)} · ${tui_single(strings.or_else(member.state, "unknown"))}"
+        detail.push(tui_paint(theme, .BoldBlue, header))
+        let lines: Vec<str> = []
+        if member.model != "" { lines.push(tui_paint(theme, .Context, "model: ${tui_single(member.model)}")) }
+        let meta_parts: Vec<str> = []
+        if member.workspace != "" { meta_parts.push("workspace: ${tui_single(member.workspace)}") }
+        if member.owner != "" { meta_parts.push("owner: ${tui_single(member.owner)}") }
+        if !meta_parts.is_empty() { lines.push(tui_paint(theme, .Context, std.text.join(meta_parts, " · "))) }
+        if member.work_dir != "" { lines.push(tui_paint(theme, .Grey, "dir: ${tui_single(member.work_dir)}")) }
+        if member.session_id != "" { lines.push(tui_paint(theme, .Grey, "session: ${tui_single(member.session_id)}")) }
+        if member.brief != "" {
+            lines.push("")
+            tui_append(mut lines, tui_hanging(tui_clean(member.brief), tui_max(1, right), "", ""))
+        }
+        let offset = tui_min(ui.swarm_view.scroll, lines.len().saturating_sub(1))
+        for j in offset..tui_min(lines.len(), offset + size.rows) { detail.push(lines[j].clone()) }
+    }
+    let member = ui.swarm.members[selected]
+    let actions = if member.state == "killed" { "↵ inspect  m message  p post" } else { "↵ inspect  m message  k kill  p post" }
+    let nav = "tab board  r refresh  esc back"
+    let hints: Vec<str> = if width < 72 { [actions, nav] } else { ["$actions  $nav"] }
+    let reserve = 12u64.saturating_sub(hints.len() - 1).saturating_sub(lead.len())
+    tui_panel(theme, size, title, rows, selected, detail, hints, status, lead, reserve, true)
+}
+
+priv fn tui_swarm_board_rows(ui: Tui, size: TuiSize) -> Vec<str> {
+    let theme = ui.style.theme
+    let width = size.cols.saturating_sub(4)
+    let name = strings.or_else(tui_single(ui.swarm.title), "swarm")
+    let title = "$name  members [board]"
+    let status = tui_swarm_summary(ui.swarm)
+    let lead = tui_swarm_lead(ui, width)
+    let hints: Vec<str> = ["↑/↓ scroll  p post  tab members  r refresh  esc back"]
+    if ui.swarm.posts.is_empty() {
+        return tui_panel(theme, size, title, ["  no board messages yet"], 0, [], hints, status, lead)
+    }
+    let all_lines: Vec<str> = []
+    for i in 0..ui.swarm.posts.len() {
+        let post = ui.swarm.posts[i]
+        let mentions = if post.mentions.is_empty() { "" }
+            else { " → ${std.text.join(post.mentions.map { m => "@${tui_single(m)}" }, " ")}" }
+        let kind = if post.kind == "" { "" } else { " · ${tui_single(post.kind)}" }
+        let header = "${tui_paint(theme, .BoldBlue, "#${post.id}")} · ${tui_paint(theme, .Bold, tui_single(post.sender))}${tui_paint(theme, .Cyan, mentions)}${tui_paint(theme, .Grey, kind)}"
+        all_lines.push(tui_clip(header, width))
+        if post.body != "" {
+            tui_append(mut all_lines, tui_hanging(tui_clean(post.body), tui_max(1, width), "  ", "  "))
+        }
+        if i + 1 < ui.swarm.posts.len() { all_lines.push("") }
+    }
+    let room = size.rows.saturating_sub(4)
+    let footer = tui_min(hints.len(), room.saturating_sub(1))
+    let top = tui_min(lead.len(), room.saturating_sub(footer + 1))
+    let gap = if size.rows >= 13 && footer > 0 { 1u64 } else { 0u64 }
+    let capacity = tui_max(1, size.rows.saturating_sub(3 + footer + top + gap))
+    let offset = tui_min(ui.swarm_view.scroll, all_lines.len().saturating_sub(capacity))
+    let visible: Vec<str> = []
+    for i in offset..tui_min(all_lines.len(), offset + capacity) { visible.push(all_lines[i].clone()) }
+    tui_panel(theme, size, title, visible, 0, [], hints, status, lead)
+}
+
+priv fn tui_swarm_rows(ui: Tui, size: TuiSize) -> Vec<str> {
+    let view = ui.swarm_view
+    let theme = ui.style.theme
+    if view.phase == .Browse {
+        if view.tab == 0 { return tui_swarm_members_rows(ui, size) }
+        return tui_swarm_board_rows(ui, size)
+    }
+    let name = strings.or_else(tui_single(ui.swarm.title), "swarm")
+    let title = name.clone()
+    let rows: Vec<str> = []
+    if view.notice != "" { rows.push(tui_paint(theme, .Warning, view.notice)) }
+    let hint = "esc back"
+    match view.phase {
+        .Inspect => {
+            title = "${tui_single(view.inspect_name)} · output"
+            hint = "↑/↓ scroll · r refresh · esc back"
+            let text = if view.inspect_output is .Some(output) {
+                tui_clean(strings.or_else(output, "no output yet"))
+            } else { "loading output…" }
+            let lines = tui_hanging(text, tui_max(1, size.cols.saturating_sub(4)), "", "")
+            let limit = tui_max(1, size.rows.saturating_sub(rows.len() + 4))
+            let from = tui_min(view.scroll, lines.len().saturating_sub(limit))
+            for i in from..tui_min(lines.len(), from + limit) { rows.push(lines[i].clone()) }
+        }
+        .Compose => {
+            title = "$name · post to board"
+            hint = "enter send · esc back"
+            rows.push(tui_filter_line(view.composer, theme, size.cols.saturating_sub(4), "❯ ", "Message swarm board"))
+        }
+        .ConfirmKill => {
+            title = "$name · kill ${tui_single(view.target)}"
+            hint = "y / enter confirm · n / esc cancel"
+            rows.push("kill ${tui_single(view.target)}? this terminates the worker and removes its workspace.")
+        }
+        .Browse => ()
+    }
+    rows.push(tui_paint(theme, .Grey, hint))
+    tui_border(theme, size.cols, title, rows)
+}

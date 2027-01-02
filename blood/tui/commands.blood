@@ -166,6 +166,55 @@ priv fn tui_foreground(program: Program, args: str) -> Action {
     .Command(.Foreground(Foreground { program, args: args.clone() }))
 }
 
+priv fn tui_swarm_command(mut ui: Tui, args: str) -> Action {
+    let trimmed = args.trim()
+    if trimmed == "" {
+        if ui.swarm.active {
+            open_swarm(mut ui)
+            return .Command(.Swarm(.Refresh))
+        }
+        return .Command(.Swarm(.Start("")))
+    }
+    let first = trimmed.split_whitespace().get(0) ?? ""
+    let sub = std.text.lower(first)
+    let rest = trimmed[first.len()..].trim_start()
+    match sub {
+        "status" | "panel" if rest == "" => {
+            open_swarm(mut ui)
+            .Command(.Swarm(.Refresh))
+        }
+        "monitor" => {
+            let secs: Option<u64> = try rest.parse_u64()
+            if secs is .Some(n) { return .Command(.Swarm(.Monitor(n))) }
+            tui_message(mut ui, "invalid /swarm monitor interval: '$rest' (expected seconds as non-negative integer).", true)
+            .None
+        }
+        "post" => {
+            if rest == "" {
+                tui_message(mut ui, "usage: /swarm post <message>", true)
+                return .None
+            }
+            .Command(.Swarm(.Post(rest)))
+        }
+        "kill" => {
+            if rest == "" || rest.split_whitespace().len() != 1 {
+                tui_message(mut ui, "usage: /swarm kill <name>", true)
+                return .None
+            }
+            .Command(.Swarm(.Kill(rest)))
+        }
+        "model" => {
+            let parts = rest.split_whitespace()
+            if parts.len() != 2 {
+                tui_message(mut ui, "usage: /swarm model <name> <model>", true)
+                return .None
+            }
+            .Command(.Swarm(.Model { name: parts[0].clone(), model: parts[1].clone() }))
+        }
+        _ => .Command(.Swarm(.Start(trimmed)))
+    }
+}
+
 priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if ui.busy && !tui_command_during_turn(name) {
@@ -212,6 +261,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
         }
         "tasks" if args == "" => open_tasks(mut ui)
         "tasks" => return .Command(.Tasks(.Line(args.clone())))
+        "swarm" => return tui_swarm_command(mut ui, args)
         "rewind" | "fork-session" => {
             if has_active_work(ui) {
                 tui_message(mut ui, "stop active tasks before switching sessions.", true)
@@ -236,7 +286,7 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
 
 priv fn tui_command_during_turn(name: str) -> bool {
     match name {
-        "compact" | "recap" | "btw" | "tasks" | "stop" | "exit" | "status" | "context" | "changes" => true
+        "compact" | "recap" | "btw" | "tasks" | "swarm" | "stop" | "exit" | "status" | "context" | "changes" => true
         _ => false
     }
 }

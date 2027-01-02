@@ -75,6 +75,11 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if action is .Line(line) && line.trim() == "" { tui.open_tasks(mut ui) }
             else { queue_task_command(mut live.chats[i], action) }
         }
+        .Swarm(action) => match action {
+            .Panel => tui.open_swarm(mut ui)
+            .Inspect(name) => tui.swarm_member_output(mut ui, name, "")
+            _ => tui.swarm_notice(mut ui, "")
+        }
         .Compact(args) => { let _ = live.chats[i].request_compact(live.settings.config, args) }
         .Grill { text, images } => {
             let input = runtime.chat_text(prompts.grill(text))
