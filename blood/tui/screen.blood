@@ -185,6 +185,15 @@ priv fn tui_footer_status(ui: Tui, width: u64) -> str {
         return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "↑ $below below · ctrl-end" })
     }
     let workspace = tui_workspace(ui, width)
+    if ui.swarm.active {
+        let cap = if workspace == "" { width } else { tui_min(width, tui_max(18, width / 2)) }
+        let badge = tui_swarm_badge(ui.swarm, cap, theme)
+        if badge != "" {
+            let room = width.saturating_sub(tui_width(badge) + 3)
+            let base = if tui_width(workspace) <= room { workspace } else { tui_workspace(ui, room) }
+            workspace = if base == "" { badge } else { "$base${tui_paint(theme, .DimGrey, " · ")}$badge" }
+        }
+    }
     let hint = if ui.toast != "" { tui_single(ui.toast) }
         else if !ui.completion.entries.is_empty() { "enter to accept" }
         else if !ui.busy { "enter to send" } else { "" }
@@ -258,7 +267,7 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
     let size = ui.screen.size
     let width = size.cols.saturating_sub(2)
     let theme = ui.style.theme
-    if ui.viewport.active && (ui.surface == .Picker || ui.surface == .Task) { return tui_dialog(mut ui, size) }
+    if ui.viewport.active && (ui.surface == .Picker || ui.surface == .Task || ui.surface == .Swarm) { return tui_dialog(mut ui, size) }
     let layout = tui_layout(ui.editor, width, theme)
     let question = ui.editor.text.starts_with("/btw ")
     let rule = if question { TuiTone.Magenta } else { TuiTone.Rule }
@@ -308,6 +317,7 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
             "  ↑/↓ select  enter confirm  esc cancel"
         ])
         .Task => tui_task_rows(ui, area)
+        .Swarm => tui_swarm_rows(ui, area)
     }
     tui_append(mut frame.lines, overlay)
     if frame.lines.len() > size.rows {

@@ -41,6 +41,7 @@ priv fn tui_commands() -> Vec<(str, str, str, str)> {
         ("compact", "focus", "Summarize older messages", "Chat"),
         ("continue", "", "Continue without a prompt", "Chat"),
         ("grill-me", "idea", "Stress-test an idea", "Chat"),
+        ("swarm", "goal", "Coordinate a multi-agent swarm", "Chat"),
         ("fork-session", "", "Branch from a message", "Chat"),
         ("rewind", "", "Branch and summarize later turns", "Chat"),
         ("manage-providers", "", "Model and search providers", "Setup"),
@@ -128,7 +129,7 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
             result.entries.push(TuiCandidate {
                 text: "/${cmd.0} ", display: "/${cmd.0}$hint", detail: cmd.2.clone(), rank,
                 section: if frag == "" { cmd.3.clone() } else { "" },
-                submit: cmd.1 == "" || strings.one_of(cmd.0, ["tasks", "model", "copy", "resume"])
+                submit: cmd.1 == "" || strings.one_of(cmd.0, ["tasks", "model", "copy", "resume", "swarm"])
             })
         }
     }

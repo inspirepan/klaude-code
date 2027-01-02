@@ -61,6 +61,7 @@ priv fn tui_dialog(mut ui: Tui, size: TuiSize) -> TuiFrame {
     let area = TuiSize { cols: tui_min(108, size.cols), rows: tui_min(19, size.rows) }
     let lines = match ui.picker.kind {
         _ if ui.surface == .Task => tui_task_rows(ui, area)
+        _ if ui.surface == .Swarm => tui_swarm_rows(ui, area)
         .Roles => tui_roles_view(ui, area)
         .Providers => tui_provider_rows(ui.picker, theme, area)
         .Operation | .Tasks => tui_picker_rows(mut ui.picker, theme, size)

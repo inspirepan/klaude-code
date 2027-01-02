@@ -9,7 +9,7 @@ priv fn tui_mark(name: str) -> (str, str) {
     }
     let mark = match label {
         "Shell" => "$$"
-        "ManageTasks" | "TodoWrite" | "Agent" | "ListPeers" | "PostBoard" => "◈"
+        "ManageTasks" | "TodoWrite" | "Agent" | "ListPeers" | "PostBoard" | "Swarm" => "◈"
         "MessagePeer" => "›"
         "ReadBoard" | "Read" | "WebFetch" => "→"
         "LookAt" => "◎"
@@ -39,6 +39,34 @@ priv fn tui_subject(entry: TuiEntry, style: TuiStyle) -> str {
         let target = json.str(args, "target")
         let first = json.str(args, "body").lines().get(0) ?? ""
         return "→ $target: $first"
+    }
+    if entry.name == "Swarm" {
+        let action = json.str(args, "action")
+        let name = json.str(args, "name")
+        match action {
+            "add" | "kill" => return if name == "" { action } else { "$action $name" }
+            "model" => {
+                let model = json.str(args, "model")
+                if name != "" && model != "" { return "model $name $model" }
+                if name != "" { return "model $name" }
+                if model != "" { return "model $model" }
+                return "model"
+            }
+            "post" => {
+                let first = (json.first(args, ["text", "body", "message"]).lines().get(0) ?? "").trim()
+                return if first == "" { "post" } else { "post $first" }
+            }
+            "title" => {
+                let title = json.str(args, "title").trim()
+                return if title == "" { "title" } else { "title $title" }
+            }
+            "status" | "models" | "read" | "wait" => return action
+            _ => {
+                if action != "" && name != "" { return "$action $name" }
+                if action != "" { return action }
+                return json.first(args, ["name", "title", "text", "body"])
+            }
+        }
     }
     if entry.name == "ManageTasks" || entry.name == "ManageShell" {
         let action = json.str(args, "action")
