@@ -115,6 +115,8 @@ priv const PROMPT_PEER_INST: str = r##"- Keep routine progress and findings for 
 
 priv const PROMPT_BACKGROUND_INST: str = r##"- Delegate through Agent. Assign distinct scopes and agree on shared interfaces. Check required results before finishing."##
 
+priv const PROMPT_SWARM_INST: str = r##"- Coordinate persistent workers with Swarm. Share assignments via add, route updates via post with @mentions, and integrate changes before killing share/branch workspaces."##
+
 priv const PROMPT_EDIT_VALIDATION_LOOP_INST: str = r##"- Verify changes with relevant tests or a direct check. Report material gaps."##
 
 priv const PROMPT_SUB_AGENT_RESULT_PROMPT: str = r##"Return your findings in the final assistant response. It is delivered automatically to the parent as the task result."##

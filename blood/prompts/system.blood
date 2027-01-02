@@ -81,11 +81,13 @@ pub fn tool_names(model: std.json.Value, agent: str) -> Vec<str> {
         } else { result.push(name) }
     }
     if !vision && result.contains("Read") && !result.contains("LookAt") { result.push("LookAt") }
+    if json.bool(model, "swarm_active") && !result.contains("Swarm") { result.push("Swarm") }
     result
 }
 
 pub fn tool_strategy(names: Vec<str>) -> str {
     let lines: Vec<str> = []
+    if names.contains("Swarm") { lines.push(PROMPT_SWARM_INST.clone()) }
     if names.contains("MessagePeer") { lines.push(PROMPT_PEER_INST.clone()) }
     if names.contains("Agent") { lines.push(PROMPT_BACKGROUND_INST.clone()) }
     if names.contains("Edit") || names.contains("Write") || names.contains("apply_patch") {

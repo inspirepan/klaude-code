@@ -157,6 +157,7 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
             return live.manage_tool(mut locks, i, move cmd)
         }
         "ReadBoard" | "PostBoard" => live.board_tool(i, name, args),
+        "Swarm" => live.swarm_tool(mut locks, i, args),
         "ListPeers" | "MessagePeer" => {
             let sender = live.chats[i].session.id.clone()
             live.peer_tool(sender, name, args)

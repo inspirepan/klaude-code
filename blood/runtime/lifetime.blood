@@ -38,6 +38,7 @@ pub fn Live.open(mut live: Live, mut locks: sessions.Locks, meta: std.json.Value
         return chat.session.fault.clone()
     }
     live.chats.push(move chat)
+    if surface != .Child { live.reconcile_swarm_open(live.chats.len() - 1) }
     ""
 }
 

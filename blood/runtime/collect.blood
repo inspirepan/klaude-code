@@ -6,6 +6,11 @@ pub struct SessionJobs {
     pub team: Vec<str> = []
     pub board: TeamBoard = TeamBoard {}
     pub board_announced: u64 = 0
+    pub swarm: SwarmRuntime = SwarmRuntime {}
+    pub swarm_announced: u64 = 0
+    pub swarm_posted_turn: bool = false
+    pub swarm_turn_start: u64 = 0
+    pub swarm_delivered: Set<u64> = Set<u64>.new()
     pub tasks: Vec<tasks.Record> = []
     pub shells: Vec<shell.Task> = []
     pub roster: tasks.Roster = tasks.Roster.new()
@@ -97,6 +102,7 @@ pub fn Live.collect(mut live: Live, mut locks: sessions.Locks) needs { Engine } 
         j -= 1
         if live.chats[j].jobs.child is .Some(_) { live.collect_child(mut locks, j, .Poll) }
     }
+    live.poll_swarm(mut locks)
 }
 
 pub fn Live.close_branch(mut live: Live, mut locks: sessions.Locks, root: u64) needs { Engine } {

@@ -88,9 +88,86 @@ priv fn tasks_undo_checkout(root: str, path: str) -> str needs { std.sys.Fs, std
     if registered.split("\0").contains("worktree $path") {
         let _ = tasks_git(root, ["worktree", "remove", "--force", path.clone()]) catch { e => return e.message }
     } else if std.sys.Fs.exists(path) ?? false {
-        std.sys.Fs.remove(path) catch { e => return e.kind.message() }
+        std.sys.Fs.remove_tree(path) catch { e => return e.kind.message() }
     }
     ""
+}
+
+pub fn remove_checkout(root: str, path: str, mode: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if path.is_empty() || mode == "inherit" { return "" }
+    if mode == "branch" {
+        if std.sys.Fs.exists(path) ?? false {
+            std.sys.Fs.remove_tree(path) catch { e => return e.kind.message() }
+        }
+        return ""
+    }
+    if root.is_empty() {
+        if std.sys.Fs.exists(path) ?? false {
+            std.sys.Fs.remove_tree(path) catch { e => return e.kind.message() }
+        }
+        return ""
+    }
+    tasks_undo_checkout(root, path)
+}
+
+pub fn branch_checkout(home: str, work_dir: str, task: Ref) -> Checkout
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CheckoutError } {
+    let owner = task.owner_session_id
+    let id = task.task_id
+    if !tasks_valid_owner(owner) || !tasks_valid_id(id) { fail tasks_checkout_error("Invalid branch checkout target") }
+    let top = tasks_git(work_dir, ["rev-parse", "--show-toplevel"]) catch {
+        e => fail tasks_checkout_error("workspace=\"branch\" requires a Git repository in the current workdir: ${e.message}"),
+    }
+    let root = std.path.resolve(top) ?? fail tasks_checkout_error("Cannot resolve Git checkout root.")
+    let cwd = std.path.resolve(work_dir) ?? fail tasks_checkout_error("Cannot resolve workdir.")
+    if !tasks_inside(cwd, root) { fail tasks_checkout_error("Current workdir points outside the Git checkout.") }
+    let base = tasks_git(root, ["rev-parse", "--verify", "HEAD"]) catch {
+        TasksGitError { .. } => fail tasks_checkout_error("workspace=\"branch\" requires an existing Git commit at HEAD."),
+    }
+    let storage = std.path.resolve("$home/.klaude/clones") ?? fail tasks_checkout_error("Cannot resolve clone storage.")
+    if tasks_inside(storage, root) {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        storage = std.path.resolve("$tmp/klaude-clones") ?? fail tasks_checkout_error("Cannot resolve temporary clone storage.")
+    }
+    let parent = std.path.resolve("$storage/$owner") ?? fail tasks_checkout_error("Cannot resolve clone parent.")
+    let path = std.path.join(parent, id)
+    if tasks_inside(path, root) { fail tasks_checkout_error("Could not find a clone path outside the Git repository.") }
+    if std.sys.Fs.exists(path) ?? true { fail tasks_checkout_error("Clone path already exists: $path") }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail tasks_checkout_error("Cannot create $parent: ${e.kind.message()}") }
+    let _ = tasks_git(root, ["clone", "--no-hardlinks", root.clone(), path.clone()]) catch {
+        e => {
+            let reason = remove_checkout(root, path, "branch")
+            if reason.is_empty() { fail tasks_checkout_error(e.message) }
+            fail tasks_checkout_error("Failed clone may remain at $path: $reason. Original error: ${e.message}")
+        },
+    }
+    let head = match try tasks_git(path, ["rev-parse", "HEAD"]) {
+        .Ok(sha) => sha,
+        .Err(_) => "unknown",
+    }
+    if head != base {
+        if (try tasks_git(path, ["checkout", "--detach", base.clone()])) is .Err(_) {
+            let _ = tasks_git(path, ["fetch", root.clone(), base.clone()]) catch {
+                e => {
+                    let _ = remove_checkout(root, path, "branch")
+                    fail tasks_checkout_error(e.message)
+                },
+            }
+            let _ = tasks_git(path, ["checkout", "--detach", "FETCH_HEAD"]) catch {
+                e => {
+                    let _ = remove_checkout(root, path, "branch")
+                    fail tasks_checkout_error(e.message)
+                },
+            }
+        }
+    }
+    let work = std.path.normalize(std.path.join(path, std.path.relative(root, cwd)))
+    let resolved = std.path.resolve(work) ?? ""
+    if (try std.sys.Fs.stat(resolved)) is .Ok(stat) && stat.kind is .Dir && tasks_inside(resolved, path) {
+        return Checkout { root, path, work_dir: work, base }
+    }
+    let _ = remove_checkout(root, path, "branch")
+    fail tasks_checkout_error("Current workdir does not exist at Git HEAD. Launch from a tracked directory.")
 }
 
 pub fn checkout(home: str, work_dir: str, task: Ref) -> Checkout

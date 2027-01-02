@@ -48,6 +48,9 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     json.set(mut model, "image_watermark", json.get(c.session.meta, "image_watermark"))
     json.set(mut model, "unattended", json.b(json.bool(c.session.meta, "unattended")))
     json.set(mut model, "allow_user_interaction", json.b(c.acp.sid == "" || c.acp.client.forms))
+    if json.bool(c.session.meta, "swarm_active") {
+        json.set(mut model, "swarm_active", json.b(true))
+    }
     if c.run.prompt.system == "" {
         json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
         c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd)
