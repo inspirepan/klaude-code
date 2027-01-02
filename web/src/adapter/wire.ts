@@ -149,3 +149,44 @@ export interface SessionSearchResult {
   readonly total: number
   readonly truncated: boolean
 }
+
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed'
+
+export type SwarmWorkspaceMode = 'inherit' | 'share' | 'branch'
+
+export type SwarmBoardKind = 'brief' | 'post' | 'system' | 'monitor'
+
+export interface SwarmMember {
+  readonly name: string
+  readonly session_id: string
+  readonly owner: string
+  readonly model: string
+  readonly workspace: SwarmWorkspaceMode
+  readonly work_dir: string
+  readonly worktree_root: string
+  readonly worktree_path: string
+  readonly worktree_base: string
+  readonly state: SwarmMemberState
+  readonly brief: string
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface SwarmBoardPost {
+  readonly id: number
+  readonly sender: string
+  readonly sender_session_id: string
+  readonly mentions: readonly string[]
+  readonly kind: SwarmBoardKind
+  readonly body: string
+  readonly created_at: string
+}
+
+export interface SessionSwarm {
+  readonly active: boolean
+  readonly title: string
+  readonly goal: string
+  readonly monitor_interval_s: number
+  readonly members: readonly SwarmMember[]
+  readonly posts: readonly SwarmBoardPost[]
+}

@@ -17,6 +17,7 @@ import type { TrajectorySnapshot } from './trajectory-contract.ts'
 import { formatElapsedSeconds } from './trajectory-record.ts'
 import type { TrajectoryTranslate } from './locales.ts'
 import { COMPACTION_INTERRUPTED_ERROR } from './copy-codes.ts'
+import { formatSwarmToolCall } from './swarm-tool.ts'
 
 export interface TrajectoryGroupModel {
   title: string
@@ -995,6 +996,10 @@ function summarizeCall(
   name: string,
   argsRaw: string,
 ): Pick<TrajectoryCellProps, 'text' | 'previewMarkdown'> {
+  if (name === 'Swarm') {
+    const summary = formatSwarmToolCall(argsRaw)
+    if (summary !== null) return { text: `${name} · ${summary}` }
+  }
   return {
     text: name,
     ...(argsRaw === '' ? {} : { previewMarkdown: argsRaw }),

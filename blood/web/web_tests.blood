@@ -156,3 +156,88 @@ test "a rebuilt context expires after thirty seconds without touching the model 
         assert cache.len() == 1
     }
 }
+
+test "swarm endpoint returns empty defaults, populated state and board, and 404 for unknown sessions" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        let home = "/unit"
+        let state = WebState { home: home.clone(), dist: "/dist" }
+        let missing_web = web_request(mut state, "GET /api/web/sessions/missing/swarm HTTP/1.1\r\nHost: localhost")
+        assert missing_web.to_str()?.starts_with("HTTP/1.1 404 ")
+        let missing_alias = web_request(mut state, "GET /api/sessions/missing/swarm HTTP/1.1\r\nHost: localhost")
+        assert missing_alias.to_str()?.starts_with("HTTP/1.1 404 ")
+        let wrong_method = web_request(mut state, "POST /api/web/sessions/missing/swarm HTTP/1.1\r\nHost: localhost")
+        assert wrong_method.to_str()?.starts_with("HTTP/1.1 405 ")
+
+        let dir = sessions.dir(home, "/repo", "s1")
+        let meta = json.parse(r#"{"id":"s1","work_dir":"/repo","updated_at":1}"#)
+        sessions.save(dir, meta)?
+
+        let empty_reply = web_request(mut state, "GET /api/web/sessions/s1/swarm HTTP/1.1\r\nHost: localhost")
+        assert empty_reply.to_str()?.starts_with("HTTP/1.1 200 ")
+        assert web_test_body(empty_reply) == json.parse(
+            r#"{"active":false,"title":"","goal":"","monitor_interval_s":0,"members":[],"posts":[]}"#,
+        )
+
+        std.sys.write_text("$dir/swarm.json", r#"{
+            "active": true,
+            "title": "Build swarm UI",
+            "goal": "Ship backend and frontend",
+            "coordinator_id": "s1",
+            "monitor_interval_s": 60,
+            "secret": "do-not-expose",
+            "members": [
+                {
+                    "name": "worker-1",
+                    "session_id": "child-1",
+                    "owner": "coordinator",
+                    "model": "sonnet@anthropic",
+                    "workspace": "share",
+                    "work_dir": "/repo",
+                    "worktree_root": "/repo",
+                    "worktree_path": "/repo/.wt/worker-1",
+                    "worktree_base": "abc123",
+                    "state": "working",
+                    "brief": "Implement endpoint",
+                    "created_at": "2027-01-02T09:00:00Z",
+                    "updated_at": "2027-01-02T09:05:00Z",
+                    "api_key": "hidden"
+                }
+            ]
+        }"#)?
+        std.sys.write_text("$dir/swarm-board.json", r#"[
+            {
+                "id": 1,
+                "sender": "coordinator",
+                "sender_session_id": "s1",
+                "mentions": ["worker-1"],
+                "kind": "brief",
+                "body": "@worker-1 implement endpoint",
+                "created_at": "2027-01-02T09:00:00Z",
+                "token": "hidden"
+            }
+        ]"#)?
+
+        let reply = web_request(mut state, "GET /api/web/sessions/s1/swarm HTTP/1.1\r\nHost: localhost")
+        let alias = web_request(mut state, "GET /api/sessions/s1/swarm HTTP/1.1\r\nHost: localhost")
+        assert reply.to_str()?.starts_with("HTTP/1.1 200 ")
+        assert alias.to_str()?.starts_with("HTTP/1.1 200 ")
+        let body = web_test_body(reply)
+        assert body == web_test_body(alias)
+        assert json.bool(body, "active")
+        assert json.str(body, "title") == "Build swarm UI"
+        assert json.str(body, "goal") == "Ship backend and frontend"
+        assert json.u64(body, "monitor_interval_s") == 60
+        let members = json.array(body, "members")
+        assert members.len() == 1
+        assert json.str(members[0], "name") == "worker-1"
+        assert json.str(members[0], "session_id") == "child-1"
+        assert json.str(members[0], "state") == "working"
+        assert json.str(members[0], "workspace") == "share"
+        let posts = json.array(body, "posts")
+        assert posts.len() == 1
+        assert json.u64(posts[0], "id") == 1
+        assert json.str(posts[0], "kind") == "brief"
+        assert json.strings(posts[0], "mentions") == ["worker-1"]
+        assert !body.encode().contains("hidden") && !body.encode().contains("do-not-expose")
+    }
+}

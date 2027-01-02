@@ -1,7 +1,8 @@
 import type {
   HistoryPage, SessionChildren, SessionListRow, SessionMeta, SessionSearchResult,
-  SpawnedChild, SystemContext,
+  SessionSwarm, SpawnedChild, SystemContext,
 } from '../adapter/index.ts'
+import { decodeSessionSwarm } from '../adapter/index.ts'
 
 export const HISTORY_PAGE_LIMIT = 500
 
@@ -86,6 +87,17 @@ export async function fetchSessionChildren(
     signal,
   )
   return payload.children ?? []
+}
+
+export async function fetchSessionSwarm(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionSwarm> {
+  const payload = await getJson<unknown>(
+    `/api/web/sessions/${encodeURIComponent(sessionId)}/swarm`,
+    signal,
+  )
+  return decodeSessionSwarm(payload)
 }
 
 const systemContextCache = new Map<string, Promise<SystemContext>>()

@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { SessionMeta, SystemContext, TrajectoryLineFocus } from '../adapter/index.ts'
-import { buildTrajectorySnapshot } from '../adapter/index.ts'
+import type { SessionMeta, SessionSwarm, SystemContext, TrajectoryLineFocus } from '../adapter/index.ts'
+import { buildTrajectorySnapshot, hasSwarmData } from '../adapter/index.ts'
 import { TrajectoryView } from '../trajectory/TrajectoryView.tsx'
 import type { TrajectoryOpenState, TrajectorySessionState } from '../trajectory/TrajectoryView.tsx'
 import { t } from '../locale.ts'
-import { fetchHistoryPage, fetchSessionMeta, fetchSystemContext } from './api.ts'
+import {
+  SESSION_LIST_LIMIT, fetchHistoryPage, fetchSessionMeta, fetchSessionSwarm, fetchSessions,
+  fetchSystemContext,
+} from './api.ts'
 import { useActualDuration } from './duration.ts'
 import type { LoadedWindow } from './history.ts'
 import { mergeHistoryTail } from './history.ts'
 import { renderImages } from './render-images.tsx'
 import { SearchBar } from './SearchBar.tsx'
+import { SwarmPanel } from './SwarmPanel.tsx'
 import { walkToLine, type SearchJumpOutcome } from './search.ts'
 import { statusLabel } from './session-list-model.ts'
 import css from './session-page.module.css'
@@ -32,6 +36,8 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [actualDuration, setActualDuration] = useActualDuration()
   const [systemContext, setSystemContext] = useState<SystemContext | undefined>(undefined)
+  const [swarm, setSwarm] = useState<SessionSwarm | null>(null)
+  const [knownSessionIds, setKnownSessionIds] = useState<ReadonlySet<string>>(() => new Set())
   const [searchQuery, setSearchQuery] = useState('')
   const [focusLine, setFocusLine] = useState<TrajectoryLineFocus | null>(null)
 
@@ -53,6 +59,7 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     const controller = new AbortController()
     setMeta(null)
+    setSwarm(null)
     commit(EMPTY_PAGE)
     setFailure(null)
     setOpenState('loading')
@@ -60,12 +67,14 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     readyRef.current = false
     void (async () => {
       try {
-        const [sessionMeta, history] = await Promise.all([
+        const [sessionMeta, history, sessionSwarm] = await Promise.all([
           fetchSessionMeta(sessionId, controller.signal),
           fetchHistoryPage(sessionId, {}, controller.signal),
+          fetchSessionSwarm(sessionId, controller.signal).catch(() => null),
         ])
         if (controller.signal.aborted) return
         setMeta(sessionMeta)
+        setSwarm(sessionSwarm)
         commit({
           rows: history.rows,
           hasMore: history.has_more,
@@ -133,6 +142,27 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     })
   }, [commit, enqueue, sessionId])
 
+  const memberSessionKey = useMemo(
+    () => (swarm?.members ?? [])
+      .map(member => member.session_id)
+      .filter(id => id !== '')
+      .sort()
+      .join('\u0000'),
+    [swarm?.members],
+  )
+
+  useEffect(() => {
+    if (!hasSwarmData(swarm) || memberSessionKey === '') return
+    const controller = new AbortController()
+    void fetchSessions(SESSION_LIST_LIMIT, controller.signal)
+      .then((rows) => {
+        if (controller.signal.aborted) return
+        setKnownSessionIds(new Set(rows.map(row => row.id)))
+      })
+      .catch(() => undefined)
+    return () => { controller.abort() }
+  }, [memberSessionKey, swarm?.active])
+
   useEffect(() => {
     let active = true
     let pending = false
@@ -140,8 +170,15 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
       if (pending || document.hidden || !readyRef.current) return
       pending = true
       try {
-        const [fresh] = await Promise.all([fetchSessionMeta(sessionId), pullTail()])
-        if (active) setMeta(fresh)
+        const [fresh, freshSwarm] = await Promise.all([
+          fetchSessionMeta(sessionId),
+          fetchSessionSwarm(sessionId).catch(() => null),
+          pullTail(),
+        ])
+        if (active) {
+          setMeta(fresh)
+          if (freshSwarm !== null) setSwarm(freshSwarm)
+        }
       } catch {
       } finally {
         pending = false
@@ -192,6 +229,7 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
         onLoadUntilLine={loadUntilLine}
         t={t}
       />
+      <SwarmPanel swarm={swarm} knownSessionIds={knownSessionIds} t={t} />
       <div className={css.body}>
         <TrajectoryView
           snapshot={snapshot}

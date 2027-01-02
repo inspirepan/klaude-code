@@ -112,6 +112,7 @@ priv fn web_api(mut state: WebState, endpoint: str, sid: str, raw: str, headers:
     }
     if endpoint == "file" { return web_image(session, state.home, path, headers) }
     if endpoint == "system-context" { return web_context(mut state.contexts, session, state.home) }
+    if endpoint == "swarm" { return web_swarm(session) }
 
     web_refresh(mut state.ledger, session.dir)
     let clamped = std.num.clamp(limit, 1, 2000).to_u64()

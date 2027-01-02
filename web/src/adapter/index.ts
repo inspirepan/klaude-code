@@ -18,8 +18,13 @@ export type { LLMRequestRecord, LLMRequestStatus } from './llm-request.ts'
 export {
   REBUILT_CAVEAT_KEY, promptConfig, promptSnapshot, promptTools, toolSchemasByName,
 } from './system-context.ts'
+export {
+  EMPTY_SESSION_SWARM, countSwarmStates, decodeSessionSwarm, formatSwarmToolCall, hasSwarmData,
+} from './swarm.ts'
+export type { SwarmStateCounts } from './swarm.ts'
 export type {
   HistoryPage, HistoryRow, HistoryRowStatus, RawEntry, SessionChildren, SessionListRow,
-  SessionMeta, SessionSearchMatch, SessionSearchResult, SessionState, SessionStatus, SpawnedChild,
+  SessionMeta, SessionSearchMatch, SessionSearchResult, SessionState, SessionStatus, SessionSwarm,
+  SpawnedChild, SwarmBoardKind, SwarmBoardPost, SwarmMember, SwarmMemberState, SwarmWorkspaceMode,
   SystemContext, SystemContextModel, SystemContextTool,
 } from './wire.ts'

@@ -101,11 +101,16 @@ priv fn web_endpoint(path: str) -> str {
         "/api/web/sessions" => "sessions",
         _ => {
             if path.starts_with("/assets/") { return "static" }
+            if path.starts_with("/api/sessions/") {
+                let parts = path.split("/")
+                if parts.len() == 5 && !parts[3].is_empty() && parts[4] == "swarm" { return "swarm" }
+                return ""
+            }
             if !path.starts_with("/api/web/sessions/") { return "" }
             let parts = path.split("/")
             if parts.len() != 6 || parts[4].is_empty() { return "" }
             match parts[5] {
-                "meta" | "history" | "children" | "search" | "system-context" => parts[5].clone(),
+                "meta" | "history" | "children" | "search" | "system-context" | "swarm" => parts[5].clone(),
                 _ => "",
             }
         },
@@ -138,7 +143,9 @@ priv fn web_route(mut state: WebState, method: str, path: str, query: str, heade
         "static" => web_static(state.dist, path, headers),
         "docs" => web_docs(path),
         _ => {
-            let sid = if endpoint == "sessions" || endpoint == "file" { "" } else { path.split("/")[4].clone() }
+            let sid = if endpoint == "sessions" || endpoint == "file" { "" }
+                      else if path.starts_with("/api/sessions/") { path.split("/")[3].clone() }
+                      else { path.split("/")[4].clone() }
             web_api(mut state, endpoint, sid, query, headers)
         },
     }

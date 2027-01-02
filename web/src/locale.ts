@@ -45,6 +45,20 @@ const KLAUDE_KEYS: Readonly<Record<string, string>> = {
   'klaude.search.more': '继续加载',
   'klaude.sessionList.messages': '{count} 条',
   'klaude.sessionList.messagesTitle': '本会话记录了 {count} 条消息',
+  'klaude.swarm.aria': 'Swarm 面板',
+  'klaude.swarm.active': '进行中',
+  'klaude.swarm.inactive': '已结束',
+  'klaude.swarm.members': '成员',
+  'klaude.swarm.board': '公告板',
+  'klaude.swarm.goal': '目标',
+  'klaude.swarm.monitor': '监控 {seconds}s',
+  'klaude.swarm.posts': '{count} 条动态',
+  'klaude.swarm.emptyMembers': '暂无成员',
+  'klaude.swarm.emptyPosts': '暂无公告板消息',
+  'klaude.swarm.expand': '展开 Swarm 面板',
+  'klaude.swarm.collapse': '收起 Swarm 面板',
+  'klaude.swarm.openSession': '打开子会话',
+  'klaude.swarm.owner': '由 {owner} 创建',
 }
 
 const DICTIONARY: Readonly<Record<string, string>> = {

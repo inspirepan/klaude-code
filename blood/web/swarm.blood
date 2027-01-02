@@ -1,0 +1,66 @@
+namespace web
+
+priv fn web_swarm_member(raw: std.json.Value) -> std.json.Value {
+    json.obj([
+        ("name", json.s(json.str(raw, "name"))),
+        ("session_id", json.s(json.str(raw, "session_id"))),
+        ("owner", json.s(json.str(raw, "owner"))),
+        ("model", json.s(json.str(raw, "model"))),
+        ("workspace", json.s(json.str(raw, "workspace"))),
+        ("work_dir", json.s(json.str(raw, "work_dir"))),
+        ("worktree_root", json.s(json.str(raw, "worktree_root"))),
+        ("worktree_path", json.s(json.str(raw, "worktree_path"))),
+        ("worktree_base", json.s(json.str(raw, "worktree_base"))),
+        ("state", json.s(json.str(raw, "state"))),
+        ("brief", json.s(json.str(raw, "brief"))),
+        ("created_at", json.s(json.str(raw, "created_at"))),
+        ("updated_at", json.s(json.str(raw, "updated_at"))),
+    ])
+}
+
+priv fn web_swarm_post(raw: std.json.Value) -> std.json.Value {
+    let mentions: Vec<std.json.Value> = []
+    for m in json.strings(raw, "mentions") { mentions.push(json.s(m)) }
+    json.obj([
+        ("id", json.u(json.u64(raw, "id"))),
+        ("sender", json.s(json.str(raw, "sender"))),
+        ("sender_session_id", json.s(json.str(raw, "sender_session_id"))),
+        ("mentions", json.arr(mentions)),
+        ("kind", json.s(json.str(raw, "kind"))),
+        ("body", json.s(json.str(raw, "body"))),
+        ("created_at", json.s(json.str(raw, "created_at"))),
+    ])
+}
+
+priv fn web_swarm(session: WebSession) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let swarm = json.parse(std.sys.Fs.read_text("${session.dir}/swarm.json") ?? "")
+    if !swarm.is_object() {
+        return web_json(json.obj([
+            ("active", json.b(false)),
+            ("title", json.s("")),
+            ("goal", json.s("")),
+            ("monitor_interval_s", json.u(0)),
+            ("members", json.arr([])),
+            ("posts", json.arr([])),
+        ]))
+    }
+    let members: Vec<std.json.Value> = []
+    for item in json.array(swarm, "members") {
+        if item.is_object() { members.push(web_swarm_member(item)) }
+    }
+    let posts: Vec<std.json.Value> = []
+    let board = json.parse(std.sys.Fs.read_text("${session.dir}/swarm-board.json") ?? "")
+    if board.is_array() {
+        for item in json.items(board) {
+            if item.is_object() { posts.push(web_swarm_post(item)) }
+        }
+    }
+    web_json(json.obj([
+        ("active", json.b(json.bool(swarm, "active"))),
+        ("title", json.s(json.str(swarm, "title"))),
+        ("goal", json.s(json.str(swarm, "goal"))),
+        ("monitor_interval_s", json.u(json.u64(swarm, "monitor_interval_s"))),
+        ("members", json.arr(members)),
+        ("posts", json.arr(posts)),
+    ]))
+}
