@@ -22,7 +22,7 @@ pub struct Wire {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Method { New, List, Fork, Resume, Prompt, Cancel, CancelTerminal, Close, Options, Configure, Title, CancelRequest }
+pub enum Method { New, List, Fork, Resume, Prompt, Cancel, CancelTerminal, Close, Options, Configure, Title, CancelRequest, McpMessage }
 
 pub enum Frame {
     Ignore
@@ -85,7 +85,8 @@ priv fn acp_initialize(mut wire: Wire, id: std.json.Value, p: std.json.Value) ->
     if wire.audio { json.set(mut prompt, "audio", json.obj([])) }
     let session = json.obj([
         ("prompt", prompt),
-        ("fork", json.obj([])), ("options", json.obj([])), ("title", json.obj([])), ("mcp", json.obj([("stdio", json.obj([]))]))
+        ("fork", json.obj([])), ("options", json.obj([])), ("title", json.obj([])),
+        ("mcp", json.obj([("stdio", json.obj([])), ("acp", json.obj([]))]))
     ])
     ok(id, json.obj([
         ("protocolVersion", json.u(2)),
@@ -108,6 +109,7 @@ priv fn acp_method(name: str) -> Option<Method> {
         "session/set_config_option" => .Some(.Configure)
         "session/set_title" => .Some(.Title)
         "$/cancel_request" => .Some(.CancelRequest)
+        "mcp/message" => .Some(.McpMessage)
         _ => .None
     }
 }
@@ -163,8 +165,8 @@ pub fn decode(mut wire: Wire, line: str) -> Frame {
         if notify { return .Ignore }
         return .Send(acp_error(id, -32601, "Method not found"))
     }
-    if notify && !(op is .Cancel | .CancelRequest) { return .Ignore }
-    if !notify && op is .Cancel | .CancelRequest { return .Send(acp_error(id, -32600, "Expected a notification")) }
+    if notify && !(op is .Cancel | .CancelRequest | .McpMessage) { return .Ignore }
+    if !notify && op is .Cancel | .CancelRequest | .McpMessage { return .Send(acp_error(id, -32600, "Expected a notification")) }
     if !p.is_object() {
         if notify { return .Ignore }
         return .Send(invalid(id, "Expected object params"))

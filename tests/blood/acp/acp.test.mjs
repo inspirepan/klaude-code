@@ -1010,3 +1010,82 @@ test("LookAt emits only new tool content before the final snapshot", async t => 
   next.finish("done");
   await c.idle(sid);
 });
+
+test("MCP-over-ACP runs parallel calls, handles tools/list_changed and disconnects on close", async t => {
+  const c = await fixture(t);
+  const sid = await c.session({ mcpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }] });
+  const conn = await c.take("mcp/connect", m => m.method === "mcp/connect");
+  assert.equal(conn.params.serverId, "t3-code");
+  c.send({ id: conn.id, result: { connectionId: "conn-t3" } });
+  const init = await c.take("mcp init", m => m.method === "mcp/message" && m.params.method === "initialize");
+  assert.equal(init.params.connectionId, "conn-t3");
+  c.send({ id: init.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: { listChanged: true } } } });
+  const initialized = await c.take("mcp initialized", m => m.method === "mcp/message" && !("id" in m) && m.params.method === "notifications/initialized");
+  assert.equal(initialized.params.connectionId, "conn-t3");
+  const list1 = await c.take("mcp list", m => m.method === "mcp/message" && m.params.method === "tools/list");
+  const schema = { type: "object", properties: { task: { type: "string" } }, required: ["task"] };
+  c.send({ id: list1.id, result: { tools: [{ name: "delegate_task", description: "Run child", inputSchema: schema }] } });
+
+  await c.reply(c.prompt(sid, "run two"));
+  const first = await c.model();
+  const toolName = "mcp__t3_code__delegate_task";
+  assert.ok(first.body.tools.some(tool => tool.function.name === toolName));
+  first.tools(
+    { id: "c1", name: toolName, args: { task: "one" } },
+    { id: "c2", name: toolName, args: { task: "two" } },
+  );
+  const p1 = await c.permission(sid, "c1");
+  const p2 = await c.permission(sid, "c2");
+  p1.allow();
+  p2.allow();
+  const call1 = await c.take("mcp call 1", m => m.method === "mcp/message" && m.params.method === "tools/call" && m.params.params.arguments.task === "one");
+  const call2 = await c.take("mcp call 2", m => m.method === "mcp/message" && m.params.method === "tools/call" && m.params.params.arguments.task === "two");
+  c.send({ id: call2.id, result: { content: [{ type: "text", text: "res-two" }] } });
+  c.send({ id: call1.id, result: { content: [{ type: "text", text: "res-one" }] } });
+  const afterCalls = await c.model();
+  assert.equal(toolOutput(afterCalls, "c1"), "res-one");
+  assert.equal(toolOutput(afterCalls, "c2"), "res-two");
+  afterCalls.finish("both done");
+  await c.idle(sid);
+
+  c.send({ method: "mcp/message", params: { connectionId: "conn-t3", method: "notifications/tools/list_changed" } });
+  const list2 = await c.take("mcp refresh", m => m.method === "mcp/message" && m.params.method === "tools/list");
+  c.send({ id: list2.id, result: { tools: [
+    { name: "delegate_task", description: "Run child", inputSchema: schema },
+    { name: "task_status", description: "Read status", inputSchema: schema },
+  ] } });
+  await c.call("session/list", {});
+  const from = c.frames.length;
+  await c.reply(c.prompt(sid, "check refreshed tools"));
+  const refreshed = await c.model();
+  assert.ok(refreshed.body.tools.some(tool => tool.function.name === "mcp__t3_code__task_status"));
+  refreshed.finish("ok");
+  await c.idle(sid, "end_turn", from);
+
+  const closing = c.call("session/close", { sessionId: sid });
+  const disc = await c.take("mcp disconnect", m => m.method === "mcp/disconnect");
+  assert.equal(disc.params.connectionId, "conn-t3");
+  c.send({ id: disc.id, result: {} });
+  await closing;
+});
+
+test("ACP AskUserQuestion accepts T3 companion Other free-text answers", async t => {
+  const c = await fixture(t);
+  const sid = await c.session();
+  await c.reply(c.prompt(sid, "need custom"));
+  const ask = {
+    id: "ask-other", name: "AskUserQuestion", args: { questions: [{
+      header: "Approach", question: "Which approach?", multiSelect: false,
+      options: [{ label: "A", description: "first" }, { label: "B", description: "second" }],
+    }] },
+  };
+  (await c.model()).tools(ask);
+  const form = await c.take("form", m => m.method === "elicitation/create");
+  assert.equal(form.params.requestedSchema.required, undefined);
+  assert.equal(form.params.requestedSchema.properties.q1__other.type, "string");
+  c.send({ id: form.id, result: { action: "accept", content: { q1__other: "自定义方案" } } });
+  const next = await c.model();
+  assert.match(toolOutput(next, "ask-other"), /Other: 自定义方案/);
+  next.finish("ok");
+  await c.idle(sid);
+});

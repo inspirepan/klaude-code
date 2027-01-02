@@ -4,27 +4,59 @@ priv const MCP_INIT_MS: u64 = 15_000
 priv const MCP_CALL_MS: u64 = 300_000
 priv const MCP_FRAME_BYTES: u64 = 32 * 1024 * 1024
 
-@derive(Copy)
-priv enum McpPhase { Initializing, Listing, Ready, Calling, Failed }
+@derive(Copy, Eq)
+priv enum McpTransport { Stdio, Acp }
+
+@derive(Copy, Eq)
+priv enum McpPhase { Connecting, Initializing, Listing, Ready, Failed }
+
+priv struct McpCall {
+    token: u64,
+    rpc_id: u64 = 0,
+    acp_id: str = "",
+    name: str,
+    deadline: u64,
+    write_end: u64 = 0,
+    reply: Option<std.json.Value> = .None,
+}
 
 priv struct McpServer {
     label: str,
+    transport: McpTransport = .Stdio,
+    server_id: str = "",
+    connection_id: str = "",
     pid: i32 = 0,
     reader: i32 = -1,
     writer: i32 = -1,
+    err_reader: i32 = -1,
     input: Vec<u8> = [],
     output: Vec<u8> = [],
+    stderr_buf: Vec<u8> = [],
+    redactions: Vec<str> = [],
     sent: u64 = 0,
-    call_end: u64 = 0,
+    queued_total: u64 = 0,
+    written_total: u64 = 0,
     phase: McpPhase = .Initializing,
     id: u64 = 0,
+    lifecycle_rpc: u64 = 0,
+    lifecycle_acp: str = "",
     deadline: u64 = 0,
+    refreshing: bool = false,
+    list_dirty: bool = false,
+    refresh_ready: bool = false,
     tools: Vec<McpTool> = [],
     names: std.Set<str> = std.Set.new<str>(),
     cursors: std.Set<str> = std.Set.new<str>(),
+    pending_tools: Vec<McpTool> = [],
+    pending_names: std.Set<str> = std.Set.new<str>(),
+    pending_cursors: std.Set<str> = std.Set.new<str>(),
+    calls: Vec<McpCall> = [],
     error: str = "",
-    call_name: str = "",
-    reply: Option<std.json.Value> = .None,
+}
+
+pub enum CallResult {
+    Pending(u64),
+    Immediate(std.json.Value),
 }
 
 pub struct Mcp {
@@ -32,37 +64,83 @@ pub struct Mcp {
     priv buffer: Vec<u8> = [],
     priv invalid: str = "",
     priv published: bool = false,
-    priv active: Option<u64> = .None,
-    priv replacement: Option<(Vec<std.json.Value>, str)> = .None,
+    priv used_aliases: std.Set<str> = std.Set.new<str>(),
+    priv next_token: u64 = 1,
+    priv next_acp: u64 = 1,
+    priv session_id: str = "",
+    priv outbox: Vec<std.json.Value> = [],
+    priv replacement: Option<(Vec<std.json.Value>, str, str)> = .None,
 }
 
 pub fn Mcp.new() -> Mcp { Mcp {} }
 
 priv fn mcp_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-pub fn start(mut m: Mcp, servers: Vec<std.json.Value>, cwd: str) needs { KcMcp, std.sys.Clock } {
-    if m.active.is_some() {
-        m.replacement = .Some((servers.clone(), cwd.clone()))
+priv fn mcp_alloc_acp(mut m: Mcp) -> str {
+    let id = if m.session_id == "" { "mcp-${m.next_acp}" } else { "mcp-${m.session_id}-${m.next_acp}" }
+    m.next_acp += 1
+    id
+}
+
+priv fn mcp_acp_request(mut m: Mcp, method: str, params: std.json.Value) -> str {
+    let id = mcp_alloc_acp(mut m)
+    m.outbox.push(rpc.call(method, params, json.s(id)))
+    id
+}
+
+priv fn mcp_acp_message(mut m: Mcp, conn: str, method: str, params: std.json.Value) -> str {
+    let body = json.obj([("connectionId", json.s(conn)), ("method", json.s(method))])
+    if !params.is_null() { json.set(mut body, "params", params) }
+    mcp_acp_request(mut m, "mcp/message", body)
+}
+
+priv fn mcp_acp_notify(mut m: Mcp, conn: str, method: str, params: std.json.Value = .Null) {
+    let body = json.obj([("connectionId", json.s(conn)), ("method", json.s(method))])
+    if !params.is_null() { json.set(mut body, "params", params) }
+    m.outbox.push(rpc.call("mcp/message", body))
+}
+
+priv fn mcp_has_active_calls(m: Mcp) -> bool {
+    m.servers.any({ s => !s.calls.is_empty() })
+}
+
+pub fn take_outbox(mut m: Mcp) -> Vec<std.json.Value> {
+    std.mem.take(mut m.outbox)
+}
+
+pub fn start(mut m: Mcp, servers: Vec<std.json.Value>, cwd: str, session_id: str = "") needs { KcMcp, std.sys.Clock } {
+    if mcp_has_active_calls(m) {
+        m.replacement = .Some((servers.clone(), cwd.clone(), session_id.clone()))
         return
     }
+    let sid = if session_id != "" { session_id.clone() } else { m.session_id.clone() }
     close(mut m)
+    m.session_id = sid
     if servers.is_empty() { return }
     m.invalid = validate(servers)
     if m.invalid != "" { return }
-    if !mcp_absolute(cwd) {
+    let has_stdio = servers.any({ cfg => json.str(cfg, "type") == "stdio" })
+    if has_stdio && !mcp_absolute(cwd) {
         m.invalid = "MCP working directory must be an absolute path"
         return
     }
+    let now = mcp_now()
     for config in servers {
+        let kind = json.str(config, "type")
         let s = McpServer { label: mcp_normalize(json.str(config, "name"), 24) }
-        mcp_spawn(mut s, config, cwd)
-        if s.pid > 0 {
-            s.deadline = mcp_now() + MCP_INIT_MS
-            let info = json.obj([("name", json.s("klaude-code")), ("version", json.s(kc.version()))])
-            mcp_request(mut s, "initialize", json.obj([
-                ("protocolVersion", json.s("2025-11-25")), ("capabilities", json.obj([])), ("clientInfo", move info),
-            ]))
-            mcp_flush(mut s)
+        if kind == "acp" {
+            s.transport = .Acp
+            s.server_id = json.str(config, "serverId")
+            s.phase = .Connecting
+            s.deadline = now + MCP_INIT_MS
+            s.lifecycle_acp = mcp_acp_request(mut m, "mcp/connect", json.obj([("serverId", json.s(s.server_id))]))
+        } else {
+            mcp_spawn(mut s, config, cwd)
+            if s.pid > 0 {
+                s.deadline = now + MCP_INIT_MS
+                s.lifecycle_rpc = mcp_request(mut s, "initialize", mcp_init_params())
+                mcp_flush(mut s)
+            }
         }
         m.servers.push(move s)
     }
@@ -81,61 +159,273 @@ pub fn errors(m: Mcp) -> Vec<str> {
     errors
 }
 
+priv fn mcp_start_acp_refresh(mut m: Mcp, index: u64, now: u64) {
+    let conn = m.servers[index].connection_id.clone()
+    m.servers[index].refreshing = true
+    m.servers[index].list_dirty = false
+    m.servers[index].refresh_ready = false
+    m.servers[index].pending_tools = []
+    m.servers[index].pending_names.clear()
+    m.servers[index].pending_cursors.clear()
+    m.servers[index].deadline = now + MCP_INIT_MS
+    m.servers[index].lifecycle_acp = mcp_acp_message(mut m, conn, "tools/list", json.obj([]))
+}
+
+priv fn mcp_finish_refresh(mut m: Mcp, index: u64, now: u64) needs { KcMcp } {
+    mcp_apply_refresh(mut m, index)
+    if m.servers[index].list_dirty {
+        if m.servers[index].transport == .Acp { mcp_start_acp_refresh(mut m, index, now) }
+        else {
+            mcp_start_stdio_refresh(mut m.servers[index], now)
+            mcp_flush(mut m.servers[index])
+        }
+    }
+}
+
 pub fn poll(mut m: Mcp) needs { KcMcp, std.sys.Clock } {
-    if m.active.is_none() && std.mem.replace(mut m.replacement, .None) is .Some((servers, cwd)) {
-        start(mut m, servers, cwd)
+    if !mcp_has_active_calls(m) && std.mem.replace(mut m.replacement, .None) is .Some((servers, cwd, sid)) {
+        start(mut m, servers, cwd, sid)
     }
     if m.servers.is_empty() { return }
     let now = mcp_now()
-    for s in mut m.servers {
-        if s.phase is .Failed {
-            let _ = mcp_reaped(mut s, 0)
+    for i in 0..m.servers.len() {
+        if m.servers[i].phase is .Failed {
+            let _ = mcp_reaped(mut m.servers[i], 0)
+            continue
+        }
+        if m.servers[i].transport == .Acp {
+            if !(m.servers[i].phase is .Ready) && now >= m.servers[i].deadline {
+                if m.servers[i].lifecycle_acp != "" {
+                    m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(m.servers[i].lifecycle_acp))])))
+                }
+                mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "MCP discovery timed out")
+                continue
+            }
+            if m.servers[i].phase is .Ready && m.servers[i].refreshing && now >= m.servers[i].deadline {
+                if m.servers[i].lifecycle_acp != "" {
+                    m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(m.servers[i].lifecycle_acp))])))
+                }
+                mcp_abort_refresh(mut m.servers[i])
+            }
+            for call in mut m.servers[i].calls {
+                if call.reply.is_none() && now >= call.deadline {
+                    if call.acp_id != "" {
+                        m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(call.acp_id))])))
+                    }
+                    call.reply = .Some(mcp_error(call.name, "MCP tool call timed out."))
+                }
+            }
             continue
         }
         if m.buffer.is_empty() { m.buffer = Vec.zeroed_u8(65536) }
-        mcp_step(mut s, mut m.buffer, now)
+        mcp_step_stdio(mut m.servers[i], mut m.buffer, now)
+        if m.servers[i].refresh_ready { mcp_finish_refresh(mut m, i, now) }
     }
     mcp_publish(mut m)
 }
 
-priv fn mcp_forget(mut s: McpServer) {
-    s.call_name = ""
-    s.reply = .None
+pub fn notify_acp(mut m: Mcp, connection_id: str, method: str) -> bool needs { std.sys.Clock } {
+    if connection_id == "" { return false }
+    for i in 0..m.servers.len() {
+        if m.servers[i].transport != .Acp || m.servers[i].connection_id != connection_id { continue }
+        if method == "notifications/tools/list_changed" && m.servers[i].phase is .Ready {
+            m.servers[i].list_dirty = true
+            if !m.servers[i].refreshing { mcp_start_acp_refresh(mut m, i, mcp_now()) }
+        }
+        return true
+    }
+    false
+}
+
+pub fn receive_acp(mut m: Mcp, msg: std.json.Value) -> bool needs { KcMcp, std.sys.Clock } {
+    let .Some(id) = json.get(msg, "id").as_str() else { return false }
+    if id.starts_with("mcp-disc-") { return true }
+    let now = mcp_now()
+    for i in 0..m.servers.len() {
+        if m.servers[i].transport != .Acp { continue }
+        if m.servers[i].lifecycle_acp == id {
+            m.servers[i].lifecycle_acp = ""
+            if json.has(msg, "error") {
+                let code = json.i64(json.get(msg, "error"), "code")
+                let message = "MCP JSON-RPC error ($code)"
+                if m.servers[i].refreshing { mcp_abort_refresh(mut m.servers[i]) }
+                else {
+                    mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, message)
+                    mcp_publish(mut m)
+                }
+                return true
+            }
+            let result = json.get(msg, "result")
+            if !result.is_object() {
+                if m.servers[i].refreshing { mcp_abort_refresh(mut m.servers[i]) }
+                else {
+                    mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "Invalid JSON-RPC result")
+                    mcp_publish(mut m)
+                }
+                return true
+            }
+            match m.servers[i].phase {
+                .Connecting => {
+                    let conn = json.str(result, "connectionId")
+                    if conn == "" {
+                        mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "Missing MCP connectionId")
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    m.servers[i].connection_id = conn.clone()
+                    m.servers[i].phase = .Initializing
+                    m.servers[i].deadline = now + MCP_INIT_MS
+                    m.servers[i].lifecycle_acp = mcp_acp_message(mut m, conn, "initialize", mcp_init_params())
+                }
+                .Initializing => {
+                    let err = mcp_init_error(result)
+                    if err != "" {
+                        mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, err)
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    let conn = m.servers[i].connection_id.clone()
+                    m.servers[i].phase = .Listing
+                    mcp_acp_notify(mut m, conn, "notifications/initialized")
+                    m.servers[i].lifecycle_acp = mcp_acp_message(mut m, conn, "tools/list", json.obj([]))
+                }
+                .Listing => {
+                    if !mcp_parse_tools(result, mut m.servers[i].tools, mut m.servers[i].names) {
+                        mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "Invalid or duplicate MCP tool definition")
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    let cursor = json.get(result, "nextCursor")
+                    if cursor.is_null() {
+                        m.servers[i].phase = .Ready
+                        m.servers[i].names.clear()
+                        m.servers[i].cursors.clear()
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    let .Some(token) = cursor.as_str_view() else {
+                        mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "Invalid pagination cursor")
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    if !m.servers[i].cursors.insert_str_view(token) {
+                        mcp_fail(mut m.servers[i], mut m.outbox, mut m.next_acp, m.session_id, "Repeated pagination cursor")
+                        mcp_publish(mut m)
+                        return true
+                    }
+                    let conn = m.servers[i].connection_id.clone()
+                    m.servers[i].lifecycle_acp = mcp_acp_message(mut m, conn, "tools/list", json.obj([("cursor", move cursor)]))
+                }
+                .Ready if m.servers[i].refreshing => {
+                    if !mcp_parse_tools(result, mut m.servers[i].pending_tools, mut m.servers[i].pending_names) {
+                        mcp_abort_refresh(mut m.servers[i])
+                        return true
+                    }
+                    let cursor = json.get(result, "nextCursor")
+                    if cursor.is_null() {
+                        mcp_finish_refresh(mut m, i, now)
+                        return true
+                    }
+                    let .Some(token) = cursor.as_str_view() else { mcp_abort_refresh(mut m.servers[i]); return true }
+                    if !m.servers[i].pending_cursors.insert_str_view(token) { mcp_abort_refresh(mut m.servers[i]); return true }
+                    let conn = m.servers[i].connection_id.clone()
+                    m.servers[i].lifecycle_acp = mcp_acp_message(mut m, conn, "tools/list", json.obj([("cursor", move cursor)]))
+                }
+                _ => (),
+            }
+            return true
+        }
+        for call in mut m.servers[i].calls {
+            if call.reply.is_some() || call.acp_id != id { continue }
+            if json.has(msg, "error") {
+                let code = json.i64(json.get(msg, "error"), "code")
+                call.reply = .Some(mcp_error(call.name, "MCP JSON-RPC error ($code)"))
+                return true
+            }
+            let result = json.get(msg, "result")
+            if !result.is_object() {
+                call.reply = .Some(mcp_error(call.name, "Invalid MCP tool result."))
+                return true
+            }
+            call.reply = .Some(mcp_result(call.name, result))
+            return true
+        }
+    }
+    false
+}
+
+pub fn cancel_call(mut m: Mcp, token: u64) needs { KcMcp } {
+    for i in 0..m.servers.len() {
+        for j in 0..m.servers[i].calls.len() {
+            if m.servers[i].calls[j].token != token { continue }
+            let call = m.servers[i].calls.remove(j) ?? return
+            if call.reply.is_some() || m.servers[i].phase is .Failed { return }
+            if m.servers[i].transport == .Acp {
+                if call.acp_id != "" {
+                    m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(call.acp_id))])))
+                }
+            } else {
+                mcp_cancel_stdio_call(mut m.servers[i], call)
+            }
+            return
+        }
+    }
 }
 
 pub fn cancel(mut m: Mcp) needs { KcMcp } {
-    let .Some(i) = m.active else { return }
-    if m.servers[i].phase is .Calling { mcp_cancel_request(mut m.servers[i]) }
-    mcp_forget(mut m.servers[i])
-    m.active = .None
+    for i in 0..m.servers.len() {
+        let calls = std.mem.take(mut m.servers[i].calls)
+        if m.servers[i].phase is .Failed { continue }
+        for call in calls {
+            if call.reply.is_some() { continue }
+            if m.servers[i].transport == .Acp {
+                if call.acp_id != "" {
+                    m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(call.acp_id))])))
+                }
+            } else {
+                mcp_cancel_stdio_call(mut m.servers[i], call)
+                if m.servers[i].phase is .Failed { break }
+            }
+        }
+    }
 }
 
-pub fn take_result(mut m: Mcp) -> Option<std.json.Value> {
-    let .Some(i) = m.active else { return .None }
-    if m.servers[i].phase is .Calling { return .None }
-    let reply = std.mem.replace(mut m.servers[i].reply, .None) ?? mcp_error(m.servers[i].call_name, m.servers[i].error)
-    mcp_forget(mut m.servers[i])
-    m.active = .None
-    .Some(move reply)
+pub fn take_result(mut m: Mcp, token: u64) -> Option<std.json.Value> {
+    for i in 0..m.servers.len() {
+        for j in 0..m.servers[i].calls.len() {
+            if m.servers[i].calls[j].token != token { continue }
+            if m.servers[i].calls[j].reply.is_none() { return .None }
+            let call = m.servers[i].calls.remove(j) ?? return .None
+            return call.reply
+        }
+    }
+    .None
 }
 
-pub fn call(mut m: Mcp, name: str, args: std.json.Value) -> Option<std.json.Value> needs { KcMcp, std.sys.Clock } {
-    if m.active.is_some() { return .Some(mcp_error(name, "Another MCP tool call is in progress.")) }
-    if !args.is_object() { return .Some(mcp_error(name, "MCP tool arguments must be an object.")) }
-    if !ready(m) { return .Some(mcp_error(name, "MCP tool discovery is still in progress.")) }
+pub fn call(mut m: Mcp, name: str, args: std.json.Value) -> CallResult needs { KcMcp, std.sys.Clock } {
+    if !args.is_object() { return .Immediate(mcp_error(name, "MCP tool arguments must be an object.")) }
+    if !ready(m) { return .Immediate(mcp_error(name, "MCP tool discovery is still in progress.")) }
     for i in 0..m.servers.len() {
         if !(m.servers[i].phase is .Ready) { continue }
         for tool in m.servers[i].tools {
             if tool.alias != name { continue }
             let params = json.obj([("name", json.s(tool.name)), ("arguments", args.clone())])
-            m.active = .Some(i)
-            m.servers[i].call_name = name.clone()
-            m.servers[i].phase = .Calling
-            m.servers[i].deadline = mcp_now() + MCP_CALL_MS
-            mcp_request(mut m.servers[i], "tools/call", params)
+            let token = m.next_token
+            m.next_token += 1
+            let deadline = mcp_now() + MCP_CALL_MS
+            if m.servers[i].transport == .Acp {
+                let conn = m.servers[i].connection_id.clone()
+                let acp_id = mcp_acp_message(mut m, conn, "tools/call", params)
+                m.servers[i].calls.push(McpCall { token, acp_id, name: name.clone(), deadline })
+                return .Pending(token)
+            }
+            let rpc_id = mcp_request(mut m.servers[i], "tools/call", params)
+            let write_end = m.servers[i].queued_total
+            m.servers[i].calls.push(McpCall { token, rpc_id, name: name.clone(), deadline, write_end })
             mcp_flush(mut m.servers[i])
-            return take_result(mut m)
+            if take_result(mut m, token) is .Some(reply) { return .Immediate(move reply) }
+            return .Pending(token)
         }
     }
-    .Some(mcp_error(name, "Unknown or unavailable MCP tool."))
+    .Immediate(mcp_error(name, "Unknown or unavailable MCP tool."))
 }

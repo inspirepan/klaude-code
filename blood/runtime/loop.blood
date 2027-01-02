@@ -22,6 +22,7 @@ priv fn Chat.poll_services(mut c: Chat) needs { Engine } {
     c.reap()
     c.poll_shells()
     mcp.poll(mut c.acp.mcp)
+    c.flush_mcp()
     if !c.acp.mcp_reported && mcp.ready(c.acp.mcp) {
         for issue in mcp.errors(c.acp.mcp) { c.notify(issue, true) }
         c.acp.mcp_reported = true
@@ -98,7 +99,7 @@ pub fn Live.settled(live: Live) -> bool {
     for c in live.chats {
         let work = c.work()
         if c.busy() || work.agents > 0 || work.shells > 0 || !c.jobs.retired.is_empty() { return false }
-        if work.automatic() { return false }
+        if work.automatic() || work.queued || work.has_report || !work.pending.is_empty() { return false }
     }
     true
 }

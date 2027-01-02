@@ -202,7 +202,7 @@ class Client extends EventEmitter {
     const result = await this.reply(id);
     assert.equal(result.protocolVersion, 2);
     assert.equal(result.info.name, "klaude");
-    assert.deepEqual(result.capabilities.session.mcp, { stdio: {} });
+    assert.deepEqual(result.capabilities.session.mcp, { stdio: {}, acp: {} });
     assert.ok(result.capabilities.session.options);
     assert.ok(!("traceId" in this.frames.find((m) => m.id === id)));
     return result;

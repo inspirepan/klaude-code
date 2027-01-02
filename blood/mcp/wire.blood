@@ -4,68 +4,143 @@ priv fn mcp_queue(mut s: McpServer, frame: std.json.Value) needs { KcMcp } {
     if s.phase is .Failed { return }
     let line = frame.encode()
     if s.output.len() + line.len + 1 > MCP_FRAME_BYTES {
-        return mcp_fail(mut s, "MCP output buffer limit exceeded")
+        let unused_out: Vec<std.json.Value> = []
+        let unused_id = 0u64
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "MCP output buffer limit exceeded")
     }
     s.output.push_str(line)
     s.output.push('\n')
+    s.queued_total += line.len + 1
 }
 
-priv fn mcp_request(mut s: McpServer, method: str, params: std.json.Value) needs { KcMcp } {
+priv fn mcp_request(mut s: McpServer, method: str, params: std.json.Value) -> u64 needs { KcMcp } {
     s.id += 1
     mcp_queue(mut s, rpc.call(method, params, json.u(s.id)))
-    if s.phase is .Calling { s.call_end = s.output.len() }
+    s.id
 }
 
 priv fn mcp_flush(mut s: McpServer) needs { KcMcp } {
     if s.output.is_empty() { return }
     let n = KcMcp.write(s.writer, s.output[s.sent..])
-    if n < 0 { return mcp_fail(mut s, "MCP stdin closed") }
-    s.sent += n.to_u64()
-    if s.sent >= s.call_end { s.call_end = 0 }
+    if n < 0 {
+        let unused_out: Vec<std.json.Value> = []
+        let unused_id = 0u64
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "MCP stdin closed")
+    }
+    let count = n.to_u64()
+    s.sent += count
+    s.written_total += count
     if s.sent == s.output.len() {
         s.output = []
         s.sent = 0
     }
 }
 
-priv fn mcp_cancel_request(mut s: McpServer) needs { KcMcp } {
-    if s.call_end > 0 {
-        return mcp_fail(mut s, "Cancelled before the request was fully written")
+priv fn mcp_cancel_stdio_ids(mut s: McpServer, rpc_id: u64, write_end: u64) needs { KcMcp } {
+    if write_end > s.written_total {
+        let unused_out: Vec<std.json.Value> = []
+        let unused_id = 0u64
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Cancelled before the request was fully written")
     }
-    let params = json.obj([("requestId", json.u(s.id))])
-    s.phase = .Ready
+    let params = json.obj([("requestId", json.u(rpc_id))])
     mcp_queue(mut s, rpc.call("notifications/cancelled", params))
     mcp_flush(mut s)
 }
 
-priv fn mcp_initialized(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
+priv fn mcp_cancel_stdio_call(mut s: McpServer, call: McpCall) needs { KcMcp } {
+    mcp_cancel_stdio_ids(mut s, call.rpc_id, call.write_end)
+}
+
+priv fn mcp_init_error(result: std.json.Value) -> str {
     match json.str(result, "protocolVersion") {
         "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => (),
-        _ => return mcp_fail(mut s, "Unsupported MCP protocol version"),
+        _ => return "Unsupported MCP protocol version",
     }
     if !json.get(json.get(result, "capabilities"), "tools").is_object() {
-        return mcp_fail(mut s, "Server did not advertise tools")
+        return "Server did not advertise tools"
+    }
+    ""
+}
+
+priv fn mcp_init_params() -> std.json.Value {
+    let info = json.obj([("name", json.s("klaude-code")), ("version", json.s(kc.version()))])
+    json.obj([
+        ("protocolVersion", json.s("2025-11-25")), ("capabilities", json.obj([])), ("clientInfo", move info),
+    ])
+}
+
+priv fn mcp_initialized(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
+    let err = mcp_init_error(result)
+    if err != "" {
+        let unused_out: Vec<std.json.Value> = []
+        let unused_id = 0u64
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", err)
     }
     s.phase = .Listing
     mcp_queue(mut s, rpc.call("notifications/initialized"))
-    mcp_request(mut s, "tools/list", json.obj([]))
+    s.lifecycle_rpc = mcp_request(mut s, "tools/list", json.obj([]))
+}
+
+priv fn mcp_abort_refresh(mut s: McpServer) {
+    s.refreshing = false
+    s.refresh_ready = false
+    s.pending_tools = []
+    s.pending_names.clear()
+    s.pending_cursors.clear()
+    s.lifecycle_rpc = 0
+    s.lifecycle_acp = ""
+}
+
+priv fn mcp_start_stdio_refresh(mut s: McpServer, now: u64) needs { KcMcp } {
+    s.refreshing = true
+    s.list_dirty = false
+    s.refresh_ready = false
+    s.pending_tools = []
+    s.pending_names.clear()
+    s.pending_cursors.clear()
+    s.deadline = now + MCP_INIT_MS
+    s.lifecycle_rpc = mcp_request(mut s, "tools/list", json.obj([]))
 }
 
 priv fn mcp_page(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
-    if !mcp_add_tools(mut s, result) { return mcp_fail(mut s, "Invalid or duplicate MCP tool definition") }
+    let unused_out: Vec<std.json.Value> = []
+    let unused_id = 0u64
+    if !mcp_parse_tools(result, mut s.tools, mut s.names) {
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid or duplicate MCP tool definition")
+    }
     let cursor = json.get(result, "nextCursor")
     if cursor.is_null() {
         s.phase = .Ready
+        s.lifecycle_rpc = 0
         s.names.clear()
         s.cursors.clear()
         return
     }
-    let .Some(token) = cursor.as_str_view() else { return mcp_fail(mut s, "Invalid pagination cursor") }
-    if !s.cursors.insert_str_view(token) { return mcp_fail(mut s, "Repeated pagination cursor") }
-    mcp_request(mut s, "tools/list", json.obj([("cursor", move cursor)]))
+    let .Some(token) = cursor.as_str_view() else {
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid pagination cursor")
+    }
+    if !s.cursors.insert_str_view(token) {
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Repeated pagination cursor")
+    }
+    s.lifecycle_rpc = mcp_request(mut s, "tools/list", json.obj([("cursor", move cursor)]))
 }
 
-priv fn mcp_receive(mut s: McpServer, frame: jsonrpc.Message) needs { KcMcp } {
+priv fn mcp_refresh_page(mut s: McpServer, result: std.json.Value) needs { KcMcp } {
+    if !mcp_parse_tools(result, mut s.pending_tools, mut s.pending_names) {
+        return mcp_abort_refresh(mut s)
+    }
+    let cursor = json.get(result, "nextCursor")
+    if cursor.is_null() {
+        s.lifecycle_rpc = 0
+        s.refresh_ready = true
+        return
+    }
+    let .Some(token) = cursor.as_str_view() else { return mcp_abort_refresh(mut s) }
+    if !s.pending_cursors.insert_str_view(token) { return mcp_abort_refresh(mut s) }
+    s.lifecycle_rpc = mcp_request(mut s, "tools/list", json.obj([("cursor", move cursor)]))
+}
+
+priv fn mcp_receive(mut s: McpServer, frame: jsonrpc.Message, now: u64 = 0) needs { KcMcp } {
     if frame is .Request { request } {
         let id = match request.id {
             .Int { value } => json.i(value)
@@ -75,60 +150,113 @@ priv fn mcp_receive(mut s: McpServer, frame: jsonrpc.Message) needs { KcMcp } {
         if request.method == "ping" { return mcp_queue(mut s, rpc.ok(id, json.obj([]))) }
         return mcp_queue(mut s, rpc.fail_response(id, -32601, "Method not found"))
     }
-    let .Response { response } = frame else { return }
-    if s.phase is .Ready || response.id != jsonrpc.Id.int(s.id.to_i64()) { return }
-    if response.outcome is .Error { error } {
-        let message = "MCP JSON-RPC error (${error.code})"
-        if !(s.phase is .Calling) { return mcp_fail(mut s, message) }
-        s.reply = .Some(mcp_error(s.call_name, message))
-        s.phase = .Ready
+    if frame is .Notification { notification } {
+        if notification.method == "notifications/tools/list_changed" && s.phase is .Ready {
+            s.list_dirty = true
+            if !s.refreshing { mcp_start_stdio_refresh(mut s, now) }
+        }
         return
     }
-    let result = response.decode_result<std.json.Value>() ?? return mcp_fail(mut s, "Invalid JSON-RPC result")
-    if !result.is_object() { return mcp_fail(mut s, "Invalid JSON-RPC result") }
-    match s.phase {
-        .Initializing => mcp_initialized(mut s, result),
-        .Listing => mcp_page(mut s, result),
-        .Calling => {
-            s.reply = .Some(mcp_result(s.call_name, result))
-            s.phase = .Ready
-        },
-        _ => (),
+    let .Response { response } = frame else { return }
+    let unused_out: Vec<std.json.Value> = []
+    let unused_id = 0u64
+    let is_lifecycle = s.lifecycle_rpc > 0 && response.id == jsonrpc.Id.int(s.lifecycle_rpc.to_i64())
+    if is_lifecycle {
+        if response.outcome is .Error { error } {
+            let message = "MCP JSON-RPC error (${error.code})"
+            if s.refreshing { mcp_abort_refresh(mut s) }
+            else { mcp_fail(mut s, mut unused_out, mut unused_id, "", message) }
+            return
+        }
+        let result = response.decode_result<std.json.Value>() ?? {
+            if s.refreshing { mcp_abort_refresh(mut s) }
+            else { mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid JSON-RPC result") }
+            return
+        }
+        if !result.is_object() {
+            if s.refreshing { mcp_abort_refresh(mut s) }
+            else { mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid JSON-RPC result") }
+            return
+        }
+        match s.phase {
+            .Initializing => mcp_initialized(mut s, result),
+            .Listing => mcp_page(mut s, result),
+            .Ready if s.refreshing => mcp_refresh_page(mut s, result),
+            _ => (),
+        }
+        return
+    }
+    if !(s.phase is .Ready) { return }
+    for call in mut s.calls {
+        if call.reply.is_some() || response.id != jsonrpc.Id.int(call.rpc_id.to_i64()) { continue }
+        if response.outcome is .Error { error } {
+            call.reply = .Some(mcp_error(call.name, "MCP JSON-RPC error (${error.code})"))
+            return
+        }
+        let result = response.decode_result<std.json.Value>() ?? {
+            mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid JSON-RPC result")
+            return
+        }
+        if !result.is_object() {
+            mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid JSON-RPC result")
+            return
+        }
+        call.reply = .Some(mcp_result(call.name, result))
+        return
     }
 }
 
-priv fn mcp_read_chunk(mut s: McpServer, chunk: [u8]) needs { KcMcp } {
+priv fn mcp_read_chunk(mut s: McpServer, chunk: [u8], now: u64 = 0) needs { KcMcp } {
     let start = 0u64
+    let unused_out: Vec<std.json.Value> = []
+    let unused_id = 0u64
     while start < chunk.len() {
         let end = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
-        if s.input.len() + end - start > MCP_FRAME_BYTES { return mcp_fail(mut s, "MCP frame too large") }
+        if s.input.len() + end - start > MCP_FRAME_BYTES {
+            return mcp_fail(mut s, mut unused_out, mut unused_id, "", "MCP frame too large")
+        }
         s.input.push_bytes(chunk[start..end])
         if end == chunk.len() { return }
         let options = jsonrpc.Options { max_payload_bytes: MCP_FRAME_BYTES }
         let frame = jsonrpc.parse_message_bytes_with(s.input, options) catch {
-            jsonrpc.Error { kind: .ParseError, .. } => return mcp_fail(mut s, "Invalid MCP JSON")
-            jsonrpc.Error { .. } => return mcp_fail(mut s, "Invalid JSON-RPC message")
+            jsonrpc.Error { kind: .ParseError, .. } =>
+                return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid MCP JSON")
+            jsonrpc.Error { .. } =>
+                return mcp_fail(mut s, mut unused_out, mut unused_id, "", "Invalid JSON-RPC message")
         }
         if s.input.len() > 65536 { s.input = [] } else { s.input.clear() }
-        mcp_receive(mut s, frame)
+        mcp_receive(mut s, frame, now)
         if s.phase is .Failed { return }
         start = end + 1
     }
 }
 
-priv fn mcp_step(mut s: McpServer, mut buf: Vec<u8>, now: u64) needs { KcMcp } {
+priv fn mcp_step_stdio(mut s: McpServer, mut buf: Vec<u8>, now: u64) needs { KcMcp } {
+    let unused_out: Vec<std.json.Value> = []
+    let unused_id = 0u64
     if !(s.phase is .Ready) && now >= s.deadline {
-        if !(s.phase is .Calling) { return mcp_fail(mut s, "MCP discovery timed out") }
-        mcp_cancel_request(mut s)
-        s.reply = .Some(mcp_error(s.call_name, "MCP tool call timed out."))
-        return
+        return mcp_fail(mut s, mut unused_out, mut unused_id, "", "MCP discovery timed out")
     }
+    if s.phase is .Ready && s.refreshing && now >= s.deadline {
+        mcp_abort_refresh(mut s)
+    }
+    for i in 0..s.calls.len() {
+        if s.calls[i].reply.is_none() && now >= s.calls[i].deadline {
+            let rpc_id = s.calls[i].rpc_id
+            let write_end = s.calls[i].write_end
+            let name = s.calls[i].name.clone()
+            mcp_cancel_stdio_ids(mut s, rpc_id, write_end)
+            if s.phase is .Failed { return }
+            s.calls[i].reply = .Some(mcp_error(name, "MCP tool call timed out."))
+        }
+    }
+    mcp_drain_stderr(mut s, mut buf)
     mcp_flush(mut s)
     if s.phase is .Failed { return }
     let n = KcMcp.read(s.reader, mut buf.view_of_mut())
-    if n < 0 { return mcp_fail(mut s, "MCP stdout closed") }
+    if n < 0 { return mcp_fail(mut s, mut unused_out, mut unused_id, "", "MCP stdout closed") }
     if n > 0 {
-        mcp_read_chunk(mut s, buf[0..n.to_u64()])
+        mcp_read_chunk(mut s, buf[0..n.to_u64()], now)
         mcp_flush(mut s)
     }
 }

@@ -101,6 +101,7 @@ priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
     c.link.http.close()
     if c.link.ws.active { let _ = c.link.ws.interrupt(); c.link.ws.close() }
     mcp.cancel(mut c.acp.mcp)
+    c.flush_mcp()
     for slot in c.plan.batch.slots {
         if slot.work is .Approval(id, _) {
             c.acp.frames.push(acp.rpc("$/cancel_request", json.obj([("requestId", json.s(id))])))
@@ -136,7 +137,7 @@ priv fn Chat.finish_interrupt(mut c: Chat, cause: flow.StopCause)
     }
 }
 
-pub fn Chat.shutdown(mut c: Chat) needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+pub fn Chat.shutdown(mut c: Chat, notify_mcp: bool = true) needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     if c.closing { return }
     c.closing = true
     c.link.auth = .None
@@ -144,7 +145,8 @@ pub fn Chat.shutdown(mut c: Chat) needs { net.KcIO, mcp.KcMcp, llm.KcWs, retriev
     if c.busy() { c.interrupt(.SessionClosed) }
     c.link.http.close()
     c.link.ws.close()
-    mcp.close(mut c.acp.mcp)
+    mcp.close(mut c.acp.mcp, notify_mcp)
+    c.flush_mcp()
     let _ = c.turn.accept(.Close)
     c.session.dirty = true
     c.save()
@@ -159,7 +161,7 @@ pub fn Chat.drain_wire(mut c: Chat) needs { std.sys.Stdio } {
 pub fn Live.release(mut live: Live, mut locks: sessions.Locks, i: u64)
     needs { net.KcIO, mcp.KcMcp, llm.KcWs, retrieval.Cache, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if i >= live.chats.len() { return }
-    live.chats[i].shutdown()
+    live.chats[i].shutdown(!live.stopping)
     while !shell.close(mut live.chats[i].jobs.shells) { std.sys.Clock.sleep(std.time.millis(5)) }
     live.chats[i].poll_shells()
     live.chats[i].drain_wire()
@@ -174,6 +176,7 @@ pub fn Live.release(mut live: Live, mut locks: sessions.Locks, i: u64)
 }
 
 pub fn Live.close(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
+    live.stopping = true
     live.peer.accepting_input = false
     live.awake.stop()
     while !live.chats.is_empty() { live.close_branch(mut locks, 0) }

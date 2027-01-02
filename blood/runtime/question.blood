@@ -67,9 +67,14 @@ pub fn question_answer(questions: Vec<flow.Question>, answer: flow.FormAnswer) -
         let field = question_field(q, answer)
         let lines: Vec<str> = []
         for pick in field.selected {
+            let matched = false
             for option in q.options {
-                if pick == option.id { lines.push("${option.label}: ${option.description}".trim()) }
+                if pick == option.id {
+                    lines.push("${option.label}: ${option.description}".trim())
+                    matched = true
+                }
             }
+            if !matched && pick.trim() != "" { lines.push("Other: ${pick.trim()}") }
         }
         if field.other != "" { lines.push("Other: ${field.other}") }
         let answered = !cancelled && !lines.is_empty()

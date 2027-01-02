@@ -54,6 +54,12 @@ test "headless control compatibility aliases and double dash preserve literal me
     assert children && stop.json
     assert (try cli.parse<HeadCommand>(["interrupt", "one", "--children"])) is .Err(_)
     assert (try cli.parse<HeadCommand>(["respond", "one", "--approve"])) is .Err(_)
+    let .Respond(targeted) = cli.parse<HeadCommand>(["respond", "one", "--question", "q2", "--option", "2", "--request-id", "req-9"])?
+        else { assert false; return }
+    assert targeted.question == .Some("q2") && targeted.option == .Some(2) && targeted.request_id == .Some("req-9")
+    let .Respond(multi) = cli.parse<HeadCommand>(["respond", "one", "--answer", "q1=1", "--answer", "q2=custom text"])?
+        else { assert false; return }
+    assert multi.answers == ["q1=1", "q2=custom text"]
 }
 
 test "headless tree nests descendants and keeps original sibling and orphan order" {

@@ -134,7 +134,7 @@ priv fn peer_query_request(op: str, id: str, params: std.json.Value) -> std.json
         },
         "respond" => {
             let response = json.obj([("action", json.get(params, "action"))])
-            for key in ["option", "text", "request_id"] {
+            for key in ["option", "text", "request_id", "question_id", "answers"] {
                 if !json.get(params, key).is_null() { json.set(mut response, key, json.get(params, key)) }
             }
             json.set(mut request, "response", response)

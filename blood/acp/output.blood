@@ -225,17 +225,31 @@ pub fn answer(message: std.json.Value) -> flow.FormAnswer {
     let answers: Vec<flow.FieldAnswer> = []
     for key in json.keys(fields) {
         let value = json.get(fields, key)
-        let ids: Vec<str> = []
-        if value.as_str() is .Some(id) { ids.push(id) }
-        for item in json.items(value) { if item.as_str() is .Some(id) { ids.push(id) } }
-        answers.push(.{ id: key.clone(), selected: move ids })
+        let other_key: Option<str> = try key.strip_suffix("__other")
+        if other_key.is_none() { other_key = try key.strip_suffix("_other") }
+        let target = if other_key is .Some(base) { base.clone() } else { key.clone() }
+        let idx = answers.len()
+        for i in 0..answers.len() {
+            if answers[i].id == target { idx = i; break }
+        }
+        if idx == answers.len() { answers.push(.{ id: target }) }
+        if other_key.is_some() {
+            if value.as_str() is .Some(text) {
+                let trimmed = text.trim()
+                if trimmed != "" { answers[idx].other = trimmed }
+            }
+        } else {
+            if value.as_str() is .Some(id) && id.trim() != "" { answers[idx].selected.push(id) }
+            for item in json.items(value) {
+                if item.as_str() is .Some(id) && id.trim() != "" { answers[idx].selected.push(id) }
+            }
+        }
     }
     .Fields(move answers)
 }
 
 pub fn elicit(sid: str, request: str, call: flow.ToolCall, questions: Vec<flow.Question>) -> std.json.Value {
     let fields = json.obj([])
-    let required: Vec<std.json.Value> = []
     for q in questions {
         let options: Vec<std.json.Value> = []
         for choice in q.options {
@@ -249,9 +263,11 @@ pub fn elicit(sid: str, request: str, call: flow.ToolCall, questions: Vec<flow.Q
             json.set(mut field, "items", json.obj([("anyOf", json.arr(options))]))
         } else { json.set(mut field, "oneOf", json.arr(options)) }
         json.set(mut fields, q.id, field)
-        required.push(json.s(q.id))
+        let prompt = q.placeholder ?? "Other answer for: ${q.text}"
+        let other = json.obj([("type", json.s("string")), ("title", json.s("Other")), ("description", json.s(prompt))])
+        json.set(mut fields, "${q.id}__other", other)
     }
-    let schema = json.obj([("type", json.s("object")), ("properties", fields), ("required", json.arr(required))])
+    let schema = json.obj([("type", json.s("object")), ("properties", fields)])
     rpc("elicitation/create", json.obj([("mode", json.s("form")), ("sessionId", json.s(sid)),
         ("toolCallId", json.s(call.id)), ("message", json.s("Klaude has a question")),
         ("requestedSchema", schema)]), json.s(request))

@@ -11,6 +11,7 @@ pub struct ToolPlan {
 priv enum ToolPolicy { Serial, Shared, Parallel }
 
 priv fn tool_policy(name: str) -> ToolPolicy {
+    if name.starts_with("mcp__") { return .Parallel }
     match name {
         "Read" | "LookAt" | "WebSearch" | "WebFetch" => .Parallel
         "Agent" | "ManageTasks" | "ListPeers" | "MessagePeer" => .Shared
@@ -30,7 +31,7 @@ priv enum ToolWork {
     Approval(str, std.json.Value)
     Start(std.json.Value)
     Bash(str)
-    Mcp
+    Mcp(u64)
     Question
     Manage(tasks.Command)
     Vision(VisionRequest)
@@ -64,8 +65,8 @@ pub fn ToolBatch.take(mut batch: ToolBatch, index: u64) -> Option<std.json.Value
     .Some(move value)
 }
 
-priv fn mcp_work(move response: Option<std.json.Value>) -> ToolWork {
-    match move response { .Some(value) => .Ready(move value), .None => .Mcp }
+priv fn mcp_work(move response: mcp.CallResult) -> ToolWork {
+    match move response { .Immediate(value) => .Ready(move value), .Pending(token) => .Mcp(token) }
 }
 
 priv fn Chat.vision_request(c: Chat, args: std.json.Value, config: std.json.Value) -> ToolWork needs { Engine } {
@@ -189,7 +190,7 @@ pub fn Live.advance_tool(mut live: Live, mut locks: sessions.Locks, i: u64, inde
         .Approval(id, args) => .Approval(move id, move args),
         .Start(args) => live.start_tool(mut locks, i, index, args),
         .Bash(id) => live.chats[i].poll_bash(move id),
-        .Mcp => mcp_work(mcp.take_result(mut live.chats[i].acp.mcp)),
+        .Mcp(token) => if mcp.take_result(mut live.chats[i].acp.mcp, token) is .Some(value) { .Ready(move value) } else { .Mcp(token) },
         .Question => .Question,
         .Ready(result) => .Ready(move result),
         .Released => .Released,
@@ -230,7 +231,7 @@ pub fn Chat.commit_tools(mut c: Chat) needs { Engine } {
     let wait: flow.WaitFor = match c.plan.batch.slots[c.plan.cursor - c.plan.batch.start].work {
         .Bash(_) => .Shell,
         .Manage(_) => .TaskOutput,
-        .Approval(_, _) | .Mcp | .Read(_) | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
+        .Approval(_, _) | .Mcp(_) | .Read(_) | .Search(_) | .Vision(_) | .Start(_) => .Auxiliary,
         .Question | .Ready(_) | .Released => return,
     }
     let _ = c.turn.accept(.Suspend(wait))

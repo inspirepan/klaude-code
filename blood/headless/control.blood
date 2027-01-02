@@ -21,17 +21,45 @@ priv fn head_send(home: str, args: HeadSend, stats: Option<std.time.Timer> = .No
 }
 
 priv fn head_respond(home: str, args: HeadRespond) -> u8 needs { HeadRuntime } fails { HeadFailure } {
-    let actions: Vec<str> = []
-    if args.deny { actions.push("deny") }
-    if args.option is .Some(_) { actions.push("option") }
-    if args.text is .Some(_) { actions.push("text") }
-    if actions.len() != 1 {
-        fail HeadFailure { message: "pass exactly one of --deny / --option N / --text TEXT" }
+    let payload: std.json.Value = if !args.answers.is_empty() {
+        if args.deny || args.option.is_some() || args.text.is_some() || args.question.is_some() {
+            fail HeadFailure { message: "--answer cannot be combined with --deny / --option / --text / --question" }
+        }
+        let rows: Vec<std.json.Value> = []
+        for entry in args.answers {
+            let found: Option<u64> = try entry.find("=")
+            let .Some(eq) = found else {
+                fail HeadFailure { message: "expected --answer QUESTION=VALUE (e.g. --answer q1=1)" }
+            }
+            let qid = entry[0..eq].trim()
+            let val = entry[eq + 1..entry.len].trim()
+            if qid == "" || val == "" {
+                fail HeadFailure { message: "expected --answer QUESTION=VALUE (e.g. --answer q1=1)" }
+            }
+            rows.push(json.obj([("question_id", json.s(qid)), ("value", json.s(val))]))
+        }
+        json.obj([
+            ("target", json.s(args.session.target)), ("action", json.s("answers")),
+            ("answers", json.arr(rows)), ("request_id", head_str(args.request_id)),
+        ])
+    } else {
+        let actions: Vec<str> = []
+        if args.deny { actions.push("deny") }
+        if args.option is .Some(_) { actions.push("option") }
+        if args.text is .Some(_) { actions.push("text") }
+        if actions.len() != 1 {
+            fail HeadFailure { message: "pass --answer Q=V or exactly one of --deny / --option N / --text TEXT" }
+        }
+        if args.deny && args.question.is_some() {
+            fail HeadFailure { message: "--question cannot be combined with --deny" }
+        }
+        json.obj([
+            ("target", json.s(args.session.target)), ("action", json.s(actions[0])),
+            ("option", head_int(args.option)), ("text", head_str(args.text)),
+            ("question_id", head_str(args.question)), ("request_id", head_str(args.request_id)),
+        ])
     }
-    let body = head_call(home, "respond", json.obj([
-        ("target", json.s(args.session.target)), ("action", json.s(actions[0])),
-        ("option", head_int(args.option)), ("text", head_str(args.text)),
-    ]))?
+    let body = head_call(home, "respond", payload)?
     if args.session.json { head_json(body) } else {
         kc.out("answered ${head_field(body, "request_id")} (${head_field(body, "response_status")})\n")
     }

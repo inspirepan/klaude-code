@@ -1,0 +1,73 @@
+namespace runtime
+
+priv fn two_question_args() -> std.json.Value {
+    json.parse(r#"{
+        "questions": [
+            {
+                "header": "First",
+                "question": "Pick first",
+                "multiSelect": true,
+                "options": [
+                    {"label": "Alpha", "description": "a1"},
+                    {"label": "Beta", "description": "b1"}
+                ]
+            },
+            {
+                "header": "Second",
+                "question": "Pick second",
+                "multiSelect": false,
+                "options": [
+                    {"label": "One", "description": "n1"},
+                    {"label": "Two", "description": "n2"}
+                ]
+            }
+        ]
+    }"#)
+}
+
+priv fn question_test_chat(dir: str) -> Chat needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let meta = sessions.new("sess-1", dir, kc.now())
+    let chat = chat_load(dir, meta, .Terminal, json.obj([]))
+    chat.plan.calls.push(flow.ToolCall.new("ask-1", "AskUserQuestion", two_question_args().encode()))
+    let _ = chat.turn.schedule("turn-1", .Operator)
+    let _ = chat.turn.accept(.Begin)
+    let _ = chat.turn.accept(.Connect)
+    let _ = chat.turn.accept(.ToolCalls)
+    let .Some(form) = question_form(two_question_args()) else { return chat }
+    let _ = chat.suspend_for(.Questions(move form))
+    chat
+}
+
+test "headless respond targets a specific question id and supports multi-question answers" {
+    provide { std.sys.Host, sessions.KcIndex, std.Log.Null, peer.KcHost, net.KcIO, shell.KcShell, mcp.KcMcp, llm.KcWs, std.sys.Threads.Live, retrieval.Cache.Memory, auth.Refresh.Live, kc.SystemProxy } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let c1 = question_test_chat(tmp.path())
+        assert c1.answer_headless(json.parse(r#"{"action":"option","option":1,"question_id":"q9"}"#)) == "Unknown question id: q9"
+        assert c1.answer_headless(json.parse(r#"{"action":"option","option":2,"question_id":"q2"}"#)) == ""
+        let out1 = json.str(json.get(c1.session.history[c1.session.history.len() - 1], "data"), "output_text")
+        assert out1.contains("(No answer provided)") && out1.contains("Two: n2")
+
+        let c2 = question_test_chat(tmp.path())
+        assert c2.answer_headless(json.parse(r#"{"action":"text","text":"custom-two","question_id":"2"}"#)) == ""
+        let out2 = json.str(json.get(c2.session.history[c2.session.history.len() - 1], "data"), "output_text")
+        assert out2.contains("Other: custom-two")
+
+        let c3 = question_test_chat(tmp.path())
+        let multi = json.parse(r#"{"action":"answers","answers":[{"question_id":"q1","value":"1,2"},{"question_id":"q2","value":"custom-second"}]}"#)
+        assert c3.answer_headless(multi) == ""
+        let out3 = json.str(json.get(c3.session.history[c3.session.history.len() - 1], "data"), "output_text")
+        assert out3.contains("Alpha: a1") && out3.contains("Beta: b1") && out3.contains("Other: custom-second")
+    }
+}
+
+test "question_answer preserves unmatched direct custom selections as Other" {
+    let .Some(form) = question_form(two_question_args()) else { assert false; return }
+    let reply = question_answer(form, .Fields([
+        flow.FieldAnswer { id: "q1", selected: ["q1_o1"], other: "extra" },
+        flow.FieldAnswer { id: "q2", selected: ["direct-custom"] },
+    ]))
+    let text = json.str(reply, "output_text")
+    assert text.contains("Alpha: a1") && text.contains("Other: extra") && text.contains("Other: direct-custom")
+}

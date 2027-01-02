@@ -21,7 +21,8 @@ const tool = (name) => ({ name, description: "测试 " + mode, inputSchema: sche
 const result = (id, text) => send({ id, result: { content: [{ type: "text", text }], _meta: metadata } });
 
 let initId, initialized = false, pinged = false, unsupported = false;
-let page = 0, calls = 0, waiting, cancelled = 0;
+let page = 0, calls = 0, cancelled = 0, listCount = 0;
+const waiting = new Map();
 const ids = new Set();
 
 function init() {
@@ -29,13 +30,14 @@ function init() {
   send({ id: initId, result: {
     protocolVersion: versions[mode] || "2025-11-25",
     serverInfo: { name: "fixture", version: "1" },
-    capabilities: mode === "no-tools" ? {} : { tools: {} },
+    capabilities: mode === "no-tools" ? {} : { tools: { listChanged: true } },
     instructions: secret, _meta: metadata,
   } });
 }
 
 function list(id, params) {
   assert(initialized);
+  listCount++;
   if (mode === "list-error") return fail(id);
   if (mode === "empty") return send({ id, result: { tools: [] } });
   if (mode === "bad-tool") return send({ id, result: { tools: [{ name: "broken" }] } });
@@ -43,6 +45,12 @@ function list(id, params) {
   if (mode === "duplicate") return send({ id, result: { tools: [tool("a"), tool("a")] } });
   if (mode === "end") {
     return process.stdout.write(line({ id, result: { tools: [tool("read.file")] } }), () => process.exit(0));
+  }
+  if (mode === "dynamic") {
+    if (listCount === 1) {
+      return send({ id, result: { tools: [tool("read.file")] } });
+    }
+    return send({ id, result: { tools: [tool("read.file"), tool("write.file")] } });
   }
   if (mode === "t3" || mode === "slow") {
     if (page++ === 0) {
@@ -75,7 +83,21 @@ function call(id, params) {
   const { name, arguments: values } = params;
   assert.equal(typeof values, "object");
   switch (values.query) {
-    case "wait": waiting = id; return;
+    case "wait": waiting.set(id, { name, values }); return;
+    case "hold-first": waiting.set(id, { name, values }); return;
+    case "release-second": {
+      result(id, JSON.stringify({ name, values, order: "second", inFlight: waiting.size }));
+      for (const [wid, saved] of waiting.entries()) {
+        if (saved.values.query !== "hold-first") continue;
+        waiting.delete(wid);
+        result(wid, JSON.stringify({ name: saved.name, values: saved.values, order: "first" }));
+      }
+      return;
+    }
+    case "trigger-list-changed": {
+      send({ method: "notifications/tools/list_changed" });
+      return result(id, "notified");
+    }
     case "rpc-error": return fail(id);
     case "tool-error": return send({ id, result: { content: [{ type: "text", text: "bad input" }], isError: true } });
     case "exit": return process.exit(0);
@@ -112,6 +134,10 @@ input.on("line", (raw) => {
     if (mode === "init-error") return fail(id);
     if (mode === "bad-json") return process.stdout.write("bad " + secret + "\n");
     if (mode === "eof") return process.exit(0);
+    if (mode === "stderr-crash") {
+      process.stderr.write(`Auth failed for ${secret}\nError: EADDRINUSE port 9999\n`);
+      return process.exit(1);
+    }
     if (mode === "slow") return setTimeout(init, 120);
     if (mode === "t3") {
       process.stdout.write(line({ method: "notifications/message", params: { data: secret } })
@@ -133,10 +159,10 @@ input.on("line", (raw) => {
   else if (method === "tools/call") call(id, params);
   else if (method === "notifications/cancelled") {
     assert.equal(id, undefined);
-    assert.equal(params.requestId, waiting);
+    assert(waiting.has(params.requestId));
+    waiting.delete(params.requestId);
     cancelled++;
-    result(waiting, "late reply");
-    waiting = undefined;
+    result(params.requestId, "late reply");
   } else assert.fail(method);
 });
 input.on("close", () => writeFileSync(mode + ".closed", "eof"));

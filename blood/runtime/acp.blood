@@ -27,6 +27,11 @@ pub struct HeldPrompt {
     pub request: std.json.Value
 }
 
+pub fn Chat.flush_mcp(mut c: Chat) {
+    if c.acp.sid == "" { return }
+    c.acp.frames.append_move(mcp.take_outbox(mut c.acp.mcp))
+}
+
 priv fn acp_not_found(id: std.json.Value, sid: str) -> std.json.Value {
     acp.acp_error(id, -32002, "Session not found", json.obj([("sessionId", json.s(sid))]))
 }
@@ -289,6 +294,7 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
     live.chats[index].save()
     if live.chats[index].session.fault != "" { return acp.acp_error(id, -32603, live.chats[index].session.fault) }
     for server in mut servers {
+        if json.str(server, "type") != "stdio" { continue }
         let env = json.array(server, "env")
         for key in ["HOME", "PATH", "TMPDIR", "LANG"] {
             if env.any({ entry => json.str(entry, "name") == key }) { continue }
@@ -298,7 +304,8 @@ priv fn acp_setup(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id:
         }
         json.set(mut server, "env", json.arr(env))
     }
-    mcp.start(mut live.chats[index].acp.mcp, servers, cwd)
+    mcp.start(mut live.chats[index].acp.mcp, servers, cwd, sid)
+    live.chats[index].flush_mcp()
     live.chats[index].acp.mcp_reported = false
     live.chats[index].refresh_commands(true)
     let result = acp_session_options(live.chats[index].acp.commands, live.settings.config, live.chats[index].chosen(live.settings.config))
@@ -390,7 +397,7 @@ priv fn acp_cancel_submission(mut live: Live, request: std.json.Value) needs { E
 priv fn acp_dispatch(mut live: Live, mut locks: sessions.Locks, op: acp.Method, id: std.json.Value, p: std.json.Value)
     -> std.json.Value needs { Engine } {
     let sid = json.str(p, "sessionId")
-    let required = !(op is .New | .List | .CancelRequest | .Options)
+    let required = !(op is .New | .List | .CancelRequest | .Options | .McpMessage)
     if sid == "" && (required || op == .Options && !json.get(p, "sessionId").is_null()) {
         if id.is_null() { return .Null }
         return acp.invalid(id, "Expected a session id")
@@ -401,6 +408,17 @@ priv fn acp_dispatch(mut live: Live, mut locks: sessions.Locks, op: acp.Method, 
         .List => return acp_list(live.home, p, id)
         .Title => return live.acp_title(id, p)
         .CancelRequest => { acp_cancel_submission(mut live, json.get(p, "requestId")); return .Null }
+        .McpMessage => {
+            let conn = json.str(p, "connectionId")
+            let inner = json.str(p, "method")
+            for c in mut live.chats {
+                if c.surface == .Acp && mcp.notify_acp(mut c.acp.mcp, conn, inner) {
+                    c.flush_mcp()
+                    break
+                }
+            }
+            return .Null
+        }
         _ => ()
     }
     let .Some(i) = live.index(sid) else {
@@ -463,6 +481,7 @@ pub fn Live.receive(mut live: Live, mut locks: sessions.Locks, line: str) needs 
             let .Some(id) = json.get(msg, "id").as_str() else { return }
             for c in mut live.chats {
                 if c.acp.sid == "" { continue }
+                if mcp.receive_acp(mut c.acp.mcp, msg) { c.flush_mcp(); return }
                 if c.resolve_slot(id, msg) { return }
                 let .Some(pending) = c.turn.pending else { continue }
                 if pending.id != id { continue }

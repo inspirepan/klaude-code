@@ -32,20 +32,21 @@ static int mcp_descriptors(int fds[2], int parent) {
 }
 
 int32_t kc_mcp_spawn(const uint8_t *args, size_t args_len, const uint8_t *env, size_t env_len,
-                     const uint8_t *cwd, size_t cwd_len, int32_t *writer, int32_t *reader) {
+                     const uint8_t *cwd, size_t cwd_len, int32_t *writer, int32_t *reader, int32_t *err_reader) {
     if (!args_len || args[0] != '/' || !cwd_len || cwd[0] != '/' || cwd[cwd_len - 1]) return -EINVAL;
     char **argv = mcp_vector(args, args_len);
     char **envp = mcp_vector(env, env_len);
     pid_t pid = -1;
-    int in[2] = {-1, -1}, out[2] = {-1, -1};
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
     int error = ENOMEM;
     if (!argv || !envp) goto done;
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, in) < 0 || pipe(out) < 0) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, in) < 0 || pipe(out) < 0 || pipe(err) < 0) {
         error = errno;
         goto done;
     }
     error = mcp_descriptors(in, 1);
     if (!error) error = mcp_descriptors(out, 0);
+    if (!error) error = mcp_descriptors(err, 0);
 #ifdef SO_NOSIGPIPE
     int enabled = 1;
     if (!error && setsockopt(in[1], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0) error = errno;
@@ -66,7 +67,7 @@ int32_t kc_mcp_spawn(const uint8_t *args, size_t args_len, const uint8_t *env, s
     if (!error) error = posix_spawnattr_setpgroup(&attr, 0);
     if (!error) error = posix_spawn_file_actions_adddup2(&files, in[0], STDIN_FILENO);
     if (!error) error = posix_spawn_file_actions_adddup2(&files, out[1], STDOUT_FILENO);
-    if (!error) error = posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!error) error = posix_spawn_file_actions_adddup2(&files, err[1], STDERR_FILENO);
 #ifndef POSIX_SPAWN_CLOEXEC_DEFAULT
     if (!error) error = posix_spawn_file_actions_addclosefrom_np(&files, 3);
 #endif
@@ -84,13 +85,16 @@ done:
     free(envp);
     if (in[0] >= 0) close(in[0]);
     if (out[1] >= 0) close(out[1]);
+    if (err[1] >= 0) close(err[1]);
     if (error) {
         if (in[1] >= 0) close(in[1]);
         if (out[0] >= 0) close(out[0]);
+        if (err[0] >= 0) close(err[0]);
         return -error;
     }
     *writer = in[1];
     *reader = out[0];
+    *err_reader = err[0];
     return pid;
 }
 

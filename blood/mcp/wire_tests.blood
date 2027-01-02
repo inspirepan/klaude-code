@@ -2,13 +2,14 @@ namespace mcp
 
 test "MCP peer calls and string IDs cannot consume a pending numeric request" {
     provide { KcMcp } {
-        let s = McpServer { label: "test", phase: .Calling, id: 7, call_name: "echo" }
+        let s = McpServer { label: "test", phase: .Ready, id: 7 }
+        s.calls.push(McpCall { token: 1, rpc_id: 7, name: "echo", deadline: 100 })
         mcp_read_chunk(mut s, r#"{"jsonrpc":"2.0","id":"7","result":{"content":[]}}
 {"jsonrpc":"2.0","id":7,"method":"ping"}
 {"jsonrpc":"2.0","id":"7","method":"roots/list"}
 {"jsonrpc":"2.0","method":"notifications/message","params":{}}
 "#)
-        assert s.phase is .Calling && s.reply.is_none()
+        assert s.phase is .Ready && s.calls[0].reply.is_none()
         let lines = std.text.split(std.text.from_utf8(s.output)?.trim(), "\n")
         assert lines.len() == 2
         let ping = std.json.Value.parse(lines[0])?
@@ -17,7 +18,7 @@ test "MCP peer calls and string IDs cannot consume a pending numeric request" {
         assert json.get(unsupported, "id") == json.s("7") && json.i64(json.get(unsupported, "error"), "code") == -32601
         mcp_read_chunk(mut s, r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"ok"}]}}
 "#)
-        assert s.phase is .Ready && json.str(s.reply ?? .Null, "output_text") == "ok"
+        assert s.phase is .Ready && json.str(s.calls[0].reply ?? .Null, "output_text") == "ok"
     }
 }
 
@@ -29,10 +30,11 @@ test "MCP rejects ambiguous frames without disclosing peer data" {
             r#"{"jsonrpc":"2.0","id":7,"result":{},"error":{"code":-1,"message":"private"}}"#,
             r#"{"jsonrpc":"2.0","id":7,"error":{"code":"-1","message":"private"}}"#,
         ] {
-            let s = McpServer { label: "test", phase: .Calling, id: 7 }
+            let s = McpServer { label: "test", phase: .Ready, id: 7 }
+            s.calls.push(McpCall { token: 1, rpc_id: 7, name: "echo", deadline: 100 })
             mcp_read_chunk(mut s, "$line\n")
             assert s.phase is .Failed && s.error == "tools/call: Invalid JSON-RPC message"
-            assert s.reply.is_none() && s.output.is_empty()
+            assert json.str(s.calls[0].reply ?? .Null, "status") == "error" && s.output.is_empty()
         }
     }
 }

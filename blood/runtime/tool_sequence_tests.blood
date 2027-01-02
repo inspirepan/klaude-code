@@ -113,7 +113,7 @@ test "ToolLongRunningEvent only warns once per active non-Agent call after five 
             let work: ToolWork = match name {
                 "Read" => .Ready(tool_reply("done")),
                 "LookAt" => .Start(.Null),
-                _ => .Mcp,
+                _ => .Mcp(1),
             }
             let slot = ToolSlot { probe: .Other, after: false, work: move work }
             if name != "LookAt" { slot.watch = .Some(std.sys.Clock.now()) }
@@ -141,11 +141,11 @@ test "ToolLongRunningEvent only warns once per active non-Agent call after five 
 test "a batch releases each completed slot once and leaves pending work intact" {
     provide { net.KcIO } {
         let batch = ToolBatch { start: 3, slots: [
-            ToolSlot { probe: .Other, after: false, work: .Mcp },
+            ToolSlot { probe: .Other, after: false, work: .Mcp(1) },
             ToolSlot { probe: .Other, after: false, work: .Ready(tool_reply("saved")) },
         ] }
         assert batch.take(2).is_none() && batch.take(3).is_none() && batch.take(5).is_none()
-        assert batch.slots[0].work is .Mcp
+        assert batch.slots[0].work is .Mcp(_)
         let retired: Vec<Retired> = []
         assert batch.cancel(mut retired).is_none()
         assert batch.slots[0].work is .Released && batch.take(3).is_none()

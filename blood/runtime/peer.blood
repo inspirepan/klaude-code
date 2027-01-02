@@ -204,8 +204,15 @@ pub fn Live.control(mut live: Live, root: u64, request: std.json.Value) -> std.j
                 return rpc.failure("Pending interaction request not found: ${json.str(response, "request_id")}")
             }
             target = j
+            let answered_id = if live.chats[target].turn.pending is .Some(p) { p.id.clone() } else { "" }
             let error = live.chats[target].answer_headless(response)
             if error != "" { return rpc.failure(error) }
+            live.chats[target].save()
+            if live.chats[target].session.fault != "" { return rpc.failure(live.chats[target].session.fault) }
+            let out = live.snapshot(root, request)
+            json.set(mut out, "request_id", json.s(answered_id))
+            json.set(mut out, "response_status", json.s(if json.str(response, "action") == "deny" { "declined" } else { "answered" }))
+            return out
         }
         "interrupt" => {
             let error = live.chats[root].commit_input(.Cancel)

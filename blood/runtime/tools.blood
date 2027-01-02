@@ -214,7 +214,11 @@ pub fn Chat.local_tool(mut c: Chat, name: str, args: std.json.Value) -> ToolWork
             } else { tool_error("Invalid arguments: expected goal") }
         }
         "AskUserQuestion" => return c.ask(args)
-        _ if name.starts_with("mcp__") => return mcp_work(mcp.call(mut c.acp.mcp, name, args))
+        _ if name.starts_with("mcp__") => {
+            let work = mcp_work(mcp.call(mut c.acp.mcp, name, args))
+            c.flush_mcp()
+            return work
+        }
         _ => tool_error("Unknown tool: $name")
     }
     .Ready(move result)

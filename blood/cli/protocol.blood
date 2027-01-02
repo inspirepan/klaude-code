@@ -14,7 +14,7 @@ priv fn run_protocol(mut live: runtime.Live, mut locks: sessions.Locks) -> u8 ne
         if n > 0 { data.push_bytes(chunk.view_of()[0..n.to_u64()]) }
         if n != 0 {
             for line in net.wire_lines(mut data, n < 0) { live.receive(mut locks, line) }
-            if n < 0 { break }
+            if n < 0 { live.stopping = true; break }
         }
         live.tick(mut locks)
     }

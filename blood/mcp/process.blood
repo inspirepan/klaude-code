@@ -1,7 +1,7 @@
 namespace mcp
 
 pub extern service KcMcp {
-    fn spawn(argv: [u8], env: [u8], cwd: [u8], mut writer: i32, mut reader: i32) -> i32 = "kc_mcp_spawn"
+    fn spawn(argv: [u8], env: [u8], cwd: [u8], mut writer: i32, mut reader: i32, mut err_reader: i32) -> i32 = "kc_mcp_spawn"
     fn read(fd: i32, mut buf: [u8]) -> i64 = "kc_mcp_read"
     fn write(fd: i32, bytes: [u8]) -> i64 = "kc_mcp_write"
     fn close(fd: i32) = "kc_mcp_close"
@@ -9,11 +9,20 @@ pub extern service KcMcp {
     fn reap(pid: i32, timeout_ms: i32) -> i32 = "kc_mcp_reap"
 }
 
+priv const MCP_STDERR_BYTES: u64 = 4096
+
 priv fn mcp_absolute(path: str) -> bool { path.starts_with("/") && !path.contains("\0") }
 
 priv fn mcp_check_server(server: std.json.Value) -> str {
-    if json.str(server, "type") != "stdio" { return "Only stdio MCP servers are supported" }
+    let kind = json.str(server, "type")
     let name = json.str(server, "name")
+    if kind == "acp" {
+        if name.trim() == "" || name.contains("\0") { return "Invalid MCP server name" }
+        let server_id = json.str(server, "serverId")
+        if server_id.trim() == "" || server_id.contains("\0") { return "Invalid ACP MCP serverId" }
+        return ""
+    }
+    if kind != "stdio" { return "Only stdio and acp MCP servers are supported" }
     if name.trim() == "" || name.contains("\0") { return "Invalid MCP server name" }
     if !mcp_absolute(json.str(server, "command")) { return "MCP command must be an absolute path" }
     for field in ["args", "env"] {
@@ -40,17 +49,23 @@ priv fn mcp_check_server(server: std.json.Value) -> str {
 
 pub fn validate(servers: Vec<std.json.Value>) -> str {
     let names = std.Set.new<str>()
+    let acp_ids = std.Set.new<str>()
     for i in 0..servers.len() {
         let problem = mcp_check_server(servers[i])
         if problem != "" { return "mcpServers[$i]: $problem" }
         if !names.insert(json.str(servers[i], "name")) { return "mcpServers[$i]: Duplicate MCP server name" }
+        if json.str(servers[i], "type") == "acp" && !acp_ids.insert(json.str(servers[i], "serverId")) {
+            return "mcpServers[$i]: Duplicate ACP MCP serverId"
+        }
     }
     ""
 }
 
 priv fn mcp_spawn(mut s: McpServer, config: std.json.Value, cwd: str) needs { KcMcp } {
+    let command = json.str(config, "command")
+    if command != "" { s.redactions.push(command.clone()) }
     let argv: Vec<u8> = []
-    argv.push_str(json.str(config, "command"))
+    argv.push_str(command)
     argv.push(0u8)
     for arg in json.array(config, "args") {
         argv.push_str(arg.as_str() ?? "")
@@ -58,28 +73,93 @@ priv fn mcp_spawn(mut s: McpServer, config: std.json.Value, cwd: str) needs { Kc
     }
     let env: Vec<u8> = []
     for entry in json.array(config, "env") {
+        let value = json.str(entry, "value")
+        if value.len >= 3 { s.redactions.push(value.clone()) }
         env.push_str(json.str(entry, "name"))
         env.push('=')
-        env.push_str(json.str(entry, "value"))
+        env.push_str(value)
         env.push(0u8)
     }
-    let pid = KcMcp.spawn(argv, env, "$cwd\0", mut s.writer, mut s.reader)
+    let pid = KcMcp.spawn(argv, env, "$cwd\0", mut s.writer, mut s.reader, mut s.err_reader)
     env.truncate_zeroize(0)
     argv.truncate_zeroize(0)
     if pid < 0 {
+        s.redactions.clear()
         s.phase = .Failed
         s.error = "Could not start MCP server (errno ${-pid})"
     } else { s.pid = pid }
 }
 
-priv fn mcp_disconnect(mut s: McpServer) needs { KcMcp } {
+priv fn mcp_drain_stderr(mut s: McpServer, mut buf: Vec<u8>) needs { KcMcp } {
+    if s.err_reader < 0 { return }
+    for _ in 0..8 {
+        let n = KcMcp.read(s.err_reader, mut buf.view_of_mut())
+        if n < 0 {
+            KcMcp.close(s.err_reader)
+            s.err_reader = -1
+            return
+        }
+        if n == 0 { return }
+        let chunk = buf[0..n.to_u64()]
+        if chunk.len() >= MCP_STDERR_BYTES {
+            s.stderr_buf.truncate_zeroize(0)
+            s.stderr_buf.push_bytes(chunk[chunk.len() - MCP_STDERR_BYTES..chunk.len()])
+        } else {
+            s.stderr_buf.push_bytes(chunk)
+            if s.stderr_buf.len() > MCP_STDERR_BYTES {
+                let drop = s.stderr_buf.len() - MCP_STDERR_BYTES
+                let keep: Vec<u8> = []
+                keep.push_bytes(s.stderr_buf[drop..s.stderr_buf.len()])
+                s.stderr_buf.truncate_zeroize(0)
+                s.stderr_buf = move keep
+            }
+        }
+    }
+}
+
+priv fn mcp_stderr_tail(s: McpServer) -> str {
+    if s.stderr_buf.is_empty() { return "" }
+    let text = std.text.from_utf8_lossy(s.stderr_buf)
+    for secret in s.redactions {
+        if secret.len >= 3 { text = text.replace(secret, "[REDACTED]") }
+    }
+    let kept: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "" || line == "[REDACTED]" { continue }
+        kept.push(line)
+    }
+    if kept.is_empty() { return "" }
+    let start = if kept.len() > 2 { kept.len() - 2 } else { 0 }
+    let tail: Vec<str> = []
+    for i in start..kept.len() { tail.push(kept[i].clone()) }
+    strings.truncate(std.text.join(tail, " | "), 240, "…")
+}
+
+priv fn mcp_disconnect(mut s: McpServer, mut outbox: Vec<std.json.Value>, mut next_acp: u64, sid: str, notify: bool) needs { KcMcp } {
+    if s.transport == .Acp {
+        if notify && s.connection_id != "" {
+            let id = if sid == "" { "mcp-disc-$next_acp" } else { "mcp-disc-$sid-$next_acp" }
+            next_acp += 1
+            outbox.push(rpc.call("mcp/disconnect", json.obj([("connectionId", json.s(s.connection_id))]), json.s(id)))
+        }
+        s.connection_id = ""
+        s.lifecycle_acp = ""
+        return
+    }
     KcMcp.close(s.writer)
     KcMcp.close(s.reader)
+    KcMcp.close(s.err_reader)
     s.writer = -1
     s.reader = -1
+    s.err_reader = -1
     s.input = []
     s.output = []
+    s.stderr_buf.truncate_zeroize(0)
+    s.redactions.clear()
     s.sent = 0
+    s.queued_total = 0
+    s.written_total = 0
 }
 
 priv fn mcp_reaped(mut s: McpServer, ms: i32) -> bool needs { KcMcp } {
@@ -88,27 +168,50 @@ priv fn mcp_reaped(mut s: McpServer, ms: i32) -> bool needs { KcMcp } {
     true
 }
 
-priv fn mcp_fail(mut s: McpServer, reason: str) needs { KcMcp } {
+priv fn mcp_fail(mut s: McpServer, mut outbox: Vec<std.json.Value>, mut next_acp: u64, sid: str, reason: str) needs { KcMcp } {
     if s.phase is .Failed { return }
+    if s.transport == .Stdio && s.err_reader >= 0 {
+        let scratch = Vec.zeroed_u8(4096)
+        mcp_drain_stderr(mut s, mut scratch)
+    }
     let operation = match s.phase {
+        .Connecting => "mcp/connect",
         .Initializing => "initialize",
         .Listing => "tools/list",
-        .Calling => "tools/call",
-        _ => "stdio",
+        .Ready => if s.calls.any({ c => c.reply.is_none() }) { "tools/call" } else if s.transport == .Acp { "acp" } else { "stdio" },
+        _ => if s.transport == .Acp { "acp" } else { "stdio" },
     }
-    s.error = "$operation: $reason"
+    let tail = mcp_stderr_tail(s)
+    s.error = if tail == "" { "$operation: $reason" } else { "$operation: $reason (stderr: $tail)" }
     s.phase = .Failed
+    s.refreshing = false
+    s.list_dirty = false
+    s.refresh_ready = false
     s.tools = []
     s.names.clear()
     s.cursors.clear()
-    mcp_disconnect(mut s)
+    s.pending_tools = []
+    s.pending_names.clear()
+    s.pending_cursors.clear()
+    for call in mut s.calls {
+        if call.reply.is_none() { call.reply = .Some(mcp_error(call.name, s.error)) }
+    }
+    mcp_disconnect(mut s, mut outbox, mut next_acp, sid, true)
     if s.pid > 0 { KcMcp.signal(s.pid, 9) }
     let _ = mcp_reaped(mut s, 0)
 }
 
-pub fn close(mut m: Mcp) needs { KcMcp } {
-    cancel(mut m)
-    for s in mut m.servers { mcp_disconnect(mut s) }
+pub fn close(mut m: Mcp, notify: bool = true) needs { KcMcp } {
+    let outbox: Vec<std.json.Value> = []
+    if notify {
+        cancel(mut m)
+        outbox = std.mem.take(mut m.outbox)
+    } else {
+        for s in mut m.servers { s.calls.clear() }
+    }
+    let next_acp = m.next_acp
+    let sid = m.session_id.clone()
+    for s in mut m.servers { mcp_disconnect(mut s, mut outbox, mut next_acp, sid, notify) }
     for s in mut m.servers {
         if mcp_reaped(mut s, 150) { continue }
         KcMcp.signal(s.pid, 15)
@@ -116,5 +219,5 @@ pub fn close(mut m: Mcp) needs { KcMcp } {
         KcMcp.signal(s.pid, 9)
         let _ = mcp_reaped(mut s, -1)
     }
-    m = Mcp {}
+    m = Mcp { next_acp, session_id: sid, outbox: move outbox }
 }

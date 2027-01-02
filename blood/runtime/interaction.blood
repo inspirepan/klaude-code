@@ -40,6 +40,54 @@ pub fn Chat.accept_answer(mut c: Chat, id: str, move answer: flow.FormAnswer) ->
     ""
 }
 
+priv fn resolve_question_index(form: Vec<flow.Question>, raw_id: str) -> Option<u64> {
+    let id = raw_id.trim()
+    if id == "" { return if form.is_empty() { .None } else { .Some(0) } }
+    for i in 0..form.len() {
+        if form[i].id == id { return .Some(i) }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(id)
+    if parsed is .Some(n) && n >= 1 && n <= form.len() {
+        return .Some(n - 1)
+    }
+    .None
+}
+
+priv fn apply_question_value(q: flow.Question, raw: str, mut field: flow.FieldAnswer) {
+    let value = raw.trim()
+    if value == "" { return }
+    if q.multi && value.contains(",") {
+        let picks: Vec<str> = []
+        let all_valid = for part in value.split(",") {
+            let token = part.trim()
+            let parsed: Option<u64> = try std.num.parse_u64(token)
+            if parsed is .Some(n) && n >= 1 && n <= q.options.len() {
+                let opt_id = q.options[n - 1].id.clone()
+                if !picks.contains(opt_id) { picks.push(move opt_id) }
+            } else {
+                break false
+            }
+        } else { true }
+        if all_valid && !picks.is_empty() {
+            for pick in picks { if !field.selected.contains(pick) { field.selected.push(pick.clone()) } }
+            return
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    if parsed is .Some(n) && n >= 1 && n <= q.options.len() {
+        let opt_id = q.options[n - 1].id.clone()
+        if !field.selected.contains(opt_id) { field.selected.push(move opt_id) }
+        return
+    }
+    for opt in q.options {
+        if value == opt.id || value == opt.label {
+            if !field.selected.contains(opt.id) { field.selected.push(opt.id.clone()) }
+            return
+        }
+    }
+    field.other = value
+}
+
 pub fn Chat.answer_headless(mut c: Chat, response: std.json.Value) -> str needs { Engine } {
     if c.acp.sid != "" { return "This request must be answered by the ACP client" }
     let .Some(request) = c.turn.pending else { return "Session has no pending interaction request" }
@@ -48,14 +96,41 @@ pub fn Chat.answer_headless(mut c: Chat, response: std.json.Value) -> str needs 
             let number = json.i64(response, "option")
             if number < 1 { return "--option requires a 1-based option number" }
             let .Questions(form) = request.prompt else { return "Invalid response action" }
-            let count = form[0].options.len()
+            let qid = json.str(response, "question_id")
+            let .Some(qi) = resolve_question_index(form, qid) else { return "Unknown question id: $qid" }
+            let count = form[qi].options.len()
             if number.to_u64() > count { return "option out of range (1-$count)" }
-            .Option(number.to_u64())
+            .Fields([flow.FieldAnswer {
+                id: form[qi].id.clone(), selected: [form[qi].options[number.to_u64() - 1].id.clone()],
+            }])
         }
         "text" => {
             let text = json.str(response, "text").trim()
             if text == "" { return "--text requires a non-empty answer" }
-            .Text(text)
+            let .Questions(form) = request.prompt else { return "Invalid response action" }
+            let qid = json.str(response, "question_id")
+            let .Some(qi) = resolve_question_index(form, qid) else { return "Unknown question id: $qid" }
+            .Fields([flow.FieldAnswer { id: form[qi].id.clone(), other: text }])
+        }
+        "answers" => {
+            let .Questions(form) = request.prompt else { return "Invalid response action" }
+            let entries = json.array(response, "answers")
+            if entries.is_empty() { return "--answer requires at least one QUESTION=VALUE entry" }
+            let fields: Vec<flow.FieldAnswer> = []
+            for entry in entries {
+                let qid = json.str(entry, "question_id")
+                let val = json.str(entry, "value").trim()
+                if val == "" { return "Answer for $qid must be non-empty" }
+                let .Some(qi) = resolve_question_index(form, qid) else { return "Unknown question id: $qid" }
+                let target_id = form[qi].id.clone()
+                let idx = fields.len()
+                for i in 0..fields.len() {
+                    if fields[i].id == target_id { idx = i; break }
+                }
+                if idx == fields.len() { fields.push(flow.FieldAnswer { id: target_id }) }
+                apply_question_value(form[qi], val, mut fields[idx])
+            }
+            .Fields(move fields)
         }
         "deny" => .Decline
         _ => return "Invalid response action"

@@ -22,8 +22,31 @@ test "ACP negotiates v2 first and answers T3 JSON-RPC extensions without echoing
     assert decode(mut w, m.encode()) is .Call { op: .New, .. }
     assert w.phase == .Active
     assert decode(mut w, rpc("session/cancel", json.obj([])).encode()) is .Call { op: .Cancel, .. }
+    assert decode(mut w, rpc("mcp/message", json.obj([("connectionId", json.s("c1")), ("method", json.s("notifications/tools/list_changed"))])).encode()) is .Call { op: .McpMessage, .. }
+    assert json.get(json.get(json.get(json.get(c, "result"), "capabilities"), "session"), "mcp") == json.parse(r#"{"stdio":{},"acp":{}}"#)
     let e = acp_test_send(mut w, rpc("initialize", json.obj([]), json.u(3)).encode())
     assert json.i64(json.get(e, "error"), "code") == -32600
+}
+
+test "ACP elicitation includes optional companion Other fields and parses custom answers" {
+    let q = flow.Question {
+        id: "q1", header: "Style", text: "Which style?",
+        options: [
+            .{ id: "q1_o1", label: "A", description: "first" },
+            .{ id: "q1_o2", label: "B", description: "second" },
+        ],
+    }
+    let frame = elicit("sid", "req-1", flow.ToolCall.new("ask-1", "AskUserQuestion", "{}"), [move q])
+    let schema = json.get(json.get(frame, "params"), "requestedSchema")
+    assert !json.has(schema, "required")
+    let props = json.get(schema, "properties")
+    assert json.str(json.get(props, "q1__other"), "type") == "string"
+    let parsed = answer(json.parse(r#"{"jsonrpc":"2.0","id":"req-1","result":{"action":"accept","content":{"q1":"q1_o1","q1__other":"extra note"}}}"#))
+    let .Fields(rows) = parsed else { assert false; return }
+    assert rows.len() == 1 && rows[0].id == "q1" && rows[0].selected == ["q1_o1"] && rows[0].other == "extra note"
+    let custom = answer(json.parse(r#"{"jsonrpc":"2.0","id":"req-1","result":{"action":"accept","content":{"q1_other":"only custom"}}}"#))
+    let .Fields(only) = custom else { assert false; return }
+    assert only.len() == 1 && only[0].id == "q1" && only[0].selected.is_empty() && only[0].other == "only custom"
 }
 
 test "ACP keystrokes, images and inline files remain in submission order" {

@@ -100,6 +100,9 @@ priv struct HeadRespond {
     deny: bool,
     @cli.Command(last_wins: true, allow_hyphen_values: true) option: Option<i64>,
     @cli.Command(last_wins: true, allow_hyphen_values: true) text: Option<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) question: Option<str>,
+    @cli.Command(long: "answer", allow_hyphen_values: true) answers: Vec<str>,
+    @cli.Command(last_wins: true, allow_hyphen_values: true) request_id: Option<str>,
 }
 
 @derive(cli.Command)

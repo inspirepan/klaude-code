@@ -17,27 +17,49 @@ priv fn mcp_normalize(name: str, limit: u64) -> str {
     result
 }
 
+priv fn mcp_assign_alias(label: str, tool_name: str, mut used: std.Set<str>) -> str {
+    let prefix = "mcp__${label}__"
+    let stem = "$prefix${mcp_normalize(tool_name, 64 - prefix.len)}"
+    let alias = stem.clone()
+    let n = 1u64
+    while !used.insert_str_view(alias) {
+        n += 1
+        let tail = "_$n"
+        let end = std.num.min(stem.len, 64 - tail.len)
+        alias = "${stem[0..end]}$tail"
+    }
+    alias
+}
+
 priv fn mcp_publish(mut m: Mcp) {
     if m.published { return }
-    for s in m.servers { if s.phase is .Initializing | .Listing { return } }
-    let used = std.Set.new<str>()
+    for s in m.servers { if s.phase is .Connecting | .Initializing | .Listing { return } }
+    m.used_aliases.clear()
     for s in mut m.servers {
         s.tools.sort_by { a, b => a.name.cmp(b.name) }
-        let prefix = "mcp__${s.label}__"
-        for tool in mut s.tools {
-            let stem = "$prefix${mcp_normalize(tool.name, 64 - prefix.len)}"
-            let alias = stem.clone()
-            let n = 1u64
-            while !used.insert_str_view(alias) {
-                n += 1
-                let tail = "_$n"
-                let end = std.num.min(stem.len, 64 - tail.len)
-                alias = "${stem[0..end]}$tail"
-            }
-            tool.alias = move alias
-        }
+        for tool in mut s.tools { tool.alias = mcp_assign_alias(s.label, tool.name, mut m.used_aliases) }
     }
     m.published = true
+}
+
+priv fn mcp_apply_refresh(mut m: Mcp, index: u64) {
+    let existing = Map<str, str>.new()
+    for tool in m.servers[index].tools { existing.insert(tool.name.clone(), tool.alias.clone()) }
+    let refreshed = std.mem.take(mut m.servers[index].pending_tools)
+    refreshed.sort_by { a, b => a.name.cmp(b.name) }
+    let label = m.servers[index].label.clone()
+    for tool in mut refreshed {
+        if (try existing.get(tool.name)) is .Ok(alias) {
+            tool.alias = alias.clone()
+        } else {
+            tool.alias = mcp_assign_alias(label, tool.name, mut m.used_aliases)
+        }
+    }
+    m.servers[index].tools = move refreshed
+    m.servers[index].pending_names.clear()
+    m.servers[index].pending_cursors.clear()
+    m.servers[index].refreshing = false
+    m.servers[index].refresh_ready = false
 }
 
 pub fn tools(m: Mcp) -> Vec<std.json.Value> {
@@ -54,7 +76,7 @@ pub fn tools(m: Mcp) -> Vec<std.json.Value> {
     tools
 }
 
-priv fn mcp_add_tools(mut s: McpServer, result: std.json.Value) -> bool {
+priv fn mcp_parse_tools(result: std.json.Value, mut dest: Vec<McpTool>, mut names: std.Set<str>) -> bool {
     let .Some(tools) = result.get_view("tools") else { return false }
     if !tools.is_array() { return false }
     for i in 0..tools.len() {
@@ -63,8 +85,8 @@ priv fn mcp_add_tools(mut s: McpServer, result: std.json.Value) -> bool {
         let schema = json.get(tool, "inputSchema")
         if name.trim() == "" || name.contains("\0") || !schema.is_object() { return false }
         if json.has(schema, "type") && json.str(schema, "type") != "object" { return false }
-        if !s.names.insert_str_view(name) { return false }
-        s.tools.push(McpTool { name: move name, description: json.str(tool, "description"), schema: move schema })
+        if !names.insert_str_view(name) { return false }
+        dest.push(McpTool { name: move name, description: json.str(tool, "description"), schema: move schema })
     }
     true
 }
