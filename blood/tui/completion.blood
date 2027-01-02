@@ -32,6 +32,7 @@ priv fn tui_commands() -> Vec<(str, str, str, str)> {
         ("tasks", "action", "Agents and background shells", "Quick"),
         ("copy", "N", "Copy a reply or code block", "Quick"),
         ("new", "", "Start a conversation", "Quick"),
+        ("resume", "id", "Switch to another session", "Quick"),
         ("status", "", "Usage and cost", "Inspect"),
         ("context", "", "Context window usage", "Inspect"),
         ("changes", "", "Files and checks this turn", "Inspect"),
@@ -127,7 +128,7 @@ priv fn tui_slash_completions(s: str, skills: Vec<std.json.Value>) -> TuiComplet
             result.entries.push(TuiCandidate {
                 text: "/${cmd.0} ", display: "/${cmd.0}$hint", detail: cmd.2.clone(), rank,
                 section: if frag == "" { cmd.3.clone() } else { "" },
-                submit: cmd.1 == "" || strings.one_of(cmd.0, ["tasks", "model", "copy"])
+                submit: cmd.1 == "" || strings.one_of(cmd.0, ["tasks", "model", "copy", "resume"])
             })
         }
     }

@@ -263,6 +263,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
     tui.status(mut ui, ui_location(mut location, live.chats[0].session.cwd))
     if !tui.start(mut ui) { return cli_error("Could not initialize the terminal.", 2) }
     let editor = tui.editor_idle()
+    let browser = session_browser_idle()
     let suspend = false
     while !live.stopping {
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
@@ -275,6 +276,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
             continue
         }
         poll_task_command(mut live, mut locks, i, mut ui)
+        session_browser_poll(mut browser, mut ui)
         let skills = live.chats[i].poll_skills()
         if !skills.is_null() { tui.status(mut ui, skills) }
         if live.chats[i].terminal.menu_dirty {
@@ -296,7 +298,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
             }
             .Command(cmd) => {
                 diagnostics.action("command")
-                ui_command(mut live, mut locks, i, mut ui, mut editor, cmd)
+                ui_command(mut live, mut locks, i, mut ui, mut editor, mut browser, cmd)
             }
             .Interrupt => {
                 diagnostics.action("interrupt")
@@ -320,6 +322,7 @@ priv fn terminal_loop(mut live: runtime.Live, mut locks: sessions.Locks, opts: S
             }
         }
     }
+    session_browser_close(move browser)
     tui.editor_close(mut ui, move editor)
     if suspend { tui.suspend(mut ui) } else { tui.close(mut ui) }
     0

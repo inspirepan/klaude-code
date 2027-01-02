@@ -35,10 +35,11 @@ test "resume cards preserve local dates, CJK cell widths and full preview search
             let lines = tui_picker_rows(mut picker, .Dark, TuiSize { cols: columns })
             for line in lines { assert tui_width(line) <= columns }
             let frame = tui_plain(std.text.join(lines, "\n"))
-            assert !frame.contains("needle")
+            assert frame.contains("today") && frame.contains("…") && !frame.contains("needle")
+            assert !frame.contains("│")
             if columns >= 24 { assert frame.contains("yesterday") && frame.contains("open") }
-            assert frame.contains("12345678") == (columns >= 68)
-            if columns >= 68 { assert frame.contains("│") && frame.contains("earlier input") }
+            assert frame.contains("12345678") == (columns >= 74)
+            if columns >= 24 { assert frame.contains("earlier input") }
         }
         assert tui_pick_key(mut picker, .Text("NEEDLE")) == .Changed && picker.visible == [0]
         assert tui_pick_key(mut picker, .Enter) == .Changed
@@ -235,6 +236,7 @@ test "resume merges history snippets with local matches and drops them when the 
     let height = tui_picker_rows(mut picker, .Plain, TuiSize {}).len()
     let _ = tui_pick_key(mut picker, .Text("缓存"))
     assert picker.visible == [1] && picker.search_pending
+    assert std.text.join(tui_picker_rows(mut picker, .Plain, TuiSize {}), "\n").contains("searching…")
     let results = json.parse(r#"[{"session":"one","snippet":"压缩前的缓存命中"},{"session":"three","snippet":"缓存"}]"#)
     tui_session_hits(mut picker, results)
     assert picker.visible == [0, 1, 2] && picker.selected == 1 && !picker.search_pending
@@ -242,12 +244,30 @@ test "resume merges history snippets with local matches and drops them when the 
     let _ = tui_pick_key(mut picker, .Up)
     for cols in [40u64, 80u64] {
         let view = tui_picker_rows(mut picker, .Plain, TuiSize { cols, rows: 18 })
-        assert std.text.join(view, "\n").contains("压缩前的缓存命中")
+        for line in view { assert tui_width(line) <= cols }
+        let plain = std.text.join(view, "\n")
+        assert plain.contains("match: 压缩前的缓存命中") && !plain.contains("│")
     }
     let _ = tui_pick_key(mut picker, .Text("foo"))
     assert picker.visible.is_empty() && picker.snippets.is_empty()
     tui_session_hits(mut picker, .Null)
     assert picker.search_failed
+    assert std.text.join(tui_picker_rows(mut picker, .Plain, TuiSize {}), "\n").contains("index unavailable")
     let _ = tui_pick_key(mut picker, .Esc)
     assert picker.visible.len() == 3 && !picker.search_failed
+}
+
+test "in-session resume marks the current session unselectable and skips to another session" {
+    provide { std.sys.Clock.Fixed } {
+        let ui = new("", "/work", "cur")
+        let rows = json.items(json.parse(r#"[{"id":"cur","active":true,"title":"当前会话"},{"id":"other","title":"历史会话","preview":"上次内容"}]"#))
+        assert open_sessions(mut ui, rows, "cur")
+        assert session_picker_active(ui)
+        assert ui.picker.items[0].current && ui.picker.items[0].disabled
+        assert ui.picker.selected == 1
+        let frame = std.text.join(tui_picker_rows(mut ui.picker, .Plain, TuiSize { cols: 80, rows: 18 }), "\n")
+        assert frame.contains("current") && !frame.contains("already open") && frame.contains("上次内容")
+        refresh_session_picker(mut ui) { _, _ => SessionUpdate { active: false } }
+        assert ui.picker.items[0].disabled
+    }
 }

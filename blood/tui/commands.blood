@@ -175,6 +175,13 @@ priv fn tui_dispatch(mut ui: Tui, name: str, args: str, now: u64) -> Action
     match name {
         "exit" => return tui_exit(mut ui)
         "new" => return .Command(.New)
+        "resume" => {
+            if has_active_work(ui) {
+                tui_message(mut ui, "stop active tasks before switching sessions.", true)
+                return .None
+            }
+            return .Command(.Resume(args.clone()))
+        }
         "status" => return .Command(.Status)
         "changes" => return .Command(.Changes)
         "context" => return .Command(.Context)

@@ -16,7 +16,7 @@ priv fn tui_session_detail(messages: Vec<str>, preview: str) -> str {
     "no messages yet"
 }
 
-priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clock } {
+priv fn tui_sessions(rows: Vec<std.json.Value>, current: str = "") -> TuiPicker needs { std.sys.Clock } {
     let picker = TuiPicker { kind: .Session, title: "resume a session" }
     let now = std.sys.Clock.wall()
     let today = (std.time.local(now) ?? std.time.utc(now)).date
@@ -39,16 +39,38 @@ priv fn tui_sessions(rows: Vec<std.json.Value>) -> TuiPicker needs { std.sys.Clo
                 else { std.time.format_date(local.date) }
             time = std.time.format_civil(local, "%H:%M")
         }
+        let is_current = current != "" && id == current
         picker.items.push(TuiItem {
             search: "${json.str(row, "title")} ${json.str(row, "name")} $id $work ${std.text.join(messages, " ")}",
-            id, label: tui_session_plain(title), group, disabled: json.bool(row, "active"),
-            detail: tui_session_detail(messages, json.str(row, "preview")),
-            data: .Session(.{ directory: dir, time, turns: messages.len(), row: index, include_bash: messages.is_empty(),
+            id, label: tui_session_plain(title), group, disabled: json.bool(row, "active") || is_current,
+            current: is_current, detail: tui_session_detail(messages, json.str(row, "preview")),
+            data: .Session(.{ directory: dir, time, row: index, include_bash: messages.is_empty(),
                 fallback: tui_session_detail(messages, "") })
         })
     }
     tui_filter(mut picker)
     picker
+}
+
+priv fn tui_session_title(item: TuiItem, width: u64, theme: TuiTheme, pointed: bool, bg: str) -> str {
+    let title: TuiTone = if item.disabled { .Grey } else { .Bold }
+    let mark = if pointed { tui_paint(theme, if item.disabled { .Grey } else { .Green }, " → ") } else { "   " }
+    if width < 8 { return "$mark$bg${tui_paint(theme, title, tui_clip(item.label, width))}" }
+    let .Session(info) = item.data else { return item.label.clone() }
+    let tail = info.time.clone()
+    if item.current { tail = "current" }
+    else if item.disabled { tail = if width < 32 { "open" } else { "already open" } }
+    else if width >= 70 {
+        let end = item.id.floor_char_boundary(tui_min(8, item.id.len()))
+        tail.push(" · ${tui_single(item.id[..end])}")
+    }
+    tail = tui_clip(tail, width / 2)
+    let leading = width - tui_width(tail) - 2
+    let dir = if leading >= 12 { tui_clip(info.directory, tui_min(24, leading / 3)) } else { "" }
+    if dir != "" { dir = "  $dir" }
+    let label = tui_clip(item.label, leading - tui_width(dir))
+    let gap = std.text.repeat(" ", width - tui_width(label) - tui_width(dir) - tui_width(tail))
+    "$mark$bg${tui_paint(theme, title, label)}$bg${tui_paint(theme, .Grey, "$dir$gap$tail")}"
 }
 
 priv fn tui_session_lines(text: str, width: u64) -> Vec<str> {
@@ -77,6 +99,79 @@ priv fn tui_session_lines(text: str, width: u64) -> Vec<str> {
     lines
 }
 
+priv fn tui_session_preview(picker: TuiPicker, item: TuiItem, width: u64, theme: TuiTheme, bg: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if (try picker.snippets.get(item.id)) is .Ok(snippet) && snippet != "" {
+        let labeled = width >= 12
+        let wrapped = tui_session_lines(if labeled { "match: $snippet" } else { snippet.clone() }, width)
+        let reset = if bg != "" { "\x1b[0m" } else { "" }
+        for idx in 0..wrapped.len() {
+            let line = wrapped[idx]
+            if idx == 0 && labeled && line.starts_with("match: ") {
+                lines.push("   $bg${tui_paint(theme, .Blue, "match: ")}$bg${line[7..]}$reset")
+            } else {
+                lines.push("   $bg$line$reset")
+            }
+        }
+        return lines
+    }
+    for text in tui_session_lines(item.detail, width) {
+        lines.push("   $bg${tui_paint(theme, .Grey, text)}")
+    }
+    lines
+}
+
+priv fn tui_session_rows(picker: TuiPicker, theme: TuiTheme, size: TuiSize, fullscreen: bool = false) -> Vec<str> {
+    let inner = size.cols
+    let width = tui_max(1, inner.saturating_sub(4))
+    let hint = if inner >= 72 { "type to search · ↑/↓ to select · enter/tab to confirm · esc to quit" }
+        else if inner >= 50 { "type to search · enter to confirm · esc to quit" }
+        else if inner >= 34 { "enter to confirm · esc to quit" }
+        else if inner >= 24 { "search · esc to quit" } else { "search" }
+    let status = if picker.search_failed { "index unavailable" }
+        else if picker.search_pending { "searching…" } else { "" }
+    let heading = if status != "" && inner >= tui_width(picker.title) + tui_width(status) + 4 {
+        tui_sides(tui_paint(theme, .Bold, picker.title), tui_paint(theme, .Grey, status), inner)
+    } else { tui_paint(theme, .Bold, tui_clip(picker.title, inner)) }
+    let rows: Vec<str> = []
+    if size.rows > 3 { rows.push("") }
+    rows.push(heading)
+    rows.push(tui_clip(tui_picker_query(picker, theme, hint), inner))
+    let limit = if fullscreen { tui_max(1, size.rows.saturating_sub(rows.len())) }
+        else { tui_max(1, tui_min(size.rows.saturating_sub(rows.len()), tui_max(8, size.rows.saturating_sub(10)))) }
+    let body: Vec<str> = []
+    let focus = 0u64
+    let group = ""
+    let offset = picker.selected.saturating_sub(limit / 3)
+    for i in offset..picker.visible.len() {
+        if i > picker.selected && body.len() >= focus + limit { break }
+        let item = picker.items[picker.visible[i]]
+        if item.group != group {
+            group = item.group.clone()
+            if group != "" { body.push(tui_paint(theme, .Grey, "   ${tui_clip(group, width)}")) }
+        }
+        let pointed = i == picker.selected
+        if pointed { focus = body.len() }
+        let bg = if pointed && !item.disabled { tui_sgr(theme, .History) } else { "" }
+        body.push(tui_clip(tui_session_title(item, width, theme, pointed, bg), inner))
+        for line in tui_session_preview(picker, item, width, theme, bg) {
+            body.push(tui_clip(line, inner))
+        }
+        body.push("")
+    }
+    if body.is_empty() {
+        let empty = if picker.search_pending { "(searching…)" }
+            else if picker.search_failed { "(no match · index unavailable)" } else { "(no match)" }
+        body.push(tui_paint(theme, .Dim, tui_clip(empty, inner)))
+    }
+    let from = tui_min(focus.saturating_sub(limit / 2), body.len().saturating_sub(limit))
+    for i in from..tui_min(from + limit, body.len()) { rows.push(body[i].clone()) }
+    if fullscreen {
+        for _ in rows.len()..size.rows { rows.push("") }
+    }
+    rows
+}
+
 pub struct SessionUpdate {
     pub active: bool
     pub preview: Option<str> = .None
@@ -100,8 +195,9 @@ priv fn tui_refresh_sessions(mut picker: TuiPicker, read: (u64, bool) -> Session
             item.detail = text.clone()
             changed = true
         }
-        if item.disabled != update.active {
-            item.disabled = update.active
+        let active = update.active || item.current
+        if item.disabled != active {
+            item.disabled = active
             changed = true
         }
     }
@@ -130,6 +226,33 @@ priv fn tui_session_hits(mut picker: TuiPicker, hits: std.json.Value) {
         picker.snippets.put(id, text)
     }
     tui_session_refilter(mut picker)
+}
+
+pub fn open_sessions(mut ui: Tui, rows: Vec<std.json.Value>, current: str = "") -> bool needs { std.sys.Clock } {
+    let picker = tui_sessions(rows, current)
+    if picker.items.is_empty() { return false }
+    tui_menu(mut ui, picker)
+    true
+}
+
+pub fn session_picker_active(ui: Tui) -> bool {
+    ui.surface == .Picker && ui.picker.kind == .Session
+}
+
+pub fn session_picker_query(ui: Tui) -> (str, bool) {
+    if !session_picker_active(ui) { return ("", false) }
+    (ui.picker.query.text.clone(), ui.picker.search_pending)
+}
+
+pub fn refresh_session_picker(mut ui: Tui, read: (u64, bool) -> SessionUpdate) {
+    if !session_picker_active(ui) { return }
+    if tui_refresh_sessions(mut ui.picker, read) { ui.screen.dirty = true }
+}
+
+pub fn session_picker_hits(mut ui: Tui, hits: std.json.Value) {
+    if !session_picker_active(ui) { return }
+    tui_session_hits(mut ui.picker, hits)
+    ui.screen.dirty = true
 }
 
 pub fn pick_session(rows: Vec<std.json.Value>, preference: str, search: (str) -> Option<std.json.Value>, read: (u64, bool) -> SessionUpdate) -> str

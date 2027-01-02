@@ -275,3 +275,24 @@ test "task selection stays visible in long mixed lists on tall and narrow screen
         for row in rows { assert tui_width(row) <= size.cols }
     }
 }
+
+test "resume command dispatches switches, blocks on active tasks and selects from the picker" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, KcTui } {
+        let ui = new("/home", "/work", "cur")
+        let job = editor_idle()
+        tui_set_input(mut ui.editor, "/resume")
+        assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .Command(.Resume(""))
+        tui_set_input(mut ui.editor, "/resume target-id")
+        assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .Command(.Resume("target-id"))
+        tasks(mut ui, [Task { task_id: "s1", kind: .Shell, status: "running" }])
+        tui_set_input(mut ui.editor, "/resume")
+        assert tui_prompt_key(mut ui, mut job, .Enter, 1) is .None
+        assert ui.tape.entries[ui.tape.entries.len() - 1].text.contains("stop active tasks")
+        tasks(mut ui, [])
+        let rows = json.items(json.parse(r#"[{"id":"cur","active":true,"title":"当前"},{"id":"next","title":"下一个"}]"#))
+        assert open_sessions(mut ui, rows, "cur")
+        assert tui_picker_key(mut ui, .Enter, 1) is .Command(.Resume("next"))
+        assert ui.surface == .Prompt
+        editor_close(mut ui, move job)
+    }
+}

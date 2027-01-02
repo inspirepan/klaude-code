@@ -31,7 +31,7 @@ priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64)
     c.notify(tui.context_usage(usage, width))
 }
 
-priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, command: tui.Command)
+priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, mut browser: SessionBrowser, command: tui.Command)
     needs { App } {
     if command is .New | .Resume(_) | .Fork { .. } | .Rewind { .. } {
         if !can_switch(live.chats[i]) { live.chats[i].notify("stop active tasks before switching sessions.", true); return }
@@ -43,7 +43,15 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             if live.active == json.str(target, "id") { live.created_sessions.push(move target) }
         }
         .Resume(query) => {
-            let target = sessions.resolve(sessions.list(live.home), query)
+            let trimmed = query.trim()
+            if trimmed == "" {
+                if !session_browser_open(mut browser, live.home, live.chats[i].session.cwd, live.chats[i].session.id, mut ui) {
+                    live.chats[i].notify("no saved sessions in this directory.")
+                }
+                return
+            }
+            let roots = sessions.list(live.home).filter { row => !json.bool(row, "archived") && sessions.is_root(row) }
+            let target = sessions.resolve(roots, trimmed)
             switch_session(mut live, mut locks, i, mut ui, target)
         }
         .Fork { index, .. } => {

@@ -55,34 +55,116 @@ priv fn history_search(move job: HistoryQuery) -> std.json.Value needs { session
     json.arr(hits)
 }
 
-priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
-    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Threads } fails { StartupExit } {
+priv fn history_rows(home: str, cwd: str) -> Vec<std.json.Value>
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock } {
     let rows = sessions.browse(home, "").filter { row => startup_history(home, cwd, row) }
     for row in mut rows {
         let dir = sessions.dir(home, json.str(row, "work_dir"), json.str(row, "id"))
         let users = sessions.read_users(dir)
         if users.is_array() { json.set(mut row, "user_messages", users) }
     }
+    rows
+}
+
+priv fn history_poll_search(mut worker: Vec<std.sys.Thread<std.json.Value>>, mut running: str, home: str, cwd: str, query: str)
+    -> Option<std.json.Value> needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let result: Option<std.json.Value> = .None
+    if worker.len() > 0 && worker[0].is_finished() {
+        if move worker.try_pop() is .Some(done) {
+            let hits = std.sys.Thread.join(move done)
+            if running == query { result = .Some(move hits) }
+        }
+    }
+    if worker.is_empty() && result.is_none() {
+        let job = HistoryQuery { home: home.clone(), cwd: cwd.clone(), query: query.clone() }
+        running = query.clone()
+        match move std.sys.Thread.spawn(move job, history_search) {
+            .Ok(thread) => worker.push(move thread)
+            .Err(_) => result = .Some(.Null)
+        }
+    }
+    result
+}
+
+priv linear struct SessionBrowser {
+    active: bool = false
+    home: str = ""
+    cwd: str = ""
+    rows: Vec<std.json.Value> = []
+    files: Vec<HistoryFile> = []
+    worker: Vec<std.sys.Thread<std.json.Value>>
+    running: str = ""
+    query: str = ""
+    after: u64 = 0
+    refresh_at: u64 = 0
+}
+
+priv fn session_browser_idle() -> SessionBrowser {
+    SessionBrowser { worker: std.Vec.new_linear<std.sys.Thread<std.json.Value>>() }
+}
+
+priv fn session_browser_close(move browser: SessionBrowser) {
+    let SessionBrowser { worker, .. } = move browser
+    for thread in move worker { let _ = std.sys.Thread.join(move thread) }
+}
+
+priv fn session_browser_open(mut browser: SessionBrowser, home: str, cwd: str, current: str, mut ui: tui.Tui) -> bool
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock } {
+    let rows = history_rows(home, cwd)
+    if !tui.open_sessions(mut ui, rows, current) { return false }
+    browser.active = true
+    browser.home = home.clone()
+    browser.cwd = cwd.clone()
+    browser.files = rows.map { row => HistoryFile { path: "${sessions.dir(home, cwd, json.str(row, "id"))}/events.jsonl" } }
+    browser.rows = move rows
+    browser.query = ""
+    browser.after = 0
+    browser.refresh_at = 0
+    true
+}
+
+priv fn session_browser_poll(mut browser: SessionBrowser, mut ui: tui.Tui)
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Threads, tui.KcTui } {
+    if !tui.session_picker_active(ui) {
+        if browser.active {
+            browser.active = false
+            browser.rows.clear()
+            browser.files.clear()
+            browser.query = ""
+        }
+        if browser.worker.len() > 0 && browser.worker[0].is_finished() {
+            if move browser.worker.try_pop() is .Some(done) { let _ = std.sys.Thread.join(move done) }
+        }
+        return
+    }
+    if !browser.active { return }
+    let now = tui.KcTui.millis()
+    if now >= browser.refresh_at {
+        tui.refresh_session_picker(mut ui) { i, include_bash =>
+            history_refresh(browser.home, json.str(browser.rows[i], "id"), mut browser.files[i], include_bash)
+        }
+        browser.refresh_at = now + 1000
+    }
+    let (query, pending) = tui.session_picker_query(ui)
+    if browser.query != query {
+        browser.query = query.clone()
+        browser.after = now + 200
+    }
+    if pending && now >= browser.after {
+        if history_poll_search(mut browser.worker, mut browser.running, browser.home, browser.cwd, query) is .Some(hits) {
+            tui.session_picker_hits(mut ui, hits)
+        }
+    }
+}
+
+priv fn terminal_pick_session(home: str, cwd: str, theme: str) -> std.json.Value
+    needs { sessions.KcIndex, std.sys.Fs, std.sys.Clock, std.sys.Env, tui.KcTui, std.sys.Stdio, std.sys.Signals, std.sys.Threads } fails { StartupExit } {
+    let rows = history_rows(home, cwd)
     let files = rows.map { row => HistoryFile { path: "${sessions.dir(home, cwd, json.str(row, "id"))}/events.jsonl" } }
     let worker = std.Vec.new_linear<std.sys.Thread<std.json.Value>>()
     let running = ""
     let id = tui.pick_session(rows, theme, { query =>
-        let result: Option<std.json.Value> = .None
-        if worker.len() > 0 && worker[0].is_finished() {
-            if move worker.try_pop() is .Some(done) {
-                let hits = std.sys.Thread.join(move done)
-                if running == query { result = .Some(move hits) }
-            }
-        }
-        if worker.is_empty() && result.is_none() {
-            let job = HistoryQuery { home: home.clone(), cwd: cwd.clone(), query: query.clone() }
-            running = query.clone()
-            match move std.sys.Thread.spawn(move job, history_search) {
-                .Ok(thread) => worker.push(move thread)
-                .Err(_) => result = .Some(.Null)
-            }
-        }
-        result
+        history_poll_search(mut worker, mut running, home, cwd, query)
     }) { i, include_bash =>
         history_refresh(home, json.str(rows[i], "id"), mut files[i], include_bash)
     }

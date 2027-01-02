@@ -185,8 +185,11 @@ test "slash menu groups commands without adding selectable headings" {
     let menu = tui_slash_completions("/", [json.s("sample")])
     let rows = tui_completion_rows(menu, .Plain, TuiSize {})
     assert rows[0].contains("Quick") && rows[0].contains("/model")
-    assert rows[1].contains("/tasks") && !rows[1].contains("Quick") && rows[4].contains("Inspect")
+    assert rows[1].contains("/tasks") && !rows[1].contains("Quick") && rows[5].contains("Inspect")
     assert menu.entries[menu.entries.len() - 1].section == "Skills"
     assert tui_slash_completions("/sub-agent-model", []).entries.is_empty()
     assert tui_slash_completions("/model", []).entries[0].submit
+    assert tui_slash_completions("/resume", []).entries[0].submit
+    assert tui_command_line("/res") == ("resume", "")
+    assert tui_command_line("/resume abc123") == ("resume", "abc123")
 }

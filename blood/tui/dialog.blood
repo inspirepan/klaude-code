@@ -55,6 +55,9 @@ priv fn tui_panel(theme: TuiTheme, size: TuiSize, title: str, items: Vec<str>, f
 
 priv fn tui_dialog(mut ui: Tui, size: TuiSize) -> TuiFrame {
     let theme = ui.style.theme
+    if ui.surface == .Picker && ui.picker.kind == .Session {
+        return TuiFrame { lines: tui_session_rows(ui.picker, theme, size, true), cursor: false }
+    }
     let area = TuiSize { cols: tui_min(108, size.cols), rows: tui_min(19, size.rows) }
     let lines = match ui.picker.kind {
         _ if ui.surface == .Task => tui_task_rows(ui, area)

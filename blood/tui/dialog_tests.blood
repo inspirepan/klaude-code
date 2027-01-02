@@ -111,6 +111,7 @@ test "alternate panels respect terminal bounds, CJK text and no-color navigation
             ui.style.theme = .Plain
             let lines = tui_prompt(mut ui).lines
             assert lines.len() <= size.rows
+            if ui.picker.kind == .Session { assert lines.len() == size.rows }
             for line in lines { assert tui_width(line) <= size.cols }
             let plain = std.text.join(lines, "\n")
             if size.cols > 100 && ui.picker.kind == .Session {
@@ -120,7 +121,8 @@ test "alternate panels respect terminal bounds, CJK text and no-color navigation
                 ui.style.theme = theme
                 let colored = std.text.join(tui_prompt(mut ui).lines, "\n")
                 assert tui_plain(colored) == plain
-                if size.cols > 100 && !picker.visible.is_empty() { assert colored.contains(tui_sgr(theme, .PanelFocus)) }
+                let focus: TuiTone = if ui.picker.kind == .Session { .History } else { .PanelFocus }
+                if size.cols > 100 && !picker.visible.is_empty() { assert colored.contains(tui_sgr(theme, focus)) }
             }
         }
     }

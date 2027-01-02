@@ -55,28 +55,10 @@ priv fn tui_choice_detail(picker: TuiPicker, item: TuiItem, theme: TuiTheme, wid
         }
     } else {
         let text = if item.detail == "" { tui_rewind_preview(item.label, 1024) } else { tui_rewind_preview(item.detail, 1024) }
-        if item.data is .Session(info) {
-            let end = item.id.floor_char_boundary(tui_min(8, item.id.len()))
-            if split {
-                let heading = "${info.directory} · ${tui_single(item.id[..end])}"
-                if info.turns > 0 { heading.push(" · ${info.turns} turns") }
-                lines.push(tui_paint(theme, .Context, heading))
-            }
-            if (try picker.snippets.get(item.id)) is .Ok(snippet) {
-                lines.push(tui_paint(theme, .BoldBlue, "Match"))
-                tui_append(mut lines, tui_wrap_line(snippet, tui_max(width, 1)))
-                return lines
-            }
-            if info.fallback != item.detail && !info.include_bash && split {
-                lines.push(tui_paint(theme, .BoldBlue, "You"))
-                tui_append(mut lines, tui_session_lines(info.fallback, tui_max(width, 1)))
-                lines.push("")
-                lines.push(tui_paint(theme, .BoldBlue, "Klaude"))
-            }
-        } else if split {
+        if split {
             lines.push(tui_paint(theme, .Bold, if item.id == "__default__" { "Default" } else { "Preview" }))
         }
-        if item.disabled { lines.push(tui_paint(theme, .Warning, if picker.kind == .Session { "Already open" } else { "Unavailable" })) }
+        if item.disabled { lines.push(tui_paint(theme, .Warning, "Unavailable")) }
         for line in tui_wrap_line(tui_session_plain(text), tui_max(width, 1)) {
             if lines.len() >= (if split { 9u64 } else { 2u64 }) { break }
             lines.push(line.clone())
@@ -95,11 +77,6 @@ priv fn tui_choice_line(item: TuiItem, theme: TuiTheme, width: u64, selected: bo
         let group = if room >= 40 { "${tui_pad(tui_single(item.group), 14)} " } else { "" }
         let label = tui_pad(text, room.saturating_sub(tui_width(end) + tui_width(group) + 1))
         text = "$label ${tui_paint(theme, .Context, "$group$end")}"
-    } else if item.data is .Session(info) {
-        let stamp = if item.disabled { "open" } else if room < 28 { strings.or_else(item.group, info.time) }
-            else { "${item.group} ${info.time}" }
-        let title = tui_clip(text, if room < 12 { room } else { room.saturating_sub(tui_width(stamp) + 2) })
-        text = tui_sides(title, tui_paint(theme, .Context, stamp), room)
     } else if item.disabled {
         text = tui_paint(theme, .Context, "${tui_pad(text, room.saturating_sub(12))} unavailable")
     } else if item.detail != "" && room >= 44 && item.group != "" {
@@ -111,8 +88,7 @@ priv fn tui_choice_line(item: TuiItem, theme: TuiTheme, width: u64, selected: bo
 priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
     let total = picker.visible.len()
     let width = size.cols.saturating_sub(4)
-    let session = picker.kind == .Session
-    let left = tui_list_width(size, session)
+    let left = tui_list_width(size)
     let split = left < width
     let model = picker.kind == .Model
     let rows: Vec<str> = []
@@ -130,11 +106,8 @@ priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Ve
         detail.push(if picker.kind == .History { "Esc closes history" } else { "Esc clears the filter" })
     }
     let count = if total == 0 { "0 matches" } else { "${picker.selected + 1} / $total" }
-    if picker.search_pending { count = "Searching…  ·  $count" }
-    if picker.search_failed { count = "Index unavailable  ·  $count" }
     let back = if picker.query.text != "" && picker.kind != .History { "clear" } else { "cancel" }
     let accept = match picker.kind {
-        .Session => "resume"
         .Copy => "copy"
         .History => "insert"
         .Model if picker.allow_save => "save"
@@ -157,7 +130,7 @@ priv fn tui_choice_view(picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Ve
         let n = if model { 3u64 } else { 2u64 }
         for _ in detail.len()..n { detail.push("") }
     }
-    let header: Vec<str> = [tui_filter_line(picker.query, theme, width, "/ ", if session { "Search history" } else { "Type to filter" })]
-    let reserve = tui_max(if model || session && split { 9u64 } else { 3u64 }, picker.items.len())
-    tui_panel(theme, size, tui_choice_title(picker), rows, picker.selected - first, detail, hints, count, header, reserve, session)
+    let header: Vec<str> = [tui_filter_line(picker.query, theme, width)]
+    let reserve = tui_max(if model { 9u64 } else { 3u64 }, picker.items.len())
+    tui_panel(theme, size, tui_choice_title(picker), rows, picker.selected - first, detail, hints, count, header, reserve)
 }

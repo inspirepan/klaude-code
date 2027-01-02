@@ -25,7 +25,6 @@ priv struct SessionLabel {
     directory: str
     time: str
     row: u64
-    turns: u64
     fallback: str
     include_bash: bool
 }
@@ -337,7 +336,7 @@ priv fn tui_picker_guide(picker: TuiPicker, theme: TuiTheme, options: Vec<(str, 
 
 priv fn tui_picker_rows(mut picker: TuiPicker, theme: TuiTheme, size: TuiSize) -> Vec<str> {
     if picker.kind == .Providers { return tui_provider_rows(picker, theme, size) }
-    if picker.kind == .Session { return tui_choice_view(picker, theme, size) }
+    if picker.kind == .Session { return tui_session_rows(picker, theme, size) }
     let hint = if picker.kind == .Model { "type to filter models" } else { "type to filter" }
     let rows: Vec<str> = [tui_picker_query(picker, theme, hint)]
     let width = size.cols.saturating_sub(4)
