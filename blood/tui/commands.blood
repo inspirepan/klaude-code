@@ -170,7 +170,7 @@ priv fn tui_swarm_command(mut ui: Tui, args: str) -> Action {
     let trimmed = args.trim()
     if trimmed == "" {
         open_swarm(mut ui)
-        return .Command(.Swarm(.Refresh))
+        return .Command(.Swarm(.Panel))
     }
     let first = trimmed.split_whitespace().get(0) ?? ""
     let sub = std.text.lower(first)
@@ -178,7 +178,7 @@ priv fn tui_swarm_command(mut ui: Tui, args: str) -> Action {
     match sub {
         "status" | "panel" if rest == "" => {
             open_swarm(mut ui)
-            .Command(.Swarm(.Refresh))
+            .Command(.Swarm(.Panel))
         }
         "monitor" => {
             let secs: Option<u64> = try rest.parse_u64()

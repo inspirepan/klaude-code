@@ -87,8 +87,8 @@ pub fn tool_names(model: std.json.Value, agent: str) -> Vec<str> {
 
 pub fn tool_strategy(names: Vec<str>) -> str {
     let lines: Vec<str> = []
-    if names.contains("Swarm") { lines.push(PROMPT_SWARM_INST.clone()) }
     if names.contains("Agent") { lines.push(PROMPT_BACKGROUND_INST.clone()) }
+    if names.contains("Swarm") { lines.push(PROMPT_SWARM_INST.clone()) }
     if names.contains("Edit") || names.contains("Write") || names.contains("apply_patch") {
         lines.push(PROMPT_EDIT_VALIDATION_LOOP_INST.clone())
     }

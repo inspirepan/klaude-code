@@ -513,18 +513,18 @@ priv const PROMPT_SCHEMAS: str = r##"{
   "Swarm": {
     "name": "Swarm",
     "type": "function",
-    "description": "Coordinate persistent named workers on a shared board; add or title starts a swarm automatically. Use Agent for quick one-shot sub-tasks. Actions: add (1 worker, n copies, or sharded tasks; workspace inherit/share/branch; optional fork), post (publish message; @name/@group/@all/@coordinator wakes targets), board (read posts), status (roster), models (list), model (switch waiting/stopped worker or self), kill (end worker and delete share/branch workspace), title (set title/goal), monitor (stall check interval_s; 0 disables).",
+    "description": "Coordinate persistent named workers on a shared board (starts automatically on add/title/post/monitor). Use Agent for single-owner or specialized sub-tasks (finder, code-reviewer). After dispatching, end your turn instead of polling status/board; worker @coordinator posts wake you. Actions: add (name + brief/tasks; optional n<=32, model, fork, workspace: inherit=same dir default, share=detached git worktree, branch=local clone), post (body with @name/@group/@all/@coordinator to wake; skip acks), board (after, limit<=100), status, models (all), model (model, optional name; waiting/stopped or self), kill (name/group/all; deletes share/branch workspaces—integrate first), title (title/goal), monitor (interval_s, 0=off).",
     "input_schema": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
           "enum": ["add", "post", "board", "status", "models", "model", "kill", "title", "monitor"],
-          "description": "Swarm action."
+          "description": "Action to perform."
         },
         "name": {
           "type": "string",
-          "description": "Worker name, group base, or all."
+          "description": "Lowercase [a-z0-9_-] (1-24 chars), group base, or 'all'."
         },
         "brief": {
           "type": "string",
@@ -536,34 +536,34 @@ priv const PROMPT_SCHEMAS: str = r##"{
         },
         "model": {
           "type": "string",
-          "description": "Model selector for add or model."
+          "description": "Selector (model:effort@provider); omit name on model to switch self."
         },
         "workspace": {
           "type": "string",
           "enum": ["inherit", "share", "branch"],
-          "description": "Worker workspace mode."
+          "description": "inherit (same dir, default), share (detached git worktree), or branch (local clone)."
         },
         "fork": {
           "type": "string",
-          "description": "History source: coordinator or member name."
+          "description": "Fork history from 'coordinator' or a member name."
         },
         "n": {
           "type": "integer",
           "minimum": 1,
-          "description": "Worker copy count for add."
+          "description": "Worker copies (1-32); exclusive with tasks."
         },
         "tasks": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Per-worker task slices for add."
+          "description": "Per-worker slices (1-32); exclusive with n>1."
         },
         "title": {
           "type": "string",
-          "description": "Swarm title."
+          "description": "Swarm title (coordinator)."
         },
         "goal": {
           "type": "string",
-          "description": "Swarm goal."
+          "description": "Swarm goal (coordinator)."
         },
         "after": {
           "type": "integer",
@@ -573,7 +573,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "description": "Max posts to return."
+          "description": "Max posts to return (default 20, max 100)."
         },
         "all": {
           "type": "boolean",
@@ -582,7 +582,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
         "interval_s": {
           "type": "integer",
           "minimum": 0,
-          "description": "Monitor interval in seconds."
+          "description": "Stall monitor interval in seconds (0 disables)."
         }
       },
       "required": ["action"],

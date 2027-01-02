@@ -108,6 +108,7 @@ priv fn tui_task_counts(ui: Tui) -> TaskCounts {
 
 pub fn has_active_work(ui: Tui) -> bool {
     if ui.busy { return true }
+    if ui.swarm.active && ui.swarm.members.any({ m => m.state == "working" }) { return true }
     let counts = tui_task_counts(ui)
     counts.agents != 0 || counts.shells != 0
 }

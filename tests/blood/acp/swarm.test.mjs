@@ -164,8 +164,10 @@ test("share and branch workspaces stay isolated, persist across waiting, auto-po
   assert.equal(existsSync(shareMeta.worktree_path), true);
 
   const coord3 = await c.model();
-  assert.match(messages(coord3), /Swarm board #\d+ from @share-w \(post\)/);
+  assert.match(messages(coord3), /<swarm-post id=\\"\d+\\" from=\\"@share-w\\" kind=\\"post\\">/);
   assert.match(messages(coord3), /@coordinator share-auto-reply/);
+  assert.deepEqual(shareReq.body.tools, coord1.body.tools);
+  assert.deepEqual(shareReq.body.messages[0], coord1.body.messages[0]);
   const boardAfterAuto = readBoard(c, sid);
   assert.ok(boardAfterAuto.some(p => p.sender === "share-w" && p.body.includes("@coordinator share-auto-reply")));
 
@@ -291,6 +293,7 @@ test("sharded tasks, n copies, @worker/@group/@all mentions, and board paginatio
   assert.match(r1, /#1 \[/);
   assert.match(r1, /#2 \[/);
   assert.match(r1, /#3 \[/);
+  assert.match(r1, /after=3/);
   assert.doesNotMatch(r1, /#4 \[/);
 
   const page2 = await invoke(c, sid, page1, swarm("b2", { action: "board", after: 3, limit: 2 }));
@@ -325,6 +328,8 @@ test("fork copies conversation history, worker helpers enforce ownership, and ki
   const leadSid = memberOf(c, sid, "lead").session_id;
   assert.match(messages(leadReq), /seed-prompt-alpha-99/);
   assert.match(messages(leadReq), /seed-answer-beta-88/);
+  assert.deepEqual(leadReq.body.tools, coord1.body.tools);
+  assert.deepEqual(leadReq.body.messages.slice(0, coord1.body.messages.length), coord1.body.messages);
 
   coord2.tools(swarm("add-other", { action: "add", name: "other", brief: "independent worker" }));
   (await c.permission(sid, "add-other")).allow();

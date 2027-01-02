@@ -17,9 +17,9 @@ Inside klaude, prefer native `Agent` and `ManageTasks` tools for quick one-shot 
 
 ## Swarm collaboration
 
-Use `Swarm` for persistent named teammates sharing a public board. Calling `Swarm({"action":"add", ...})` or `Swarm({"action":"title", ...})` starts a swarm automatically; `/swarm <goal>` is an optional coordinator prompt shortcut.
+Use `Swarm` for persistent named teammates sharing a public board. Calling `Swarm({"action":"add", ...})`, `title`, `post`, or `monitor` starts a swarm automatically; `/swarm <goal>` is an optional coordinator prompt shortcut.
 
-Use `workspace: "inherit"` for read-only work, `"share"` for a detached Git worktree, or `"branch"` for an isolated clone. Workers stay `waiting` across turns and are revived from `stopped` on `@name`, `@group`, `@all`, or `@coordinator` mentions via `Swarm({"action":"post", "body":"..."})`. Use `model` to switch a waiting or stopped worker's model in place, and `kill` to end a worker and remove its `share`/`branch` workspace after integrating its changes.
+Use `workspace: "inherit"` for shared/read-only work, `"share"` for a detached Git worktree, or `"branch"` for an isolated local clone. Workers stay `waiting` across turns and are revived from `stopped` on `@name`, `@group`, `@all`, or `@coordinator` mentions via `Swarm({"action":"post", "body":"..."})`. Use `model` to switch a waiting or stopped worker's model in place, and `kill` to end a worker and remove its `share`/`branch` workspace after integrating its changes.
 
 A TARGET is a session ID, unique prefix, or `run --name` name. Ambiguous targets fail. Commands accepting multiple targets allow space- or comma-separated values; `--group` selects sessions tagged with `run --group NAME`.
 

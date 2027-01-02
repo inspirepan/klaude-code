@@ -343,18 +343,33 @@ priv fn acp_swarm_command(mut live: Live, mut locks: sessions.Locks, i: u64, res
             if !json.bool(snap, "active") { "Swarm is not active." }
             else { "Swarm active: $count member(s), $posts board post(s)." }
         }
-        "post" => live.swarm_user_post(mut locks, i, rest[4..].trim())
-        "kill" => live.swarm_user_kill(mut locks, i, rest[4..].trim())
+        "post" => match live.swarm_user_post(mut locks, i, rest[4..].trim()) {
+            .Ok(msg) => msg,
+            .Err(err) => err,
+        }
+        "kill" => match live.swarm_user_kill(mut locks, i, rest[4..].trim()) {
+            .Ok(msg) => msg,
+            .Err(err) => err,
+        }
         "model" => {
             if words.len() < 3 { "Usage: /swarm model <name> <model>" }
-            else { live.swarm_user_model(mut locks, i, words[1], words[2]) }
+            else {
+                match live.swarm_user_model(mut locks, i, words[1], words[2]) {
+                    .Ok(msg) => msg,
+                    .Err(err) => err,
+                }
+            }
         }
         "monitor" => {
             if words.len() < 2 { "Usage: /swarm monitor <seconds>" }
             else {
                 let parsed: Option<u64> = try std.num.parse_u64(words[1])
-                if parsed is .Some(secs) { live.swarm_set_monitor(i, secs) }
-                else { "Invalid monitor interval: ${words[1]}" }
+                if parsed is .Some(secs) {
+                    match live.swarm_set_monitor(i, secs) {
+                        .Ok(msg) => msg,
+                        .Err(err) => err,
+                    }
+                } else { "Invalid monitor interval: ${words[1]}" }
             }
         }
         "output" => {

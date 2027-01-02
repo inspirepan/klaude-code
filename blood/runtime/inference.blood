@@ -42,7 +42,8 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     json.set(mut model, "work_dir", json.s(c.session.cwd))
     json.set(mut model, "session_id", json.s(c.session.id))
     json.set(mut model, "prompt_cache_key", json.get(c.session.meta, "prompt_cache_key"))
-    if c.surface == .Child && !json.bool(json.get(c.session.meta, "sub_agent_state"), "fork_context") {
+    if c.surface == .Child && !json.bool(json.get(c.session.meta, "sub_agent_state"), "fork_context")
+        && json.str(c.session.meta, "swarm_member") == "" {
         json.set(mut model, "independent_agent", json.b(true))
     }
     json.set(mut model, "image_watermark", json.get(c.session.meta, "image_watermark"))
@@ -53,7 +54,8 @@ pub fn Chat.prepared(mut c: Chat, config: std.json.Value) -> std.json.Value need
     }
     if c.run.prompt.system == "" {
         json.set(mut model, "baseline_date", json.s(prompts.baseline_date(c.session.meta)))
-        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, c.session.cwd)
+        let prompt_cwd = strings.or_else(json.str(c.session.meta, "swarm_prompt_cwd"), c.session.cwd)
+        c.run.prompt.system = prompts.system_prompt(model, c.session.agent, c.session.home, prompt_cwd)
     }
     c.run.prompt.tools = prompts.configured_tools(model, c.session.agent, c.tool_templates)
     if c.surface == .Acp { c.run.prompt.tools.append_cloned(mcp.tools(c.acp.mcp)) }

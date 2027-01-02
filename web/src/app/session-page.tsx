@@ -44,6 +44,8 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
   const pageRef = useRef<LoadedWindow>(EMPTY_PAGE)
   const queueRef = useRef<Promise<unknown>>(Promise.resolve())
   const readyRef = useRef(false)
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
 
   const enqueue = useCallback(<T,>(job: () => Promise<T>): Promise<T> => {
     const next = queueRef.current.then(job, job)
@@ -107,6 +109,7 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     setLoadingOlder(true)
     try {
       const older = await fetchHistoryPage(sessionId, { beforeLine: before })
+      if (sessionIdRef.current !== sessionId) return false
       commit({
         rows: [...older.rows, ...pageRef.current.rows],
         hasMore: older.has_more,
@@ -126,17 +129,19 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
     return walkToLine({ targetLine: line, window: () => pageRef.current, loadOlder })
   }, [loadOlder])
 
-  const pullTail = useCallback(() => {
+  const pullTail = useCallback((signal?: AbortSignal) => {
     return enqueue(async () => {
-      if (!readyRef.current) return
+      if (!readyRef.current || signal?.aborted) return
       try {
         const result = await mergeHistoryTail(
           pageRef.current,
-          query => fetchHistoryPage(sessionId, query),
+          query => fetchHistoryPage(sessionId, query, signal),
         )
+        if (signal?.aborted || sessionIdRef.current !== sessionId) return
         if (result.landed.length === 0 && !result.refreshed) return
         commit(result.window)
       } catch (error) {
+        if (signal?.aborted || sessionIdRef.current !== sessionId) return
         setFailure(error instanceof Error ? error.message : String(error))
       }
     })
@@ -166,16 +171,19 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     let active = true
     let pending = false
+    let controller: AbortController | null = null
     const poll = async () => {
       if (pending || document.hidden || !readyRef.current) return
       pending = true
+      controller = new AbortController()
+      const { signal } = controller
       try {
         const [fresh, freshSwarm] = await Promise.all([
-          fetchSessionMeta(sessionId),
-          fetchSessionSwarm(sessionId).catch(() => null),
-          pullTail(),
+          fetchSessionMeta(sessionId, signal),
+          fetchSessionSwarm(sessionId, signal).catch(() => null),
+          pullTail(signal),
         ])
-        if (active) {
+        if (active && !signal.aborted && sessionIdRef.current === sessionId) {
           setMeta(fresh)
           if (freshSwarm !== null) setSwarm(freshSwarm)
         }
@@ -185,7 +193,11 @@ export function SessionPage({ sessionId }: { sessionId: string }) {
       }
     }
     const timer = setInterval(() => { void poll() }, HISTORY_POLL_MS)
-    return () => { active = false; clearInterval(timer) }
+    return () => {
+      active = false
+      controller?.abort()
+      clearInterval(timer)
+    }
   }, [pullTail, sessionId])
 
   const landed = useMemo(

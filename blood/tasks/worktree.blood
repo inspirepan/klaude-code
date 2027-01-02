@@ -93,8 +93,42 @@ priv fn tasks_undo_checkout(root: str, path: str) -> str needs { std.sys.Fs, std
     ""
 }
 
-pub fn remove_checkout(root: str, path: str, mode: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn tasks_managed_root(home: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let resolved = std.path.resolve(path) ?? return false
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    for base in ["$home/.klaude/worktrees", "$home/.klaude/clones", "$tmp/klaude-worktrees", "$tmp/klaude-clones"] {
+        let root = std.path.resolve(base) ?? continue
+        if resolved != root && std.path.is_under_in(std.path.host_flavor(), resolved, root) { return true }
+    }
+    false
+}
+
+priv fn tasks_common_repo_root(work_dir: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let common = match try tasks_git(work_dir, ["rev-parse", "--git-common-dir"]) {
+        .Ok(dir) => dir,
+        .Err(_) => return fallback.clone(),
+    }
+    let abs = if std.path.is_abs(common) { common } else { std.path.join(work_dir, common) }
+    let resolved = std.path.resolve(abs) ?? return fallback.clone()
+    if (std.path.file_name(resolved) ?? "") == ".git" {
+        let parent = std.path.parent(resolved) ?? ""
+        if parent != "" { return std.path.resolve(parent) ?? fallback.clone() }
+    }
+    fallback.clone()
+}
+
+pub struct RemoveTarget {
+    pub root: str
+    pub path: str
+    pub mode: str
+}
+
+pub fn remove_checkout(home: str, target: RemoveTarget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path = target.path
+    let mode = target.mode
+    let root = target.root
     if path.is_empty() || mode == "inherit" { return "" }
+    if !tasks_managed_root(home, path) { return "Refusing to remove unmanaged workspace path: $path" }
     if mode == "branch" {
         if std.sys.Fs.exists(path) ?? false {
             std.sys.Fs.remove_tree(path) catch { e => return e.kind.message() }
@@ -136,7 +170,7 @@ pub fn branch_checkout(home: str, work_dir: str, task: Ref) -> Checkout
     std.sys.Fs.make_dir_all(parent) catch { e => fail tasks_checkout_error("Cannot create $parent: ${e.kind.message()}") }
     let _ = tasks_git(root, ["clone", "--no-hardlinks", root.clone(), path.clone()]) catch {
         e => {
-            let reason = remove_checkout(root, path, "branch")
+            let reason = remove_checkout(home, .{ root: root.clone(), path: path.clone(), mode: "branch" })
             if reason.is_empty() { fail tasks_checkout_error(e.message) }
             fail tasks_checkout_error("Failed clone may remain at $path: $reason. Original error: ${e.message}")
         },
@@ -149,13 +183,13 @@ pub fn branch_checkout(home: str, work_dir: str, task: Ref) -> Checkout
         if (try tasks_git(path, ["checkout", "--detach", base.clone()])) is .Err(_) {
             let _ = tasks_git(path, ["fetch", root.clone(), base.clone()]) catch {
                 e => {
-                    let _ = remove_checkout(root, path, "branch")
+                    let _ = remove_checkout(home, .{ root: root.clone(), path: path.clone(), mode: "branch" })
                     fail tasks_checkout_error(e.message)
                 },
             }
             let _ = tasks_git(path, ["checkout", "--detach", "FETCH_HEAD"]) catch {
                 e => {
-                    let _ = remove_checkout(root, path, "branch")
+                    let _ = remove_checkout(home, .{ root: root.clone(), path: path.clone(), mode: "branch" })
                     fail tasks_checkout_error(e.message)
                 },
             }
@@ -164,9 +198,9 @@ pub fn branch_checkout(home: str, work_dir: str, task: Ref) -> Checkout
     let work = std.path.normalize(std.path.join(path, std.path.relative(root, cwd)))
     let resolved = std.path.resolve(work) ?? ""
     if (try std.sys.Fs.stat(resolved)) is .Ok(stat) && stat.kind is .Dir && tasks_inside(resolved, path) {
-        return Checkout { root, path, work_dir: work, base }
+        return Checkout { root: tasks_common_repo_root(work_dir, root), path, work_dir: work, base }
     }
-    let _ = remove_checkout(root, path, "branch")
+    let _ = remove_checkout(home, .{ root: root.clone(), path: path.clone(), mode: "branch" })
     fail tasks_checkout_error("Current workdir does not exist at Git HEAD. Launch from a tracked directory.")
 }
 
@@ -202,7 +236,7 @@ pub fn checkout(home: str, work_dir: str, task: Ref) -> Checkout
         },
     }
     let work = std.path.normalize(std.path.join(path, std.path.relative(root, cwd)))
-    let checkout = Checkout { root, path: path.clone(), work_dir: work.clone(), base }
+    let checkout = Checkout { root: tasks_common_repo_root(work_dir, root), path: path.clone(), work_dir: work.clone(), base }
     let resolved = std.path.resolve(work) ?? ""
     let error = ""
     if (try std.sys.Fs.stat(resolved)) is .Ok(stat) && stat.kind is .Dir {

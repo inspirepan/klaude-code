@@ -246,10 +246,13 @@ priv fn tui_swarm_key(mut ui: Tui, key: TuiKey) -> Action {
                 ui.swarm_view.inspect_output = .None
                 return .Command(.Swarm(.Inspect(ui.swarm_view.inspect_name.clone())))
             }
+            let max_scroll = if ui.swarm_view.inspect_output is .Some(output) {
+                tui_hanging(tui_clean(strings.or_else(output, "no output yet")), 60, "", "").len()
+            } else { 0u64 }
             if key is .Up | .Ctrl(16) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(1) }
-            if key is .Down | .Ctrl(14) { ui.swarm_view.scroll += 1 }
+            if key is .Down | .Ctrl(14) { ui.swarm_view.scroll = tui_min(ui.swarm_view.scroll + 1, max_scroll) }
             if key is .PageUp | .Ctrl(21) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(5) }
-            if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll += 5 }
+            if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll = tui_min(ui.swarm_view.scroll + 5, max_scroll) }
             return .None
         }
         .Browse => ()
@@ -287,7 +290,8 @@ priv fn tui_swarm_key(mut ui: Tui, key: TuiKey) -> Action {
             return .None
         }
         if key is .PageDown | .Ctrl(4) {
-            ui.swarm_view.scroll += 5
+            let limit = if tui_swarm_selected(ui) is .Some(m) { m.brief.lines().len() + 8 } else { 0u64 }
+            ui.swarm_view.scroll = tui_min(ui.swarm_view.scroll + 5, limit)
             return .None
         }
         let .Some(member) = tui_swarm_selected(ui) else { return .None }
@@ -314,10 +318,11 @@ priv fn tui_swarm_key(mut ui: Tui, key: TuiKey) -> Action {
         }
         return .None
     }
+    let board_max = ui.swarm.posts.len().saturating_mul(6)
     if key is .Up | .Ctrl(16) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(1) }
-    if key is .Down | .Ctrl(14) { ui.swarm_view.scroll += 1 }
+    if key is .Down | .Ctrl(14) { ui.swarm_view.scroll = tui_min(ui.swarm_view.scroll + 1, board_max) }
     if key is .PageUp | .Ctrl(21) { ui.swarm_view.scroll = ui.swarm_view.scroll.saturating_sub(5) }
-    if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll += 5 }
+    if key is .PageDown | .Ctrl(4) { ui.swarm_view.scroll = tui_min(ui.swarm_view.scroll + 5, board_max) }
     .None
 }
 

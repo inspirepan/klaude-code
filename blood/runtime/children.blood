@@ -102,7 +102,7 @@ priv fn child_request(c: Chat, call_index: u64, args: std.json.Value, config: st
     let model = json.str(args, "model").trim()
     let name = json.str(args, "name").trim()
     if name == "parent" || name.char_count() > 32 || name.split_whitespace().len() > 1 {
-        fail LaunchError { message: "Use a single team name of at most 32 characters other than parent." }
+        fail LaunchError { message: "Use a single display name of at most 32 characters other than parent." }
     }
     if model != "" && cfg.resolve_model(config, model, kind).is_null() { fail LaunchError { message: "Unknown model: $model. Read klaude://models for available selectors." } }
     ChildRequest {

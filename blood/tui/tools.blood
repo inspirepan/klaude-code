@@ -53,14 +53,14 @@ priv fn tui_subject(entry: TuiEntry, style: TuiStyle) -> str {
                 return "model"
             }
             "post" => {
-                let first = (json.first(args, ["text", "body", "message"]).lines().get(0) ?? "").trim()
+                let first = (json.first(args, ["body", "text", "message"]).lines().get(0) ?? "").trim()
                 return if first == "" { "post" } else { "post $first" }
             }
             "title" => {
                 let title = json.str(args, "title").trim()
                 return if title == "" { "title" } else { "title $title" }
             }
-            "status" | "models" | "read" | "wait" => return action
+            "status" | "models" | "board" | "monitor" => return action
             _ => {
                 if action != "" && name != "" { return "$action $name" }
                 if action != "" { return action }

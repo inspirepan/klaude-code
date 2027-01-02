@@ -32,9 +32,9 @@ test "configured tools fit the serialized main-agent budget for both editing mod
                 let properties = json.get(schema, "properties")
                 assert properties.is_object() && !json.has(schema, "anyOf") && !json.has(schema, "oneOf")
                 prompt_check_parameters(name, schema)
-                prompt_check_bytes("$name input", schema.encode().len, 1400)
-                prompt_check_bytes("$name description", description.len, if name == "Agent" { 2100 } else { 700 })
-                prompt_check_bytes(name, tool.encode().len, if name == "Agent" { 3300 } else { 1900 })
+                prompt_check_bytes("$name input", schema.encode().len, if name == "Swarm" { 1600 } else { 1400 })
+                prompt_check_bytes("$name description", description.len, if name == "Agent" { 2100 } else { 750 })
+                prompt_check_bytes(name, tool.encode().len, if name == "Agent" { 3300 } else if name == "Swarm" { 2400 } else { 1900 })
             }
             assert names.contains("ManageTasks") && !names.contains("ManageShell")
             assert names.contains("Agent") && names.contains("Swarm") && names.contains("LookAt") && names.contains("AskUserQuestion")
@@ -104,9 +104,9 @@ test "every builtin declares a closed object with explicit required arguments" {
             if name == "Swarm" {
                 let description = json.str(tool, "description")
                 assert !description.trim().is_empty()
-                prompt_check_bytes("Swarm input", schema.encode().len, 1400)
-                prompt_check_bytes("Swarm description", description.len, 700)
-                prompt_check_bytes("Swarm", tool.encode().len, 1900)
+                prompt_check_bytes("Swarm input", schema.encode().len, 1600)
+                prompt_check_bytes("Swarm description", description.len, 750)
+                prompt_check_bytes("Swarm", tool.encode().len, 2400)
             }
         }
     }

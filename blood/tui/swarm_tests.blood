@@ -71,7 +71,7 @@ priv fn swarm_fixture_json() -> std.json.Value {
                 "sender": "worker-1",
                 "sender_session_id": "s1",
                 "mentions": ["coordinator", "worker-2"],
-                "kind": "message",
+                "kind": "post",
                 "body": "@coordinator @worker-2 lexer tests pass",
                 "created_at": "2027-01-02T09:05:00Z"
             }
@@ -91,7 +91,7 @@ test "swarm_from_json parses complete snapshot and handles null safely" {
     assert parsed.members[1].state == "waiting" && parsed.members[2].state == "stopped" && parsed.members[3].state == "killed"
     assert parsed.posts.len() == 2
     assert parsed.posts[0].id == 1 && parsed.posts[0].sender == "coordinator" && parsed.posts[0].mentions == ["worker-1"]
-    assert parsed.posts[1].id == 2 && parsed.posts[1].mentions == ["coordinator", "worker-2"] && parsed.posts[1].kind == "message"
+    assert parsed.posts[1].id == 2 && parsed.posts[1].mentions == ["coordinator", "worker-2"] && parsed.posts[1].kind == "post"
 }
 
 test "set_swarm tracks dirty state and session switch resets swarm" {
@@ -114,7 +114,7 @@ test "slash swarm command parses all subcommands and works while busy" {
         assert tui_command_line("/sw status") == ("swarm", "status")
         assert tui_slash_completions("/sw", []).entries[0].text == "/swarm "
         assert tui_slash_completions("/sw", []).entries[0].submit
-        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Refresh))
+        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Panel))
         assert ui.surface == .Swarm
         ui.surface = .Prompt
         assert tui_dispatch(mut ui, "swarm", "build the feature", 0) is .Command(.Swarm(.Start("build the feature")))
@@ -128,15 +128,16 @@ test "slash swarm command parses all subcommands and works while busy" {
         assert tui_dispatch(mut ui, "swarm", "kill", 0) is .None
         assert tui_dispatch(mut ui, "swarm", "model worker-1 opus@anthropic", 0) is .Command(.Swarm(.Model { name: "worker-1", model: "opus@anthropic" }))
         assert tui_dispatch(mut ui, "swarm", "model worker-1", 0) is .None
-        assert tui_dispatch(mut ui, "swarm", "status", 0) is .Command(.Swarm(.Refresh))
+        assert tui_dispatch(mut ui, "swarm", "status", 0) is .Command(.Swarm(.Panel))
         assert ui.surface == .Swarm
         tui_dismiss(mut ui)
-        assert tui_dispatch(mut ui, "swarm", "panel", 0) is .Command(.Swarm(.Refresh))
+        assert tui_dispatch(mut ui, "swarm", "panel", 0) is .Command(.Swarm(.Panel))
         assert ui.surface == .Swarm
         tui_dismiss(mut ui)
         set_swarm(mut ui, swarm_from_json(swarm_fixture_json()))
+        assert has_active_work(ui)
         set_busy(mut ui, true)
-        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Refresh))
+        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Panel))
         assert ui.surface == .Swarm
     }
 }
@@ -194,7 +195,7 @@ test "swarm panel renders members and board tabs and handles keyboard actions" {
     let board_view = std.text.join(tui_swarm_rows(ui, TuiSize { cols: 100, rows: 20 }), "\n")
     assert board_view.contains("members [board]")
     assert board_view.contains("#1 · coordinator → @worker-1 · brief")
-    assert board_view.contains("#2 · worker-1 → @coordinator @worker-2 · message")
+    assert board_view.contains("#2 · worker-1 → @coordinator @worker-2 · post")
     assert board_view.contains("lexer tests pass")
     assert tui_swarm_key(mut ui, .Down) is .None && ui.swarm_view.scroll == 1
     assert tui_swarm_key(mut ui, .PageDown) is .None && ui.swarm_view.scroll == 6
@@ -231,10 +232,12 @@ test "Swarm tool rows render glyph and compact action headers" {
     let style = TuiStyle { theme: .Plain, width: 80 }
     for (args, expected) in [
         (r#"{"action":"add","name":"worker-1"}"#, "  ◈ Swarm   add worker-1 ✓"),
-        (r#"{"action":"post","text":"@worker-1 check tests\nsecond line"}"#, "  ◈ Swarm   post @worker-1 check tests ✓"),
+        (r#"{"action":"post","body":"@worker-1 check tests\nsecond line"}"#, "  ◈ Swarm   post @worker-1 check tests ✓"),
         (r#"{"action":"model","name":"worker-1","model":"sonnet@anthropic"}"#, "  ◈ Swarm   model worker-1 sonnet@anthropic ✓"),
         (r#"{"action":"kill","name":"worker-1"}"#, "  ◈ Swarm   kill worker-1 ✓"),
         (r#"{"action":"status"}"#, "  ◈ Swarm   status ✓"),
+        (r#"{"action":"board"}"#, "  ◈ Swarm   board ✓"),
+        (r#"{"action":"monitor","interval_s":30}"#, "  ◈ Swarm   monitor ✓"),
         (r#"{"action":"title","title":"Refactor parser"}"#, "  ◈ Swarm   title Refactor parser ✓")
     ] {
         let entry = TuiEntry {

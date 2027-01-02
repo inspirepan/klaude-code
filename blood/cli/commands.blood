@@ -2,7 +2,8 @@ namespace klaude
 
 priv fn can_switch(c: runtime.Chat) -> bool {
     let work = c.work()
-    !c.busy() && !work.queued && !work.has_report && work.shells == 0 && work.agents == 0
+    let swarm_busy = c.jobs.swarm.active && c.jobs.swarm.members.any({ m => json.str(m, "state") == "working" })
+    !c.busy() && !swarm_busy && !work.queued && !work.has_report && work.shells == 0 && work.agents == 0
 }
 
 priv fn switch_session(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, target: std.json.Value) needs { App } {
@@ -125,46 +126,57 @@ priv fn ui_swarm(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut 
             tui.swarm_notice(mut ui, "refreshed")
         }
         .Post(body) => {
-            let error = live.swarm_user_post(mut locks, i, body)
-            display_swarm(mut live, mut ui, i)
-            if error != "" {
-                tui.swarm_notice(mut ui, error)
-                live.chats[i].notify(error, true)
-            } else {
-                tui.swarm_notice(mut ui, "posted to swarm board")
+            match live.swarm_user_post(mut locks, i, body) {
+                .Ok(msg) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, msg)
+                }
+                .Err(error) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, error)
+                    live.chats[i].notify(error, true)
+                }
             }
         }
         .Kill(name) => {
-            let error = live.swarm_user_kill(mut locks, i, name)
-            display_swarm(mut live, mut ui, i)
-            if error != "" {
-                tui.swarm_notice(mut ui, error)
-                live.chats[i].notify(error, true)
-            } else {
-                tui.swarm_notice(mut ui, "killed $name")
+            match live.swarm_user_kill(mut locks, i, name) {
+                .Ok(msg) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, msg)
+                }
+                .Err(error) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, error)
+                    live.chats[i].notify(error, true)
+                }
             }
         }
         .Model { name, model } => {
-            let error = live.swarm_user_model(mut locks, i, name, model)
-            display_swarm(mut live, mut ui, i)
-            if error != "" {
-                tui.swarm_notice(mut ui, error)
-                live.chats[i].notify(error, true)
-            } else {
-                tui.swarm_notice(mut ui, "switched $name to $model")
-                live.chats[i].notify("switched $name to $model")
+            match live.swarm_user_model(mut locks, i, name, model) {
+                .Ok(msg) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, msg)
+                    live.chats[i].notify(msg)
+                }
+                .Err(error) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, error)
+                    live.chats[i].notify(error, true)
+                }
             }
         }
         .Monitor(secs) => {
-            let error = live.swarm_set_monitor(i, secs)
-            display_swarm(mut live, mut ui, i)
-            if error != "" {
-                tui.swarm_notice(mut ui, error)
-                live.chats[i].notify(error, true)
-            } else {
-                let msg = if secs == 0 { "swarm stall monitor disabled" } else { "swarm stall monitor set to ${secs}s" }
-                tui.swarm_notice(mut ui, msg)
-                live.chats[i].notify(msg)
+            match live.swarm_set_monitor(i, secs) {
+                .Ok(msg) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, msg)
+                    live.chats[i].notify(msg)
+                }
+                .Err(error) => {
+                    display_swarm(mut live, mut ui, i)
+                    tui.swarm_notice(mut ui, error)
+                    live.chats[i].notify(error, true)
+                }
             }
         }
         .Inspect(name) => {
