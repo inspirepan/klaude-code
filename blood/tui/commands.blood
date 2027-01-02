@@ -169,11 +169,8 @@ priv fn tui_foreground(program: Program, args: str) -> Action {
 priv fn tui_swarm_command(mut ui: Tui, args: str) -> Action {
     let trimmed = args.trim()
     if trimmed == "" {
-        if ui.swarm.active {
-            open_swarm(mut ui)
-            return .Command(.Swarm(.Refresh))
-        }
-        return .Command(.Swarm(.Start("")))
+        open_swarm(mut ui)
+        return .Command(.Swarm(.Refresh))
     }
     let first = trimmed.split_whitespace().get(0) ?? ""
     let sub = std.text.lower(first)

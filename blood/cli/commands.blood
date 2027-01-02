@@ -107,11 +107,9 @@ priv fn ui_swarm(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut 
     match action {
         .Start(goal) => {
             let trimmed = goal.trim()
-            let error = live.swarm_activate(i, trimmed)
-            if error != "" { live.chats[i].notify(error, true); return }
-            display_swarm(mut live, mut ui, i)
             if trimmed == "" {
-                live.chats[i].notify("swarm mode enabled. run /swarm <goal> to start or /swarm panel to open the board.")
+                display_swarm(mut live, mut ui, i)
+                tui.open_swarm(mut ui)
                 return
             }
             let input = runtime.chat_text(prompts.swarm_coordinator(trimmed))

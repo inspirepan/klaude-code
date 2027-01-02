@@ -37,7 +37,8 @@ test "configured tools fit the serialized main-agent budget for both editing mod
                 prompt_check_bytes(name, tool.encode().len, if name == "Agent" { 3300 } else { 1900 })
             }
             assert names.contains("ManageTasks") && !names.contains("ManageShell")
-            assert names.contains("Agent") && names.contains("LookAt") && names.contains("AskUserQuestion")
+            assert names.contains("Agent") && names.contains("Swarm") && names.contains("LookAt") && names.contains("AskUserQuestion")
+            assert !names.contains("PostBoard") && !names.contains("ReadBoard") && !names.contains("ListPeers") && !names.contains("MessagePeer")
             assert names.contains("apply_patch") == (id == "gpt-5.4")
             assert names.contains("Edit") == (id == "sonnet") && names.contains("Write") == (id == "sonnet")
             prompt_check_bytes("$id tools", json.arr(tools).encode().len, 14300)
@@ -77,7 +78,7 @@ test "Agent role selectors, model overrides and task controls survive assembly" 
         let actions = json.get(json.get(json.get(tasks, "input_schema"), "properties"), "action")
         assert json.strings(actions, "enum") == ["list", "output", "wait", "wait_any", "stop", "send"]
         assert json.str(tasks, "description").contains("next_offset")
-        assert json.str(json.get(catalog, "MessagePeer"), "description").contains("approval")
+        assert json.str(json.get(catalog, "Swarm"), "description").contains("automatically")
         assert prompt_schemas(["Agent"], tool_templates())[0].encode() == agent.encode()
     }
 }
@@ -89,7 +90,6 @@ test "every builtin declares a closed object with explicit required arguments" {
             "Agent":["description","prompt"],"AskUserQuestion":["questions"],"apply_patch":["patch"],
             "Edit":["file_path","old_string","new_string"],"LookAt":["file_path","question"],"Read":["file_path"],
             "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],
-            "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
             "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"],"Swarm":["action"]
         }"#)
         let tools = prompt_schemas(json.keys(catalog))

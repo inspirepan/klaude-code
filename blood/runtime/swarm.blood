@@ -972,11 +972,11 @@ pub fn Live.swarm_tool(mut live: Live, mut locks: sessions.Locks, i: u64, args: 
     let root = live.swarm_root(i) ?? return tool_error("Swarm root is unavailable.")
     let load_err = live.load_swarm(root)
     if load_err != "" { return tool_error(load_err) }
-    if !live.chats[root].jobs.swarm.active {
+    let action = json.str(args, "action").trim()
+    if !live.chats[root].jobs.swarm.active && (action == "add" || action == "post" || action == "title" || action == "monitor") {
         let act_err = live.swarm_activate(root)
         if act_err != "" { return tool_error(act_err) }
     }
-    let action = json.str(args, "action").trim()
     match action {
         "add" => live.swarm_add(mut locks, i, root, args)
         "post" => live.swarm_post_action(mut locks, i, root, args)

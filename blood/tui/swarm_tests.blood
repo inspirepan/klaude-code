@@ -114,8 +114,9 @@ test "slash swarm command parses all subcommands and works while busy" {
         assert tui_command_line("/sw status") == ("swarm", "status")
         assert tui_slash_completions("/sw", []).entries[0].text == "/swarm "
         assert tui_slash_completions("/sw", []).entries[0].submit
-        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Start("")))
-        assert ui.surface == .Prompt
+        assert tui_dispatch(mut ui, "swarm", "", 0) is .Command(.Swarm(.Refresh))
+        assert ui.surface == .Swarm
+        ui.surface = .Prompt
         assert tui_dispatch(mut ui, "swarm", "build the feature", 0) is .Command(.Swarm(.Start("build the feature")))
         assert tui_dispatch(mut ui, "swarm", "monitor 45", 0) is .Command(.Swarm(.Monitor(45)))
         assert tui_dispatch(mut ui, "swarm", "monitor 0", 0) is .Command(.Swarm(.Monitor(0)))

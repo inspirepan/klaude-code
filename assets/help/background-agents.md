@@ -2,7 +2,7 @@
 
 Each klaude process owns its conversation and child tasks. CLI control connects to the online process; `run` starts an independent background process and returns its session ID. Headless processes exit after their owned tasks and executable reports settle. Saved history remains readable after exit, but `send` cannot deliver to an offline session or restart it. Resume saved history explicitly with `klaude -r ID`.
 
-Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and `ListPeers` / `MessagePeer` for peer coordination. The CLI is for external orchestration or fallback. Run `klaude --skill` for the current guide and agent types; `klaude models` lists models.
+Inside klaude, prefer native `Agent` and `ManageTasks` tools for quick one-shot work, and `Swarm` for persistent multi-agent coordination on a shared board. The CLI is for external orchestration or fallback. Run `klaude --skill` for the current guide and agent types; `klaude models` lists models.
 
 ## Waiting for owned tasks
 
@@ -15,17 +15,11 @@ Inside klaude, prefer native `Agent` and `ManageTasks` tools for owned work, and
 - A finished shell reports at the next model step. It does not wake an idle agent. Explicit stops and fully read terminal logs suppress this report. Reading live output or just one partial page keeps the report pending.
 - Use short reports directly. Long reports show the log tail. Read the log with `ManageTasks output` from offset 0. ManageTasks defaults to 8,192 bytes per output page and at most 20 tasks per list page. Use `next_offset` for the next byte or list row.
 
-## Targets and status
+## Swarm collaboration
 
-In a native team, give an Agent a short `name` such as `gallery`. Use the team roster's ID prefix, a unique name, or `parent` with MessagePeer. Use ListPeers when a target is missing or ambiguous.
+Use `Swarm` for persistent named teammates sharing a public board. Calling `Swarm({"action":"add", ...})` or `Swarm({"action":"title", ...})` starts a swarm automatically; `/swarm <goal>` is an optional coordinator prompt shortcut.
 
-Contact one owner before the final report only when they need to act. Share a decision that affects several people once on the board. Skip progress updates and acknowledgments.
-
-MessagePeer defaults to `info`. It waits for the next normal model step without waking the recipient or ending a wait. Use `question` when a decision is needed or `blocker` when work cannot proceed. Only a verified parent can send `directive` to redirect its child. Return finished work in the final response.
-
-Use `PostBoard({topic, title, body})` once for agreed interfaces, decisions or findings that several teammates need. The lead and its native children share one board. Independent sessions have separate boards, even in the same directory. Finder can only read.
-
-Posting wakes nobody. The next regular step shows the unread count and up to eight new titles. Late joiners can read earlier posts. Use `ReadBoard({})` for unread posts. A positive `id` selects one post and overrides other filters. For topic or unread pages, omit `id` or set it to 0 and pass `next_after` as `after` with the same topic filter. Only returned posts count as read for that reader. Use MessagePeer for blockers.
+Use `workspace: "inherit"` for read-only work, `"share"` for a detached Git worktree, or `"branch"` for an isolated clone. Workers stay `waiting` across turns and are revived from `stopped` on `@name`, `@group`, `@all`, or `@coordinator` mentions via `Swarm({"action":"post", "body":"..."})`. Use `model` to switch a waiting or stopped worker's model in place, and `kill` to end a worker and remove its `share`/`branch` workspace after integrating its changes.
 
 A TARGET is a session ID, unique prefix, or `run --name` name. Ambiguous targets fail. Commands accepting multiple targets allow space- or comma-separated values; `--group` selects sessions tagged with `run --group NAME`.
 

@@ -88,7 +88,7 @@ pub fn notice(sid: str, title: str, level: Severity = .Info, description: str = 
 
 priv fn acp_tool_kind(name: str) -> str {
     match name {
-        "Read" | "LookAt" | "ListPeers" | "ReadBoard" => "read"
+        "Read" | "LookAt" => "read"
         "Edit" | "Write" | "apply_patch" => "edit"
         "Bash" | "ManageShell" => "execute"
         "WebSearch" => "search"

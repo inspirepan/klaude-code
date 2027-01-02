@@ -106,16 +106,13 @@ test "swarm gates tool injection, adds single/n/sharded workers, and supports ti
 
         let before_model = live.chats[0].prepared(live.settings.config)?
         assert !json.bool(before_model, "swarm_active")
-        assert !live.chats[0].run.prompt.tools.any({ t => json.str(t, "name") == "Swarm" })
-
-        assert live.swarm_activate(0, "build feature") == ""
-        let after_model = live.chats[0].prepared(live.settings.config)?
-        assert json.bool(after_model, "swarm_active")
         assert live.chats[0].run.prompt.tools.any({ t => json.str(t, "name") == "Swarm" })
         assert live.chats[0].run.prompt.system.contains("Swarm")
 
         let title_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"title","title":"Core Build","goal":"Ship v1"}"#))
         assert json.str(title_res, "status") == "success"
+        let after_model = live.chats[0].prepared(live.settings.config)?
+        assert json.bool(after_model, "swarm_active")
 
         let models_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"models"}"#))
         assert json.str(models_res, "output_text").contains("alpha@test")
@@ -347,13 +344,13 @@ test "swarm handles ACP /swarm activation, unread reminders, @all wakeups, and s
         let prompt_req = json.parse(r#"{"sessionId":"root0000000000000000000000000004","prompt":[{"type":"text","text":"/swarm ship acp"}]}"#)
         let resp = acp_submit(mut live, mut locks, 0, json.u(1), prompt_req)
         assert resp.is_null()
-        assert json.bool(live.chats[0].session.meta, "swarm_active")
-        assert live.chats[0].jobs.swarm.goal == "ship acp"
+        assert !json.bool(live.chats[0].session.meta, "swarm_active")
         assert !live.chats[0].inbox.steer.is_empty()
         assert live.chats[0].inbox.steer[0].input.text.contains("ship acp")
 
         let add_res = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"alpha","brief":"Do alpha"}"#))
         assert json.str(add_res, "status") == "success"
+        assert json.bool(live.chats[0].session.meta, "swarm_active")
         let add_res2 = live.swarm_tool(mut locks, 0, json.parse(r#"{"action":"add","name":"beta","brief":"Do beta"}"#))
         assert json.str(add_res2, "status") == "success"
 

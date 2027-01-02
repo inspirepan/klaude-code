@@ -3,9 +3,6 @@ namespace runtime
 pub enum Retired { Search(retrieval.Task), Read(u64) }
 
 pub struct SessionJobs {
-    pub team: Vec<str> = []
-    pub board: TeamBoard = TeamBoard {}
-    pub board_announced: u64 = 0
     pub swarm: SwarmRuntime = SwarmRuntime {}
     pub swarm_announced: u64 = 0
     pub swarm_posted_turn: bool = false

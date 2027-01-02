@@ -400,8 +400,6 @@ priv fn acp_submit(mut live: Live, mut locks: sessions.Locks, i: u64, id: std.js
             if key != "" { live.chats[i].record("CommandReceiptEntry", json.obj([("acp_key", json.s(key)), ("id", json.s(mid))])) }
             return acp.ok(id, json.obj([("messageId", json.s(mid))]))
         }
-        let act_err = live.swarm_activate(i, goal)
-        if act_err != "" { return acp.acp_error(id, -32603, act_err) }
         let prompt_text = prompts.swarm_coordinator(goal)
         input.text = prompt_text.clone()
         input.parts = [acp.text_block(prompt_text)]

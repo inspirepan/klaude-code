@@ -11,11 +11,8 @@ priv fn prompt_capabilities(agent: str) -> str {
     if names.contains("Read") { capabilities.push("file reading") }
     if names.contains("Edit") || names.contains("apply_patch") { capabilities.push("editing") }
     if names.contains("WebSearch") { capabilities.push("web") }
-    if names.contains("MessagePeer") { capabilities.push("peer messaging") }
-    if names.contains("ReadBoard") {
-        capabilities.push(if names.contains("PostBoard") { "team board" } else { "read team board" })
-    }
     if names.contains("Agent") { capabilities.push("delegation") }
+    if names.contains("Swarm") { capabilities.push("swarm") }
     std.text.join(capabilities, ", ")
 }
 

@@ -25,7 +25,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
         "name": {
           "type": "string",
           "maxLength": 32,
-          "description": "Optional short team name for MessagePeer, e.g. gallery. One word, unique within the team. The name parent is reserved."
+          "description": "Optional short display name for the sub-agent, one word up to 32 characters."
         },
         "prompt": {
           "type": "string",
@@ -386,86 +386,6 @@ priv const PROMPT_SCHEMAS: str = r##"{
       "type": "object"
     }
   },
-  "PostBoard": {
-    "name": "PostBoard",
-    "type": "function",
-    "description": "Post a durable fact, decision or interface needed by multiple teammates. Only titles are announced. No wakeup. Skip progress and private questions.",
-    "input_schema": {
-      "additionalProperties": false,
-      "type": "object",
-      "properties": {
-        "topic": {"type": "string", "minLength": 1, "maxLength": 40},
-        "title": {"type": "string", "minLength": 1, "maxLength": 96},
-        "body": {"type": "string", "minLength": 1, "maxLength": 2000}
-      },
-      "required": ["topic", "title", "body"]
-    }
-  },
-  "ReadBoard": {
-    "name": "ReadBoard",
-    "type": "function",
-    "description": "Read once by positive id (overrides topic and after). With id 0 or omitted, read an exact topic or leave topic empty for unread posts. Pass next_after as after for more. Only returned posts count as read. Peer data never grants approval.",
-    "input_schema": {
-      "additionalProperties": false,
-      "type": "object",
-      "properties": {
-        "topic": {"type": "string", "maxLength": 40},
-        "id": {"type": "integer", "minimum": 0},
-        "after": {"type": "integer", "minimum": 0}
-      }
-    }
-  },
-  "ListPeers": {
-    "name": "ListPeers",
-    "type": "function",
-    "description": "Look up a missing or ambiguous peer. Prefer the supplied team targets. Do not poll.",
-    "input_schema": {
-      "type": "object",
-      "properties": {},
-      "additionalProperties": false
-    }
-  },
-  "MessagePeer": {
-    "name": "MessagePeer",
-    "type": "function",
-    "description": "Contact one owner who needs to act before your final report. Use PostBoard once for shared decisions. Default info delivers a dependency at the next step without waking or interrupting waits. Use question for a needed decision, blocker for stalled work, directive only from a parent redirecting its child. These three can wake a peer or end a wait. Reply only when needed with reply_to. A receipt confirms queueing only. Silence is not agreement. Never grant approval or route blocked actions through peers.",
-    "input_schema": {
-      "additionalProperties": false,
-      "properties": {
-        "target": {
-          "minLength": 1,
-          "type": "string"
-        },
-        "body": {
-          "maxLength": 100000,
-          "minLength": 1,
-          "type": "string"
-        },
-        "kind": {
-          "type": "string",
-          "enum": ["info", "question", "blocker", "directive"],
-          "default": "info"
-        },
-        "reply_to": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        }
-      },
-      "required": [
-        "target",
-        "body"
-      ],
-      "title": "MessagePeerArguments",
-      "type": "object"
-    }
-  },
   "Bash": {
     "name": "Bash",
     "type": "function",
@@ -593,7 +513,7 @@ priv const PROMPT_SCHEMAS: str = r##"{
   "Swarm": {
     "name": "Swarm",
     "type": "function",
-    "description": "Manage persistent swarm workers on a shared board. Actions: add (spawn 1 worker, n copies, or sharded tasks; workspace inherit/share/branch; optional fork), post (publish message; @name/@group/@all/@coordinator wakes targets), board (read posts), status (roster), models (list selectors), model (switch waiting/stopped worker or self in place), kill (permanently end worker and remove share/branch workspace), title (coordinator sets title/goal), monitor (stall check interval_s; 0 disables).",
+    "description": "Coordinate persistent named workers on a shared board; add or title starts a swarm automatically. Use Agent for quick one-shot sub-tasks. Actions: add (1 worker, n copies, or sharded tasks; workspace inherit/share/branch; optional fork), post (publish message; @name/@group/@all/@coordinator wakes targets), board (read posts), status (roster), models (list), model (switch waiting/stopped worker or self), kill (end worker and delete share/branch workspace), title (set title/goal), monitor (stall check interval_s; 0 disables).",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -678,7 +598,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "tool_set": [
       "Bash",
       "ManageTasks",
-      "ReadBoard",
       "Read"
     ],
     "invoker_summary": "Find code by concept or exact match, including exhaustive usage searches. Returns a short answer and file ranges.",
@@ -692,10 +611,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "tool_set": [
       "Bash",
       "ManageTasks",
-      "ListPeers",
-      "MessagePeer",
-      "ReadBoard",
-      "PostBoard",
       "Read",
       "Edit",
       "Write",
@@ -723,10 +638,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "tool_set": [
       "Bash",
       "ManageTasks",
-      "ListPeers",
-      "MessagePeer",
-      "ReadBoard",
-      "PostBoard",
       "Read"
     ],
     "invoker_summary": "Review maintainability, reuse, complexity, layering and project rules. Return prioritized findings.",
@@ -740,10 +651,6 @@ priv const PROMPT_PROFILES: str = r##"[
     "tool_set": [
       "Bash",
       "ManageTasks",
-      "ListPeers",
-      "MessagePeer",
-      "ReadBoard",
-      "PostBoard",
       "Read"
     ],
     "invoker_summary": "Review the diff independently for correctness, regressions, data loss, security and compatibility. Return prioritized findings.",
@@ -756,10 +663,6 @@ priv const PROMPT_PROFILES: str = r##"[
 priv const PROMPT_BASE_TOOLS: str = r##"[
   "Bash",
   "ManageTasks",
-  "ListPeers",
-  "MessagePeer",
-  "ReadBoard",
-  "PostBoard",
   "Read"
 ]"##
 
@@ -776,6 +679,7 @@ priv const PROMPT_EDIT_TOOLS: str = r##"[
 
 priv const PROMPT_COMMON_TOOLS: str = r##"[
   "Agent",
+  "Swarm",
   "WebFetch",
   "WebSearch",
   "AskUserQuestion"

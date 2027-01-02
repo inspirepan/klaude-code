@@ -66,8 +66,6 @@ pub fn Live.tick(mut live: Live, mut locks: sessions.Locks) needs { Engine } {
                         if live.chats[i].link.auth.is_none() {
                             live.check_config(true)
                             if live.chats[i].run.purpose == .Reply {
-                                live.update_team(i)
-                                live.board_reminder(i)
                                 live.swarm_reminder(i)
                             }
                         }

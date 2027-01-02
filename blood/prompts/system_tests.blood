@@ -11,9 +11,9 @@ test "prompts route editing, vision, delegation and unattended roles" {
     assert forked.contains("AskUserQuestion") && child.contains("AskUserQuestion")
     assert !json.str(profile("general-purpose"), "invoker_summary").contains("cannot ask")
     let finder = tool_names(gpt, "finder")
-    assert finder.len() == 4 && finder.contains("Bash") && finder.contains("ManageTasks") && finder.contains("Read")
-    assert finder.contains("ReadBoard") && !finder.contains("PostBoard")
-    assert child.contains("ReadBoard") && child.contains("PostBoard")
+    assert finder.len() == 3 && finder.contains("Bash") && finder.contains("ManageTasks") && finder.contains("Read")
+    assert !finder.contains("Swarm") && !child.contains("Swarm")
+    assert main.contains("Swarm") && !forked.contains("Swarm")
     json.set(mut gpt, "model_id", json.s("gpt-6.3-astra"))
     json.set(mut gpt, "supports_vision", json.b(false))
     json.set(mut gpt, "allow_user_interaction", json.b(false))
@@ -34,14 +34,13 @@ test "prompts route editing, vision, delegation and unattended roles" {
 test "tool strategy mentions only available capabilities" {
     for role in ["general-purpose", "general-purpose-fork-context"] {
         let strategy = tool_strategy(tool_names(.Null, role))
-        assert strategy.contains("MessagePeer") && !strategy.contains("Agent")
+        assert !strategy.contains("Agent") && !strategy.contains("Swarm")
         assert !strategy.contains("ManageTasks") && strategy.contains(PROMPT_EDIT_VALIDATION_LOOP_INST)
     }
     assert tool_strategy(["Read"]) == ""
     assert tool_strategy(["Agent"]).contains("Agent")
     assert tool_strategy(["Swarm"]).contains("Swarm")
-    assert !tool_names(.Null, "main").contains("Swarm")
-    assert tool_names(json.obj([("swarm_active", json.b(true))]), "main").contains("Swarm")
+    assert tool_names(.Null, "main").contains("Swarm")
     assert tool_names(json.obj([("swarm_active", json.b(true))]), "general-purpose").contains("Swarm")
     assert swarm_coordinator("ship feature").contains("ship feature")
     assert !tool_strategy(["Read", "Agent"]).contains(PROMPT_EDIT_VALIDATION_LOOP_INST)
@@ -73,7 +72,7 @@ test "prompts load Markdown resources and substitute all placeholders" {
     provide { std.sys.Host } {
         let model = json.obj([("model_id", json.s("gpt-5.4")), ("baseline_date", json.s("2026-01-02"))])
         let schemas = prompt_tools(model, "")
-        assert schemas.len() == 13
+        assert schemas.len() == 10
         for schema in schemas {
             assert json.get(schema, "input_schema").is_object()
             let description = json.str(schema, "description")
@@ -101,7 +100,7 @@ test "prompts load Markdown resources and substitute all placeholders" {
         assert system.contains("Current directory is a jj repo")
         let finder = system_prompt(model, "finder", home, work)
         assert finder.contains("Workspace root: ") && finder.contains(PROMPT_SUB_AGENT_RESULT_PROMPT)
-        assert !finder.contains("project addendum") && !finder.contains("MessagePeer")
+        assert !finder.contains("project addendum") && !finder.contains("Swarm")
         let parts = kc.llm_system_parts(finder)
         assert parts.len() == 2 && !parts[0].contains(work) && parts[1].contains(work)
     }

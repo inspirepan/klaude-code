@@ -76,60 +76,62 @@ async function quietFinish(c, permSid, stream, postId, body, finalText = "done")
   after.finish(finalText);
 }
 
-test("/swarm activates swarm mode, gates the Swarm tool, and persists title, models, status and monitor", async t => {
+test("Swarm is always available without /swarm, auto-activates on use, and /swarm acts as a coordinator prompt", async t => {
   const c = await fixture(t);
-  const normal = await c.session();
-  await c.reply(c.prompt(normal, "regular prompt"));
-  const normalReq = await c.model();
-  assert.equal(toolNames(normalReq).includes("Swarm"), false);
-  normalReq.finish("normal-reply");
-  await c.idle(normal);
-
-  const sid = await c.session();
-  const commands = c.updates(sid, "available_commands_update").flatMap(u => u.availableCommands ?? []);
-  assert.ok(commands.some(cmd => cmd.name === "swarm"));
-
-  await c.reply(c.prompt(sid, "/swarm ship swarm feature"));
-  const first = await c.model();
-  assert.equal(toolNames(first).includes("Swarm"), true);
-  const swarmDef = first.body.tools.find(tool => tool.function.name === "Swarm");
+  const direct = await c.session();
+  await c.reply(c.prompt(direct, "coordinate two parallel checks"));
+  const directReq = await c.model();
+  assert.equal(toolNames(directReq).includes("Swarm"), true);
+  assert.equal(toolNames(directReq).some(n => ["PostBoard", "ReadBoard", "ListPeers", "MessagePeer"].includes(n)), false);
+  const swarmDef = directReq.body.tools.find(tool => tool.function.name === "Swarm");
   assert.deepEqual(swarmDef.function.parameters.properties.action.enum, [
     "add", "post", "board", "status", "models", "model", "kill", "title", "monitor",
   ]);
-  assert.match(messages(first), /ship swarm feature/);
-  assert.equal(readSwarm(c, sid).active, true);
-  assert.equal(readSwarm(c, sid).goal, "ship swarm feature");
+  assert.equal(existsSync(c.sessionPath(direct, "swarm.json")), false);
 
-  const titled = await invoke(c, sid, first, swarm("t1", { action: "title", title: "Release v2", goal: "Ship v2 cleanly" }));
-  assert.match(receipt(titled, "t1"), /Release v2/);
-  assert.equal(readSwarm(c, sid).title, "Release v2");
-  assert.equal(readSwarm(c, sid).goal, "Ship v2 cleanly");
-
-  const listed = await invoke(c, sid, titled, swarm("m1", { action: "models" }));
+  const listed = await invoke(c, direct, directReq, swarm("m1", { action: "models" }));
   assert.match(receipt(listed, "m1"), /local@fixture/);
   assert.match(receipt(listed, "m1"), /tiny@fixture/);
+  assert.equal(existsSync(c.sessionPath(direct, "swarm.json")), false);
 
-  const monOn = await invoke(c, sid, listed, swarm("mon1", { action: "monitor", interval_s: 45 }));
+  const titled = await invoke(c, direct, listed, swarm("t1", { action: "title", title: "Release v2", goal: "Ship v2 cleanly" }));
+  assert.match(receipt(titled, "t1"), /Release v2/);
+  assert.equal(readSwarm(c, direct).active, true);
+  assert.equal(readSwarm(c, direct).title, "Release v2");
+  assert.equal(readSwarm(c, direct).goal, "Ship v2 cleanly");
+
+  const monOn = await invoke(c, direct, titled, swarm("mon1", { action: "monitor", interval_s: 45 }));
   assert.match(receipt(monOn, "mon1"), /45s/);
-  assert.equal(readSwarm(c, sid).monitor_interval_s, 45);
+  assert.equal(readSwarm(c, direct).monitor_interval_s, 45);
 
-  const monOff = await invoke(c, sid, monOn, swarm("mon2", { action: "monitor", interval_s: 0 }));
+  const monOff = await invoke(c, direct, monOn, swarm("mon2", { action: "monitor", interval_s: 0 }));
   assert.match(receipt(monOff, "mon2"), /disabled/i);
-  assert.equal(readSwarm(c, sid).monitor_interval_s, 0);
+  assert.equal(readSwarm(c, direct).monitor_interval_s, 0);
 
-  const st = await invoke(c, sid, monOff, swarm("s1", { action: "status" }));
+  const st = await invoke(c, direct, monOff, swarm("s1", { action: "status" }));
   assert.match(receipt(st, "s1"), /Swarm: Release v2/);
   assert.match(receipt(st, "s1"), /Ship v2 cleanly/);
   assert.match(receipt(st, "s1"), /Members: none/);
   st.finish("ready");
-  await c.idle(sid);
+  await c.idle(direct);
 
   const from = c.frames.length;
-  await c.reply(c.prompt(sid, "/swarm status"));
+  await c.reply(c.prompt(direct, "/swarm status"));
   const notice = await c.wait("swarm status notice", () =>
-    c.updates(sid, "notice", from).find(u => /Swarm active: 0 member\(s\)/.test(u.text ?? u.body ?? JSON.stringify(u))));
+    c.updates(direct, "notice", from).find(u => /Swarm active: 0 member\(s\)/.test(u.text ?? u.body ?? JSON.stringify(u))));
   assert.ok(notice);
   assert.equal(c.requests.length, 0);
+
+  const sid = await c.session();
+  const commands = c.updates(sid, "available_commands_update").flatMap(u => u.availableCommands ?? []);
+  assert.ok(commands.some(cmd => cmd.name === "swarm"));
+  await c.reply(c.prompt(sid, "/swarm ship swarm feature"));
+  const first = await c.model();
+  assert.equal(toolNames(first).includes("Swarm"), true);
+  assert.match(messages(first), /ship swarm feature/);
+  assert.equal(existsSync(c.sessionPath(sid, "swarm.json")), false);
+  first.finish("planned");
+  await c.idle(sid);
 });
 
 test("share and branch workspaces stay isolated, persist across waiting, auto-post once, and clean up on kill", async t => {

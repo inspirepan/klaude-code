@@ -13,7 +13,7 @@ priv enum ToolPolicy { Serial, Shared, Parallel }
 priv fn tool_policy(name: str) -> ToolPolicy {
     match name {
         "Read" | "LookAt" | "WebSearch" | "WebFetch" => .Parallel
-        "Agent" | "ManageTasks" | "ListPeers" | "MessagePeer" => .Shared
+        "Agent" | "ManageTasks" => .Shared
         _ => .Serial
     }
 }
@@ -156,12 +156,7 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
             let cmd = tasks.parse_tool(args, name == "ManageShell") catch { err => return .Ready(tasks.tool_result(.Error(err.message.clone()))) }
             return live.manage_tool(mut locks, i, move cmd)
         }
-        "ReadBoard" | "PostBoard" => live.board_tool(i, name, args),
         "Swarm" => live.swarm_tool(mut locks, i, args),
-        "ListPeers" | "MessagePeer" => {
-            let sender = live.chats[i].session.id.clone()
-            live.peer_tool(sender, name, args)
-        },
         "LookAt" => return live.chats[i].vision_request(args, live.settings.config),
         "WebSearch" | "WebFetch" => return .Search(retrieval.start(name, args, live.settings.config, live.home)),
         _ => return live.chats[i].local_tool(name, args),
