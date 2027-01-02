@@ -64,6 +64,14 @@ priv fn tui_paint(theme: TuiTheme, tone: TuiTone, s: str) -> str {
     "${tui_sgr(theme, tone)}$s\x1b[0m"
 }
 
+priv fn tui_selection_sgr(theme: TuiTheme) -> str {
+    match theme {
+        .Light => "\x1b[48;2;180;213;254m"
+        .Dark => "\x1b[48;2;38;79;120m"
+        .Plain => "\x1b[7m"
+    }
+}
+
 priv fn tui_plain(s: str) -> str {
     if !s.contains("\x1b") { return s.clone() }
     let raw = std.bytes.Bytes.new()

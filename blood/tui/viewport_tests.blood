@@ -16,15 +16,91 @@ test "split SGR mouse reports and modified navigation use cell coordinates" {
 }
 
 test "selection includes complete graphemes and excludes ANSI in either drag direction" {
-    let view = TuiViewport { page: 3, rows: [tui_paint(.Dark, .Green, "x中é"), "👩‍💻!"] }
+    let green = tui_paint(.Dark, .Green, "x中é")
+    let view = TuiViewport { page: 3, rows: [green.clone(), "👩‍💻!"] }
     tui_mouse(mut view, 0, 1, 1, false)
+    assert !tui_has_selection(view) && tui_selected_text(view) == "" && tui_view_line(view, 0, .Dark) == green
     tui_mouse(mut view, 32, 2, 0, false)
     tui_mouse(mut view, 0, 2, 0, true)
     assert tui_selected_text(view) == "中é\n👩‍💻"
-    assert tui_view_line(view, 0) == "x\x1b[7m中é\x1b[0m"
+    assert tui_view_line(view, 0) == "${tui_sgr(.Dark, .Green)}x\x1b[7m中é\x1b[0m"
+    assert tui_view_line(view, 0, .Dark) == "${tui_sgr(.Dark, .Green)}x${tui_selection_sgr(.Dark)}中é\x1b[0m"
     tui_mouse(mut view, 0, 1, 1, false)
     tui_mouse(mut view, 0, 1, 1, true)
-    assert tui_selected_text(view) == ""
+    assert tui_selected_text(view) == "" && view.selection is .None
+}
+
+test "blank area below content and mouse press do not select or recolor transcript rows" {
+    provide { std.sys.MemFs } {
+        let ui = new("", "/work", "main")
+        ui.screen.size = TuiSize { cols: 60, rows: 16 }
+        ui.viewport.active = true
+        ui.style.theme = .Light
+        history(mut ui, json.items(json.parse(r#"[
+            {"type":"user","text":"nihao"},
+            {"type":"recap","text":"目前还没有具体任务。请告诉我接下来想处理什么。"}
+        ]"#)))
+        let _ = tui_alt_frame(mut ui, 1)
+        let last = tui_view_height(ui.viewport) - 1
+        let original = tui_view_text(ui.viewport, last)
+        let blank = last + 4
+        assert blank < ui.viewport.page
+
+        tui_mouse(mut ui.viewport, 0, 18, blank, false)
+        assert !tui_has_selection(ui.viewport) && tui_view_line(ui.viewport, last, .Light) == original
+        tui_mouse(mut ui.viewport, 32, 32, blank, false)
+        assert !tui_has_selection(ui.viewport) && tui_selected_text(ui.viewport) == ""
+        assert tui_view_line(ui.viewport, last, .Light) == original
+        tui_mouse(mut ui.viewport, 0, 32, blank, true)
+        assert ui.viewport.selection is .None
+
+        tui_mouse(mut ui.viewport, 0, 10, last, false)
+        assert !tui_has_selection(ui.viewport) && tui_view_line(ui.viewport, last, .Light) == original
+        assert !tui_footer_status(ui, 60).contains("selection")
+        tui_mouse(mut ui.viewport, 0, 10, last, true)
+        assert ui.viewport.selection is .None
+
+        tui_mouse(mut ui.viewport, 0, 18, blank, false)
+        tui_mouse(mut ui.viewport, 32, 24, last, false)
+        tui_mouse(mut ui.viewport, 0, 24, last, true)
+        assert tui_selected_text(ui.viewport).ends_with("处理什么。")
+
+        let rendered = tui_view_line(ui.viewport, last, .Light)
+        assert rendered.contains(tui_sgr(.Light, .Yellow)) && rendered.contains(tui_sgr(.Light, .BoldYellow))
+        assert rendered.contains(tui_selection_sgr(.Light)) && tui_plain(rendered) == tui_plain(original)
+
+        tui_mouse(mut ui.viewport, 0, 20, 0, false)
+        tui_mouse(mut ui.viewport, 32, 40, 0, false)
+        assert !tui_has_selection(ui.viewport) && tui_view_line(ui.viewport, 0, .Light) == tui_view_text(ui.viewport, 0)
+        tui_mouse(mut ui.viewport, 0, 40, 0, true)
+        assert ui.viewport.selection is .None
+
+        tui_mouse(mut ui.viewport, 0, 2, 0, false)
+        tui_mouse(mut ui.viewport, 32, 5, 0, false)
+        tui_mouse(mut ui.viewport, 0, 5, 0, true)
+        assert tui_selected_text(ui.viewport) == "nih"
+        let user_line = tui_view_line(ui.viewport, 0, .Light)
+        assert user_line.contains("${tui_selection_sgr(.Light)}nih\x1b[0m${tui_sgr(.Light, .User)}ao")
+    }
+}
+
+test "dragging past the viewport selects visible lines cleanly without stray newlines" {
+    let view = TuiViewport { page: 2, rows: ["first", "", "third", "hidden"] }
+    tui_mouse(mut view, 0, 2, 0, false)
+    tui_mouse(mut view, 32, 1, 5, false)
+    tui_mouse(mut view, 0, 1, 5, true)
+    assert tui_selected_text(view) == "rst"
+
+    view.page = 5
+    tui_mouse(mut view, 0, 2, 0, false)
+    tui_mouse(mut view, 32, 0, 4, false)
+    tui_mouse(mut view, 0, 0, 4, true)
+    assert tui_selected_text(view) == "rst\n\nthird\nhidden"
+
+    tui_mouse(mut view, 0, 20, 0, false)
+    tui_mouse(mut view, 32, 3, 2, false)
+    tui_mouse(mut view, 0, 3, 2, true)
+    assert tui_selected_text(view) == "thi"
 }
 
 test "stable rows and the scroll anchor survive stream growth and a resize" {

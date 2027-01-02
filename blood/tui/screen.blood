@@ -174,7 +174,7 @@ priv fn tui_workspace(ui: Tui, width: u64) -> str {
 
 priv fn tui_footer_status(ui: Tui, width: u64) -> str {
     let theme = ui.style.theme
-    if ui.viewport.selection is .Some(_) {
+    if tui_has_selection(ui.viewport) {
         let keys = tui_copy_keys(ui)
         let full = "selection · $keys to copy · esc to clear"
         return tui_paint(theme, .Grey, if tui_width(full) <= width { full } else { "$keys copy · esc clear" })

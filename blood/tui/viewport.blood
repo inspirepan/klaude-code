@@ -84,21 +84,49 @@ priv fn tui_selection_order(selection: TuiSelection) -> (TuiPoint, TuiPoint) {
     if a.row > b.row || (a.row == b.row && a.col > b.col) { (b, a) } else { (a, b) }
 }
 
-priv fn tui_selection_offsets(text: str, row: u64, selection: TuiSelection) -> (u64, u64) {
+priv fn tui_selection_cols(row: u64, selection: TuiSelection) -> Option<(u64, u64)> {
     let (from, to) = tui_selection_order(selection)
-    if row < from.row || row > to.row { return (0, 0) }
+    if from == to || row < from.row || row > to.row { return .None }
     let left = if row == from.row { from.col } else { 0 }
     let right = if row == to.row { to.col } else { std.u64.MAX }
+    if left >= right { return .None }
+    .Some((left, right))
+}
+
+priv fn tui_selection_offsets(text: str, row: u64, selection: TuiSelection) -> (u64, u64) {
+    let .Some((left, right)) = tui_selection_cols(row, selection) else { return (0, 0) }
     let at = 0u64
     let col = 0u64
     let start = text.len()
-    while at < text.len() && col <= right {
+    let finish = 0u64
+    while at < text.len() && col < right {
         let end = text.next_grapheme(at)
-        col += std.text.grapheme_width(text[at..end])
-        if col > left && start == text.len() { start = at }
+        let next_col = col + std.text.grapheme_width(text[at..end])
+        if next_col > left && start == text.len() { start = at }
+        if start != text.len() { finish = end }
+        col = next_col
         at = end
     }
-    (tui_min(start, at), at)
+    if start < finish { (start, finish) } else { (0, 0) }
+}
+
+priv fn tui_selection_bounds(view: TuiViewport, selection: TuiSelection) -> (u64, u64) {
+    let (a, b) = tui_selection_order(selection)
+    let height = tui_view_height(view)
+    if a == b || a.row >= height { return (0, 0) }
+    let end = if b.row > a.row && b.col == 0 { tui_min(b.row, height) } else { tui_min(b.row.saturating_add(1), height) }
+    (a.row, end)
+}
+
+priv fn tui_has_selection(view: TuiViewport) -> bool {
+    let .Some(selection) = view.selection else { return false }
+    let (first, last) = tui_selection_bounds(view, selection)
+    for i in first..last {
+        let text = tui_plain(tui_view_text(view, i)).trim_end()
+        let (start, end) = tui_selection_offsets(text, i, selection)
+        if end > start { return true }
+    }
+    false
 }
 
 priv fn tui_view_text(view: TuiViewport, i: u64) -> str {
@@ -111,26 +139,96 @@ priv fn tui_view_text(view: TuiViewport, i: u64) -> str {
 
 priv fn tui_selected_text(view: TuiViewport) -> str {
     let .Some(selection) = view.selection else { return "" }
-    let (a, b) = tui_selection_order(selection)
+    let (first, last) = tui_selection_bounds(view, selection)
     let lines: Vec<str> = []
-    for i in a.row..tui_min(b.row.saturating_add(1), tui_view_height(view)) {
-        let text = tui_plain(tui_view_text(view, i))
+    let kept = 0u64
+    for i in first..last {
+        let text = tui_plain(tui_view_text(view, i)).trim_end()
         let (start, end) = tui_selection_offsets(text, i, selection)
-        lines.push(text[start..end].trim_end())
+        if lines.is_empty() && start == end { continue }
+        lines.push(text[start..end].clone())
+        if end > start { kept = lines.len() }
     }
+    lines.truncate(kept)
     std.text.join(lines, "\n")
 }
 
-priv fn tui_view_line(view: TuiViewport, i: u64) -> str {
-    let row = tui_view_text(view, i)
-    if view.selection is .Some(selection) {
-        let text = tui_plain(row)
-        let (from, to) = tui_selection_offsets(text, i, selection)
-        if to > from {
-            return "${text[0..from]}\x1b[7m${text[from..to]}\x1b[0m${text[to..]}"
+priv fn tui_highlight_cols(row: str, left: u64, right: u64, theme: TuiTheme) -> str {
+    let limit = tui_min(right, std.text.str_width(tui_plain(row).trim_end()))
+    if left >= limit { return row.clone() }
+    let mark = tui_selection_sgr(theme)
+    let out = ""
+    let sgr = ""
+    let at = 0u64
+    let col = 0u64
+    let in_mark = false
+    let mark_fresh = false
+    let highlighted = false
+    while at < row.len() {
+        if row.byte(at) == 27 {
+            let end = tui_max(at + 1, ansi.sequence_end(row, at))
+            let seq = row[at..end]
+            if seq.starts_with("\x1b[") && seq.ends_with("m") {
+                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                    sgr = ""
+                    out.push(seq)
+                    in_mark = false
+                    mark_fresh = false
+                } else {
+                    if in_mark && col >= limit {
+                        out.push("\x1b[0m")
+                        out.push(sgr)
+                        in_mark = false
+                        mark_fresh = false
+                    }
+                    sgr.push(seq)
+                    out.push(seq)
+                    if in_mark { mark_fresh = false }
+                }
+            } else {
+                out.push(seq)
+            }
+            at = end
+            continue
         }
+        let end = row.next_grapheme(at)
+        let next_col = col + std.text.grapheme_width(row[at..end])
+        let hit = next_col > left && col < limit
+        if hit {
+            if !mark_fresh {
+                out.push(mark)
+                in_mark = true
+                mark_fresh = true
+            }
+            highlighted = true
+        } else if in_mark {
+            out.push("\x1b[0m")
+            out.push(sgr)
+            in_mark = false
+            mark_fresh = false
+        }
+        out.push(row[at..end])
+        col = next_col
+        at = end
     }
-    row
+    if !highlighted { return row.clone() }
+    if in_mark { out.push("\x1b[0m") }
+    out
+}
+
+priv fn tui_view_line(view: TuiViewport, i: u64, theme: TuiTheme = .Plain) -> str {
+    let row = tui_view_text(view, i)
+    let .Some(selection) = view.selection else { return row }
+    let .Some((left, right)) = tui_selection_cols(i, selection) else { return row }
+    tui_highlight_cols(row, left, right, theme)
+}
+
+priv fn tui_mouse_point(view: TuiViewport, col: u64, row: u64) -> TuiPoint {
+    let height = tui_view_height(view)
+    if row >= view.page { return TuiPoint { row: tui_min(height, view.top + view.page), col: 0 } }
+    let doc = view.top + row
+    if doc >= height { return TuiPoint { row: height, col: 0 } }
+    TuiPoint { row: doc, col }
 }
 
 priv fn tui_mouse(mut view: TuiViewport, button: u64, col: u64, row: u64, release: bool) {
@@ -144,24 +242,21 @@ priv fn tui_mouse(mut view: TuiViewport, button: u64, col: u64, row: u64, releas
         view.selection = .None
         return
     }
-    let point = TuiPoint {
-        row: tui_min(tui_view_height(view) - 1, view.top + tui_min(row, view.page.saturating_sub(1))), col
-    }
+    let point = tui_mouse_point(view, col, row)
     if button & 32 == 0 && !release {
         view.selection = .Some(TuiSelection { anchor: point, end: point, dragging: true })
         return
     }
     if view.selection is .Some(selection) && selection.dragging {
-        if release && point == selection.anchor { view.selection = .None }
-        else {
-            view.selection = .Some(TuiSelection { anchor: selection.anchor, end: point, dragging: !release })
-        }
+        let next = TuiSelection { anchor: selection.anchor, end: point, dragging: !release }
+        view.selection = .Some(next)
+        if release && !tui_has_selection(view) { view.selection = .None }
     }
 }
 
 priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
     needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
-    if key is .Copy && (!ui.viewport.active || ui.surface != .Prompt || ui.viewport.selection is .None) { return true }
+    if key is .Copy && (!ui.viewport.active || ui.surface != .Prompt || !tui_has_selection(ui.viewport)) { return true }
     if !ui.viewport.active { return false }
     if key is .Ctrl(29) {
         ui.viewport.mouse = !ui.viewport.mouse
@@ -188,7 +283,7 @@ priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
         return true
     }
     if ui.surface != .Prompt { return false }
-    if ui.viewport.selection is .Some(_) {
+    if tui_has_selection(ui.viewport) {
         if key is .Copy | .Ctrl(3) {
             let selected = tui_selected_text(ui.viewport)
             ui.viewport.selection = .None
@@ -270,7 +365,7 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
         prompt = tui_prompt(mut ui)
     }
     let screen: Vec<str> = []
-    for i in 0..page { screen.push(tui_view_line(ui.viewport, ui.viewport.top + i)) }
+    for i in 0..page { screen.push(tui_view_line(ui.viewport, ui.viewport.top + i, ui.style.theme)) }
     for i in controls.len() - n..controls.len() { screen.push(controls[i].clone()) }
     let cursor = screen.len() + prompt.row + 1
     tui_append(mut screen, prompt.lines)
