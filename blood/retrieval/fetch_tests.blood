@@ -98,13 +98,13 @@ test "retrieval PDF is stored as bytes and cache-free, while text survives a sav
 test "retrieval public dispatch validates input and stops before any HTTP request" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed,
         kc.SystemProxy, std.sys.Process.Test, Cache.Memory } {
-        let missing = retrieval_call("WebFetch", json.obj([]), json.obj([]), "/home")
+        let missing = retrieval_execute("WebFetch", json.obj([]), json.obj([]), directory(), [])
         assert json.str(missing, "output_text") == "Invalid arguments:\n- url: Field required\nPlease fix the arguments and retry."
-        let bad = retrieval_call("WebFetch", json.obj([("url", json.s("example.com"))]), json.obj([]), "/home")
+        let bad = retrieval_execute("WebFetch", json.obj([("url", json.s("example.com"))]), json.obj([]), directory(), [])
         assert json.str(bad, "output_text") == "Invalid URL: must start with http:// or https:// (url=example.com)"
-        let local = retrieval_call("WebFetch", json.obj([("url", json.s("http://localhost/secret"))]), json.obj([]), "/home")
+        let local = retrieval_execute("WebFetch", json.obj([("url", json.s("http://localhost/secret"))]), json.obj([]), directory(), [])
         assert json.str(local, "output_text") == "Blocked by security policy: Blocked hostname: localhost (url=http://localhost/secret)"
-        let empty = retrieval_call("WebSearch", json.obj([("query", json.s("q"))]), json.obj([]), "/home")
+        let empty = retrieval_execute("WebSearch", json.obj([("query", json.s("q"))]), json.obj([]), directory(), [])
         assert json.str(empty, "output_text") == RETRIEVAL_NO_KEYS
     }
 }

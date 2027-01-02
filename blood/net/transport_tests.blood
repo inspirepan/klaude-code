@@ -17,10 +17,10 @@ test "wire lines keep UTF-8 and CRLF intact across reads" {
 
 test "invalid HTTP headers and schemes never start a transfer" {
     provide { KcIO } {
-        let bad = http_start(json.obj([("url", json.s("file:///etc/hosts"))]), .Null)
+        let bad = http_post(json.obj([("url", json.s("file:///etc/hosts"))]), .Null, "", false)
         assert bad.id == 0 && bad.done
-        let a = http_start(json.obj([("url", json.s("http://127.0.0.1")),
-            ("headers", json.obj([("Key", json.s("x\r\nOther: value"))]))]), .Null)
+        let a = http_post(json.obj([("url", json.s("http://127.0.0.1")),
+            ("headers", json.obj([("Key", json.s("x\r\nOther: value"))]))]), .Null, "", false)
         assert a.id == 0 && a.done
         KcIO.shutdown()
     }

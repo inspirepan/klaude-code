@@ -43,10 +43,6 @@ priv fn retrieval_cancelled() -> std.json.Value needs { std.sys.Clock } {
     retrieval_result("aborted", "Tool execution aborted.")
 }
 
-priv fn retrieval_or(value: str, fallback: str) -> str {
-    if value == "" { fallback.clone() } else { value.clone() }
-}
-
 priv fn retrieval_slice(text: str, start: u64, end: u64) -> str {
     if end <= start || end > text.len { return "" }
     if text.is_ascii() { return text[start..end].clone() }

@@ -20,7 +20,7 @@ priv fn cfg_search_hit(entry: std.json.Value, query: str, normalized: str, stage
     let selector = json.str(entry, "selector")
     let id = json.str(entry, "model_id")
     match stage {
-        .Name => name == query,
+        .Name => false,
         .QualifiedAlias => aliases.any { alias => "$alias@$provider" == query },
         .Alias => aliases.contains(query),
         .FoldedName => std.text.eq_fold(name, query) || std.text.eq_fold(selector, query) || std.text.eq_fold(id, query),

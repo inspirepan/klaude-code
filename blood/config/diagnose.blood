@@ -156,25 +156,3 @@ pub fn resolution_error(config: std.json.Value, pref: std.json.Value) -> str {
     }
     "Unknown model: $selector"
 }
-
-pub fn model_warnings(config: std.json.Value) -> Vec<str> {
-    if json.has(config, "error") { return [json.str(config, "error")] }
-    let warnings: Vec<str> = []
-    let roles: Vec<str> = ["main_model", "fast_model", "compact_model"]
-    for role in model_roles() { roles.push("sub_agent_models.$role") }
-    for role in roles {
-        let pref = role_preference(config, role)
-        if pref.is_null() && role != "main_model" { continue }
-        if cfg_has_removed(pref) { return [cfg_removed_error()] }
-        let detail = resolution_error(config, pref)
-        if detail == "" { continue }
-        let name = format_preference(pref)
-        if role == "main_model" {
-            if pref.is_null() { return [detail] }
-            return ["main_model '$name' could not be resolved: $detail"]
-        }
-        if pref == role_preference(json.get(config, "_builtin"), role) { continue }
-        warnings.push("$role '$name' is unavailable ($detail); using the main model. Run `klaude config` to update it.")
-    }
-    warnings
-}

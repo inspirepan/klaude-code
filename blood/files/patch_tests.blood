@@ -1,5 +1,11 @@
 namespace files
 
+priv fn file_call(name: str, args: std.json.Value, work_dir: str, mut tracker: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let summary = empty_summary()
+    call_session(name, args, work_dir, "", mut tracker, mut summary)
+}
+
 priv fn file_test_patch(body: str) -> std.json.Value {
     json.s("*** Begin Patch\n$body\n*** End Patch")
 }

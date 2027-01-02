@@ -1,6 +1,6 @@
 import type {
-  ConversationLocation, ConversationNode, ConversationPromptSnapshot, PartialAssistant,
-  RequestView, RunningToolCall, TrajectoryAnnotations,
+  ConversationLocation, ConversationNode, ConversationPromptSnapshot,
+  RequestView, TrajectoryAnnotations,
 } from '../contract/index.ts'
 
 export interface TrajectorySnapshot {
@@ -8,7 +8,5 @@ export interface TrajectorySnapshot {
   readonly eventLocations: ReadonlyMap<number, ConversationLocation>
   readonly requests: readonly RequestView[]
   readonly callSchemas: ReadonlyMap<string, ConversationPromptSnapshot['tools'][number]>
-  readonly partial: PartialAssistant | null
-  readonly runningCalls: readonly RunningToolCall[]
   readonly annotations?: TrajectoryAnnotations
 }

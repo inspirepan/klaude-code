@@ -88,7 +88,7 @@ test "every builtin declares a closed object with explicit required arguments" {
         let required = json.parse(r#"{
             "Agent":["description","prompt"],"AskUserQuestion":["questions"],"apply_patch":["patch"],
             "Edit":["file_path","old_string","new_string"],"LookAt":["file_path","question"],"Read":["file_path"],
-            "Write":["file_path","content"],"Handoff":["goal"],"ManageTasks":["action"],
+            "Write":["file_path","content"],"ManageTasks":["action"],
             "PostBoard":["topic","title","body"],"ReadBoard":[],"ListPeers":[],"MessagePeer":["target","body"],
             "Bash":["command"],"TodoWrite":["todos"],"WebFetch":["url"],"WebSearch":["query"]
         }"#)

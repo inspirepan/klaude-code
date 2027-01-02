@@ -28,20 +28,15 @@ export type {
   UserMessageNode,
   AssistantTiming,
   AssistantMessageNode,
-  SteeringMessageNode,
   ContextMessageNode,
   ToolResultNode,
   CompactionSummaryNode,
   ConversationNode,
-  RunningToolCall,
-  ToolCallBlock,
-  PartialAssistant,
 } from './records.ts'
 
 export type {
   ConversationPromptSnapshot,
   RequestPromptChange,
-  RequestPromptInspection,
   RequestView,
   RequestInspectionSnapshot,
 } from './request-inspection.ts'

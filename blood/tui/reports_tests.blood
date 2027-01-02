@@ -78,19 +78,17 @@ test "running waits stay hidden for shell tasks and failed waits remain inspecta
 
 test "live background shell completion is shown once and never replaces agent snapshots" {
     let ui = new("", "/work", "main")
-    status(mut ui, json.parse(r#"{"tasks":[{"ref":{"kind":"agent","session_id":"a"},"status":"running"}]}"#))
-    let done = json.parse(r#"{"type":"ShellTasksUpdatedEvent","data":{"session_id":"main","tasks":[
-        {"task_id":"s","session_id":"main","background":true,"command":"echo ok","status":"completed","exit_code":0},
-        {"task_id":"c","session_id":"child","background":true,"command":"child command","status":"completed"},
-        {"task_id":"f","session_id":"main","background":false,"command":"foreground","status":"completed"}]}}"#)
-    apply_event(mut ui, .Protocol(done.clone()))
-    apply_event(mut ui, .Protocol(done.clone()))
+    tasks(mut ui, [Task { task_id: "t1", session_id: "a", status: "running" }])
+    let done = shell.Snapshot { task_id: "s", session_id: "main", background: true, command: "echo ok", status: .Completed, exit_code: .Some(0) }
+    let child = shell.Snapshot { task_id: "c", session_id: "child", background: true, command: "child command", status: .Completed }
+    let fg = shell.Snapshot { task_id: "f", session_id: "main", background: false, command: "foreground", status: .Completed }
+    for snap in [done.clone(), done.clone(), child, fg] { apply_event(mut ui, .BackgroundShell(snap.clone())) }
     assert ui.tape.entries.len() == 1
     let style = TuiStyle { theme: .Plain }
-    assert tui_report_rows(ui.tape.entries[0], style) == ["  › shell   echo ok  completed · exit 0"]
+    assert tui_callback(ui.tape.entries[0], style, []) == ["  › shell   echo ok  completed · exit 0"]
     assert tui_task_status(ui) == "1 agent running"
     assert tui_can_message(ui.tasks[0])
-    assert !tui_can_message(task_from_protocol(json.parse(r#"{"ref":{"kind":"agent"},"status":"running"}"#)))
+    assert !tui_can_message(Task { task_id: "t2", status: "running" })
 }
 
 test "agent receipts contain the Markdown head, inclusive usage and per-file totals" {
@@ -152,25 +150,24 @@ test "compact file changes follow the matching run, even when two agents finish 
     assert expanded.count("first-edit") == 1 && expanded.count("second-edit") == 1
 }
 
-test "a native shell completion and its saved snapshot render identically" {
+test "a native shell completion renders identically across widths and expansion states" {
     let live = new("", "/work", "main")
-    let old = new("", "/work", "main")
     let snapshot = shell.Snapshot {
         task_id: "shell-7", session_id: "main", background: true, command: "run tests",
         status: .Failed, exit_code: .Some(2), reason: .Some("test failure"), output_expired: true,
     }
-    let data = json.obj([("tasks", json.arr([shell.snapshot_wire(snapshot)]))])
-    let wire = json.obj([("type", json.s("ShellTasksUpdatedEvent")), ("data", data)])
-    apply_event(mut old, .Protocol(wire.clone()))
     apply_event(mut live, .BackgroundShell(snapshot.clone()))
     apply_event(mut live, .BackgroundShell(snapshot.clone()))
-    apply_event(mut live, .Protocol(wire.clone()))
-    assert live.tape.entries.len() == 1 && old.tape.entries.len() == 1
+    assert live.tape.entries.len() == 1
     for width in [25u64, 80, 128] {
         for expanded in [false, true] {
             let style = TuiStyle { width, expanded, theme: .Plain }
             let rendered = tui_callback(live.tape.entries[0], style, [])
-            assert !rendered.is_empty() && rendered == tui_callback(old.tape.entries[0], style, [])
+            assert !rendered.is_empty()
+            if expanded || width >= 80 { assert rendered[0].contains("run tests") }
+            if !expanded {
+                for line in rendered { assert tui_width(line) <= width }
+            }
         }
     }
 }

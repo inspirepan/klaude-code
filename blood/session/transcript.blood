@@ -116,18 +116,11 @@ priv fn session_transcript_from(events: Vec<std.json.Value>, active: Vec<u64>, t
     std.text.join(blocks, "\n\n")
 }
 
-pub fn transcript(events: Vec<std.json.Value>, turns: i64 = -1) -> str {
-    let scan = scan(events)
-    session_transcript_from(events, scan.active, turns)
-}
-
-priv fn session_activity(events: Vec<std.json.Value>, active: Vec<u64>, streaming: str) -> std.json.Value {
+priv fn session_activity(events: Vec<std.json.Value>, active: Vec<u64>) -> std.json.Value {
     let results = Map<str, str>.new()
     let calls: Vec<std.json.Value> = []
     let assistant: Vec<std.json.Value> = []
     let last_user = ""
-    let is_streaming = !strings.trim(streaming).is_empty()
-    if is_streaming { assistant.push(json.s(streaming)) }
     let i = active.len()
     while i > 0 {
         i -= 1
@@ -168,11 +161,6 @@ priv fn session_activity(events: Vec<std.json.Value>, active: Vec<u64>, streamin
     calls.reverse()
     json.obj([
         ("last_user_message", json.s(last_user)), ("recent_tool_calls", json.arr(calls)),
-        ("recent_assistant_messages", json.arr(assistant)), ("assistant_streaming", json.b(is_streaming)),
+        ("recent_assistant_messages", json.arr(assistant)), ("assistant_streaming", json.b(false)),
     ])
-}
-
-pub fn brief(events: Vec<std.json.Value>, streaming: str = "") -> std.json.Value {
-    let scan = scan(events)
-    session_activity(events, scan.active, streaming)
 }

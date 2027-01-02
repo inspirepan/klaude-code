@@ -163,7 +163,7 @@ priv fn Live.start_tool(mut live: Live, mut locks: sessions.Locks, i: u64, index
             live.peer_tool(sender, name, args)
         },
         "LookAt" => return live.chats[i].vision_request(args, live.settings.config),
-        "WebSearch" | "WebFetch" => return .Search(retrieval.start(name, args, live.settings.config, live.home)),
+        "WebSearch" | "WebFetch" => return .Search(retrieval.start(name, args, live.settings.config)),
         _ => return live.chats[i].local_tool(name, args),
     }
     .Ready(move result)

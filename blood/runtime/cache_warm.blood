@@ -148,7 +148,7 @@ pub fn CacheWarmer.status(w: CacheWarmer, config: std.json.Value) -> flow.WarmSt
     let state: flow.WarmActivity = if reason != "" { .Inactive(reason) }
         else if w.state is .Scheduled { .Scheduled(std.f64.max(0.0, w.run.next - now)) }
         else { .Refreshing }
-    flow.WarmStatus { mode, state, idle: .Some(w.run.idle()), savings }
+    flow.WarmStatus { mode, state, savings }
 }
 
 pub fn CacheWarmer.cancel(mut w: CacheWarmer, reason: str) {

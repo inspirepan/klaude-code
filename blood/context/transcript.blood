@@ -79,9 +79,9 @@ priv fn ctx_assistant(msg: std.json.Value, compact: bool) -> str {
     std.text.join(blocks, "\n\n")
 }
 
-priv fn ctx_serialize_message(msg: std.json.Value, compact: bool, include_images: bool) -> str {
+priv fn ctx_serialize_message(msg: std.json.Value, include_images: bool) -> str {
     let role = json.str(msg, "role")
-    if role == "assistant" { return ctx_assistant(msg, compact) }
+    if role == "assistant" { return ctx_assistant(msg, false) }
     if role == "tool" {
         let output = strings.truncate(ctx_omit_images(json.str(msg, "output_text")), 4000, "...(truncated)")
         return if output.is_empty() { "" } else { "[Tool result]: $output" }
@@ -107,7 +107,7 @@ priv fn ctx_serialize_message(msg: std.json.Value, compact: bool, include_images
 pub fn serialize(messages: Vec<std.json.Value>) -> str {
     let blocks: Vec<str> = []
     for msg in messages {
-        let text = ctx_serialize_message(msg, false, false)
+        let text = ctx_serialize_message(msg, false)
         if !text.is_empty() { blocks.push(move text) }
     }
     std.text.join(blocks, "\n\n")
@@ -204,11 +204,11 @@ priv fn ctx_blocks(messages: Vec<std.json.Value>) -> Vec<CtxBlock> {
             }
             compact = .Some(ctx_assistant(msg, true))
         } else if role == "tool" {
-            let ref = refs.get(json.str(msg, "call_id")) ?? ctx_or(json.str(msg, "tool_name"), "Tool result")
+            let ref = refs.get(json.str(msg, "call_id")) ?? strings.or_else(json.str(msg, "tool_name"), "Tool result")
             compact = .Some("[$ref output omitted]")
             priority = 1
         }
-        let text = ctx_serialize_message(msg, false, true)
+        let text = ctx_serialize_message(msg, true)
         if text.is_empty() { continue }
         let tokens = ctx_block_size(text)
         blocks.push(CtxBlock { text, priority, tokens, compact, recent })

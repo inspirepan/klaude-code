@@ -60,11 +60,11 @@ priv fn tui_dialog(mut ui: Tui, size: TuiSize) -> TuiFrame {
         _ if ui.surface == .Task => tui_task_rows(ui, area)
         .Roles => tui_roles_view(ui, area)
         .Providers => tui_provider_rows(ui.picker, theme, area)
-        .Operation | .Tasks => tui_picker_rows(mut ui.picker, theme, size)
+        .Tasks => tui_picker_rows(mut ui.picker, theme, size)
         _ => tui_choice_view(ui.picker, theme, area)
     }
     if lines.len() > size.rows { lines = lines.slice(lines.len() - size.rows, lines.len()) }
-    if !(ui.picker.kind is .Operation | .Tasks) {
+    if ui.picker.kind != .Tasks {
         let margin = " ".repeat((size.cols - area.cols) / 2)
         for line in mut lines { line = "$margin$line" }
         if lines.len() + 2 <= size.rows { lines.push("") }

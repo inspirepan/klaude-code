@@ -82,7 +82,7 @@ priv fn tui_submit(mut ui: Tui, follow: bool, now: u64) -> Action
     ui.store.editing_queue = false
     if !tui_save(mut ui) { tui_toast(mut ui, "could not clear input draft", now) }
     ui.completion = TuiCompletion {}
-    ui.hint = DraftHint {}
+    ui.hint = ""
     if strings.one_of(text.trim().split_whitespace().get(0) ?? "", ["/sub-agent-model", "/subagent"]) {
         tui_message(mut ui, "Use /model and press ← to choose a role.", false)
         return .None
@@ -171,12 +171,10 @@ priv fn tui_prompt_key(mut ui: Tui, mut job: EditorJob, key: TuiKey, now: u64) -
         .Ctrl(12) => return tui_model_command(mut ui, "")
         .Ctrl(15) => {
             ui.style.expanded = !ui.style.expanded
-            json.set(mut ui.status, "expanded", json.b(ui.style.expanded))
             ui.screen.replay = true
         }
         .Ctrl(20) => {
             ui.style.details = !ui.style.details
-            json.set(mut ui.status, "show_diffs", json.b(ui.style.details))
             ui.screen.replay = true
         }
         .Ctrl(18) => {

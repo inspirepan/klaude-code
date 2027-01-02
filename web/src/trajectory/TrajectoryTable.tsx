@@ -379,7 +379,6 @@ export interface TrajectoryTableProps {
   renderImages: RenderMessageImages
   requestNumbers?: readonly TrajectoryRequestNumber[]
   turns: readonly TrajectoryTurnModel[]
-  streamingCells?: readonly TrajectoryCellProps[]
   timelineFocusIndexes?: ReadonlySet<number> | null
   searchMatchIndexes?: ReadonlySet<number> | null
   onSelectedIndexChange?: (index: number | null) => void
@@ -1758,7 +1757,6 @@ export function TrajectoryTable({
   renderImages,
   requestNumbers: sessionRequestNumbers,
   turns,
-  streamingCells = [],
   timelineFocusIndexes = null,
   searchMatchIndexes = null,
   onSelectedIndexChange,
@@ -1798,21 +1796,10 @@ export function TrajectoryTable({
   const [olderLoading, setOlderLoading] = useState(false)
   const olderLoadAnchor = useRef<OlderLoadAnchor | null>(null)
   const allRecords = useMemo(() => flattenRecords(turns), [turns])
-  const streamingCellsByIndex = useMemo(
-    () => new Map(streamingCells.map(cell => [cell.index, cell])),
-    [streamingCells],
-  )
-  const currentRecord = useCallback((record: TableRecord): TableRecord => {
-    const cell = streamingCellsByIndex.get(record.cell.index)
-    return cell === undefined ? record : { ...record, cell }
-  }, [streamingCellsByIndex])
-  const selectedTemplate = useMemo(() => selectedRecordId === null
+  const selected = useMemo(() => selectedRecordId === null
     ? undefined
     : allRecords.find(record => trajectoryRecordId(record.cell) === selectedRecordId),
   [allRecords, selectedRecordId])
-  const selected = selectedTemplate === undefined
-    ? undefined
-    : currentRecord(selectedTemplate)
   const selectedIndex = selected?.cell.index ?? null
   useEffect(() => {
     onSelectedIndexChange?.(selectedIndex)
@@ -1892,7 +1879,7 @@ export function TrajectoryTable({
       const row = projectedVirtualRows[item.index]
       if (row === undefined) return []
       return row.entries.map((entry, entryIndex) => ({
-        record: currentRecord(entry.record),
+        record: entry.record,
         position: entry.logicalIndex,
         terminalRequestBoundary:
           entry.record.cell.requestOnly === true
@@ -1901,7 +1888,7 @@ export function TrajectoryTable({
       }))
     })
     : records.map((record, position) => ({
-      record: currentRecord(record),
+      record,
       position,
       terminalRequestBoundary:
         record.cell.requestOnly === true && position === records.length - 1,
@@ -1922,13 +1909,12 @@ export function TrajectoryTable({
     ? undefined
     : sessionRequestNumbers?.find(request =>
       requestIdentity(request) === selectedRequest.identity)
-  const selectedRequestRecordTemplates = useMemo(() => selectedRequestInfo === undefined
+  const selectedRequestRecords = useMemo(() => selectedRequestInfo === undefined
     ? []
     : allRecords.filter(record =>
       record.turn === selectedRequestInfo.turn
         && record.group === selectedRequestInfo.group,
     ), [allRecords, selectedRequestInfo])
-  const selectedRequestRecords = selectedRequestRecordTemplates.map(currentRecord)
   const selectedRequestAssistant = selectedRequestRecords.find(
     record => record.cell.kind === 'message',
   )
@@ -1946,12 +1932,9 @@ export function TrajectoryTable({
   const selectedRequestToolCalls = selectedRequestRecords.filter(
     record => record.cell.kind === 'tool',
   ).length
-  const selectedRequestResultTemplate = selectedRequestInfo?.resultSeq === undefined
+  const selectedRequestResult = selectedRequestInfo?.resultSeq === undefined
     ? selectedRequestAssistant?.cell.requestOnly === true ? undefined : selectedRequestAssistant
     : allRecords.find(record => record.cell.sourceSeq === selectedRequestInfo.resultSeq)
-  const selectedRequestResult = selectedRequestResultTemplate === undefined
-    ? undefined
-    : currentRecord(selectedRequestResultTemplate)
   const selectedRequestUsage = selectedRequestInfo?.usage ?? (
     selectedRequestAssistant === undefined
       ? undefined

@@ -39,8 +39,11 @@ test "completion selection overrides metadata while other badges and path prefix
 
 test "question tabs use reverse video while the pointer and checked boxes are independently green" {
     let ui = new("", "", "main")
-    ui.question = tui_question_new(json.parse(r#"{"questions":[{"header":"One","question":"Choose","multi_select":true,
-        "options":[{"label":"A","description":"说明"},{"label":"B"}]},{"header":"Two"}]}"#))
+    ui.question = tui_form("q", [
+        .{ id: "1", header: "One", text: "Choose", multi: true,
+           options: [.{ id: "1", label: "A", description: "说明" }, .{ id: "2", label: "B", description: "" }] },
+        .{ id: "2", header: "Two", text: "", options: [] }
+    ])
     ui.question.drafts[0].checked = [1]
     let size = TuiSize { cols: 36 }
     ui.style.theme = .Light

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  AssistantBlock, AssistantMessageNode, RenderMessageImages, RequestView,
+  AssistantMessageNode, RenderMessageImages, RequestView,
 } from '../contract/index.ts'
 import type { TrajectoryTranslate } from './locales.ts'
 import {
@@ -10,10 +10,7 @@ import {
 } from './TrajectoryTable.tsx'
 import { TrajectoryToolbar } from './TrajectoryToolbar.tsx'
 import { TrajectoryTimeline } from './TrajectoryTimeline.tsx'
-import {
-  appendTrajectoryPartialLayout, deriveTrajectoryLayout,
-  type TrajectoryTurnModel,
-} from './layout.ts'
+import { deriveTrajectoryLayout } from './layout.ts'
 import {
   trajectoryTimelineFocusIndexes,
   type TrajectoryTimelineMode,
@@ -30,38 +27,6 @@ import css from './views.module.css'
 const EMPTY_TURN_IDS: ReadonlySet<number> = new Set()
 const EMPTY_RECORD_IDS: ReadonlySet<string> = new Set()
 const SEARCH_INDEX_THROTTLE_MS = 3_000
-
-function lastCellIndex(turns: readonly TrajectoryTurnModel[]): number {
-  let last = 0
-  for (const turn of turns) {
-    for (const group of turn.groups) {
-      for (const cell of group.cells) last = Math.max(last, cell.index)
-    }
-  }
-  return last
-}
-
-function timelineBlock(block: AssistantBlock): AssistantBlock {
-  switch (block.kind) {
-    case 'text': return { kind: 'text', text: '' }
-    case 'reasoning': return { kind: 'reasoning', text: '' }
-    case 'image': return block
-    case 'tool-call': return {
-      kind: 'tool-call',
-      callId: block.callId,
-      name: block.name,
-      argsRaw: '',
-    }
-    case 'other': return { kind: 'other', block: null }
-  }
-}
-
-function partialStructureSignature(partial: TrajectorySnapshot['partial']): string {
-  if (partial === null) return ''
-  return partial.blocks.map(block => block.kind === 'tool-call'
-    ? `${block.kind}:${block.callId}:${block.name}`
-    : block.kind).join('\u0000')
-}
 
 export type TrajectoryOpenState = 'cold' | 'loading' | 'open' | 'error'
 
@@ -177,10 +142,7 @@ export function TrajectoryView({
   const olderHistoryLoading = session.loadingOlder
   const hasOlderHistory = session.hasMore
   const nodes = inspection.eventNodes
-  const eventLocations = inspection.eventLocations
   const historyBaseSeq = nodes[0]?.seq ?? 0
-  const partial = inspection.partial
-  const runningCalls = inspection.runningCalls
   const requests = inspection.requests
   const callSchemas = inspection.callSchemas
   const inspectCallId = viewRequest?.view === 'trajectory' ? viewRequest.focus : null
@@ -288,48 +250,21 @@ export function TrajectoryView({
   }, [
     nodes, requests, t,
   ])
-  const partialTurn = partial?.turn ?? null
-  const partialStep = partial?.step ?? null
   const annotations = inspection.annotations
-  const finalized = useMemo(() => {
-    const turns = applyTrajectoryAnnotations(deriveTrajectoryLayout({
+  const timelineTurns = useMemo(
+    () => applyTrajectoryAnnotations(deriveTrajectoryLayout({
       nodes,
-      eventLocations,
-      partial: partialTurn === null || partialStep === null
-        ? null
-        : { turn: partialTurn, step: partialStep, blocks: [] },
-      runningCalls,
       requests,
       callSchemas,
-    }, t), annotations)
-    return { turns, lastIndex: lastCellIndex(turns) }
-  }, [
-    nodes, eventLocations, partialTurn, partialStep,
-    runningCalls, requests, callSchemas, annotations, t,
-  ])
-  const timelinePartialSignature = partialStructureSignature(partial)
-  const timelinePartial = useMemo<TrajectorySnapshot['partial']>(() => partial === null
-    ? null
-    : {
-      turn: partial.turn,
-      step: partial.step,
-      blocks: partial.blocks.map(block => timelineBlock(block)),
-    },
-  [partialStep, partialTurn, timelinePartialSignature])
-  const timelineTurns = useMemo(
-    () => appendTrajectoryPartialLayout(finalized.turns, timelinePartial, finalized.lastIndex, t),
-    [finalized, timelinePartial, t],
+    }, t), annotations),
+    [nodes, requests, callSchemas, annotations, t],
   )
   const timelineMode: TrajectoryTimelineMode = actualDuration
     ? actualTime ? 'actual' : 'duration'
     : actualTime ? 'time' : 'sequence'
-  const partialSearchTurns = useMemo(
-    () => appendTrajectoryPartialLayout([], partial, finalized.lastIndex, t),
-    [finalized.lastIndex, partial, t],
-  )
   const searchLayouts = useMemo(
-    () => [finalized.turns, partialSearchTurns] as const,
-    [finalized, partialSearchTurns],
+    () => [timelineTurns] as const,
+    [timelineTurns],
   )
   const latestSearchLayouts = useRef(searchLayouts)
   latestSearchLayouts.current = searchLayouts
@@ -352,12 +287,6 @@ export function TrajectoryView({
   useEffect(() => () => {
     if (searchIndexTimer.current !== null) clearTimeout(searchIndexTimer.current)
   }, [])
-  const streamingCells = useMemo(
-    () => partialSearchTurns.flatMap(turn =>
-      turn.groups.flatMap(group => group.cells),
-    ),
-    [partialSearchTurns],
-  )
   const searchMatchRecordIds = useMemo(
     () => searchIndex.search(searchQuery),
     [searchIndex, searchIndexRevision, searchQuery],
@@ -522,7 +451,6 @@ export function TrajectoryView({
           renderImages={renderImages}
           requestNumbers={requestNumbers}
           turns={timelineTurns}
-          streamingCells={streamingCells}
           timelineFocusIndexes={timelineFocusIndexes}
           searchMatchIndexes={searchMatchIndexes}
           onSelectedIndexChange={setSelectedTimelineIndex}

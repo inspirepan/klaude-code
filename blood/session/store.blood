@@ -130,11 +130,6 @@ priv fn session_persist(dir: str, meta: std.json.Value, mut saved: SavedFields) 
     std.sys.Fs.write_atomic("$dir/meta.json", header.finish().encode())?
 }
 
-priv fn session_write_meta(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let saved = SavedFields {}
-    session_persist(dir, meta, mut saved)?
-}
-
 pub fn save(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
     let saved = SavedFields {}
     save_changes(dir, meta, mut saved)?
@@ -146,22 +141,6 @@ pub fn save_changes(dir: str, meta: std.json.Value, mut saved: SavedFields) need
     let lock = session_meta_lock(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     session_persist(dir, meta, mut saved)?
-}
-
-priv fn session_save_history(dir: str, meta: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
-    std.sys.Fs.make_dir_all(dir)?
-    let lock = session_meta_lock(dir)?
-    defer std.sys.Fs.close_quiet(move lock)
-    let current = read_header(dir)
-    if current.is_null() { return session_write_meta(dir, meta)? }
-    let snapshot = meta.clone()
-    for key in ["runtime", "pending_follow_ups", "follow_up_queue", "headless_queued_turn",
-                "headless_queued_prompt", "headless_queued_turn_id", "headless_queued_at"] {
-        if json.has(current, key) { json.set(mut snapshot, key, json.get(current, key)) }
-        else if key != "runtime" { json.remove(mut snapshot, key) }
-    }
-    session_write_meta(dir, snapshot)?
 }
 
 pub fn decode_lines(bytes: [u8]) -> Vec<std.json.Value> {

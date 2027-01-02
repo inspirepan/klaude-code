@@ -166,7 +166,7 @@ priv fn ui_subagent(mut live: runtime.Live, i: u64, role: str, selector: str) ne
         }
         return
     }
-    if !strings.one_of(role, ["fast", "compact", "__fast__", "__compact__"]) && !cfg.model_roles().contains(role) {
+    if !strings.one_of(role, ["fast", "compact"]) && !cfg.model_roles().contains(role) {
         live.chats[i].notify("unknown sub-agent: $role", true)
         return
     }

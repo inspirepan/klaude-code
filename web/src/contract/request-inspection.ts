@@ -21,11 +21,6 @@ export interface RequestPromptChange {
   previous?: ConversationPromptSnapshot
 }
 
-export interface RequestPromptInspection {
-  prompt: ConversationPromptSnapshot
-  change?: RequestPromptChange
-}
-
 interface RequestViewBase {
   startSeq: number
   startedAt: number

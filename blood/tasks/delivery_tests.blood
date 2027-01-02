@@ -5,10 +5,9 @@ priv fn tasks_event(kind: str, data: std.json.Value) -> std.json.Value {
 }
 
 priv fn tasks_test_page(mut list: Vec<Record>, offset: u64, expected: str) -> std.json.Value needs { std.sys.Clock } {
-    let request = json.obj([("action", json.s("output")), ("task_id", json.s("a")), ("offset", json.u(offset)), ("limit", json.u(4))])
     let result = manage(mut list, "owner", Command { action: .Output, task_id: "a", offset, limit: .Some(4) })
     assert result is .Reply(response) && response.output == expected
-    let tool = tasks_tool(request, result)
+    let tool = tool_result(result)
     assert !json.has(json.get(json.get(tool, "ui_extra"), "data"), "result_page")
     assert json.str(json.get(tool, "task_result_page"), "delivery_id") == "task-result:a"
     tasks_event("ToolResultMessage", tool)
@@ -25,7 +24,7 @@ test "page receipts cover bytes only after out of order reads fill the gap" {
         assert reconcile(mut list, rows).is_empty()
         assert list[0].result_read_ranges == [Range { start: 0, end: 6 }, Range { start: 12, end: 15 }]
         assert !list[0].result_read
-        assert json.array(tasks_snapshot(list[0]), "result_read_ranges").is_empty()
+        assert json.array(tasks_encode(tasks_preview(list[0])), "result_read_ranges").is_empty()
         rows.push(tasks_test_page(mut list, 6, "丙丁"))
         assert reconcile(mut list, rows) == [0u64]
         assert list[0].result_read && tasks_delivered(list[0])
@@ -148,7 +147,7 @@ test "legacy signed ranges are preserved until a valid page fills the remaining 
         let list: Vec<Record> = [move decoded]
         let request = json.obj([("action", json.s("output")), ("task_id", json.s(id)), ("offset", json.u(3))])
         let action = manage(mut list, "owner", parse(request)?)
-        let event = tasks_event("ToolResultMessage", tasks_tool(request, action))
+        let event = tasks_event("ToolResultMessage", tool_result(action))
         assert reconcile(mut list, [event]) == [0u64]
         assert list[0].result_read && list[0].result_read_ranges.is_empty()
     }

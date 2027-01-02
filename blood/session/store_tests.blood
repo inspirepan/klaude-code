@@ -58,17 +58,13 @@ test "a partial tail is repaired before retry and earlier physical IDs stay clai
         let content = std.sys.Fs.read_text(path)?
         content.push("{\"type\":\"Partial\"")
         std.sys.write_text(path, content)?
-        let idx = session_flush_inputs(dir, [user.clone(), task.clone()])?
+        append(dir, task)?
+        let rows = events(dir)
+        let idx = input_index(rows)
         assert idx.line_count == 3
         assert idx.user_lines.get("q")? == 0
         assert idx.background_task_lines.get("task")? == 2
-        assert history(events(dir)).len() == 2
-        assert kc.session_text(session_find_input(events(dir), "q")) == "hey"
-        let again = session_flush_inputs(dir, [user.clone(), task.clone()])?
-        assert again.line_count == 3
-        let wrong = session_test_event("UserMessage", json.parse(r#"{"id":"q","source":"peer_message","parts":[]}"#))
-        assert (try session_flush_inputs(dir, [move wrong])) is .Err(_)
-        assert events(dir).len() == 3
+        assert history(rows).len() == 2
     }
 }
 
@@ -149,34 +145,6 @@ test "a linear lease collection releases independent sessions on early return an
         assert session_lock_pair(mut locks, home)
         unlock_all(move locks)
         assert !active(home, "a") && !active(home, "b")
-    }
-}
-
-test "a stale queue acknowledgement and a delayed log snapshot preserve newer work" {
-    provide { std.sys.MemFs } {
-        let dir = "/unit/queue"
-        let meta = new("q", "/repo", 1.0)
-        assert !exists(dir)
-        assert session_ensure(dir, meta)?
-        assert !session_ensure(dir, json.obj([]))?
-        assert exists(dir) && unused(dir)
-        let first = json.parse(r#"{"id":"first","input":{"text":"one"},"enqueued_at":1}"#)
-        let next = json.parse(r#"{"id":"next","input":{"text":"two"},"enqueued_at":2}"#)
-        assert session_set_queued_turn(dir, first)?
-        assert !unused(dir)
-        assert session_set_queued_turn(dir, next, "first")?
-        assert !session_set_queued_turn(dir, .Null, "first")?
-        let old = read_meta(dir)
-        session_save_history(dir, meta)?
-        let raw = read_meta(dir)
-        assert json.str(json.get(raw, "headless_queued_turn"), "id") == "next"
-        assert json.str(json.get(json.get(raw, "runtime"), "active_turn"), "id") == "next"
-        assert session_set_queued_turn(dir, .Null, "next")?
-        session_save_history(dir, old)?
-        assert !json.has(read_meta(dir), "headless_queued_turn")
-        assert !session_update(dir, json.obj([("title", json.s("stale"))]), "first")?
-        assert session_update(dir, json.obj([("title", json.s("saved"))]))?
-        assert json.str(read_meta(dir), "title") == "saved"
     }
 }
 

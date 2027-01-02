@@ -123,11 +123,6 @@ priv fn Chat.next_step(mut c: Chat, config: std.json.Value) needs { Engine } {
             c.record("DeveloperMessage", note)
         }
     }
-    if std.mem.replace(mut c.run.handoff, .None) is .Some(goal) {
-        if !c.context_plan(config, .Handoff, goal) {
-            c.notify(notice_label(c, "Could not start handoff."), true)
-        }
-    }
     let _ = c.turn.accept(.NextStep)
 }
 
@@ -206,13 +201,6 @@ pub fn Chat.local_tool(mut c: Chat, name: str, args: std.json.Value) -> ToolWork
         "Read" | "Write" | "Edit" | "apply_patch" => c.local_file(name, args)
         "Bash" => return c.start_bash(args)
         "TodoWrite" => c.todos(args)
-        "Handoff" => {
-            if c.run.handoff is .Some(_) { tool_error("Only one handoff can be pending at a time") }
-            else if json.get(args, "goal").as_str() is .Some(goal) {
-                c.run.handoff = .Some(goal)
-                tool_reply("Handoff scheduled")
-            } else { tool_error("Invalid arguments: expected goal") }
-        }
         "AskUserQuestion" => return c.ask(args)
         _ if name.starts_with("mcp__") => {
             let work = mcp_work(mcp.call(mut c.acp.mcp, name, args))

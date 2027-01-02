@@ -49,13 +49,12 @@ priv fn llm_ws_prefix(previous: LlmWsHistory, next: LlmWsHistory) -> u64 {
     n
 }
 
-priv fn llm_ws_frame(body: std.json.Value, previous: str, offset: u64, prewarm: bool) -> str {
+priv fn llm_ws_frame(body: std.json.Value, previous: str, offset: u64) -> str {
     let ordered = std.json.object()
     ordered.push("type", json.s("response.create"))
     for key in ["model", "service_tier", "store"] { if json.has(body, key) { ordered.push(key, json.get(body, key)) } }
     if offset > 0 { ordered.push("previous_response_id", json.s(previous)) }
     if json.has(body, "prompt_cache_key") { ordered.push("prompt_cache_key", json.get(body, "prompt_cache_key")) }
-    if prewarm { ordered.push("generate", json.b(false)) }
     for key in json.keys(body) {
         if !strings.one_of(key, ["type", "model", "service_tier", "store", "previous_response_id",
                          "prompt_cache_key", "stream", "input", "generate"]) {
@@ -78,7 +77,6 @@ priv struct LlmWsTurn {
     request: std.json.Value = .Null
     history: LlmWsHistory = LlmWsHistory {}
     output: Vec<str> = []
-    prewarm: bool = false
     interrupted: bool = false
     retried: bool = false
     offset: u64 = 0
@@ -97,7 +95,7 @@ priv fn llm_ws_event(mut turn: LlmWsTurn, first: bool, data: std.json.Value) -> 
     if kind == "error" || kind == "response.failed" {
         let code = strings.or_else(json.str(json.get(data, "error"), "code"), json.str(data, "code"))
         let stale = strings.one_of(code, ["previous_response_not_found", "websocket_connection_limit_reached"])
-        if first && !turn.retried && !turn.prewarm && (stale || turn.offset > 0) { return .Retry }
+        if first && !turn.retried && (stale || turn.offset > 0) { return .Retry }
         return .Reject
     }
     if kind == "response.output_item.done" {
@@ -109,11 +107,9 @@ priv fn llm_ws_event(mut turn: LlmWsTurn, first: bool, data: std.json.Value) -> 
         let id = json.str(response, "id")
         if id != "" { turn.history.id = id }
         if kind != "response.created" {
-            if !turn.prewarm {
-                if json.get(response, "output").is_array() {
-                    for item in json.array(response, "output") { turn.history.items.push(llm_ws_item(item)) }
-                } else { turn.history.items.append_move(std.mem.replace(mut turn.output, [])) }
-            }
+            if json.get(response, "output").is_array() {
+                for item in json.array(response, "output") { turn.history.items.push(llm_ws_item(item)) }
+            } else { turn.history.items.append_move(std.mem.replace(mut turn.output, [])) }
             return .Commit
         }
     }

@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Copy, Eq)
 priv enum TuiMenu {
-    Roles, Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Operation, Logout, Login
+    Roles, Model, Session, History, Rewind, Fork, Copy, Tasks, Providers, Logout, Login
 }
 
 @derive(Copy, Eq)

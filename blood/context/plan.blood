@@ -61,7 +61,7 @@ priv fn ctx_compact(events: Vec<std.json.Value>, h: CtxHistory, source: SummaryS
 }
 
 priv fn ctx_precompact_guard(h: CtxHistory, model: std.json.Value, length: u64) -> Guard {
-    let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
+    let name = strings.or_else(json.str(model, "model_name"), strings.or_else(json.str(model, "selector"), json.str(model, "model_id")))
     let previous: Option<u64> = if h.previous_index >= 0 { .Some(h.lines[h.previous_index.to_u64()]) } else { .None }
     Guard {
         model_name: name, session_id: json.get(model, "session_id").as_str(), length,
@@ -83,7 +83,6 @@ pub fn plan_summary(events: Vec<std.json.Value>, source: SummarySource, mode: Mo
     let fork = ctx_can_fork(source, compact)
     match mode {
         .Rewind(pivot) => ctx_rewind(events, h, source, pivot, instructions, fork)
-        .Handoff => ctx_handoff(events, h, source, instructions, fork)
         .Auto(_) | .Precompact(_) | .Manual | .Overflow => {
             if !ctx_auto_trigger(source, mode) { return .None }
             if compact.is_object() { return ctx_compact(events, h, source, compact, mode, instructions, fork) }

@@ -76,7 +76,7 @@ priv fn tui_title(mut ui: Tui, now: u64) -> str {
     ui.alerts.locate_until = 0
     if ui.terminal.capabilities != "" { return title }
     let tick = now.saturating_sub(ui.started) / 220
-    if ui.surface == .Questions && !(ui.question.kind is .Operation { .. }) {
+    if ui.surface == .Questions {
         return if tick / 6 % 2 == 0 { "❓ $title" } else { "❔ $title" }
     }
     if ui.busy {

@@ -3,7 +3,7 @@ namespace tui
 @derive(Copy, Eq)
 priv enum TuiKind {
     User, Assistant, Thinking, Tool, Shell, Peer, Callback, Developer { initial: bool }, Error, Retry, Notice, Warning
-    Recap, Summary, RewindSummary, Metadata, Todo, Interrupt, SideQuestion, Child
+    Recap, Summary, RewindSummary, Metadata, Interrupt, SideQuestion, Child
 }
 
 priv enum TuiReport {
@@ -313,7 +313,6 @@ priv fn tui_record(mut tape: TuiTape, event: std.json.Value, session: str) {
         "AwaySummaryEntry" | "AwaySummaryEvent" | "recap" => {
             tape.entries.push(TuiEntry { kind: .Recap, child, text: tui_content(data) })
         }
-        "TodoChangeEvent" | "todos" => tape.entries.push(TuiEntry { kind: .Todo, child, data })
         "TaskFileChangeSummaryEntry" | "TaskFileChangeSummaryEvent" if child == "" => tui_flush(mut tape, child)
         "SideQuestionStarted" => {
             tape.pending_side.put(json.str(data, "request_id"), tape.entries.len())

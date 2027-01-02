@@ -97,7 +97,6 @@ priv struct TaskCounts {
 }
 
 priv fn tui_task_counts(ui: Tui) -> TaskCounts {
-    if ui.live.work.summary is .Some(counts) { return counts }
     let counts = TaskCounts {}
     for task in ui.tasks {
         if !task.active() { continue }
@@ -120,39 +119,4 @@ priv fn tui_task_status(ui: Tui) -> str {
     if agents > 0 { tags.push(if agents == 1 { "1 agent running" } else { "$agents agents running" }) }
     if shells > 0 { tags.push(if shells == 1 { "1 background shell running" } else { "$shells background shells running" }) }
     std.text.join(tags, " · ")
-}
-
-priv fn tui_task_text(task: std.json.Value) -> str {
-    let result = json.first(task, ["output", "preview", "tail", "text", "result"])
-    let summary = json.first(json.get(task, "result"), ["text", "summary"])
-    let activity = json.first(json.get(task, "activity"), ["status", "summary", "text"])
-    strings.or_else(result, strings.or_else(summary, activity))
-}
-
-priv fn tui_task_tool(tool: std.json.Value, active: bool) -> TaskTool {
-    TaskTool {
-        name: json.str(tool, "name"), summary: json.str(tool, "summary"),
-        error: json.str(tool, "status") == "error", active
-    }
-}
-
-pub fn task_from_protocol(task: std.json.Value) -> Task {
-    let activity = json.get(task, "activity")
-    let tools: Vec<TaskTool> = []
-    let last = json.get(activity, "last_tool")
-    if last.is_object() { tools.push(tui_task_tool(last, false)) }
-    for tool in json.array(activity, "active_tools") { tools.push(tui_task_tool(tool, true)) }
-    let label = json.first(task, ["description", "title", "name", "command"])
-    Task {
-        task_id: tui_task_id(task), kind: if tui_task_kind(task) == "shell" { .Shell } else { .Agent },
-        session_id: tui_task_field(task, "session_id"), owner_session_id: tui_task_field(task, "owner_session_id"),
-        status: json.str(task, "status"), started_at: json.f64(task, "started_at"),
-        description: strings.or_else(label, json.str(json.get(task, "shell"), "command")),
-        agent_type: json.first(task, ["agent_type", "sub_agent_type"]),
-        attention: json.str(task, "attention"), needs_attention: json.bool(task, "needs_attention"),
-        model_label: tui_model_label(task), tool_count: json.u64(task, "tool_count"), phase: json.str(activity, "phase"),
-        tools: move tools,
-        preview: tui_task_text(task), truncated: json.bool(task, "truncated"),
-        output_unavailable: json.bool(task, "output_unavailable") || json.bool(task, "output_expired")
-    }
 }

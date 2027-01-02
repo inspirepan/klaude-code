@@ -84,15 +84,16 @@ pub fn editor_words(editor: str) -> Vec<str> fails { Invalid } {
     argv
 }
 
-priv fn cfg_editor() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("EDITOR") is .Some(editor) { return editor }
+priv fn cfg_editor_argv() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    if std.sys.Env.var_non_empty("EDITOR") is .Some(editor) { return editor_words(editor)? }
     for cmd in ["code", "nvim", "vim", "nano"] {
-        if std.sys.which(cmd, .BinaryOnly) is .Some(_) { return cmd.clone() }
+        if std.sys.which(cmd, .BinaryOnly) is .Some(_) { return [cmd.clone()] }
     }
+    if kc.rex_bin() is .Some(rex) { return [rex, "open"] }
     match std.os.target() {
-        .MacOs => "open",
-        .Windows => "notepad",
-        _ => "xdg-open",
+        .MacOs => ["open"],
+        .Windows => ["notepad"],
+        _ => ["xdg-open"],
     }
 }
 
@@ -125,7 +126,7 @@ pub fn edit_argv(args: Vec<str>, home: str) -> Vec<str>
     let target = cfg_edit_target(home) catch {
         e => { kc.err("Error: Failed to prepare config: $e\n"); fail EditExit {} },
     }
-    let argv = editor_words(cfg_editor()) catch {
+    let argv = cfg_editor_argv() catch {
         Invalid { detail } => { kc.err("Error: $detail\n"); fail EditExit {} },
     }
     argv.push(target)
@@ -134,11 +135,11 @@ pub fn edit_argv(args: Vec<str>, home: str) -> Vec<str>
 
 pub fn edit(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let argv = edit_argv(args, home) catch { EditExit { code } => return code }
+    let editor = argv[0].clone()
     let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
     }) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
-            let editor = cfg_editor()
             kc.err("Error: Editor '$editor' not found\nPlease install a text editor or set your $$EDITOR environment variable\n")
             return 1
         },

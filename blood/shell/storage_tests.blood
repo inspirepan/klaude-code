@@ -48,7 +48,6 @@ test "A foreground shell round-trips through a disk snapshot with identical tool
         assert json.get(result, "ui_extra") == json.parse(r#"{"type":"bash","exit_code":9}"#)
         let read = restored.output(1, 1)
         assert read == .Page(OutputPage { output: "🦋", next_offset: 5, truncated: true })
-        assert shell_output_wire(restored.snapshot, read) == json.obj([("task", wire), ("output", json.s("🦋")), ("next_offset", json.u(5)), ("truncated", json.b(true))])
         json.remove(mut saved, "output_expired")
         assert snapshot_decode(saved) == .Some(task.snapshot.clone())
     }
@@ -115,9 +114,7 @@ test "Restored shell tasks ignore untrusted PIDs and paths and never follow syml
         std.sys.Fs.rename(actual, "$actual.saved")?
         std.sys.Fs.symlink(foreign, actual)?
         let failed = restored.output(0, 100)
-        assert failed is .Error(_)
-        assert json.keys(shell_output_wire(restored.snapshot, failed)) == ["error"]
-        assert !shell_output_wire(restored.snapshot, failed).encode().contains("external-output")
+        assert failed is .Error(msg) && !msg.contains("external-output")
     }
 }
 

@@ -37,25 +37,24 @@ test "auth CLI confirms edits, rejects blank keys and cleans both legacy fields"
         std.sys.Fs.make_dir_all(home)?
         let fixture = json.parse(r#"{"github-copilot":{},"copilot":{},"env":{"OPENCODE_API_KEY":"old"}}"#)
         auth_update(home, "", fixture)?
-        let config = json.obj([])
         std.sys.Stdio.Capture.feed_text("  dummy-key-value  \n")
-        assert cli("login", ["OPENCODE_API_KEY"], home, config) == 0
+        assert cli("login", ["OPENCODE_API_KEY"], home) == 0
         std.sys.Stdio.Capture.feed_text("n\n")
-        assert cli("login", ["opencode-go"], home, config) == 0
+        assert cli("login", ["opencode-go"], home) == 0
         assert json.str(json.get(auth_read(home)?, "env"), "OPENCODE_GO_API_KEY") == "dummy-key-value"
         std.sys.Stdio.Capture.feed_text("y\n   \n")
-        assert cli("login", ["opencode"], home, config) == 1
+        assert cli("login", ["opencode"], home) == 1
         assert json.str(json.get(auth_read(home)?, "env"), "OPENCODE_GO_API_KEY") == "dummy-key-value"
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("dummy-key")
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("dummy-key")
-        assert cli("logout", ["copilot"], home, config) == 0
+        assert cli("logout", ["copilot"], home) == 0
         assert !auth_legacy(auth_read(home)?)
         std.sys.Stdio.Capture.feed_text("1\ny\n")
-        assert cli("logout", [], home, config) == 0
+        assert cli("logout", [], home) == 0
         assert !std.sys.Fs.exists("$home/.klaude/klaude-auth.json")?
-        assert cli("login", ["unknown"], home, config) == 1
-        assert cli("logout", [], home, config) == 0
-        assert cli("login", ["openai", "extra"], home, config) == 2
+        assert cli("login", ["unknown"], home) == 1
+        assert cli("logout", [], home) == 0
+        assert cli("login", ["openai", "extra"], home) == 2
     }
 }
 
@@ -100,19 +99,19 @@ test "auth imports only known environment keys and preserves saved providers and
         std.sys.Env.Test.set("GEMINI_API_KEY", "private-new")
         std.sys.Env.Test.set("OTHER_API_KEY", "private-unknown")
         std.sys.Env.Test.set("BRAVE_API_KEY", "private-brave")
-        assert cli("logout", ["--from-env"], home, .Null) == 2
-        assert cli("login", ["--from-env", "openai"], home, .Null) == 1
-        assert cli("login", ["--from-env", "OTHER_API_KEY"], home, .Null) == 1
+        assert cli("logout", ["--from-env"], home) == 2
+        assert cli("login", ["--from-env", "openai"], home) == 1
+        assert cli("login", ["--from-env", "OTHER_API_KEY"], home) == 1
         assert auth_read(home)? == original
-        assert cli("login", ["opencode-go", "--from-env"], home, .Null) == 0
+        assert cli("login", ["opencode-go", "--from-env"], home) == 0
         let single = json.get(auth_read(home)?, "env")
         assert single.len() == 2 && json.str(single, "OPENCODE_API_KEY") == "private-go"
         std.sys.Env.Test.set("OPENCODE_GO_API_KEY", "private-alternate")
         std.sys.Env.Test.set("OPENAI_API_KEY", "private-bad\nvalue")
-        assert cli("login", ["--from-env"], home, .Null) == 1
+        assert cli("login", ["--from-env"], home) == 1
         assert json.get(auth_read(home)?, "env") == single
         std.sys.Env.Test.set("OPENAI_API_KEY", "private-openai")
-        assert cli("login", ["--from-env"], home, .Null) == 0
+        assert cli("login", ["--from-env"], home) == 0
         let store = auth_read(home)?
         let env = json.get(store, "env")
         assert json.get(store, "chatgpt") == json.get(original, "chatgpt")
@@ -120,7 +119,7 @@ test "auth imports only known environment keys and preserves saved providers and
         assert json.str(env, "GEMINI_API_KEY") == "saved"
         assert json.str(env, "BRAVE_API_KEY") == "private-brave"
         assert json.str(env, "OPENAI_API_KEY") == "private-openai"
-        assert cli("login", ["--from-env"], home, .Null) == 0
+        assert cli("login", ["--from-env"], home) == 0
         assert auth_read(home)? == store
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("private-")
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("private-")

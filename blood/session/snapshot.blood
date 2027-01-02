@@ -43,7 +43,7 @@ pub fn snapshot_live(meta: std.json.Value, events: Vec<std.json.Value>, view: Ou
     let last = last_assistant(events, scan.active)
     let output = if turns != 0 { session_transcript_from(events, scan.active, turns) } else { last.clone() }
     json.set(mut result, "output", json.s(output))
-    let activity = session_activity(events, scan.active, "")
+    let activity = session_activity(events, scan.active)
     for key in json.keys(activity) { json.set(mut result, key, json.get(activity, key)) }
     json.set(mut result, "last_assistant_message", json.s(last))
     let projection = project_session(meta, events)

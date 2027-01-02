@@ -79,7 +79,8 @@ test "expanded child output keeps its spacing as the stream ends beside a pendin
         let ui = new("", "/work", "main")
         ui.viewport.active = true
         ui.style.theme = .Plain
-        status(mut ui, json.parse(r#"{"welcome":false,"expanded":true}"#))
+        ui.status = json.parse(r#"{"welcome":false}"#)
+        ui.style.expanded = true
         history(mut ui, json.items(json.parse(r#"[
             {"type":"tool","name":"Read","call_id":"c","session_id":"child","args":{"file_path":"main.blood"}},
             {"type":"tool_result","call_id":"c","session_id":"child","status":"success"}
@@ -117,17 +118,18 @@ test "empty thoughts and hidden child streams keep consecutive tools together" {
 
 test "idle activity is separated from the transcript by one row" {
     provide { std.sys.MemFs } {
-        for (patch, label) in [
-            (r#"{"session_status":{"execution":"waiting_agents"}}"#, "waiting for agents"),
-            (r#"{"session_status":{"execution":"queued"}}"#, "queued"),
-            (r#"{"recapping":true}"#, "recapping"),
-            (r#"{"side_questions":["检查入口"]}"#, "side question:")
-        ] {
+        let cases: Vec<(Live, str)> = [
+            (Live { work: Work { execution: .WaitingAgents } }, "waiting for agents"),
+            (Live { work: Work { execution: .Queued } }, "queued"),
+            (Live { recapping: true }, "recapping"),
+            (Live { side: ["检查入口"] }, "side question:")
+        ]
+        for (state, label) in cases {
             let ui = new("", "/work", "main")
             ui.viewport.active = true
             ui.style.theme = .Plain
             history(mut ui, [json.parse(r#"{"type":"assistant","text":"正文"}"#)])
-            status(mut ui, json.parse(patch))
+            live(mut ui, false, state.clone())
             let _ = tui_alt_frame(mut ui, 1)
             assert ui.viewport.rows[0] == "● 正文" && ui.viewport.rows[1] == "" && ui.viewport.rows[2].contains(label)
         }

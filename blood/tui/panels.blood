@@ -91,8 +91,7 @@ priv fn tui_roles_key(mut ui: Tui, key: TuiKey) -> Action {
             return .Command(.Subagent { target: role, selector })
         }
         tui_dismiss(mut ui)
-        return .Command(.Model(.Select(ModelSelection { selector, save_default: key is .Ctrl(19), model_efforts: Map.new(),
-            speed, effort: if item.data is .Model(m) { tui_model_level(m) } else { "" } })))
+        return .Command(.Model(.Select(ModelSelection { selector, save_default: key is .Ctrl(19), model_efforts: Map.new() })))
     } else if column == .Model {
         if key == .Text("/") && ui.picker.query.text == "" { return .None }
         let before = (ui.picker.visible.get(ui.picker.selected) ?? ui.picker.items.len())

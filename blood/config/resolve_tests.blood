@@ -83,7 +83,7 @@ test "config resolves one model per role and fork contexts inherit" {
     assert json.str(resolve_model(c, "", "general-purpose-fork-context"), "selector") == main
     assert json.str(resolve_model(c, "", "code-reviewer"), "selector") == "shared@Main"
     assert json.str(resolve_model(c, "", "fast_model"), "selector") == "fast@Main"
-    assert json.str(resolve_model(c, "", "__compact__"), "selector") == main
+    assert json.str(resolve_model(c, "", "compact"), "selector") == main
     assert json.str(resolve_model(c, "secondary", "finder"), "selector") == "secondary@Main"
     assert resolve_model(c, "missing", "finder").is_null()
     json.set(mut c, "main_model", json.s("stale"))
@@ -140,9 +140,8 @@ test "config diagnoses unavailable selectors without exposing credentials" {
 
 test "config catalog, display labels and discovery use safe model metadata" {
     let c = provide { std.sys.Env.Empty } { cfg_small_config() }
-    let catalog = cfg_catalog(c, 7)
-    let rows = json.array(catalog, "models")
-    assert rows.len() == 4 && json.u64(catalog, "revision") == 7 && !catalog.encode().contains("fake-secret")
+    let rows = cfg_catalog_rows(c)
+    assert rows.len() == 4 && !json.arr(rows).encode().contains("fake-secret")
     assert cfg_strings(json.get(rows[0], "params")).contains("reasoning medium")
     assert json.str(picker_rows(c)[0], "effort") == "high"
     let obsolete = c.clone()

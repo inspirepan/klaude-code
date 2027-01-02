@@ -79,7 +79,7 @@ priv fn head_summary(body: std.json.Value, home: str, args: HeadBrief, model: st
     let execution = json.str(status, "execution")
     if execution != "" && execution != "none" { lines.push("execution: $execution") }
     for reason in json.array(status, "attention") {
-        lines.push("attention: ${head_field(reason, "kind")} — ${head_or(json.str(reason, "message"), head_field(reason, "code"))}")
+        lines.push("attention: ${head_field(reason, "kind")} — ${strings.or_else(json.str(reason, "message"), head_field(reason, "code"))}")
     }
     let last = json.get(status, "last_turn")
     if last.is_object() { lines.push("last turn: ${head_field(last, "result")}") }
@@ -88,7 +88,7 @@ priv fn head_summary(body: std.json.Value, home: str, args: HeadBrief, model: st
     let title = json.str(body, "title")
     if title != "" { lines.push("title: $title") }
     lines.push("model: $model")
-    lines.push("dir: ${head_abbrev(head_or(json.str(body, "work_dir"), "-"), home)}")
+    lines.push("dir: ${head_abbrev(strings.or_else(json.str(body, "work_dir"), "-"), home)}")
     let agent = json.str(body, "agent_type")
     if agent != "" { lines.push("agent: $agent") }
     let request = json.str(body, "last_user_message")

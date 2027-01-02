@@ -15,8 +15,7 @@ test "exit ignores foreground shell cleanup but confirms active commands and bac
     assert tui_task_status(ui) == "1 background shell running"
     assert tui_exit(mut ui) is .None
     assert ui.surface is .Exit(false)
-    tasks(mut ui, [])
-    ui.live.work = tui_work_snapshot(json.parse(r#"{"owned":{"active_agents":1}}"#))
+    tasks(mut ui, [Task { task_id: "a", kind: .Agent, status: "running" }])
     assert tui_task_status(ui) == "1 agent running"
     assert has_active_work(ui)
 }
@@ -77,30 +76,29 @@ test "foreground shell events, escaped raw envelopes and replay have the same tr
 
 test "shell output retains its five-line live tail, partial last line and cancellation result" {
     let ui = new("", "/work", "main")
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandStartEvent","data":{"command":"echo output"}}"#)))
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandOutputDeltaEvent","data":{"content":"a\nb\nc\nd\ne\nf\npartial"}}"#)))
+    apply_event(mut ui, .LocalStart { command: "echo output", raw_index: 0 })
+    apply_event(mut ui, .LocalOutput("a\nb\nc\nd\ne\nf\npartial"))
     assert ui.busy
     let rows = tui_shell_rows(ui.tape.shell, TuiStyle { theme: .Plain }, ui.tape.shell_lines)
     assert rows.len() == 7 && rows[0].contains("more 1 lines") && rows[6].contains("partial")
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandEndEvent","data":{"cancelled":true}}"#)))
+    apply_event(mut ui, .LocalEnd(kc.BashRecord { output: "", cancelled: true }))
     assert !ui.busy && ui.tape.shell == ""
-    assert ui.tape.entries[0].text.ends_with("partial\ncommand cancelled")
+    assert ui.tape.entries[1].text.ends_with("partial\ncommand cancelled")
 }
 
 test "long foreground commands keep a stable live tail and the final bounded result" {
     let ui = new("", "/work", "main")
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandStartEvent","data":{"command":"long"}}"#)))
+    apply_event(mut ui, .LocalStart { command: "long", raw_index: 0 })
     let chunk = std.text.repeat("1234567890\n", 100_000)
     for text in [chunk, "a\nb\nc\nd\ne\nf\n", "中文"] {
-        let data = json.obj([("content", json.s(text))])
-        apply_event(mut ui, .Protocol(json.obj([("type", json.s("BashCommandOutputDeltaEvent")), ("data", data)])))
+        apply_event(mut ui, .LocalOutput(text.clone()))
     }
     let rows = tui_shell_rows(ui.tape.shell, TuiStyle { theme: .Plain }, ui.tape.shell_lines)
     assert rows.len() == 7 && rows[0].contains("more 100001 lines")
     assert rows[1].trim() == "b" && rows[5].trim() == "f" && rows[6].trim() == "中文"
     assert ui.tape.shell.len() < 100_000
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"BashCommandEndEvent","data":{"exit_code":0,"output":"Saved to log"}}"#)))
-    assert ui.tape.entries[0].text == "Saved to log"
+    apply_event(mut ui, .LocalEnd(kc.BashRecord { output: "Saved to log", code: .Some(0) }))
+    assert ui.tape.entries[1].text == "Saved to log"
     assert ui.tape.shell_lines == 0 && ui.tape.shell == ""
 }
 

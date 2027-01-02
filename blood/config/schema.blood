@@ -7,7 +7,7 @@ pub fn model_roles() -> Vec<str> {
 priv fn cfg_efforts() -> Vec<str> { ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"] }
 
 priv fn cfg_removed(provider: str) -> bool {
-    cfg_in(provider.lower(), ["github-copilot", "copilot"])
+    strings.one_of(provider.lower(), ["github-copilot", "copilot"])
 }
 
 priv fn cfg_removed_error() -> str {
@@ -197,14 +197,14 @@ priv fn cfg_field(key: str, value: std.json.Value, path: str) -> std.json.Value 
         if value.as_str() == .Some("always") { return json.s("always") }
         return json.s("streaming")
     }
-    if value.is_null() && !cfg_in(key, ["provider_name", "provider", "provider_list", "model_list",
+    if value.is_null() && !strings.one_of(key, ["provider_name", "provider", "provider_list", "model_list",
         "model_alias", "disabled", "fast_mode", "supports_vision", "supported_efforts", "speeds", "model_efforts",
         "providers", "windows", "timezone", "input", "output", "cache_read", "cache_write", "currency"]) {
         return .Null
     }
     match key {
         "model_profile" => {
-            if !cfg_in(cfg_text(value), ["auto", "inherit", "custom"]) { fail Invalid { detail: "$path: expected auto, inherit or custom" } }
+            if !strings.one_of(cfg_text(value), ["auto", "inherit", "custom"]) { fail Invalid { detail: "$path: expected auto, inherit or custom" } }
             value.clone()
         },
         "main_model" | "fast_model" | "compact_model" => cfg_preference(value, path)?,

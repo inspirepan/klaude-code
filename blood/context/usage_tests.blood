@@ -1,5 +1,12 @@
 namespace ctx
 
+priv fn ctx_price(usage: std.json.Value, cost: std.json.Value, started_at: f64) -> std.json.Value needs { std.sys.Fs } {
+    let out = display_usage(usage)
+    let at = std.time.Timestamp { ns: (started_at * 1_000_000_000.0).to_i64() }
+    tokens.bill(mut out, tokens.cost_at(cost, at))
+    out
+}
+
 test "legacy input is converted before merging usage from different requests" {
     let old = json.parse(r#"{"input_tokens":50,"cached_tokens":80,"cache_write_tokens":10,"cache_write_1h_tokens":4}"#)
     let recent = json.parse(r#"{"input_tokens":200,"cached_tokens":20,"output_tokens":40,"reasoning_tokens":10}"#)

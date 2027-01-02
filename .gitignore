@@ -1,13 +1,5 @@
-__pycache__/
-*.py[oc]
 build/
 dist/
-.ruff_cache/
-.pytest_cache/
-.hypothesis/
-.coverage
-.coverage.*
-.venv
 .DS_Store
 debug.log
 .vscode/

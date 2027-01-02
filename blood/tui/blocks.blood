@@ -5,7 +5,7 @@ priv enum TuiGroup { Empty, Tools, Text }
 
 priv fn tui_begin_block(mut rows: Vec<str>, mut previous: TuiGroup, kind: TuiKind) {
     let group = match kind {
-        .Tool | .Peer | .Callback | .Developer { .. } | .Todo | .Child | .Retry => TuiGroup.Tools
+        .Tool | .Peer | .Callback | .Developer { .. } | .Child | .Retry => TuiGroup.Tools
         _ => TuiGroup.Text
     }
     if previous != .Empty && !(previous == .Tools && group == .Tools) { rows.push("") }
@@ -280,7 +280,6 @@ priv fn tui_entry_body(entry: TuiEntry, style: TuiStyle, history: Vec<TuiEntry> 
         .Summary => tui_summary(entry, style)
         .RewindSummary => tui_rewind_summary(entry, style)
         .Metadata => tui_metadata(entry, style)
-        .Todo => tui_todo(entry.data, style)
         .Interrupt => [tui_paint(theme, .Warning, "● interrupted by user")]
         .SideQuestion => tui_side_question(entry, style)
         .Child => [tui_paint(theme, .Purple, "  ◈ ${tui_single(entry.name)}  ${tui_single(entry.text)}")]

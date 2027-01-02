@@ -3,7 +3,7 @@ namespace headless
 priv fn head_short(id: str) -> str { id[0..strings.offset(id, 8)].clone() }
 
 priv fn head_pending(request: std.json.Value, target: str) -> Vec<str> {
-    let kind = head_or(json.str(request, "type"), "request")
+    let kind = strings.or_else(json.str(request, "type"), "request")
     let lines: Vec<str> = ["pending $kind: ${json.str(request, "prompt")}"]
     let options = json.array(request, "options")
     for option in options {
@@ -17,7 +17,7 @@ priv fn head_pending(request: std.json.Value, target: str) -> Vec<str> {
 }
 
 priv fn head_reason(reason: std.json.Value) -> str {
-    head_or(json.str(reason, "message"), json.str(reason, "code"))
+    strings.or_else(json.str(reason, "message"), json.str(reason, "code"))
 }
 
 priv fn head_attention(body: std.json.Value) needs { std.sys.Stdio } {
@@ -26,7 +26,7 @@ priv fn head_attention(body: std.json.Value) needs { std.sys.Stdio } {
     if pending.is_object() { kc.out("${std.text.join(head_pending(pending, id), "\n")}\n") }
     for reason in json.array(json.get(body, "status"), "attention") {
         let kind = json.str(reason, "kind")
-        if kind != "needs_input" { kc.out("$kind: ${head_or(head_reason(reason), kind)}\n") }
+        if kind != "needs_input" { kc.out("$kind: ${strings.or_else(head_reason(reason), kind)}\n") }
     }
     if json.str(body, "state") == "needs_you" && !pending.is_object() {
         kc.out("inspect with: klaude brief $id\n")
@@ -34,7 +34,7 @@ priv fn head_attention(body: std.json.Value) needs { std.sys.Stdio } {
 }
 
 priv fn head_block(body: std.json.Value, header: bool) needs { std.sys.Stdio } {
-    if header { kc.out("== ${head_short(json.str(body, "id"))} ${head_or(json.str(body, "name"), "-")}\n") }
+    if header { kc.out("== ${head_short(json.str(body, "id"))} ${strings.or_else(json.str(body, "name"), "-")}\n") }
     let output = json.str(body, "output")
     if output != "" { kc.out("$output\n") }
     head_attention(body)

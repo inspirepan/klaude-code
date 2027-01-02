@@ -158,11 +158,6 @@
   white-space: nowrap;
 }
 
-.eventHeader {
-  padding-right: 4px !important;
-  text-align: right !important;
-}
-
 .table td {
   box-sizing: border-box;
   height: 30px;

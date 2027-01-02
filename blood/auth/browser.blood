@@ -101,21 +101,24 @@ priv fn auth_reply(peer: std.os.Fd, status: str, body: str) needs { std.sys.Net 
 }
 
 priv fn auth_callback(browser: AuthBrowser, registration: AuthRegistration, start_path: str) -> AuthGrant
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env } fails { AuthError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Env } fails { AuthError } {
     let port = browser.port
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{}) catch {
         _ => fail auth_error("Port $port is in use. Cancel any pending login in another session and try again."),
     }
     defer std.sys.Net.close_quiet(move listener)
     let start = "http://127.0.0.1:$port$start_path"
+    let rex: Option<str> = if browser.opener == "" { kc.rex_bin() } else { .None }
     let opener = if browser.opener != "" { browser.opener.clone() }
+        else if rex is .Some(bin) { bin.clone() }
         else if std.os.target() is .MacOs { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
     let cmd = std.sys.command(opener)
     cmd.env = .Some(auth_child_env([
-        "HOME", "USER", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+        "HOME", "USER", "LANG", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
         "XDG_CURRENT_DESKTOP", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        "REX_BLOCK", "REX_CLIENT", "REX_SERVER", "REX_SOCKET", "REX_SESSION",
     ]))
-    cmd.args = [start.clone()]
+    cmd.args = if rex is .Some(_) { ["open", start.clone()] } else { [start.clone()] }
     cmd.timeout_ns = 5_000_000_000
     let opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if !(opened is .Some(result) && result.status is .Code(0)) { kc.err("Open this address in your browser: $start\n") }

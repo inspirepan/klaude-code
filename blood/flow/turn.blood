@@ -1,7 +1,7 @@
 namespace flow
 
 @derive(Copy, Eq, Hash, Show)
-pub enum WaitFor { Permission, Question, Shell, Children, TaskOutput, Auxiliary }
+pub enum WaitFor { Permission, Question, Shell, TaskOutput, Auxiliary }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum StopCause { User, Terminal, SessionClosed, SaveError }

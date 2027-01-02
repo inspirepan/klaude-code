@@ -33,7 +33,7 @@ priv fn inspect_context(mut c: runtime.Chat, config: std.json.Value, width: u64)
 
 priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mut ui: tui.Tui, mut editor: tui.EditorJob, command: tui.Command)
     needs { App } {
-    if command is .New | .Resume(_) | .Fork { .. } | .Rewind { .. } {
+    if command is .New | .Fork { .. } | .Rewind { .. } {
         if !can_switch(live.chats[i]) { live.chats[i].notify("stop active tasks before switching sessions.", true); return }
     }
     match command {
@@ -42,11 +42,7 @@ priv fn ui_command(mut live: runtime.Live, mut locks: sessions.Locks, i: u64, mu
             switch_session(mut live, mut locks, i, mut ui, target)
             if live.active == json.str(target, "id") { live.created_sessions.push(move target) }
         }
-        .Resume(query) => {
-            let target = sessions.resolve(sessions.list(live.home), query)
-            switch_session(mut live, mut locks, i, mut ui, target)
-        }
-        .Fork { index, .. } => {
+        .Fork { index } => {
             let target = live.chats[i].branch(index) catch { err => { live.chats[i].notify(err.message, true); return } }
             switch_session(mut live, mut locks, i, mut ui, target)
         }

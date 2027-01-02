@@ -39,13 +39,12 @@ priv fn ctx_add_bill(mut ledger: CtxLedger, move bill: CtxBill) {
     }
 }
 
-priv fn ctx_bill_usage(mut ledger: CtxLedger, date: str, meta: std.json.Value, request: bool) {
+priv fn ctx_bill_usage(mut ledger: CtxLedger, date: str, meta: std.json.Value) {
     let .Some(usage) = meta.get_view("usage") else { return }
     if !usage.is_object() { return }
-    let model = if request { ctx_or(json.str(usage, "model_name"), json.str(meta, "model")) } else { json.str(meta, "model_name") }
+    let model = strings.or_else(json.str(usage, "model_name"), json.str(meta, "model"))
     if model.is_empty() { return }
-    let provider = if request { ctx_or(json.str(usage, "provider"), json.str(meta, "provider")) }
-        else { ctx_or(json.str(meta, "provider"), json.str(usage, "provider")) }
+    let provider = strings.or_else(json.str(usage, "provider"), json.str(meta, "provider"))
     let amount = tokens.charged(usage) ?? 0.0
     let yuan = tokens.currency(usage) == "CNY"
     let row = CtxBill {
@@ -106,7 +105,7 @@ priv fn ctx_bill_fallback(mut ledger: CtxLedger, date: str, main: std.json.Value
         count += 1
         for k in 0..counts.len { counts[k] = counts[k].saturating_add(json.u64(step, tokens.COUNT_KEYS[k])) }
         currencies.insert(tokens.currency(step))
-        ctx_bill_usage(mut rows, date, data, true)
+        ctx_bill_usage(mut rows, date, data)
     }
     if count != expected || !currencies.contains("USD") || !currencies.contains("CNY") || currencies.len() != 2 { return false }
     for k in 0..counts.len { if counts[k] != json.u64(total, tokens.COUNT_KEYS[k]) { return false } }
@@ -139,7 +138,7 @@ priv fn ctx_session_bills(events: Vec<std.json.Value>, today: str) -> Vec<CtxBil
         for j in before..book.rows.len() {
             if restored && j == before { continue }
             let date = ctx_bill_date(book.rows[j], today)
-            if !date.is_empty() { ctx_bill_usage(mut ledger, date, book.rows[j], true) }
+            if !date.is_empty() { ctx_bill_usage(mut ledger, date, book.rows[j]) }
         }
     }
     ledger.rows

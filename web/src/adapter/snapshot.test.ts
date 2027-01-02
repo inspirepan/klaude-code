@@ -27,9 +27,6 @@ function laidRows(snapshot: TrajectorySnapshot): readonly LaidRow[] {
   const turns = applyTrajectoryAnnotations(
     deriveTrajectoryLayout({
       nodes: snapshot.eventNodes,
-      eventLocations: snapshot.eventLocations,
-      partial: null,
-      runningCalls: [],
       requests: snapshot.requests,
       callSchemas: snapshot.callSchemas,
     }, t),

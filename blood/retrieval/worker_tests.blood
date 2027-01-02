@@ -19,8 +19,8 @@ test "retrieval workers share a cache across fetch and search while exposing opa
         Cache.set("fetch|$url", "cached page", std.sys.Clock.now())
         Cache.set("search|exa|words|10", "cached matches", std.sys.Clock.now())
         for _ in 0..6 {
-            jobs.push(start("WebSearch", json.obj([("query", json.s("Words"))]), safe, "/fixture"))
-            jobs.push(start("WebFetch", json.obj([("url", json.s(url))]), config, "/fixture"))
+            jobs.push(start("WebSearch", json.obj([("query", json.s("Words"))]), safe))
+            jobs.push(start("WebFetch", json.obj([("url", json.s(url))]), config))
         }
         for i in 0..jobs.len() {
             assert jobs[i].state is .Running(_)
@@ -41,10 +41,10 @@ test "retrieval workers share a cache across fetch and search while exposing opa
 test "retrieval worker thread failures and blocked addresses are complete tool results" {
     provide { kc.SystemProxy, std.sys.Host, Cache.Memory } {
         let args = json.obj([("url", json.s("http://127.0.0.1/"))])
-        let denied = provide { std.sys.Threads.Denied } { start("WebFetch", args, .Null, "/fixture") }
+        let denied = provide { std.sys.Threads.Denied } { start("WebFetch", args, .Null) }
         assert poll(mut denied) && json.str(denied.result(), "status") == "error"
         assert json.str(denied.result(), "output_text").contains("Could not start")
-        let blocked = provide { std.sys.Threads.Live } { start("WebFetch", args, .Null, "/fixture") }
+        let blocked = provide { std.sys.Threads.Live } { start("WebFetch", args, .Null) }
         retrieval_test_join(mut blocked)
         assert json.str(blocked.result(), "output_text").contains("Blocked by security policy")
     }

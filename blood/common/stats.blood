@@ -16,7 +16,6 @@ pub enum WarmActivity { Inactive(str), Scheduled(f64), Refreshing }
 pub struct WarmStatus {
     pub mode: WarmMode
     pub state: WarmActivity
-    pub idle: Option<bool> = .None
     pub savings: Option<f64> = .None
 }
 
@@ -27,12 +26,7 @@ pub fn warm_status(raw: std.json.Value) -> Option<WarmStatus> {
         "refreshing" => .Refreshing
         _ => .Inactive(json.str(raw, "reason"))
     }
-    let idle: Option<bool> = match json.str(raw, "phase") {
-        "idle" => .Some(true)
-        "streaming" => .Some(false)
-        _ => .None
-    }
-    .Some(WarmStatus { mode: warm_mode(json.str(raw, "mode")), state, idle,
+    .Some(WarmStatus { mode: warm_mode(json.str(raw, "mode")), state,
                        savings: json.get(raw, "expected_savings").as_f64() })
 }
 

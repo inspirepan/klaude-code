@@ -2,39 +2,54 @@ namespace tui
 
 test "session status outlives transcript reloads but never leaks into another chat" {
     let ui = new("", "/work", "s")
-    let snapshot = json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"s","status":{
-        "category":"needs_you","execution":"waiting_agents",
-        "owned":{"active_agents":3,"active_shells":2},
-        "attention":[{"kind":"needs_input","source_session_id":"child"},{"kind":"needs_input"},{"kind":"paused"}]}}}"#)
-    apply_event(mut ui, .Protocol(snapshot.clone()))
+    let work = Work {
+        execution: .WaitingAgents,
+        attention: [
+            .Input(.{ session_id: "child", request_id: "" }),
+            .Input(.{ session_id: "", request_id: "" }),
+            .Paused { session_id: "", code: "" }
+        ]
+    }
+    live(mut ui, false, Live { work })
+    tasks(mut ui, [
+        Task { task_id: "a1", status: "running" },
+        Task { task_id: "a2", status: "running" },
+        Task { task_id: "a3", status: "running" },
+        Task { task_id: "s1", kind: .Shell, status: "running" },
+        Task { task_id: "s2", kind: .Shell, status: "running" }
+    ])
     let expected = "◈ needs input · paused · 3 agents running · 2 background shells running  /tasks"
     assert tui_task_footer(ui) == expected
-    let old = json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"s","status":{"owned":{"active_shells":99}}}}"#)
-    history(mut ui, [old])
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"SessionStatusEvent","data":{"session_id":"other","status":{}}}"#)))
+    history(mut ui, [json.parse(r#"{"type":"UserMessage","data":{"parts":[{"type":"text","text":"hi"}]}}"#)])
     assert tui_task_footer(ui) == expected
     assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "waiting for agents"
-    status(mut ui, json.parse(r#"{"session_id":"new","session_status":{"execution":"queued","attention":[{"kind":"error"}]}}"#))
+    session(mut ui, "new", "/work")
+    live(mut ui, false, Live { work: Work { execution: .Queued, attention: [.Error("")] } })
     assert tui_task_footer(ui) == "◈ error  /tasks"
     assert tui_plain(tui_activity_rows(ui, 500, 25)[0]).trim() == "queued"
     assert tui_exit(mut ui) is .Exit { eof: false }
-    status(mut ui, json.parse(r#"{"session_id":"last"}"#))
+    session(mut ui, "last", "/work")
     assert tui_task_footer(ui) == ""
 }
 
 test "attention comes first in the child groups and each task stays in the footer budget" {
     let ui = new("", "/work", "main")
     ui.style.theme = .Plain
-    status(mut ui, json.parse(r#"{"busy":true, "session_status":{"attention":[{"source_session_id":"b","kind":"needs_input"}],
-      "owned":{"active_agents":3}}, "tasks":[
-        {"status":"running","agent_type":"general-purpose","description":"Update files","ref":{"session_id":"a"}},
-        {"status":"running","agent_type":"code_review","description":"Inspect","model_label":"Local","effort":"low","tool_count":3,
-         "ref":{"session_id":"b","task_id":"B"},"activity":{
-            "last_tool":{"name":"Bash","summary":"ls","status":"success"},
-            "active_tools":[{"name":"Read","summary":"notes.md"}]}},
-        {"status":"running","agent_type":"finder","description":"Identify","ref":{"session_id":"c"}},
-        {"status":"completed","agent_type":"hidden","description":"Omitted"}]}"#))
-    apply_event(mut ui, .Protocol(json.parse(r#"{"type":"ThinkingDeltaEvent","data":{"content":"What next?"}}"#)))
+    live(mut ui, true, Live { work: Work { attention: [.Input(.{ session_id: "b", request_id: "" })] } })
+    tasks(mut ui, [
+        Task { task_id: "A", session_id: "a", status: "running", agent_type: "general-purpose", description: "Update files" },
+        Task {
+            task_id: "B", session_id: "b", status: "running", agent_type: "code_review", description: "Inspect",
+            model_label: task_model("Local", "low"), tool_count: 3,
+            tools: [
+                TaskTool { name: "Bash", summary: "ls" },
+                TaskTool { name: "Read", summary: "notes.md", active: true }
+            ]
+        },
+        Task { task_id: "C", session_id: "c", status: "running", agent_type: "finder", description: "Identify" },
+        Task { task_id: "D", status: "completed", agent_type: "hidden", description: "Omitted" }
+    ])
+    apply_event(mut ui, .Thinking { session_id: "", text: "What next?" })
     let lines = tui_activity_rows(ui, 3000, 30, true)
     assert lines.len() == 9 && lines[0] == "" && lines[1].contains("esc to interrupt") && lines[2].contains("What next?")
     assert lines[3] == "▌ CodeReview Inspect · Local low · 3 tools · needs input"
@@ -48,11 +63,13 @@ test "attention comes first in the child groups and each task stays in the foote
 }
 
 test "agent progress fills missing events from a snapshot without duplicating streamed calls" {
-    let task = task_from_protocol(json.parse(r#"{
-        "task_id":"task","session_id":"child","status":"running",
-        "activity":{"last_tool":{"name":"Read","summary":"A.md"},
-                    "active_tools":[{"name":"Bash","summary":"pwd"}]}
-    }"#))
+    let task = Task {
+        task_id: "task", session_id: "child", status: "running",
+        tools: [
+            TaskTool { name: "Read", summary: "A.md" },
+            TaskTool { name: "Bash", summary: "pwd", active: true }
+        ]
+    }
     let tape = TuiTape {}
     let style = TuiStyle { theme: .Plain }
     assert tui_recent_tools(tape, task, style) == ["    → Read  A.md", "    $ Shell  pwd …"]
@@ -157,11 +174,13 @@ test "session changes drop draft suggestions and retain the selected terminal mo
     ui.terminal.program = "/bin/klaude"
     let flag = std.enc.base64_str("--no-alt-screen", .Standard)
     assert !tui_resume_target(ui).contains(flag)
-    status(mut ui, json.parse(r#"{"alt_screen":false,"suggestion":"old","prompt_suggestion":"older","side_questions":["one","two"],"recapping":true}"#))
+    status(mut ui, json.parse(r#"{"alt_screen":false}"#))
+    apply_event(mut ui, .Suggestion("old"))
+    live(mut ui, false, Live { side: ["one", "two"], recapping: true })
     assert tui_resume_target(ui).contains(flag) && tui_suggestion(ui) == "old"
     let lines = tui_activity_rows(ui, 0, 30)
     assert lines.len() == 3 && lines[0].contains("recapping") && lines[1].contains("one") && lines[2].contains("two")
-    status(mut ui, json.parse(r#"{"session_id":"new"}"#))
+    session(mut ui, "new", "/work")
     assert tui_suggestion(ui) == "" && tui_activity_rows(ui, 0, 30).is_empty()
     assert tui_resume_target(ui).contains(flag)
 }
@@ -169,7 +188,8 @@ test "session changes drop draft suggestions and retain the selected terminal mo
 test "work status, prompt and footer keep independent colors and identical cell positions" {
     let ui = new("/home", "/work/repo", "main")
     ui.screen.size = TuiSize { cols: 110, rows: 20 }
-    status(mut ui, json.parse(r#"{"repo_display":"org/repo","model_label":"GPT 6.3 Astra","effort":"low","provider_label":"ChatGPT","busy":true}"#))
+    status(mut ui, json.parse(r#"{"repo_display":"org/repo","model_label":"GPT 6.3 Astra","effort":"low","provider_label":"ChatGPT"}"#))
+    set_busy(mut ui, true)
     ui.style.theme = .Plain
     let plain = tui_prompt(mut ui)
     assert plain.lines[3] == "  org/repo · GPT 6.3 Astra low via ChatGPT"
@@ -211,17 +231,15 @@ test "background reports select the unpinned palette without inventing keystroke
     assert input.keys.is_empty()
 }
 
-test "legacy suggestion patches do not mask current hints or change terminal options" {
+test "suggestion events stay independent of terminal option updates" {
     let ui = new("", "/work", "main")
-    status(mut ui, json.parse(r#"{"alt_screen":false,"theme":"dark","suggestion":"first"}"#))
-    status(mut ui, json.parse(r#"{"prompt_suggestion":"legacy"}"#))
-    assert tui_suggestion(ui) == "first"
+    status(mut ui, json.parse(r#"{"alt_screen":false,"theme":"dark"}"#))
     apply_event(mut ui, .Suggestion("live"))
     status(mut ui, json.parse(r#"{"alt_screen":true,"theme":"light"}"#))
     assert tui_suggestion(ui) == "live" && json.bool(ui.status, "alt_screen")
     assert json.str(ui.status, "theme") == "light"
     apply_event(mut ui, .Suggestion(""))
-    assert tui_suggestion(ui) == "legacy"
+    assert tui_suggestion(ui) == ""
     session(mut ui, "new", "/work")
     assert tui_suggestion(ui) == ""
 }

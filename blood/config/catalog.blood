@@ -56,10 +56,6 @@ priv fn cfg_catalog_rows(config: std.json.Value) -> Vec<std.json.Value> {
     entries
 }
 
-priv fn cfg_catalog(config: std.json.Value, revision: u64) -> std.json.Value {
-    json.obj([("models", json.arr(cfg_catalog_rows(config))), ("revision", json.u(revision)), ("model_efforts", json.get(config, "model_efforts"))])
-}
-
 pub fn picker_rows(config: std.json.Value) -> Vec<std.json.Value> {
     let rows = cfg_catalog_rows(config)
     let efforts = json.get(config, "model_efforts")
@@ -81,7 +77,7 @@ priv fn cfg_label(found: CfgMatch, p: std.json.Value, selector: str, qualified: 
     let label = json.str(found.model, "model_label")
     if label == "" { return selector.clone() }
     let display = format_selector(label, Variant { effort: found.effort.clone(), speed: found.speed.clone() })
-    if qualified { display.push(" (${cfg_or(json.str(p, "provider_label"), json.str(p, "provider_name"))})") }
+    if qualified { display.push(" (${strings.or_else(json.str(p, "provider_label"), json.str(p, "provider_name"))})") }
     display
 }
 
@@ -117,7 +113,7 @@ pub fn model_info(config: std.json.Value, selector: str, prefer_available: bool)
 }
 
 pub fn display_selector(config: std.json.Value, selector: str) -> str {
-    cfg_or(json.str(model_info(config, selector, true), "display"), selector)
+    strings.or_else(json.str(model_info(config, selector, true), "display"), selector)
 }
 
 pub fn model_id_label(config: std.json.Value, id: str, provider: str) -> Option<str> {
@@ -134,7 +130,7 @@ pub fn model_id_label(config: std.json.Value, id: str, provider: str) -> Option<
             label = .Some(value)
         }
     }
-    if label is .Some(name) { .Some(cfg_or(name, id)) } else { .None }
+    if label is .Some(name) { .Some(strings.or_else(name, id)) } else { .None }
 }
 
 pub fn search_modifiers(config: std.json.Value, query: str) -> std.json.Value {

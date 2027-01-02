@@ -120,7 +120,7 @@ priv fn cli() -> u8 needs { App } {
         "cost" => return ctx.cost_cli(args, home)
         "config" => return cfg.command(args, home)
         "upgrade" | "update" => return upgrade.cli(args, command)
-        "login" | "logout" => return auth.cli(command, args, home, .Null)
+        "login" | "logout" => return auth.cli(command, args, home)
         "models" | "acp" | "__worker" | "--skill" | "" => ()
         _ => return kc.cli_usage("", "No such command '$command'.")
     }

@@ -56,7 +56,7 @@ priv fn retrieval_search_request(provider: std.json.Value, query: str, count: u6
             if query.char_count() > 128 {
                 fail RetrievalSearchError { message: "DeepSeek search query must contain at most 128 characters" }
             }
-            let base = retrieval_rstrip(retrieval_or(json.str(provider, "base_url"), "https://api.deepseek.com"), '/')
+            let base = retrieval_rstrip(strings.or_else(json.str(provider, "base_url"), "https://api.deepseek.com"), '/')
             if base.ends_with("/anthropic") { base = base[0..base.len - 10].clone() }
             if base.ends_with("/v1") { base = base[0..base.len - 3].clone() }
             request.url = "$base/v1/tools/search"
@@ -211,12 +211,12 @@ priv fn retrieval_parse_search(name: str, data: std.json.Value, count: u64) -> R
             "deepseek" => {
                 if seen.contains(url) { continue }
                 seen.push(url.clone())
-                snippet = retrieval_snippet(retrieval_or(json.str(item, "summary"), json.str(item, "snippet")))
+                snippet = retrieval_snippet(strings.or_else(json.str(item, "summary"), json.str(item, "snippet")))
                 published = json.str(item, "date")
             }
             "exa" => {
                 position = index
-                snippet = retrieval_or(retrieval_join_strings(item, "highlights")?, json.str(item, "summary"))
+                snippet = strings.or_else(retrieval_join_strings(item, "highlights")?, json.str(item, "summary"))
             }
             "brave" => {
                 position = index

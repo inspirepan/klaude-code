@@ -58,10 +58,12 @@ test "alternate welcome gives its space to the first turn and returns only with 
         assert term.row_text(4).starts_with("  5s · ↑18.3k ↓12")
         assert term.cursor().row == prompt && ui.viewport.starts[0] == 0
         let compact = ui.viewport.rows.clone()
-        status(mut ui, json.parse(r#"{"expanded":true}"#))
+        ui.style.expanded = true
+        ui.screen.replay = true
         term.feed_str(tui_alt_frame(mut ui, 3))
         assert tui_grid_contains(term, "README.md") && tui_grid_contains(term, "1 available skill")
-        status(mut ui, json.parse(r#"{"expanded":false}"#))
+        ui.style.expanded = false
+        ui.screen.replay = true
         term.feed_str(tui_alt_frame(mut ui, 4))
         assert ui.viewport.rows == compact
         history(mut ui, events)
@@ -216,10 +218,12 @@ test "alternate thinking keeps three trailing rows and folds when the answer sta
         term.feed_str(tui_alt_frame(mut ui, 3))
         let compact = ui.viewport.rows.clone()
         assert compact.len() == 5 && compact[2] == "∵ 查看依赖" && compact[4] == "● 结果"
-        status(mut ui, json.parse(r#"{"expanded":true}"#))
+        ui.style.expanded = true
+        ui.screen.replay = true
         term.feed_str(tui_alt_frame(mut ui, 4))
         assert tui_grid_contains(term, "第一步") && tui_grid_contains(term, "第四步")
-        status(mut ui, json.parse(r#"{"expanded":false}"#))
+        ui.style.expanded = false
+        ui.screen.replay = true
         term.feed_str(tui_alt_frame(mut ui, 5))
         assert ui.viewport.rows == compact && ui.tape.entries[1].text == thought
     }
@@ -227,16 +231,17 @@ test "alternate thinking keeps three trailing rows and folds when the answer sta
 
 test "pinned queue and task controls leave room for the last line on a full screen" {
     provide { std.sys.MemFs } {
-        for (patch, label, count) in [
-            (r#"{"queue":["检查另一个入口"]}"#, "next step:", 2u64),
-            (r#"{"session_status":{"owned":{"active_shells":1}}}"#, "1 background shell running", 1u64)
+        for (kind, label, count) in [
+            ("queue", "next step:", 2u64),
+            ("shell", "1 background shell running", 1u64)
         ] {
             for alt in [true, false] {
                 for height in [18u64, 6 + count] {
                     let ui = new("", "/work", "main")
                     ui.viewport.active = alt
                     ui.style.theme = .Plain
-                    status(mut ui, json.parse(patch))
+                    if kind == "queue" { live(mut ui, false, Live { steer: ["检查另一个入口"] }) }
+                    else { tasks(mut ui, [Task { task_id: "s1", kind: .Shell, status: "running" }]) }
                     let body = "${std.text.repeat("上文\n\n", 24)}最后一行"
                     history(mut ui, [json.obj([("type", json.s("assistant")), ("text", json.s(body))])])
                     let term = vt.Terminal.new(height, 64)
@@ -308,5 +313,51 @@ test "TUI height changes keep exactly one visible copy of the editor after a lon
             assert next == 50 && drafts == 1 && tui_grid_contains(term, "one draft")
             assert term.scrollback_row_text(0).starts_with("previous command")
         }
+    }
+}
+
+test "OSC 7501 reports active tools, todo progress, done summary, and child task lifecycle" {
+    provide { std.sys.Clock.Fixed } {
+        let ui = new("", "/work", "main")
+        ui.terminal.capabilities = "7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
+        set_busy(mut ui, true)
+        live(mut ui, true, Live { todo_done: 1, todo_total: 2 })
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool","name":"Read","call_id":"c1","args":{"file_path":"/work/app.blood"}}"#)))
+        let seq1 = tui_controls(mut ui, 1)
+        let working_msg = std.enc.base64_str("Read app.blood", .Standard)
+        assert seq1.contains("\x1b]7501;state=working:app=klaude:progress=50:msg=$working_msg\x1b\\")
+        tasks(mut ui, [
+            Task {
+                task_id: "ag:1/2", kind: .Agent, session_id: "s1", status: "running",
+                agent_type: "code_review", description: "Audit\nauth",
+                tools: [TaskTool { name: "Read", summary: "auth.blood", active: true }],
+            },
+            Task { task_id: "sh-9", kind: .Shell, status: "running", description: "cargo test" },
+        ])
+        let seq2 = tui_controls(mut ui, 2)
+        let ag_title = std.enc.base64_str("CodeReview Audit auth", .Standard)
+        let ag_msg = std.enc.base64_str("Read auth.blood", .Standard)
+        let sh_title = std.enc.base64_str("cargo test", .Standard)
+        assert seq2.contains("\x1b]7501;state=working:id=agent/ag_1_2:title=$ag_title:msg=$ag_msg\x1b\\")
+        assert seq2.contains("\x1b]7501;state=working:id=shell/sh-9:title=$sh_title:msg=${std.enc.base64_str("running…", .Standard)}\x1b\\")
+        tasks(mut ui, [
+            Task {
+                task_id: "ag:1/2", kind: .Agent, session_id: "s1", status: "running",
+                agent_type: "code_review", description: "Audit\nauth",
+                needs_attention: true, attention: "Approve deploy?",
+            },
+        ])
+        let seq3 = tui_controls(mut ui, 3)
+        assert seq3.contains("\x1b]7501;state=clear:id=shell/sh-9\x1b\\")
+        assert seq3.contains("\x1b]7501;state=blocked:id=agent/ag_1_2:kind=question:title=$ag_title:msg=${std.enc.base64_str("Approve deploy?", .Standard)}\x1b\\")
+        tasks(mut ui, [])
+        apply_event(mut ui, .Protocol(json.parse(r#"{"type":"tool_result","call_id":"c1","status":"success","text":"ok"}"#)))
+        apply_event(mut ui, .Protocol(json.obj([("type", json.s("assistant")), ("text", json.s("## Fixed bug\n\nAll tests pass."))])))
+        set_busy(mut ui, false)
+        let seq4 = tui_controls(mut ui, 4)
+        assert seq4.contains("\x1b]7501;state=clear:id=agent/ag_1_2\x1b\\")
+        let done_msg = std.enc.base64_str("Fixed bug", .Standard)
+        assert seq4.contains("\x1b]7501;state=done:app=klaude:msg=$done_msg")
+        assert !seq4.contains(":progress=")
     }
 }

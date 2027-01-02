@@ -155,8 +155,6 @@ priv const PROMPT_AUTO_MEMORY_INSTRUCTION: str = r##"auto memory, persisted acro
 
 priv const PROMPT_SKILL_EXPLICIT_PREFACE_TEMPLATE: str = r##"The user activated the "{skill_name}" skill, prioritize this skill"##
 
-priv const PROMPT_SKILL_DISCOVERED_PREFACE_TEMPLATE: str = r##"The "{skill_name}" skill was discovered near files already accessed in this session. Apply it when relevant to the current work."##
-
 priv const PROMPT_SKILL_BLOCK_TEMPLATE: str = r##"{preface}
 <skill>
 <name>{skill_name}</name>

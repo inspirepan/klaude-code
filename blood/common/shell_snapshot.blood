@@ -43,16 +43,6 @@ pub struct OutputPage {
 @derive(Eq)
 pub enum Read { Page(OutputPage), Error(str) }
 
-priv fn shell_output_wire(snapshot: Snapshot, read: Read) -> std.json.Value {
-    match read {
-        .Error(message) => json.obj([("error", json.s(message))]),
-        .Page(page) => json.obj([
-            ("task", snapshot_wire(snapshot)), ("output", json.s(page.output)),
-            ("next_offset", json.u(page.next_offset)), ("truncated", json.b(page.truncated)),
-        ]),
-    }
-}
-
 pub fn snapshot_wire(s: Snapshot) -> std.json.Value {
     json.obj([
         ("task_id", json.s(s.task_id)), ("session_id", json.s(s.session_id)), ("command", json.s(s.command)),

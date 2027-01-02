@@ -1,12 +1,12 @@
 namespace ctx
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Auto(u64), Manual, Precompact(u64), Overflow, Handoff, Rewind(i64) }
+pub enum Mode { Auto(u64), Manual, Precompact(u64), Overflow, Rewind(i64) }
 
 pub fn Mode.compacting(mode: Mode) -> bool {
     match mode {
         .Auto(_) | .Manual | .Precompact(_) | .Overflow => true
-        .Handoff | .Rewind(_) => false
+        .Rewind(_) => false
     }
 }
 

@@ -20,7 +20,7 @@ priv fn cfg_family(provider: std.json.Value, role: str) -> str {
 }
 
 priv fn cfg_profile(builtin: std.json.Value, user: std.json.Value, providers: Vec<std.json.Value>) -> std.json.Value {
-    let mode = cfg_or(json.str(user, "model_profile"), json.str(builtin, "model_profile"))
+    let mode = strings.or_else(json.str(user, "model_profile"), json.str(builtin, "model_profile"))
     if mode == "" || mode == "custom" { return builtin.clone() }
     let defaults = builtin.clone()
     let roles = json.obj([])

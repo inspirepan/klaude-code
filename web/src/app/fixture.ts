@@ -174,6 +174,4 @@ export const FIXTURE_SNAPSHOT: TrajectorySnapshot = {
   eventLocations,
   requests,
   callSchemas,
-  partial: null,
-  runningCalls: [],
 }

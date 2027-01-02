@@ -45,38 +45,6 @@ test "context rewind matches the selected user verbatim and projects the prior s
     }
 }
 
-test "context handoff keeps the requested goal and raw file operations after earlier compaction" {
-    provide { std.sys.Clock.Fixed } {
-        let rows: Vec<std.json.Value> = [ctx_test_user("discarded")]
-        ctx_test_batch(mut rows, "r", "Read", json.parse(r#"{"file_path":"read"}"#), "contents", "success")
-        rows.push(ctx_test_row("ToolResultMessage", json.parse(r#"{"status":"success","output_text":"diff","ui_extra":{"type":"multi","items":[{"type":"diff","files":[{"file_path":"src"}]},{"type":"markdown_doc","file_path":"notes.md"}]}}"#)))
-        rows.push(ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"prior summary","first_kept_index":4}"#)))
-        rows.push(ctx_test_user("new work"))
-        let model = ctx_test_model()
-        json.set(mut model, "file_tracker", json.parse(r#"{"notes.md":{},"tracked":{}}"#))
-        let .Some(plan) = plan_summary(rows, ctx_test_source(model), .Handoff, "pass to team") else { assert false; return }
-        assert plan.request.label() == "fork" && ctx_test_prompt(plan).contains("pass to team")
-        assert plan.request.input.messages.len() == 3
-        let entry = ctx_test_finish(plan, "important")
-        let summary = json.str(json.get(entry, "data"), "summary")
-        assert summary.contains("<original-handoff-goal>\npass to team\n</original-handoff-goal>")
-        assert summary.contains("<read-files>\nread\ntracked\n</read-files>")
-        assert summary.contains("<modified-files>\nnotes.md\nsrc\n</modified-files>")
-        assert sessions.entry_kind(entry) == "CompactionEntry" && json.u64(json.get(entry, "data"), "first_kept_index") == 6
-        let compact = json.parse(r#"{"model_id":"different"}"#)
-        let .Some(fallback) = plan_summary(rows, ctx_test_source(model), .Handoff, "pass to team", compact) else { assert false; return }
-        assert fallback.request.fallback() && fallback.request.input.prompt.tools.is_empty()
-        assert ctx_test_prompt(fallback).contains("prior summary") && !ctx_test_prompt(fallback).contains("discarded")
-        assert ctx_test_prompt(fallback).contains(ctx_test_prompt(plan))
-        assert ctx_test_prompt(plan).contains("<goal>\npass to team\n</goal>")
-        let measured = Answer { text: "summary", cache_rate: .Some(0.75) }
-        assert ctx_fork_rate(plan, measured) == .Some(0.75)
-        assert ctx_fork_rate(fallback, measured).is_none()
-        rows.push(move entry)
-        assert sessions.messages(rows).len() == 1 && kc.session_text(sessions.messages(rows)[0]) == summary
-    }
-}
-
 test "context recaps use the last thirty messages once per turn and remain out of model input" {
     provide { std.sys.Clock.Fixed } {
         let rows: Vec<std.json.Value> = [ctx_test_user("outside window")]

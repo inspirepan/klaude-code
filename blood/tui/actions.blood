@@ -21,13 +21,7 @@ pub struct Submission {
 @derive(Copy, Eq)
 pub enum ChoiceKind { Deny, Option, Text }
 
-pub struct OperationChoice {
-    pub id: str
-    pub save: Option<bool> = .None
-    pub efforts: Map<str, str> = Map<str, str>.new()
-}
-
-pub enum Reply { Declined, Fields(Vec<flow.FieldAnswer>), Operation(OperationChoice) }
+pub enum Reply { Declined, Fields(Vec<flow.FieldAnswer>) }
 
 pub struct Answer {
     pub request_id: str
@@ -39,9 +33,8 @@ pub struct Answer {
 
 pub enum Command {
     New
-    Resume(str)
     Rewind { index: i64, pivot_text: str }
-    Fork { index: i64, pivot_text: str }
+    Fork { index: i64 }
     Status
     Changes
     Context
@@ -75,8 +68,6 @@ pub enum ModelCommand {
 pub struct ModelSelection {
     pub selector: str
     pub save_default: bool = false
-    pub effort: str = ""
-    pub speed: str = ""
     pub model_efforts: Map<str, str> = Map<str, str>.new()
 }
 

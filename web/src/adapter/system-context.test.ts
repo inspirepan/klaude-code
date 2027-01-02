@@ -80,9 +80,6 @@ function snapshotOf(context: SystemContext | undefined): TrajectorySnapshot {
 function cells(snapshot: TrajectorySnapshot): readonly TrajectoryCellProps[] {
   const turns = applyTrajectoryAnnotations(deriveTrajectoryLayout({
     nodes: snapshot.eventNodes,
-    eventLocations: snapshot.eventLocations,
-    partial: null,
-    runningCalls: [],
     requests: snapshot.requests,
     callSchemas: snapshot.callSchemas,
   }, t), snapshot.annotations)

@@ -150,7 +150,7 @@ priv fn prompt_companions(skill: std.json.Value, work_dir: str) -> Vec<str> need
     files
 }
 
-priv fn prompt_skill_block(skill: std.json.Value, text: str, work_dir: str, explicit: bool)
+priv fn prompt_skill_block(skill: std.json.Value, text: str, work_dir: str)
     -> str needs { std.sys.Fs } {
     let name = json.str(skill, "name")
     let path = json.str(skill, "skill_path")
@@ -161,21 +161,10 @@ priv fn prompt_skill_block(skill: std.json.Value, text: str, work_dir: str, expl
         body.push(PROMPT_SKILL_CONTENT_TRUNCATED_TEMPLATE.replace("{max_lines}", "500")
             .replace("{total_lines}", "${lines.len()}").replace("{path}", path))
     }
-    if explicit {
-        let files = prompt_companions(skill, work_dir)
-        if !files.is_empty() {
-            body = "${body.trim_end()}\n\n<companion-files>\n${std.text.join(files, "\n")}\n</companion-files>"
-        }
+    let files = prompt_companions(skill, work_dir)
+    if !files.is_empty() {
+        body = "${body.trim_end()}\n\n<companion-files>\n${std.text.join(files, "\n")}\n</companion-files>"
     }
-    let preface = if explicit { PROMPT_SKILL_EXPLICIT_PREFACE_TEMPLATE } else { PROMPT_SKILL_DISCOVERED_PREFACE_TEMPLATE }
-    PROMPT_SKILL_BLOCK_TEMPLATE.replace("{preface}", preface).replace("{skill_name}", name)
+    PROMPT_SKILL_BLOCK_TEMPLATE.replace("{preface}", PROMPT_SKILL_EXPLICIT_PREFACE_TEMPLATE).replace("{skill_name}", name)
         .replace("{skill_path}", path).replace("{base_dir}", base).replace("{skill_content}", body)
-}
-
-priv fn prompt_render_skill(skill: std.json.Value, work_dir: str) -> str needs { std.sys.Fs } {
-    let path = json.str(skill, "skill_path")
-    if !kc.is_file(path) { return "" }
-    let text = read_text(path)
-    if text == "" { return "" }
-    prompt_skill_block(skill, text, work_dir, true)
 }

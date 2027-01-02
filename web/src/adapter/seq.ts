@@ -15,7 +15,3 @@ export function requestSeq(lineIndex: number): number {
 export function nodeSeq(lineIndex: number): number {
   return seqBase(lineIndex) + SEQ_OFFSET_NODE
 }
-
-export function lineIndexOfSeq(seq: number): number {
-  return Math.floor(seq / SEQ_SLOTS_PER_LINE)
-}

@@ -57,31 +57,10 @@ pub fn tool_start(call: flow.ToolCall) -> ActivityEvent {
     .Start { id: call.id.clone(), name: call.name.clone(), summary: tasks_tool_summary(call.raw, call.parsed) }
 }
 
-priv fn tasks_start_from_event(data: std.json.Value) -> ActivityEvent {
-    let id = json.get(data, "tool_call_id").as_str() ?? json.str(data, "call_id")
-    let args = json.get(data, "arguments").as_str() ?? json.str(data, "arguments_json")
-    tool_start(flow.ToolCall.new(id, json.str(data, "tool_name"), args))
-}
-
 pub fn tool_end(data: std.json.Value) -> ActivityEvent {
     let id = json.get(data, "tool_call_id").as_str() ?? json.str(data, "call_id")
     let output = json.get(data, "result").as_str() ?? json.str(data, "output_text")
     .End { id, status: json.get(data, "status").as_str(), preview: tasks_prefix(output, 600, "...") }
-}
-
-priv fn tasks_activity_event(kind: str, data: std.json.Value = .Null) -> Option<ActivityEvent> {
-    match kind {
-        "StepStartEvent" | "ThinkingEndEvent" | "AssistantTextEndEvent" => .Some(.Phase(.WaitingModel)),
-        "ResponseCompleteEvent" => .Some(.Phase(.BetweenSteps)),
-        "ThinkingStartEvent" | "ThinkingDeltaEvent" => .Some(.Phase(.Thinking)),
-        "AssistantTextStartEvent" | "AssistantTextDeltaEvent" | "ToolCallStartEvent" => .Some(.Phase(.Generating)),
-        "ToolLongRunningEvent" | "ToolOutputDeltaEvent" => .Some(.Progress),
-        "TaskFinishEvent" => .Some(.Phase(.Finished)),
-        "ToolCallEvent" | "ToolResultEvent" => {
-            .Some(if kind == "ToolCallEvent" { tasks_start_from_event(data) } else { tool_end(data) })
-        }
-        _ => .None,
-    }
 }
 
 priv fn tasks_update_activity(mut task: Record, event: ActivityEvent, now: f64) {

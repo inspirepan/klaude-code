@@ -122,9 +122,3 @@ pub fn configured_tools(model: std.json.Value, agent: str, templates: std.json.V
     -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
     prompt_schemas(tool_names(model, agent), templates)
 }
-
-priv fn prompt_tools(model: std.json.Value, agent: str) -> Vec<std.json.Value>
-    needs { std.sys.Fs, std.sys.Env } {
-    let names = tool_names(model, agent)
-    prompt_schemas(names)
-}

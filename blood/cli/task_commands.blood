@@ -75,6 +75,14 @@ priv fn display_tasks(live: runtime.Live, mut ui: tui.Tui, index: u64) {
         if row.session_id != "" && live.index(row.session_id) is .Some(j) {
             let model = live.chats[j].model.current
             row.model_label = tui.task_model(json.first(model, ["model_label", "model_id"]), cfg.effective_effort(model))
+            if live.chats[j].turn.pending is .Some(request) {
+                row.needs_attention = true
+                if request.prompt is .Questions(questions) && !questions.is_empty() {
+                    row.attention = questions[0].text.clone()
+                } else {
+                    row.attention = "input required"
+                }
+            }
         }
         rows.push(move row)
     }

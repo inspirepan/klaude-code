@@ -111,7 +111,7 @@ pub fn set_model(home: str, agent: str, selector: str) -> std.json.Value needs {
     if model_roles().contains(role) {
         return cfg_apply(files, json.obj([("sub_agent_models", json.obj([(role, value)]))]))
     }
-    if !cfg_in(role, ["main_model", "fast_model", "compact_model"]) { return cfg_error("Unknown model role: $agent") }
+    if !strings.one_of(role, ["main_model", "fast_model", "compact_model"]) { return cfg_error("Unknown model role: $agent") }
     cfg_apply(files, json.obj([(role, value)]))
 }
 
@@ -125,35 +125,19 @@ priv fn cfg_unique_provider(config: std.json.Value, name: str) -> Option<str> {
     if matches.len() == 1 { .Some(matches[0].clone()) } else { .None }
 }
 
-priv fn cfg_set_provider_disabled(home: str, name: str, disabled: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
-    let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
-    let config = cfg_combined(files)
-    let .Some(key) = cfg_unique_provider(config, name) else { return cfg_error("Unknown provider: $name") }
-    let providers = json.array(files.user, "provider_list")
-    let seen = false
-    for p in mut providers {
-        if json.str(p, "provider_name") == key {
-            json.set(mut p, "disabled", json.b(disabled))
-            seen = true
-        }
-    }
-    if !seen { providers.push(json.obj([("provider_name", json.s(key)), ("disabled", json.b(disabled))])) }
-    cfg_apply(files, json.obj([("provider_list", json.arr(providers))]))
-}
-
 pub fn reload_summary(before: std.json.Value, after: std.json.Value) -> str {
     let changes: Vec<str> = []
     for label in ["main", "fast", "compact"] {
         let a = format_preference(json.get(before, "${label}_model"))
         let b = format_preference(json.get(after, "${label}_model"))
-        if a != b { changes.push("$label model: ${cfg_or(a, "none")} -> ${cfg_or(b, "none")}") }
+        if a != b { changes.push("$label model: ${strings.or_else(a, "none")} -> ${strings.or_else(b, "none")}") }
     }
     let roles = model_roles()
     roles.sort()
     for role in roles {
         let a = format_preference(role_preference(before, role))
         let b = format_preference(role_preference(after, role))
-        if a != b { changes.push("$role model: ${cfg_or(a, "main")} -> ${cfg_or(b, "main")}") }
+        if a != b { changes.push("$role model: ${strings.or_else(a, "main")} -> ${strings.or_else(b, "main")}") }
     }
     if changes.is_empty() { "no model changes" } else { std.text.join(changes, "; ") }
 }

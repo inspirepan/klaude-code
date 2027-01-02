@@ -46,11 +46,10 @@ pub fn Task.result(task: Task) -> std.json.Value {
     if task.state is .Ready(value) { value.clone() } else { .Null }
 }
 
-pub fn start(name: str, args: std.json.Value, config: std.json.Value, home: str)
+pub fn start(name: str, args: std.json.Value, config: std.json.Value)
     -> Task needs {
         std.sys.Threads, std.sys.Fs, kc.SystemProxy, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Dns, Cache,
     } {
-    let _ = home
     let search: std.json.Value = if name != "WebSearch" { .Null } else if json.has(config, "error") {
         json.obj([("error", json.get(config, "error"))])
     } else { json.obj([("web_search", json.get(config, "web_search"))]) }

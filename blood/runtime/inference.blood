@@ -185,7 +185,7 @@ pub fn Chat.connect(mut c: Chat, config: std.json.Value) needs { Engine } {
     c.begin_request()
     c.step.effort_key = json.str(req, "response_effort_key")
     c.step.effort = json.str(req, "response_effort")
-    if !c.link.ws.start(req, false) { c.link.http = model_http(req, c.model.current) }
+    if !c.link.ws.start(req) { c.link.http = model_http(req, c.model.current) }
     if json.str(c.model.current, "protocol") == "bedrock" { c.run.recovery.bedrock_request = move req }
     json.set(mut c.session.meta, "model_name", json.get(c.model.current, "model_id"))
     json.set(mut c.session.meta, "model_effort", json.s(cfg.effective_effort(c.model.current)))

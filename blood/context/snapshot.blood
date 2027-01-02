@@ -167,7 +167,7 @@ pub fn cache_snapshot(model: std.json.Value, messages: Vec<std.json.Value>, imag
         tools_hash: ctx_digest(json.arr(prompt.tools)), tool_names: names,
         messages: ctx_message_hashes(messages), images,
     }
-    CacheSnapshot { model: ctx_or(json.str(model, "model_id"), json.str(model, "model_name")), prefix: .Some(move prefix) }
+    CacheSnapshot { model: strings.or_else(json.str(model, "model_id"), json.str(model, "model_name")), prefix: .Some(move prefix) }
 }
 
 priv fn ctx_history_digest(prefix: PromptPrefix, count: u64) -> str {

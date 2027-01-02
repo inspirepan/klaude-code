@@ -18,7 +18,7 @@ WEB_INDEX := assets/server/web/index.html
 WEB_MANIFESTS := web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml
 
 .PHONY: help check-context pre-push lint test build install install-cli web web-deps test-web comments
-.PHONY: blood blood-cli blood-check test-blood compare-blood blood-package blood-wheel verify-blood install-python build-python
+.PHONY: blood blood-cli blood-check test-blood blood-package blood-wheel
 
 help:
 	@printf "%s\n" \
@@ -32,12 +32,9 @@ help:
 		"make lint           Check types, dependencies, modules and comments" \
 		"make check-context  Audit role prompts, tool budgets and model input" \
 		"make test           Run native, integration and viewer tests" \
-		"make compare-blood  Run the frozen Python comparisons in an isolated directory" \
-		"make pre-push       Run all checks, comparisons and packaging" \
-		"make build-python   Rebuild the frozen Python release from Git history" \
-		"make install-python Install that Python release using uv"
+		"make pre-push       Run all checks, tests and packaging"
 
-pre-push: lint test build compare-blood
+pre-push: lint test build
 
 lint: blood-check comments web-deps
 	$(WEB) run typecheck
@@ -92,17 +89,12 @@ test-blood: blood
 	node tests/blood/package/check.mjs build/klaude
 	sh tests/blood/package/install.sh
 
-compare-blood: blood
-	UV="$(UV)" scripts/blood-compare
-
 blood-package: blood
 	scripts/blood-package
 
 blood-wheel: blood
 	UV="$(UV)" scripts/blood-wheel
 	UV="$(UV)" node tests/blood/package/wheel.mjs
-
-verify-blood: blood-check test-blood compare-blood blood-package
 
 install: blood
 install-cli: blood-cli
@@ -112,12 +104,6 @@ install install-cli:
 	ln -sfn klaude "$(PREFIX)/bin/klaude-code"
 	@echo "Native Klaude installed. Restart Klaude and use 'klaude -r' to resume a session."
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "Add $(PREFIX)/bin to PATH to use klaude and klaude-code." ;; esac
-
-build-python: web
-	UV="$(UV)" scripts/blood-compare build
-
-install-python: web
-	UV_TOOL_BIN_DIR="$${UV_TOOL_BIN_DIR:-$(PREFIX)/bin}" UV="$(UV)" scripts/blood-compare install
 
 check-context: blood
 	scripts/blood-bootstrap --offline -- test --engine native prompts context

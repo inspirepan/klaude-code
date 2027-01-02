@@ -111,12 +111,12 @@ test "task commands preserve raw messages, optional list limits and boundary err
         let steer = manage(mut list, "owner", parse(args)?)
         let .Send(request) = steer else { assert false; return }
         assert !request.follow_up && request.message == "  raw \n" && request.session_id == "child"
-        assert tasks_tool(args, steer).is_null() && wire(steer).is_null()
+        assert tool_result(steer).is_null() && wire(steer).is_null()
         let bad = json.parse(r#"{"action":"output","task_id":"a","offset":-1}"#)
         let .Err(problem) = try parse(bad) else { assert false; return }
         let failure = Action.Error(problem.message.clone())
         assert json.str(wire(failure), "error") == "offset must be non-negative"
-        let result = tasks_tool(bad, failure)
+        let result = tool_result(failure)
         assert json.str(result, "status") == "error" && !json.has(result, "ui_extra")
     }
 }

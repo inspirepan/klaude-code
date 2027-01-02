@@ -53,7 +53,7 @@ test "LLM WebSocket baseline ignores server-only details but requires a strict m
     assert llm_ws_prefix(turn.history, turn.history) == 0
     let offset = llm_ws_prefix(turn.history, llm_ws_history(current))
     assert offset == 5
-    let frame = llm_ws_frame(current, turn.history.id, offset, false)
+    let frame = llm_ws_frame(current, turn.history.id, offset)
     assert frame.starts_with(r#"{"type":"response.create","model":"gpt-5","store":false,"previous_response_id":"r","#)
     assert json.array(json.parse(frame), "input").len() == 1
     let changed = json.parse(current.encode().replace("hi", "changed"))
@@ -82,10 +82,10 @@ test "LLM closed sessions and bad upgrades release without opening a network soc
     provide { KcWs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let ws = Ws {}
         let req = json.obj([("url", json.s("file:///test")), ("ws", json.b(true)), ("body", json.obj([]))])
-        assert !ws.start(req, false) && !ws.active
+        assert !ws.start(req) && !ws.active
         json.set(mut req, "url", json.s("http://127.0.0.1/"))
         json.set(mut req, "headers", json.obj([("Host", json.s("injected.test"))]))
-        assert !ws.start(req, false)
+        assert !ws.start(req)
         assert !ws.interrupt() && ws.receive().is_empty()
         ws.close()
         ws.close()

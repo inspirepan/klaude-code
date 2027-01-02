@@ -370,8 +370,6 @@ export function buildTrajectorySnapshot(
     eventLocations,
     requests: live,
     callSchemas: schemasByCall(toolNameByCall, options.systemContext),
-    partial: null,
-    runningCalls: [],
     annotations,
   }
 }

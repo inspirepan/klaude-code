@@ -38,14 +38,6 @@ priv fn ctx_join_summary(history: str, task: str) -> str {
     "$CTX_COMPACTION_SUMMARY_PREFIX\n\n<summary>$history\n\n---\n\n**Task Context (current task):**\n\n$task\n\n</summary>"
 }
 
-priv fn ctx_handoff_text(plan: Plan, summary: str) -> str {
-    let text = ctx_strip_reminders(ctx_omit_images(summary))
-    if text.is_empty() { return "" }
-    let goal = plan.focus.clone()
-    let files = ctx_file_sections(plan)
-    "$CTX_HANDOFF_SUMMARY_PREFIX\n<original-handoff-goal>\n$goal\n</original-handoff-goal>\n<summary>\n$text\n</summary>$files"
-}
-
 pub struct Answer {
     pub text: str
     pub request_id: Option<str> = .None
@@ -83,7 +75,7 @@ priv fn ctx_entry(plan: Plan, answer: Answer) -> std.json.Value needs { std.sys.
         }
         return ctx_envelope("ForkSummaryEntry", data)
     }
-    let text = if plan.mode == .Handoff { ctx_handoff_text(plan, answer.text) } else { ctx_compact_text(plan, answer.text) }
+    let text = ctx_compact_text(plan, answer.text)
     if text.is_empty() { return .Null }
     json.set(mut data, "summary", json.s(text))
     json.set(mut data, "first_kept_index", json.u(plan.cut.index))

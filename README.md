@@ -138,7 +138,7 @@ Type `/` to browse grouped commands and installed skills. Type `//` to show only
 | `/new` | Start a new conversation |
 | `/exit` | Save history and exit |
 
-Klaude compacts older context as the conversation approaches the model's limit. The agent can also use Handoff to summarize a long conversation and continue in a fresh context.
+Klaude compacts older context as the conversation approaches the model's limit.
 
 ### Use keyboard shortcuts
 

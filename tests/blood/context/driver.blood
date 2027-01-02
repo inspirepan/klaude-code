@@ -5,7 +5,8 @@ priv fn ctx_probe_price() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     let cost = json.parse(r#"{"input":1.5,"output":4.5,"cache_read":0.05,"currency":"CNY","peak":{"windows":["09:00-12:00","14:00-18:00"],"timezone":"Asia/Shanghai","input":3,"output":9,"cache_read":0.1}}"#)
     for instant in ["2026-08-17T02:00:00Z", "2026-08-17T04:00:00Z", "2026-08-17T06:00:00Z", "2026-08-17T10:00:00Z"] {
         let stamp = std.time.parse_rfc3339(instant)?
-        let price = ctx_price(usage, cost, stamp.ns.to_f64() / 1_000_000_000.0)
+        let price = display_usage(usage)
+        tokens.bill(mut price, tokens.cost_at(cost, stamp))
         kc.out("${format_cost(json.get(price, "total_cost"), json.str(price, "currency"))}\n")
     }
     0
@@ -44,11 +45,6 @@ priv fn ctx_probe_ledger(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     let projected = sessions.messages(sessions.events(target))
     if projected.len() != 3 || !kc.session_text(projected[2]).ends_with("rewind note") { return 3 }
     if sessions.events(source) != saved { return 4 }
-    let .Some(handoff) = plan_summary(saved, input, .Handoff, "完整目标") else { return 5 }
-    let .Done(done) = move consume(move handoff, Answer { text: "notes" }) else { return 5 }
-    sessions.append(source, done.entry)?
-    let fresh = sessions.messages(sessions.events(source))
-    if fresh.len() != 1 || !kc.session_text(fresh[0]).contains("完整目标") { return 5 }
     kc.out("roundtrip ok\n")
     0
 }
@@ -68,8 +64,7 @@ priv fn ctx_probe_reports(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let view = hygiene(events, "/work", false).messages
     let prompt = flow.ModelPrompt { system: json.str(model, "system") }
     let analysis = analyze(events, model, prompt)
-    if analysis.used != input_tokens(view, model, prompt) || view.len() != 1 { return 4 }
-    if ctx_cache_waste(events).miss_count != 0 { return 5 }
+    if analysis.used != input_tokens(view, model, prompt) || view.len() != 2 { return 4 }
     let snap = cache_snapshot(model, view, .Null, prompt)
     let usage = json.parse(r#"{"model_name":"example","input_tokens":60000,"cached_tokens":50000}"#)
     let state = cache_restore(usage, 100.0)

@@ -16,13 +16,6 @@ pub fn display_usage(usage: std.json.Value) -> std.json.Value {
     out
 }
 
-priv fn ctx_price(usage: std.json.Value, cost: std.json.Value, started_at: f64) -> std.json.Value needs { std.sys.Fs } {
-    let out = display_usage(usage)
-    let at = std.time.Timestamp { ns: (started_at * 1_000_000_000.0).to_i64() }
-    tokens.bill(mut out, tokens.cost_at(cost, at))
-    out
-}
-
 pub fn format_tokens(n: u64) -> str {
     if n >= 1_000_000 { return "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1_000_000.0, 2)}M" }
     if n >= 1000 { return "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1000.0, 1)}K" }

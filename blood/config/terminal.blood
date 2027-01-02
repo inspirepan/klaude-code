@@ -12,8 +12,8 @@ priv fn cfg_palette(theme: str) -> CfgPalette needs { std.sys.Stdio, std.sys.Env
     let term = std.sys.Env.var("TERM") ?? ""
     if !std.sys.Stdio.is_tty(1) || term == "dumb" || term == "unknown" || std.sys.Env.var("NO_COLOR") is .Some(_) { return .{} }
     let bg = (std.sys.Env.var("COLORFGBG") ?? "").split(";")
-    let light = theme == "light" || (theme == "" && cfg_in(bg[bg.len() - 1], ["7", "15"]))
-    if cfg_in(std.sys.Env.var("COLORTERM") ?? "", ["truecolor", "24bit"]) {
+    let light = theme == "light" || (theme == "" && strings.one_of(bg[bg.len() - 1], ["7", "15"]))
+    if strings.one_of(std.sys.Env.var("COLORTERM") ?? "", ["truecolor", "24bit"]) {
         if light { return CfgPalette { name: "38;2;42;144;144", primary: "1;38;2;184;134;11", error: "38;2;184;56;56",
             id: "38;2;45;107;168", params: "38;2;102;126;144" } }
         return CfgPalette { name: "38;2;77;184;184", primary: "1;38;2;232;176;64", error: "38;2;215;95;95",

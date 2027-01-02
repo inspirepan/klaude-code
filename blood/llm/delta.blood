@@ -11,20 +11,3 @@ pub struct Delta {
     pub response_id: str
     pub change: Change
 }
-
-pub fn Delta.wire(delta: Delta) -> std.json.Value {
-    let event = match delta.change {
-        .Text { text, phase } => {
-            let value = json.obj([("type", json.s("text")), ("text", json.s(text))])
-            llm_string(mut value, "phase", phase)
-            value
-        }
-        .Thinking(text) => json.obj([("type", json.s("thinking")), ("text", json.s(text))])
-        .Tool { id, name } => json.obj([("type", json.s("tool")), ("call_id", json.s(id)), ("tool_name", json.s(name))])
-        .Arguments { id, name, text } => json.obj([
-            ("type", json.s("tool_input")), ("call_id", json.s(id)), ("tool_name", json.s(name)), ("text", json.s(text))
-        ])
-    }
-    llm_string(mut event, "response_id", delta.response_id)
-    event
-}

@@ -75,7 +75,7 @@ priv fn probe_main() -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.
             err => { kc.err(err.message); 1 },
         }
     }
-    cli(cmd, args, home, config)
+    cli(cmd, args, home)
 }
 
 pub fn main() -> u8 {

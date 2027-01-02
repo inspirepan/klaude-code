@@ -89,27 +89,42 @@ priv fn web_serve(listener: std.os.Fd, mut state: WebState)
     }
 }
 
-priv fn web_browser(url: str) needs { std.sys.Process, std.sys.Env } {
-    let fallback = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+priv fn web_launch(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }) catch { std.sys.IoError { .. } => return false }
+    if (std.sys.IoChild.wait_within(mut child, 250_000_000) ?? .None) is .Some(status) {
+        let _ = std.sys.IoChild.wait(move child) ?? status
+        return status is .Code(0)
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true,
+        .Err { error: std.sys.IoDetachError { child: rest, error: _ } } => {
+            std.sys.IoChild.abort(move rest)
+            false
+        }
+    }
+}
+
+priv fn web_browser(url: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let browser = std.sys.Env.var_non_empty("BROWSER") ?? ""
-    for candidate in "$browser:$fallback".split(":") {
+    for candidate in browser.split(":") {
         let parts = cfg.editor_words(candidate) catch { cfg.Invalid { .. } => continue }
         let cmd = std.sys.command(parts[0])
         for i in 1..parts.len() { std.sys.arg(mut cmd, parts[i].replace("%s", url)) }
         if !candidate.contains("%s") { std.sys.arg(mut cmd, url) }
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
-        }) catch { std.sys.IoError { .. } => continue }
-        if (std.sys.IoChild.wait_within(mut child, 250_000_000) ?? .None) is .Some(status) {
-            let _ = std.sys.IoChild.wait(move child) ?? status
-            if status is .Code(0) { return }
-        } else {
-            match std.sys.IoChild.detach(move child) {
-                .Ok(_) => return,
-                .Err { error: std.sys.IoDetachError { child: rest, error: _ } } => std.sys.IoChild.abort(move rest),
-            }
-        }
+        if web_launch(cmd) { return }
     }
+    if kc.rex_bin() is .Some(rex) {
+        let cmd = std.sys.command(rex)
+        std.sys.arg(mut cmd, "open")
+        std.sys.arg(mut cmd, url)
+        if web_launch(cmd) { return }
+    }
+    let fallback = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let cmd = std.sys.command(fallback)
+    std.sys.arg(mut cmd, url)
+    let _ = web_launch(cmd)
 }
 
 @derive(cli.Command)

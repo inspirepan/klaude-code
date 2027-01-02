@@ -5,7 +5,7 @@ pub fn shares_cache(main: std.json.Value, other: std.json.Value) -> bool {
                 "effort", "verbosity", "fast_mode", "supports_vision"] {
         if json.get(main, key) != json.get(other, key) { return false }
     }
-    ctx_or(json.str(main, "cache_retention"), "short") == ctx_or(json.str(other, "cache_retention"), "short")
+    strings.or_else(json.str(main, "cache_retention"), "short") == strings.or_else(json.str(other, "cache_retention"), "short")
 }
 
 priv fn ctx_can_fork(source: SummarySource, compact: std.json.Value) -> bool {
@@ -48,7 +48,7 @@ priv fn ctx_rewind(events: Vec<std.json.Value>, h: CtxHistory, source: SummarySo
         if source.pivot_text is .Some(expected) {
             if original != expected { return .None }
         } else if !selected.is_empty() && original != selected { return .None }
-        quote = strings.truncate(ctx_or(original.trim(), "(session start)"), 400, "...(truncated)")
+        quote = strings.truncate(strings.or_else(original.trim(), "(session start)"), 400, "...(truncated)")
     }
     let prompt = ctx_rewind_prompt(quote, fork)
     let messages: Vec<std.json.Value> = []
@@ -62,27 +62,6 @@ priv fn ctx_rewind(events: Vec<std.json.Value>, h: CtxHistory, source: SummarySo
     let request = ctx_request(move messages, fork, source, "", 16384)
     .Some(Plan { mode: .Rewind(pivot), request, source_count: h.lines.len() - start,
                  tokens_before: ctx_tokens_before(h, false) })
-}
-
-priv fn ctx_handoff(events: Vec<std.json.Value>, h: CtxHistory, source: SummarySource, goal: str, fork: bool)
-    -> Option<Plan> {
-    let messages = sessions.messages(events)
-    if messages.is_empty() { return .None }
-    let prompt = CTX_HANDOFF_PROMPT.replace("{goal}", goal)
-    if fork {
-        messages.push(sessions.text_message("user", prompt))
-    } else {
-        let text = serialize(messages)
-        messages = [ctx_two_parts("<conversation>\n$text\n</conversation>", "\n\n<instructions>\n$prompt\n</instructions>")]
-    }
-    let request = ctx_request(move messages, fork, source, CTX_HANDOFF_SYSTEM_PROMPT, 0)
-    let all = ctx_collect(h, 0, h.lines.len())
-    .Some(Plan {
-        mode: .Handoff, request, focus: goal.clone(),
-        details: ctx_file_details(all, source.tracker, .Null),
-        tokens_before: ctx_tokens_before(h, true), kept: json.arr([]),
-        cut: Boundary { index: h.lines.len(), line: events.len() },
-    })
 }
 
 pub fn recap_request(events: Vec<std.json.Value>) -> Option<flow.ModelInput> {

@@ -57,6 +57,18 @@ pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     st.kind is .Dir
 }
 
+pub fn rex_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("REX_BLOCK") is .None { return .None }
+    if std.sys.which("rex", .BinaryOnly) is .Some(exe) && !exe.ends_with("/Rex.app/Contents/MacOS/rex") {
+        return .Some(exe)
+    }
+    if std.os.target() is .MacOs {
+        let helper = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+        if is_file(helper) { return .Some(helper) }
+    }
+    .None
+}
+
 pub fn sha256(text: str) -> str {
     std.enc.hex_32(std.crypto.sha256(text))
 }

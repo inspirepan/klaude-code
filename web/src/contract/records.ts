@@ -53,15 +53,6 @@ export interface AssistantMessageNode {
   interrupted?: true
 }
 
-export interface SteeringMessageNode {
-  kind: 'steering'
-  messageId: MessageId
-  seq: number
-  time: number
-  content: readonly ContentBlock[]
-  source: unknown
-}
-
 export interface ContextMessageNode {
   kind: 'context'
   seq: number
@@ -84,7 +75,7 @@ export interface ToolResultNode {
   isError: boolean
   error?: { name: string; code: string }
   meta?: unknown
-  subCalls: readonly ToolCallBlock[]
+  subCalls: readonly ToolResultNode[]
 }
 
 export interface CompactionSummaryNode {
@@ -100,26 +91,6 @@ export interface CompactionSummaryNode {
 export type ConversationNode =
   | UserMessageNode
   | AssistantMessageNode
-  | SteeringMessageNode
   | ContextMessageNode
   | ToolResultNode
   | CompactionSummaryNode
-
-export interface RunningToolCall {
-  callId: string
-  parentCallId?: string
-  name: string
-  argsRaw: string
-  turn: number
-  step: number
-  time: number
-  subCalls: readonly ToolCallBlock[]
-}
-
-export type ToolCallBlock = RunningToolCall | ToolResultNode
-
-export interface PartialAssistant {
-  turn: number
-  step: number
-  blocks: readonly AssistantBlock[]
-}

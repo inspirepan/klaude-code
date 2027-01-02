@@ -34,11 +34,6 @@ pub fn agent_result(task: Record) -> std.json.Value {
     ])
 }
 
-priv fn tasks_tool(args: std.json.Value, action: Action) -> std.json.Value needs { std.sys.Clock } {
-    let compact = json.str(args, "view") == "status" && json.str(args, "action") != "list"
-    tool_result(action, compact)
-}
-
 pub fn tool_result(action: Action, compact: bool = false) -> std.json.Value needs { std.sys.Clock } {
     let text = match action {
         .Reply(response) => tasks_render(response, kc.now(), false, compact),

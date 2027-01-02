@@ -85,18 +85,12 @@ priv fn web_request(mut state: WebState, head: str) -> std.bytes.Bytes
     std.url.decode_segment(target[0..mark], mut path) ?? return web_error(400, "invalid path")
     if path.contains("\x00") { return web_error(400, "invalid path") }
     let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
-    let response = web_route(mut state, request[0], path, query, headers)
-    if request[0] == "HEAD" {
-        let end = std.bytes.find(response.view_of(), 0, response.len(), b"\r\n\r\n")
-        if end < response.len() { response.truncate(end + 4) }
-    }
-    response
+    web_route(mut state, request[0], path, query, headers)
 }
 
 priv fn web_endpoint(path: str) -> str {
     match path {
         "/" | "/favicon.svg" => "static",
-        "/docs" | "/redoc" | "/docs/oauth2-redirect" | "/openapi.json" => "docs",
         "/api/web/file" => "file",
         "/api/web/sessions" => "sessions",
         _ => {
@@ -130,13 +124,11 @@ priv fn web_route(mut state: WebState, method: str, path: str, query: str, heade
         }
         return web_error(404, "Not Found")
     }
-    if method != "GET" && !(method == "HEAD" && endpoint == "docs") {
-        let methods = if endpoint == "docs" { "GET, HEAD" } else { "GET" }
-        return web_error(405, "Method Not Allowed", "Allow: $methods\r\n")
+    if method != "GET" {
+        return web_error(405, "Method Not Allowed", "Allow: GET\r\n")
     }
     match endpoint {
         "static" => web_static(state.dist, path, headers),
-        "docs" => web_docs(path),
         _ => {
             let sid = if endpoint == "sessions" || endpoint == "file" { "" } else { path.split("/")[4].clone() }
             web_api(mut state, endpoint, sid, query, headers)

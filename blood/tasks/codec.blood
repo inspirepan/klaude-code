@@ -31,19 +31,6 @@ priv fn tasks_parse_status(status: str) -> Option<Status> {
     }
 }
 
-priv fn tasks_batch_field(batch: std.json.Value, field: str) -> std.json.Value {
-    let key = "parent_$field"
-    if json.has(batch, key) { json.get(batch, key) } else { json.get(batch, field) }
-}
-
-priv fn tasks_batch(args: std.json.Value) -> Batch {
-    Batch {
-        id: tasks_batch_field(args, "tool_batch_id").as_str(),
-        index: tasks_batch_field(args, "tool_batch_index").as_i64(),
-        size: tasks_batch_field(args, "tool_batch_size").as_i64(),
-    }
-}
-
 priv fn tasks_string(field: Option<str>) -> std.json.Value {
     if field is .Some(s) { json.s(s) } else { .Null }
 }
@@ -65,13 +52,13 @@ priv fn tasks_result_wire(result: Result) -> std.json.Value {
     ])
 }
 
-priv fn tasks_decode_result(data: std.json.Value, error: bool = false) -> Option<Result> {
+priv fn tasks_decode_result(data: std.json.Value) -> Option<Result> {
     let text = json.get(data, "text").as_str() ?? return .None
     if json.has(data, "error") && !json.get(data, "error").is_bool() { return .None }
     let changes = json.get(data, "file_changes")
     if !changes.is_null() && !changes.is_array() { return .None }
     let result = Result {
-        text, error: json.get(data, "error").as_bool() ?? error, metadata: json.get(data, "metadata"),
+        text, error: json.get(data, "error").as_bool() ?? false, metadata: json.get(data, "metadata"),
         file_changes: if changes.is_array() { .Some(json.items(changes)) } else { .None }, summary: json.get(data, "summary").as_str(),
     }
     let tree = json.get(data, "worktree")
@@ -107,8 +94,6 @@ priv fn tasks_encode(task: Record, durable: bool = false) -> std.json.Value {
         ("delivered", json.b(tasks_delivered(task))),
     ])
 }
-
-priv fn tasks_snapshot(task: Record) -> std.json.Value { tasks_encode(tasks_preview(task)) }
 
 priv fn tasks_decode(raw: std.json.Value, owner: str, id: str) -> Option<Record> {
     let reference = json.get(raw, "ref")

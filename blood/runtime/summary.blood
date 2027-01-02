@@ -46,7 +46,7 @@ priv fn SummaryJob.send(mut job: SummaryJob, home: str, config: std.json.Value, 
         job.phase = .Failed(plan.mode, "model_not_available: ${json.str(model, "selector")}: $disabled (see /manage-providers)")
         return
     }
-    let kind = if plan.mode is .Rewind(_) { "fork" } else if plan.mode == .Handoff { "handoff" } else { "compaction" }
+    let kind = if plan.mode is .Rewind(_) { "fork" } else { "compaction" }
     let record = aux_record(llm.call_model(model, plan.request.input), kind, plan.request.label(), std.sys.Clock.wall())
     diagnostics.request(record.id, model, .Compact, plan.request.attempt)
     job.record = .Some(move record)
@@ -217,7 +217,6 @@ priv fn Chat.summary_failed(mut c: Chat, mode: ctx.Mode, message: str) needs { E
     }
     let error = match mode {
         .Overflow => "${c.aux.summary.original_error}\nCompaction failed while recovering from context overflow: $message"
-        .Handoff => "Handoff failed: $message"
         _ => message.clone()
     }
     c.end_turn(.Failed(error))

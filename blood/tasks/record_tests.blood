@@ -1,23 +1,15 @@
 namespace tasks
 
-priv fn tasks_test_activity(mut task: Record, event: std.json.Value, now: f64) {
-    let .Some(change) = tasks_activity_event(json.str(event, "type"), json.get(event, "data")) else { assert false; return }
-    tasks_update_activity(mut task, change, now)
-}
-
 test "agent progress handles parallel tools without storing private text" {
     let task = tasks_test_agent("a")
-    let thinking = tasks_event("ThinkingDeltaEvent", json.obj([("content", json.s("secret thoughts"))]))
-    tasks_test_activity(mut task, thinking, 101.0)
+    tasks_update_activity(mut task, .Phase(.Thinking), 101.0)
     assert task.activity is .Some(start) && start.phase == .Thinking
-    assert !tasks_snapshot(task).encode().contains("secret")
+    assert !tasks_encode(tasks_preview(task)).encode().contains("secret")
     for call_id in ["a", "b"] {
-        let tool = json.obj([("call_id", json.s(call_id)), ("tool_name", json.s("Bash")),
-                       ("arguments_json", json.s(r#"{"command":"rg  styles   src"}"#))])
-        tasks_test_activity(mut task, tasks_event("ToolCallEvent", tool), 102.0)
+        tasks_update_activity(mut task, tool_start(flow.ToolCall.new(call_id, "Bash", r#"{"command":"rg  styles   src"}"#)), 102.0)
     }
     let failed = json.obj([("call_id", json.s("b")), ("status", json.s("error")), ("output_text", json.s("错".repeat(900)))])
-    tasks_test_activity(mut task, tasks_event("ToolResultEvent", failed), 103.5)
+    tasks_update_activity(mut task, tool_end(failed), 103.5)
     let .Some(activity) = task.activity else { assert false; return }
     assert activity.phase == .ExecutingTools
     assert activity.phase_started_at == 102.0
@@ -27,7 +19,7 @@ test "agent progress handles parallel tools without storing private text" {
     assert preview.contains("Running: Bash (2.0s) - rg styles src")
     assert preview.contains("Last tool: Bash - error (1.50s) - rg styles src")
     assert !preview.contains("owner_session_id")
-    tasks_test_activity(mut task, tasks_event("TaskFinishEvent", json.obj([])), 105.0)
+    tasks_update_activity(mut task, .Phase(.Finished), 105.0)
     assert task.activity is .Some(done) && done.phase == .Finished && done.active_tools.is_empty()
     let args = r#"{"path":"目录","limit":2,"env":{"x":true},"ids":[1,"abc"]}"#
     assert tasks_tool_summary(args, json.parse(args))
@@ -118,10 +110,9 @@ test "worktree diagnostics and truncation distinguish full report from a page" {
     assert !tasks_render(response, 104.25, true, true).contains("Complete report received")
 }
 
-test "batch aliases and null versus empty change sets survive task projection" {
+test "batch metadata and null versus empty change sets survive task projection" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let raw = json.parse(r#"{"tool_batch_id":"b","tool_batch_index":2,"parent_tool_batch_index":1,"tool_batch_size":3}"#)
-        let .Some(task) = prepare("owner", "review", "finder", tasks_batch(raw)) else { assert false; return }
+        let .Some(task) = prepare("owner", "review", "finder", Batch { id: .Some("b"), index: .Some(1), size: .Some(3) }) else { assert false; return }
         assert task.parent_tool_batch_id == .Some("b") && task.parent_tool_batch_index == .Some(1)
         assert task.parent_tool_batch_size == .Some(3)
         started(mut task, "child", "operation")
@@ -130,7 +121,7 @@ test "batch aliases and null versus empty change sets survive task projection" {
         apply_activity(mut task, .Phase(.Thinking))
         assert task.activity is .Some(activity) && activity.phase == .Finished && activity.active_tools.is_empty()
         let durable = tasks_encode(task, true)
-        assert json.get(durable, "activity").is_null() && json.get(tasks_snapshot(task), "activity").is_object()
+        assert json.get(durable, "activity").is_null() && json.get(tasks_encode(tasks_preview(task)), "activity").is_object()
         let .Some(restored) = tasks_decode(durable, "owner", id(task)) else { assert false; return }
         assert restored.result is .Some(result) && result.file_changes is .Some(changes) && changes.is_empty()
         let old = json.get(durable, "result")
@@ -163,6 +154,6 @@ test "full and projected records expose the same bounded Unicode preview" {
         let response = tasks_single(task)
         assert preview_text(response.tasks[0]) == prefix
         assert response.tasks[0].result is .Some(result) && result.text.is_empty()
-        assert !tasks_snapshot(task).encode().contains("hidden")
+        assert !tasks_encode(tasks_preview(task)).encode().contains("hidden")
     }
 }

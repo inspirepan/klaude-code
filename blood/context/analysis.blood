@@ -95,7 +95,7 @@ priv fn ctx_split_messages(mut buckets: Vec<flow.Allocation>, messages: Vec<std.
             }
         }
         if json.str(msg, "role") == "tool" {
-            let name = ctx_or(json.str(msg, "tool_name"), "unknown")
+            let name = strings.or_else(json.str(msg, "tool_name"), "unknown")
             let sum = results.get(name) ?? 0
             results.insert(move name, sum + tokens)
         } else { buckets[4].tokens += tokens }
@@ -156,9 +156,9 @@ pub fn ContextPlan.report(plan: ContextPlan, model: std.json.Value, prompt: flow
         categories.push(.{ kind: .Reserve, tokens: reserve })
         categories.push(.{ kind: .Free, tokens: remaining - reserve })
     }
-    let name = ctx_or(json.str(model, "model_name"), ctx_or(json.str(model, "selector"), json.str(model, "model_id")))
+    let name = strings.or_else(json.str(model, "model_name"), strings.or_else(json.str(model, "selector"), json.str(model, "model_id")))
     flow.ContextUsage {
-        model_label: json.str(model, "model_label"), model_id: ctx_or(json.str(model, "model_id"), name),
+        model_label: json.str(model, "model_label"), model_id: strings.or_else(json.str(model, "model_id"), name),
         model_name: name, limit, used, calibrated: plan.calibrated, categories,
         compact_threshold: plan.budget.threshold, max_output: tokens.context_window(model).output,
     }

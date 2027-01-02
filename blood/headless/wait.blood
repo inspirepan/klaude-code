@@ -26,12 +26,6 @@ priv fn head_wait_one(home: str, id: str, timeout: Option<f64>, as_json: bool, r
     code
 }
 
-pub fn wait_run(id: str, home: str, timeout: f64, as_json: bool) -> u8 needs { HeadRuntime } {
-    let seconds: Option<f64> = if timeout < 0.0 { .None } else { .Some(timeout) }
-    let receipt = json.obj([("session_id", json.s(id)), ("name", .Null)])
-    try { head_wait_one(home, id, seconds, as_json, receipt)? } catch { e => head_report(e) }
-}
-
 priv fn head_wait(home: str, args: HeadWait, receipt: std.json.Value) -> u8 needs { HeadRuntime } fails { HeadFailure } {
     let single = receipt.is_object()
     let targets = if single { args.selection.targets.clone() } else { head_split(args.selection.targets) }

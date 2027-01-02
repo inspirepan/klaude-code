@@ -17,16 +17,6 @@
   overscroll-behavior-y: auto;
 }
 
-:global(body[data-ds-dark-theme]) .root {
-  --json-tree-property: #5db0d7;
-  --json-tree-string: #f28b82;
-  --json-tree-number: #99c8ff;
-  --json-tree-keyword: #99c8ff;
-  --json-tree-punctuation: #e8eaed;
-  --json-tree-icon: #9aa0a6;
-  --json-tree-hover: rgb(232 234 237 / 5%);
-}
-
 .container {
   box-sizing: border-box;
   width: max-content;
@@ -209,14 +199,4 @@
 
 .expander:focus-visible {
   outline: none;
-}
-
-.collapsedContent {
-  margin: 0 1px;
-  color: var(--json-tree-punctuation);
-  cursor: pointer;
-}
-
-.collapsedContent::after {
-  content: '…';
 }

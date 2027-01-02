@@ -41,10 +41,8 @@ else
         [ -f "$file" ] || continue
         sources="$sources \"$file\","
     done
-    extra=""
-    if [ -f driver.blood ] && grep -q '= "getpid"' driver.blood; then extra='"getpid", '; fi
     sed -e "s|^        common: Link .*|        common: Link { c_sources: [$sources], libs: [\"curl\"] }|" \
-        -e "s|^        symbols: \\[|        symbols: [$extra|" "$root/blood/package.blood" > package.blood
+        "$root/blood/package.blood" > package.blood
 fi
 cd "$stage/src"
 if [ -n "$driver" ]; then

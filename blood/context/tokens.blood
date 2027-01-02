@@ -1,9 +1,5 @@
 namespace ctx
 
-priv fn ctx_or(value: str, fallback: str) -> str {
-    if value.is_empty() { fallback.clone() } else { value.clone() }
-}
-
 priv fn ctx_default(n: u64, fallback: u64) -> u64 {
     if n == 0 { fallback } else { n }
 }
@@ -29,7 +25,7 @@ pub fn text_tokens(text: str) -> u64 {
 }
 
 priv fn ctx_no_vision(part: std.json.Value) -> str {
-    let source = ctx_or(json.str(part, "source_file_path"), json.str(part, "file_path"))
+    let source = strings.or_else(json.str(part, "source_file_path"), json.str(part, "file_path"))
     let url = json.str(part, "url")
     if source.is_empty() && !url.starts_with("data:") { source = url }
     let path = if source.is_empty() { "" } else { " path=$source" }

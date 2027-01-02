@@ -14,14 +14,14 @@ Example: klaude config set sub_agent_models.finder gpt-6-luna@chatgpt
 pub fn change_setting(home: str, key: str, value: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let text = (value ?? "").trim()
     if value.is_some() && text == "" { return cfg_error("Provide a non-empty value. Use reset to remove a setting.") }
-    if key.starts_with("sub_agent_models.") || cfg_in(key, ["main_model", "fast_model", "compact_model"]) {
+    if key.starts_with("sub_agent_models.") || strings.one_of(key, ["main_model", "fast_model", "compact_model"]) {
         if key.starts_with("sub_agent_models.") && !model_roles().contains(key.strip_prefix("sub_agent_models.") ?? "") {
             return cfg_error("Unknown sub-agent role: $key")
         }
         if text == "__default__" { return cfg_error("Use reset to remove a setting.") }
         return set_model(home, key, text)
     }
-    if !cfg_in(key, ["model_profile", "preferred_provider", "theme", "cache_warming"]) {
+    if !strings.one_of(key, ["model_profile", "preferred_provider", "theme", "cache_warming"]) {
         return cfg_error("Unknown setting: $key. Run klaude config --help.")
     }
     let files = cfg_files(home) catch { Invalid { detail } => return cfg_error(detail) }
@@ -30,7 +30,7 @@ pub fn change_setting(home: str, key: str, value: Option<str>) -> std.json.Value
         let provider = cfg_unique_provider(cfg_combined(files), text) ?? return cfg_error("Unknown provider: $text")
         setting = json.s(provider)
     }
-    if key == "cache_warming" && value.is_some() && !cfg_in(text, ["off", "streaming", "always"]) {
+    if key == "cache_warming" && value.is_some() && !strings.one_of(text, ["off", "streaming", "always"]) {
         return cfg_error("Expected off, streaming or always.")
     }
     cfg_apply(files, json.obj([(key.clone(), setting)]))
@@ -55,7 +55,7 @@ pub fn command(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Env,
     if args.is_empty() { return edit(args, home) }
     let verb = args[0]
     if verb == "-h" || verb == "--help" { kc.out(CONFIG_USAGE); return 0 }
-    if cfg_in(verb, ["set", "reset", "validate"]) {
+    if strings.one_of(verb, ["set", "reset", "validate"]) {
         let error = cfg_check_keys(home)
         if error != "" { kc.err("Error: $error\n"); return 1 }
     }

@@ -1,8 +1,6 @@
 import type { SessionListRow, SessionState, SessionStatus, SpawnedChild } from '../adapter/index.ts'
 import { relativeTime } from '../ui-primitives/relative-time.ts'
 
-export const SESSION_STATES: readonly SessionState[] = ['needs_you', 'working', 'idle']
-
 export function rowState(row: SessionListRow): SessionState {
   return row.status.category
 }

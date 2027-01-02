@@ -271,24 +271,6 @@ priv const PROMPT_SCHEMAS: str = r##"{
     },
     "resource": "tool/file/write_tool.md"
   },
-  "Handoff": {
-    "name": "Handoff",
-    "type": "function",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "goal": {
-          "type": "string",
-          "description": "What the fresh context should focus on - describe what needs to happen next"
-        }
-      },
-      "required": [
-        "goal"
-      ],
-      "additionalProperties": false
-    },
-    "resource": "tool/handoff_tool.md"
-  },
   "ManageTasks": {
     "name": "ManageTasks",
     "type": "function",

@@ -121,7 +121,7 @@ priv fn tui_recent_prompt(tape: TuiTape, prefix: str) -> str {
 priv fn tui_suggestion(ui: Tui) -> str {
     if ui.busy || ui.surface != .Prompt || !ui.completion.entries.is_empty() ||
         ui.editor.cursor != ui.editor.text.len() || ui.store.editing_queue { return "" }
-    let candidate = tui_single(strings.or_else(ui.hint.current, ui.hint.legacy))
+    let candidate = tui_single(ui.hint)
     let text = ui.editor.text
     if text == "" { return candidate }
     if text.starts_with("/") || text.starts_with("!") || text.starts_with("！") ||
@@ -299,7 +299,6 @@ priv fn tui_prompt(mut ui: Tui) -> TuiFrame {
         .Shortcuts(page) => tui_shortcut_rows(ui, area, page)
         .Picker if ui.picker.kind == .Roles => tui_roles_view(ui, area)
         .Picker => tui_picker_rows(mut ui.picker, theme, area)
-        .Questions if ui.question.kind is .Operation { .. } => tui_picker_rows(mut ui.picker, theme, area)
         .Questions => tui_question_rows(ui, area)
         .Exit(stop) => tui_border(theme, size.cols, "exit Klaude?", [
             "stop running tasks, save this session, and exit?",
@@ -444,7 +443,6 @@ priv fn tui_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     if prompt.cursor { out.push("\x1b[${tui_min(cursor, size.rows)};${tui_min(size.cols, prompt.col + 1)}H\x1b[?25h") }
     out.push("\x1b[?2026l")
     ui.screen.dirty = false
-    ui.screen.frame_at = now
     ui.screen.next_at = now + 100
     out
 }

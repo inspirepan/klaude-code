@@ -75,7 +75,7 @@
   border-bottom-right-radius: var(--dsl-code-block-border-radius);
 }
 
-.block :where(pre.shiki) {
+.block :where(pre:global(.shiki)) {
   background: var(--dsw-alias-markdown-code-block) !important;
 }
 

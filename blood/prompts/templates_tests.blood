@@ -15,10 +15,6 @@ test "prompts template expansion honors project precedence and reads only the re
         std.sys.write_text("$root/.secret.md", "hidden")?
         std.sys.Fs.write("$root/broken.md", [0xffu8, 0xfeu8])?
         std.sys.write_text("$root/review.md", r#"Review $1 focusing on ${2:-correctness}. Extra: ${@:3}"#)?
-        let templates = prompt_templates(home, work)
-        assert templates.len() == 2
-        assert json.str(json.get(templates, "review"), "location") == "project"
-        assert json.str(json.get(templates, "test"), "location") == "user"
         assert expand_template("/test", home, work) == "use user fallback"
         let output = expand_template(" /review src/app.py \"race conditions\" p1 p2 ", home, work)
         assert output == "Review src/app.py focusing on race conditions. Extra: p1 p2"

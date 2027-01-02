@@ -78,7 +78,7 @@ priv fn head_control(home: str, args: HeadTarget, action: str) -> u8 needs { Hea
 priv fn head_stop(home: str, args: HeadTarget) -> u8 needs { HeadRuntime } fails { HeadFailure } {
     let body = head_call(home, "stop-children", json.obj([("target", json.s(args.target))]))?
     if args.json { head_json(body) } else {
-        let id = head_or(json.str(body, "session_id"), args.target)
+        let id = strings.or_else(json.str(body, "session_id"), args.target)
         kc.out("stopped child agents of ${head_short(id)}\n")
     }
     0
@@ -108,7 +108,7 @@ priv fn head_interrupt(home: str, args: HeadInterrupt) -> u8 needs { HeadRuntime
     if ids.len() == 0 { kc.out("nothing to interrupt\n") }
     for target in ids {
         let body = head_call(home, "interrupt", json.obj([("target", json.s(target))]))?
-        let id = head_or(json.str(body, "session_id"), target)
+        let id = strings.or_else(json.str(body, "session_id"), target)
         kc.out("interrupted ${head_short(id)} (was ${head_field(body, "was")})\n")
     }
     0

@@ -44,24 +44,19 @@ priv fn web_meta(session: WebSession, count: u64) -> std.json.Value {
     ])
 }
 
-priv fn web_is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
-    info.kind is .Dir
-}
-
 priv fn web_bases(home: str) -> Vec<str> needs { std.sys.Fs } {
     let root = "$home/.klaude/projects"
     let bases: Vec<str> = []
     for dir in std.sys.Fs.list(root) ?? [] {
         if !(dir.kind is .Dir) { continue }
         let base = "$root/${dir.name}/sessions"
-        if web_is_dir(base) { bases.push(move base) }
+        if kc.is_dir(base) { bases.push(move base) }
     }
     bases
 }
 
 priv fn web_read_session(dir: str, id: str) -> Option<WebSession> needs { std.sys.Fs } {
-    if !web_is_dir(dir) || web_stamp("$dir/meta.json").is_none() { return .None }
+    if !kc.is_dir(dir) || web_stamp("$dir/meta.json").is_none() { return .None }
     let meta = sessions.read_header(dir)
     if !meta.is_object() || !json.get(meta, "deleted_at").is_null() { return .None }
     let stored = if json.has(meta, "id") { json.str(meta, "id") } else { std.path.file_name(dir) ?? "" }

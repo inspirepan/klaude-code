@@ -174,8 +174,7 @@ priv fn tui_view_key(mut ui: Tui, key: TuiKey, now: u64) -> bool
     if key is .Mouse { button, col, row, release } {
         if ui.surface == .Prompt {
             tui_mouse(mut ui.viewport, button, col, row, release)
-        } else if ui.viewport.mouse && !release && (button == 64 || button == 65) &&
-            (ui.surface == .Picker || (ui.surface == .Questions && ui.question.kind is .Operation { .. })) {
+        } else if ui.viewport.mouse && !release && (button == 64 || button == 65) && ui.surface == .Picker {
             if ui.picker.kind == .Providers {
                 ui.picker.selected = if button == 65 { tui_min(ui.picker.items.len(), ui.picker.selected + 1) }
                     else { ui.picker.selected.saturating_sub(1) }
@@ -290,7 +289,6 @@ priv fn tui_alt_frame(mut ui: Tui, now: u64) -> str needs { std.sys.Fs } {
     ui.screen.replay = false
     ui.screen.initial = false
     ui.screen.dirty = false
-    ui.screen.frame_at = now
     ui.screen.next_at = now + 100
     out.push("\x1b[?7h")
     if prompt.cursor {

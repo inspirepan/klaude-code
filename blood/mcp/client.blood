@@ -354,24 +354,6 @@ pub fn receive_acp(mut m: Mcp, msg: std.json.Value) -> bool needs { KcMcp, std.s
     false
 }
 
-pub fn cancel_call(mut m: Mcp, token: u64) needs { KcMcp } {
-    for i in 0..m.servers.len() {
-        for j in 0..m.servers[i].calls.len() {
-            if m.servers[i].calls[j].token != token { continue }
-            let call = m.servers[i].calls.remove(j) ?? return
-            if call.reply.is_some() || m.servers[i].phase is .Failed { return }
-            if m.servers[i].transport == .Acp {
-                if call.acp_id != "" {
-                    m.outbox.push(rpc.call("$/cancel_request", json.obj([("requestId", json.s(call.acp_id))])))
-                }
-            } else {
-                mcp_cancel_stdio_call(mut m.servers[i], call)
-            }
-            return
-        }
-    }
-}
-
 pub fn cancel(mut m: Mcp) needs { KcMcp } {
     for i in 0..m.servers.len() {
         let calls = std.mem.take(mut m.servers[i].calls)

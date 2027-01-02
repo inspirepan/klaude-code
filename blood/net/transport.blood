@@ -61,11 +61,6 @@ priv fn http_setup(id: u64, req: std.json.Value, model: std.json.Value, data: [u
     KcIO.submit(id, data)
 }
 
-priv fn http_start(req: std.json.Value, model: std.json.Value) -> Http needs { KcIO } {
-    let body = json.get(req, "body")
-    http_post(req, model, body.as_str() ?? body.encode(), false)
-}
-
 pub fn http_post(req: std.json.Value, model: std.json.Value, data: [u8], zstd: bool) -> Http needs { KcIO } {
     let url = json.str(req, "url")
     if !url.starts_with("http://") && !url.starts_with("https://") {

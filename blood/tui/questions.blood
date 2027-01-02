@@ -1,105 +1,11 @@
 namespace tui
 
-priv fn tui_payload(request: std.json.Value) -> std.json.Value {
-    if json.has(request, "payload") { json.get(request, "payload") } else { request.clone() }
-}
-
-priv fn tui_questions(request: std.json.Value) -> Vec<std.json.Value> {
-    let payload = tui_payload(request)
-    let all = json.array(payload, "questions")
-    if all.len() > 0 { return all }
-    [payload]
-}
-
-priv fn tui_options(q: std.json.Value) -> Vec<std.json.Value> {
-    let options = json.array(q, "options")
-    if options.len() == 0 && json.str(q, "kind") == "approval" {
-        return [json.obj([("id", json.s("allow")), ("label", json.s("allow once"))]), json.obj([("id", json.s("deny")), ("label", json.s("deny"))])]
-    }
-    options
-}
-
-priv fn tui_option_id(option: std.json.Value, index: u64) -> str {
-    strings.or_else(json.first(option, ["id", "option_id", "value"]), "${index + 1}")
-}
-
 priv fn tui_form(id: str, move questions: Vec<flow.Question>) -> TuiQuestion {
     let count = questions.len()
     TuiQuestion {
         id: id.clone(), questions: move questions, answers: Vec.filled(count, .None),
         drafts: Vec.filled(count + 1, TuiChoice {})
     }
-}
-
-priv fn tui_question_new(request: std.json.Value) -> TuiQuestion {
-    let questions: Vec<flow.Question> = []
-    let selected = 0u64
-    for row in tui_questions(request) {
-        let options: Vec<flow.Choice> = []
-        let initial = json.str(row, "initial_value")
-        for opt in tui_options(row) {
-            let id = tui_option_id(opt, options.len())
-            if json.str(request, "source") == "operation_model" {
-                id = strings.or_else(json.str(json.get(opt, "model"), "selector"), id)
-            }
-            if questions.is_empty() && id == initial { selected = options.len() }
-            options.push(.{
-                id, label: strings.or_else(json.first(opt, ["label", "name", "id"]), tui_string(opt)),
-                description: json.str(opt, "description"), markdown: json.get(opt, "markdown").as_str()
-            })
-        }
-        questions.push(.{
-            id: strings.or_else(json.str(row, "id"), "${questions.len() + 1}"), header: json.str(row, "header"),
-            text: json.first(row, ["question", "text", "message"]), options: move options,
-            multi: json.bool(row, "multi_select"), placeholder: json.get(row, "input_placeholder").as_str()
-        })
-    }
-    let state = tui_form(tui_request_id(request), move questions)
-    let payload = tui_payload(request)
-    state.kind = match json.str(payload, "kind") {
-        "approval" => .Approval
-        "operation_select" => .Operation { query_effort: json.str(payload, "query_effort") != "" }
-        _ => .Ask
-    }
-    state.drafts[0].selected = selected
-    state
-}
-
-priv fn tui_operation_picker(request: std.json.Value) -> TuiPicker {
-    let payload = tui_payload(request)
-    let model = json.str(request, "source") == "operation_model"
-    let current = json.str(payload, "initial_value")
-    let query = json.str(payload, "initial_search_text")
-    let title = tui_single(json.first(payload, ["question", "header"]))
-    let picker = TuiPicker { kind: if model { .Model } else { .Operation }, title,
-        allow_save: model && json.bool(payload, "allow_save_default"), speed: json.str(payload, "initial_speed") }
-    let rows: Vec<std.json.Value> = []
-    let options = tui_options(payload)
-    for i in 0..options.len() {
-        let opt = options[i]
-        let id = tui_option_id(opt, i)
-        let row = json.get(opt, "model")
-        if model && !(row is .Null) {
-            let selector = strings.or_else(json.str(row, "selector"), id)
-            let supported = json.strings(row, "supported_efforts")
-            let desired = json.str(payload, "query_effort")
-            if desired == "" && selector == current { desired = json.str(payload, "initial_effort") }
-            if desired == "" { desired = json.str(json.get(payload, "model_efforts"), selector) }
-            if supported.contains(desired) { json.set(mut row, "effort", json.s(desired)) }
-            rows.push(row)
-        } else {
-            let label = strings.or_else(json.str(opt, "label"), id)
-            let detail = json.str(opt, "description")
-            picker.items.push(TuiItem { search: "$label $detail", current: id == current, id, label, detail })
-        }
-    }
-    if rows.len() > 0 {
-        let models = tui_models(rows, query, current)
-        for item in move models.items { picker.items.push(item) }
-    }
-    tui_set_input(mut picker.query, query)
-    tui_filter(mut picker)
-    picker
 }
 
 priv fn tui_build_answer(state: TuiQuestion, q: flow.Question) -> Option<flow.FieldAnswer> {
@@ -123,34 +29,17 @@ priv fn tui_answer(mut ui: Tui, deny: bool) -> Action {
     let text = ""
     let option = 0u64
     if !deny {
-        let value = ""
-        if ui.question.kind is .Operation { query_effort } {
-            let .Some(item) = tui_chosen(ui.picker) else { return .None }
-            value = item.id.clone()
-            let selection = OperationChoice { id: value.clone() }
-            if ui.picker.kind == .Model {
-                selection.id = tui_model_selector(item, ui.picker.speed)
-                selection.save = .Some(ui.picker.save_default)
-                if ui.picker.allow_save && (ui.picker.save_default || query_effort) && item.data is .Model(model) {
-                    let effort = tui_model_level(model)
-                    if effort != "" && model.efforts.len() > 1 { ui.picker.efforts.put(value.clone(), effort) }
-                }
-                selection.efforts = ui.picker.efforts.clone()
-            }
-            reply = .Operation(move selection)
-        } else {
-            let fields: Vec<flow.FieldAnswer> = []
-            for field in ui.question.answers {
-                let .Some(answer) = field else { return .None }
-                fields.push(answer.clone())
-            }
-            value = fields[0].selected.get(0) ?? ""
-            text = fields[0].other.clone()
-            reply = .Fields(move fields)
+        let fields: Vec<flow.FieldAnswer> = []
+        for field in ui.question.answers {
+            let .Some(answer) = field else { return .None }
+            fields.push(answer.clone())
         }
+        let value = fields[0].selected.get(0) ?? ""
+        text = fields[0].other.clone()
+        reply = .Fields(move fields)
         let choices = ui.question.questions[0].options
         for i in 0..choices.len() { if choices[i].id == value { option = i + 1 } }
-        choice = if option > 0 || reply is .Operation(_) { .Option } else { .Text }
+        choice = if option > 0 { .Option } else { .Text }
     }
     let id = ui.question.id.clone()
     ui.question = TuiQuestion { last_id: id.clone() }
@@ -159,23 +48,15 @@ priv fn tui_answer(mut ui: Tui, deny: bool) -> Action {
 }
 
 priv fn tui_question_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
-    if ui.question.kind is .Operation { .. } {
-        return match tui_pick_key(mut ui.picker, key) {
-            .Cancel => tui_answer(mut ui, true)
-            .Accept => tui_answer(mut ui, false)
-            .Changed => .None
-        }
-    }
     let questions = ui.question.questions
     let n = questions.len()
     let at = ui.question.index
     let final = at == n
     let m = if final { 0u64 } else { questions[at].options.len() }
     let multi = !final && questions[at].multi
-    let custom = !final && ui.question.kind is .Ask
-    let total = if final { 2u64 } else { m + (if custom { 1 } else { 0 }) + (if multi { 1 } else { 0 }) }
+    let total = if final { 2u64 } else { m + 1 + (if multi { 1 } else { 0 }) }
     let current = ui.question.drafts[at].selected
-    let typing = custom && current == m
+    let typing = !final && current == m
     if key is .Ctrl(3) | .Ctrl(17) | .Esc {
         if key is .Esc && typing && ui.question.drafts[at].custom.text != "" {
             ui.question.drafts[at].custom = TuiEditor {}
@@ -195,8 +76,8 @@ priv fn tui_question_key(mut ui: Tui, key: TuiKey, now: u64) -> Action {
         return .None
     }
     if !(key is .Enter) && (typing || key != TuiKey.Text(" ")) {
-        if key is .Text(_) | .Paste(_) && custom { ui.question.drafts[at].selected = m }
-        if custom && ui.question.drafts[at].selected == m { tui_edit(mut ui.question.drafts[at].custom, key) }
+        if key is .Text(_) | .Paste(_) && !final { ui.question.drafts[at].selected = m }
+        if !final && ui.question.drafts[at].selected == m { tui_edit(mut ui.question.drafts[at].custom, key) }
         return .None
     }
     if final {
@@ -315,16 +196,14 @@ priv fn tui_question_rows(ui: Tui, size: TuiSize) -> Vec<str> {
                 tui_append(mut body, tui_markdown((option.markdown ?? ""), ui.style, " "))
             }
         }
-        if state.kind is .Ask {
-            let active = choice.selected == options.len()
-            if active { focus = body.len() }
-            let pointer = if active { "→ " } else { "  " }
-            let prefix = tui_paint(theme, if active { .Green } else { .Normal }, "${pointer}other: ")
-            let value = if choice.custom.text == "" {
-                tui_paint(theme, if active { .Green } else { .ItalicGrey }, tui_single(q.placeholder ?? ""))
-            } else { tui_single(choice.custom.text) }
-            body.push("$prefix$value")
-        }
+        let active = choice.selected == options.len()
+        if active { focus = body.len() }
+        let pointer = if active { "→ " } else { "  " }
+        let prefix = tui_paint(theme, if active { .Green } else { .Normal }, "${pointer}other: ")
+        let value = if choice.custom.text == "" {
+            tui_paint(theme, if active { .Green } else { .ItalicGrey }, tui_single(q.placeholder ?? ""))
+        } else { tui_single(choice.custom.text) }
+        body.push("$prefix$value")
         if multi {
             let active = choice.selected > options.len()
             if active { focus = body.len() }

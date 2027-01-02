@@ -93,14 +93,14 @@ priv fn head_ps_cells(row: std.json.Value, home: str, model: str, now: f64) -> V
     let id = head_ps_text(head_short(json.str(row, "id")), 8)
     let child = json.str(row, "parent_session_id") != ""
     let session: Vec<str> = [if child { "child $id" } else { id }]
-    let name = head_or(json.str(row, "name"), json.str(row, "agent_type"))
+    let name = strings.or_else(json.str(row, "name"), json.str(row, "agent_type"))
     if name != "" { session.push(head_ps_text(name, 40)) }
     let title = json.str(row, "title")
     if title != "" && title != name { session.push(head_ps_text(title, 48)) }
     let recent: Vec<str> = [head_relative(json.f64(row, "updated_at"), now)]
     let activity = json.str(row, "activity")
     if activity != "" { recent.push(head_ps_text(activity, 48)) }
-    let dir = head_abbrev(head_or(json.str(row, "work_dir"), "-"), home)
+    let dir = head_abbrev(strings.or_else(json.str(row, "work_dir"), "-"), home)
     [session, head_ps_status(json.get(row, "status")), [head_ps_text(model, 28)], recent, [head_ps_text(dir, 40)]]
 }
 

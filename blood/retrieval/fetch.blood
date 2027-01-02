@@ -48,14 +48,6 @@ priv fn retrieval_fetch(args: std.json.Value, dir: str, send: RetrievalRequest -
     retrieval_result("success", output)
 }
 
-priv fn retrieval_call(name: str, args: std.json.Value, config: std.json.Value, home: str)
-    -> std.json.Value needs {
-        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, kc.SystemProxy, std.sys.Process, std.sys.Dns, Cache,
-    } {
-    let _ = home
-    retrieval_execute(name, args, config, directory(), kc.proxy_env())
-}
-
 pub fn directory() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows { std.sys.Env.var_non_empty("TEMP") ?? "/tmp" } else { "/tmp" }
 }

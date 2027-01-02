@@ -153,7 +153,7 @@ priv fn cfg_map_effort(mut model: std.json.Value, level: str) {
         return
     }
     if level == "off" {
-        if cfg_in(protocol, ["openai", "chatgpt_oauth", "responses"]) {
+        if strings.one_of(protocol, ["openai", "chatgpt_oauth", "responses"]) {
             json.remove(mut thinking, "type")
             json.set(mut thinking, "reasoning_effort", json.s("none"))
         } else {
@@ -232,15 +232,15 @@ priv fn cfg_role(agent: str) -> str {
     let name = agent.trim().lower()
     match name {
         "" | "main" | "main_model" => "main_model",
-        "fast" | "__fast__" | "fast_model" => "fast_model",
-        "compact" | "__compact__" | "compact_model" => "compact_model",
+        "fast" | "fast_model" => "fast_model",
+        "compact" | "compact_model" => "compact_model",
         _ => name.strip_prefix("sub_agent_models.") ?? name.clone(),
     }
 }
 
 pub fn role_preference(config: std.json.Value, agent: str) -> std.json.Value {
     let role = cfg_role(agent)
-    if cfg_in(role, ["main_model", "fast_model", "compact_model"]) { json.get(config, role) }
+    if strings.one_of(role, ["main_model", "fast_model", "compact_model"]) { json.get(config, role) }
     else { json.get(json.get(config, "sub_agent_models"), role) }
 }
 

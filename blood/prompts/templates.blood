@@ -5,28 +5,6 @@ priv fn prompt_template_text(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(raw.replace("\r\n", "\n").replace("\r", "\n").trim())
 }
 
-priv fn prompt_templates(home: str, work_dir: str) -> std.json.Value needs { std.sys.Fs } {
-    let templates = json.obj([])
-    for scope in [("user", home.clone()), ("project", kc.resolve(work_dir))] {
-        let root = std.path.join(scope.1, ".klaude/prompts")
-        let entries = std.sys.Fs.list(root) ?? continue
-        entries.sort_by_key { entry => entry.name.clone() }
-        for entry in entries {
-            if entry.name.starts_with(".") || !entry.name.ends_with(".md") { continue }
-            let path = std.path.join(root, entry.name)
-            if !kc.is_file(path) { continue }
-            let .Some(content) = prompt_template_text(path) else { continue }
-            if content.is_empty() { continue }
-            let name = entry.name[0..entry.name.len() - 3].clone()
-            json.set(mut templates, name, json.obj([
-                ("name", json.s(name)), ("path", json.s(kc.resolve(path))),
-                ("content", json.s(content)), ("location", json.s(scope.0)),
-            ]))
-        }
-    }
-    templates
-}
-
 priv fn prompt_template_args(raw: str) -> Vec<str> {
     let args: Vec<str> = []
     let word = ""

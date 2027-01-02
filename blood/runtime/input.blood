@@ -21,7 +21,6 @@ pub struct ReplyRun {
     pub lists: ListChecks = ListChecks {}
     pub failures: FailureState = FailureState {}
     pub read_repeat: ReadRepeatState = ReadRepeatState {}
-    pub handoff: Option<str> = .None
     pub cache: ctx.PromptCache = ctx.PromptCache.new()
 }
 
@@ -258,7 +257,6 @@ pub fn Chat.end_turn(mut c: Chat, end: flow.TurnEnd, resume: bool = false)
     c.run.read_repeat = ReadRepeatState {}
     c.run.recovery = llm.Recovery.new()
     c.plan = ToolPlan {}
-    c.run.handoff = .None
     c.step.text = ""
     c.session.dirty = true
     c.schedule()

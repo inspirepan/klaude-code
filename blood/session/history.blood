@@ -20,15 +20,6 @@ pub fn Scan.line_index_of(scan: Scan, active_index: u64) -> u64 {
     if active_index < scan.active.len() { scan.active[active_index] } else { scan.lines.len() }
 }
 
-priv fn session_find_input(events: Vec<std.json.Value>, id: str) -> std.json.Value {
-    for row in events {
-        if json.str(row, "type") != "UserMessage" { continue }
-        let .Some(data) = row.get_view("data") else { continue }
-        if json.get(data, "id").as_str() == .Some(id.clone()) { return data.to_owned() }
-    }
-    .Null
-}
-
 priv fn session_role(kind: str) -> str {
     match kind {
         "SystemMessage" => "system",

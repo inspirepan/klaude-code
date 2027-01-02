@@ -103,38 +103,6 @@ priv fn ctx_test_usage_row(raw: str) -> std.json.Value {
     ctx_test_row("AssistantMessage", json.obj([("parts", json.arr([])), ("usage", json.parse(raw))]))
 }
 
-test "context cache waste respects compaction, warming, known read rates, noise and currency" {
-    let rows: Vec<std.json.Value> = [
-        ctx_test_usage_row(r#"{"input_tokens":20000,"input_cost":0.06}"#),
-        ctx_test_usage_row(r#"{"input_tokens":22000,"cached_tokens":5000,"input_cost":0.051,"cache_read_cost":0.0015}"#),
-        ctx_test_row("CompactionEntry", json.parse(r#"{"summary":"compact","first_kept_index":2}"#)),
-        ctx_test_usage_row(r#"{"input_tokens":8000,"input_cost":0.024}"#),
-        ctx_test_row("LLMRequestEntry", json.parse(r#"{"kind":"cache_warm","usage":{"input_tokens":8000,"cached_tokens":8000}}"#)),
-        ctx_test_usage_row(r#"{"input_tokens":9000,"cached_tokens":8000,"input_cost":0.003,"cache_read_cost":0.0024}"#),
-    ]
-    let waste = ctx_cache_waste(rows)
-    assert waste.miss_count == 1 && waste.missed_tokens == 15000
-    assert waste.missed_cost > 0.04049 && waste.missed_cost < 0.04051
-    rows.push(ctx_test_usage_row(r#"{"input_tokens":9000,"input_cost":0.027}"#))
-    rows.push(ctx_test_usage_row(r#"{"input_tokens":9000,"cached_tokens":7977}"#))
-    rows.push(ctx_test_usage_row(r#"{"input_tokens":9000,"provider":"other"}"#))
-    let extra = ctx_cache_waste(rows)
-    assert extra.miss_count == 2 && extra.missed_cost > 0.064
-    rows.push(ctx_test_usage_row(r#"{"input_tokens":9000,"cached_tokens":7976,"provider":"other","currency":"CNY"}"#))
-    let mixed = ctx_cache_waste(rows)
-    assert mixed.miss_count == 3 && mixed.missed_tokens == 25024
-    assert mixed.missed_cost == 0.0 && mixed.currency == "USD"
-}
-
-test "context cache waste uses the normalized prompt and raw paid tokens for old Bedrock logs" {
-    let waste = ctx_cache_waste([
-        ctx_test_usage_row(r#"{"input_tokens":8000}"#),
-        ctx_test_usage_row(r#"{"input_tokens":500,"cached_tokens":3000,"cache_write_tokens":2000,"input_cost":0.0015,"cache_read_cost":0.0009,"cache_write_cost":0.008}"#),
-    ])
-    assert waste.missed_tokens == 2000
-    assert (waste.missed_cost - 0.0089).abs() < 0.000000000001
-}
-
 test "cache checkpoints compare wire models and redacted prefixes across turns" {
     let model = ctx_test_model()
     let usage = ctx_test_counts(12000, 10000)

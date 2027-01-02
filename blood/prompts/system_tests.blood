@@ -67,7 +67,7 @@ test "prompts expose only available selectors and explain role fallback" {
 test "prompts load Markdown resources and substitute all placeholders" {
     provide { std.sys.Host } {
         let model = json.obj([("model_id", json.s("gpt-5.4")), ("baseline_date", json.s("2026-01-02"))])
-        let schemas = prompt_tools(model, "")
+        let schemas = configured_tools(model, "")
         assert schemas.len() == 13
         for schema in schemas {
             assert json.get(schema, "input_schema").is_object()

@@ -248,7 +248,7 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
         if result == .Changed { return .None }
         let action: Action = if result == .Accept { .Command(.Providers(tui_provider_save(ui.picker))) } else { .None }
         tui_dismiss(mut ui)
-        if result == .Cancel && ui.surface == .Prompt { tui_message(mut ui, "(cancelled)", false) }
+        if result == .Cancel { tui_message(mut ui, "(cancelled)", false) }
         return action
     }
     match tui_pick_key(mut ui.picker, key) {
@@ -269,13 +269,13 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
         .Model => {
             let selector = tui_model_selector(item, speed)
             return .Command(.Model(.Select(ModelSelection {
-                selector, save_default: save, model_efforts: efforts, speed, effort: if item.data is .Model(model) { model.effort.clone() } else { "" }
+                selector, save_default: save, model_efforts: efforts
             })))
         }
         .Rewind | .Fork => {
             let index = item.id.parse_i64() ?? -1
             let pivot_text = if item.data is .Pivot(text) { text.clone() } else { "" }
-            if kind == .Fork { return .Command(.Fork { index, pivot_text }) }
+            if kind == .Fork { return .Command(.Fork { index }) }
             return .Command(.Rewind { index, pivot_text })
         }
         .Copy => tui_copy(mut ui, item.id, "selected ${item.label}", now)
@@ -283,7 +283,6 @@ priv fn tui_picker_key(mut ui: Tui, key: TuiKey, now: u64) -> Action
             let end = ui.editor.text.len()
             tui_splice(mut ui.editor, 0, end, item.id)
         }
-        .Session => return .Command(.Resume(item.id))
         .Login => return tui_foreground(.Login, item.id)
         .Logout => return tui_foreground(.Logout, item.id)
         _ => ()

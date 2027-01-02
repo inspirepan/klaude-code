@@ -17,10 +17,6 @@ priv fn cfg_row_selector(row: std.json.Value) -> str {
     "${json.str(row, "base_model_name")}@${json.str(row, "provider_name")}"
 }
 
-priv fn cfg_or(text: str, fallback: str) -> str {
-    if text == "" { fallback.clone() } else { text.clone() }
-}
-
 pub fn inventory(config: std.json.Value, show_all: bool) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
     for p in json.array(config, "provider_list") {
@@ -117,7 +113,7 @@ priv fn cfg_display_rows(p: std.json.Value, roles: std.json.Value, show_all: boo
         }
         let color = if json.bool(p, "disabled") || (enabled && !active) { "2;9" } else if !enabled { "2" }
             else if !parts.is_empty() { palette.primary } else { palette.name }
-        let display = cfg_ink(palette, color, cfg_or(label, name))
+        let display = cfg_ink(palette, color, strings.or_else(label, name))
         if enabled && !active { display.push(cfg_ink(palette, "2", " (disabled)")) }
         let start = parts.len()
         cfg_model_segments(m, mut parts)
@@ -166,7 +162,7 @@ priv fn cfg_model_block(provider: std.json.Value, roles: std.json.Value, show_al
     let rows = cfg_display_rows(provider, roles, show_all, palette)
     let label = json.str(provider, "provider_label")
     let name = json.str(provider, "provider_name")
-    let heading = cfg_or(label, name)
+    let heading = strings.or_else(label, name)
     let text = cfg_ink(palette, "1;${palette.name}", heading)
     let sep = cfg_ink(palette, "2", " · ")
     if heading != name && (rows.any { r => r.selector == "" }) { text.push("$sep${cfg_ink(palette, "2", name)}") }
@@ -217,10 +213,6 @@ priv fn cfg_render_models(config: std.json.Value, show_all: bool, width: u64, pa
     }
     if !any_model { return "no models available; use `klaude models --all` to inspect configured models\n" }
     std.text.join(sections, "\n")
-}
-
-pub fn models_text(config: std.json.Value, show_all: bool, width: u64) -> str {
-    cfg_render_models(config, show_all, width, .{})
 }
 
 @derive(cli.Command)

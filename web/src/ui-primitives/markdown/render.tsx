@@ -6,7 +6,6 @@ import type {} from 'mdast-util-math'
 import { normalizeUri } from 'micromark-util-sanitize-uri'
 import { CodeBlock } from './CodeBlock.tsx'
 import { renderTexToReact } from './katex.tsx'
-import type { PositionedBlock } from './incremental.ts'
 import css from './MarkdownText.module.css'
 
 export interface MarkdownCodeLabels {
@@ -68,27 +67,20 @@ export function collectReferenceTargets(
   }
 }
 
-export interface MarkdownFileMentions {
-  resolve(value: string): { open: () => void; label: string; title: string } | undefined
-}
-
 export interface MarkdownRenderContext {
-  readonly streaming: boolean
   readonly labels: MarkdownLabels
   readonly inBlockquote?: boolean
-  readonly fileMentions: MarkdownFileMentions | undefined
-  readonly inLink?: boolean
   readonly targets: ReferenceTargets
   readonly footnoteOrder: string[]
   readonly footnoteCounts: Map<string, number>
 }
 
 export function renderBlocks(
-  blocks: readonly PositionedBlock[],
+  blocks: readonly Md.RootContent[],
   context: MarkdownRenderContext,
 ): ReactNode[] {
   return blocks
-    .map(block => renderNode(block.node, block.key, context))
+    .map((node, index) => renderNode(node, index, context))
     .filter(element => element !== null)
 }
 
@@ -158,22 +150,6 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
       const value = node.value.replace(/\r?\n|\r/g, ' ')
       const href = inlineCodeHttpUrl(value)
       if (href !== undefined) return <code key={key}>{renderSafeLink(href, [value], 'link')}</code>
-      const mention = context.inLink === true ? undefined : context.fileMentions?.resolve(value)
-      if (mention !== undefined) {
-        return (
-          <code key={key}>
-            <button
-              type="button"
-              className={css.fileMention}
-              title={mention.title}
-              aria-label={mention.label}
-              onClick={mention.open}
-            >
-              {value}
-            </button>
-          </code>
-        )
-      }
       return <code key={key}>{value}</code>
     }
     case 'html':
@@ -191,7 +167,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
     case 'table':
       return renderTable(node, key, context)
     case 'link':
-      return renderAnchor(node.url, renderChildren(node.children, { ...context, inLink: true }), key)
+      return renderAnchor(node.url, renderChildren(node.children, context), key)
     case 'linkReference':
       return renderLinkReference(node, key, context)
     case 'image':
@@ -218,7 +194,7 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
     )
   }
   const lang = language === undefined ? undefined : /^[\w-]+/.exec(language)?.[0]
-  if (!context.streaming && lang === 'math') {
+  if (lang === 'math') {
     return <Fragment key={key}>{renderTexToReact(`${node.value}\n`, true)}</Fragment>
   }
   return (
@@ -226,7 +202,6 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
       key={key}
       code={`${node.value}\n`}
       lang={lang}
-      streaming={context.streaming}
       copyLabel={context.labels.code.copyLabel}
       copiedLabel={context.labels.code.copiedLabel}
     />
@@ -395,7 +370,7 @@ function renderLinkReference(
   if (definition === undefined) {
     return <Fragment key={key}>{'['}{renderChildren(node.children, context)}{referenceSuffix(node)}</Fragment>
   }
-  return renderAnchor(definition.url, renderChildren(node.children, { ...context, inLink: true }), key)
+  return renderAnchor(definition.url, renderChildren(node.children, context), key)
 }
 
 function renderImageReference(

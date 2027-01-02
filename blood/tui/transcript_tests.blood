@@ -286,8 +286,8 @@ test "footer accumulates settled main responses and uses only the latest context
     retracted(mut ui, [first], "")
     assert tui_footer_usage(ui.tape.usage, fallback, 160).starts_with("in 300 · cache 500")
     assert ui.tape.usage.compactions == 0
-    status(mut ui, json.obj([("usage", fallback)]))
-    status(mut ui, json.obj([("session_id", json.s("new"))]))
+    live(mut ui, false, Live { usage: fallback })
+    session(mut ui, "new", "")
     assert tui_footer_usage(ui.tape.usage, ui.live.usage, 160) == ""
 }
 
@@ -327,7 +327,7 @@ test "interleaved agents keep separate parser tails and same-ID calls through ou
     let ui = new("", "/work", "main")
     ui.style = TuiStyle { theme: .Plain, expanded: true }
     ui.screen.replay = false
-    status(mut ui, json.obj([("busy", json.b(true))]))
+    set_busy(mut ui, true)
     for id in ["main","alpha","beta"] {
         apply_event(mut ui, .Text { session_id: id.clone(), text: "**$id" })
     }

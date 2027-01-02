@@ -154,7 +154,7 @@ priv fn auth_dispatch(cmd: str, args: Vec<str>, home: str, browser: AuthBrowser)
     0
 }
 
-pub fn cli(cmd: str, args: Vec<str>, home: str, _config: std.json.Value) -> u8
+pub fn cli(cmd: str, args: Vec<str>, home: str) -> u8
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
         std.sys.Net, std.sys.Poll, kc.SystemProxy, std.sys.Process } {
     auth_dispatch(cmd, args, home, .{}) catch {

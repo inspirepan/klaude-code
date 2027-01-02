@@ -47,7 +47,7 @@ priv fn ctx_file_details(messages: Vec<std.json.Value>, tracker: std.json.Value,
             for call in json.array(msg, "parts") {
                 if json.str(call, "type") != "tool_call" { continue }
                 let args = json.parse(json.str(call, "arguments_json"))
-                let path = ctx_or(json.str(args, "file_path"), json.str(args, "path"))
+                let path = strings.or_else(json.str(args, "file_path"), json.str(args, "path"))
                 if path.is_empty() { continue }
                 if ctx_tool_modifies(args) { writes.insert(move path) } else { reads.insert(move path) }
             }
@@ -88,7 +88,7 @@ priv fn ctx_file_sections(plan: Plan) -> str {
         let files = ctx_strings(json.get(plan.details, name))
         if files.is_empty() { continue }
         let section = name.replace("_", "-")
-        let text = if name == "read_files" && plan.mode.compacting() { ctx_read_preview(files, plan.previous_reads) }
+        let text = if name == "read_files" { ctx_read_preview(files, plan.previous_reads) }
             else { std.text.join(files, "\n") }
         out.push("\n\n<$section>\n$text\n</$section>")
     }
@@ -171,7 +171,7 @@ priv fn ctx_clean_summary(raw: str) -> str {
             if !ctx_leak(lines[i]) { constraints.push(lines[i].clone()) }
             i += 1
         }
-        cleaned.push(ctx_or(std.text.join(constraints, "\n").trim(), "- (none)"))
+        cleaned.push(strings.or_else(std.text.join(constraints, "\n").trim(), "- (none)"))
         if i < lines.len() { cleaned.push("") }
     }
     std.text.join(cleaned, "\n")

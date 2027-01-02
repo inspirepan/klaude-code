@@ -64,8 +64,8 @@ priv fn cfg_yaml_scalar(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails 
         if kind == "str" { return json.s(value) }
         if kind == "null" { return .Null }
         if kind == "bool" {
-            if cfg_in(value.lower(), ["yes", "true", "on"]) { return json.b(true) }
-            if cfg_in(value.lower(), ["no", "false", "off"]) { return json.b(false) }
+            if strings.one_of(value.lower(), ["yes", "true", "on"]) { return json.b(true) }
+            if strings.one_of(value.lower(), ["no", "false", "off"]) { return json.b(false) }
             fail Invalid { detail: "YAML parse error: invalid boolean" }
         }
         if kind != "int" && kind != "float" {
@@ -76,8 +76,8 @@ priv fn cfg_yaml_scalar(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails 
     if doc.scalar_style(id) != .Plain { return json.s(value) }
     if doc.is_null(id) { return .Null }
     if doc.as_bool(id) is .Some(flag) { return json.b(flag) }
-    if cfg_in(value, ["off", "Off", "OFF", "no", "No", "NO"]) { return json.b(false) }
-    if cfg_in(value, ["on", "On", "ON", "yes", "Yes", "YES"]) { return json.b(true) }
+    if strings.one_of(value, ["off", "Off", "OFF", "no", "No", "NO"]) { return json.b(false) }
+    if strings.one_of(value, ["on", "On", "ON", "yes", "Yes", "YES"]) { return json.b(true) }
     if value.is_empty() { return json.s(value) }
     let first = value.byte(0)
     if !std.text.is_ascii_digit(first) && first != '+' && first != '-' && first != '.' { return json.s(value) }
@@ -149,7 +149,7 @@ pub fn read_yaml(source: str) -> std.json.Value fails { Invalid } {
 }
 
 priv fn cfg_yaml_string(s: str) -> str {
-    if s.is_empty() || cfg_in(s.lower(), ["true", "false", "on", "off", "yes", "no", "null"]) {
+    if s.is_empty() || strings.one_of(s.lower(), ["true", "false", "on", "off", "yes", "no", "null"]) {
         return json.s(s).encode()
     }
     for i in 0..s.len() {
@@ -185,6 +185,3 @@ priv fn cfg_yaml_dump(v: std.json.Value) -> str {
     cfg_yaml_write(mut output, v, "\n")
     "${output.trim()}\n"
 }
-
-
-priv fn cfg_in(s: str, choices: Vec<str>) -> bool { choices.contains(s) }

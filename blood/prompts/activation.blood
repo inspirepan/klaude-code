@@ -65,7 +65,7 @@ pub fn activate_skills(mut tracker: std.json.Value, work_dir: str, inputs: Vec<s
                 blocks.push(PROMPT_SKILL_ALREADY_IN_CONTEXT_TEMPLATE.replace("{skill_name}", name)
                     .replace("{path}", path).replace("{read_tool_name}", "Read"))
             } else {
-                blocks.push(prompt_skill_block(skill, text, work_dir, true))
+                blocks.push(prompt_skill_block(skill, text, work_dir))
             }
             items.push(json.obj([("type", json.s("skill_activated")), ("name", json.s(name))]))
             prompt_record(mut tracker, path, digest, "explicit")

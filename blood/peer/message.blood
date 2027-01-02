@@ -35,10 +35,6 @@ priv fn peer_message(raw: std.json.Value) -> std.json.Value needs { std.sys.Rand
     message
 }
 
-priv fn peer_resolved(path: str) -> str needs { std.sys.Fs } {
-    std.path.resolve(path) ?? std.path.normalize(path)
-}
-
 priv fn peer_origin(home: str, origin: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = json.str(origin, "endpoint")
     for record in peer_registered(home) {
@@ -55,7 +51,7 @@ priv fn peer_sender_error(local: PeerIdentity, message: std.json.Value, origin: 
     if own.is_null() { return "Recipient is offline" }
     let sender_id = json.str(message, "sender_session_id")
     let sender = peer_find(origin, sender_id)
-    if sender.is_null() || peer_resolved(json.str(sender, "work_dir")) != peer_resolved(json.str(own, "work_dir")) {
+    if sender.is_null() || kc.resolve(json.str(sender, "work_dir")) != kc.resolve(json.str(own, "work_dir")) {
         return "Sender is outside the reachable scope"
     }
     if (local.parents.get(recipient) ?? "") == sender_id {

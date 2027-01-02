@@ -38,32 +38,11 @@ test "config writes changed user fields only and keeps independently edited sett
     }
 }
 
-test "config provider switches preserve explicit false, unresolved env references and case distinctions" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
-        fixture_install(cfg_test_defaults())?
-        let home = "/fixture"
-        let source = "provider_list:\n- provider_name: Example\n  api_key: '$${KEY}'\n"
-        let initial = fixture(source, r#"{"env":{"KEY":"fixture-secret"}}"#)?
-        assert provider_available(json.array(initial, "provider_list")[0])
-        let disabled = cfg_set_provider_disabled(home, "exAMPLE", true)
-        assert !provider_available(json.array(disabled, "provider_list")[0])
-        let enabled = cfg_set_provider_disabled(home, "Example", false)
-        assert provider_available(json.array(enabled, "provider_list")[0])
-        let raw = std.sys.Fs.read_text(path(home))?
-        assert raw.contains("disabled: false") && raw.contains("$${KEY}") && !raw.contains("fixture-secret")
-        std.sys.write_text(path(home), "${source}- provider_name: example\n  protocol: openai\n")?
-        assert json.has(cfg_set_provider_disabled(home, "EXAMPLE", true), "error")
-        let exact = cfg_set_provider_disabled(home, "example", true)
-        assert json.bool(json.array(exact, "provider_list")[1], "disabled")
-    }
-}
-
 priv fn cfg_assert_writes_refused(home: str, reason: str) needs { std.sys.Fs, std.sys.Env } {
     let error = json.str(load(home), "error")
     assert error.contains(reason)
     assert json.str(update(home, json.obj([("main_model", json.s("b"))])), "error") == error
     assert json.str(save_preferences(home, "b", cfg_test_effort("b@Example", "low")), "error") == error
-    assert json.str(cfg_set_provider_disabled(home, "Example", true), "error") == error
 }
 
 test "config refuses all writes after a read or validation failure and preserves the linked file" {
@@ -116,6 +95,14 @@ test "config malformed edits remain accessible and untouched by failed updates" 
         assert argv == ["/a path/ed", "--wait", "--opt=two words", "", "one two"]
         assert (try editor_words("ed 'unterminated")) is .Err(_)
         assert (try editor_words(" ")) is .Err(_)
+        std.sys.Fs.make_dir_all("/rex bin")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/rex bin/rex"), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Env.Test.set("PATH", "/rex bin")
+        assert kc.rex_bin() is .None
+        std.sys.Env.Test.set("REX_BLOCK", "block:1")
+        assert kc.rex_bin() == .Some("/rex bin/rex")
+        assert edit_argv([], home)? == ["/rex bin/rex", "open", path(home)]
     }
 }
 

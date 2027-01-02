@@ -120,6 +120,65 @@ priv fn tui_supports(reply: str, field: str, value: str) -> bool {
     true
 }
 
+priv fn tui_osc_text(text: str, max_bytes: u64) -> str {
+    let clean = std.text.join(tui_single(text).split_whitespace(), " ")
+    if clean == "" { return "" }
+    let n = clean.floor_char_boundary(tui_min(max_bytes, clean.len()))
+    std.enc.base64_str(clean[0..n], .Standard)
+}
+
+priv fn tui_osc_segment(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        if out.len() >= 32 { break }
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-' {
+            out.push_char(std.text.Char(b.to_u32()))
+        } else {
+            out.push("_")
+        }
+    }
+    strings.or_else(out, "task")
+}
+
+priv fn tui_todo_progress(ui: Tui) -> Option<u64> {
+    if ui.live.todo_total == 0 { return .None }
+    .Some(tui_min(100, (ui.live.todo_done * 100) / ui.live.todo_total))
+}
+
+priv fn tui_active_msg(ui: Tui) -> str {
+    let i = ui.tape.calls.len()
+    while i > 0 {
+        i -= 1
+        let call = ui.tape.calls[i]
+        if call.child != "" { continue }
+        let subject = tui_single(tui_subject(call, ui.style)).trim()
+        return if subject == "" { call.name.clone() } else { "${call.name} $subject" }
+    }
+    if !ui.tape.live.is_empty() {
+        if ui.tape.live[0].text != "" { return "responding…" }
+        if ui.tape.live[0].thinking != "" { return "thinking…" }
+    }
+    let jobs = tui_task_status(ui)
+    if jobs != "" { return jobs }
+    if ui.live.recapping { return "recapping…" }
+    "working…"
+}
+
+priv fn tui_done_msg(ui: Tui) -> str {
+    let i = ui.tape.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = ui.tape.entries[i]
+        if entry.kind != .Assistant || entry.child != "" || entry.text.trim() == "" { continue }
+        let end = entry.text.floor_char_boundary(tui_min(256, entry.text.len()))
+        let line = tui_report_line(entry.text[0..end])
+        let cap = line.floor_char_boundary(tui_min(160, line.len()))
+        return line[0..cap].trim().clone()
+    }
+    ""
+}
+
 priv fn tui_program_status(ui: Tui) -> str {
     let reply = ui.terminal.capabilities
     if reply == "" { return "" }
@@ -134,16 +193,70 @@ priv fn tui_program_status(ui: Tui) -> str {
         kind = "question"
         let parts = ui.question.questions.map { q => q.text.clone() }
         message = strings.or_else(std.text.join(parts, " "), "input required")
-    } else if ui.busy { name = "working" }
+    } else if ui.live.work.attention.any({ reason => reason is .Input(_) }) {
+        name = "blocked"
+        kind = "question"
+        message = "input required"
+    } else if ui.busy {
+        name = "working"
+        message = tui_active_msg(ui)
+    } else if name == "done" {
+        message = tui_done_msg(ui)
+    }
     if !tui_supports(reply, "states", name) { return "" }
     let state = "state=$name:app=klaude"
     if kind != "" && tui_supports(reply, "kinds", kind) { state.push(":kind=$kind") }
-    if message != "" {
-        let m = std.text.join(tui_single(message).split_whitespace(), " ")
-        let n = m.floor_char_boundary(tui_min(2048, m.len()))
-        state.push(":msg=${std.enc.base64_str(m[0..n], .Standard)}")
+    if (name == "working" || name == "blocked") && tui_todo_progress(ui) is .Some(pct) {
+        state.push(":progress=$pct")
     }
+    let encoded = tui_osc_text(message, 2048)
+    if encoded != "" { state.push(":msg=$encoded") }
     state
+}
+
+priv fn tui_child_msg(task: Task, blocked: bool) -> str {
+    if blocked { return strings.or_else(tui_single(task.attention).trim(), "input required") }
+    let i = task.tools.len()
+    while i > 0 {
+        i -= 1
+        if !task.tools[i].active { continue }
+        let s = tui_single(task.tools[i].summary).trim()
+        return if s == "" { task.tools[i].name.clone() } else { "${task.tools[i].name} $s" }
+    }
+    if !task.tools.is_empty() {
+        let last = task.tools[task.tools.len() - 1]
+        let s = tui_single(last.summary).trim()
+        return if s == "" { last.name.clone() } else { "${last.name} $s" }
+    }
+    if task.kind == .Agent { tui_agent_phase(task) } else { "running…" }
+}
+
+priv fn tui_child_statuses(ui: Tui) -> Map<str, str> {
+    let records: Map<str, str> = Map.new()
+    let reply = ui.terminal.capabilities
+    if reply == "" { return records }
+    let count = 0u64
+    for task in ui.tasks {
+        if !task.active() || count >= 32 { continue }
+        let attention = tui_agent_attention(task, ui.live.work)
+        let blocked = task.needs_attention || attention == "needs input"
+        let state = if blocked { "blocked" } else { "working" }
+        if !tui_supports(reply, "states", state) { continue }
+        let prefix = if task.kind == .Shell { "shell" } else { "agent" }
+        let id = "$prefix/${tui_osc_segment(task.task_id)}"
+        let label = if task.kind == .Agent && task.agent_type != "" {
+            "${tui_agent_title(task.agent_type)} ${task.label()}".trim().clone()
+        } else { task.label() }
+        let payload = "state=$state:id=$id"
+        if blocked && tui_supports(reply, "kinds", "question") { payload.push(":kind=question") }
+        let title = tui_osc_text(label, 192)
+        if title != "" { payload.push(":title=$title") }
+        let msg = tui_osc_text(tui_child_msg(task, blocked), 2048)
+        if msg != "" { payload.push(":msg=$msg") }
+        let _ = records.put(id, payload)
+        count += 1
+    }
+    records
 }
 
 priv fn tui_controls(mut ui: Tui, now: u64) -> str needs { std.sys.Clock } {
@@ -153,6 +266,17 @@ priv fn tui_controls(mut ui: Tui, now: u64) -> str needs { std.sys.Clock } {
         out.push("\x1b]7501;$state\x1b\\")
         ui.terminal.last_status = state
     }
+    let children = tui_child_statuses(ui)
+    for id in ui.terminal.last_children.keys() {
+        if (children.get(id) ?? "") == "" { out.push("\x1b]7501;state=clear:id=$id\x1b\\") }
+    }
+    for id in children.keys() {
+        let payload = children.get(id) ?? ""
+        if payload != "" && (ui.terminal.last_children.get(id) ?? "") != payload {
+            out.push("\x1b]7501;$payload\x1b\\")
+        }
+    }
+    ui.terminal.last_children = move children
     let title = tui_title(mut ui, now)
     if title != ui.terminal.last_title {
         out.push("\x1b]0;$title\x07")
@@ -234,12 +358,17 @@ pub fn pause(mut ui: Tui) needs { KcTui, std.sys.Stdio } {
     ui.input = TuiInput {}
     ui.terminal.last_title = ""
     ui.terminal.last_status = ""
+    ui.terminal.last_children.clear()
 }
 
 pub fn suspend(mut ui: Tui) needs { KcTui, std.sys.Stdio, std.sys.Fs } {
     if !ui.terminal.active { return }
     let saved = tui_save(mut ui)
-    if ui.terminal.last_status != "" { kc.out("\x1b]7501;state=clear\x1b\\") }
+    if ui.terminal.last_status != "" || !ui.terminal.last_children.is_empty() {
+        kc.out("\x1b]7501;state=clear\x1b\\")
+    }
+    ui.terminal.last_status = ""
+    ui.terminal.last_children.clear()
     tui_disable(mut ui)
     ui.terminal.token = ""
     if !saved { kc.err("could not save the input draft.\n") }

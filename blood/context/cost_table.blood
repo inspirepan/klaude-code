@@ -15,7 +15,7 @@ priv fn ctx_cost_order(a: CtxBill, b: CtxBill) -> std.Ordering {
 }
 
 priv fn ctx_provider(provider: str) -> str {
-    let base = std.text.splitn(ctx_or(provider, "(unknown)"), "/", 2)
+    let base = std.text.splitn(strings.or_else(provider, "(unknown)"), "/", 2)
     base[0].clone()
 }
 

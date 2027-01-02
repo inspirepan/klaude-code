@@ -74,7 +74,7 @@ priv fn peer_query_list(mut server: Server, params: std.json.Value, records: Vec
     let candidates = if explicit { move selected } else { move summaries }
     let group = json.str(params, "group")
     let dir = json.str(params, "dir_")
-    if dir != "" { dir = peer_resolved(dir) }
+    if dir != "" { dir = kc.resolve(dir) }
     let states = json.array(params, "states")
     let rows: Vec<std.json.Value> = []
     for item in candidates {
@@ -83,7 +83,7 @@ priv fn peer_query_list(mut server: Server, params: std.json.Value, records: Vec
         if !json.bool(params, "include_archived") && json.bool(item, "archived") { continue }
         if !explicit && !json.bool(params, "include_children") && !json.get(item, "parent_session_id").is_null() { continue }
         if group != "" && json.str(item, "group") != group { continue }
-        if dir != "" && peer_resolved(json.str(item, "work_dir")) != dir { continue }
+        if dir != "" && kc.resolve(json.str(item, "work_dir")) != dir { continue }
         let record: std.json.Value = if index is .Ok(i) { records[i].clone() } else { .Null }
         let row = peer_list_row(mut server, item, record, history, json.bool(params, "include_model_source"))
         if row.is_null() { continue }

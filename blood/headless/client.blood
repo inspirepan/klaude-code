@@ -42,10 +42,6 @@ priv fn head_int(value: Option<i64>) -> std.json.Value {
     if value is .Some(n) { json.i(n) } else { .Null }
 }
 
-priv fn head_or(s: str, fallback: str) -> str {
-    if s == "" { fallback.clone() } else { s.clone() }
-}
-
 priv fn head_field(body: std.json.Value, key: str) -> str {
     let value = json.get(body, key)
     if value.is_null() { "None" } else { value.as_str() ?? value.encode() }

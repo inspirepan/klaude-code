@@ -6,7 +6,7 @@ test "context fallback transcript removes reminders and inline data while preser
         {"type":"image_file","file_path":"图.png"},{"type":"image_url","url":"DATA:image/png;base64,abc123"},
         {"type":"image_url","url":"https://example.test/图.png"}]}"#)
     assert serialize([data.clone()]) == "[User]: 前后"
-    let full = ctx_serialize_message(data, false, true)
+    let full = ctx_serialize_message(data, true)
     assert full == "[User]: 前后\nimage: 图.png, [image omitted], https://example.test/图.png"
     let tool = json.parse(r#"{"role":"tool","output_text":"k: DATA:image/webp;base64,AAA== x data:image/png;base64,Gg--11+/%_Z; end"}"#)
     assert serialize([tool]) == "[Tool result]: k: [image omitted] x [image omitted]; end"

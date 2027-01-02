@@ -11,16 +11,12 @@ priv struct TuiChoice {
     custom: TuiEditor = TuiEditor {}
 }
 
-@derive(Copy)
-priv enum TuiFormKind { Ask, Approval, Operation { query_effort: bool } }
-
 priv struct TuiQuestion {
     id: str = ""
     questions: Vec<flow.Question> = []
     index: u64 = 0
     drafts: Vec<TuiChoice> = []
     answers: Vec<Option<flow.FieldAnswer>> = []
-    kind: TuiFormKind = .Ask
     last_id: str = ""
 }
 
@@ -33,7 +29,6 @@ priv struct TuiScreen {
     dirty: bool = true
     replay: bool = true
     initial: bool = true
-    frame_at: u64 = 0
     next_at: u64 = 0
 }
 
@@ -46,19 +41,18 @@ priv struct TuiTerminal {
     capabilities: str = ""
     last_title: str = ""
     last_status: str = ""
+    last_children: Map<str, str> = Map.new()
     last_outcome: str = "idle"
     vscode: bool = false
     rex: bool = false
 }
-
-priv struct DraftHint { current: str = "", legacy: str = "" }
 
 pub struct Tui {
     priv home: str
     priv work_dir: str
     priv session_id: str
     priv status: std.json.Value = .Null
-    priv hint: DraftHint = DraftHint {}
+    priv hint: str = ""
     priv live: Live = Live {}
     priv busy: bool = false
     priv activity: u64 = 0
@@ -128,17 +122,13 @@ pub fn prefill(mut ui: Tui, text: str) {
     ui.screen.dirty = true
 }
 
-priv fn tui_request_id(request: std.json.Value) -> str {
-    json.first(request, ["request_id", "id"])
-}
-
 pub fn clear_question(mut ui: Tui) {
     if ui.surface == .Questions { tui_dismiss(mut ui) }
     ui.question = TuiQuestion {}
 }
 
-priv fn tui_show_question(mut ui: Tui, move question: TuiQuestion, notify: bool) {
-    if notify { tui_notify_question(mut ui.alerts, question.questions) }
+priv fn tui_show_question(mut ui: Tui, move question: TuiQuestion) {
+    tui_notify_question(mut ui.alerts, question.questions)
     ui.question = move question
     ui.toast = ""
     ui.surface = .Questions
@@ -152,15 +142,7 @@ priv fn tui_known_question(ui: Tui, id: str) -> bool {
 
 pub fn ask(mut ui: Tui, id: str, questions: Vec<flow.Question>) {
     if questions.is_empty() || tui_known_question(ui, id) { return }
-    tui_show_question(mut ui, tui_form(id, questions.clone()), true)
-}
-
-priv fn tui_set_request(mut ui: Tui, request: std.json.Value) {
-    if request is .Null { clear_question(mut ui); return }
-    if tui_known_question(ui, tui_request_id(request)) { return }
-    let question = tui_question_new(request)
-    if question.kind is .Operation { .. } { ui.picker = tui_operation_picker(request) }
-    tui_show_question(mut ui, move question, json.str(tui_payload(request), "kind") == "ask_user_question")
+    tui_show_question(mut ui, tui_form(id, questions.clone()))
 }
 
 pub fn set_busy(mut ui: Tui, value: bool) {
@@ -187,33 +169,17 @@ pub fn status(mut ui: Tui, status: std.json.Value) {
     }
     for key in json.keys(status) {
         let value = json.get(status, key)
-        if key == "tasks" {
-            tasks(mut ui, json.items(value).map { task => task_from_protocol(task) })
-            continue
-        }
         if tui_live_patch(mut ui.live, key, value) { changed = true; continue }
         if json.has(ui.status, key) && value == json.get(ui.status, key) { continue }
         match key {
-            "busy" => { set_busy(mut ui, json.bool(status, "busy")); continue }
-            "pending_request" => { tui_set_request(mut ui, value); continue }
-            "expanded" => {
-                ui.style.expanded = json.bool(status, key)
-                ui.screen.replay = true
-            }
-            "show_diffs" => {
-                ui.style.details = json.bool(status, key)
-                ui.screen.replay = true
-            }
-            "suggestion" => { ui.hint.current = json.str(status, key); changed = true; continue }
-            "prompt_suggestion" => { ui.hint.legacy = json.str(status, key); changed = true; continue }
             "alt_screen" | "theme" | "login_providers" | "logout_providers" | "search_providers" |
-            "models" | "sessions" | "providers" | "subagents" | "version" |
-            "status" | "repo_display" | "branch" | "can_interrupt" => ()
+            "models" | "providers" | "subagents" | "version" |
+            "repo_display" | "branch" => ()
             "skills" => {
                 tui_refresh_skills(mut ui, json.items(value))
                 ui.screen.replay = true
             }
-            "welcome" | "debug" | "memory" | "skill_warnings" => ui.screen.replay = true
+            "debug" | "memory" | "skill_warnings" => ui.screen.replay = true
             _ => continue
         }
         if key == "models" || key == "subagents" { bindings_changed = true }
@@ -283,7 +249,7 @@ pub fn apply_event(mut ui: Tui, event: flow.SessionUpdate) {
         .Finished(body) => { tui_finished(mut ui, body); tui_finish_stream(mut ui.tape, "") }
         .Resolved(id) => tui_resolved(mut ui, id)
         .Locate(id) => if id == "" || id == ui.session_id { tui_locate(mut ui) }
-        .Suggestion(text) => ui.hint.current = text.clone()
+        .Suggestion(text) => ui.hint = text.clone()
         .SideStarted { request_id, question } => {
             if ui.viewport.active {
                 ui.tape.pending_side.put(request_id.clone(), ui.tape.entries.len())
@@ -308,38 +274,8 @@ priv fn tui_protocol_event(mut ui: Tui, event: std.json.Value) {
     let data = tui_data(event)
     let source = strings.or_else(json.str(data, "session_id"), json.str(event, "session_id"))
     let main = source == "" || source == ui.session_id
-    match kind {
-        "SideQuestionEntry" | "SideQuestionEvent" | "btw" if main && ui.tape.pending_side.len() > 0 => ui.screen.replay = true
-        "UserInteractionRequestEvent" | "request" | "approval" => tui_set_request(mut ui, data)
-        "UserInteractionResolvedEvent" | "request_resolved" => tui_resolved(mut ui, tui_request_id(data))
-        "TaskStartEvent" | "BashCommandStartEvent" if main => set_busy(mut ui, true)
-        "TaskFinishEvent" if main => tui_finished(mut ui, json.str(data, "task_result"))
-        "LocateSessionEvent" if main => tui_locate(mut ui)
-        "SessionStatusEvent" if main => ui.live.work = tui_work_snapshot(json.get(data, "status"))
-        "SessionTitleChangedEvent" if main => ui.live.title = json.str(data, "title")
-        "BashCommandEndEvent" | "done" if main => set_busy(mut ui, false)
-        "BackgroundTasksUpdatedEvent" if main => {
-            tasks(mut ui, json.array(data, "tasks").map { task => task_from_protocol(task) })
-        }
-        "ShellTasksUpdatedEvent" if main => {
-            if ui.live.work.summary is .None {
-                let tasks = ui.tasks.filter { task => task.kind == .Agent }
-                tasks.append_move(json.array(data, "tasks").map { task => task_from_protocol(task) })
-                ui.tasks = move tasks
-            }
-            for task in json.array(data, "tasks") {
-                let owner = json.str(task, "session_id")
-                if owner != "" && owner != ui.session_id { continue }
-                if !json.bool(task, "background") || tui_task_active(task) { continue }
-                let report = json.obj([("shell_tasks", json.arr([task.clone()]))])
-                let row = TuiEntry { kind: .Callback, data: report }
-                tui_claim_reports(mut ui.tape, mut row)
-                if !row.reports.is_empty() { ui.tape.entries.push(row) }
-            }
-        }
-        "PromptSuggestionEvent" | "suggestion" if main => ui.hint.current = tui_content(data)
-        "state" | "status" if main => status(mut ui, data)
-        _ => ()
+    if main && ui.tape.pending_side.len() > 0 && strings.one_of(kind, ["SideQuestionEntry", "SideQuestionEvent", "btw"]) {
+        ui.screen.replay = true
     }
     tui_record(mut ui.tape, event, ui.session_id)
 }

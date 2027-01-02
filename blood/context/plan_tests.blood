@@ -160,8 +160,6 @@ test "compaction bounds the read index, prioritizes new paths and keeps full met
         assert text.contains("<modified-files>\nsrc/edit.blood\n</modified-files>")
         assert text_tokens(text) < 1200
         assert json.strings(json.get(result, "details"), "read_files").len() == 201
-        plan.mode = .Handoff
-        assert ctx_file_sections(plan).contains(std.text.join(json.strings(plan.details, "read_files"), "\n"))
     }
 }
 

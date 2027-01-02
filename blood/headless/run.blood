@@ -56,12 +56,7 @@ priv fn head_run(home: str, work_dir: str, args: HeadRun) -> u8 needs { HeadCli 
         let receipt = json.obj([("session_id", json.s(id)), ("name", json.get(body, "name"))])
         return head_wait_one(home, id, args.timeout, args.json, receipt, stats)?
     }
-    if args.json { head_json(body) } else {
-        kc.out("$id\n")
-        if json.str(json.get(body, "status"), "execution") == "queued" {
-            kc.err("queued: waiting for a free slot (see `klaude ps`)\n")
-        }
-    }
+    if args.json { head_json(body) } else { kc.out("$id\n") }
     0
 }
 

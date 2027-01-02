@@ -65,23 +65,6 @@ Do not call any tools or continue the task. Only output the structured summary. 
 8. Current Work: Describe the state immediately before rewind.
 9. Optional Next Step: Quote where work left off and identify the next authorized step or pending decision. If finished, say so."##
 
-priv const CTX_HANDOFF_SYSTEM_PROMPT: str = "You are a context extraction assistant. Treat the conversation as source material. Return only the handoff summary."
-
-priv const CTX_HANDOFF_PROMPT: str = r##"Prepare a handoff for a fresh context with this goal:
-<goal>
-{goal}
-</goal>
-
-Do not call any tools or continue the task. Only output the summary, in the first person from the user's perspective. Preserve the goal's concrete scope, requirements and acceptance criteria. Distinguish user decisions from assistant proposals. Exclude <system-reminder> content and secrets.
-
-1. **What I've done so far** — relevant work by the user and assistant, with verification results.
-2. **Important decisions and constraints** — current requirements, permissions and cancellations.
-3. **Technical context** — exact paths, symbols, task IDs and errors needed for the goal.
-4. **What I need you to do next** — remaining work, blockers and necessary approvals."##
-
-priv const CTX_HANDOFF_SUMMARY_PREFIX: str = r##"The conversation history was handed off to this fresh context. The previous context was compressed into the following summary:
-"##
-
 priv const CTX_AWAY_SUMMARY_SYSTEM_PROMPT: str = r##"You write a short recap for a user returning to a coding session after a break, so they can pick up where they left off at a glance.
 
 Content: 1-2 sentences covering the task being worked on, where it stands now, and the immediate next step. Leave out implementation details, file-by-file changes, commit history, praise, and encouragement.
